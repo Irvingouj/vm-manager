@@ -35,6 +35,40 @@ pub const MAX_PARSED_BYTES: usize = 1024 * 1024;
 /// where the cut falls.
 pub const MAX_RECORDED_BYTES: usize = 16 * 1024;
 
+/// How much of a text that has no parse tree is looked at to say whether it
+/// reads: its first token is all that is asked, and a comment before it that
+/// is longer than this leaves none (an `execute`). Nothing proportional to
+/// the text is scanned: arguments may be 8 MiB, the parse bound is 1 MiB.
+pub const CLASSIFIED_PREFIX_BYTES: usize = 4096;
+
+/// The first [`CLASSIFIED_PREFIX_BYTES`] bytes of `sql`, cut at a character
+/// boundary: the only part of an unparsed text the scanner ever sees.
+fn prefix_of(sql: &str) -> &str {
+    let mut end = sql.len().min(CLASSIFIED_PREFIX_BYTES);
+    while !sql.is_char_boundary(end) {
+        end -= 1;
+    }
+    sql.get(..end).unwrap_or_default()
+}
+
+/// Whether the first token that is not a comment of `text` is `SELECT`,
+/// `WITH` or `(`, so that Postgres says what is wrong with it to a reader;
+/// anything else, and a text the scanner refuses (a NUL, a quote or comment
+/// left open by the cut), is an `execute`.
+fn reads_by_first_token(text: &str) -> bool {
+    let Ok(scanned) = pg_query::scan(text) else {
+        return false;
+    };
+    let first = scanned
+        .tokens
+        .iter()
+        .find(|token| !matches!(token.token(), Token::CComment | Token::SqlComment));
+    // `(` is the token of its own character.
+    first.is_some_and(|token| {
+        matches!(token.token(), Token::Select | Token::With) || token.token == 40
+    })
+}
+
 /// One parse of a statement's text, made once and shared by what needs it:
 /// whether the statement reads ([`Parsed::reads`]), the text the Operation
 /// log records ([`Parsed::without_values`]) and the statement check
@@ -68,37 +102,24 @@ impl Parsed {
 
     /// Whether `sql` (the text this was made of) is a read, which is what the
     /// SDK's `sql` operation asks the host (ADR 0031: the SDK reads no SQL).
-    /// Decided by the FIRST statement only, as the SDK's own reading was:
-    /// when it is a `SELECT` (with or without `WITH`; a `VALUES` or `TABLE`
-    /// list is one to Postgres's parser too) the call is a `query`, whatever
-    /// follows it: the statement check refuses several statements after the
-    /// authorization, on the read path as before. A text that did not parse
-    /// (or is past the bound) is scanned: a `query` when its first token that
-    /// is not a comment is `SELECT`, `WITH` or `(`, so that Postgres says
-    /// what is wrong with it to a reader; anything else, and a text the
-    /// scanner refuses (a NUL, say), is an `execute`.
+    /// A text that parses is a `query` when it is exactly ONE statement and
+    /// that is a `SELECT` (with or without `WITH`; a `VALUES` or `TABLE` list
+    /// is one to Postgres's parser too); several statements are an `execute`,
+    /// as they were when the SDK decided. A text that did not parse (or is
+    /// past [`MAX_PARSED_BYTES`]) is classified by its first token, read from
+    /// its first [`CLASSIFIED_PREFIX_BYTES`] bytes only (see [`prefix_of`]).
     pub fn reads(&self, sql: &str) -> bool {
         use pg_query::NodeEnum;
         if let Some(tree) = self.tree() {
-            return matches!(
-                tree.stmts
-                    .first()
-                    .and_then(|first| first.stmt.as_ref())
-                    .and_then(|node| node.node.as_ref()),
-                Some(NodeEnum::SelectStmt(_))
-            );
+            return match tree.stmts.as_slice() {
+                [only] => matches!(
+                    only.stmt.as_ref().and_then(|node| node.node.as_ref()),
+                    Some(NodeEnum::SelectStmt(_))
+                ),
+                _ => false,
+            };
         }
-        let Ok(scanned) = pg_query::scan(sql) else {
-            return false;
-        };
-        let first = scanned
-            .tokens
-            .iter()
-            .find(|token| !matches!(token.token(), Token::CComment | Token::SqlComment));
-        // `(` is the token of its own character.
-        first.is_some_and(|token| {
-            matches!(token.token(), Token::Select | Token::With) || token.token == 40
-        })
+        reads_by_first_token(prefix_of(sql))
     }
 
     /// `sql` with every constant replaced and its comments removed, or
@@ -221,9 +242,6 @@ mod tests {
             "select 'insert into x' as s",
             "values (1), (2)",
             "table t",
-            // The first statement decides; `check` refuses the second later.
-            "select 1; drop table t",
-            "select 1; select 2",
             // Text that does not parse: the first token decides.
             "select from from where",
             "with garbage ((",
@@ -237,6 +255,12 @@ mod tests {
             "delete from t",
             "with a as (insert into t values (1) returning *) insert into u select * from a",
             "create table t (a int)",
+            // Several statements are an `execute`, as they were when the SDK
+            // decided: with only read Access `select 1; delete from t` is
+            // refused by the grant, not by the check.
+            "select 1; delete from t",
+            "select 1; select 2",
+            "select 1; drop table t",
             "insert garbage ((",
             "selec 1",
             "select\0 1",
@@ -248,9 +272,43 @@ mod tests {
 
     #[test]
     fn an_oversize_text_is_classified_by_its_first_token() {
-        let big = |head: &str| format!("{head} '{}'", "a".repeat(MAX_PARSED_BYTES));
-        assert!(reads(&big("select")));
+        let big = |head: &str| format!("{head} {}", " ".repeat(MAX_PARSED_BYTES));
+        assert!(reads(&big("select 1")));
         assert!(!reads(&big("insert into t values (1) --")));
+        // A literal the cut falls in is a text the scanner cannot read.
+        let open = format!("select '{}'", "a".repeat(MAX_PARSED_BYTES));
+        assert!(!reads(&open));
+    }
+
+    #[test]
+    fn an_unparsed_text_is_scanned_only_as_far_as_its_prefix() {
+        // The scanner is only ever given `prefix_of(sql)`: at most the bound,
+        // cut on a character boundary (here inside a three-byte character).
+        let eight_mib = 8 * 1024 * 1024;
+        let text = format!("select {}", "(".repeat(eight_mib));
+        let seen = prefix_of(&text);
+        assert_eq!(seen.len(), CLASSIFIED_PREFIX_BYTES);
+        let wide = format!(
+            "{}{}",
+            "a".repeat(CLASSIFIED_PREFIX_BYTES - 1),
+            "\u{20ac}".repeat(100)
+        );
+        assert!(wide.len() > CLASSIFIED_PREFIX_BYTES);
+        assert_eq!(prefix_of(&wide).len(), CLASSIFIED_PREFIX_BYTES - 1);
+        assert_eq!(prefix_of("").len(), 0);
+        let started = std::time::Instant::now();
+        let parsed = Parsed::of(&text);
+        let kind = parsed.reads(&text);
+        let taken = started.elapsed();
+        assert!(kind, "select followed by parentheses reads");
+        assert!(
+            taken < std::time::Duration::from_secs(1),
+            "classifying 8 MiB took {taken:?}"
+        );
+        // Over the parse bound there is no tree, and a text that is only a
+        // comment as long as the bound has no first token: an `execute`.
+        let comment = format!("/*{}*/ select 1", "x".repeat(eight_mib));
+        assert!(!reads(&comment));
     }
 
     #[test]

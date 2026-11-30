@@ -23,28 +23,6 @@
 //! (`words_held_elsewhere`); the sites that wait are listed in
 //! `docs/adr/0031-the-sdk-is-one-typescript-program.md`, "What waits".
 
-/// An enum of words: `ALL` in declaration order, and `word` for each.
-macro_rules! words {
-    ($(#[$meta:meta])* $name:ident { $($variant:ident => $word:literal),* $(,)? }) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-        pub enum $name { $(#[serde(rename = $word)] $variant),* }
-
-        impl $name {
-            /// Every word, in the order they are written here (the SDK's
-            /// vocabulary is rendered from these lists).
-            #[cfg(test)]
-            pub const ALL: &'static [Self] = &[$(Self::$variant),*];
-
-            /// The word on the wire.
-            #[must_use]
-            pub const fn word(self) -> &'static str {
-                match self { $(Self::$variant => $word),* }
-            }
-        }
-    };
-}
-
 words! {
     /// Why an operation was refused (blackbox/CONTRACT.md, "Refusal reasons").
     Reason {
@@ -109,13 +87,119 @@ words! {
     }
 }
 
+words! {
+    /// A level of Access, as a refusal says it (`authz::AccessLevel`).
+    AccessWord {
+        Structure => "structure",
+        Read => "read",
+        Write => "write",
+    }
+}
+
+impl From<authz::AccessLevel> for AccessWord {
+    /// Exhaustive: a level added there does not compile until it has a word.
+    fn from(level: authz::AccessLevel) -> Self {
+        match level {
+            authz::AccessLevel::Structure => Self::Structure,
+            authz::AccessLevel::Read => Self::Read,
+            authz::AccessLevel::Write => Self::Write,
+        }
+    }
+}
+
+words! {
+    /// A kind of Resource, as a refusal says it (`resources::ResourceKind`).
+    KindWord {
+        Postgres => "postgres",
+        Storage => "storage",
+    }
+}
+
+impl From<crate::resources::ResourceKind> for KindWord {
+    /// Exhaustive: a kind added there does not compile until it has a word.
+    fn from(kind: crate::resources::ResourceKind) -> Self {
+        match kind {
+            crate::resources::ResourceKind::Postgres => Self::Postgres,
+            crate::resources::ResourceKind::Storage => Self::Storage,
+        }
+    }
+}
+
+words! {
+    /// The rule of "Keys" an `invalid-key` failure names (`storage::key::Rule`).
+    KeyRule {
+        Empty => "empty",
+        TooLong => "too-long",
+        TooDeep => "too-deep",
+        EmptySegment => "empty-segment",
+        SegmentTooLong => "segment-too-long",
+        DotSegment => "dot-segment",
+        Character => "character",
+        NotNfc => "not-nfc",
+        Reserved => "reserved",
+    }
+}
+
+impl From<crate::storage::key::Rule> for KeyRule {
+    /// Exhaustive: a rule added there does not compile until it has a word.
+    fn from(rule: crate::storage::key::Rule) -> Self {
+        use crate::storage::key::Rule;
+        match rule {
+            Rule::Empty => Self::Empty,
+            Rule::TooLong => Self::TooLong,
+            Rule::TooDeep => Self::TooDeep,
+            Rule::EmptySegment => Self::EmptySegment,
+            Rule::SegmentTooLong => Self::SegmentTooLong,
+            Rule::DotSegment => Self::DotSegment,
+            Rule::Character => Self::Character,
+            Rule::NotNfc => Self::NotNfc,
+            Rule::Reserved => Self::Reserved,
+        }
+    }
+}
+
+words! {
+    /// Why something on the way to a Storage key cannot be reached
+    /// (`storage::Unreachable`).
+    UnreachableWord {
+        Link => "link",
+        NotAFile => "not-a-file",
+        OtherFilesystem => "other-filesystem",
+    }
+}
+
+impl From<crate::storage::Unreachable> for UnreachableWord {
+    /// Exhaustive: a reason added there does not compile until it has a word.
+    fn from(why: crate::storage::Unreachable) -> Self {
+        use crate::storage::Unreachable;
+        match why {
+            Unreachable::Link => Self::Link,
+            Unreachable::NotAFile => Self::NotAFile,
+            Unreachable::OtherFilesystem => Self::OtherFilesystem,
+        }
+    }
+}
+
+words! {
+    /// Why a `fetch` could not reach the host.
+    ReachWord {
+        Dns => "dns",
+        Connect => "connect",
+        Tls => "tls",
+        Protocol => "protocol",
+    }
+}
+
 /// Everything below renders `sdk/src/vocabulary.ts` and holds the lists:
 /// tests only.
 #[cfg(test)]
 mod render {
     use tokio_postgres::types::Type;
 
-    use super::{FailureKind, LimitWord, OperationActor, Reason};
+    use super::{
+        AccessWord, FailureKind, KeyRule, KindWord, LimitWord, OperationActor, Reason,
+        UnreachableWord,
+    };
     use crate::check::Reason as StatementReason;
     use crate::own_db::ChangeKind;
 
@@ -381,7 +465,7 @@ mod render {
             "RESOURCE_KINDS",
             "resourceKindOf",
             "The kinds of Resource there are.",
-            &resource_kinds(),
+            &words_of(KindWord::ALL, KindWord::word),
         );
         list(
             &mut out,
@@ -389,7 +473,15 @@ mod render {
             "ACCESS_LEVELS",
             "accessLevelOf",
             "The levels of Access a Grant gives and a Manifest declares.",
-            &access_levels(),
+            &words_of(AccessWord::ALL, AccessWord::word),
+        );
+        list(
+            &mut out,
+            "KeyRule",
+            "KEY_RULES",
+            "keyRuleOf",
+            "The rule of a Storage key an `invalid-key` failure names.",
+            &words_of(KeyRule::ALL, KeyRule::word),
         );
         out.push_str(
             "/** The type numbers (Postgres's `pg_type.oid`) the SDK reads as more than text. */\n",
@@ -457,8 +549,30 @@ mod render {
 
         #[test]
         fn the_hosts_own_enums_say_the_words_of_the_lists() {
-            assert_eq!(resource_kinds(), ["postgres", "storage"]);
-            assert_eq!(access_levels(), ["structure", "read", "write"]);
+            assert_eq!(resource_kinds(), words_of(KindWord::ALL, KindWord::word));
+            assert_eq!(access_levels(), words_of(AccessWord::ALL, AccessWord::word));
+            use crate::storage::key::Rule;
+            for rule in [
+                Rule::Empty,
+                Rule::TooLong,
+                Rule::TooDeep,
+                Rule::EmptySegment,
+                Rule::SegmentTooLong,
+                Rule::DotSegment,
+                Rule::Character,
+                Rule::NotNfc,
+                Rule::Reserved,
+            ] {
+                assert_eq!(KeyRule::from(rule).word(), rule.name());
+            }
+            for why in [
+                crate::storage::Unreachable::Link,
+                crate::storage::Unreachable::NotAFile,
+                crate::storage::Unreachable::OtherFilesystem,
+            ] {
+                assert_eq!(UnreachableWord::from(why).word(), why.name());
+            }
+            assert_eq!(UnreachableWord::ALL.len(), 3);
         }
 
         /// The words of files this work does not own (the boundary's, which the

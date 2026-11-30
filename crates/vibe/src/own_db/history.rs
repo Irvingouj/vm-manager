@@ -46,36 +46,20 @@ use crate::platform_db::{DbError, FromRow, column, quote_identifier, quote_liter
 /// reading the rest.
 const ANSWER_BYTES: i64 = 8 * 1024 * 1024;
 
-/// What a change of the Change history was: the word the platform database
-/// holds in `vm.outbox.kind`, written only by the capture's triggers
-/// (`own_db_schema.sql`). A word outside these fails the read: another one
-/// was written by a newer program.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ChangeKind {
-    Insert,
-    Update,
-    Delete,
-    Structure,
+words! {
+    /// What a change of the Change history was: the word the platform
+    /// database holds in `vm.outbox.kind`, written only by the capture's
+    /// triggers (`own_db_schema.sql`). A word outside these fails the read
+    /// (and is logged): another one was written by a newer program.
+    ChangeKind {
+        Insert => "insert",
+        Update => "update",
+        Delete => "delete",
+        Structure => "structure",
+    }
 }
 
 impl ChangeKind {
-    /// Every kind, for the SDK's vocabulary, which is rendered from them.
-    #[cfg(test)]
-    pub(crate) const ALL: &'static [Self] =
-        &[Self::Insert, Self::Update, Self::Delete, Self::Structure];
-
-    /// The word on the wire and in the database: what serde writes.
-    #[must_use]
-    pub const fn word(self) -> &'static str {
-        match self {
-            Self::Insert => "insert",
-            Self::Update => "update",
-            Self::Delete => "delete",
-            Self::Structure => "structure",
-        }
-    }
-
     /// The kind a word names, read by serde from the word the variant is
     /// renamed to, so that the words are written once.
     fn of(word: &str) -> Result<Self, DbError> {
@@ -333,7 +317,15 @@ impl OwnDatabases {
         let kept = tokio::time::timeout_at(deadline, self.changes(application, read, &which))
             .await
             .map_err(|_| Failure::Limit(Limit::Time))?
-            .map_err(|_| Failure::Unavailable)?
+            .map_err(|_| {
+                // Never the row's data: the table's name, and the column.
+                log::report(&HistoryNotRead {
+                    application,
+                    table: Some(&read.table),
+                    problem: "the changes of the table could not be read from the platform database: an error of the database, or a word in its column `kind` that this program does not know",
+                });
+                Failure::Unavailable
+            })?
             .ok_or(Failure::Limit(Limit::Bytes))?;
         // The rows of the changes, `old` and `new` in turn, as one JSON
         // array: the text the platform database gave, put together once
@@ -371,6 +363,7 @@ impl OwnDatabases {
             // Never a row's values left out: the read fails whole.
             log::report(&HistoryNotRead {
                 application,
+                table: None,
                 problem: "the own database gave back another number of rows than the changes hold",
             });
             Failure::Unavailable
@@ -768,7 +761,13 @@ pub async fn recorded(
 
 log::record_type! {
     /// A change history could not be read whole.
-    HistoryNotRead<'a> = "history-not-read", Warn { application: &'a str, problem: &'a str }
+    HistoryNotRead<'a> = "history-not-read", Warn {
+        application: &'a str,
+        /// The table, when the read of its changes is what failed.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        table: Option<&'a str>,
+        problem: &'a str
+    }
 }
 
 /// What `sdk/wire-samples.json` holds of `history` (test only): one answer

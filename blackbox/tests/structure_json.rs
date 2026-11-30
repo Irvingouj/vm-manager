@@ -93,7 +93,7 @@ const VALUE_AND_MAP: [(&str, usize); 22] = [
     ("crates/vibe/src/gateway/args.rs", 8),
     ("crates/vibe/src/gateway/fetch.rs", 2),
     ("crates/vibe/src/gateway/mod.rs", 6),
-    ("crates/vibe/src/gateway/wire.rs", 9),
+    ("crates/vibe/src/gateway/wire.rs", 11),
     ("crates/vibe/src/oidc/connection.rs", 2),
     ("crates/vibe/src/oidc/provider.rs", 11),
     ("crates/vibe/src/oidc/sessions.rs", 2),
@@ -546,4 +546,278 @@ fn comments_and_test_modules_are_cut_and_what_follows_is_kept() {
     );
     // A test module with no body is not a module to cut.
     assert!(code_of("#[cfg(test)]\nmod x;\nfn z() {}").contains("fn z() {}"));
+}
+
+// ----------------------------------------------------------------- the gateway
+
+// What the gateway reads of Application code and writes to it is typed
+// (docs/adr/0031, 0029). These tests hold the ways round the types.
+
+/// The files of the gateway, without their test modules.
+fn gateway() -> Vec<(String, String)> {
+    sources()
+        .into_iter()
+        .filter(|(path, _)| path.starts_with("crates/vibe/src/gateway/"))
+        .collect()
+}
+
+/// The structs with named members that derive `Deserialize` and do not say
+/// `deny_unknown_fields`: a member the contract does not take must be refused
+/// whatever reads it.
+fn lax_readers(code: &str) -> Vec<String> {
+    let mut attributes = String::new();
+    let mut lax = Vec::new();
+    for line in code.lines() {
+        let line = line.trim();
+        if line.starts_with("#[") {
+            attributes.push_str(line);
+            continue;
+        }
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        let declared = line.strip_prefix("pub ").unwrap_or(line);
+        let declared = declared
+            .strip_prefix("pub(crate) ")
+            .or_else(|| declared.strip_prefix("pub(super) "))
+            .unwrap_or(declared);
+        if let Some(rest) = declared.strip_prefix("struct ")
+            && attributes.contains("Deserialize")
+            && !attributes.contains("deny_unknown_fields")
+            && (line.ends_with('{') || line.ends_with("{}"))
+        {
+            let name: String = rest.chars().take_while(|c| is_word(*c)).collect();
+            lax.push(name);
+        }
+        attributes.clear();
+    }
+    lax
+}
+
+#[test]
+fn every_struct_the_gateway_reads_refuses_a_member_it_does_not_take() {
+    let mut lax = Vec::new();
+    for (path, code) in gateway() {
+        for name in lax_readers(&code) {
+            lax.push(format!("{path}: struct {name}"));
+        }
+    }
+    assert!(
+        lax.is_empty(),
+        "\n{}\n\nA struct the gateway reads from Application code says `#[serde(deny_unknown_fields)]` \
+         (blackbox/CONTRACT.md: an argument member an operation does not take is `malformed`).\n",
+        lax.join("\n")
+    );
+}
+
+/// `::deserialize(` by file in the gateway: each reads one member's value
+/// inside a member reader (`deserialize_with`), or a whole through
+/// `ObjectOnly` (the one `read`, and a history's `key`). Counted so that a
+/// struct read on its own, without `ObjectOnly`, is a new line here.
+const GATEWAY_DESERIALIZE: [(&str, usize); 1] = [("crates/vibe/src/gateway/args.rs", 16)];
+
+/// A reader of a whole struct that is not `ObjectOnly`: `from_value`,
+/// `from_str`, `from_slice`, `from_reader`.
+fn gateway_whole_readers(code: &str) -> usize {
+    ["from_value(", "from_str(", "from_slice(", "from_reader("]
+        .iter()
+        .map(|reader| occurrences(code, reader))
+        .sum()
+}
+
+#[test]
+fn the_gateway_reads_an_argument_object_only_through_the_one_reader() {
+    let allowed: BTreeMap<&str, usize> = GATEWAY_DESERIALIZE.iter().copied().collect();
+    let mut problems = Vec::new();
+    for (path, code) in gateway() {
+        let has = occurrences(&code, "::deserialize(");
+        let may = allowed.get(path.as_str()).copied().unwrap_or(0);
+        if has != may {
+            problems.push(format!(
+                "{path}: {has} of `::deserialize(`, the table says {may}"
+            ));
+        }
+        let whole = gateway_whole_readers(&code);
+        if whole > 0 {
+            problems.push(format!(
+                "{path}: {whole} reader of a whole value (`from_value`, `from_str`, `from_slice`)"
+            ));
+        }
+    }
+    let args = gateway()
+        .into_iter()
+        .find(|(path, _)| path.ends_with("gateway/args.rs"))
+        .map(|(_, code)| code)
+        .unwrap_or_default();
+    // The one `read` takes an object only; a derived reader takes a sequence.
+    if !args.contains("ObjectOnly::<T>::deserialize(args)") {
+        problems.push(
+            "gateway/args.rs: `read` is no longer `ObjectOnly::<T>::deserialize(args)`".into(),
+        );
+    }
+    assert!(
+        problems.is_empty(),
+        "\n{}\n\nRead a struct of Application code's arguments through `args::read` (which takes an \
+         object only: a derived struct reader would also take a list, in the order of its members), \
+         a nested one through `ObjectOnly` as well.\n",
+        problems.join("\n")
+    );
+}
+
+/// Whether `code` writes an answer through the sealed trait only: `Said::ok`
+/// takes an `Answer`, which only `wire.rs` can implement.
+fn answer_is_sealed(wire: &str) -> bool {
+    wire.contains("pub fn ok<T: Answer>(")
+        && wire.contains("pub trait Answer: Serialize + sealed::Sealed")
+        && wire.contains("mod sealed {\n    pub trait Sealed {}")
+}
+
+#[test]
+fn an_answer_is_written_by_a_type_of_wire_rs_only() {
+    let files = gateway();
+    let wire = files
+        .iter()
+        .find(|(path, _)| path.ends_with("gateway/wire.rs"))
+        .map(|(_, code)| code.as_str())
+        .unwrap_or_default();
+    assert!(
+        answer_is_sealed(wire),
+        "`Said::ok` must take `T: Answer`, a sealed trait whose implementors are the types of \
+         gateway/wire.rs (declared by `answers!`, each with its samples): no map, tuple or list \
+         built on the spot is an answer"
+    );
+    let mut problems = Vec::new();
+    let (mut rows, mut changes) = (0, 0);
+    for (path, code) in &files {
+        if !path.ends_with("gateway/wire.rs") {
+            if occurrences(code, "ok_built") > 0 {
+                problems.push(format!("{path}: `ok_built` is wire.rs's, private"));
+            }
+            if occurrences(code, "impl Answer for") + occurrences(code, "sealed::Sealed") > 0 {
+                problems.push(format!("{path}: an `Answer` is made in wire.rs only"));
+            }
+        }
+        rows += occurrences(code, "Said::rows(");
+        changes += occurrences(code, "Said::changes(");
+    }
+    // The rows of a result (`executor::wire`) and a history's answer
+    // (`own_db`) arrive as the values those modules write: one caller each.
+    if rows != 1 || changes != 1 {
+        problems.push(format!(
+            "`Said::rows(` has {rows} caller(s) and `Said::changes(` {changes}: one each"
+        ));
+    }
+    assert!(problems.is_empty(), "\n{}\n", problems.join("\n"));
+}
+
+/// The methods that take a `Value` apart, which no gateway file may use on
+/// one (its text types have an `as_str`; counted below).
+const VALUE_METHODS: [&str; 8] = [
+    ".as_u64()",
+    ".as_i64()",
+    ".as_f64()",
+    ".as_bool()",
+    ".is_null()",
+    ".as_object(",
+    ".as_array(",
+    ".as_number(",
+];
+
+/// `.as_str()` by file in the gateway, none on a `Value`: `String`,
+/// `HeaderName`, a target's text and `NotPlaced`'s own `as_str`. `args.rs`
+/// and `wire.rs`, which hold the `Value`s, have none.
+const GATEWAY_AS_STR: [(&str, usize); 3] = [
+    ("crates/vibe/src/gateway/fetch.rs", 10),
+    ("crates/vibe/src/gateway/mod.rs", 2),
+    ("crates/vibe/src/gateway/storage.rs", 2),
+];
+
+/// `.get(` by file in the gateway, literal or not: a `HashMap`, a `OnceCell`,
+/// a `HeaderMap`; none of the files that hold a `Value`.
+const GATEWAY_GET: [(&str, usize); 3] = [
+    ("crates/vibe/src/gateway/fetch.rs", 7),
+    ("crates/vibe/src/gateway/mod.rs", 2),
+    ("crates/vibe/src/gateway/storage.rs", 5),
+];
+
+/// A `Value` indexed by a name or a variable: `x[name]`, `x["a"]`.
+fn indexed_by_name(code: &str) -> usize {
+    let bytes: Vec<char> = code.chars().collect();
+    let mut found = 0;
+    for (i, c) in bytes.iter().enumerate() {
+        if *c == '[' && i > 0 && (is_word(bytes[i - 1]) || bytes[i - 1] == ')') {
+            let inside: String = bytes[i + 1..]
+                .iter()
+                .take_while(|c| **c != ']' && **c != '\n')
+                .collect();
+            let inside = inside.trim();
+            if inside.starts_with('"')
+                || (!inside.is_empty() && inside.chars().all(|c| c.is_lowercase() || c == '_'))
+            {
+                found += 1;
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn no_gateway_file_takes_a_value_apart() {
+    let as_str: BTreeMap<&str, usize> = GATEWAY_AS_STR.iter().copied().collect();
+    let get: BTreeMap<&str, usize> = GATEWAY_GET.iter().copied().collect();
+    let mut problems = Vec::new();
+    for (path, code) in gateway() {
+        for method in VALUE_METHODS {
+            let has = occurrences(&code, method);
+            if has > 0 {
+                problems.push(format!("{path}: {has} of `{method}`"));
+            }
+        }
+        for (what, table, needle) in [
+            ("`.as_str()`", &as_str, ".as_str()"),
+            ("`.get(`", &get, ".get("),
+        ] {
+            let has = occurrences(&code, needle);
+            let may = table.get(path.as_str()).copied().unwrap_or(0);
+            if has != may {
+                problems.push(format!("{path}: {has} of {what}, the table says {may}"));
+            }
+        }
+        let indexed = indexed_by_name(&code);
+        if indexed > 0 {
+            problems.push(format!(
+                "{path}: {indexed} of a member indexed by a name or a variable"
+            ));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "\n{}\n\nA gateway file reads Application code's arguments through the types of args.rs and \
+         writes its answers through the types of wire.rs; none takes a `Value` apart.\n",
+        problems.join("\n")
+    );
+}
+
+#[test]
+fn the_gateway_counters_count_what_they_should() {
+    let strict = "#[derive(Deserialize)]\n#[serde(deny_unknown_fields)]\nstruct A { x: u8 }\n";
+    assert!(lax_readers(strict).is_empty());
+    let lax = "/// doc\n#[derive(Deserialize)]\nstruct B<'a> {\n    x: &'a str,\n}\n#[derive(Serialize)]\nstruct C {}\n";
+    assert_eq!(lax_readers(lax), vec!["B".to_owned()]);
+    assert!(lax_readers("#[derive(Deserialize)]\nenum E { A }\nstruct Tuple(u8);").is_empty());
+    assert_eq!(
+        gateway_whole_readers("serde_json::from_value(v); from_str(t); x.from_slice(b)"),
+        3
+    );
+    assert_eq!(gateway_whole_readers("ObjectOnly::<T>::deserialize(d)"), 0);
+    assert!(answer_is_sealed(
+        "pub trait Answer: Serialize + sealed::Sealed {}\nmod sealed {\n    pub trait Sealed {}\n}\npub fn ok<T: Answer>(b: &T) {}"
+    ));
+    assert!(!answer_is_sealed("pub fn ok<T: Serialize>(body: &T) {}"));
+    assert_eq!(
+        indexed_by_name(
+            "let a = x[\"k\"]; let b = v[name]; let c = w[0]; let d = [1, 2]; f()[key]"
+        ),
+        3
+    );
 }

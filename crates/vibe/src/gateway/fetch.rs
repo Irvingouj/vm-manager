@@ -249,7 +249,7 @@ impl PlatformGateway {
                 return FetchDecision {
                     decision: Decision::answered(
                         Some(MALFORMED),
-                        Failed::malformed(problem.to_string()).into(),
+                        Failed::malformed(problem.words()).into(),
                     ),
                     host: None,
                 };

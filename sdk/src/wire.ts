@@ -23,6 +23,7 @@ import {
   ChangeKindWords,
   type ChangeActor,
   failureKindOf,
+  keyRuleOf,
   limitWordOf,
   refusalReasonOf,
   resourceKindOf,
@@ -440,7 +441,9 @@ function failureDetailOf(kind: NonNullable<ReturnType<typeof failureKindOf>>, er
       return { ...common, kind, reason };
     }
     case "invalid-key":
-      return { ...common, kind, rule: text(error.rule, "the failure member rule") };
+      const rule = keyRuleOf(error.rule);
+      if (rule === undefined) throw unreadable("an invalid-key failure has a rule that is not one of the host's words");
+      return { ...common, kind, rule };
     default:
       return { ...common, kind };
   }

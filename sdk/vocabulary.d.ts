@@ -143,6 +143,23 @@ export declare const AccessLevelWords: {
 };
 /** The member of `ACCESS_LEVELS` that `word` is, or undefined. */
 export declare function accessLevelOf(word: unknown): AccessLevel | undefined;
+/** The rule of a Storage key an `invalid-key` failure names. */
+export declare const KEY_RULES: readonly ["empty", "too-long", "too-deep", "empty-segment", "segment-too-long", "dot-segment", "character", "not-nfc", "reserved"];
+export type KeyRule = (typeof KEY_RULES)[number];
+/** Each member of `KEY_RULES` by name. */
+export declare const KeyRuleWords: {
+    readonly empty: "empty";
+    readonly tooLong: "too-long";
+    readonly tooDeep: "too-deep";
+    readonly emptySegment: "empty-segment";
+    readonly segmentTooLong: "segment-too-long";
+    readonly dotSegment: "dot-segment";
+    readonly character: "character";
+    readonly notNfc: "not-nfc";
+    readonly reserved: "reserved";
+};
+/** The member of `KEY_RULES` that `word` is, or undefined. */
+export declare function keyRuleOf(word: unknown): KeyRule | undefined;
 /** The type numbers (Postgres's `pg_type.oid`) the SDK reads as more than text. */
 export declare const TYPE_BOOL = 16;
 export declare const TYPE_INT2 = 21;

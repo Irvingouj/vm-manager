@@ -74,6 +74,9 @@
 //! - [`platform`]: the parts above put together, for `vibe serve` and for
 //!   the local run alike.
 
+#[macro_use]
+mod words;
+
 pub mod answer;
 pub mod api;
 pub mod app_logs;
