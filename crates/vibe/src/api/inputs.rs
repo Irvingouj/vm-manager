@@ -17,6 +17,7 @@ use serde::de::value::MapDeserializer;
 
 use super::error::ApiError;
 use super::extract::Emptied;
+use crate::version_number::VersionNumber;
 
 /// The query, read as `T`: split on `&` and `=`, each key and each value
 /// percent-decoded strictly by [`crate::percent`], then read by serde's own
@@ -205,16 +206,21 @@ impl PathName for ResourcePath {
     }
 }
 
-/// A Version's number, `{number}`: digits, no sign, no leading zero, above 0.
-pub(crate) struct VersionNumber(pub(crate) u64);
+/// A Version's number in a path, `{number}`: digits, no sign, no leading
+/// zero, above 0.
+pub(crate) struct VersionPath(pub(crate) VersionNumber);
 
-impl PathName for VersionNumber {
+impl PathName for VersionPath {
     const CAPTURE: &'static str = "number";
 
     fn read(text: &str) -> Option<Self> {
         let canonical =
             !text.is_empty() && !text.starts_with('0') && text.bytes().all(|b| b.is_ascii_digit());
-        canonical.then(|| text.parse().ok()).flatten().map(Self)
+        canonical
+            .then(|| text.parse().ok())
+            .flatten()
+            .and_then(|number| VersionNumber::new(number).ok())
+            .map(Self)
     }
 
     fn missing() -> ApiError {

@@ -169,7 +169,7 @@ export function storageHandle(name: string, as: OperationActor, run: Run): Stora
       // promise with the stream already locked.
       const write = (given: unknown) => {
         const args = target({ key, body: given });
-        if (contentType !== undefined) args.content_type = contentType;
+        if (contentType !== undefined) args["content_type"] = contentType;
         return run("storage.put", args).then((answered) => infoOf(infoAnswer(answered)));
       };
       if (typeof Blob === "function" && body instanceof Blob) {

@@ -12,6 +12,7 @@ use super::{
     GrantChange, GrantWritten, MAX_GRANTS, READ_BACK_WAIT, Resources, StoredLevel, WRITE_ROW_WAIT,
     WRITE_TURN_WAIT, WrittenGrant,
 };
+use super::{Group, ResourceName};
 
 /// A row of one column `revision` (the next of `grant_revisions`).
 struct Revision(i64);
@@ -43,11 +44,11 @@ impl Resources {
     /// calls [`Resources::set_grant`].
     pub async fn grant(
         &self,
-        resource: &str,
-        group: &str,
+        resource: &ResourceName,
+        group: &Group,
         level: AccessLevel,
     ) -> Result<GrantWritten, DbError> {
-        let Some(found) = self.get(resource) else {
+        let Some(found) = self.get(resource.as_str()) else {
             return Ok(GrantWritten::NoSuchResource);
         };
         let Some(_turn) = found.writing(WRITE_TURN_WAIT).await else {
@@ -63,7 +64,7 @@ impl Resources {
                 ReadBack::Unknown => return Ok(GrantWritten::Unknown),
             }
         }
-        self.set_grant(&found, group, level, None).await
+        self.set_grant(&found, group.as_str(), level, None).await
     }
 
     /// Sets `group`'s Grant on `resource` to `level` as `by`, in the

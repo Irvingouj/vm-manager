@@ -28,3 +28,20 @@ export type ManifestRead = {
  * prints) or `{ error }` (`{ reason, message, file, line, column }`).
  */
 export declare function readManifest(project: string): ManifestRead;
+/** What the platform's API would say of an Application's name: taken, not a name, or one of its own. */
+export type NameVerdict = {
+    readonly verdict: "valid";
+} | {
+    readonly verdict: "invalid";
+    readonly why: string;
+} | {
+    readonly verdict: "reserved";
+    readonly why: string;
+};
+/**
+ * Whether the platform's API would take `name` as an Application's name
+ * (`registry::check_name`, which decides): the same verdict for the same
+ * name, held by `wire-samples.json`'s `names`, which the host's own check
+ * makes and `sdk/check.js` reads.
+ */
+export declare function checkName(name: string): NameVerdict;

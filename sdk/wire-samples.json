@@ -505,6 +505,228 @@
       }
     }
   ],
+  "names": [
+    {
+      "name": "incident-board",
+      "verdict": "valid"
+    },
+    {
+      "name": "a",
+      "verdict": "valid"
+    },
+    {
+      "name": "a1",
+      "verdict": "valid"
+    },
+    {
+      "name": "0a",
+      "verdict": "valid"
+    },
+    {
+      "name": "9",
+      "verdict": "valid"
+    },
+    {
+      "name": "a-b",
+      "verdict": "valid"
+    },
+    {
+      "name": "a--b",
+      "verdict": "valid"
+    },
+    {
+      "name": "",
+      "verdict": "invalid"
+    },
+    {
+      "name": "-",
+      "verdict": "invalid"
+    },
+    {
+      "name": "-a",
+      "verdict": "invalid"
+    },
+    {
+      "name": "a-",
+      "verdict": "invalid"
+    },
+    {
+      "name": "A",
+      "verdict": "invalid"
+    },
+    {
+      "name": "Ab",
+      "verdict": "invalid"
+    },
+    {
+      "name": "a_b",
+      "verdict": "invalid"
+    },
+    {
+      "name": "a b",
+      "verdict": "invalid"
+    },
+    {
+      "name": "a.b",
+      "verdict": "invalid"
+    },
+    {
+      "name": "a/b",
+      "verdict": "invalid"
+    },
+    {
+      "name": "a\n",
+      "verdict": "invalid"
+    },
+    {
+      "name": "\na",
+      "verdict": "invalid"
+    },
+    {
+      "name": "xn--abc",
+      "verdict": "invalid"
+    },
+    {
+      "name": "xn--",
+      "verdict": "invalid"
+    },
+    {
+      "name": "xn-a",
+      "verdict": "valid"
+    },
+    {
+      "name": "xn-",
+      "verdict": "invalid"
+    },
+    {
+      "name": "axn--",
+      "verdict": "invalid"
+    },
+    {
+      "name": "ä",
+      "verdict": "invalid"
+    },
+    {
+      "name": "名",
+      "verdict": "invalid"
+    },
+    {
+      "name": "a\u0000b",
+      "verdict": "invalid"
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verdict": "valid"
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verdict": "valid"
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verdict": "invalid"
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verdict": "invalid"
+    },
+    {
+      "name": "api",
+      "verdict": "reserved"
+    },
+    {
+      "name": "auth",
+      "verdict": "reserved"
+    },
+    {
+      "name": "dashboard",
+      "verdict": "reserved"
+    },
+    {
+      "name": "git",
+      "verdict": "reserved"
+    },
+    {
+      "name": "admin",
+      "verdict": "reserved"
+    },
+    {
+      "name": "www",
+      "verdict": "reserved"
+    },
+    {
+      "name": "apis",
+      "verdict": "valid"
+    },
+    {
+      "name": "-api",
+      "verdict": "invalid"
+    },
+    {
+      "name": "API",
+      "verdict": "invalid"
+    },
+    {
+      "name": "auths",
+      "verdict": "valid"
+    },
+    {
+      "name": "-auth",
+      "verdict": "invalid"
+    },
+    {
+      "name": "AUTH",
+      "verdict": "invalid"
+    },
+    {
+      "name": "dashboards",
+      "verdict": "valid"
+    },
+    {
+      "name": "-dashboard",
+      "verdict": "invalid"
+    },
+    {
+      "name": "DASHBOARD",
+      "verdict": "invalid"
+    },
+    {
+      "name": "gits",
+      "verdict": "valid"
+    },
+    {
+      "name": "-git",
+      "verdict": "invalid"
+    },
+    {
+      "name": "GIT",
+      "verdict": "invalid"
+    },
+    {
+      "name": "admins",
+      "verdict": "valid"
+    },
+    {
+      "name": "-admin",
+      "verdict": "invalid"
+    },
+    {
+      "name": "ADMIN",
+      "verdict": "invalid"
+    },
+    {
+      "name": "wwws",
+      "verdict": "valid"
+    },
+    {
+      "name": "-www",
+      "verdict": "invalid"
+    },
+    {
+      "name": "WWW",
+      "verdict": "invalid"
+    }
+  ],
   "refusals": [
     {
       "fix": "the platform does not call addresses inside the company's network or the machine itself, whatever the list says: only a host whose address is on the public Internet can be called",
@@ -701,6 +923,193 @@
       "refusal": {
         "reason": "unknown-operation"
       }
+    }
+  ],
+  "requests": [
+    {
+      "args": {
+        "as": "user",
+        "params": [
+          "1"
+        ],
+        "resource": "devops",
+        "sql": "select $1",
+        "values": "text"
+      },
+      "operation": "sql"
+    },
+    {
+      "args": {
+        "as": "application",
+        "own": true,
+        "params": [
+          "1"
+        ],
+        "sql": "select $1",
+        "values": "text"
+      },
+      "operation": "sql"
+    },
+    {
+      "args": {
+        "params": [
+          "1"
+        ],
+        "sql": "select $1",
+        "tx": "tx-1",
+        "values": "text"
+      },
+      "operation": "sql"
+    },
+    {
+      "args": {
+        "access": "write",
+        "as": "user",
+        "resource": "devops"
+      },
+      "operation": "tx.begin"
+    },
+    {
+      "args": {
+        "access": "write",
+        "as": "user",
+        "isolation": "serializable",
+        "resource": "devops"
+      },
+      "operation": "tx.begin"
+    },
+    {
+      "args": {
+        "access": "read",
+        "as": "application",
+        "own": true
+      },
+      "operation": "tx.begin"
+    },
+    {
+      "args": {
+        "tx": "tx-1"
+      },
+      "operation": "tx.commit"
+    },
+    {
+      "args": {
+        "tx": "tx-1"
+      },
+      "operation": "tx.rollback"
+    },
+    {
+      "args": {
+        "as": "user",
+        "limit": 100,
+        "own": true,
+        "schema": "public",
+        "table": "tasks",
+        "values": "text"
+      },
+      "operation": "history"
+    },
+    {
+      "args": {
+        "as": "user",
+        "key": {
+          "id": "1"
+        },
+        "limit": 100,
+        "own": true,
+        "schema": "public",
+        "table": "tasks",
+        "values": "text"
+      },
+      "operation": "history"
+    },
+    {
+      "args": {
+        "as": "user",
+        "before": "5",
+        "limit": 100,
+        "own": true,
+        "schema": "public",
+        "table": "tasks",
+        "values": "text"
+      },
+      "operation": "history"
+    },
+    {
+      "args": {
+        "as": "user",
+        "before": "5",
+        "key": {
+          "id": "1"
+        },
+        "limit": 100,
+        "own": true,
+        "schema": "public",
+        "table": "tasks",
+        "values": "text"
+      },
+      "operation": "history"
+    },
+    {
+      "args": {
+        "as": "user",
+        "key": "reports/q3.pdf",
+        "resource": "marketing"
+      },
+      "operation": "storage.head"
+    },
+    {
+      "args": {
+        "as": "user",
+        "key": "reports/q3.pdf",
+        "resource": "marketing"
+      },
+      "operation": "storage.get"
+    },
+    {
+      "args": {
+        "as": "user",
+        "key": "reports/q3.pdf",
+        "resource": "marketing"
+      },
+      "operation": "storage.delete"
+    },
+    {
+      "args": {
+        "as": "user",
+        "body": "text",
+        "key": "reports/q3.pdf",
+        "resource": "marketing"
+      },
+      "operation": "storage.put"
+    },
+    {
+      "args": {
+        "as": "user",
+        "body": "text",
+        "content_type": "text/plain",
+        "key": "reports/q3.pdf",
+        "resource": "marketing"
+      },
+      "operation": "storage.put"
+    },
+    {
+      "args": {
+        "as": "user",
+        "resource": "marketing"
+      },
+      "operation": "storage.list"
+    },
+    {
+      "args": {
+        "as": "user",
+        "cursor": "AHJlcG9ydHMvcTMucGRm.bBudzWX2qlDoZdWDcPFQ9jO3gEBtKrwM9afwlARyYVI",
+        "delimiter": "/",
+        "limit": 10,
+        "prefix": "reports/",
+        "resource": "marketing"
+      },
+      "operation": "storage.list"
     }
   ],
   "tables": [

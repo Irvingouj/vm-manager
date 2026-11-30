@@ -102,18 +102,6 @@ use wire::{Amendable, Report};
 use crate::registry::is_dns_label;
 use crate::sign_in::MAX_STAND_IN_VALUE_BYTES;
 
-/// One of the user's own folders: what the XDG variable `variable` names
-/// when that is absolute, else `under_home` below `$HOME` when that is
-/// absolute; none when neither is.
-pub(crate) fn user_folder(variable: &str, under_home: &str) -> Option<PathBuf> {
-    let absolute = |name: &str| {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    absolute(variable).or_else(|| absolute("HOME").map(|home| home.join(under_home)))
-}
-
 /// What `vibe --help` says about exit codes.
 pub const EXIT_CODES: &str = "\
 Exit codes:
@@ -301,6 +289,12 @@ struct Ending {
 }
 
 impl Ending {
+    /// Whether the installation refused for `reason` (a word a newer
+    /// installation writes is none of them).
+    fn refused_for(&self, reason: crate::answer::RefusalReason) -> bool {
+        crate::answer::RefusalReason::of(&self.reason) == Some(reason)
+    }
+
     fn new(code: impl Into<Exit>, reason: &str, message: String) -> Self {
         Self {
             code: code.into().number(),
@@ -858,7 +852,7 @@ fn sign_in_again(kept: &Kept) -> String {
 fn not_signed_in() -> Ending {
     Ending::new(
         Exit::NotSignedIn,
-        "not-signed-in",
+        crate::answer::RefusalReason::NotSignedIn.word(),
         "not signed in: run `vibe sign-in --domain <domain>` (it opens the browser, or shows an address to open; --port <n> for HTTPS on another port than 443, --connect <ip:port> for an installation on this machine over plain HTTP), then run this command again".into(),
     )
 }

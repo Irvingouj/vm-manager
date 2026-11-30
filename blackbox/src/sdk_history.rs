@@ -10,7 +10,7 @@
 //!   the key and the options given as JSON ([`HistoryCall`]), and the changes
 //!   it answered ([`changes_of`]);
 //! - what one change must say ([`Want`], [`assert_change`]), with values
-//!   compared as the fixture described them (`describe.ts`);
+//!   compared as the fixture described them (`fixtures/sdk/_helpers/index.ts`);
 //! - the one Operation log entry a call must have
 //!   ([`assert_one_history_entry`]), and nothing sent when a call is refused
 //!   by the SDK itself ([`assert_nothing_sent`]);
@@ -213,7 +213,7 @@ fn described_string(value: &Value) -> Option<&str> {
         .flatten()
 }
 
-/// What a change must say. `old` and `new` are descriptions (`describe.ts`),
+/// What a change must say. `old` and `new` are descriptions (`fixtures/sdk/_helpers/index.ts`),
 /// or [`crate::sdk::d::null`].
 #[derive(Clone, Debug)]
 pub struct Want<'a> {

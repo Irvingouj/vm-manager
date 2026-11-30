@@ -179,7 +179,7 @@ impl Lists {
     /// everyone.
     fn open_to(&self, user: &User) -> bool {
         self.everyone
-            || self.users.contains(&user.id)
+            || self.users.iter().any(|id| id == user.id.as_str())
             || user.groups.iter().any(|g| self.groups.contains(g))
     }
 }
@@ -374,7 +374,7 @@ impl Named {
     /// Whether it names `user` (them, one of their Groups, or everyone).
     pub fn names(&self, user: &User) -> bool {
         match self {
-            Self::User(id) => *id == user.id,
+            Self::User(id) => id == user.id.as_str(),
             Self::Group(group) => user.is_in(group),
             Self::Everyone => true,
         }
@@ -555,7 +555,7 @@ pub struct NewVersion {
     pub migrations: Vec<Migration>,
     /// The fingerprint of each shared structure it was built against, by
     /// Resource (each one it declares, as the API checked).
-    pub structures: BTreeMap<String, String>,
+    pub structures: BTreeMap<String, crate::structure::Fingerprint>,
 }
 
 /// The Resources a Version declares it uses, and how. Read by the API,

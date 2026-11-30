@@ -70,8 +70,7 @@ const JSON_MACRO: [(&str, usize); 4] = [
 /// Named exceptions outside the folders another effort owns, each a value of
 /// no fixed shape or an interface an excluded file still uses:
 /// `check.rs` (the SQL parser's whole node tree, walked by node kind),
-/// `outbound/request.rs` (the arguments the engine hands over, read member by
-/// member in the words the SDK's refusals use), `structure/catalogs.rs` and
+/// `structure/catalogs.rs` and
 /// `executor/{mod,wire}.rs` (a query's rows, whose cells have the column's
 /// type), `own_db/history.rs` (the key and answer the gateway passes on),
 /// `registry/admin.rs` (read by the Admin API), `tool/client.rs` and
@@ -81,7 +80,10 @@ const JSON_MACRO: [(&str, usize); 4] = [
 /// unknown members and their order are written back), and the gateway's
 /// `args.rs` (the arguments the engine's boundary hands over, `Args`, and the
 /// history key's map), `wire.rs` (the answer the boundary takes, `Said`),
-/// `mod.rs` and `fetch.rs` (the `Gateway` trait's own signatures).
+/// `mod.rs` and `fetch.rs` (the `Gateway` trait's own signatures), and
+/// `outbound/request.rs` (the one `serde_json::Value` of a `fetch`'s
+/// arguments, which the engine's boundary hands over: `read`'s parameter,
+/// read as the types of that file).
 const VALUE_AND_MAP: [(&str, usize); 22] = [
     ("crates/vibe/src/api/admin.rs", 2),
     ("crates/vibe/src/api/error.rs", 1),
@@ -89,7 +91,7 @@ const VALUE_AND_MAP: [(&str, usize); 22] = [
     ("crates/vibe/src/check.rs", 11),
     ("crates/vibe/src/dashboard/admin.rs", 8),
     ("crates/vibe/src/executor/mod.rs", 7),
-    ("crates/vibe/src/executor/wire.rs", 11),
+    ("crates/vibe/src/executor/wire.rs", 10),
     ("crates/vibe/src/gateway/args.rs", 8),
     ("crates/vibe/src/gateway/fetch.rs", 2),
     ("crates/vibe/src/gateway/mod.rs", 6),
@@ -98,7 +100,7 @@ const VALUE_AND_MAP: [(&str, usize); 22] = [
     ("crates/vibe/src/oidc/provider.rs", 11),
     ("crates/vibe/src/oidc/sessions.rs", 2),
     ("crates/vibe/src/oidc/token.rs", 33),
-    ("crates/vibe/src/outbound/request.rs", 20),
+    ("crates/vibe/src/outbound/request.rs", 1),
     ("crates/vibe/src/own_db/history.rs", 9),
     ("crates/vibe/src/registry/admin.rs", 2),
     ("crates/vibe/src/structure/catalogs.rs", 7),
@@ -108,11 +110,10 @@ const VALUE_AND_MAP: [(&str, usize); 22] = [
 ];
 
 /// `.get("` by file, in files that mention `serde_json`.
-const GET_BY_NAME: [(&str, usize); 5] = [
+const GET_BY_NAME: [(&str, usize); 4] = [
     ("crates/vibe/src/check.rs", 9),
     ("crates/vibe/src/oidc/provider.rs", 5),
     ("crates/vibe/src/oidc/token.rs", 16),
-    ("crates/vibe/src/outbound/request.rs", 9),
     ("crates/vibe/src/tool/test_users.rs", 13),
 ];
 
@@ -121,10 +122,9 @@ const POINTER: [(&str, usize); 0] = [];
 
 /// `.as_object(` and `.as_array(` by file, in files that mention
 /// `serde_json` or `Value`.
-const AS_OBJECT_OR_ARRAY: [(&str, usize); 4] = [
+const AS_OBJECT_OR_ARRAY: [(&str, usize); 3] = [
     ("crates/vibe/src/check.rs", 1),
     ("crates/vibe/src/oidc/token.rs", 2),
-    ("crates/vibe/src/outbound/request.rs", 1),
     ("crates/vibe/src/structure/catalogs.rs", 2),
 ];
 
@@ -561,6 +561,20 @@ fn gateway() -> Vec<(String, String)> {
         .collect()
 }
 
+/// The files that read what Application code passes as the arguments of an
+/// operation: the gateway's, and the one of `fetch`'s (`outbound/request.rs`,
+/// which the module map gives the outbound request: the type lives where its
+/// owner is, and reads as `gateway/args.rs` does).
+fn application_readers() -> Vec<(String, String)> {
+    sources()
+        .into_iter()
+        .filter(|(path, _)| {
+            path.starts_with("crates/vibe/src/gateway/")
+                || path == "crates/vibe/src/outbound/request.rs"
+        })
+        .collect()
+}
+
 /// The structs with named members that derive `Deserialize` and do not say
 /// `deny_unknown_fields`: a member the contract does not take must be refused
 /// whatever reads it.
@@ -597,14 +611,14 @@ fn lax_readers(code: &str) -> Vec<String> {
 #[test]
 fn every_struct_the_gateway_reads_refuses_a_member_it_does_not_take() {
     let mut lax = Vec::new();
-    for (path, code) in gateway() {
+    for (path, code) in application_readers() {
         for name in lax_readers(&code) {
             lax.push(format!("{path}: struct {name}"));
         }
     }
     assert!(
         lax.is_empty(),
-        "\n{}\n\nA struct the gateway reads from Application code says `#[serde(deny_unknown_fields)]` \
+        "\n{}\n\nA struct the gateway (or `outbound/request.rs`) reads from Application code says `#[serde(deny_unknown_fields)]` \
          (blackbox/CONTRACT.md: an argument member an operation does not take is `malformed`).\n",
         lax.join("\n")
     );
@@ -614,7 +628,15 @@ fn every_struct_the_gateway_reads_refuses_a_member_it_does_not_take() {
 /// inside a member reader (`deserialize_with`), or a whole through
 /// `ObjectOnly` (the one `read`, and a history's `key`). Counted so that a
 /// struct read on its own, without `ObjectOnly`, is a new line here.
-const GATEWAY_DESERIALIZE: [(&str, usize); 1] = [("crates/vibe/src/gateway/args.rs", 16)];
+const GATEWAY_DESERIALIZE: [(&str, usize); 2] = [
+    ("crates/vibe/src/gateway/args.rs", 16),
+    ("crates/vibe/src/outbound/request.rs", REQUEST_DESERIALIZE),
+];
+
+/// `outbound/request.rs`'s: the readers of the members (the address, the
+/// method, the redirect, `headers`, the redirect's words, a body's marker)
+/// and the one whole, through `ObjectOnly`.
+const REQUEST_DESERIALIZE: usize = 7;
 
 /// A reader of a whole struct that is not `ObjectOnly`: `from_value`,
 /// `from_str`, `from_slice`, `from_reader`.
@@ -629,7 +651,7 @@ fn gateway_whole_readers(code: &str) -> usize {
 fn the_gateway_reads_an_argument_object_only_through_the_one_reader() {
     let allowed: BTreeMap<&str, usize> = GATEWAY_DESERIALIZE.iter().copied().collect();
     let mut problems = Vec::new();
-    for (path, code) in gateway() {
+    for (path, code) in application_readers() {
         let has = occurrences(&code, "::deserialize(");
         let may = allowed.get(path.as_str()).copied().unwrap_or(0);
         if has != may {
@@ -653,6 +675,17 @@ fn the_gateway_reads_an_argument_object_only_through_the_one_reader() {
     if !args.contains("ObjectOnly::<T>::deserialize(args)") {
         problems.push(
             "gateway/args.rs: `read` is no longer `ObjectOnly::<T>::deserialize(args)`".into(),
+        );
+    }
+    let request = application_readers()
+        .into_iter()
+        .find(|(path, _)| path.ends_with("outbound/request.rs"))
+        .map(|(_, code)| code)
+        .unwrap_or_default();
+    if !request.contains("ObjectOnly::<Wire<'_>>::deserialize(args)") {
+        problems.push(
+            "outbound/request.rs: `read` is no longer `ObjectOnly::<Wire<'_>>::deserialize(args)`"
+                .into(),
         );
     }
     assert!(
@@ -724,12 +757,17 @@ const VALUE_METHODS: [&str; 8] = [
 ];
 
 /// `.as_str()` by file in the gateway, none on a `Value`: `String`,
-/// `HeaderName`, a target's text and `NotPlaced`'s own `as_str`. `args.rs`
-/// and `wire.rs`, which hold the `Value`s, have none.
-const GATEWAY_AS_STR: [(&str, usize); 3] = [
+/// `HeaderName`, a target's text, `NotPlaced`'s own `as_str` and a
+/// `UserId`'s (`user::UserId::as_str`, the User the Application runs for);
+/// `outbound/request.rs`'s are `HeaderName`'s (the headers the platform
+/// sets, the credentials a redirect drops). `args.rs` and `wire.rs`, which
+/// hold the `Value`s, have none.
+const GATEWAY_AS_STR: [(&str, usize); 5] = [
     ("crates/vibe/src/gateway/fetch.rs", 10),
-    ("crates/vibe/src/gateway/mod.rs", 2),
+    ("crates/vibe/src/gateway/mod.rs", 6),
     ("crates/vibe/src/gateway/storage.rs", 2),
+    ("crates/vibe/src/gateway/transaction.rs", 2),
+    ("crates/vibe/src/outbound/request.rs", 3),
 ];
 
 /// `.get(` by file in the gateway, literal or not: a `HashMap`, a `OnceCell`,
@@ -766,7 +804,7 @@ fn no_gateway_file_takes_a_value_apart() {
     let as_str: BTreeMap<&str, usize> = GATEWAY_AS_STR.iter().copied().collect();
     let get: BTreeMap<&str, usize> = GATEWAY_GET.iter().copied().collect();
     let mut problems = Vec::new();
-    for (path, code) in gateway() {
+    for (path, code) in application_readers() {
         for method in VALUE_METHODS {
             let has = occurrences(&code, method);
             if has > 0 {

@@ -361,12 +361,9 @@ impl Built {
     fn relations(rows: &Rows) -> Result<Self, Failed> {
         let mut read: Vec<(u32, Relation)> = Vec::with_capacity(rows.rows.len());
         for row in &rows.rows {
-            let kind = match text(row, 3)? {
-                "r" | "p" => Kind::Table,
-                "v" => Kind::View,
-                "m" => Kind::MaterializedView,
-                _ => return Err(unreadable("a relation of another kind")),
-            };
+            let kind = RelKind::of(text(row, 3)?)
+                .ok_or_else(|| unreadable("a relation of another kind"))?
+                .kind();
             read.push((
                 number(row, 0)?,
                 Relation {
@@ -428,18 +425,12 @@ impl Built {
             {
                 enums.push(oid);
             }
-            let identity = match text(row, 10)? {
-                "" => Identity::None,
-                "a" => Identity::Always,
-                "d" => Identity::ByDefault,
-                _ => return Err(unreadable("an identity of another kind")),
-            };
-            let generated = match text(row, 11)? {
-                "" => Generated::None,
-                "s" => Generated::Stored,
-                "v" => Generated::Virtual,
-                _ => return Err(unreadable("a generation of another kind")),
-            };
+            let identity = IdentityCode::of(text(row, 10)?)
+                .ok_or_else(|| unreadable("an identity of another kind"))?
+                .identity();
+            let generated = GeneratedCode::of(text(row, 11)?)
+                .ok_or_else(|| unreadable("a generation of another kind"))?
+                .generated();
             let column = Column {
                 name: text(row, 2)?.to_owned(),
                 printed: text(row, 3)?.to_owned(),
@@ -479,8 +470,9 @@ impl Built {
     fn constraints(&mut self, rows: &Rows) -> Result<(), Failed> {
         for row in &rows.rows {
             let relation: u32 = number(row, 0)?;
-            let kind = text(row, 2)?;
-            if kind == "f" {
+            let kind = ConstraintCode::of(text(row, 2)?)
+                .ok_or_else(|| unreadable("a constraint of another kind"))?;
+            if kind == ConstraintCode::Foreign {
                 // A foreign key to a relation no login reaches is left out
                 // of the definition and the fingerprint. A partition is
                 // kept as before (it is not listed itself).
@@ -500,9 +492,9 @@ impl Built {
             let name = text(row, 1)?.to_owned();
             let columns = texts(row, 3)?;
             match kind {
-                "p" => found.primary_key = Some(Key { name, columns }),
-                "u" => found.uniques.push(Key { name, columns }),
-                "f" => found.foreign_keys.push(ForeignKey {
+                ConstraintCode::Primary => found.primary_key = Some(Key { name, columns }),
+                ConstraintCode::Unique => found.uniques.push(Key { name, columns }),
+                ConstraintCode::Foreign => found.foreign_keys.push(ForeignKey {
                     name,
                     columns,
                     schema: cell(row, 4)?.unwrap_or_default().to_owned(),
@@ -511,7 +503,6 @@ impl Built {
                     on_update: action(text(row, 7)?)?,
                     on_delete: action(text(row, 8)?)?,
                 }),
-                _ => return Err(unreadable("a constraint of another kind")),
             }
         }
         Ok(())
@@ -565,13 +556,102 @@ impl Built {
 }
 
 fn action(code: &str) -> Result<Action, Failed> {
-    match code {
-        "a" => Ok(Action::Nothing),
-        "r" => Ok(Action::Restrict),
-        "c" => Ok(Action::Cascade),
-        "n" => Ok(Action::SetNull),
-        "d" => Ok(Action::SetDefault),
-        _ => Err(unreadable("a foreign key action of another kind")),
+    ActionCode::of(code)
+        .map(ActionCode::action)
+        .ok_or_else(|| unreadable("a foreign key action of another kind"))
+}
+
+// Postgres's own one-letter codes in the catalogs (`pg_class.relkind`,
+// `pg_attribute.attidentity` and `attgenerated`, `pg_constraint.contype`,
+// `confupdtype` and `confdeltype`): each set is closed by Postgres, and each
+// is read by its `of` into the Structure's own words.
+words! {
+    /// `pg_class.relkind` of the relations a pull lists.
+    RelKind {
+        Table => "r",
+        Partitioned => "p",
+        View => "v",
+        Materialized => "m",
+    }
+}
+
+impl RelKind {
+    fn kind(self) -> Kind {
+        match self {
+            Self::Table | Self::Partitioned => Kind::Table,
+            Self::View => Kind::View,
+            Self::Materialized => Kind::MaterializedView,
+        }
+    }
+}
+
+words! {
+    /// `pg_attribute.attidentity`.
+    IdentityCode {
+        Absent => "",
+        Always => "a",
+        ByDefault => "d",
+    }
+}
+
+impl IdentityCode {
+    fn identity(self) -> Identity {
+        match self {
+            Self::Absent => Identity::None,
+            Self::Always => Identity::Always,
+            Self::ByDefault => Identity::ByDefault,
+        }
+    }
+}
+
+words! {
+    /// `pg_attribute.attgenerated`.
+    GeneratedCode {
+        Absent => "",
+        Stored => "s",
+        Virtual => "v",
+    }
+}
+
+impl GeneratedCode {
+    fn generated(self) -> Generated {
+        match self {
+            Self::Absent => Generated::None,
+            Self::Stored => Generated::Stored,
+            Self::Virtual => Generated::Virtual,
+        }
+    }
+}
+
+words! {
+    /// `pg_constraint.contype` of the constraints a pull lists.
+    ConstraintCode {
+        Primary => "p",
+        Unique => "u",
+        Foreign => "f",
+    }
+}
+
+words! {
+    /// `pg_constraint.confupdtype` and `confdeltype`.
+    ActionCode {
+        NoAction => "a",
+        Restrict => "r",
+        Cascade => "c",
+        SetNull => "n",
+        SetDefault => "d",
+    }
+}
+
+impl ActionCode {
+    fn action(self) -> Action {
+        match self {
+            Self::NoAction => Action::Nothing,
+            Self::Restrict => Action::Restrict,
+            Self::Cascade => Action::Cascade,
+            Self::SetNull => Action::SetNull,
+            Self::SetDefault => Action::SetDefault,
+        }
     }
 }
 

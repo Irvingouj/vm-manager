@@ -9,6 +9,7 @@
 //! the two requests is the API's `serving-changed`, not a surprise).
 //! Text of the installation's reaches words only through [`Theirs`].
 
+use crate::answer::RefusalReason;
 use std::fmt::Write as _;
 
 use bytes::Bytes;
@@ -55,7 +56,7 @@ pub(super) fn signed_in_for(name: &str) -> Result<Kept, Ending> {
     if ApplicationName::new(name).is_err() {
         return Err(Ending::new(
             Exit::Refused,
-            "not-found",
+            RefusalReason::NotFound.word(),
             format!(
                 "{} is not the name of an Application: see yours with vibe applications",
                 Theirs::from(name)
@@ -173,7 +174,7 @@ pub(super) async fn go_back(args: &GoBackArgs) -> Result<Done, Ending> {
             };
             return Err(Ending::new(
                 Exit::Refused,
-                "no-previous-version",
+                RefusalReason::NoPreviousVersion.word(),
                 format!(
                     "{name} cannot go back: {why}, so there is nothing to go back to. Nothing was changed"
                 ),

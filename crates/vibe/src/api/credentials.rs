@@ -63,7 +63,7 @@ pub(super) async fn me<H: ApiHost>(State(host): State<Arc<H>>, signed: Signed) -
     Answer::json(
         StatusCode::OK,
         &MeView {
-            user: &signed.user.id,
+            user: signed.user.id.as_str(),
             groups: &signed.user.groups,
             platform_administrator: host.is_administrator(&signed.user),
         },
@@ -120,7 +120,7 @@ pub(super) async fn make_credential<H: ApiHost>(
         StatusCode::CREATED,
         &MadeView {
             credential: made.credential.expose(),
-            user: &signed.user.id,
+            user: signed.user.id.as_str(),
             groups: &signed.user.groups,
             platform_administrator: host.is_administrator(&signed.user),
             expires_at: &made.expires_at,
@@ -181,7 +181,8 @@ pub(super) async fn oidc_connect<H: ApiHost>(
     let connected = match who {
         Connecting::Setup(digest) => oidc.connect(body, By::Setup(digest.bytes())).await,
         Connecting::Administrator(administrator) => {
-            oidc.connect(body, By::User(&administrator.user.id)).await
+            oidc.connect(body, By::User(administrator.user.id.as_str()))
+                .await
         }
     };
     connected.map_err(|_: crate::oidc::connection::SetupUsedUp| ApiError::SetupRefused)

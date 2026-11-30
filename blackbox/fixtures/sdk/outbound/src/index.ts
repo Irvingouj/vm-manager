@@ -30,12 +30,12 @@ export default defineApp(manifest, {
             isError: e instanceof Error,
             name: e instanceof Error ? e.name : null,
             errorCode: sdk?.code ?? null,
-            refusal: sdk?.refused ? sdk.detail : (loose.refusal ?? null),
-            fix: sdk?.fix ?? loose.fix ?? null,
-            kind: sdk !== null && !sdk.refused ? sdk.code : (loose.kind ?? null),
-            detail: sdk !== null && !sdk.refused ? sdk.detail : (loose.detail ?? null),
-            refused: sdk === null ? (loose.refused ?? null) : null,
-            failure: sdk === null ? (loose.failure ?? null) : null,
+            refusal: sdk?.refused ? sdk.detail : (loose["refusal"] ?? null),
+            fix: sdk?.fix ?? loose["fix"] ?? null,
+            kind: sdk !== null && !sdk.refused ? sdk.code : (loose["kind"] ?? null),
+            detail: sdk !== null && !sdk.refused ? sdk.detail : (loose["detail"] ?? null),
+            refused: sdk === null ? (loose["refused"] ?? null) : null,
+            failure: sdk === null ? (loose["failure"] ?? null) : null,
           });
         }
       }

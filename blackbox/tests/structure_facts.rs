@@ -435,3 +435,95 @@ fn the_sdk_and_the_host_bound_a_history_and_a_page_by_the_same_numbers() {
         number_after(page_host, &page, "pub const DEFAULT_PAGE: usize =")
     );
 }
+
+#[test]
+fn the_sdk_sends_only_operations_the_gateway_dispatches() {
+    // The gateway's operation names are the `HostCall` enum. Every operation the SDK
+    // names in a call (`invoke("sql", ..)`, `run("storage.get", ..)`) is a
+    // word of it, and every arm the SDK's calls reach is
+    // named: `sdk/check.js` holds the members of each call's arguments.
+    let mut sent = BTreeSet::new();
+    for file in [
+        "sdk/src/runtime.ts",
+        "sdk/src/storage.ts",
+        "sdk/src/history.ts",
+    ] {
+        let text = read(file);
+        for opener in ["invoke(\"", "run(\""] {
+            for (at, _) in text.match_indices(opener) {
+                let rest = &text[at + opener.len()..];
+                sent.insert(rest[..rest.find('"').unwrap()].to_owned());
+            }
+        }
+    }
+    let mut dispatched = BTreeSet::new();
+    // The gateway's dispatch matches the `HostCall` set, which is one
+    // `words!` block of `Variant => "word"` lines (ADR 0036).
+    let vocabulary = read("crates/vibe/src/gateway/vocabulary.rs");
+    let block = vocabulary
+        .split_once("HostCall {")
+        .and_then(|(_, rest)| rest.split_once("\n    }"))
+        .map(|(block, _)| block)
+        .unwrap_or_default();
+    for line in block.lines() {
+        let line = line.trim();
+        if let Some((_, rest)) = line.split_once("=> \"")
+            && let Some((word, _)) = rest.split_once('"')
+        {
+            dispatched.insert(word.to_owned());
+        }
+    }
+    let expected: BTreeSet<String> = [
+        "sql",
+        "history",
+        "tx.begin",
+        "tx.commit",
+        "tx.rollback",
+        "storage.head",
+        "storage.get",
+        "storage.put",
+        "storage.delete",
+        "storage.list",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(
+        sent, expected,
+        "the operations the SDK names in sdk/src changed: update this list and the SDK's check of what it sends (sdk/check.js, 8)"
+    );
+    let unknown: Vec<_> = sent.difference(&dispatched).collect();
+    assert!(
+        unknown.is_empty(),
+        "the SDK sends {unknown:?}, which word of `HostCall` (gateway/vocabulary.rs) names"
+    );
+}
+
+#[test]
+fn the_sdk_types_say_the_hosts_storage_bounds() {
+    // The types tell a Coding agent two bounds of Storage in words: the
+    // chunks a body is fed in, and the longest content type. The host's
+    // constants decide.
+    let types = read("sdk/src/types.ts");
+    let storage = read("crates/vibe/src/storage/mod.rs");
+    // `pub const CHUNK: usize = 64 * 1024;`: the first number is the KiB.
+    let chunk = number_after("storage/mod.rs", &storage, "pub const CHUNK: usize =");
+    assert!(
+        read("crates/vibe/src/storage/mod.rs").contains("pub const CHUNK: usize = 64 * 1024;"),
+        "storage/mod.rs: CHUNK is no longer written `64 * 1024`: read it here"
+    );
+    assert_eq!(
+        number_after("sdk/src/types.ts", &types, "in chunks of at most"),
+        chunk,
+        "the chunk a file's body is fed in (KiB): sdk/src/types.ts and storage/mod.rs differ"
+    );
+    assert_eq!(
+        number_after("sdk/src/types.ts", &types, "/** 1 to"),
+        number_after(
+            "storage/mod.rs",
+            &storage,
+            "pub const CONTENT_TYPE_BYTES: usize ="
+        ),
+        "the longest content type: sdk/src/types.ts and storage/mod.rs differ"
+    );
+}

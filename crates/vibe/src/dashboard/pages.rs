@@ -197,16 +197,18 @@ pub(crate) struct AdminSees<'a> {
     pub disabled_by: Option<&'a str>,
 }
 
-/// What a change led to.
-#[derive(Clone, Copy)]
-pub(crate) enum Notice {
-    Shared,
-    Unshared,
-    Nothing,
-    /// A Platform administrator's disable, made (to them only).
-    Disabled,
-    /// A Platform administrator's enable, made (to them only).
-    Enabled,
+words! {
+    /// What a change led to: the word is `?changed=` of the address the change
+    /// redirects to and the page's `data-vm-notice`.
+    Notice {
+        Shared => "shared",
+        Unshared => "unshared",
+        Nothing => "nothing",
+        /// A Platform administrator's disable, made (to them only).
+        Disabled => "disabled",
+        /// A Platform administrator's enable, made (to them only).
+        Enabled => "enabled",
+    }
 }
 
 /// Why a change of sharing was refused.
@@ -570,7 +572,7 @@ fn whole(block: &Block<'_>, people: &Markup, notice: Option<Notice>) -> Markup {
                         Mark::Ok,
                         NoticeAttrs {
                             role: Some(Role::Status),
-                            notice: Some("disabled"),
+                            notice: Some(Notice::Disabled.word()),
                             ..NoticeAttrs::default()
                         },
                         html! {
@@ -871,30 +873,24 @@ pub(crate) fn application(
 
 /// What a change led to, said once above the Application.
 fn notice_of_change(notice: Notice) -> Markup {
-    let (value, mark, words) = match notice {
-        Notice::Shared => ("shared", Mark::Ok, "Shared: they can open it now."),
+    let (mark, words) = match notice {
+        Notice::Shared => (Mark::Ok, "Shared: they can open it now."),
         Notice::Unshared => (
-            "unshared",
             Mark::Ok,
             "Unshared: whoever it was shared with that way can no longer open it.",
         ),
-        Notice::Nothing => ("nothing", Mark::Info, "Nothing changed: it was so already."),
+        Notice::Nothing => (Mark::Info, "Nothing changed: it was so already."),
         Notice::Disabled => (
-            "disabled",
             Mark::Ok,
             "Disabled: its address answers every request that it is disabled.",
         ),
-        Notice::Enabled => (
-            "enabled",
-            Mark::Ok,
-            "Enabled: its address serves every request again.",
-        ),
+        Notice::Enabled => (Mark::Ok, "Enabled: its address serves every request again."),
     };
     theme::notice(
         mark,
         NoticeAttrs {
             role: Some(Role::Status),
-            notice: Some(value),
+            notice: Some(notice.word()),
             ..NoticeAttrs::default()
         },
         words,

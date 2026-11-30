@@ -15,6 +15,9 @@
 mod support;
 use support::read;
 
+#[path = "support/manifest.rs"]
+mod manifest;
+
 /// What follows `before` on the first line of `path` that has it, up to
 /// the first character that is not of a version (a digit or a dot).
 fn version_after(path: &str, before: &str) -> String {
@@ -39,13 +42,13 @@ fn major(version: &str) -> &str {
 
 #[test]
 fn rust_is_one_version() {
-    let toolchain = version_after("rust-toolchain.toml", "channel = \"");
+    let toolchain = manifest::toolchain_channel(&read("rust-toolchain.toml")).unwrap();
     let image = version_after("Dockerfile", "FROM rust:");
     assert_eq!(
         image, toolchain,
         "the Dockerfile builds with Rust {image}, rust-toolchain.toml pins {toolchain}"
     );
-    let least = version_after("Cargo.toml", "rust-version = \"");
+    let least = manifest::rust_version(&read("Cargo.toml")).unwrap();
     assert!(
         toolchain == least || toolchain.starts_with(&format!("{least}.")),
         "the workspace's rust-version {least} is not the pinned toolchain's {toolchain}"
@@ -59,7 +62,9 @@ fn postgres_is_one_major_version() {
         "crates/vibe/src/tool/local/download.rs",
         "const VERSION: &str = \"",
     );
-    let parser = version_after("Cargo.toml", "pg_query = \"");
+    let parser = manifest::workspace_dependency(&read("Cargo.toml"), "pg_query")
+        .and_then(|dep| dep.version().map(|v| v.trim_start_matches('=').to_owned()))
+        .unwrap();
     let harness = read("blackbox/src/postgres.rs");
     assert_eq!(
         major(&local),

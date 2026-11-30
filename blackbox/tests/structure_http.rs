@@ -48,6 +48,9 @@ use std::fs;
 mod support;
 use support::{code_of, root, rust_files};
 
+#[path = "support/manifest.rs"]
+mod manifest;
+
 /// The program's source: its path from the repository's root and its text
 /// without comments and without its test modules.
 fn sources() -> Vec<(String, String)> {
@@ -586,16 +589,30 @@ fn what_a_body_type_gets_wrong_is_found_in_a_sibling_nested_and_unbounded_struct
 
 #[test]
 fn a_reason_has_one_writer_among_the_files_of_the_api() {
-    let sources = api_sources();
-    let error = sources
+    let api = api_sources();
+    let error = api
         .iter()
         .find(|(file, _)| file == ERROR_RS)
         .map(|(_, code)| code.as_str())
         .unwrap();
-    let (reasons, function) = reasons_of(error);
+    let (_, function) = reasons_of(error);
+    // The words are `answer::RefusalReason`'s, written once by `words!`.
+    let answer = crate::sources()
+        .into_iter()
+        .find(|(file, _)| file == "crates/vibe/src/answer.rs")
+        .map(|(_, code)| code)
+        .unwrap();
+    let block = answer.split("RefusalReason {").nth(1).unwrap();
+    let block = &block[..block.find('}').unwrap()];
+    let reasons: Vec<String> = block
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect();
     assert!(reasons.len() >= 12, "{reasons:?}");
-    assert!(sources.len() >= 10, "{}", sources.len());
-    for (file, code) in &sources {
+    assert!(api.len() >= 10, "{}", api.len());
+    for (file, code) in &api {
         if NAMES_REASONS.contains(&file.as_str()) {
             continue;
         }
@@ -1126,21 +1143,17 @@ fn the_apis_routes_are_registered_in_routes_through_api_route_and_no_file_takes_
 #[test]
 fn the_axum_readers_are_taken_in_no_spelling_and_the_features_are_off() {
     let cargo = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
-    let axum_line = cargo
-        .lines()
-        .find(|line| line.starts_with("axum = "))
-        .unwrap();
+    let axum = manifest::workspace_dependency(&cargo, "axum").unwrap();
     for feature in ["json", "form", "query", "default"] {
         assert!(
-            !axum_line.contains(&format!("\"{feature}\"")),
-            "axum's `{feature}` feature is on: {axum_line}"
+            !axum.features().iter().any(|f| f == feature),
+            "axum's `{feature}` feature is on: {axum:?}"
         );
     }
-    assert!(
-        axum_line.contains("default-features = false"),
-        "{axum_line}"
+    assert_eq!(axum.default_features(), Some(false), "{axum:?}");
+    let clippy = manifest::clippy_refused_paths(
+        &std::fs::read_to_string(root().join("clippy.toml")).unwrap(),
     );
-    let clippy = std::fs::read_to_string(root().join("clippy.toml")).unwrap();
     for name in [
         "axum::Json",
         "axum::Form",
@@ -1148,7 +1161,7 @@ fn the_axum_readers_are_taken_in_no_spelling_and_the_features_are_off() {
         "axum::extract::Path",
     ] {
         assert!(
-            clippy.contains(&format!("path = \"{name}\"")),
+            clippy.iter().any(|path| path == name),
             "clippy.toml does not refuse {name}"
         );
     }

@@ -17,6 +17,14 @@
 //      names: esbuild must not rename the classes.
 //
 //   6. What the host's own writers make (wire-samples.json) is read by wire.js.
+//   7. The Application name rule of the Manifest check gives the verdict the
+//      host's own check gave to each name of `names` (wire-samples.json).
+//   8. What the SDK sends (operation and member names) is what the host's
+//      readers took in `requests` (wire-samples.json), both ways.
+//   9. Every tsconfig of the SDK, the template and the fixture projects has
+//      the strictness flags (STRICT_FLAGS); the fixture projects use the
+//      helpers of blackbox/fixtures/sdk/_helpers and write none of their own;
+//      the raw fixtures' own copies of a helper are counted.
 //
 // Behaviour is tested from outside, in blackbox/.
 import fs from "node:fs";
@@ -349,7 +357,8 @@ export default defineApp(manifest, {
     }
   }
   for (const [i, sample] of samples.begins.entries()) {
-    if (typeof sample.ok?.tx !== "string") problems.push(`begins[${i}]: the answer of tx.begin has no tx that is a text`);
+    const id = attempt(`begins[${i}]`, () => wire.beginOf(sample.ok));
+    if (id !== undefined && id.length === 0) problems.push(`begins[${i}]: the tx is empty`);
   }
   for (const [i, sample] of [...samples.deletes, ...samples.whoami, ...samples.fetches].entries()) {
     if (sample.ok === null || typeof sample.ok !== "object") problems.push(`other samples[${i}]: not { ok: {...} }`);
@@ -381,11 +390,198 @@ export default defineApp(manifest, {
   }
 }
 
+
+// 7. The name rule of the Manifest check is the host's: `names` holds the
+// verdict of `registry::check_name` for a corpus of names (boundaries of the
+// length, characters, hyphens, `xn--`, each reserved name).
+{
+  const { checkName } = await import("./tooling/manifest.js");
+  const samples = JSON.parse(fs.readFileSync(path.join(here, "wire-samples.json"), "utf8"));
+  if (samples.names.length < 40) problems.push("wire-samples.json has too few names: the corpus is not read");
+  for (const { name, verdict } of samples.names) {
+    const said = checkName(name).verdict;
+    if (said !== verdict) problems.push(`the name ${JSON.stringify(name)}: the host says ${verdict}, tooling/manifest.js checkName says ${said}`);
+  }
+}
+
+// 8. What the SDK sends. An Application built with the SDK runs against a
+// stand-in host that records each call and answers with the host's own
+// samples; every call's operation and member names are one of the host's
+// `requests`, which the host's readers took (and refuse any other member),
+// and every sample is made by some call.
+{
+  const samples = JSON.parse(fs.readFileSync(path.join(here, "wire-samples.json"), "utf8"));
+  const shape = (operation, args) => `${operation} ${Object.keys(args).sort().join(",")}`;
+  const wanted = new Set(samples.requests.map((r) => shape(r.operation, r.args)));
+  const project = fs.mkdtempSync(path.join(here, ".check-requests-"));
+  try {
+    fs.mkdirSync(path.join(project, "src", "db"), { recursive: true });
+    fs.writeFileSync(
+      path.join(project, "src", "db", "schema.ts"),
+      `import { integer, pgTable, text } from "drizzle-orm/pg-core";
+export const tasks = pgTable("tasks", { id: integer("id").primaryKey(), title: text("title") });
+`,
+    );
+    fs.writeFileSync(
+      path.join(project, "src", "index.ts"),
+      `import { defineApp, defineManifest } from "@vm/sdk";
+import { tasks } from "./db/schema.ts";
+const manifest = defineManifest({
+  name: "requests",
+  description: "calls everything the SDK can ask the host",
+  resources: { devops: { kind: "postgres", access: "write" }, marketing: { kind: "storage", access: "write" } },
+});
+const problems: string[] = [];
+async function attempt(what: string, run: () => Promise<unknown>) {
+  try { await run(); } catch (e) { problems.push(what + ": " + String(e)); }
+}
+export default defineApp(manifest, {
+  async fetch(_request, ctx) {
+    const own = ctx.app().ownDb();
+    const shared = ctx.user().db("devops");
+    await attempt("select", async () => shared.select().from(tasks));
+    await attempt("insert", async () => own.insert(tasks).values({ id: 1, title: "a" }));
+    await attempt("sql in a transaction", async () => own.transaction(async (tx) => { await tx.select().from(tasks); }));
+    await attempt("transaction on a shared database", async () => shared.transaction(async (tx) => { await tx.select().from(tasks); }));
+    try { await own.transaction(async () => { throw new Error("rolled back"); }); } catch (e) { if (!(e instanceof Error) || e.message !== "rolled back") problems.push("rollback: " + String(e)); }
+    await attempt("isolation", async () => shared.transaction(async (tx) => { await tx.select().from(tasks); }, { isolationLevel: "serializable" }));
+    await attempt("history", async () => ctx.user().ownDb().history(tasks));
+    await attempt("history key", async () => ctx.user().ownDb().history(tasks, { id: 1 }));
+    await attempt("history before", async () => ctx.user().ownDb().history(tasks, undefined, { before: "5" }));
+    await attempt("history key and before", async () => ctx.user().ownDb().history(tasks, { id: 1 }, { before: "5" }));
+    const files = ctx.user().storage("marketing");
+    await attempt("head", async () => files.head("a"));
+    await attempt("get", async () => files.get("a"));
+    await attempt("delete", async () => files.delete("a"));
+    await attempt("put", async () => files.put("a", "text"));
+    await attempt("put with a content type", async () => files.put("a", "text", { contentType: "text/plain" }));
+    await attempt("list", async () => files.list());
+    await attempt("list with options", async () => files.list({ prefix: "r/", delimiter: "/", limit: 10, cursor: "c" }));
+    return Response.json({ problems });
+  },
+});
+`,
+    );
+    fs.writeFileSync(
+      path.join(project, "manifest.ts"),
+      `import { defineManifest } from "@vm/sdk";
+export default defineManifest({ name: "requests", description: "x", resources: {} });
+`,
+    );
+    const built = await bundleProject(project);
+    if ("error" in built) {
+      problems.push(`requests: the check's own project does not build: ${built.error.message}`);
+    } else {
+      const sent = [];
+      const answer = (operation) => {
+        switch (operation) {
+          case "sql": return { ok: samples.tables[0].ok };
+          case "tx.begin": return samples.begins[0];
+          case "tx.commit":
+          case "tx.rollback": return samples.deletes[0];
+          case "history": return samples.histories[0];
+          case "storage.head": return { ok: samples.heads.find((h) => h.ok !== null).ok };
+          case "storage.get": return { ok: { ...samples.files[0], body: new ReadableStream() } };
+          case "storage.put": return { ok: samples.infos[0] };
+          case "storage.delete": return samples.deletes[0];
+          case "storage.list": return samples.lists[0];
+          default: return { refused: { reason: "unknown-operation" }, fix: "x" };
+        }
+      };
+      const sandbox = {
+        Response, Request, URL, TextDecoder, TextEncoder, ReadableStream, Blob, Headers, console,
+        env: { VM: { invoke: async (operation, args) => { sent.push({ operation, args }); return answer(operation); } } },
+      };
+      sandbox.globalThis = sandbox;
+      vm.runInNewContext(built.bundle, sandbox);
+      const reply = await sandbox.default.fetch(new Request("http://example.invalid/"), { user: () => ({ id: "u", groups: [] }) });
+      const said = await reply.json();
+      for (const problem of said.problems) problems.push(`requests: a call of the check's Application failed: ${problem}`);
+      const made = new Set(sent.map((call) => shape(call.operation, call.args)));
+      for (const call of made) {
+        if (!wanted.has(call)) problems.push(`requests: the SDK sends \`${call}\`, which the host's readers did not take (wire-samples.json, requests): the host's argument names and the SDK's differ`);
+      }
+      for (const call of wanted) {
+        if (!made.has(call)) problems.push(`requests: the host takes \`${call}\` and no call of the SDK makes it: add the call to this check, or remove the sample`);
+      }
+    }
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true });
+  }
+}
+
+// 9. Strictness, and the fixtures' helpers.
+const STRICT_FLAGS = [
+  "strict",
+  "noUncheckedIndexedAccess",
+  "exactOptionalPropertyTypes",
+  "noImplicitOverride",
+  "noFallthroughCasesInSwitch",
+  "noPropertyAccessFromIndexSignature",
+  "useUnknownInCatchVariables",
+];
+{
+  const configs = [
+    path.join(here, "tsconfig.json"),
+    path.join(here, "tsconfig.tooling.json"),
+    ...tsconfigsUnder(path.join(root, "crates", "vibe", "template")),
+    ...tsconfigsUnder(path.join(root, "blackbox", "fixtures")),
+    ...tsconfigsUnder(path.join(root, "blackbox", "sdk-types", "projects")),
+  ];
+  for (const file of configs) {
+    const read = ts.readConfigFile(file, ts.sys.readFile);
+    const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, path.dirname(file));
+    for (const flag of STRICT_FLAGS) {
+      if (parsed.options[flag] !== true) problems.push(`${path.relative(root, file)}: \`${flag}\` is not on`);
+    }
+  }
+  if (configs.length < 12) problems.push(`strictness: only ${configs.length} tsconfig.json found: the folders were not read`);
+
+  // A fixture project writes none of the helpers `_helpers` has.
+  const HELPERS = /(?:^|\n)\s*(?:export\s+)?(?:async\s+)?(?:const|function)\s+(json|sleep|forced|describe|describeRows|describeError)\b/;
+  for (const file of tsFilesUnder(path.join(root, "blackbox", "fixtures", "sdk"))) {
+    const name = path.relative(root, file);
+    if (name.includes(`${path.sep}_helpers${path.sep}`)) continue;
+    const found = HELPERS.exec(fs.readFileSync(file, "utf8"));
+    if (found !== null) problems.push(`${name}: writes its own \`${found[1]}\`: import it from blackbox/fixtures/sdk/_helpers`);
+  }
+  // The raw fixtures are sent as they are, each one classic script: they
+  // cannot import. Their own copies of a helper are counted, and only shrink.
+  const raw = {};
+  for (const name of fs.readdirSync(path.join(root, "blackbox", "fixtures"))) {
+    if (!name.endsWith(".js")) continue;
+    const text = fs.readFileSync(path.join(root, "blackbox", "fixtures", name), "utf8");
+    for (const helper of ["json", "message", "sleep"]) {
+      if (new RegExp(`^\\s*const ${helper} = `, "m").test(text)) raw[helper] = (raw[helper] ?? 0) + 1;
+    }
+  }
+  const allowedRaw = table.rawFixtures.helpers;
+  for (const helper of new Set([...Object.keys(raw), ...Object.keys(allowedRaw)])) {
+    const have = raw[helper] ?? 0;
+    const most = allowedRaw[helper] ?? 0;
+    if (have > most) problems.push(`blackbox/fixtures/*.js: ${have} copies of \`${helper}\`, boundaries.json allows ${most}: a raw fixture cannot import, but no new copy is added`);
+    if (have < most) problems.push(`blackbox/fixtures/*.js: ${have} copies of \`${helper}\`, boundaries.json counts ${most}: lower the count`);
+  }
+}
+function tsconfigsUnder(folder) {
+  const found = [];
+  if (!fs.existsSync(folder)) return found;
+  for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+    const full = path.join(folder, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name !== "node_modules" && !entry.name.startsWith(".")) found.push(...tsconfigsUnder(full));
+    } else if (entry.name === "tsconfig.json") {
+      found.push(full);
+    }
+  }
+  return found;
+}
+
 for (const p of problems) console.log(p);
 if (problems.length > 0) {
   process.exitCode = 1;
 } else {
   console.log(
-    `ok    @vm/sdk: src/ compiles with no diagnostic, the committed output is what tsc makes (${emitted.size} files), the casts are the counted ones, modules load, a bundle keeps the errors' names`,
+    `ok    @vm/sdk: src/ compiles with no diagnostic, the committed output is what tsc makes (${emitted.size} files), the casts are the counted ones, modules load, a bundle keeps the errors' names, the Manifest's name rule and the SDK's calls are the host's, every tsconfig is strict`,
   );
 }

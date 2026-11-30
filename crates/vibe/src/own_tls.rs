@@ -53,10 +53,10 @@ use crate::hidden::Hidden;
 use crate::log;
 
 /// The variable that names the certificate file.
-pub const CERT_VARIABLE: &str = "VIBE_TLS_CERT_FILE";
+pub const CERT_VARIABLE: &str = crate::config::Variable::TlsCertFile.name();
 
 /// The variable that names the key file.
-pub const KEY_VARIABLE: &str = "VIBE_TLS_KEY_FILE";
+pub const KEY_VARIABLE: &str = crate::config::Variable::TlsKeyFile.name();
 
 /// The largest file taken, of either.
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -160,19 +160,21 @@ enum KeyFileProblem {
 }
 
 impl Files {
-    /// The two variables read: `None` when neither is set (an empty value
+    /// The two variables, read once by `crate::config`: `None` when neither is set (an empty value
     /// counts as not set), the two paths when both are, and a message
     /// naming the missing one when only one is.
     pub fn from_environment() -> Result<Option<Self>, Problem> {
-        let read = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-        match (read(CERT_VARIABLE), read(KEY_VARIABLE)) {
-            (None, None) => Ok(None),
-            (Some(cert), Some(key)) => Ok(Some(Self {
-                cert: PathBuf::from(cert),
-                key: PathBuf::from(key),
+        match &crate::config::settings().tls {
+            Ok(None) => Ok(None),
+            // Copied: two paths, once, at start.
+            Ok(Some(files)) => Ok(Some(Self {
+                cert: files.cert.clone(),
+                key: files.key.clone(),
             })),
-            (Some(_), None) => Err(one_without_the_other(CERT_VARIABLE, KEY_VARIABLE)),
-            (None, Some(_)) => Err(one_without_the_other(KEY_VARIABLE, CERT_VARIABLE)),
+            Err(crate::config::ConfigError::OneWithoutTheOther { set, missing }) => {
+                Err(one_without_the_other(set, missing))
+            }
+            Err(other) => Err(Problem::Pair(other.to_string())),
         }
     }
 }

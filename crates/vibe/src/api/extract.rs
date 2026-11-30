@@ -334,7 +334,7 @@ pub(crate) async fn gate<H: Callers>(
         match gate.host.identify(&parts.headers, stated).await {
             Ok(Caller::User(user, with)) => {
                 if let Some(facts) = parts.extensions.get::<Arc<RequestFacts>>() {
-                    facts.know_user(&user.id);
+                    facts.know_user(user.id.as_str());
                 }
                 Identity::User(Arc::new(SignedUser { user, with }))
             }
@@ -802,7 +802,7 @@ mod tests {
                     Presented::Setup(digest) => Ok(Caller::Setup(digest)),
                     Presented::Present(Some(digest)) => Ok(Caller::User(
                         User {
-                            id: "tool".to_owned(),
+                            id: "tool".into(),
                             groups: Vec::new(),
                         },
                         SignedInWith::ToolCredential(digest),
@@ -827,7 +827,7 @@ mod tests {
     }
 
     async fn who(signed: Signed) -> String {
-        signed.user.id.clone()
+        signed.user.id.as_str().to_owned()
     }
 
     async fn open() -> &'static str {

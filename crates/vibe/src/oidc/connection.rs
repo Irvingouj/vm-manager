@@ -32,7 +32,7 @@ use tokio_postgres::Client;
 use super::Oidc;
 use super::provider::Provider;
 use super::settings::{self, DEFAULT_GROUPS_CLAIM, Settings};
-use crate::answer::Answer;
+use crate::answer::{Answer, RefusalReason};
 use crate::credentials::secret::ClientSecret;
 use crate::log;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, column, rfc3339};
@@ -233,7 +233,7 @@ pub const FORM: &str = r#"{ "issuer": "<URL>", "client_id": "<id>", "client_secr
 fn malformed(problem: &str) -> Answer {
     Answer::error(
         StatusCode::BAD_REQUEST,
-        "malformed",
+        RefusalReason::Malformed,
         &format!("the body is not the JSON asked for ({problem}): send {FORM}"),
     )
 }
@@ -291,7 +291,7 @@ fn check_body(body: &ConnectionBody) -> Result<Asked, Answer> {
 fn invalid_issuer(why: impl std::fmt::Display) -> Answer {
     Answer::error(
         StatusCode::BAD_REQUEST,
-        "invalid-issuer",
+        RefusalReason::InvalidIssuer,
         &format!(
             "the issuer cannot be used ({why}): give https://<host>..., or http:// on a loopback host (127.0.0.1, [::1], localhost), with no user, query or fragment"
         ),
@@ -361,7 +361,7 @@ impl Oidc {
                 });
                 return Ok(Answer::error(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "unavailable",
+                    RefusalReason::Unavailable,
                     "the platform could not prepare its calls to the identity provider: try again shortly",
                 ));
             }
@@ -371,7 +371,7 @@ impl Oidc {
         if let Err(problem) = connected.provider.configuration(None).await {
             return Ok(Answer::error(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                "identity-provider-unusable",
+                RefusalReason::IdentityProviderUnusable,
                 &format!(
                     "the identity provider at {} cannot be used: {}. Nothing was changed",
                     connected.settings.issuer,
@@ -393,7 +393,7 @@ impl Oidc {
             });
             return Ok(Answer::error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
+                RefusalReason::Unavailable,
                 "the platform could not seal the client secret: try again shortly",
             ));
         };

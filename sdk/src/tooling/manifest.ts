@@ -260,8 +260,8 @@ function validate(read: Read, argument: ts.Node): TakenManifest {
     throw invalid('The Manifest has no `name`: give the Application\'s name, as name: "incident-board".', read.node);
   }
   if (typeof name.value !== "string") throw invalid("`name` must be a string: the Application's name.", name.node);
-  const problem = nameProblem(name.value);
-  if (problem !== null) throw invalid(`\`name\` ${JSON.stringify(name.value)} ${problem}`, name.node);
+  const checked = checkName(name.value);
+  if (checked.verdict !== "valid") throw invalid(`\`name\` ${JSON.stringify(name.value)} ${checked.why}`, name.node);
   const description = fields.get("description");
   if (description === undefined) {
     throw invalid(
@@ -339,12 +339,27 @@ function validate(read: Read, argument: ts.Node): TakenManifest {
   return { name: name.value, description: description.value, declared_access: { resources: declared } };
 }
 
-/** Why the platform's API would not take `name` as an Application's name, or null. */
-function nameProblem(name: string): string | null {
-  if (name.length < 1 || name.length > 63) return "must be 1 to 63 characters long.";
-  if (!/^[a-z0-9-]+$/.test(name)) return "may hold only lower-case letters, digits and hyphens (a DNS label).";
-  if (name.startsWith("-") || name.endsWith("-")) return "must not start or end with a hyphen.";
-  if (name.startsWith("xn--")) return 'must not start with "xn--".';
-  if (RESERVED.has(name)) return `is one of the platform's own names (${[...RESERVED].join(", ")}): choose another.`;
-  return null;
+/** What the platform's API would say of an Application's name: taken, not a name, or one of its own. */
+export type NameVerdict =
+  | { readonly verdict: "valid" }
+  | { readonly verdict: "invalid"; readonly why: string }
+  | { readonly verdict: "reserved"; readonly why: string };
+
+/**
+ * Whether the platform's API would take `name` as an Application's name
+ * (`registry::check_name`, which decides): the same verdict for the same
+ * name, held by `wire-samples.json`'s `names`, which the host's own check
+ * makes and `sdk/check.js` reads.
+ */
+export function checkName(name: string): NameVerdict {
+  if (name.length < 1 || name.length > 63) return { verdict: "invalid", why: "must be 1 to 63 characters long." };
+  if (!/^[a-z0-9-]+$/.test(name)) {
+    return { verdict: "invalid", why: "may hold only lower-case letters, digits and hyphens (a DNS label)." };
+  }
+  if (name.startsWith("-") || name.endsWith("-")) return { verdict: "invalid", why: "must not start or end with a hyphen." };
+  if (name.startsWith("xn--")) return { verdict: "invalid", why: 'must not start with "xn--".' };
+  if (RESERVED.has(name)) {
+    return { verdict: "reserved", why: `is one of the platform's own names (${[...RESERVED].join(", ")}): choose another.` };
+  }
+  return { verdict: "valid" };
 }

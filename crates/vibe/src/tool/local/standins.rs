@@ -822,7 +822,7 @@ pub(super) async fn register_storages(
                         "the local Storage of {} (.vibe/local/storage/{}/) cannot be used ({}): {}. Remove that folder if it is in the way, then run {command} again",
                         file.resource,
                         file.resource,
-                        refused.word(),
+                        refused.reason().word(),
                         refused.message()
                     ),
                 ));

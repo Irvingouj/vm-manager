@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use authz::AccessLevel;
@@ -171,6 +171,10 @@ pub struct Resource {
     /// Who asked for its removal whose answer was lost, until a reading
     /// finds the row gone and the record `resource-removed` is written.
     pub(super) removal: Mutex<Option<String>>,
+    /// Whether `resource-removed` was written for this Resource: whoever
+    /// finds the removal in force first (the API when it knows the answer,
+    /// a reading when it was lost) writes it, the other does not.
+    pub(super) removal_reported: ReportedOnce,
     /// Who asked for a change of its location whose answer was lost, and
     /// where it was to, until a reading finds what became of it.
     pub(super) location_change: Mutex<Option<PendingLocation>>,
@@ -389,6 +393,18 @@ impl Resource {
     /// A removal whose answer is certain: no record is owed by a reading.
     pub(crate) fn clear_removal(&self) {
         *self.removal.lock() = None;
+    }
+
+    /// Writes `resource-removed` naming `by`, unless it was written for this
+    /// Resource already; `true` when this call wrote it. A removal is in
+    /// force once, so the one answer is all the record there is.
+    pub(crate) fn report_removal(&self, by: &str) -> bool {
+        self.removal_reported.once(|| {
+            log::report(&super::ResourceRemoved {
+                resource: &self.name,
+                by,
+            })
+        })
     }
 
     pub(super) fn take_removal(&self) -> Option<String> {
@@ -779,6 +795,21 @@ impl Drop for GrantUnsettled<'_> {
     }
 }
 
+/// Something done once, by whoever comes first, however they come.
+#[derive(Debug, Default)]
+pub(super) struct ReportedOnce(AtomicBool);
+
+impl ReportedOnce {
+    /// Runs `report` when nothing has yet; `true` when it ran.
+    pub(super) fn once(&self, report: impl FnOnce()) -> bool {
+        if self.0.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        report();
+        true
+    }
+}
+
 log::record_type! {
     /// A Resource cannot be used.
     ResourceUnusable<'a> = "resource-unusable", Warn { resource: &'a str, problem: &'a str }
@@ -797,5 +828,58 @@ log::record_type! {
         asked: &'static str,
         access: Option<&'static str>,
         by: Option<&'a str>,
+    }
+}
+
+#[cfg(test)]
+mod reported_once_tests {
+    use super::ReportedOnce;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn the_record_is_written_once_in_either_order_and_when_both_come_together() {
+        // The API first, then a reading.
+        let once = ReportedOnce::default();
+        let written = AtomicUsize::new(0);
+        let write = || {
+            written.fetch_add(1, Ordering::SeqCst);
+        };
+        assert!(once.once(write));
+        assert!(!once.once(write));
+        assert_eq!(written.load(Ordering::SeqCst), 1);
+        // A reading first, then the API.
+        let once = ReportedOnce::default();
+        let written = AtomicUsize::new(0);
+        assert!(once.once(|| {
+            written.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert!(!once.once(|| {
+            written.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(written.load(Ordering::SeqCst), 1);
+        // Both at once, many times over.
+        for _ in 0..200 {
+            let once = Arc::new(ReportedOnce::default());
+            let written = Arc::new(AtomicUsize::new(0));
+            let threads: Vec<_> = (0..2)
+                .map(|_| {
+                    let once = Arc::clone(&once);
+                    let written = Arc::clone(&written);
+                    std::thread::spawn(move || {
+                        once.once(|| {
+                            written.fetch_add(1, Ordering::SeqCst);
+                        })
+                    })
+                })
+                .collect();
+            let ran = threads
+                .into_iter()
+                .map(|t| t.join().unwrap_or(false))
+                .filter(|ran| *ran)
+                .count();
+            assert_eq!(ran, 1);
+            assert_eq!(written.load(Ordering::SeqCst), 1);
+        }
     }
 }

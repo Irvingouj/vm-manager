@@ -17,6 +17,62 @@ use serde::{Deserialize, Serialize};
 use crate::log;
 use crate::platform_db::DbError;
 
+words! {
+    /// The `reason` of a refusal of the API: a word, the same on every
+    /// installation, written by [`ApiError::reason`](crate::api) and the
+    /// sign-in's own answers, and read by the tool through [`Self::of`]. A word
+    /// a newer server writes is `None` there and stays text in the tool's
+    /// ending (ADR 0036).
+    #[derive(Hash)]
+    RefusalReason {
+    NotSignedIn => "not-signed-in",
+    NotAnAdministrator => "not-an-administrator",
+    NotWithAToolCredential => "not-with-a-tool-credential",
+    NotShared => "not-shared",
+    NotAContributor => "not-a-contributor",
+    NoGrant => "no-grant",
+    NotFound => "not-found",
+    StandInSignIn => "stand-in-sign-in",
+    NoSecretKey => "no-secret-key",
+    SignInNotConfirmed => "sign-in-not-confirmed",
+    MethodNotAllowed => "method-not-allowed",
+    Malformed => "malformed",
+    InvalidName => "invalid-name",
+    ReservedName => "reserved-name",
+    NameTaken => "name-taken",
+    MigrationsDiverged => "migrations-diverged",
+    MigrationFailed => "migration-failed",
+    MigrationRefused => "migration-refused",
+    UnknownEmail => "unknown-email",
+    AmbiguousEmail => "ambiguous-email",
+    LastContributor => "last-contributor",
+    TooMany => "too-many",
+    ServingChanged => "serving-changed",
+    NoPreviousVersion => "no-previous-version",
+    Busy => "busy",
+    LoginFailed => "login-failed",
+    ConnectionIncomplete => "connection-incomplete",
+    ChangedMeanwhile => "changed-meanwhile",
+    WrongKind => "wrong-kind",
+    StructureTooLarge => "structure-too-large",
+    StructureUnavailable => "structure-unavailable",
+    TooLarge => "too-large",
+    TimedOut => "timed-out",
+    Unavailable => "unavailable",
+    Internal => "internal",
+    StorageNotConfigured => "storage-not-configured",
+    OutsideStorageRoot => "outside-storage-root",
+    DirectoryLink => "directory-link",
+    DirectoryMissing => "directory-missing",
+    NotADirectory => "not-a-directory",
+    DirectoryNotWritable => "directory-not-writable",
+    DirectoryUnusable => "directory-unusable",
+    DirectoryInUse => "directory-in-use",
+    InvalidIssuer => "invalid-issuer",
+    IdentityProviderUnusable => "identity-provider-unusable",
+    }
+}
+
 /// The body of every refusal of the API: `{"error": {..}}`. Written by
 /// [`Answer`], read by the tool.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -69,7 +125,7 @@ impl Answer {
         }
     }
 
-    pub(crate) fn error(status: StatusCode, reason: &str, message: &str) -> Self {
+    pub(crate) fn error(status: StatusCode, reason: RefusalReason, message: &str) -> Self {
         Self::refusal(status, reason, message, NoExtras {})
     }
 
@@ -80,7 +136,7 @@ impl Answer {
     /// envelope is what the tool reads back into as well.
     pub(crate) fn refusal(
         status: StatusCode,
-        reason: &str,
+        reason: RefusalReason,
         message: &str,
         extras: impl Serialize,
     ) -> Self {
@@ -88,7 +144,7 @@ impl Answer {
             status,
             &ErrorBody {
                 error: ErrorWords {
-                    reason: reason.to_owned(),
+                    reason: reason.word().to_owned(),
                     message: message.to_owned(),
                     extras,
                 },
@@ -102,7 +158,7 @@ impl Answer {
         });
         Self::error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
+            RefusalReason::Unavailable,
             "the platform could not reach its database: try again shortly",
         )
     }
@@ -114,7 +170,66 @@ mod tests {
     use serde::Serialize;
     use serde_json::json;
 
-    use super::{Answer, ErrorBody, NoExtras};
+    use super::{Answer, ErrorBody, NoExtras, RefusalReason};
+
+    #[test]
+    fn the_reasons_of_a_refusal_are_the_words_every_installation_writes() {
+        let words: Vec<&str> = RefusalReason::ALL.iter().map(|r| r.word()).collect();
+        assert_eq!(
+            words,
+            [
+                "not-signed-in",
+                "not-an-administrator",
+                "not-with-a-tool-credential",
+                "not-shared",
+                "not-a-contributor",
+                "no-grant",
+                "not-found",
+                "stand-in-sign-in",
+                "no-secret-key",
+                "sign-in-not-confirmed",
+                "method-not-allowed",
+                "malformed",
+                "invalid-name",
+                "reserved-name",
+                "name-taken",
+                "migrations-diverged",
+                "migration-failed",
+                "migration-refused",
+                "unknown-email",
+                "ambiguous-email",
+                "last-contributor",
+                "too-many",
+                "serving-changed",
+                "no-previous-version",
+                "busy",
+                "login-failed",
+                "connection-incomplete",
+                "changed-meanwhile",
+                "wrong-kind",
+                "structure-too-large",
+                "structure-unavailable",
+                "too-large",
+                "timed-out",
+                "unavailable",
+                "internal",
+                "storage-not-configured",
+                "outside-storage-root",
+                "directory-link",
+                "directory-missing",
+                "not-a-directory",
+                "directory-not-writable",
+                "directory-unusable",
+                "directory-in-use",
+                "invalid-issuer",
+                "identity-provider-unusable",
+            ]
+        );
+        // A word a newer server writes is read as none of them, and the
+        // reader that matched on text keeps the word whole.
+        assert_eq!(RefusalReason::of("a-newer-reason"), None);
+        assert_eq!(RefusalReason::of("Not-Found"), None);
+    }
 
     fn body_of(answer: &Answer) -> serde_json::Value {
         serde_json::from_slice(&answer.body).expect("the body is JSON")
@@ -122,7 +237,11 @@ mod tests {
 
     #[test]
     fn a_plain_refusal_has_its_status_its_reason_and_its_message() {
-        let answer = Answer::error(StatusCode::NOT_FOUND, "not-found", "no such thing");
+        let answer = Answer::error(
+            StatusCode::NOT_FOUND,
+            RefusalReason::NotFound,
+            "no such thing",
+        );
         assert_eq!(answer.status, StatusCode::NOT_FOUND);
         assert_eq!(
             body_of(&answer),
@@ -138,7 +257,7 @@ mod tests {
         }
         let answer = Answer::refusal(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "migration-refused",
+            RefusalReason::MigrationRefused,
             "no",
             Beside { rule: "no-drop" },
         );

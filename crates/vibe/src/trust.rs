@@ -29,7 +29,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::{CertificateError, ClientConfig, RootCertStore};
 
 /// The variable that names the file.
-pub const VARIABLE: &str = "VIBE_CA_FILE";
+pub const VARIABLE: &str = crate::config::Variable::CaFile.name();
 
 /// The largest file taken.
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -100,8 +100,7 @@ pub fn client_config() -> Result<Arc<ClientConfig>, ConfigError> {
 fn build() -> Result<Arc<ClientConfig>, ConfigError> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Some(path) = std::env::var_os(VARIABLE).filter(|v| !v.is_empty()) {
-        let path = Path::new(&path);
+    if let Some(path) = crate::config::settings().ca_file.as_deref() {
         for certificate in read_certificates(path).map_err(|what| what.at(path))? {
             roots
                 .add(certificate)

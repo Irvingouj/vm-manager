@@ -80,6 +80,7 @@ use super::{
     ListQuery, Metadata, OPERATION_TIME, Op, PAGE, Page, Position, Source, Unreachable, Until,
     content_type_of, is_content_type,
 };
+use crate::answer::RefusalReason;
 use crate::disk;
 use crate::log;
 use crate::random;
@@ -2004,28 +2005,42 @@ fn holds_a_file(
 
 // ---------------------------------------------------------------- the root
 
-words! {
-    /// Why a directory cannot be registered (blackbox/CONTRACT.md,
-    /// "Registering a Storage Resource"), in the table's order. No message
-    /// holds the directory's path.
-    #[derive(thiserror::Error)]
-    #[error("{}", self.message())]
-    Refused {
-        NotConfigured => "storage-not-configured",
-        Outside => "outside-storage-root",
-        Link => "directory-link",
-        Missing => "directory-missing",
-        NotADirectory => "not-a-directory",
-        NotWritable => "directory-not-writable",
-        Unusable => "directory-unusable",
-        InUse => "directory-in-use",
-        /// The file threads had no room, or another registration held the
-        /// check too long: try again.
-        Busy => "unavailable",
-    }
+/// Why a directory cannot be registered (blackbox/CONTRACT.md,
+/// "Registering a Storage Resource"), in the table's order. No message
+/// holds the directory's path. Its words are the API's refusal reasons
+/// ([`Refused::reason`]), written once in `answer::RefusalReason`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.message())]
+pub enum Refused {
+    NotConfigured,
+    Outside,
+    Link,
+    Missing,
+    NotADirectory,
+    NotWritable,
+    Unusable,
+    InUse,
+    /// The file threads had no room, or another registration held the
+    /// check too long: try again.
+    Busy,
 }
 
 impl Refused {
+    /// The `reason` an answer gives for it.
+    pub fn reason(self) -> RefusalReason {
+        match self {
+            Self::NotConfigured => RefusalReason::StorageNotConfigured,
+            Self::Outside => RefusalReason::OutsideStorageRoot,
+            Self::Link => RefusalReason::DirectoryLink,
+            Self::Missing => RefusalReason::DirectoryMissing,
+            Self::NotADirectory => RefusalReason::NotADirectory,
+            Self::NotWritable => RefusalReason::DirectoryNotWritable,
+            Self::Unusable => RefusalReason::DirectoryUnusable,
+            Self::InUse => RefusalReason::DirectoryInUse,
+            Self::Busy => RefusalReason::Unavailable,
+        }
+    }
+
     pub fn message(self) -> &'static str {
         match self {
             Self::NotConfigured => {

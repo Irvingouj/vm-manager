@@ -367,8 +367,13 @@ fn the_scanner_reads_what_it_should() {
             0,
         ),
         (
-            "fn f() { x.lock().unwrap_or_else(PoisonError::into_inner); }",
-            1,
+            "use std::sync::PoisonError;\nfn f() { x.lock().unwrap_or_else(PoisonError::into_inner); }",
+            2,
+        ),
+        // A name of ours that is not std's.
+        (
+            "mod mine { pub struct PoisonError; }\nfn f() { mine::PoisonError; }",
+            0,
         ),
     ] {
         assert_eq!(facts_of(code).std_locks, n, "{code}");
@@ -424,7 +429,8 @@ fn the_scanner_reads_what_it_should() {
     // Randomness, with aliases resolved.
     for (code, n) in [
         ("fn f() { getrandom::fill(&mut b); }", 1),
-        ("use getrandom as g;\nfn f() { g::fill(&mut b); }", 2),
+        // The import alone is no draw; the call through it is.
+        ("use getrandom as g;\nfn f() { g::fill(&mut b); }", 1),
         (
             "fn f() { Uuid::new_v4(); uuid::Uuid::now_v7(); Uuid::new_v7(); }",
             3,
@@ -452,6 +458,302 @@ fn the_scanner_reads_what_it_should() {
     );
     assert_eq!((f.std_locks, f.renames), (0, 0));
     assert_eq!(f.randomness, 1);
+}
+
+/// What a macro's arguments hold is read: as expressions where they parse as
+/// a comma-separated list (`format!`, `write!`, `println!`, `assert*!`,
+/// `vec![a, b]`, `matches!` when its pattern is an expression), as tokens
+/// where they do not (`select!`'s arms, `json!`, `vec![x; n]`, a pattern with a
+/// guard): paths resolved through the file's imports, methods with their number
+/// of arguments, string literals. One sample for each form and each detector.
+#[test]
+fn what_is_inside_a_macro_is_read_too() {
+    use scan::facts_of;
+    // Randomness: a path (aliased too), a literal, in each form.
+    for code in [
+        r#"fn f() { let a = format!("{}", uuid::Uuid::new_v4()); }"#,
+        r#"fn f() { write!(w, "{} {}", 1, Uuid::new_v4()); }"#,
+        r#"fn f() { println!("{}", getrandom::fill(&mut b)); }"#,
+        r#"fn f() { assert_eq!(a, uuid::Uuid::new_v4()); }"#,
+        r#"fn f() { assert!(matches!(x, Some(_)), "{}", uuid::Uuid::new_v4()); }"#,
+        r#"fn f() { let v = vec![uuid::Uuid::new_v4(), b]; }"#,
+        // Not a list of expressions: tokens.
+        r#"fn f() { let v = vec![uuid::Uuid::new_v4(); 3]; }"#,
+        r#"fn f() { let j = json!({ "id": uuid::Uuid::new_v4().to_string() }); }"#,
+        r#"fn f() { let h = html! { p { (uuid::Uuid::new_v4()) } }; }"#,
+        r#"fn f() { tokio::select! { x = a => { uuid::Uuid::new_v4(); } _ = b => {} } }"#,
+        r#"fn f() { matches!(x, Foo::A(_) if uuid::Uuid::new_v4() == y); }"#,
+        r#"fn f() { let a = format!("{}", ::getrandom::fill(&mut b)); }"#,
+        "use getrandom as g;\nfn f() { format!(\"{:?}\", g::fill(&mut b)); }",
+        "use uuid::Uuid as U;\nfn f() { format!(\"{}\", U::new_v4()); }",
+        r#"fn f() { tokio::select! { _ = a => { open("/dev/urandom"); } } }"#,
+        // A macro in an item position, in a statement, in a pattern's guard,
+        // in a macro in a macro.
+        r#"record! { Event = "e" { id: String = uuid::Uuid::new_v4() } }"#,
+        r#"fn f() { format!("{}", format!("{}", uuid::Uuid::new_v4())); }"#,
+        r#"fn f() { json!({ "a": format!("{}", uuid::Uuid::new_v4()) }); }"#,
+    ] {
+        assert!(facts_of(code).randomness >= 1, "{code}");
+    }
+    // A method or a variable named like a word is not a path to it.
+    for code in [
+        r#"fn f() { format!("{}", x.getrandom()); }"#,
+        r#"fn f() { json!({ "k": x.rand_core() }); }"#,
+        r#"fn f() { let j = json!({ "uuid": a.new_v4() }); }"#,
+        r#"fn f() { format!("{}", uuid::Builder::from_random_bytes(b)); }"#,
+    ] {
+        assert_eq!(facts_of(code).randomness, 0, "{code}");
+    }
+    // Locks, renames, modes, the client, the trust, the sealed forms.
+    for (code, pick) in [
+        (
+            r#"fn f() { format!("{:?}", std::sync::Mutex::new(1)); }"#,
+            (|f: &scan::Facts| f.std_locks) as fn(&scan::Facts) -> usize,
+        ),
+        (
+            r#"fn f() { json!({ "a": std::sync::RwLock::new(1) }); }"#,
+            |f| f.std_locks,
+        ),
+        (
+            r#"fn f() { println!("{:?}", std::fs::rename(a, b)); }"#,
+            |f| f.renames,
+        ),
+        (
+            r#"fn f() { select! { _ = a => { std::fs::rename(a, b); } } }"#,
+            |f| f.renames,
+        ),
+        (r#"fn f() { dbg!(std::fs::set_permissions(p, m)); }"#, |f| {
+            f.modes
+        }),
+        (r#"fn f() { json!({ "m": o.mode(0o600) }); }"#, |f| f.modes),
+        (
+            r#"fn f() { select! { _ = a => { o.set_mode(1); } } }"#,
+            |f| f.modes,
+        ),
+        (
+            r#"fn f() { format!("{:?}", std::os::unix::fs::PermissionsExt::from_mode(1)); }"#,
+            |f| f.modes,
+        ),
+        (
+            r#"fn f() { json!({ "c": rustls::ClientConfig::builder() }); }"#,
+            |f| f.trust_builders,
+        ),
+        (
+            r#"fn f() { assert!(ClientConfig::builder().is_ok()); }"#,
+            |f| f.trust_builders,
+        ),
+        (
+            r#"fn f() { select! { _ = a => { tokio_native_tls::TlsConnector::new(); } } }"#,
+            |f| f.client_words,
+        ),
+        (
+            r#"fn f() { format!("{:?}", hyper::client::conn::http1::handshake(io)); }"#,
+            |f| f.client_words,
+        ),
+        (r#"fn f() { json!({ "s": p.sealed_form() }); }"#, |f| {
+            f.sealed_callers
+        }),
+        (
+            r#"fn f() { format!("{}", crate::hidden::store(a, b)); }"#,
+            |f| f.sealed_callers,
+        ),
+        (r#"fn f() { format!("{}", a.split(':').count()); }"#, |f| {
+            f.colon_splits
+        }),
+        (
+            r#"fn f() { let t = Instant::now(); assert!(t.elapsed() < d); }"#,
+            |f| f.age_compares,
+        ),
+        (
+            r#"fn f() { let t = Instant::now(); assert!(x > 1, "{}", t.elapsed() < d); }"#,
+            |f| f.age_compares,
+        ),
+    ] {
+        assert_eq!(pick(&facts_of(code)), 1, "{code}");
+    }
+    // A hand `Serialize` that exposes a secret inside a macro; a `Drop` that
+    // writes inside one.
+    let f = facts_of(
+        "impl Serialize for A { fn serialize(&self) { write!(w, \"{}\", self.0.expose()); } }\n\
+         impl Serialize for B { fn serialize(&self) { json!({ \"a\": self.0.expose() }); } }\n\
+         impl Serialize for C { fn serialize(&self) { format!(\"{}\", self.0.len()); } }\n\
+         impl Drop for D { fn drop(&mut self) { debug_assert!({ self.0.fill(0); true }); } }\n\
+         impl Drop for E { fn drop(&mut self) { select! { _ = a => { self.0.clear(); } } } }\n\
+         impl Drop for F { fn drop(&mut self) { println!(\"{}\", self.0.len()); } }",
+    );
+    assert_eq!(f.serialize_exposers, ["A", "B"]);
+    assert_eq!(f.drop_writes, ["D", "E"]);
+    // What is a test is still not read, macros or not.
+    let f = facts_of(
+        "#[cfg(test)]\nmod t { fn f() { format!(\"{}\", Uuid::new_v4()); } }\n\
+         #[test]\nfn x() { json!({ \"a\": Uuid::new_v4() }); }",
+    );
+    assert_eq!(f.randomness, 0);
+}
+
+/// The reader of the fields of `record_type!`, of what reads a secret out,
+/// of the aliases and the `cfg`s: a sample for each, and a negative for each.
+#[test]
+fn the_scanner_reads_records_exposures_aliases_and_cfgs() {
+    use scan::facts_of;
+    // M1: a log record's field named like a secret, whatever its type; a
+    // lifetime, attributes, the other fields are read; a definition that
+    // makes a struct and is not read is told.
+    let f = facts_of(
+        "record_type! {\n\
+             /// doc\n\
+             Leaky<'a> = \"leaky\", Warn {\n\
+                 #[serde(skip_serializing_if = \"Option::is_none\")]\n\
+                 password: Option<&'a str>,\n\
+                 application: &'a str,\n\
+                 session_token: Hidden<String>\n\
+             }\n\
+         }\n\
+         log::record_type! { Fine = \"fine\", Info { reason: &'static str, } }\n\
+         record_type! { Empty = \"empty\", Info {} }",
+    );
+    assert_eq!(
+        f.record_secret_fields,
+        ["Leaky.password", "Leaky.session_token"]
+    );
+    assert!(f.unread_macros.is_empty());
+    let f = facts_of("record_type! { Broken = , }");
+    assert_eq!(f.unread_macros, ["record_type! (unparsed)"]);
+    let f = facts_of(
+        "macro_rules! record_type { () => { struct A {} } }\n\
+         macro_rules! makes_fields { ($n:ident) => { pub struct $n { password: String } } }\n\
+         macro_rules! plain { ($n:ident) => { fn $n() {} } }",
+    );
+    assert_eq!(f.unread_macros, ["makes_fields"]);
+    // M2: every form of reading a secret out; a named method of another kind is
+    // not one; a `serialize_with` and a `with` are counted, a `deserialize_with`
+    // is not.
+    for (code, n) in [
+        ("fn f() { x.expose(); }", 1),
+        ("fn f() { x.expose::<T>(); }", 1),
+        ("fn f() { HiddenText::expose(&x); }", 1),
+        ("fn f() { crate::hidden::Hidden::<String>::expose(&x); }", 1),
+        (
+            "use crate::hidden::HiddenText as H;\nfn f() { H::expose(&x); }",
+            1,
+        ),
+        ("fn f() { let g = HiddenText::expose; }", 1),
+        ("fn f() { format!(\"{}\", x.expose()); }", 1),
+        ("fn f() { json!({ \"a\": x.expose::<String>() }); }", 1),
+        ("fn f() { json!({ \"a\": H::expose(&x) }); }", 1),
+        (
+            "fn f() { select! { _ = a => { x.expose::<Vec<u8>>(); } } }",
+            1,
+        ),
+        ("fn f() { x.exposed(); expose(); y.expose_all(); }", 0),
+        (
+            "fn f() { json!({ \"expose\": 1, \"a\": b.expose_not() }); }",
+            0,
+        ),
+    ] {
+        assert_eq!(facts_of(code).expose_calls, n, "{code}");
+    }
+    for (code, n) in [
+        ("struct A { #[serde(serialize_with = \"f\")] a: u8 }", 1),
+        ("struct A { #[serde(with = \"m\", default)] a: u8 }", 1),
+        (
+            "struct A { #[serde(default, serialize_with = \"f\")] a: u8, #[serde(with = \"m\")] b: u8 }",
+            2,
+        ),
+        ("struct A { #[serde(deserialize_with = \"f\")] a: u8 }", 0),
+        ("struct A { #[serde(rename = \"with\")] a: u8 }", 0),
+    ] {
+        assert_eq!(facts_of(code).serde_with, n, "{code}");
+    }
+    // L1: a `type` alias, chained or through a `use`, a qualified self path,
+    // a name imported two ways.
+    for code in [
+        "type Id = uuid::Uuid;\nfn f() { Id::new_v4(); }",
+        "use uuid::Uuid;\ntype Id = Uuid;\ntype Other = Id;\nfn f() { Other::new_v4(); }",
+        "fn f() { <uuid::Uuid>::new_v4(); }",
+        "use uuid::Uuid;\nfn f() { <Uuid as Default>::new_v4(); }",
+        "use uuid::Uuid;\nfn f() { <Uuid>::new_v4(); }",
+        "use mine::Uuid;\nfn g() { Uuid::now(); }\nmod m { use uuid::Uuid; fn f() { Uuid::new_v4(); } }",
+        "type Fill = getrandom::fill;\nfn f() { Fill(&mut b); }",
+    ] {
+        assert!(facts_of(code).randomness >= 1, "{code}");
+    }
+    assert_eq!(
+        facts_of("type Id = mine::Thing;\nfn f() { Id::new_v4(); }").randomness,
+        0
+    );
+    // L2: a range's end is a path, a method's name is not.
+    for code in [
+        "fn f() { vec![0..getrandom::fill(&mut b)]; }",
+        "fn f() { json!({ \"a\": 0..=getrandom::fill(&mut b) }); }",
+        "fn f() { select! { _ = a => { for i in 0..uuid::Uuid::new_v4() {} } } }",
+    ] {
+        assert_eq!(facts_of(code).randomness, 1, "{code}");
+    }
+    assert_eq!(
+        facts_of("fn f() { json!({ \"a\": x.getrandom::fill(&mut b) }); }").randomness,
+        0
+    );
+    // L4: what is only a test, by its predicate and its path.
+    for (code, n) in [
+        ("#[cfg(test)]\nfn f() { Uuid::new_v4(); }", 0),
+        ("#[cfg(all(test, unix))]\nfn f() { Uuid::new_v4(); }", 0),
+        ("#[cfg(all(unix, test))]\nfn f() { Uuid::new_v4(); }", 0),
+        ("#[test]\nfn f() { Uuid::new_v4(); }", 0),
+        ("#[tokio::test]\nasync fn f() { Uuid::new_v4(); }", 0),
+        ("#[sqlx::test]\nasync fn f() { Uuid::new_v4(); }", 0),
+        (
+            "#[cfg(test)]\nmacro_rules! m { () => { Uuid::new_v4() } }",
+            0,
+        ),
+        (
+            "#[cfg(feature = \"latest\")]\nfn f() { Uuid::new_v4(); }",
+            1,
+        ),
+        (
+            "#[cfg(feature = \"attestation\")]\nfn f() { Uuid::new_v4(); }",
+            1,
+        ),
+        (
+            "#[cfg(any(not(test), unix))]\nfn f() { Uuid::new_v4(); }",
+            1,
+        ),
+        ("#[cfg(any(test, unix))]\nfn f() { Uuid::new_v4(); }", 1),
+        ("#[cfg(not(test))]\nfn f() { Uuid::new_v4(); }", 1),
+        ("#[cfg(unix)]\nfn f() { Uuid::new_v4(); }", 1),
+        ("#[cfg(feature = \"test\")]\nfn f() { Uuid::new_v4(); }", 1),
+    ] {
+        assert_eq!(facts_of(code).randomness, n, "{code}");
+    }
+    // L5: a local named like a crate, a module named like a word, a type of
+    // another crate: none is the thing.
+    for code in [
+        "fn f(rand: u8) { format!(\"{}\", rand); }",
+        "fn f() { let getrandom = 1; json!({ \"a\": getrandom }); }",
+        "mod http2_notes { pub fn f() {} }\nfn g() { http2_notes::f(); }",
+        "mod http2 { pub fn f() {} }\nfn g() { crate::http2::f(); }",
+        "use mine::PoisonError;\nfn g() { PoisonError::f(); }",
+        "use mine::TlsConnector;\nfn g() { TlsConnector; }",
+    ] {
+        let f = facts_of(code);
+        assert_eq!(
+            (f.randomness, f.client_words, f.std_locks),
+            (0, 0, 0),
+            "{code}"
+        );
+    }
+    assert_eq!(facts_of("fn f() { rand::random(); }").randomness, 1);
+    assert_eq!(
+        facts_of("fn f() { hyper::client::conn::http2::handshake(io); }").client_words,
+        1
+    );
+    // L6: an `include!` is counted, in a function and in an item, whatever it
+    // includes.
+    assert_eq!(
+        facts_of("mod v { include!(concat!(env!(\"OUT_DIR\"), \"/v.rs\")); }\nfn f() { include!(\"x.rs\"); }").includes,
+        2
+    );
+    assert_eq!(facts_of("fn f() { include_str!(\"x.txt\"); }").includes, 0);
 }
 
 /// A secret is never a bare `String`, bytes or array, in a named field, an
@@ -512,6 +814,168 @@ fn a_field_named_like_a_secret_is_a_hidden_value() {
          are not a secret and are listed with their reason",
         &found,
         &BARE_SECRET_FIELDS,
+    );
+}
+
+/// A log record is not given a secret: a field of a `record_type!` named like
+/// one is refused whatever its type (a record is written out whole, and a
+/// `Hidden` cannot be, so a field that says secret there is a plain value
+/// somebody named after one).
+const RECORD_SECRET_FIELDS: [(&str, usize); 0] = [];
+
+#[test]
+fn a_log_record_has_no_field_named_like_a_secret() {
+    let found = counted(&[], |f| f.record_secret_fields.len());
+    hold(
+        "a field of a log record named like a secret",
+        "A log record says what happened and never holds a secret (AGENTS.md, rule 9): rename the \
+         field for what it is, or leave it out",
+        &found,
+        &RECORD_SECRET_FIELDS,
+    );
+}
+
+#[test]
+fn a_macro_that_makes_fields_is_one_the_scanner_reads() {
+    let mut unread = Vec::new();
+    for (file, facts) in facts() {
+        for name in &facts.unread_macros {
+            unread.push(format!("{file}: {name}"));
+        }
+    }
+    assert!(
+        unread.is_empty(),
+        "{}\n\nA `macro_rules!` with a `struct` in its body makes fields the secret detector does \
+         not see. Teach `support/scan.rs` its grammar (as `record_type!`'s) and list it in \
+         `FIELD_MACROS_READ`, or write the types out.",
+        unread.join("\n")
+    );
+}
+
+/// Where a secret is read out (`.expose()`, `Hidden::expose(&x)`, in a macro
+/// too): every call, by file, with what the secret is used for there. A new
+/// place is a new line here, and the list only shrinks. `HiddenText::as_str`
+/// is the other reader; it cannot be told from any `as_str` without types and
+/// is not counted.
+const EXPOSE_CALLS: [(&str, usize); 26] = [
+    // `MadeView.credential`: the credential answered once to the person who asked for it.
+    ("crates/vibe/src/api/credentials.rs", 1),
+    // `InstallationKey::expose`: hands the key's bytes on to the sealing.
+    ("crates/vibe/src/credentials/key.rs", 1),
+    // the key the sealing's keys are derived from, and the token that is sealed.
+    ("crates/vibe/src/credentials/seal.rs", 2),
+    // the two keys the identity tag is a MAC under.
+    ("crates/vibe/src/executor/identity.rs", 2),
+    // the role's password, sent to the database in its startup.
+    ("crates/vibe/src/executor/wire.rs", 1),
+    // the setup credential, given once to the person starting the program.
+    ("crates/vibe/src/main.rs", 2),
+    // the client secret, to be sealed.
+    ("crates/vibe/src/oidc/connection.rs", 1),
+    // the sign-in's state, nonce and code, put in the redirect to the provider and read back.
+    ("crates/vibe/src/oidc/mod.rs", 6),
+    // the form of a call to the provider's token endpoint (code, verifier, refresh token, client secret, Basic) and the ID token's verification.
+    ("crates/vibe/src/oidc/provider.rs", 7),
+    // the nonce, compared in constant time with the token's.
+    ("crates/vibe/src/oidc/token.rs", 1),
+    // the grant in the tool's redirect, the credential answered once, the sign-in's value.
+    ("crates/vibe/src/oidc/tool.rs", 3),
+    // the seed a sign-in's nonce, verifier and sealed state are made from.
+    ("crates/vibe/src/oidc/under_way.rs", 10),
+    // `Password::verifier`: the SCRAM verifier made of the password.
+    ("crates/vibe/src/own_db/known.rs", 1),
+    // a fresh platform password sealed, and the runtime password given to the address.
+    ("crates/vibe/src/own_db/mod.rs", 2),
+    // the roles' passwords sent to the database when they are made, and sealed.
+    ("crates/vibe/src/own_db/provision.rs", 4),
+    // the platform password the relay connects with.
+    ("crates/vibe/src/own_db/relay.rs", 1),
+    // the private key hashed into a certificate's mark, and read as a key.
+    ("crates/vibe/src/own_tls.rs", 2),
+    // the address's password given to the connection's configuration.
+    ("crates/vibe/src/platform_db/address.rs", 1),
+    // `Login::password`: where a check connects with it; the login is written out only through `sealed_form`.
+    ("crates/vibe/src/resources/connection.rs", 1),
+    // the random part of the setup credential.
+    ("crates/vibe/src/setup.rs", 1),
+    // `OidcBody.client_secret` the tool sends once.
+    ("crates/vibe/src/tool/admin.rs", 1),
+    // the verifier and the grant the browser tool sends in a sign-in's body.
+    ("crates/vibe/src/tool/browser.rs", 4),
+    // the `Bearer` header of the tool's calls.
+    ("crates/vibe/src/tool/client.rs", 1),
+    // the credential the tool keeps in its file, written by `Kept`.
+    ("crates/vibe/src/tool/credential_file.rs", 1),
+    // the local run's key, written to its file.
+    ("crates/vibe/src/tool/local/postgres.rs", 1),
+    // the credential's digest, made when it is checked.
+    ("crates/vibe/src/tool_credentials.rs", 1),
+];
+
+#[test]
+fn a_secret_is_read_out_only_where_it_is_used() {
+    let found = counted(&["crates/vibe/src/hidden.rs"], |f| f.expose_calls);
+    hold(
+        "a call of `expose`",
+        "Read a secret out only where it is used (sent to the database, compared, sealed); add the \
+         place here with its reason",
+        &found,
+        &EXPOSE_CALLS,
+    );
+}
+
+/// `#[serde(serialize_with = ..)]` and `#[serde(with = ..)]` by file: a field
+/// written by a function of its own, which is how a secret could leave
+/// without an `impl Serialize` that calls `expose`.
+const SERDE_WITH: [(&str, usize); 2] = [
+    // `as_text`: an entry's id written as a string (`collect_str(&i64)`).
+    ("crates/vibe/src/app_logs.rs", 1),
+    // `store_password`: a Resource's login written through `sealed_form`, the
+    // named place a secret is stored (`SEALED_CALLERS`).
+    ("crates/vibe/src/resources/connection.rs", 1),
+];
+
+/// A file with a `serialize_with` that also calls `expose`, with what each
+/// does: `resources/connection.rs`'s `store_password` calls `sealed_form`
+/// only; the `expose` there is `Login::password`, a getter for the checks.
+const SERDE_WITH_AND_EXPOSE: [&str; 1] = ["crates/vibe/src/resources/connection.rs"];
+
+#[test]
+fn a_field_is_written_by_a_function_of_its_own_only_where_it_is_listed() {
+    let found = counted(&[], |f| f.serde_with);
+    hold(
+        "a `serialize_with` or `with` attribute",
+        "A function that writes a field out may write a secret: list it here with what it writes, \
+         and it may call no `expose`",
+        &found,
+        &SERDE_WITH,
+    );
+    for (file, facts) in facts() {
+        assert!(
+            facts.serde_with == 0
+                || facts.expose_calls == 0
+                || file.ends_with("hidden.rs")
+                || SERDE_WITH_AND_EXPOSE.contains(&file.as_str()),
+            "{file} has a `serialize_with` or `with` and calls `expose`: a secret may be written by it"
+        );
+    }
+}
+
+/// `include!`: code outside the scan.
+const INCLUDES: [(&str, usize); 1] = [
+    // `tool/template.rs`: the versions `build.rs` writes to `OUT_DIR`
+    // (`versions.rs`, constants of the fixture projects' template).
+    ("crates/vibe/src/tool/template.rs", 1),
+];
+
+#[test]
+fn no_code_is_included_that_the_scan_does_not_read() {
+    let found = counted(&[], |f| f.includes);
+    hold(
+        "an `include!`",
+        "Code included from another file is not read by these tests; write it as a module",
+        &found,
+        &INCLUDES,
     );
 }
 

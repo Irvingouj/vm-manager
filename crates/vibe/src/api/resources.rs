@@ -390,31 +390,33 @@ impl Api {
             }
             return Err(ApiError::LoginFailed(checked.failures));
         }
-        Ok(match self.resources.register(new, &user.id).await? {
-            Registered::Registered(resource) => {
-                log::report(&ResourceRegistered {
-                    resource: &resource.name,
-                    kind: resource.kind.word(),
-                    by: &user.id,
-                });
-                for warning in &checked.warnings {
-                    log::report(&ResourceLoginWarning {
+        Ok(
+            match self.resources.register(new, user.id.as_str()).await? {
+                Registered::Registered(resource) => {
+                    log::report(&ResourceRegistered {
                         resource: &resource.name,
-                        login: warning.login,
-                        reason: warning.reason,
+                        kind: resource.kind.word(),
+                        by: user.id.as_str(),
                     });
+                    for warning in &checked.warnings {
+                        log::report(&ResourceLoginWarning {
+                            resource: &resource.name,
+                            login: warning.login,
+                            reason: warning.reason,
+                        });
+                    }
+                    Answer::json(
+                        StatusCode::CREATED,
+                        &RegisteredView {
+                            resource: ResourceView::of(&resource),
+                            warnings: Cow::Borrowed(&checked.warnings),
+                        },
+                    )
                 }
-                Answer::json(
-                    StatusCode::CREATED,
-                    &RegisteredView {
-                        resource: ResourceView::of(&resource),
-                        warnings: Cow::Borrowed(&checked.warnings),
-                    },
-                )
-            }
-            Registered::NameTaken => return Err(ApiError::NameTaken(Taken::Resource)),
-            Registered::TooMany => return Err(ApiError::TooMany(Full::Resources)),
-        })
+                Registered::NameTaken => return Err(ApiError::NameTaken(Taken::Resource)),
+                Registered::TooMany => return Err(ApiError::TooMany(Full::Resources)),
+            },
+        )
     }
 
     /// `POST /v1/resources` of a Storage Resource (blackbox/CONTRACT.md,
@@ -479,7 +481,7 @@ impl Api {
                 backend,
             },
         };
-        match self.resources.register(new, &user.id).await {
+        match self.resources.register(new, user.id.as_str()).await {
             Ok(Registered::Registered(resource)) => {
                 root.release(prepared.claim());
                 Ok(Answer::json(
@@ -601,7 +603,7 @@ impl Api {
         // Recorded before the statement is sent: a request given up while
         // the removal is on its way owes the same record as one whose
         // answer is lost.
-        resource.expect_removal(&user.id);
+        resource.expect_removal(user.id.as_str());
         let mut unsettled = resources::Unsettled::new(&self.resources, resource);
         let removed = match tokio::time::timeout(
             WRITE_ROW_WAIT,
@@ -634,10 +636,9 @@ impl Api {
         unsettled.settled();
         // The record is written once the removal is in force, before the
         // cleaning: a request given up meanwhile still has it.
-        log::report(&resources::ResourceRemoved {
-            resource: &resource.name,
-            by: &user.id,
-        });
+        // Written once for the removal: a reading that found the row gone
+        // before `clear_removal` has written it already.
+        resource.report_removal(user.id.as_str());
         let directory_cleaned = match resource.kind {
             // Cleaned only while the directory is held (`forget_removed`):
             // without the hold it is left, and the answer says so.
@@ -748,7 +749,7 @@ impl Api {
         log::report(&ResourceChanged {
             resource: &resource.name,
             fields,
-            by: &user.id,
+            by: user.id.as_str(),
         });
         // The answer is the view, as it is now; the Grants, if memory did
         // not know them, are read back within the request's bound, under
@@ -814,10 +815,11 @@ impl Api {
         let current = resource.connection();
         let new = match &current {
             Some(current) => resources::Connection::new(
-                change
-                    .host
-                    .clone()
-                    .unwrap_or_else(|| current.host().to_owned()),
+                match &change.host {
+                    Some(host) => host.clone(),
+                    None => resources::DatabaseHost::new(current.host())
+                        .map_err(|_| ApiError::Internal)?,
+                },
                 change.port.unwrap_or_else(|| current.port()),
                 change
                     .database
@@ -851,11 +853,11 @@ impl Api {
                 if change.read.is_none() {
                     missing.push("read");
                 }
-                if !missing.is_empty() {
+                let Some(host) = change.host.clone().filter(|_| missing.is_empty()) else {
                     return Err(ApiError::ConnectionIncomplete(missing));
-                }
+                };
                 resources::Connection::new(
-                    change.host.clone().unwrap_or_default(),
+                    host,
                     change.port.unwrap_or_default(),
                     change.database.clone().unwrap_or_default(),
                     change
@@ -973,7 +975,7 @@ impl Api {
         log::report(&ResourceLoginsReplaced {
             resource: &resource.name,
             members: &change.members,
-            by: &user.id,
+            by: user.id.as_str(),
         });
         for warning in &checked.warnings {
             log::report(&ResourceLoginWarning {
@@ -1127,7 +1129,7 @@ impl Api {
         // Recorded before the statement is sent: a request its sender gives
         // up owes the same record and cleaning as one whose answer is lost.
         let ours = resource.expect_location_change_if_none_for(
-            &user.id,
+            user.id.as_str(),
             new_path.clone(),
             made_marker,
             made_staging,
@@ -1165,7 +1167,7 @@ impl Api {
                 // up meanwhile still has the record of the change in force.
                 log::report(&resources::ResourceLocationChanged {
                     resource: name,
-                    by: &user.id,
+                    by: user.id.as_str(),
                 });
                 current.clean(std::time::Duration::from_secs(5)).await;
                 Ok(Answer::json(
@@ -1321,7 +1323,7 @@ impl Api {
         }
         let granted = self
             .resources
-            .write_grant(&resource, &group, Some(level), &user.id)
+            .write_grant(&resource, &group, Some(level), user.id.as_str())
             .await?;
         match granted {
             GrantWritten::Written(change) => Ok(Answer::json(
@@ -1358,7 +1360,7 @@ impl Api {
         let GroupPath(group) = group?;
         let revoked = self
             .resources
-            .write_grant(&resource, group.as_str(), None, &user.id)
+            .write_grant(&resource, group.as_str(), None, user.id.as_str())
             .await?;
         match revoked {
             GrantWritten::Written(change) => Ok(Answer::json(
@@ -1390,7 +1392,7 @@ impl Api {
         let resource = self.found(name).await?;
         let pull = Pull {
             request,
-            user: &user.id,
+            user: user.id.as_str(),
             resource: name,
         };
         match self
@@ -1509,7 +1511,7 @@ impl Api {
                 &StructureView {
                     resource: Cow::Borrowed(name),
                     kind: ResourceKind::Postgres,
-                    fingerprint: Cow::Borrowed(&pulled.fingerprint),
+                    fingerprint: Cow::Borrowed(pulled.fingerprint.as_str()),
                     your_access: held,
                     schema_ts: Cow::Borrowed(&pulled.schema_ts),
                     unsupported: Cow::Borrowed(&pulled.unsupported),

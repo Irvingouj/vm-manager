@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::answer::{ErrorBody, NoExtras};
+use crate::answer::{ErrorBody, NoExtras, RefusalReason};
 use crate::open::Open;
 pub(crate) use crate::own_db::Recorded;
 use crate::registry::{DeclaredAccess, Entry, Named, VersionRecord};
@@ -62,13 +62,17 @@ impl Extras<'static> {
     /// is empty), and nothing for a reason that has none or that this
     /// program does not know.
     pub(crate) fn of(reason: &str, rest: &Open) -> Self {
-        let read = match reason {
-            "migration-failed" => rest.to().map(Self::MigrationFailed),
-            "migration-refused" => rest.to().map(Self::MigrationRefused),
-            "login-failed" => rest.to().map(Self::LoginFailed),
-            "no-grant" => rest.to().map(Self::NoGrant),
-            "unknown-email" | "ambiguous-email" => rest.to().map(Self::Email),
-            "last-contributor" | "too-many" => rest.to().map(Self::Entries),
+        let read = match RefusalReason::of(reason) {
+            Some(RefusalReason::MigrationFailed) => rest.to().map(Self::MigrationFailed),
+            Some(RefusalReason::MigrationRefused) => rest.to().map(Self::MigrationRefused),
+            Some(RefusalReason::LoginFailed) => rest.to().map(Self::LoginFailed),
+            Some(RefusalReason::NoGrant) => rest.to().map(Self::NoGrant),
+            Some(RefusalReason::UnknownEmail | RefusalReason::AmbiguousEmail) => {
+                rest.to().map(Self::Email)
+            }
+            Some(RefusalReason::LastContributor | RefusalReason::TooMany) => {
+                rest.to().map(Self::Entries)
+            }
             _ => return Self::Nothing(NoExtras {}),
         };
         read.unwrap_or(Self::Nothing(NoExtras {}))
@@ -79,10 +83,20 @@ impl Extras<'static> {
 /// reason.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Refusal {
+    /// The word as the server wrote it, kept whole: a word a newer server
+    /// writes is no [`RefusalReason`] ([`Refusal::is`] is false for every one)
+    /// and the tool still ends with it.
     pub reason: String,
     /// Empty when the body had none.
     pub message: String,
     pub extras: Extras<'static>,
+}
+
+impl Refusal {
+    /// Whether the server refused for `reason`.
+    pub(crate) fn is(&self, reason: RefusalReason) -> bool {
+        RefusalReason::of(&self.reason) == Some(reason)
+    }
 }
 
 impl<'de> Deserialize<'de> for Refusal {
@@ -797,7 +811,7 @@ pub(crate) struct VersionBody<'a> {
     pub declared_access: Open,
     pub git_commit: &'a str,
     pub migrations: Vec<MigrationBody<'a>>,
-    pub structures: &'a BTreeMap<String, String>,
+    pub structures: &'a BTreeMap<String, crate::structure::Fingerprint>,
 }
 
 /// A migration of a Version's body.
@@ -847,7 +861,7 @@ mod tests {
     };
     use hyper::StatusCode;
 
-    use crate::answer::{Answer, ErrorBody, ErrorWords, NoExtras};
+    use crate::answer::{Answer, ErrorBody, ErrorWords, NoExtras, RefusalReason};
 
     /// `extras` written beside `reason` and `message`, as the API writes
     /// them, and the wire as it is.
@@ -881,7 +895,7 @@ mod tests {
     fn answered(reason: &str, extras: Extras<'_>) -> String {
         let answer = Answer::refusal(
             StatusCode::UNPROCESSABLE_ENTITY,
-            reason,
+            RefusalReason::of(reason).expect("a word of the set"),
             "a sentence",
             extras,
         );
@@ -1485,14 +1499,19 @@ mod view_tests {
                 json!({"name": "shop", "description": description})
             );
             let read = ApiJson::<CreateIn>::parse(&text).expect("taken");
-            assert_eq!(read.name, "shop");
-            assert_eq!(read.description.as_deref(), description);
+            let (name, read_description) = read
+                .into_name()
+                .map_err(|error| error.reason().word())
+                .expect("a name");
+            assert_eq!(name.as_str(), "shop");
+            assert_eq!(read_description.as_deref(), description);
         }
     }
 
     #[test]
     fn the_version_body_is_taken_by_the_strict_reader_with_the_same_values() {
-        let fingerprint = format!("sha256:{}", "a".repeat(64));
+        let fingerprint = crate::structure::Fingerprint::new(&format!("sha256:{}", "a".repeat(64)))
+            .expect("a fingerprint");
         let structures = BTreeMap::from([("orders".to_owned(), fingerprint)]);
         let body = VersionBody {
             bundle: "bundle text",
@@ -1585,7 +1604,13 @@ mod view_tests {
             .expect("taken")
             .into_versions()
             .expect("taken");
-        assert_eq!(read, (5, 2));
+        assert_eq!(
+            (
+                read.from.get(),
+                read.to.map(crate::version_number::VersionNumber::get)
+            ),
+            (5, Some(2))
+        );
     }
 
     #[test]
@@ -1756,7 +1781,13 @@ mod view_tests {
             .into_change()
             .expect("taken");
         assert_eq!(
-            (read.host.as_deref(), read.port, read.database),
+            (
+                read.host
+                    .as_ref()
+                    .map(crate::resources::DatabaseHost::as_str),
+                read.port,
+                read.database
+            ),
             (Some("h.example.test"), Some(5433), None)
         );
         assert_eq!(read.read.as_ref().map(|login| login.role()), Some("reader"));

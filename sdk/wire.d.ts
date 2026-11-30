@@ -80,3 +80,18 @@ export declare function listOf(value: unknown): WireList;
 export declare function refusedOf(answer: unknown): PlatformError;
 /** The `PlatformError` of the host's `{ error: { kind, ... } }`. */
 export declare function failedOf(answer: unknown): PlatformError;
+/**
+ * What an operation's answer gives: its `ok`, or the error it rejects with
+ * (a refusal, a failure, or `unreadable` when the answer is none of the
+ * three). The one reader of the answer's envelope.
+ */
+export declare function settle(answer: unknown): unknown;
+/** The id of the transaction `tx.begin` answered (its `ok`), or `unreadable()`. */
+export declare function beginOf(answer: unknown): string;
+/**
+ * The error of a rejected `fetch` of the platform, which marks a refusal
+ * (`refused`) or a failure (`failure`) on what it throws (the engine's
+ * prelude, ADR 0024): the `PlatformError` it is, or undefined for any other
+ * rejection.
+ */
+export declare function rejectionOf(error: unknown): PlatformError | undefined;

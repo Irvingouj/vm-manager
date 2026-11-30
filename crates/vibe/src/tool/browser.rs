@@ -56,6 +56,7 @@ use url::{Url, form_urlencoded};
 
 use super::client::{self, Installation, Reply, Sign};
 use super::{Ending, Exit, failed, json_of, not_success, refusal, unexpected};
+use crate::answer::RefusalReason;
 use crate::credentials::secret::Secret;
 use crate::oidc::tool::{check_code, shown_code};
 use crate::oidc::under_way::MAX_MACHINE;
@@ -250,23 +251,15 @@ fn machine_name() -> String {
 /// The command that opens the browser, without the address: the words of
 /// `BROWSER` when it is set, else the system's own when there is a display.
 fn opener() -> Option<Vec<String>> {
-    if let Some(browser) = std::env::var_os("BROWSER") {
-        let words: Vec<String> = browser
-            .to_string_lossy()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
-        if !words.is_empty() {
-            return Some(words);
-        }
+    let settings = crate::config::settings();
+    if !settings.browser.is_empty() {
+        // Copied: the words are handed to a child process once.
+        return Some(settings.browser.clone());
     }
     if cfg!(target_os = "macos") {
         return Some(vec!["open".to_owned()]);
     }
-    let display = ["DISPLAY", "WAYLAND_DISPLAY"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
-    display.then(|| vec!["xdg-open".to_owned()])
+    settings.display.then(|| vec!["xdg-open".to_owned()])
 }
 
 /// Starts the opener with the address as its last argument, without
@@ -546,7 +539,7 @@ async fn poll(
 /// sign-in-not-confirmed`): the poll asks again.
 fn is_pending(reply: &Reply) -> bool {
     reply.status == StatusCode::CONFLICT
-        && refusal(reply).is_some_and(|refusal| refusal.reason == "sign-in-not-confirmed")
+        && refusal(reply).is_some_and(|refusal| refusal.is(RefusalReason::SignInNotConfirmed))
 }
 
 /// `sign-in-not-finished`: the address again and the command to run.

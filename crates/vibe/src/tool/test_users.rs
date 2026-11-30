@@ -16,7 +16,8 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
 use super::{Ending, Exit};
-use crate::resources::{ResourceName, fits_text};
+use crate::resources::{Group, ResourceName};
+use crate::user::UserId;
 use authz::AccessLevel;
 
 /// The file's name in the project.
@@ -159,8 +160,8 @@ impl Serialize for Json {
 
 /// A test User of the file.
 pub struct TestUser {
-    pub id: String,
-    pub groups: Vec<String>,
+    pub id: UserId,
+    pub groups: Vec<Group>,
     /// `displayName`, when the file gives one.
     pub display_name: Option<String>,
     pub email: Option<String>,
@@ -168,8 +169,8 @@ pub struct TestUser {
 
 /// A Grant of the file.
 pub struct TestGrant {
-    pub group: String,
-    pub resource: String,
+    pub group: Group,
+    pub resource: ResourceName,
     pub access: AccessLevel,
 }
 
@@ -237,12 +238,6 @@ fn wrong(what: &str, command: &str) -> Ending {
             "{FILE} {what}. It holds the project's test Users and their Grants: {{ \"users\": [ {{ \"id\", \"displayName\", \"email\", \"groups\": [...] }} ], \"grants\": [ {{ \"group\", \"resource\", \"access\": \"structure\" | \"read\" | \"write\" }} ] }}. Correct it, then run {command} again"
         ),
     )
-}
-
-/// Whether `text` is 1 to 256 bytes with no control character: a User's id
-/// and a Group, as the API takes them.
-fn is_name(text: &str) -> bool {
-    fits_text(text, 256)
 }
 
 /// What is wrong with the file's content, and where: the words that follow
@@ -339,36 +334,43 @@ fn checked(whole: Json) -> Result<TestUsersFile, FileProblem> {
         }
         let id = match user.get("id") {
             None => return Err(FileProblem::UserWithoutId { index }),
-            Some(Json::String(id)) if is_name(id) => id,
+            Some(Json::String(id)) => {
+                UserId::new(id).map_err(|_| FileProblem::UserIdNotAName { index })?
+            }
             Some(_) => return Err(FileProblem::UserIdNotAName { index }),
         };
-        if !ids.insert(id.as_str()) {
-            return Err(FileProblem::TwoUsers { id: id.clone() });
+        if !ids.insert(id.clone()) {
+            return Err(FileProblem::TwoUsers {
+                id: id.as_str().to_owned(),
+            });
         }
+        let id = id.as_str();
         let groups = match user.get("groups") {
             None => {
                 return Err(FileProblem::UserWithoutGroups {
                     index,
-                    id: id.clone(),
+                    id: id.to_owned(),
                 });
             }
             Some(Json::Array(groups)) => groups,
             Some(_) => {
                 return Err(FileProblem::GroupsNotAList {
                     index,
-                    id: id.clone(),
+                    id: id.to_owned(),
                 });
             }
         };
         let mut read_groups = Vec::with_capacity(groups.len());
         for (g, group) in groups.iter().enumerate() {
             match group {
-                Json::String(group) if is_name(group) => read_groups.push(group.clone()),
+                Json::String(group) if let Ok(group) = Group::new(group) => {
+                    read_groups.push(group);
+                }
                 _ => {
                     return Err(FileProblem::NotAGroup {
                         index,
                         group: g,
-                        id: id.clone(),
+                        id: id.to_owned(),
                     });
                 }
             }
@@ -380,13 +382,13 @@ fn checked(whole: Json) -> Result<TestUsersFile, FileProblem> {
                 return Err(FileProblem::UserFieldNotText {
                     index,
                     key,
-                    id: id.clone(),
+                    id: id.to_owned(),
                 });
             }
         }
         let text_of = |key: &str| user.get(key).and_then(Json::as_str).map(str::to_owned);
         read_users.push(TestUser {
-            id: id.clone(),
+            id: UserId::new(id).map_err(|_| FileProblem::UserIdNotAName { index })?,
             groups: read_groups,
             display_name: text_of("displayName"),
             email: text_of("email"),
@@ -405,12 +407,15 @@ fn checked(whole: Json) -> Result<TestUsersFile, FileProblem> {
         }
         let group = match grant.get("group") {
             None => return Err(FileProblem::GrantWithoutGroup { index }),
-            Some(Json::String(group)) if is_name(group) => group,
+            Some(Json::String(group)) => {
+                Group::new(group).map_err(|_| FileProblem::GrantGroupNotAGroup { index })?
+            }
             Some(_) => return Err(FileProblem::GrantGroupNotAGroup { index }),
         };
         let resource = match grant.get("resource") {
             None => return Err(FileProblem::GrantWithoutResource { index }),
-            Some(Json::String(resource)) if ResourceName::new(resource).is_ok() => resource,
+            Some(Json::String(resource)) => ResourceName::new(resource)
+                .map_err(|_| FileProblem::GrantResourceNotAName { index })?,
             Some(_) => return Err(FileProblem::GrantResourceNotAName { index }),
         };
         let access = match grant.get("access").and_then(Json::as_str) {
@@ -423,15 +428,15 @@ fn checked(whole: Json) -> Result<TestUsersFile, FileProblem> {
             }
             None => return Err(FileProblem::GrantAccessNotKnown { index }),
         };
-        if !pairs.insert((group.as_str(), resource.as_str())) {
+        if !pairs.insert((group.clone(), resource.clone())) {
             return Err(FileProblem::TwoGrants {
-                group: group.clone(),
-                resource: resource.clone(),
+                group: group.as_str().to_owned(),
+                resource: resource.as_str().to_owned(),
             });
         }
         read_grants.push(TestGrant {
-            group: group.clone(),
-            resource: resource.clone(),
+            group,
+            resource,
             access,
         });
     }
@@ -570,7 +575,7 @@ impl TestUsersFile {
 
     /// The User of `id`.
     pub fn user(&self, id: &str) -> Option<&TestUser> {
-        self.users.iter().find(|u| u.id == id)
+        self.users.iter().find(|u| u.id.as_str() == id)
     }
 }
 

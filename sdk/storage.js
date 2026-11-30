@@ -162,7 +162,7 @@ export function storageHandle(name, as, run) {
             const write = (given) => {
                 const args = target({ key, body: given });
                 if (contentType !== undefined)
-                    args.content_type = contentType;
+                    args["content_type"] = contentType;
                 return run("storage.put", args).then((answered) => infoOf(infoAnswer(answered)));
             };
             if (typeof Blob === "function" && body instanceof Blob) {

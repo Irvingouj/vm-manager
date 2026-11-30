@@ -254,8 +254,8 @@ export async function readHistory(
     limit: checked.limit,
     values: "text",
   };
-  if (keyed !== undefined) args.key = keyed;
-  if (checked.before !== undefined) args.before = checked.before;
+  if (keyed !== undefined) args["key"] = keyed;
+  if (checked.before !== undefined) args["before"] = checked.before;
   const answer = historyOf(await run("history", args));
   const at = new Map(answer.columns.map((name, i): [string, number] => [name, i]));
   const properties = new Map(described.columns.map(({ property, column }): [string, string] => [column.name, property]));

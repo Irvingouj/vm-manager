@@ -130,6 +130,10 @@ pub(super) enum Reserved {
     Full,
     /// The request is over.
     Ended,
+    /// The operating system gave no randomness for the id: the transaction
+    /// cannot be told apart from a guessable one, so none is made
+    /// (`unavailable`).
+    NoRandomness,
 }
 
 /// A transaction just added to the request: what its task is given.
@@ -169,14 +173,26 @@ impl Transactions {
 
     /// Adds a transaction on `resource` (`None`: the own database) acting
     /// as `actor`, unless [`PER_REQUEST`] are open. Its id is made here:
-    /// 64 hex digits from the operating system's random source (two version
-    /// 4 UUIDs, 244 random bits), which cannot be guessed.
+    /// 64 hex digits from `crate::random` (two version 4 UUIDs, 244 random
+    /// bits), which cannot be guessed; with no randomness there is none.
     pub(super) fn reserve(
         &self,
         resource: Option<&str>,
         actor: authz::Actor,
         access: AccessLevel,
     ) -> Reserved {
+        // The record is written after the guard of `open` is let go.
+        let reserved = self.place(resource, actor, access);
+        if matches!(reserved, Reserved::NoRandomness) {
+            log::report(&crate::random::RandomnessFailed {
+                wanted: crate::random::Wanted::TransactionId,
+            });
+        }
+        reserved
+    }
+
+    /// [`Self::reserve`] without the record, under the lock.
+    fn place(&self, resource: Option<&str>, actor: authz::Actor, access: AccessLevel) -> Reserved {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if open.ended {
             return Reserved::Ended;
@@ -185,11 +201,10 @@ impl Transactions {
         if open.handles.len() >= PER_REQUEST {
             return Reserved::Full;
         }
-        let id: Arc<str> = Arc::from(format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        ));
+        let id: Arc<str> = match (crate::random::uuid(), crate::random::uuid()) {
+            (Ok(first), Ok(second)) => Arc::from(format!("{}{}", first.simple(), second.simple())),
+            (Err(_), _) | (_, Err(_)) => return Reserved::NoRandomness,
+        };
         let (commands, receiver) = mpsc::channel(QUEUE);
         let (alive, signal) = oneshot::channel();
         open.handles.push(Handle {
@@ -365,7 +380,7 @@ impl Opened {
     fn entry<'a>(&'a self, operation: Operation, transaction: Option<&'a str>) -> Entry<'a> {
         Entry {
             request: Some(&self.in_flight.request),
-            user: Some(&self.in_flight.user.id),
+            user: Some(self.in_flight.user.id.as_str()),
             application: &self.in_flight.application,
             version: self.in_flight.version,
             resource: self.target.name(),
@@ -413,7 +428,7 @@ impl Opened {
             }
         };
         let label = Label {
-            user: &self.in_flight.user.id,
+            user: self.in_flight.user.id.as_str(),
             application: &self.in_flight.application,
             request: &self.in_flight.request,
             actor: self.target.label_actor(self.actor),

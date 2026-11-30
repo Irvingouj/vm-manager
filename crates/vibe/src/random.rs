@@ -23,6 +23,9 @@ pub enum Wanted {
     /// The seal of the OIDC connection's client secret.
     #[serde(rename = "the OIDC connection")]
     OidcConnection,
+    /// The id of a transaction (`tx.begin`).
+    #[serde(rename = "a transaction's id")]
+    TransactionId,
 }
 
 crate::log::record_type! {
@@ -75,6 +78,13 @@ mod tests {
             },
             Severity::Error,
             r#"{"event":"randomness-failed","for":"the OIDC connection","time_ms":0}"#,
+        );
+        pin(
+            &RandomnessFailed {
+                wanted: Wanted::TransactionId,
+            },
+            Severity::Error,
+            r#"{"event":"randomness-failed","for":"a transaction's id","time_ms":0}"#,
         );
     }
 

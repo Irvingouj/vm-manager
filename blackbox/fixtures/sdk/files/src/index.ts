@@ -55,6 +55,7 @@ import {
 } from "@vm/sdk";
 import { integer, pgTable } from "drizzle-orm/pg-core";
 import manifest from "../manifest.ts";
+import { describeError, forced } from "../../_helpers/index.ts";
 
 const anyTable = pgTable("anything", { id: integer("id") });
 
@@ -106,34 +107,6 @@ async function describeFile(file: StoredFile | null): Promise<unknown> {
 
 function describeList(list: FileList): unknown {
   return { files: list.files.map(describeInfo), folders: list.folders, cursor: list.cursor };
-}
-
-function describeError(e: unknown): unknown {
-  if (e instanceof PlatformError && e.refused) {
-    return {
-      name: e.name,
-      isRefused: true,
-      isError: e instanceof Error,
-      message: e.message,
-      errorCode: e.code,
-      refusal: e.detail,
-      fix: e.fix,
-    };
-  }
-  if (e instanceof PlatformError) {
-    return {
-      name: e.name,
-      isOperationFailed: true,
-      isError: e instanceof Error,
-      errorCode: e.code,
-      kind: e.code,
-      detail: e.detail,
-    };
-  }
-  if (e instanceof Error) {
-    return { name: e.name, isTypeError: e instanceof TypeError, message: e.message };
-  }
-  return { thrown: String(e) };
 }
 
 async function caught(run: () => Promise<unknown>): Promise<unknown> {
@@ -193,15 +166,6 @@ const HOSTILE: Record<string, string> = {
   "marker": ".vibe-resource",
   "not-nfc": "cafe\u0301",
 };
-
-/**
- * The one place this fixture forces a value past the types on purpose (a
- * call the compiler refuses): the black-box tests assert what the platform
- * and the SDK answer to it.
- */
-function forced<T>(value: unknown): T {
-  return value as T;
-}
 
 export default defineApp(manifest, {
   async fetch(request, ctx) {

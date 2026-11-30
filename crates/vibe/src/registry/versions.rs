@@ -11,6 +11,7 @@ use super::Registry;
 use super::rows::{number_of, recorded_of};
 use super::types::{NewVersion, Sent, Serving, StoredDeclaration, VersionRecord, WentBack};
 use crate::own_db::Recorded;
+use crate::version_number::{GoBack, VersionNumber};
 
 /// What sending a Version first reads of the Application: its `id`,
 /// whether the sender is a Contributor (`is_contributor`), the migrations
@@ -137,7 +138,7 @@ impl Registry {
                                a.serving_version
                              FROM applications a WHERE a.name = $1"
                         ),
-                        &[&name, &sender.id, &sender.groups],
+                        &[&name, &sender.id.as_str(), &sender.groups],
                     )
                     .await
                     .map_err(DbError::from)
@@ -160,7 +161,7 @@ impl Registry {
         }
         match self
             .own
-            .prepare(id, name, &sender.id, &version.migrations)
+            .prepare(id, name, sender.id.as_str(), &version.migrations)
             .await
         {
             // What the migrations changed is shipped to the Change history:
@@ -187,7 +188,7 @@ impl Registry {
             }) => {
                 return Ok(Sent::MigrationRefused {
                     migration,
-                    rule,
+                    rule: rule.word(),
                     message,
                     serving,
                 });
@@ -198,7 +199,7 @@ impl Registry {
             Err(Problem::NotServed) => return Ok(Sent::OwnDatabaseNotServed),
             Err(Problem::NoSecretKey) => return Ok(Sent::NoSecretKey),
         }
-        self.record(name, id, version, &sender.id).await
+        self.record(name, id, version, sender.id.as_str()).await
     }
 
     /// Records `version` as the next of the Application `id`, unless a
@@ -314,7 +315,7 @@ impl Registry {
     }
 
     /// Makes Version `to` of `name` the serving one in place of `from`, if
-    /// `from` still serves and `to` is a Version of it (`to` 0 is none). In
+    /// `from` still serves and `to` is a Version of it (`None` is none). In
     /// the database and then in memory, before this returns: once it has
     /// returned every new request finds `to`.
     ///
@@ -325,11 +326,16 @@ impl Registry {
     /// transaction of its own so that its COMMIT is sent only once it holds
     /// the row's lock: a switch still waiting for the lock when its answer
     /// is lost never lands, and one that lands after held the lock first.
-    pub async fn go_back(&self, name: &str, from: u64, to: u64) -> Result<WentBack, DbError> {
+    pub async fn go_back(&self, name: &str, back: GoBack) -> Result<WentBack, DbError> {
+        let GoBack { from, to } = back;
+        // No Version before `from`: nothing to go back to.
+        let Some(to) = to else {
+            return self.not_gone_back(name, from).await;
+        };
         // A number no Version can have (Version numbers are `integer`): no
         // row matches, and the answer is what serves.
-        let from_stored = i32::try_from(from).unwrap_or(0);
-        let to_stored = i32::try_from(to).unwrap_or(0);
+        let from_stored = i32::try_from(from.get()).unwrap_or(0);
+        let to_stored = i32::try_from(to.get()).unwrap_or(0);
         let switched = self
             .database
             .pool()
@@ -374,7 +380,7 @@ impl Registry {
                     .collect();
                 let serving = Serving {
                     application: Arc::from(name),
-                    version: to,
+                    version: to.get(),
                     bundle,
                     declared,
                 };
@@ -402,7 +408,7 @@ impl Registry {
 
     /// Why a go-back from `from` changed nothing: `from` serves (so there
     /// was no Version to go back to), or another does.
-    async fn not_gone_back(&self, name: &str, from: u64) -> Result<WentBack, DbError> {
+    async fn not_gone_back(&self, name: &str, from: VersionNumber) -> Result<WentBack, DbError> {
         let row = self
             .database
             .pool()
@@ -422,7 +428,7 @@ impl Registry {
                 .transpose()?,
             None => None,
         };
-        Ok(if serving == Some(from) {
+        Ok(if serving == Some(from.get()) {
             WentBack::NoPreviousVersion
         } else {
             WentBack::ServingChanged(serving)
@@ -473,8 +479,12 @@ impl Registry {
     }
 
     /// The Version `number` of `name`, if there is one.
-    pub async fn version(&self, name: &str, number: u64) -> Result<Option<VersionRecord>, DbError> {
-        let Ok(number) = i32::try_from(number) else {
+    pub async fn version(
+        &self,
+        name: &str,
+        number: VersionNumber,
+    ) -> Result<Option<VersionRecord>, DbError> {
+        let Ok(number) = i32::try_from(number.get()) else {
             return Ok(None);
         };
         let row = self

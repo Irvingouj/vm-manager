@@ -767,7 +767,17 @@ async fn load_own(target: &Target<'_>, file: &RowsFile) -> Result<u64, Ending> {
             return Err(PgFailed::new(STEP, WHAT, Cause::Server(None)).ending(name));
         }
     };
-    let request = format!("test-rows-{}", uuid::Uuid::new_v4());
+    let request_id = crate::random::uuid().map_err(|why| {
+        // The operating system's fault, not the database's: the ending the
+        // tool's other commands make when it gave no randomness
+        // (`Exit::Failed`, `failed`).
+        Ending::new(
+            super::super::Exit::Failed,
+            "failed",
+            format!("{name} could not make the label of its test rows: {why}. Run {name} again"),
+        )
+    })?;
+    let request = format!("test-rows-{request_id}");
     let label = Label {
         user: "test-rows",
         application: target.application,
@@ -876,7 +886,7 @@ async fn remake(
             migration,
             rule,
             message,
-        } => migration_refused(&migration, rule, &message, name),
+        } => migration_refused(&migration, rule.word(), &message, name),
         Problem::Unavailable { step, cause } => own_database_unavailable(step, cause, name),
         Problem::Diverged => {
             PgFailed::new(STEP, "making the own database anew", Cause::Server(None))

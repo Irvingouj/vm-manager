@@ -44,7 +44,7 @@ use crate::origin::Public;
 use crate::platform_db::DbError;
 use crate::platform_db::PlatformDatabase;
 use crate::registry::Registry;
-use crate::resources::Resources;
+use crate::resources::{ResourceKind, Resources};
 use crate::sign_in::SignedIn;
 use crate::storage::Storage;
 use crate::tool_credentials::{self, Digest, Presented, ToolCredentials};
@@ -72,7 +72,7 @@ use extract::{
 };
 pub(crate) use extract::{Caller, Callers, RequestFacts, RequestId};
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
-pub(crate) use queries::{LOG_FILTERS, LogFilter, LogProblem, LogQuery};
+pub(crate) use queries::{LogFilter, LogProblem, LogQuery};
 pub(crate) use wire::{AdminResourceView, AdminResourcesView};
 
 /// How the installation signs people in, as the API needs it.
@@ -159,11 +159,11 @@ fn took_too_long(error: &DbError) -> bool {
 impl Api {
     /// Each registered Resource's kind, by name: for the pages that show a
     /// Resource's mark. From memory.
-    pub(crate) fn resource_kinds(&self) -> BTreeMap<String, &'static str> {
+    pub(crate) fn resource_kinds(&self) -> BTreeMap<String, ResourceKind> {
         self.resources
             .list()
             .into_iter()
-            .map(|resource| (resource.name.clone(), resource.kind.word()))
+            .map(|resource| (resource.name.clone(), resource.kind))
             .collect()
     }
 
@@ -554,10 +554,10 @@ pub(crate) fn registered_paths<H: ApiHost>(host: Arc<H>) -> Vec<&'static str> {
 mod tests {
     use super::extract::ApiJson;
     use super::forms::{CreateIn, RegisterIn, read_version};
-    use super::inputs::{PathName, VersionNumber};
+    use super::inputs::{PathName, VersionPath};
 
     fn version_number(text: &str) -> Option<u64> {
-        VersionNumber::read(text).map(|number| number.0)
+        VersionPath::read(text).map(|number| number.0.get())
     }
 
     #[test]

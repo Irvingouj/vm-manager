@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use tokio_postgres::Row;
 
+use crate::migration_text::MigrationRule;
 use crate::platform_db::{Cause, DbError, FromRow};
 
 /// One migration of a Version, as `drizzle-kit` generated it.
@@ -68,13 +69,13 @@ pub enum Problem {
         message: String,
     },
     /// A migration broke a rule of the platform's; nothing was applied.
-    #[error("a migration broke the platform's rule {rule}")]
+    #[error("a migration broke the platform's rule {}", rule.word())]
     Refused {
         /// The migration whose text broke the rule, or after which the
         /// check failed.
         migration: String,
         /// The rule, in kebab-case.
-        rule: &'static str,
+        rule: MigrationRule,
         /// What was found, where, and what to do instead.
         message: String,
     },
@@ -278,7 +279,7 @@ impl Problem {
         }
     }
 
-    pub(super) fn refused(migration: &Migration, rule: &'static str, message: String) -> Self {
+    pub(super) fn refused(migration: &Migration, rule: MigrationRule, message: String) -> Self {
         Self::Refused {
             migration: migration.name.clone(),
             rule,

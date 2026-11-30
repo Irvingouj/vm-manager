@@ -725,6 +725,11 @@ impl PlatformGateway {
                         .await
                 });
             }
+            transaction::Reserved::NoRandomness => {
+                return self.dispatch(work, None, |work: Work| async move {
+                    work.failed_unsent(Failed::unavailable()).await
+                });
+            }
         };
         let level = match begin.access {
             AccessLevel::Write => Level::Write,
@@ -944,7 +949,7 @@ impl PlatformGateway {
                         reason,
                         needed,
                         name,
-                        &in_flight.user.id,
+                        in_flight.user.id.as_str(),
                         resource.as_deref(),
                         kinds,
                     )),
@@ -1160,7 +1165,7 @@ impl Gateway for PlatformGateway {
             // request in flight.
             Some(HostCall::Whoami) => Decision::allowed(Said::ok(&wire::Whoami {
                 user: wire::Who {
-                    id: &in_flight.user.id,
+                    id: in_flight.user.id.as_str(),
                     groups: &in_flight.user.groups,
                 },
                 application: &in_flight.application,
@@ -1391,7 +1396,7 @@ impl Work {
             }
         };
         let label = Label {
-            user: &self.in_flight.user.id,
+            user: self.in_flight.user.id.as_str(),
             application: &self.in_flight.application,
             request: &self.in_flight.request,
             actor: self.target.label_actor(self.actor),
@@ -1453,7 +1458,7 @@ impl Work {
             }
         };
         let label = Label {
-            user: &self.in_flight.user.id,
+            user: self.in_flight.user.id.as_str(),
             application: &self.in_flight.application,
             request: &self.in_flight.request,
             actor: Some(self.actor.word()),

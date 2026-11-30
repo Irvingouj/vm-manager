@@ -93,7 +93,12 @@ impl Ingress {
     pub(crate) async fn standing(&self, user: User, port: Option<u16>) -> Standing {
         let admin = self.api.is_administrator(&user);
         if self.oidc.as_ref().is_some_and(|o| o.connected().is_some()) {
-            let name = self.registry.person_name(&user.id).await.ok().flatten();
+            let name = self
+                .registry
+                .person_name(user.id.as_str())
+                .await
+                .ok()
+                .flatten();
             let sign_out = format!(
                 "{}/sign-out",
                 self.public
@@ -347,11 +352,14 @@ impl Ingress {
             ListChanged::Malformed(problem) => Refusal::Malformed(problem.to_string()),
             ListChanged::Made(Changed::Changed { added, removed, .. }) => {
                 let changed = match (added.is_empty(), removed.is_empty()) {
-                    (true, true) => "nothing",
-                    _ if share => "shared",
-                    _ => "unshared",
+                    (true, true) => Notice::Nothing,
+                    _ if share => Notice::Shared,
+                    _ => Notice::Unshared,
                 };
-                return pages::see_other(&format!("/applications/{name}?changed={changed}"));
+                return pages::see_other(&format!(
+                    "/applications/{name}?changed={}",
+                    changed.word()
+                ));
             }
             ListChanged::Made(Changed::UnknownEmail(email)) => Refusal::UnknownEmail(email),
             ListChanged::Made(Changed::AmbiguousEmail(email)) => Refusal::AmbiguousEmail(email),
@@ -441,13 +449,9 @@ fn page_of(query: Result<ListParams, FormError>) -> Option<i64> {
 /// that is not read, is ignored. `disabled` and `enabled` are a Platform
 /// administrator's (`admin`) only.
 fn notice_of(query: Option<NoticeParams>, admin: bool) -> Option<Notice> {
-    match query?.changed?.as_str() {
-        "shared" => Some(Notice::Shared),
-        "unshared" => Some(Notice::Unshared),
-        "nothing" => Some(Notice::Nothing),
-        "disabled" if admin => Some(Notice::Disabled),
-        "enabled" if admin => Some(Notice::Enabled),
-        _ => None,
+    match Notice::of(query?.changed?.as_str())? {
+        Notice::Disabled | Notice::Enabled if !admin => None,
+        notice => Some(notice),
     }
 }
 

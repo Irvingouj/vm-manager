@@ -92,7 +92,7 @@ use crate::storage::{Directory, Files, Location};
 
 use self::connection::sealed;
 use self::read_back::GrantOfResource;
-use self::resource::{Database, Granted, Grants, Reach, Texts, unserved};
+use self::resource::{Database, Granted, Grants, Reach, ReportedOnce, Texts, unserved};
 
 words! {
     /// The kinds of Resource there are, as the manifest, the API, the
@@ -196,6 +196,12 @@ impl ResourceName {
     }
 }
 
+impl std::fmt::Display for ResourceName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 impl AsRef<str> for ResourceName {
     fn as_ref(&self) -> &str {
         &self.0
@@ -216,7 +222,7 @@ mod read_back;
 mod register;
 mod resource;
 pub use check::{Checked, Evidence, Failure, Warning, WarningReason};
-pub use connection::{Connection, Login};
+pub use connection::{Connection, DatabaseHost, Login, NotADatabaseHost};
 pub use read_back::ReadBack;
 pub(crate) use register::ResourceRemoved;
 pub(crate) use resource::ResourceLocationChanged;
@@ -381,6 +387,12 @@ impl Group {
     }
 }
 
+impl std::fmt::Display for Group {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 impl AsRef<str> for Group {
     fn as_ref(&self) -> &str {
         &self.0
@@ -394,10 +406,7 @@ impl<'de> serde::Deserialize<'de> for Group {
     }
 }
 
-/// Whether `text` is 1 to `max` bytes with no control character.
-pub fn fits_text(text: &str, max: usize) -> bool {
-    !text.is_empty() && text.len() <= max && !text.chars().any(char::is_control)
-}
+pub use crate::user::fits_text;
 
 /// Whether a Resource of `kind` takes `level`: a Storage Resource has
 /// read and write only (blackbox/CONTRACT.md, "Storage: Grants on it").
@@ -653,6 +662,7 @@ impl Resources {
             writes: tokio::sync::Mutex::new(()),
             pulls: Semaphore::new(PULLS_AT_ONCE),
             removal: Mutex::new(None),
+            removal_reported: ReportedOnce::default(),
             location_change: Mutex::new(None),
         })
     }
@@ -869,7 +879,7 @@ mod tests {
     #[test]
     fn a_connection_never_prints_and_survives_being_stored() {
         let connection = Connection::new(
-            "db.example".into(),
+            DatabaseHost::new("db.example").expect("a host"),
             6543,
             "secret_db".into(),
             Login::new("secret_role".into(), "secret-password".into()),

@@ -46,15 +46,67 @@ use crate::executor::Pool;
 pub use definition::FIRST_LINE;
 pub use standin::{ident as quoted_ident, literal as quoted_literal};
 
-/// Whether `text` is a fingerprint as a pull gives one: `sha256:` and 64
-/// lower-case hex digits.
-pub fn is_fingerprint(text: &str) -> bool {
-    text.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
+/// A structure's fingerprint as a pull gives it: `sha256:` and 64
+/// lower-case hex digits. Made only by [`Fingerprint::new`] (the one rule),
+/// which what is read from outside goes through, and by a pull's own digest.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Fingerprint(String);
+
+/// A text that is not `sha256:` and 64 lower-case hex digits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a fingerprint is `sha256:` and 64 lower-case hex digits")]
+pub struct NotAFingerprint;
+
+impl Fingerprint {
+    /// `text` as a fingerprint, when it is one.
+    pub fn new(text: &str) -> Result<Self, NotAFingerprint> {
+        let is_one = text.strip_prefix("sha256:").is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+        if is_one {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(NotAFingerprint)
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for Fingerprint {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Fingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for Fingerprint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Fingerprint {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::new(&text).map_err(serde::de::Error::custom)
+    }
 }
 
 /// The second line of the definition of `resource`'s structure, whose
@@ -65,10 +117,10 @@ pub fn second_line(resource: &str, fingerprint: &str) -> String {
 
 /// The fingerprint the second line of a definition of `resource` gives
 /// ([`second_line`]), when it gives one.
-pub fn fingerprint_in<'a>(definition: &'a str, resource: &str) -> Option<&'a str> {
+pub fn fingerprint_in(definition: &str, resource: &str) -> Option<Fingerprint> {
     let line = definition.lines().nth(1)?;
     let fingerprint = line.strip_prefix(second_line(resource, "").as_str())?;
-    is_fingerprint(fingerprint).then_some(fingerprint)
+    Fingerprint::new(fingerprint).ok()
 }
 
 /// A pull is held to this in all.
@@ -81,8 +133,7 @@ pub const MAX_BYTES: usize = 4 * 1024 * 1024;
 /// What a pull answers.
 #[derive(Debug)]
 pub struct Pulled {
-    /// `sha256:` and 64 hex digits.
-    pub fingerprint: String,
+    pub fingerprint: Fingerprint,
     /// The definition.
     pub schema_ts: String,
     /// The columns of a type the definition cannot express.
@@ -164,8 +215,13 @@ pub async fn pull(
 /// The fingerprint and the definition of `structure`.
 fn build(structure: &Structure, resource: &str, deadline: Instant) -> Result<Pulled, Failed> {
     let fingerprint = structure.fingerprint();
-    let (schema_ts, unsupported) =
-        definition::write(structure, resource, &fingerprint, MAX_BYTES, deadline)?;
+    let (schema_ts, unsupported) = definition::write(
+        structure,
+        resource,
+        fingerprint.as_str(),
+        MAX_BYTES,
+        deadline,
+    )?;
     let standin_sql = standin::statements(structure);
     Ok(Pulled {
         fingerprint,
@@ -316,7 +372,7 @@ impl Structure {
     /// labels]`; every list in the order of [`Structure`]. JSON writes each
     /// text unambiguously, so two structures have one form only if they are
     /// the same.
-    fn fingerprint(&self) -> String {
+    fn fingerprint(&self) -> Fingerprint {
         fn key(k: &Key) -> (&str, &[String]) {
             (k.name.as_str(), k.columns.as_slice())
         }
@@ -379,7 +435,8 @@ impl Structure {
         let mut text = String::with_capacity(71);
         text.push_str("sha256:");
         crate::hex::push(&mut text, &digest);
-        text
+        // A SHA-256 digest written as `Fingerprint::new` reads it.
+        Fingerprint(text)
     }
 }
 
@@ -394,5 +451,61 @@ impl std::io::Write for Hashing {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::{Fingerprint, NotAFingerprint, fingerprint_in, second_line};
+
+    #[test]
+    fn a_fingerprint_is_sha256_and_64_lower_case_hex_digits_and_no_other_text() {
+        let good = format!("sha256:{}", "0123456789abcdef".repeat(4));
+        let capitals = format!("sha256:{}", "A".repeat(64));
+        let short = format!("sha256:{}", "a".repeat(63));
+        let long = format!("sha256:{}", "a".repeat(65));
+        let not_hex = format!("sha256:{}g", "a".repeat(63));
+        let other_hash = format!("sha512:{}", "a".repeat(64));
+        let no_prefix = "a".repeat(64);
+        let padded = format!(" sha256:{}", "a".repeat(64));
+        let ends = format!("sha256:{}\n", "a".repeat(64));
+        let accepted = [good.as_str()];
+        for text in accepted {
+            let fingerprint = Fingerprint::new(text).expect(text);
+            assert_eq!(fingerprint.as_str(), text);
+        }
+        for text in [
+            "",
+            "sha256:",
+            "ff",
+            &capitals,
+            &short,
+            &long,
+            &not_hex,
+            &other_hash,
+            &no_prefix,
+            &padded,
+            &ends,
+        ] {
+            assert_eq!(Fingerprint::new(text), Err(NotAFingerprint), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_definition_gives_the_fingerprint_its_second_line_holds_and_serde_takes_the_same_rule() {
+        let fingerprint = format!("sha256:{}", "b".repeat(64));
+        let definition = format!("// first\n{}\nrest", second_line("orders", &fingerprint));
+        assert_eq!(
+            fingerprint_in(&definition, "orders").map(Fingerprint::into_string),
+            Some(fingerprint.clone())
+        );
+        assert_eq!(fingerprint_in(&definition, "other"), None);
+        assert_eq!(
+            fingerprint_in("// first\n// Resource: orders  Fingerprint: ff\n", "orders"),
+            None
+        );
+        let read: Result<Fingerprint, _> = serde_json::from_str(&format!("\"{fingerprint}\""));
+        assert_eq!(read.map(Fingerprint::into_string).ok(), Some(fingerprint));
+        assert!(serde_json::from_str::<Fingerprint>("\"ff\"").is_err());
     }
 }

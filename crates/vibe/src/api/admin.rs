@@ -106,6 +106,7 @@ fn directory_problem_word(problem: Problem) -> &'static str {
         Problem::NotMarked | Problem::MarkedForAnother => Refused::InUse,
         Problem::NoAnswer => Refused::Unusable,
     }
+    .reason()
     .word()
 }
 

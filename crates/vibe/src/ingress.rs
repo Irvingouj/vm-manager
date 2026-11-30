@@ -358,7 +358,7 @@ impl Ingress {
             &self.public.origin(&host, port),
         ) {
             let known = Known {
-                user: Some(&user.id),
+                user: Some(user.id.as_str()),
                 ..known
             };
             return finish(
@@ -407,7 +407,7 @@ impl Ingress {
             Found::Known(kept) => kept,
             Found::NotKnown => {
                 let known = Known {
-                    user: Some(&user.id),
+                    user: Some(user.id.as_str()),
                     application,
                     ..known
                 };
@@ -415,7 +415,7 @@ impl Ingress {
             }
             Found::NoSuchApplication => {
                 let known = Known {
-                    user: Some(&user.id),
+                    user: Some(user.id.as_str()),
                     ..known
                 };
                 return finish(&known, no_application());
@@ -428,12 +428,12 @@ impl Ingress {
             && !kept.opens(&user)
         {
             let known = Known {
-                user: Some(&user.id),
+                user: Some(user.id.as_str()),
                 application: Some(name),
                 ..known
             };
             let answer = if asks_for_a_page(&parts) {
-                self.not_shared_page(name, &user.id, port).await
+                self.not_shared_page(name, user.id.as_str(), port).await
             } else {
                 not_shared(name)
             };
@@ -446,11 +446,13 @@ impl Ingress {
             && kept.disabled()
         {
             let known = Known {
-                user: Some(&user.id),
+                user: Some(user.id.as_str()),
                 application: Some(name),
                 ..known
             };
-            let answer = self.disabled_answer(&parts, name, &user.id, port).await;
+            let answer = self
+                .disabled_answer(&parts, name, user.id.as_str(), port)
+                .await;
             return finish(&known, answer);
         }
         // Memory knows it, so it was answered with its stop.
@@ -459,7 +461,7 @@ impl Ingress {
         // meanwhile.
         let Some(serving) = kept.serving().map(Arc::clone) else {
             let known = Known {
-                user: Some(&user.id),
+                user: Some(user.id.as_str()),
                 ..known
             };
             return finish(&known, no_application());
@@ -509,7 +511,7 @@ impl Ingress {
             ends: std::sync::OnceLock::new(),
         });
         let known = Known {
-            user: Some(&in_flight.user.id),
+            user: Some(in_flight.user.id.as_str()),
             application: Some(&in_flight.application),
             version: Some(serving.version),
             ..known
@@ -609,7 +611,12 @@ impl Ingress {
         // answered as disabled, also when its body had failed.
         let mut response = match (outcome, platform_answer) {
             (Outcome::Stopped { .. }, _) => self
-                .disabled_answer(&parts, &in_flight.application, &in_flight.user.id, port)
+                .disabled_answer(
+                    &parts,
+                    &in_flight.application,
+                    in_flight.user.id.as_str(),
+                    port,
+                )
                 .await
                 .map(Sent::from),
             (_, Some((status, text))) => own(status, text).map(Sent::from),
@@ -711,7 +718,7 @@ impl Ingress {
             );
             response.extensions_mut().insert(GivenToCode);
             if let Some(usage) = &self.usage {
-                usage.count(&in_flight.application, &in_flight.user.id);
+                usage.count(&in_flight.application, in_flight.user.id.as_str());
             }
         }
         finish(&known, response)

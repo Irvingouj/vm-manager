@@ -5,7 +5,7 @@
 //! a shared database whose TimeZone is Asia/Kolkata (neither UTC).
 //!
 //! The fixture describes each value as it was inside the Application
-//! (`fixtures/sdk/board/src/describe.ts`): `typeof`, a `BigInt`'s text, a
+//! (`fixtures/sdk/_helpers/index.ts`): `typeof`, a `BigInt`'s text, a
 //! `Date`'s `toISOString()`, arrays and objects element by element. So a
 //! `BigInt` beyond 2^53, a `numeric` with many digits, a timestamp with
 //! microseconds, the JSON string `"123"` and JSON `null` are each shown for

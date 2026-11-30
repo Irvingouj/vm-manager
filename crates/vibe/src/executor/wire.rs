@@ -1289,6 +1289,14 @@ fn database_error(body: &ErrorResponseBody) -> Failure {
     Failure::Database { code, message }
 }
 
+words! {
+    /// A `bool` as Postgres's text format writes it.
+    PgBool {
+        True => "t",
+        False => "f",
+    }
+}
+
 /// A value as Postgres printed it, for Application code
 /// (blackbox/CONTRACT.md, "Operations on a shared database"): `bool` as a
 /// boolean; `int2`, `int4`, `float4` and `float8` as numbers; `json` and
@@ -1297,11 +1305,7 @@ fn database_error(body: &ErrorResponseBody) -> Failure {
 fn decode(type_oid: u32, text: &[u8]) -> Value {
     let text = String::from_utf8_lossy(text);
     let typed = match type_oid {
-        oid::BOOL => match &*text {
-            "t" => Some(Value::Bool(true)),
-            "f" => Some(Value::Bool(false)),
-            _ => None,
-        },
+        oid::BOOL => PgBool::of(&text).map(|read| Value::Bool(read == PgBool::True)),
         oid::INT2 | oid::INT4 => text.parse::<i64>().ok().map(Value::from),
         oid::FLOAT4 | oid::FLOAT8 => text
             .parse::<f64>()

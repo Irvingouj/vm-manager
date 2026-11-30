@@ -18,7 +18,7 @@ use super::extract::{
     Administrator, ApiJson, ApiJsonOrEmpty, NoMembers, Sends, Signed, WrongMethod,
 };
 use super::forms::{ChangeIn, CreateIn, FormProblem, GoBackIn, VersionIn, list_form};
-use super::inputs::{ApiQuery, AppName, Named, VersionNumber};
+use super::inputs::{ApiQuery, AppName, Named, VersionPath};
 use super::queries::{LogsQuery, VersionsQuery};
 use super::wire::{
     ApplicationView, ChangedView, DisabledView, EntryView, GoneBackView, ListedApplicationView,
@@ -29,10 +29,11 @@ use crate::answer::Answer;
 use crate::log;
 use crate::platform_db::DbError;
 use crate::registry::{
-    ApplicationName, ApplicationRecord, Change, Changed, Created, Entry, List, Listing,
-    NameProblem, Sent, Standing, WentBack,
+    ApplicationName, ApplicationRecord, Change, Changed, Created, Entry, List, Listing, Sent,
+    Standing, WentBack,
 };
 use crate::user::User;
+use crate::version_number::{GoBack, VersionNumber};
 
 /// What a change of a list came to, for the API and the Dashboard alike.
 pub(crate) enum ListChanged {
@@ -175,7 +176,7 @@ pub(super) async fn version<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
     Named(AppName(name)): Named<AppName>,
-    number: Result<Named<VersionNumber>, ApiError>,
+    number: Result<Named<VersionPath>, ApiError>,
 ) -> Result<Answer, ApiError> {
     let api = host.api();
     let version = api
@@ -192,7 +193,7 @@ pub(super) async fn version_then_405<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
     Named(AppName(name)): Named<AppName>,
-    number: Result<Named<VersionNumber>, ApiError>,
+    number: Result<Named<VersionPath>, ApiError>,
     wrong: WrongMethod,
 ) -> ApiError {
     let api = host.api();
@@ -343,14 +344,10 @@ impl Api {
         user: &User,
         request: CreateIn,
     ) -> Result<Answer, ApiError> {
-        let name = match ApplicationName::new(&request.name) {
-            Ok(name) => name,
-            Err(NameProblem::Invalid) => return Err(ApiError::InvalidName),
-            Err(NameProblem::Reserved) => return Err(ApiError::ReservedName),
-        };
+        let (name, description) = request.into_name()?;
         let created = self
             .registry
-            .create_application(name.as_str(), request.description.as_deref(), &user.id)
+            .create_application(name.as_str(), description.as_deref(), user.id.as_str())
             .await?;
         match created {
             Created::Created(application) => Ok(Answer::json(
@@ -485,7 +482,7 @@ impl Api {
         {
             let what = ListChange {
                 application: name,
-                by: &user.id,
+                by: user.id.as_str(),
                 added: added.iter().map(KeptView::of).collect(),
                 removed: removed.iter().map(KeptView::of).collect(),
             };
@@ -559,7 +556,7 @@ impl Api {
     pub(super) async fn version_of(
         &self,
         name: &str,
-        number: Result<u64, ApiError>,
+        number: Result<VersionNumber, ApiError>,
     ) -> Result<crate::registry::VersionRecord, ApiError> {
         let number = number?;
         self.registry
@@ -575,7 +572,7 @@ impl Api {
         &self,
         user: &User,
         name: &str,
-        number: Result<u64, ApiError>,
+        number: Result<VersionNumber, ApiError>,
     ) -> Result<crate::registry::VersionRecord, ApiError> {
         let standing = self.standing_of(name, user).await?;
         if !self.may_read(standing, user) {
@@ -597,29 +594,30 @@ impl Api {
         if !standing.contributor {
             return Err(ApiError::NotAContributor(Contributing::GoBack));
         }
-        let (from, to) = body
+        let back = body
             .read()?
             .into_versions()
             .map_err(|problem| ApiError::Invalid {
                 problem,
                 form: super::forms::GO_BACK_FORM,
             })?;
-        match self.registry.go_back(name, from, to).await? {
+        let GoBack { from, to } = back;
+        match self.registry.go_back(name, back).await? {
             WentBack::WentBack {
                 migrations_not_undone,
             } => {
                 log::report(&VersionWentBack {
                     application: name,
-                    user: &user.id,
-                    from,
-                    to,
+                    user: user.id.as_str(),
+                    from: from.get(),
+                    to: to.map_or(0, VersionNumber::get),
                 });
                 Ok(Answer::json(
                     StatusCode::OK,
                     &GoneBackView {
                         application: Cow::Borrowed(name),
-                        serving_version: to,
-                        was: from,
+                        serving_version: to.map_or(0, VersionNumber::get),
+                        was: from.get(),
                         migrations_not_undone: migrations_not_undone
                             .iter()
                             .map(|migration| Cow::Borrowed(migration.as_str()))
@@ -708,7 +706,7 @@ impl Api {
             return Ok(None);
         }
         self.registry
-            .set_disabled(name, disable, &user.id, ADMIN_READ_TIME)
+            .set_disabled(name, disable, user.id.as_str(), ADMIN_READ_TIME)
             .await
     }
 

@@ -23,7 +23,7 @@ use hyper::{Response, StatusCode};
 use super::super::test_users::{TestUser, TestUsersFile};
 use super::super::wire::Rest;
 use crate::answer::ErrorWords;
-use crate::resources::ResourceKind;
+use crate::resources::{Group, ResourceKind};
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Place, Role};
 use authz::AccessLevel;
 use maud::{Markup, html};
@@ -260,7 +260,7 @@ fn access(file: &TestUsersFile, user: &TestUser, resource: &str, kind: &str) -> 
     let best = file
         .grants
         .iter()
-        .filter(|g| g.resource == resource && user.groups.contains(&g.group))
+        .filter(|g| g.resource.as_str() == resource && user.groups.contains(&g.group))
         .map(|g| g.access)
         .max();
     match best {
@@ -339,7 +339,7 @@ pub(super) fn chooser(
                                     @if user.groups.is_empty() {
                                         "no Group"
                                     } @else {
-                                        (user.groups.join(", "))
+                                        (user.groups.iter().map(Group::as_str).collect::<Vec<_>>().join(", "))
                                     }
                                 }
                                 @for (resource, kind) in pulled {

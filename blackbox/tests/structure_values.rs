@@ -74,6 +74,9 @@ const HAND_SETS: [(&str, &str); 1] = [(
 const NAME_KINDS: [&str; 5] = ["application", "resource", "group", "user", "host"];
 
 /// The validators that were the rule of a name before its type had it.
+/// The names of parameters that hold an Application's, a Resource's or a Group's name.
+const NAMED_TEXT: [&str; 3] = ["application", "resource", "group"];
+
 const OLD_VALIDATORS: [&str; 3] = ["check_name", "is_resource_name", "is_group"];
 
 // ---------------------------------------------------------------------------
@@ -94,80 +97,95 @@ const WORD_FUNCTIONS: &[(&str, usize)] = &[
     ("crates/vibe/src/tool/sharing.rs", 1),
 ];
 
-/// Hand readers that remain: a `match` on a text with literal arms. Each is
-/// a table of a protocol or a format that is not a set of ours, or a set
-/// whose words an outsider writes and whose reader has not been made yet:
+/// Matches on a text with literal arms that remain, each a true protocol
+/// reader that cannot be an enum of ours:
 ///
-/// - `api/forms.rs` 2: a form field's name to its sentence;
-/// - `api/wire.rs` 1: a refusal's `reason` read by the tool (the API's
-///   reasons are not yet one enum: `ApiError::reason` writes them);
-/// - `calendar.rs` 2: month and day names of RFC 3339 and HTTP dates;
-/// - `dashboard/admin.rs` 1, `dashboard/admin_pages.rs` 1, `dashboard/mod.rs`
-///   1: the Operation log filters' names, the OIDC/stand-in mark and the
-///   `?changed=` notice (a guard in an arm, so not a plain set);
-/// - `executor/wire.rs` 1: Postgres's `t` and `f`;
-/// - `log.rs` 1: an event's name to its level (the table of events);
-/// - `oidc/token.rs` 1: a JWK's `kty`;
-/// - `outbound/request.rs` 1: an outbound request's method and redirect
-///   words (another agent is editing the file: typed settings);
-/// - `own_db/migrate.rs` 1: SQLSTATEs of the migrator's own exceptions;
-/// - `storage/mod.rs` 1: a file extension to its content type;
-/// - `structure/catalogs.rs` 5: Postgres's one-letter catalog codes;
-/// - `tool/local/dev.rs` 1: the local server's request words.
+/// - `calendar.rs` 2: `Z`/`z` and `+`/`-`, the characters of an RFC 3339
+///   offset (a grammar, not a set of words of ours);
+/// - `log.rs` 1: an event's name to its level (the table of events: the
+///   names are the types' own `EVENT` constants, one per record type, and
+///   the by-name function is a counted exception until #100);
+/// - `storage/mod.rs` 1: a file extension to its content type (an open
+///   registry of other people's extensions, with a default for the rest).
 const HAND_READERS: &[(&str, usize)] = &[
-    ("crates/vibe/src/api/forms.rs", 2),
-    ("crates/vibe/src/api/wire.rs", 1),
     ("crates/vibe/src/calendar.rs", 2),
-    ("crates/vibe/src/dashboard/admin.rs", 1),
-    ("crates/vibe/src/dashboard/admin_pages.rs", 1),
-    ("crates/vibe/src/dashboard/mod.rs", 1),
-    ("crates/vibe/src/executor/wire.rs", 1),
     ("crates/vibe/src/log.rs", 1),
-    ("crates/vibe/src/oidc/token.rs", 1),
-    ("crates/vibe/src/outbound/request.rs", 1),
-    ("crates/vibe/src/own_db/migrate.rs", 1),
     ("crates/vibe/src/storage/mod.rs", 1),
-    ("crates/vibe/src/structure/catalogs.rs", 5),
-    ("crates/vibe/src/tool/local/dev.rs", 1),
 ];
 
-/// Words of a set compared by hand that remain:
-///
-/// - `api/forms.rs` 2: `owner`, a form field's name that is also a
-///   `Password` word (the same text, not the same thing);
-/// - `api/wire.rs` 1, `tool/deploy.rs` 4: `no-grant`, `unreachable`,
-///   `storage` read from the API's answers by the tool, whose reasons are
-///   not one enum yet (above), and a kind read from a manifest's text;
-/// - `dashboard/admin.rs` 3, `dashboard/admin_pages.rs` 1: the Operation
-///   log filters' names as the dashboard's form keys, and a kind;
-/// - `dashboard/mod.rs` 1: `?changed=shared` and its notice words;
-/// - `outbound/request.rs` 1: `error`, in the file another agent holds;
-/// - `tool/check.rs` 1, `tool/local/mod.rs` 1, `tool/local/dev.rs` 1: a kind,
-///   a host and a request word of the tool's own text readers.
-const WORD_LITERALS: &[(&str, usize)] = &[
-    ("crates/vibe/src/api/forms.rs", 2),
-    ("crates/vibe/src/api/wire.rs", 1),
-    ("crates/vibe/src/dashboard/admin.rs", 3),
-    ("crates/vibe/src/dashboard/admin_pages.rs", 1),
-    ("crates/vibe/src/dashboard/mod.rs", 1),
-    ("crates/vibe/src/outbound/request.rs", 1),
-    ("crates/vibe/src/tool/check.rs", 1),
-    ("crates/vibe/src/tool/deploy.rs", 4),
-    ("crates/vibe/src/tool/local/dev.rs", 1),
-    ("crates/vibe/src/tool/local/mod.rs", 1),
-];
+/// Words of a set compared by hand that remain: none.
+const WORD_LITERALS: &[(&str, usize)] = &[];
 
 /// Functions with two or more name parameters of a text type that remain:
 ///
-/// - `resources/grants.rs` 1: `Resources::grant(resource, group, level)`,
-///   called with a test file's two texts (`tool/test_users.rs` holds its
-///   Users' ids and Groups as texts, with a local `is_name` of the same rule
-///   as `Group`);
 /// - `tool/local/dev.rs` 1: `which(host, application)`, a request's `Host`
-///   and the Application the local server serves.
-const NAME_PARAMETERS: &[(&str, usize)] = &[
-    ("crates/vibe/src/resources/grants.rs", 1),
-    ("crates/vibe/src/tool/local/dev.rs", 1),
+///   header (raw text from the wire, an open set) and the Application the
+///   local server serves; the two cannot be confused by a caller, since the
+///   function is private to the one server and its one call site.
+const NAME_PARAMETERS: &[(&str, usize)] = &[("crates/vibe/src/tool/local/dev.rs", 1)];
+
+/// Functions with ONE text parameter named `application`, `resource` or
+/// `group`, in non-test code, that remain. Not a defect in each case: the
+/// parameter is bound to SQL (`as_str()` at the call is fine), is the
+/// raw text of a request, a manifest or a command line at an edge, or is the
+/// constructor of the newtype itself. Where a function is called with a name
+/// already made, it should take the type; the count only shrinks:
+///
+/// - `own_db/*` (27): the per-Application database's provisioning, history,
+///   relay and structure functions; the name arrives as the schema's text
+///   and goes to SQL, and the callers hold the type;
+/// - `resources/*` (13): the Resource store and its constructor, the newtype's
+///   own home and the SQL edge;
+/// - `oidc/*`, `dashboard/*`, `ingress.rs`, `gateway/wire.rs`: a name read
+///   out of a path, a cookie, a form or a header, which the function turns
+///   into the type or compares as text;
+/// - `tool/local/*`: the local server's request routing, over a request's
+///   raw text;
+/// - `structure/*`, `storage/cursor.rs`, `app_logs.rs`, `shares.rs`,
+///   `registry/mod.rs`, `executor/identity.rs`, `user.rs`: SQL binding or a
+///   text keyed to an owner.
+///
+/// Migrating these is follow-up work; none of them can be transposed with a
+/// second name (that is the other table), so a wrong call needs a wrong
+/// name rather than a swapped pair.
+const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
+    ("crates/vibe/src/app_logs.rs", 3),
+    ("crates/vibe/src/dashboard/admin_pages.rs", 3),
+    ("crates/vibe/src/dashboard/pages.rs", 3),
+    ("crates/vibe/src/executor/identity.rs", 1),
+    ("crates/vibe/src/gateway/wire.rs", 4),
+    ("crates/vibe/src/ingress.rs", 4),
+    ("crates/vibe/src/oidc/mod.rs", 4),
+    ("crates/vibe/src/oidc/pages.rs", 2),
+    ("crates/vibe/src/oidc/routes.rs", 2),
+    ("crates/vibe/src/oidc/sessions.rs", 3),
+    ("crates/vibe/src/oidc/under_way.rs", 2),
+    ("crates/vibe/src/own_db/history.rs", 4),
+    ("crates/vibe/src/own_db/known.rs", 1),
+    ("crates/vibe/src/own_db/migrate.rs", 1),
+    ("crates/vibe/src/own_db/mod.rs", 12),
+    ("crates/vibe/src/own_db/provision.rs", 4),
+    ("crates/vibe/src/own_db/relay.rs", 2),
+    ("crates/vibe/src/own_db/structure.rs", 3),
+    ("crates/vibe/src/registry/mod.rs", 1),
+    ("crates/vibe/src/resources/connection.rs", 1),
+    ("crates/vibe/src/resources/grants.rs", 3),
+    ("crates/vibe/src/resources/mod.rs", 2),
+    ("crates/vibe/src/resources/read_back.rs", 2),
+    ("crates/vibe/src/resources/resource.rs", 5),
+    ("crates/vibe/src/shares.rs", 1),
+    ("crates/vibe/src/storage/cursor.rs", 3),
+    ("crates/vibe/src/structure/catalogs.rs", 1),
+    ("crates/vibe/src/structure/definition.rs", 1),
+    ("crates/vibe/src/structure/mod.rs", 4),
+    ("crates/vibe/src/tool/local/control.rs", 1),
+    ("crates/vibe/src/tool/local/dev.rs", 8),
+    ("crates/vibe/src/tool/local/page.rs", 2),
+    ("crates/vibe/src/tool/local/rows.rs", 1),
+    ("crates/vibe/src/tool/local/run.rs", 1),
+    ("crates/vibe/src/tool/local/standins.rs", 2),
+    ("crates/vibe/src/tool/test_users.rs", 1),
+    ("crates/vibe/src/user.rs", 1),
 ];
 
 // ---------------------------------------------------------------------------
@@ -208,6 +226,10 @@ struct Found {
     name_parameters: usize,
     /// The functions counted by `name_parameters`, for the message.
     name_functions: Vec<String>,
+    /// Functions with a text parameter named like an Application, a Resource or a Group.
+    named_text: usize,
+    named_text_functions: Vec<String>,
+    reader_arms: Vec<Vec<String>>,
     old_validators: usize,
     /// `words!` sets: `(set, words)`.
     sets: Vec<(String, Vec<String>)>,
@@ -402,6 +424,20 @@ impl Reader<'_> {
             self.found.name_parameters += 1;
             self.found.name_functions.push(sig.ident.to_string());
         }
+        let one = sig.inputs.iter().any(|input| match input {
+            syn::FnArg::Typed(typed) => match &*typed.pat {
+                Pat::Ident(ident) => {
+                    is_text_type(&typed.ty)
+                        && NAMED_TEXT.contains(&ident.ident.to_string().as_str())
+                }
+                _ => false,
+            },
+            syn::FnArg::Receiver(_) => false,
+        });
+        if one {
+            self.found.named_text += 1;
+            self.found.named_text_functions.push(sig.ident.to_string());
+        }
         true
     }
 }
@@ -450,6 +486,12 @@ impl<'ast> Visit<'ast> for Reader<'_> {
         let literal_arms: usize = m.arms.iter().map(|arm| pattern_literals(&arm.pat)).sum();
         if literal_arms >= 2 {
             self.found.hand_readers += 1;
+            self.found.reader_arms.push(
+                m.arms
+                    .iter()
+                    .flat_map(|arm| pattern_strings(&arm.pat))
+                    .collect(),
+            );
         }
         for arm in &m.arms {
             for value in pattern_strings(&arm.pat) {
@@ -767,6 +809,13 @@ fn no_word_function_is_written_by_hand() {
 fn no_set_of_words_is_read_by_a_match_on_text() {
     let parsed = read_sources();
     let words = BTreeSet::new();
+    if std::env::var_os("VIBE_VALUES_LIST").is_some() {
+        for (file, tree) in &parsed {
+            for arms in read(tree, &words).reader_arms {
+                eprintln!("READER {file}: {arms:?}");
+            }
+        }
+    }
     hold(
         "matches on a text with literal arms",
         "A set of words is read by its `of` (made by `words!`), a command-line value by clap's value parser over the same list.",
@@ -800,11 +849,31 @@ fn no_function_takes_two_names_as_texts() {
             }
         }
     }
+    if std::env::var_os("VIBE_VALUES_LIST").is_some() {
+        for (file, tree) in &parsed {
+            let found = read(tree, &words);
+            if !found.named_text_functions.is_empty() {
+                eprintln!("NAMEDTEXT {file}: {}", found.named_text_functions.len());
+            }
+        }
+    }
     hold(
         "functions with two or more name parameters of a text type",
         "Take `ApplicationName`, `ResourceName` or `Group`, or a struct: a transposed call must not compile.",
         &counts(&parsed, &words, |f| f.name_parameters),
         NAME_PARAMETERS,
+    );
+}
+
+#[test]
+fn a_function_with_one_name_as_text_is_counted() {
+    let parsed = read_sources();
+    let words = BTreeSet::new();
+    hold(
+        "functions with a text parameter named application, resource or group",
+        "Take `ApplicationName`, `ResourceName` or `Group`; bind it to SQL with `as_str()` at the call.",
+        &counts(&parsed, &words, |f| f.named_text),
+        NAMED_TEXT_PARAMETERS,
     );
 }
 
@@ -917,6 +986,20 @@ fn two_names_as_texts_are_found() {
     assert_eq!(found_in(typed, &[]).name_parameters, 0);
     let method = "impl S { fn f(&self, host: &str, group: &str) {} }";
     assert_eq!(found_in(method, &[]).name_parameters, 1);
+}
+
+#[test]
+fn one_name_as_text_is_found() {
+    let one = "fn f(application: &str, n: u64) {}";
+    assert_eq!(found_in(one, &[]).named_text, 1);
+    let owned = "impl S { fn f(&self, group: String) {} }";
+    assert_eq!(found_in(owned, &[]).named_text, 1);
+    let typed = "fn f(application: &ApplicationName) {}";
+    assert_eq!(found_in(typed, &[]).named_text, 0);
+    let other = "fn f(label: &str) {}";
+    assert_eq!(found_in(other, &[]).named_text, 0);
+    let test_only = "#[cfg(test)] fn f(resource: &str) {}";
+    assert_eq!(found_in(test_only, &[]).named_text, 0);
 }
 
 #[test]

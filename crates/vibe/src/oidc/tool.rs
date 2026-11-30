@@ -53,13 +53,13 @@ use super::provider::Tokens;
 use super::sessions::log_database;
 use super::under_way::{MAX_MACHINE, ToolUnderWay};
 use super::{Oidc, SIGN_IN_COOKIE_SECONDS};
-use crate::answer::Answer;
+use crate::answer::{Answer, RefusalReason};
 use crate::cookies;
 use crate::credentials::secret::{Secret, digest, looks_random, same};
 use crate::log;
 use crate::platform_db::{DbError, FromRow, all, column};
 use crate::tool_credentials::{FromSignIn, MakeError, NotSealed};
-use crate::user::User;
+use crate::user::{User, UserId};
 
 /// The most sign-ins of the tool awaiting an answer for one User.
 pub const MAX_AWAITING: i64 = 5;
@@ -217,7 +217,8 @@ impl FromRow for Awaiting {
                 .map_err(|_| DbError::unexpected("a sign-in of the tool's challenge"))?,
             port: port.and_then(|p| u16::try_from(p).ok()),
             machine: column(row, "machine")?,
-            user: column(row, "user_id")?,
+            user: UserId::from_owned(column(row, "user_id")?)
+                .map_err(|_| DbError::unexpected("a stored user id"))?,
             name: column(row, "name")?,
             email: column(row, "email")?,
         })
@@ -236,7 +237,8 @@ impl FromRow for Confirmed {
                 .map_err(|_| DbError::unexpected("a sign-in of the tool's digest"))?,
             with_port: column(row, "with_port")?,
             grant: grant.and_then(|g| <[u8; 32]>::try_from(g.as_slice()).ok()),
-            user: column(row, "user_id")?,
+            user: UserId::from_owned(column(row, "user_id")?)
+                .map_err(|_| DbError::unexpected("a stored user id"))?,
             groups: column(row, "groups")?,
             refresh_token: column(row, "refresh_token")?,
         })
@@ -250,7 +252,7 @@ struct Awaiting {
     challenge: [u8; 32],
     port: Option<u16>,
     machine: String,
-    user: String,
+    user: UserId,
     name: Option<String>,
     email: Option<String>,
 }
@@ -375,7 +377,7 @@ impl Oidc {
                         "INSERT INTO users (id, name, email) VALUES ($1, $2, $3)
                          ON CONFLICT (id) DO UPDATE
                              SET name = excluded.name, email = excluded.email, updated_at = now()",
-                        &[&claims.sub, &claims.name, &claims.email],
+                        &[&claims.sub.as_str(), &claims.name, &claims.email],
                     )
                     .await?;
                 transaction
@@ -396,7 +398,7 @@ impl Oidc {
                             &under_way.challenge.as_slice(),
                             &port,
                             &under_way.machine,
-                            &claims.sub,
+                            &claims.sub.as_str(),
                             &claims.name,
                             &claims.email,
                             &claims.groups,
@@ -409,7 +411,7 @@ impl Oidc {
                         "DELETE FROM tool_sign_ins WHERE user_id = $1 AND id IN (
                              SELECT id FROM tool_sign_ins WHERE user_id = $1
                              ORDER BY id DESC OFFSET $2)",
-                        &[&claims.sub, &MAX_AWAITING],
+                        &[&claims.sub.as_str(), &MAX_AWAITING],
                     )
                     .await?;
                 transaction.commit().await.map_err(DbError::from)
@@ -422,7 +424,7 @@ impl Oidc {
         pages::tool_ask(
             &self.domain,
             &Person {
-                id: &claims.sub,
+                id: claims.sub.as_str(),
                 name: claims.name.as_deref(),
                 email: claims.email.as_deref(),
             },
@@ -621,7 +623,7 @@ impl Oidc {
         Ok(pages::tool_ask(
             &self.domain,
             &Person {
-                id: &awaiting.user,
+                id: awaiting.user.as_str(),
                 name: awaiting.name.as_deref(),
                 email: awaiting.email.as_deref(),
             },
@@ -638,7 +640,7 @@ impl Oidc {
         let not_confirmed = || {
             Answer::error(
                 StatusCode::CONFLICT,
-                "sign-in-not-confirmed",
+                RefusalReason::SignInNotConfirmed,
                 "no sign-in of the tool with this verifier has been confirmed in the browser (yet): ask again in a few seconds",
             )
         };
@@ -715,7 +717,7 @@ impl Oidc {
                 });
                 return Answer::error(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "unavailable",
+                    RefusalReason::Unavailable,
                     "the platform could not make a credential: try again shortly",
                 );
             }
@@ -764,7 +766,7 @@ struct Confirmed {
     digest: [u8; 32],
     with_port: bool,
     grant: Option<[u8; 32]>,
-    user: String,
+    user: UserId,
     groups: Vec<String>,
     refresh_token: Option<Vec<u8>>,
 }
