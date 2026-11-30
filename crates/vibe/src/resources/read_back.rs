@@ -97,7 +97,7 @@ impl Resources {
             .grants
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Grants::Known {
-            grants: grants_of(&grants)?,
+            grants: grants_of(all::<StoredGrant>(&grants)?),
             revision,
         };
         let resource = Arc::new(resource);
@@ -174,15 +174,15 @@ impl Resources {
                 );
                 let storage_before = resource.storage();
                 let pending = resource.pending_location();
-                let row_location: Option<std::path::PathBuf> =
-                    if row.kind == ResourceKind::Storage.name() {
-                        sealed::open_location(&row.connection).map(|location| {
-                            let Location::Directory { directory } = location;
-                            std::path::PathBuf::from(directory)
-                        })
-                    } else {
-                        None
-                    };
+                let row_location: Option<std::path::PathBuf> = if row.kind == ResourceKind::Storage
+                {
+                    sealed::open_location(&row.connection).map(|location| {
+                        let Location::Directory { directory } = location;
+                        std::path::PathBuf::from(directory)
+                    })
+                } else {
+                    None
+                };
                 // A location change whose answer was lost: when the row
                 // holds another place than the one it was to, the change
                 // did not land, and exactly what it made there is undone
@@ -298,7 +298,7 @@ impl Resources {
     /// turn, so what memory holds does not change between this and the
     /// install.
     fn reach_of(&self, resource: &Resource, row: &StoredRow) -> Option<ReachRead> {
-        if row.kind == ResourceKind::Storage.name() {
+        if row.kind == ResourceKind::Storage {
             let location = sealed::open_location(&row.connection)?;
             let Location::Directory { directory } = location;
             let path = std::path::PathBuf::from(directory);
@@ -316,7 +316,7 @@ impl Resources {
             );
             return Some(ReachRead::Storage(backend));
         }
-        if row.kind != ResourceKind::Postgres.name() {
+        if row.kind != ResourceKind::Postgres {
             return None;
         }
         let unserved = |problem: NotServed| {
@@ -386,7 +386,7 @@ impl Resources {
                     .await?;
                 transaction.commit().await?;
                 Ok(Some(StoredRow {
-                    grants: grants_of(&rows)?,
+                    grants: grants_of(all::<StoredGrant>(&rows)?),
                     ..StoredRow::from_row(&found)?
                 }))
             })
@@ -431,7 +431,7 @@ struct StoredRow {
     description: String,
     owner: String,
     contact: String,
-    kind: String,
+    kind: ResourceKind,
     grants_revision: i64,
     grants: BTreeMap<String, Granted>,
 }
@@ -446,12 +446,11 @@ pub(super) fn unknown(event: &str, resource: &str, error: &DbError) {
 }
 
 /// The Grants of rows `group_name, access, revision`, by Group.
-fn grants_of(rows: &[Row]) -> Result<BTreeMap<String, Granted>, DbError> {
-    let mut grants = BTreeMap::new();
-    for StoredGrant { group, granted } in all::<StoredGrant>(rows)? {
-        grants.insert(group, granted);
-    }
-    Ok(grants)
+fn grants_of(stored: Vec<StoredGrant>) -> BTreeMap<String, Granted> {
+    stored
+        .into_iter()
+        .map(|StoredGrant { group, granted }| (group, granted))
+        .collect()
 }
 
 /// A Grant as the columns `group_name`, `access`, `revision`, `granted_by`

@@ -9,7 +9,22 @@
 //! - a function (a closure counts for the function around it) that reads two
 //!   columns or more and is not the body of an `impl .. FromRow for ..`: the
 //!   columns of a row are read by the row's type, beside the statement that
-//!   makes it. A single read (a count, a `RETURNING id`) stays where it is.
+//!   makes it. A single read (a count, a `RETURNING id`) stays where it is;
+//! - a typed binding of a `Row` (`row: &Row`, `|row: &Row|`, `: Row`,
+//!   `: &tokio_postgres::Row`, `: &[Row]`) outside an `impl .. FromRow for ..`:
+//!   a function that takes a row would read its columns one at a time, each
+//!   in a function of its own, and the two-reads rule would not see it;
+//! - `column` renamed on import (`column as ..`);
+//! - `SimpleQueryRow` and `SimpleQueryMessage::Row`: a simple query's row
+//!   is read by position only.
+//!
+//! What remains allowed, exactly: in a function that does not take a `Row`,
+//! one read of a named column of a row that function got from its own query
+//! (`column(&row, "n")` after a `query_one`, a `RETURNING id`); and the
+//! `impl FromRow for ..` of a type, which may read as many as it likes. The
+//! impl is recognized by its header being `impl FromRow for`, `impl
+//! platform_db::FromRow for` or `impl crate::platform_db::FromRow for` (with
+//! generics before the trait), and nothing looser.
 //!
 //! `Row::get` (which also panics) is forbidden by type, in `clippy.toml`.
 //!
@@ -45,9 +60,23 @@ const NOT_READ: [&str; 5] = [
 ];
 
 /// The functions that read two columns or more outside an `impl FromRow`,
-/// by file and function, each with its number of reads. The list only
-/// shrinks.
-const MANY_READS_ALLOWED: [(&str, &str); 0] = [];
+/// by file, function and number of reads (the number is exact). The list
+/// only shrinks.
+const MANY_READS_ALLOWED: [(&str, &str, usize); 0] = [];
+
+/// The places outside an `impl FromRow` that hold a `Row` or `&[Row]` as a
+/// typed binding (a parameter, a closure parameter, a `let`, a field), by
+/// file, function and number of such places (exact). A function that takes a
+/// row reads it in pieces; the columns of a row are read by its type.
+///
+/// `platform_db/mod.rs` is the one home of the reader: `column` takes the
+/// row it reads, `all` the rows it hands to `FromRow`, and `FromRow::from_row`
+/// is the trait's own method.
+const ROW_TAKERS_ALLOWED: [(&str, &str, usize); 3] = [
+    ("crates/vibe/src/platform_db/mod.rs", "all", 1),
+    ("crates/vibe/src/platform_db/mod.rs", "column", 1),
+    ("crates/vibe/src/platform_db/mod.rs", "from_row", 1),
+];
 
 /// The one function whose `try_get` passes a name on.
 const NAME_PASSED_ON: (&str, &str) = ("crates/vibe/src/platform_db/mod.rs", "column");
@@ -256,16 +285,105 @@ fn word_at(masked: &[char], word: &str) -> Vec<usize> {
 /// What one file's reads of rows come to.
 #[derive(Debug, Default, PartialEq)]
 struct Reads {
-    /// Each read whose name is not a string literal.
+    /// Each read whose name is not a string literal, and each `column as`.
     unnamed: Vec<String>,
     /// The functions that read two columns or more outside an
     /// `impl .. FromRow for ..`, with their number of reads.
     many: Vec<(String, usize)>,
+    /// The functions with a typed `Row` binding outside an
+    /// `impl .. FromRow for ..`, with their number.
+    takers: Vec<(String, usize)>,
+    /// The reads whose name is passed on, inside `NAME_PASSED_ON`.
+    passed_on: usize,
+    /// What the scanner could not follow (unbalanced brackets).
+    broken: Vec<String>,
 }
+
+/// The impl headers that make a body "the row's type reads itself".
+fn is_from_row_header(header: &str) -> bool {
+    let mut rest = header.trim_start();
+    let Some(after) = rest.strip_prefix("impl") else {
+        return false;
+    };
+    rest = after.trim_start();
+    if rest.starts_with('<') {
+        let mut depth = 0_usize;
+        let mut end = None;
+        for (i, c) in rest.char_indices() {
+            match c {
+                '<' => depth += 1,
+                '>' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { return false };
+        rest = rest[end..].trim_start();
+    }
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    matches!(
+        words.as_slice(),
+        [
+            "FromRow" | "platform_db::FromRow" | "crate::platform_db::FromRow",
+            "for",
+            ..
+        ]
+    )
+}
+
+/// Whether `Row` at `at` is the type of a binding: past a path
+/// (`tokio_postgres::`), `&`, `mut`, `[` and a lifetime, a single `:`.
+fn typed_binding(masked: &[char], at: usize) -> bool {
+    let mut i = at;
+    loop {
+        while i > 0 && masked[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        if i >= 2 && masked[i - 1] == ':' && masked[i - 2] == ':' {
+            i -= 2;
+            while i > 0 && masked[i - 1].is_whitespace() {
+                i -= 1;
+            }
+            while i > 0 && is_word(masked[i - 1]) {
+                i -= 1;
+            }
+            continue;
+        }
+        if i > 0 && matches!(masked[i - 1], '&' | '[') {
+            i -= 1;
+            continue;
+        }
+        let word_end = i;
+        while i > 0 && is_word(masked[i - 1]) {
+            i -= 1;
+        }
+        if i < word_end {
+            let word: String = masked[i..word_end].iter().collect();
+            if word == "mut" || (i > 0 && masked[i - 1] == '\'') {
+                if i > 0 && masked[i - 1] == '\'' {
+                    i -= 1;
+                }
+                continue;
+            }
+            return false;
+        }
+        return i > 0 && masked[i - 1] == ':' && (i < 2 || masked[i - 2] != ':');
+    }
+}
+
+/// The most brackets deep, and the most characters, a function's header is
+/// followed through before the scanner gives up and the test fails.
+const HEADER_LIMIT: usize = 20_000;
 
 fn reads_of(code: &str, file: &str) -> Reads {
     let original: Vec<char> = code.chars().collect();
     let masked = masked(&original);
+    let mut reads = Reads::default();
     // The functions: name, and the range of the body.
     let mut fns: Vec<(String, usize, usize)> = Vec::new();
     for at in word_at(&masked, "fn") {
@@ -275,21 +393,39 @@ fn reads_of(code: &str, file: &str) -> Reads {
         }
         let name: String = masked[i..].iter().take_while(|c| is_word(**c)).collect();
         let mut j = i + name.chars().count();
+        let start = j;
         let mut round = 0_usize;
         let body = loop {
             match masked.get(j) {
-                None | Some(';') if round == 0 => break None,
+                None => {
+                    if round > 0 {
+                        reads
+                            .broken
+                            .push(format!("`fn {name}`: brackets of its header never close"));
+                    }
+                    break None;
+                }
+                Some(';') if round == 0 => break None,
                 Some('(' | '[') => round += 1,
                 Some(')' | ']') => round = round.saturating_sub(1),
                 Some('{') if round == 0 => break Some(j),
                 _ => {}
             }
             j += 1;
+            if j - start > HEADER_LIMIT {
+                reads.broken.push(format!(
+                    "`fn {name}`: no body or `;` within {HEADER_LIMIT} characters of its name"
+                ));
+                break None;
+            }
         };
-        if let Some(open) = body
-            && let Some(close) = closing(&masked, open)
-        {
-            fns.push((name, open, close));
+        if let Some(open) = body {
+            match closing(&masked, open) {
+                Some(close) => fns.push((name, open, close)),
+                None => reads
+                    .broken
+                    .push(format!("`fn {name}`: its body's brackets never close")),
+            }
         }
     }
     // The bodies of `impl .. FromRow for ..`.
@@ -299,20 +435,59 @@ fn reads_of(code: &str, file: &str) -> Reads {
             continue;
         };
         let header: String = masked[at..open].iter().collect();
-        if header.contains("FromRow for")
-            && let Some(close) = closing(&masked, open)
-        {
-            readers.push((open, close));
+        if is_from_row_header(&header) {
+            match closing(&masked, open) {
+                Some(close) => readers.push((open, close)),
+                None => reads
+                    .broken
+                    .push("an `impl FromRow for` whose brackets never close".to_owned()),
+            }
         }
     }
-    let mut reads = Reads::default();
-    let mut per_fn: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    // A simple query's row is read by position only (`SimpleQueryRow::get`
+    // and `try_get`). Clippy cannot ban them for the program alone: the
+    // workspace's `blackbox` harness (not this program) reads them. So the
+    // program is held to name neither the type nor the message that holds one.
+    let text: String = masked.iter().collect();
+    for word in ["SimpleQueryRow", "SimpleQueryMessage::Row"] {
+        for _ in text.matches(word) {
+            reads.unnamed.push(format!(
+                "`{word}`: a simple query's row is read by position"
+            ));
+        }
+    }
+    let inside_reader = |at: usize| readers.iter().any(|(o, c)| *o < at && at < *c);
+    // The innermost function around a place.
+    let around = |at: usize| {
+        fns.iter()
+            .filter(|(_, open, close)| *open < at && at < *close)
+            .min_by_key(|(_, open, close)| close - open)
+    };
+    let mut per_fn: BTreeMap<(String, usize), (usize, bool)> = BTreeMap::new();
     for (name, is_method) in [("column", false), ("try_get", true)] {
         for at in word_at(&masked, name) {
-            let before = masked[..at].iter().rev().find(|c| !c.is_whitespace());
-            let dotted = before == Some(&'.');
-            if dotted != is_method {
+            let before: Vec<&char> = masked[..at]
+                .iter()
+                .rev()
+                .skip_while(|c| c.is_whitespace())
+                .take(2)
+                .collect();
+            let dotted = before.first() == Some(&&'.');
+            // `Row::try_get(&row, "n")`: the row is the first argument.
+            let path = before.first() == Some(&&':') && before.get(1) == Some(&&':');
+            if is_method && !(dotted || path) || !is_method && dotted {
                 continue;
+            }
+            // `column as c`: the reader under another name.
+            let after: String = masked[at + name.chars().count()..]
+                .iter()
+                .skip_while(|c| c.is_whitespace())
+                .take_while(|c| is_word(**c))
+                .collect();
+            if !is_method && after == "as" {
+                reads
+                    .unnamed
+                    .push("`column as ..`: the reader renamed".to_owned());
             }
             // `fn column(..)` is a definition, not a call.
             let defined = masked[..at]
@@ -329,39 +504,71 @@ fn reads_of(code: &str, file: &str) -> Reads {
                 continue;
             };
             let Some(args) = arguments(&original, &masked, open) else {
+                reads
+                    .broken
+                    .push(format!("`{name}(`: its brackets never close"));
                 continue;
             };
             if !is_method && args.len() < 2 {
                 continue;
             }
-            let named = if is_method { args.first() } else { args.get(1) };
-            // The innermost function around the call.
-            let around = fns
-                .iter()
-                .filter(|(_, open, close)| *open < at && at < *close)
-                .min_by_key(|(_, open, close)| close - open);
+            let named = match (is_method, path) {
+                (true, false) => args.first(),
+                _ => args.get(1),
+            };
+            let place = around(at);
             let literal = named.is_some_and(|a| a.starts_with('"'));
-            let passes_on = around.is_some_and(|(f, ..)| (file, f.as_str()) == NAME_PASSED_ON);
-            if !literal && !passes_on {
+            let passes_on = place.is_some_and(|(f, ..)| (file, f.as_str()) == NAME_PASSED_ON);
+            if passes_on && !literal {
+                reads.passed_on += 1;
+            } else if !literal {
                 reads.unnamed.push(format!("{name}({})", args.join(", ")));
             }
-            if let Some((f, open, _)) = around {
-                let key = format!("{f}@{open}");
-                per_fn.entry(key).or_default().0 += 1;
-                let inside_reader = readers.iter().any(|(o, c)| *o < *open && *open < *c);
-                per_fn.entry(format!("{f}@{open}")).or_default().1 = usize::from(inside_reader);
+            if let Some((f, open, _)) = place {
+                let entry = per_fn.entry((f.clone(), *open)).or_default();
+                entry.0 += 1;
+                entry.1 = inside_reader(*open);
             }
         }
     }
-    for (key, (count, inside)) in per_fn {
-        if count >= 2 && inside == 0 {
-            let name = key.split('@').next().unwrap_or_default().to_owned();
+    for ((name, _), (count, inside)) in per_fn {
+        if count >= 2 && !inside {
             reads.many.push((name, count));
         }
     }
+    // A typed `Row` binding outside a reader.
+    let mut takers: BTreeMap<String, usize> = BTreeMap::new();
+    for at in word_at(&masked, "Row") {
+        if inside_reader(at) || !typed_binding(&masked, at) {
+            continue;
+        }
+        let name = around_header(&fns, &masked, at);
+        *takers.entry(name).or_default() += 1;
+    }
+    reads.takers = takers.into_iter().collect();
     reads
 }
 
+/// The name of the function whose header or body holds `at`: the innermost
+/// body, else the nearest `fn` word before it (a header, or a trait's
+/// method with no body).
+fn around_header(fns: &[(String, usize, usize)], masked: &[char], at: usize) -> String {
+    if let Some((name, ..)) = fns
+        .iter()
+        .filter(|(_, open, close)| *open < at && at < *close)
+        .min_by_key(|(_, open, close)| close - open)
+    {
+        return name.clone();
+    }
+    let Some(found) = word_at(&masked[..at], "fn").last().copied() else {
+        return "<outside a function>".to_owned();
+    };
+    let mut i = found + 2;
+    while masked.get(i).is_some_and(|c| c.is_whitespace()) {
+        i += 1;
+    }
+    masked[i..].iter().take_while(|c| is_word(**c)).collect()
+}
 #[test]
 fn the_reader_reads_what_it_should() {
     let code = r#"
@@ -379,11 +586,14 @@ fn a(row: &Row) {
     let n = cmd.try_get_matches_from(["vibe"]);
     let q = '"';
     let m = column(row, which(1, "two"))?;
+    let o = Row::try_get(&row, 0)?;
+    let p: i64 = tokio_postgres::Row::try_get::<_, i64>(&row, "n")?;
 }
-fn one(row: &Row) -> i64 { column(row, "n").unwrap() }
-fn two(row: &Row) -> (i64, i64) {
+fn one() -> i64 { let row = query_one().await?; column(&row, "n").unwrap() }
+fn two() -> (i64, i64) {
     let sql = "SELECT { a, b }";
-    (column(row, "a").unwrap(), column(row, "b").unwrap())
+    let row = query_one().await?;
+    (column(&row, "a").unwrap(), column(&row, "b").unwrap())
 }
 impl FromRow for Thing {
     type Error = DbError;
@@ -391,50 +601,162 @@ impl FromRow for Thing {
         Ok(Self { a: column(row, "a")?, b: column(row, "b")? })
     }
 }
-fn outer(row: &Row) -> i64 {
-    fn inner(row: &Row) -> i64 { column(row, "x").unwrap() }
-    column(row, "y").unwrap() + inner(row)
+impl<T: Sized> platform_db::FromRow for Wrapped<T> {
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        Ok(Self(column(row, "a")?, column(row, "b")?))
+    }
 }
+impl crate::platform_db::FromRow for Third {
+    fn from_row(row: &Row) -> Result<Self, DbError> { Ok(Self(column(row, "a")?)) }
+}
+impl NotFromRow for Fourth {
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self(column(row, "a")?, column(row, "b")?))
+    }
+}
+fn outer() -> i64 {
+    fn inner() -> i64 { let r = q(); column(&r, "x").unwrap() }
+    let r = q();
+    column(&r, "y").unwrap() + inner()
+}
+fn takes(row: &Row) -> i64 { column(row, "n").unwrap() }
+fn takes_mut(row: &mut tokio_postgres::Row, rows: &[Row]) {}
+fn closure() { let f = |row: &Row| column(row, "n"); let r: Row = q(); }
+fn returns() -> Result<Row, E> { let r = query_one().await?; Ok(r) }
+fn no_body(row: &Row);
+use platform_db::{column as c, FromRow};
+fn simple(m: SimpleQueryMessage) { if let SimpleQueryMessage::Row(r) = m { r.get(0); } }
 "#;
     let reads = reads_of(code, "x.rs");
     assert_eq!(
         reads.unnamed,
         vec![
+            "`SimpleQueryMessage::Row`: a simple query's row is read by position".to_owned(),
             "column(&row, 0)".to_owned(),
             "column(row, at + 1)".to_owned(),
             "column(row, which(1, \"two\"))".to_owned(),
+            "`column as ..`: the reader renamed".to_owned(),
             "try_get(3)".to_owned(),
             "try_get(index)".to_owned(),
             "try_get(which.column())".to_owned(),
             "try_get(name)".to_owned(),
+            "try_get(&row, 0)".to_owned(),
         ]
     );
     assert_eq!(
         reads.many,
-        vec![("a".to_owned(), 10), ("two".to_owned(), 2)]
+        vec![
+            ("a".to_owned(), 12),
+            ("from_row".to_owned(), 2),
+            ("two".to_owned(), 2)
+        ]
     );
+    assert_eq!(
+        reads.takers,
+        vec![
+            ("a".to_owned(), 1),
+            ("closure".to_owned(), 2),
+            ("from_row".to_owned(), 1),
+            ("no_body".to_owned(), 1),
+            ("takes".to_owned(), 1),
+            ("takes_mut".to_owned(), 2),
+        ]
+    );
+    assert!(reads.broken.is_empty(), "{:?}", reads.broken);
+}
+
+#[test]
+fn the_trait_is_matched_by_its_path_and_no_looser() {
+    for header in [
+        "impl FromRow for A ",
+        "impl platform_db::FromRow for A ",
+        "impl crate::platform_db::FromRow for A ",
+        "impl<T: X<Y>> FromRow for A<T> ",
+    ] {
+        assert!(is_from_row_header(header), "{header}");
+    }
+    for header in [
+        "impl NotFromRow for A ",
+        "impl FromRowish for A ",
+        "impl other::FromRow for A ",
+        "impl Foo for FromRow ",
+        "impl FromRow ",
+        "impl<'a> FromSql<'a> for A ",
+    ] {
+        assert!(!is_from_row_header(header), "{header}");
+    }
+}
+
+#[test]
+fn a_header_whose_brackets_never_close_ends_the_scan_and_is_said() {
+    let reads = reads_of("fn broken(row: &Row { column(row, \"a\") }", "x.rs");
+    assert!(!reads.broken.is_empty());
+    let reads = reads_of("fn body() { let a = column(row, \"a\"", "x.rs");
+    assert!(!reads.broken.is_empty());
 }
 
 #[test]
 fn every_row_is_read_by_name_into_a_type() {
-    let allowed: Vec<(&str, &str)> = MANY_READS_ALLOWED.to_vec();
     let mut problems = Vec::new();
-    let mut seen: Vec<(String, String)> = Vec::new();
+    let mut many: Vec<(String, String, usize)> = Vec::new();
+    let mut takers: Vec<(String, String, usize)> = Vec::new();
+    let mut passed_on = 0;
     for (file, code) in sources() {
         let reads = reads_of(&code, &file);
+        for broken in reads.broken {
+            problems.push(format!("{file}: the scanner could not follow {broken}"));
+        }
         for read in reads.unnamed {
             problems.push(format!(
                 "{file}: {read} names its column by a position or a variable"
             ));
         }
+        if file == NAME_PASSED_ON.0 {
+            passed_on = reads.passed_on;
+        }
         for (function, count) in reads.many {
-            seen.push((file.clone(), function.clone()));
-            if !allowed.contains(&(file.as_str(), function.as_str())) {
+            many.push((file.clone(), function, count));
+        }
+        for (function, count) in reads.takers {
+            takers.push((file.clone(), function, count));
+        }
+    }
+    for (list, allowed, what) in [
+        (
+            &many,
+            MANY_READS_ALLOWED.as_slice(),
+            "reads that many columns outside an `impl FromRow for`",
+        ),
+        (
+            &takers,
+            ROW_TAKERS_ALLOWED.as_slice(),
+            "holds a typed `Row` outside an `impl FromRow for`",
+        ),
+    ] {
+        for (file, function, count) in list {
+            let may = allowed
+                .iter()
+                .find(|(f, g, _)| f == file && g == function)
+                .map(|(.., n)| *n);
+            if may != Some(*count) {
                 problems.push(format!(
-                    "{file}: `{function}` reads {count} columns outside an `impl FromRow for`"
+                    "{file}: `{function}` {what} ({count} times; the list allows {may:?})"
                 ));
             }
         }
+        for (file, function, n) in allowed {
+            if !list.iter().any(|(f, g, _)| f == file && g == function) {
+                problems.push(format!(
+                    "{file}: `{function}` ({n}) no longer {what}: take it off the list (it only shrinks)"
+                ));
+            }
+        }
+    }
+    if passed_on == 0 {
+        problems.push(format!(
+            "{}: `{}` no longer passes a name on: NAME_PASSED_ON is stale",
+            NAME_PASSED_ON.0, NAME_PASSED_ON.1
+        ));
     }
     assert!(
         problems.is_empty(),
@@ -442,11 +764,4 @@ fn every_row_is_read_by_name_into_a_type() {
          `platform_db::FromRow` (AGENTS.md, rule 16):\n{}",
         problems.join("\n")
     );
-    for (file, function) in allowed {
-        assert!(
-            seen.iter().any(|(f, g)| f == file && g == function),
-            "{file}: `{function}` no longer reads many columns: take it off \
-             MANY_READS_ALLOWED (the list only shrinks)."
-        );
-    }
 }

@@ -9,8 +9,8 @@ use crate::user::User;
 use super::Registry;
 use super::rows::{Key, Person, added_to, number_of, person_of, record_of, removed_from};
 use super::types::{
-    ApplicationRecord, Asked, Change, Changed, Created, List, ListedApplication, Listing, Lists,
-    Named, ShownApplication, ShownPerson, Standing, declared_of,
+    ApplicationRecord, Asked, Change, Changed, Created, EntryKind, List, ListedApplication,
+    Listing, Lists, Named, ShownApplication, ShownPerson, Standing, declared_of,
 };
 
 impl FromRow for ListedApplication {
@@ -39,7 +39,7 @@ impl FromRow for ShownRow {
     type Error = DbError;
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
-        let kinds: Vec<&str> = column(row, "kinds")?;
+        let kinds: Vec<EntryKind> = column(row, "kinds")?;
         let entries: Vec<String> = column(row, "names")?;
         let people: Vec<Option<String>> = column(row, "people")?;
         let emails: Vec<Option<String>> = column(row, "emails")?;
@@ -48,7 +48,7 @@ impl FromRow for ShownRow {
             kinds.into_iter().zip(entries).zip(people).zip(emails)
         {
             contributors.push(ShownPerson {
-                named: Named::of_stored(kind, name)?,
+                named: Named::of_stored(kind, name),
                 name: person,
                 email,
             });

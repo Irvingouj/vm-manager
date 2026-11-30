@@ -516,19 +516,10 @@ impl OwnDatabases {
             if let Some(row) = problems.first() {
                 let CaptureProblem { rule, message } =
                     CaptureProblem::from_row(row).map_err(|e| unavailable(&e))?;
-                let rule = match rule.as_str() {
-                    "capture-missing" => "capture-missing",
-                    "deferrable" => "deferrable",
-                    "json-cast" => "json-cast",
-                    "in-vm" => "in-vm",
-                    "security-definer" => "security-definer",
-                    "index-code" => "index-code",
-                    "type-code" => "type-code",
-                    _ => {
-                        return Err(Problem::internal(steps::MIGRATE.said(
-                            "applying migrations: a check answered a rule the program does not know",
-                        )));
-                    }
+                let Some(rule) = rule.word() else {
+                    return Err(Problem::internal(steps::MIGRATE.said(
+                        "applying migrations: a check answered a rule the program does not know",
+                    )));
                 };
                 return Err(Problem::refused(migration, rule, message));
             }
@@ -906,9 +897,66 @@ impl FromRow for Rewritten {
     }
 }
 
+/// The rule a check of `vm.capture_problems()` answers. The rules are the
+/// ones `own_db_schema.sql` (part of this program) writes, so the set is
+/// closed; a word outside it is [`CaptureRule::Unknown`], which is read
+/// without failing and refused as an internal problem, as it always was.
+#[derive(Clone, Copy)]
+enum CaptureRule {
+    CaptureMissing,
+    Deferrable,
+    JsonCast,
+    InVm,
+    SecurityDefiner,
+    IndexCode,
+    TypeCode,
+    Unknown,
+}
+
+impl CaptureRule {
+    /// The rule's word, as a refusal names it; `None` for a rule unknown.
+    fn word(self) -> Option<&'static str> {
+        match self {
+            Self::CaptureMissing => Some("capture-missing"),
+            Self::Deferrable => Some("deferrable"),
+            Self::JsonCast => Some("json-cast"),
+            Self::InVm => Some("in-vm"),
+            Self::SecurityDefiner => Some("security-definer"),
+            Self::IndexCode => Some("index-code"),
+            Self::TypeCode => Some("type-code"),
+            Self::Unknown => None,
+        }
+    }
+}
+
+impl<'a> tokio_postgres::types::FromSql<'a> for CaptureRule {
+    /// A column of text, read once here; a word not known is
+    /// [`CaptureRule::Unknown`], not a failed read.
+    fn from_sql(
+        ty: &tokio_postgres::types::Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let word = <&str as tokio_postgres::types::FromSql>::from_sql(ty, raw)?;
+        Ok(match word {
+            "capture-missing" => Self::CaptureMissing,
+            "deferrable" => Self::Deferrable,
+            "json-cast" => Self::JsonCast,
+            "in-vm" => Self::InVm,
+            "security-definer" => Self::SecurityDefiner,
+            "index-code" => Self::IndexCode,
+            "type-code" => Self::TypeCode,
+            _ => Self::Unknown,
+        })
+    }
+
+    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+        <&str as tokio_postgres::types::FromSql>::accepts(ty)
+    }
+}
+
 /// A row of `vm.capture_problems()`: the `rule` and the `message`.
 struct CaptureProblem {
-    rule: String,
+    rule: CaptureRule,
     message: String,
 }
 

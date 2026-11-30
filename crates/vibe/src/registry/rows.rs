@@ -7,8 +7,8 @@ use crate::own_db::Recorded;
 use crate::platform_db::{DbError, FromRow, all, column, rfc3339};
 
 use super::types::{
-    ApplicationRecord, Declared, Disabled, Entry, Kept, List, Lists, Named, Serving, VersionRecord,
-    declared_of,
+    ApplicationRecord, Declared, Disabled, Entry, EntryKind, Kept, List, Lists, Named, Serving,
+    VersionRecord, declared_of,
 };
 
 /// How an Application is looked up.
@@ -68,7 +68,7 @@ pub(super) async fn record_of<C: GenericClient>(
         .await?;
     for row in &rows {
         let ListedEntry { list, entry } = ListedEntry::from_row(row)?;
-        if list == List::Contributors.stored() {
+        if list == List::Contributors {
             record.contributors.push(entry);
         } else {
             record.shared_with.push(entry);
@@ -105,7 +105,7 @@ impl FromRow for ApplicationRecord {
 /// A row of `application_entries` with the list it is of (`list`) and the
 /// columns of an [`Entry`].
 struct ListedEntry {
-    list: String,
+    list: List,
     entry: Entry,
 }
 
@@ -134,9 +134,9 @@ impl FromRow for Entry {
     type Error = DbError;
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
-        let kind: &str = column(row, "kind")?;
+        let kind: EntryKind = column(row, "kind")?;
         Ok(Self {
-            named: Named::of_stored(kind, column(row, "entry_name")?)?,
+            named: Named::of_stored(kind, column(row, "entry_name")?),
             name: column(row, "person_name")?,
             email: column(row, "person_email")?,
             added_by: column(row, "added_by")?,
@@ -373,13 +373,13 @@ impl FromRow for ReadBack {
     type Error = DbError;
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
-        let kinds: Vec<&str> = column(row, "kinds")?;
+        let kinds: Vec<EntryKind> = column(row, "kinds")?;
         let names: Vec<String> = column(row, "names")?;
         let entries = kinds
             .into_iter()
             .zip(names)
             .map(|(kind, name)| Named::of_stored(kind, name))
-            .collect::<Result<_, _>>()?;
+            .collect();
         Ok(Self {
             kept: KeptRow::from_row(row)?,
             entries,
@@ -433,7 +433,7 @@ impl FromRow for LoadedEntry {
     fn from_row(row: &Row) -> Result<Self, DbError> {
         Ok(Self {
             application: column(row, "application_id")?,
-            named: Named::of_stored(column(row, "kind")?, column(row, "name")?)?,
+            named: Named::of_stored(column(row, "kind")?, column(row, "name")?),
         })
     }
 }

@@ -195,7 +195,8 @@ fn read_query(query: Option<&str>) -> Option<Asked> {
     })
 }
 
-/// A sign-in awaiting an answer, as `POST /tool` finds it.
+/// Its columns `id`, `browser`, `challenge`, `port`, `machine`, `user_id`,
+/// `name` and `email`.
 impl FromRow for Awaiting {
     type Error = DbError;
 
@@ -235,6 +236,7 @@ impl FromRow for Confirmed {
     }
 }
 
+/// A sign-in awaiting an answer, as `POST /tool` finds it.
 struct Awaiting {
     id: i64,
     browser: Vec<u8>,

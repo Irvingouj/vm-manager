@@ -46,15 +46,19 @@ const NOT_READ: [&str; 5] = [
 /// runner's side of the same channel (not read, above) has the same type.
 /// They go when the runner is retyped.
 ///
-/// `oplog.rs` (2) and `resources/mod.rs` (1) are the `FromSql` impls of an
-/// enum that reads itself from a column (`Actor`, `Outcome`, `StoredLevel`):
-/// the trait fixes `Box<dyn Error + Sync + Send>` as the error of
-/// `from_sql`, and what the box holds is a `DbError`. They stay while the
-/// trait is that.
-const RESULTS_ALLOWED: [(&str, usize); 4] = [
+/// The `FromSql` impls of an enum that reads itself from a column (AGENTS.md,
+/// rule 16; ADR 0032): the trait fixes `Box<dyn Error + Sync + Send>` as the
+/// error of `from_sql`, and what the box holds is a `DbError` (or nothing, for
+/// a total reader). One each: `oplog.rs` 2 (`Actor`, `Outcome`),
+/// `resources/mod.rs` 2 (`StoredLevel`, `ResourceKind`), `registry/types.rs` 2
+/// (`List`, `EntryKind`), `own_db/migrate.rs` 1 (`CaptureRule`). They stay
+/// while the trait is that.
+const RESULTS_ALLOWED: [(&str, usize); 6] = [
     ("crates/vibe/src/ingress.rs", 2),
     ("crates/vibe/src/oplog.rs", 2),
-    ("crates/vibe/src/resources/mod.rs", 1),
+    ("crates/vibe/src/own_db/migrate.rs", 1),
+    ("crates/vibe/src/registry/types.rs", 2),
+    ("crates/vibe/src/resources/mod.rs", 2),
     ("crates/vibe/src/sent.rs", 2),
 ];
 

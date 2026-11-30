@@ -6,7 +6,7 @@ use crate::platform_db::{DbError, FromRow, all, column, rfc3339};
 
 use super::Registry;
 use super::rows::{Key, disabled_of, number_of, record_of};
-use super::types::{ApplicationRecord, Disabled, Entry, Found, MAX_CONTRIBUTORS, Named};
+use super::types::{ApplicationRecord, Disabled, Entry, EntryKind, Found, MAX_CONTRIBUTORS, Named};
 
 impl Registry {
     /// Disables `name` (`disable`) as the Platform administrator `by`, or
@@ -207,7 +207,7 @@ impl FromRow for AdminApplication {
     type Error = DbError;
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
-        let kinds: Vec<&str> = column(row, "kinds")?;
+        let kinds: Vec<EntryKind> = column(row, "kinds")?;
         let names: Vec<String> = column(row, "entry_names")?;
         let people: Vec<Option<String>> = column(row, "contributor_people")?;
         let emails: Vec<Option<String>> = column(row, "contributor_emails")?;
@@ -223,7 +223,7 @@ impl FromRow for AdminApplication {
             .zip(added_at)
         {
             contributors.push(Entry {
-                named: Named::of_stored(kind, name)?,
+                named: Named::of_stored(kind, name),
                 name: person,
                 email,
                 added_by: by,

@@ -120,6 +120,27 @@ impl ResourceKind {
     }
 }
 
+impl<'a> tokio_postgres::types::FromSql<'a> for ResourceKind {
+    /// A column of text (`resources.kind`), read through
+    /// [`ResourceKind::of`]: the one place its words are read. A word it
+    /// does not know fails the read; it is not taken for a database. No
+    /// CHECK holds the column, but only [`ResourceKind::name`]'s two words
+    /// are ever written (`register.rs`).
+    fn from_sql(
+        ty: &tokio_postgres::types::Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let word = <&str as tokio_postgres::types::FromSql>::from_sql(ty, raw)?;
+        Self::of(word).ok_or_else(|| {
+            DbError::unexpected("a Resource of a kind the program does not know").into()
+        })
+    }
+
+    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+        <&str as tokio_postgres::types::FromSql>::accepts(ty)
+    }
+}
+
 /// The name of an Access level, as the API and the Operation log write it.
 pub fn level_name(level: AccessLevel) -> &'static str {
     match level {
@@ -140,7 +161,7 @@ pub(crate) struct StoredResource {
     connection: Vec<u8>,
     created_by: String,
     created_at: String,
-    kind: String,
+    kind: ResourceKind,
     grants_revision: i64,
 }
 
@@ -551,8 +572,8 @@ impl Resources {
             kind,
             grants_revision,
         } = stored;
-        let (kind, reach) = match kind.as_str() {
-            "storage" => {
+        let (kind, reach) = match kind {
+            ResourceKind::Storage => {
                 let location = sealed::open_location(&connection).ok_or_else(|| {
                     DbError::unexpected("a Storage Resource's stored location cannot be read")
                 })?;
@@ -566,7 +587,7 @@ impl Resources {
                 };
                 (ResourceKind::Storage, Reach::Storage(RwLock::new(backend)))
             }
-            _ => {
+            ResourceKind::Postgres => {
                 let stored = connection;
                 let reach = match &self.vault {
                     Some(vault) if !crate::credentials::seal::is_sealed(&stored) => {
@@ -661,6 +682,35 @@ mod tests {
     use super::*;
     use crate::platform_db::testing::{fresh_address, limits};
     use crate::platform_db::{Cause, PlatformDatabase};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resource_kind_reads_from_a_real_row_and_an_unknown_word_is_the_error_of_its_reader()
+    {
+        let database = PlatformDatabase::connect(&fresh_address(), &limits())
+            .await
+            .unwrap();
+        let read = async |word: &'static str| {
+            let row = database
+                .pool()
+                .run(async move |client: &mut Client| {
+                    client
+                        .query_one("SELECT $1::text AS kind", &[&word])
+                        .await
+                        .map_err(DbError::from)
+                })
+                .await
+                .unwrap();
+            column::<ResourceKind>(&row, "kind")
+        };
+        assert_eq!(read("storage").await.unwrap(), ResourceKind::Storage);
+        assert_eq!(read("postgres").await.unwrap(), ResourceKind::Postgres);
+        let error = read("redis").await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unexpected answer from the platform database: a Resource of a kind the program does not know"
+        );
+        assert_eq!(error.cause(), &Cause::Server(None));
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_access_level_reads_from_a_real_row_and_an_unknown_word_is_the_error_of_its_reader()

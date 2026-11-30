@@ -260,11 +260,11 @@ SELECT x.s FROM (
 
 /// The own database's keys, read as the platform's role.
 async fn read_key(client: &impl GenericClient) -> Result<IdentityKey, Problem> {
-    let row: Row = client
+    let row = client
         .query_one("SELECT k1, k2 FROM vm.keys", &[])
         .await
         .map_err(|e| Problem::postgres(steps::KEYS, &e))?;
-    key_of(&row)
+    key_of(KeyParts::from_row(&row).map_err(|_| Problem::internal(steps::KEYS))?)
 }
 
 /// An own database that is ready, with its sealed passwords as the columns
@@ -318,10 +318,9 @@ impl FromRow for KeyParts {
     }
 }
 
-fn key_of(row: &Row) -> Result<IdentityKey, Problem> {
-    let unreadable = || Problem::internal(steps::KEYS);
-    let KeyParts { k1, k2 } = KeyParts::from_row(row).map_err(|_| unreadable())?;
-    IdentityKey::from_parts(&k1, &k2).ok_or_else(unreadable)
+fn key_of(parts: KeyParts) -> Result<IdentityKey, Problem> {
+    let KeyParts { k1, k2 } = parts;
+    IdentityKey::from_parts(&k1, &k2).ok_or_else(|| Problem::internal(steps::KEYS))
 }
 
 /// The runtime pools held, with when each was last used.
@@ -543,8 +542,11 @@ impl OwnDatabases {
                             )
                             .await?;
                         match row {
-                            Some(row) => StoredPassword::from_row(&row)
-                                .map(|stored| stored.0)
+                            // What was just stored is not NULL: a NULL here
+                            // is an error, as it always was.
+                            Some(row) => row
+                                .try_get::<_, String>("platform_password")
+                                .map(Some)
                                 .map_err(DbError::from),
                             None => Ok(None),
                         }
