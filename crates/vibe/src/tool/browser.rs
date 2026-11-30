@@ -47,7 +47,6 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use parking_lot::Mutex;
-use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
@@ -510,6 +509,20 @@ impl Meeting {
     }
 }
 
+/// The body of `POST /v1/tool-sign-ins` (read by `oidc::tool::TakeBody`):
+/// the verifier and, once the browser handed it over, the grant, each
+/// written only by `hidden::store`.
+#[derive(serde::Serialize)]
+struct SignInBody<'a> {
+    #[serde(serialize_with = "crate::hidden::store")]
+    verifier: &'a crate::hidden::HiddenText,
+    #[serde(
+        serialize_with = "crate::hidden::store_any",
+        skip_serializing_if = "Option::is_none"
+    )]
+    grant: Option<&'a crate::hidden::HiddenText>,
+}
+
 /// `POST /v1/tool-sign-ins`: the answer on `201`, `None` while it is not
 /// confirmed. Never waited for past `deadline`.
 async fn poll(
@@ -519,10 +532,17 @@ async fn poll(
     deadline: Instant,
 ) -> Result<Option<Open>, Ending> {
     // The body is bytes sent once; it is never printed or kept.
-    let body = match grant {
-        Some(grant) => json!({ "verifier": verifier.expose(), "grant": grant.expose() }),
-        None => json!({ "verifier": verifier.expose() }),
-    };
+    let body = serde_json::to_vec(&SignInBody {
+        verifier: verifier.hidden(),
+        grant: grant.map(Secret::hidden),
+    })
+    .map_err(|_| {
+        Ending::new(
+            Exit::Failed,
+            "unexpected-answer",
+            "the request could not be written: run the command again".to_owned(),
+        )
+    })?;
     let wait = deadline
         .saturating_duration_since(Instant::now())
         .min(POLL_WAIT);
@@ -534,7 +554,7 @@ async fn poll(
         Method::POST,
         &ApiPath::ToolSignIns.target(),
         Sign::Anyone,
-        Some(Bytes::from(body.to_string())),
+        Some(Bytes::from(body)),
         wait,
     )
     .await;
@@ -601,6 +621,22 @@ mod poll_tests {
         assert!(!pending(StatusCode::BAD_REQUEST, Some(wire)));
         assert!(!pending(StatusCode::CONFLICT, Some(json!({"error": "x"}))));
         assert!(!pending(StatusCode::CONFLICT, None));
+    }
+
+    #[test]
+    fn the_body_holds_the_verifier_and_the_grant_once_there_is_one() {
+        use crate::credentials::secret::Secret;
+        let verifier = Secret::from_text("v".to_owned());
+        let grant = Secret::from_text("g".to_owned());
+        let body = |grant: Option<&Secret>| {
+            serde_json::to_string(&super::SignInBody {
+                verifier: verifier.hidden(),
+                grant: grant.map(Secret::hidden),
+            })
+            .unwrap()
+        };
+        assert_eq!(body(None), r#"{"verifier":"v"}"#);
+        assert_eq!(body(Some(&grant)), r#"{"verifier":"v","grant":"g"}"#);
     }
 }
 

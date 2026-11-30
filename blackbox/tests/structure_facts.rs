@@ -544,3 +544,89 @@ fn the_sdk_types_say_the_hosts_storage_bounds() {
         "the longest content type: sdk/src/types.ts and storage/mod.rs differ"
     );
 }
+
+/// The environment variables the rig reads in Rust and a script sets or reads
+/// in bash, and the words both say about them: `VIBE_TEST_BROWSER`
+/// (`blackbox/src/firefox.rs` and `scripts/gate.sh`, which stops before
+/// anything is built in the tests' own words) and `VIBE_INSTALL_IMAGE`
+/// (`blackbox/src/install.rs` and `scripts/install-gate.sh`, which exports
+/// it). Of the other variables of the scripts, `VIBE_IMAGE` and
+/// `VIBE_VERSION` are held by `release_versions.rs` (the compose file's and
+/// the Dockerfile's defaults), and `VIBE_TEST_SCOPE_CAP`, `VIBE_TEST_THREADS`
+/// (`scripts/test-capped.sh`), `PORT` (`site/scripts/preview.mjs`) and
+/// `SHOW_ANY` (`sdk/check.js`, a developer's switch) are read by one file each
+/// and named in no other; the site's `BASE_PATH` is the next test's.
+#[test]
+fn the_rig_and_the_scripts_name_their_shared_variables_alike() {
+    let firefox = read("blackbox/src/firefox.rs");
+    let gate = read("scripts/gate.sh");
+    let constant = |name: &str| {
+        let mark = format!("pub const {name}: &str =");
+        let at = firefox
+            .find(&mark)
+            .unwrap_or_else(|| panic!("blackbox/src/firefox.rs: no {mark:?}"));
+        let after = &firefox[at + mark.len()..];
+        let text = after.split_once("\";").unwrap().0;
+        text.split_once('"').unwrap().1.to_owned()
+    };
+    let env = constant("ENV");
+    assert_eq!(env, "VIBE_TEST_BROWSER");
+    assert!(
+        gate.contains(&format!("${{{env}:-}}")),
+        "scripts/gate.sh does not read {env}, the variable blackbox/src/firefox.rs reads"
+    );
+    for (name, script) in [
+        ("NO_BROWSER", "no_browser="),
+        ("WHAT_TO_DO", "what_to_do="),
+        ("NOT_ABSOLUTE", "not_absolute="),
+    ] {
+        let said = quoted(&line_with("scripts/gate.sh", script))
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(
+            said,
+            constant(name),
+            "scripts/gate.sh's {script} and blackbox/src/firefox.rs's {name} differ"
+        );
+    }
+    assert!(
+        read("blackbox/src/install.rs").contains("std::env::var(\"VIBE_INSTALL_IMAGE\")"),
+        "blackbox/src/install.rs no longer reads VIBE_INSTALL_IMAGE by that name: read it here"
+    );
+    assert!(
+        read("scripts/install-gate.sh").contains("export VIBE_INSTALL_IMAGE"),
+        "scripts/install-gate.sh does not export VIBE_INSTALL_IMAGE, which blackbox/src/install.rs reads"
+    );
+}
+
+/// The site's base path is read in one module, `site/base.mjs`, which the
+/// build, the link check and the preview import, and the variable it reads is
+/// the one `site/README.md` tells a person to set.
+#[test]
+fn the_sites_base_path_is_read_in_one_module_by_the_name_the_readme_gives() {
+    const READ: &str = "process.env.BASE_PATH";
+    assert!(
+        read("site/base.mjs").contains(READ),
+        "site/base.mjs no longer reads BASE_PATH by that name: read it here"
+    );
+    for (file, import) in [
+        ("site/build.mjs", "from \"./base.mjs\""),
+        ("site/scripts/check-links.mjs", "from \"../base.mjs\""),
+        ("site/scripts/preview.mjs", "from \"../base.mjs\""),
+    ] {
+        let text = read(file);
+        assert!(
+            !text.contains(READ),
+            "{file} reads BASE_PATH itself: use basePath() of site/base.mjs"
+        );
+        assert!(
+            text.contains(import),
+            "{file} does not import site/base.mjs"
+        );
+    }
+    assert!(
+        read("site/README.md").contains("BASE_PATH=/"),
+        "site/README.md no longer says how to set BASE_PATH, which site/base.mjs reads"
+    );
+}

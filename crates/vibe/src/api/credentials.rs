@@ -11,7 +11,6 @@ use super::extract::{
 };
 use super::{Api, ApiHost, SignedInWith};
 use crate::answer::Answer;
-use crate::calendar::Timestamp;
 use crate::log;
 use crate::oidc::connection::{
     self as oidc_connection, By, ConnectionBody, FORM as CONNECTION_FORM,
@@ -19,25 +18,14 @@ use crate::oidc::connection::{
 use crate::oidc::tool::TakeBody;
 use crate::platform_db::DbError;
 use crate::setup;
-use crate::tool_credentials::MakeError;
+use crate::tool_credentials::{MadeView, MakeError};
 
 /// `GET /v1/me`.
 #[derive(Serialize)]
 struct MeView<'a> {
-    user: &'a str,
+    user: &'a crate::user::UserId,
     groups: &'a [String],
     platform_administrator: bool,
-}
-
-/// The answer of `POST /v1/tool-credentials`.
-#[derive(Serialize)]
-struct MadeView<'a> {
-    #[serde(serialize_with = "crate::hidden::store")]
-    credential: &'a crate::hidden::HiddenText,
-    user: &'a str,
-    groups: &'a [String],
-    platform_administrator: bool,
-    expires_at: Timestamp,
 }
 
 /// The answer of `GET /v1/installation`.
@@ -65,7 +53,7 @@ pub(super) async fn me<H: ApiHost>(State(host): State<Arc<H>>, signed: Signed) -
     Answer::json(
         StatusCode::OK,
         &MeView {
-            user: signed.user.id.as_str(),
+            user: &signed.user.id,
             groups: &signed.user.groups,
             platform_administrator: host.is_administrator(&signed.user),
         },
@@ -114,7 +102,7 @@ pub(super) async fn make_credential<H: ApiHost>(
         StatusCode::CREATED,
         &MadeView {
             credential: made.credential.hidden(),
-            user: signed.user.id.as_str(),
+            user: &signed.user.id,
             groups: &signed.user.groups,
             platform_administrator: host.is_administrator(&signed.user),
             expires_at: made.expires_at,

@@ -401,8 +401,7 @@ fn run(serve: &Serve) -> Result<(), String> {
             outbound_private,
             vibe::outbound::Itself {
                 domain: Arc::from(domain.as_str()),
-                bare: true,
-                local: false,
+                list: vibe::outbound::ListOf::Installation,
             },
             vault,
         )

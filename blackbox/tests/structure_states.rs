@@ -507,17 +507,12 @@ const RUNNER: &str = "called by a file after #100 (the work on a process per App
 const STOP: &str = "a `watch` channel of `bool` for the stop signal, made by runner/mod.rs (after #100, the work on a process per Application owns it): the type crosses that boundary; replace it with a channel of an enum with it";
 
 const PARAMS: &[(&str, usize, &str)] = &[
-    (
-        "crates/vibe/src/app_logs.rs",
-        1,
-        "`Collected::printed(.., loading)` is called by runner/mod.rs, which is after #100; converted to `Phase` on entry",
-    ),
     ("crates/vibe/src/engine/host.rs", 2, RUNNER),
     ("crates/vibe/src/engine/mod.rs", 1, STOP),
     (
         "crates/vibe/src/gateway/mod.rs",
-        5,
-        "the `Gateway` trait (`operate`, `fetch`: the declaration and `PlatformGateway`'s impl, four) is called by runner/host.rs with a `bool` (after #100), and `Activity::of` is the one conversion; both go when the runner passes an `Activity`",
+        1,
+        "`Activity::of(bool)`, the one conversion of the runner's `bool` (runner/host.rs calls it where it calls the `Gateway` trait, which takes an `Activity`); goes when the runner holds an `Activity` (#100's)",
     ),
     ("crates/vibe/src/ingress.rs", 2, STOP),
     ("crates/vibe/src/runner/host.rs", 3, RUNNER),
@@ -536,11 +531,6 @@ const STRUCTS: &[(&str, usize, &str)] = &[
         "crates/vibe/src/hosts.rs",
         1,
         "`Live`: what is connected (OIDC) and what is served (the Dashboard), two independent facts of the start",
-    ),
-    (
-        "crates/vibe/src/outbound/mod.rs",
-        1,
-        "`Itself { bare, local }` is built as a struct literal by main.rs (after #100); callers inside the program read `Itself::list_of`",
     ),
     (
         "crates/vibe/src/own_db/known.rs",

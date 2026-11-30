@@ -45,6 +45,12 @@ impl Secret {
     pub fn digest(&self) -> [u8; 32] {
         digest(self.0.as_str())
     }
+
+    /// The secret itself, for a body that sends it (written through
+    /// `hidden::store`).
+    pub fn hidden(&self) -> &HiddenText {
+        &self.0
+    }
 }
 
 /// The client secret (`VIBE_OIDC_CLIENT_SECRET`): in no log, no message, no

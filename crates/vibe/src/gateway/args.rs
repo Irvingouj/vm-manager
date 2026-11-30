@@ -20,19 +20,16 @@
 //! says it is taken (a `params` of `null` is none; a `body` of `null` is an
 //! empty file).
 //!
-//! Exception of rule 15, counted in `blackbox/tests/structure_json.rs`: a
-//! history's `key` goes to `own_db::HistoryRead`, whose `key` is a
-//! `serde_json::Map`; it is made here, from a typed key, at one place
-//! ([`key_map`]).
+//! A history's `key` is read into `own_db::HistoryKey`, the type
+//! `own_db::HistoryRead` holds.
 
+use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny};
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Number, Value};
-use std::collections::BTreeMap;
+use serde_json::{Number, Value};
 
 use crate::executor::{Isolation, Param, Values};
 use crate::open::ObjectOnly;
-use crate::own_db::HistoryRead;
+use crate::own_db::{HistoryKey, HistoryRead};
 use crate::platform_db::IDENTIFIER_BYTES;
 use crate::storage::cursor::Sealer;
 use crate::storage::{DEFAULT_PAGE, Delimiter, PAGE, Position, is_content_type};
@@ -524,23 +521,12 @@ pub fn read_end(args: &Args) -> Result<&str, Malformed> {
 
 // -------------------------------------------------------------------- history
 
-/// One value of a history's `key`: null, a string, a number or a boolean.
-/// `Text` first, for the reason [`ParamWire`] says.
-#[derive(Deserialize, Serialize)]
-#[serde(untagged)]
-enum KeyValue {
-    Text(String),
-    Null(()),
-    Bool(bool),
-    Number(Number),
-}
-
-/// A history's `key`: an object of such values.
-struct KeyWire(BTreeMap<String, KeyValue>);
+/// A history's `key`: an object of null, string, number or boolean values.
+struct KeyWire(HistoryKey);
 
 fn key_columns<'de, D: Deserializer<'de>>(d: D) -> Result<Given<KeyWire>, D::Error> {
     Ok(Some(
-        ObjectOnly::<BTreeMap<String, KeyValue>>::deserialize(d)
+        ObjectOnly::<HistoryKey>::deserialize(d)
             .map(|only| KeyWire(only.0))
             .map_err(|_| Problem::Key),
     ))
@@ -582,22 +568,6 @@ struct HistoryWire {
     values: Given<Values>,
 }
 
-/// The `key` of a [`HistoryRead`], as `own_db` takes it: the one place a
-/// typed key becomes a map of values.
-fn key_map(key: BTreeMap<String, KeyValue>) -> Map<String, Value> {
-    key.into_iter()
-        .map(|(column, value)| {
-            let value = match value {
-                KeyValue::Null(()) => Value::Null,
-                KeyValue::Bool(flag) => Value::Bool(flag),
-                KeyValue::Number(number) => Value::Number(number),
-                KeyValue::Text(text) => Value::String(text),
-            };
-            (column, value)
-        })
-        .collect()
-}
-
 /// The arguments of `history`, read strictly: `own` exactly `true`; `as`
 /// as for `query`; `table` a string; `schema` a string, `public` when not
 /// given, neither longer than 63 bytes; `key` an object whose values are
@@ -636,7 +606,7 @@ pub fn read_history(args: &Args) -> Result<HistoryAsked, Malformed> {
         read: HistoryRead {
             schema,
             table,
-            key: key.map(|key| key_map(key.0)),
+            key: key.map(|key| key.0),
             limit: limit.unwrap_or(HISTORY_DEFAULT_LIMIT),
             before,
             values: values.unwrap_or_default(),

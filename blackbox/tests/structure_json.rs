@@ -57,20 +57,11 @@ const NOT_READ: [&str; 5] = [
 /// The one file that may hold a `Value`: the type `Open`.
 const OPEN: &str = "crates/vibe/src/open.rs";
 
-/// `json!(` by file.
-///
-/// - `oidc/tool.rs`: the tool credential's answer, whose shape is
-///   `api/credentials.rs`'s `MadeView` (the same members, written once there);
-///   the two are one type to make when `oidc` may name it (the secrets of the
-///   credential's `credential` member are the work of another effort that is
-///   in both files now).
-/// - `tool/browser.rs`: the body of `POST /v1/tool-sign-ins`, which carries
-///   the PKCE verifier and the grant, both `Secret`s that have no `Serialize`
-///   by design; written where the poll sends it.
-const JSON_MACRO: [(&str, usize); 2] = [
-    ("crates/vibe/src/oidc/tool.rs", 1),
-    ("crates/vibe/src/tool/browser.rs", 2),
-];
+/// `json!(` by file: none. (The tool credential's answer is
+/// `tool_credentials::MadeView`, written by `api/credentials.rs` and
+/// `oidc/tool.rs` alike; the body of `POST /v1/tool-sign-ins` is
+/// `tool/browser.rs`'s `SignInBody`, its secrets written by `hidden::store`.)
+const JSON_MACRO: [(&str, usize); 0] = [];
 
 /// The words `Value` and `Map` by file.
 ///
@@ -79,15 +70,22 @@ const JSON_MACRO: [(&str, usize); 2] = [
 /// `api/error.rs` (`serde_path_to_error::Segment::Map`, the other crate's
 /// variant, named in a `match`: not a JSON value),
 /// `check.rs` (the SQL parser's whole node tree, walked by node kind: the
-/// crate's own `ParseResult::nodes()` does not visit every kind of node, so
-/// a check that must fail closed walks the tree whole, as JSON),
+/// crate's own `ParseResult::nodes()` descends into 39 node kinds and skips
+/// the rest, so a call inside `ARRAY[..]`, an indirection, a `FILTER` or a
+/// `COLLATE` is not visited; the unit test
+/// `the_crates_typed_walk_misses_calls_the_check_must_see` shows each, and
+/// fails when a version of the crate visits them; a check that must fail
+/// closed walks the tree whole, as JSON),
 /// `structure/catalogs.rs` and
 /// `executor/{mod,wire}.rs` (a query's rows, whose cells have the column's
-/// type, and which reach the gateway and the engine's boundary as values),
-/// `own_db/history.rs` (the key and answer the gateway passes on),
+/// type, and which reach the gateway and the engine's boundary as values,
+/// moved in: a typed shape around them would be serialised again into the
+/// `Value` the boundary takes, a copy of every cell on the request's path),
+/// `own_db/history.rs` (the answer the gateway passes on, moved in the same
+/// way; the key is `HistoryKey`, a typed map),
 /// and the gateway's
-/// `args.rs` (the arguments the engine's boundary hands over, `Args`, and the
-/// history key's map), `wire.rs` (the answer the boundary takes, `Said`),
+/// `args.rs` (the arguments the engine's boundary hands over, `Args`),
+/// `wire.rs` (the answer the boundary takes, `Said`),
 /// `mod.rs` and `fetch.rs` (the `Gateway` trait's own signatures), and
 /// `outbound/request.rs` (the one `serde_json::Value` of a `fetch`'s
 /// arguments, which the engine's boundary hands over: `read`'s parameter,
@@ -100,16 +98,13 @@ const VALUE_AND_MAP: [(&str, usize); 11] = [
     ("crates/vibe/src/check.rs", 11),
     ("crates/vibe/src/executor/mod.rs", 7),
     ("crates/vibe/src/executor/wire.rs", 10),
-    // 10, not 8: the rule for serde's `Self::Value` took the two `Self::Values`
-    // of `Problem` (its `words()` and its hand `ALL`) for it and took two off.
-    // It ends at the word now, so the count is the true one: no `Value` was
-    // added (the same file at the commit before counts 10 the same way).
-    ("crates/vibe/src/gateway/args.rs", 10),
+    // 3 (10 before the second closing pass): the history key's map is gone.
+    ("crates/vibe/src/gateway/args.rs", 3),
     ("crates/vibe/src/gateway/fetch.rs", 2),
     ("crates/vibe/src/gateway/mod.rs", 6),
     ("crates/vibe/src/gateway/wire.rs", 11),
     ("crates/vibe/src/outbound/request.rs", 1),
-    ("crates/vibe/src/own_db/history.rs", 9),
+    ("crates/vibe/src/own_db/history.rs", 4),
     ("crates/vibe/src/structure/catalogs.rs", 7),
 ];
 
@@ -148,13 +143,12 @@ const TO_AND_FROM_VALUE: [(&str, usize); 2] = [
 /// forms read the request's body by their own rules (a streaming reader that
 /// bounds depth and size); the gateway, OIDC and the credentials' files wait
 /// for their effort. `tool/data_loss.rs` and `tool/drizzle.rs` read a big
-/// file as a stream with a visitor, never holding it; `tool/test_users.rs`
-/// reads the file a person edits into its ordered tree.
-const BARE_READERS: [(&str, usize); 4] = [
+/// file as a stream with a visitor, never holding it. (`tool/test_users.rs`
+/// reads its ordered tree through `open::read_any`.)
+const BARE_READERS: [(&str, usize); 3] = [
     ("crates/vibe/src/api/extract.rs", 1),
     ("crates/vibe/src/tool/data_loss.rs", 1),
     ("crates/vibe/src/tool/drizzle.rs", 1),
-    ("crates/vibe/src/tool/test_users.rs", 2),
 ];
 
 /// A hand-written `impl` of `Serialize`, `Deserialize`, `Visitor` or
@@ -172,9 +166,7 @@ const BARE_READERS: [(&str, usize); 4] = [
 ///   them; `FetchedHeader` is a header pair written as an array without a
 ///   `Clone`).
 /// - `hidden.rs`: `Stored`, the one place a secret is written (`Hidden` has no
-///   `Serialize` by design), and `Hidden`'s own reader. The reader could be
-///   `#[serde(from = "T")]` with a bound; left for the effort on secrets,
-///   which works in this module's neighbours.
+///   `Serialize` by design); `Hidden`'s reader is `#[serde(from = "T")]`.
 /// - `log.rs`: the log's line, written member by member in a fixed order with
 ///   the `request` it was made in.
 /// - `open.rs` is not read: it is the one home, and holds `ObjectOnly`, the
@@ -190,7 +182,7 @@ const HAND_SERDE: [(&str, usize); 8] = [
     ("crates/vibe/src/api/forms.rs", 3),
     ("crates/vibe/src/gateway/args.rs", 2),
     ("crates/vibe/src/gateway/wire.rs", 1),
-    ("crates/vibe/src/hidden.rs", 2),
+    ("crates/vibe/src/hidden.rs", 1),
     ("crates/vibe/src/log.rs", 1),
     ("crates/vibe/src/outbound/request.rs", 9),
     ("crates/vibe/src/tool/data_loss.rs", 4),
@@ -927,11 +919,11 @@ const VALUE_METHODS: [&str; 8] = [
 /// `outbound/request.rs`'s are `HeaderName`'s (the headers the platform
 /// sets, the credentials a redirect drops). `args.rs` and `wire.rs`, which
 /// hold the `Value`s, have none.
-const GATEWAY_AS_STR: [(&str, usize); 5] = [
-    ("crates/vibe/src/gateway/fetch.rs", 10),
-    ("crates/vibe/src/gateway/mod.rs", 6),
-    ("crates/vibe/src/gateway/storage.rs", 2),
-    ("crates/vibe/src/gateway/transaction.rs", 2),
+const GATEWAY_AS_STR: [(&str, usize); 4] = [
+    ("crates/vibe/src/gateway/fetch.rs", 9),
+    // 3 (5 before): the identity label holds the `UserId` itself.
+    ("crates/vibe/src/gateway/mod.rs", 3),
+    ("crates/vibe/src/gateway/storage.rs", 1),
     ("crates/vibe/src/outbound/request.rs", 3),
 ];
 

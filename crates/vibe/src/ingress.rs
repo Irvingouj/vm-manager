@@ -510,7 +510,7 @@ impl Ingress {
         let in_flight = Arc::new(InFlight {
             request: Arc::clone(&id),
             user,
-            application: Arc::clone(&serving.application),
+            application: serving.application.clone(),
             version: serving.version,
             declared: Arc::clone(&serving.declared),
             transactions: Transactions::default(),
@@ -625,14 +625,15 @@ impl Ingress {
         // handed"): a request to an Application disabled meanwhile is
         // answered as disabled, also when its body had failed.
         let mut response = match (outcome, platform_answer) {
-            (Outcome::Stopped { .. }, _) => match crate::gateway::application_name(&in_flight) {
-                Some(name) => self
-                    .disabled_answer(&parts, &name, in_flight.user.id.as_str(), port)
-                    .await
-                    .map(Sent::from),
-                // Not reached: a request only runs under a name the registry made.
-                None => no_application().map(Sent::from),
-            },
+            (Outcome::Stopped { .. }, _) => self
+                .disabled_answer(
+                    &parts,
+                    &in_flight.application,
+                    in_flight.user.id.as_str(),
+                    port,
+                )
+                .await
+                .map(Sent::from),
             (_, Some((status, text))) => own(status, text).map(Sent::from),
             (Outcome::Answered(answer), None) => {
                 // An answer with no body on the wire has none, whatever the

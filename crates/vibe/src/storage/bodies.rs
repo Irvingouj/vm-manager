@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
+use crate::application_name::ApplicationName;
 use crate::shares::{Kind, Mentions, Place as Shared};
 use crate::task::OwnedTask;
 
@@ -100,9 +101,9 @@ pub enum Place {
 /// A body pump the request's registry owns, and what the answer needs to
 /// send the body itself: the task, and the file's size (the
 /// `content-length` the platform states for a body it sends).
-struct Held {
-    task: OwnedTask,
-    length: Option<u64>,
+pub struct Held {
+    pub task: OwnedTask,
+    pub length: Option<u64>,
 }
 
 /// The bodies one request holds open (in
@@ -155,7 +156,7 @@ impl Bodies {
     /// over). This is how a put takes its place at its decision, before its
     /// first byte. No record is written: the put goes on to wait for a
     /// place, and is refused only when that wait ends.
-    pub fn try_guard(&self, program: &Open, application: &Arc<str>) -> Option<Guard> {
+    pub fn try_guard(&self, program: &Open, application: &ApplicationName) -> Option<Guard> {
         if self.is_ended() {
             return None;
         }
@@ -186,7 +187,7 @@ impl Bodies {
     /// Application is disabled), so that an operation waiting for a place
     /// is given up with its request, not answered `unavailable` five
     /// seconds later.
-    pub async fn guard(&self, program: &Open, application: &Arc<str>) -> Place {
+    pub async fn guard(&self, program: &Open, application: &ApplicationName) -> Place {
         let deadline = Instant::now() + WAIT;
         let deadline = tokio::time::Instant::from_std(deadline);
         let request = tokio::select! {
@@ -336,12 +337,11 @@ impl Bodies {
     /// size, the `content-length` the platform states; `None` when no
     /// such body is held (the request's own body given back unread, whose
     /// length the request stated, or a body already taken).
-    pub fn take_for_sending(&self, id: u64) -> Option<(OwnedTask, Option<u64>)> {
+    pub fn take_for_sending(&self, id: u64) -> Option<Held> {
         let mut held = self.held.lock();
         let at = held.iter().position(|(held, _)| *held == id)?;
         let (_, taken) = held.remove(at);
-        let Held { task, length } = taken;
-        Some((task, length))
+        Some(taken)
     }
 
     /// Takes the put task `task` under this registry's ownership, which
@@ -423,8 +423,8 @@ impl Drop for Bodies {
 mod tests {
     use super::*;
 
-    fn app(name: &str) -> Arc<str> {
-        Arc::from(name)
+    fn app(name: &str) -> ApplicationName {
+        ApplicationName::from(name)
     }
 
     fn open() -> Open {
@@ -474,7 +474,7 @@ mod tests {
         let guards: Vec<Guard> = {
             let mut guards = Vec::new();
             for (n, bodies) in requests.iter().enumerate() {
-                let application: Arc<str> = Arc::from(format!("app-{n}"));
+                let application = app(&format!("app-{n}"));
                 for _ in 0..PER_REQUEST {
                     guards.push(
                         bodies
@@ -598,10 +598,12 @@ mod tests {
         let guard = Arc::new(bodies.try_guard(&program, &app("a")).expect("a place"));
         bodies.hold(8, bodies_for_pump(&bodies, guard), Some(2));
         assert!(
-            bodies.take_for_sending(8).is_some_and(|(task, length)| {
-                drop(task);
-                length == Some(2)
-            }),
+            bodies
+                .take_for_sending(8)
+                .is_some_and(|Held { task, length }| {
+                    drop(task);
+                    length == Some(2)
+                }),
             "the pump of the body being sent is taken"
         );
         assert!(bodies.take_for_sending(8).is_none(), "taken once");

@@ -31,6 +31,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
+use crate::application_name::ApplicationName;
 use crate::shares::{Bytes, Kind, Mentions};
 
 pub use crate::boundary::{WORD_BYTES, WORD_CALLS};
@@ -80,7 +81,7 @@ impl ProgramCalls {
     /// Takes `size` bytes of `application`'s share and then of the
     /// program's; `Err` says which had no room. Both are decided under the
     /// one lock, so nothing is taken and given back.
-    fn take(&self, application: &Arc<str>, size: u64) -> Result<(), Refused> {
+    fn take(&self, application: &ApplicationName, size: u64) -> Result<(), Refused> {
         let refusal = {
             let mut held = self.held.lock();
             if !held.applications.would_take(application, size) {
@@ -107,7 +108,7 @@ impl ProgramCalls {
 
     /// Gives `size` bytes of `application` back: the program's and its
     /// share's, at the moment the call's guard drops.
-    fn release(&self, application: &Arc<str>, size: u64) {
+    fn release(&self, application: &ApplicationName, size: u64) {
         let mut held = self.held.lock();
         held.program = held.program.saturating_sub(size);
         held.applications.give_back(application, size);
@@ -134,7 +135,7 @@ pub const WORD_PROGRAM: &str = super::vocabulary::FailureKind::Unavailable.word(
 /// request that ends first does not free what its operation still reads.
 pub struct Guard {
     program: Arc<ProgramCalls>,
-    application: Arc<str>,
+    application: ApplicationName,
     bytes: u64,
 }
 
@@ -145,7 +146,7 @@ impl RequestCalls {
     pub fn take(
         self: &Arc<Self>,
         program: &Arc<ProgramCalls>,
-        application: &Arc<str>,
+        application: &ApplicationName,
         size: u64,
     ) -> Took {
         if let Err(refused) = program.take(application, size) {
@@ -156,7 +157,7 @@ impl RequestCalls {
         }
         Took::Taken(Guard {
             program: Arc::clone(program),
-            application: Arc::clone(application),
+            application: application.clone(),
             bytes: size,
         })
     }
@@ -183,8 +184,8 @@ impl Drop for Guard {
 mod tests {
     use super::*;
 
-    fn app(name: &str) -> Arc<str> {
-        Arc::from(name)
+    fn app(name: &str) -> ApplicationName {
+        ApplicationName::from(name)
     }
 
     fn program_calls() -> Arc<ProgramCalls> {
@@ -196,7 +197,7 @@ mod tests {
     fn would_pass(
         request: &Arc<RequestCalls>,
         program: &Arc<ProgramCalls>,
-        application: &Arc<str>,
+        application: &ApplicationName,
         size: u64,
     ) -> &'static str {
         match request.take(program, application, size) {
@@ -214,7 +215,7 @@ mod tests {
             .flat_map(|n| {
                 let program = Arc::clone(&program);
                 let request = Arc::new(RequestCalls);
-                let application: Arc<str> = Arc::from(format!("app-{n}"));
+                let application = app(&format!("app-{n}"));
                 (0..4).map(
                     move |_| match request.take(&program, &application, 4 * 1024 * 1024) {
                         Took::Taken(guard) => guard,
@@ -253,7 +254,7 @@ mod tests {
             .flat_map(|n| {
                 let program = Arc::clone(&program);
                 let other = Arc::new(RequestCalls);
-                let application: Arc<str> = Arc::from(format!("app-{n}"));
+                let application = app(&format!("app-{n}"));
                 (0..4).map(
                     move |_| match other.take(&program, &application, 4 * 1024 * 1024) {
                         Took::Taken(guard) => guard,
@@ -317,7 +318,7 @@ mod tests {
         // 256 MiB.
         let mut holders = Vec::new();
         for n in 0..4 {
-            let application: Arc<str> = Arc::from(format!("app-{n}"));
+            let application = app(&format!("app-{n}"));
             for _ in 0..4 {
                 let request = Arc::new(RequestCalls);
                 match request.take(&program, &application, 16 * 1024 * 1024) {

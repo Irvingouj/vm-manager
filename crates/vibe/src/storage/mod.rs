@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::application_name::ApplicationName;
 use bytes::Bytes;
 use openworkers_runtime_v8::runtime::stream_manager::StreamChunk;
 use tokio::sync::{mpsc, watch};
@@ -288,7 +289,7 @@ pub trait Backend: Send + Sync {
         &'a self,
         key: Key,
         until: Until,
-        application: &'a Arc<str>,
+        application: &'a ApplicationName,
     ) -> Op<'a, Option<Metadata>>;
 
     /// The file opened — its metadata and a [`Reader`] of its bytes, the
@@ -299,7 +300,7 @@ pub trait Backend: Send + Sync {
         &'a self,
         key: Key,
         until: Until,
-        application: &'a Arc<str>,
+        application: &'a ApplicationName,
     ) -> Op<'a, Option<Opened>>;
 
     /// Creates the file or replaces it whole, atomically; `content_type`
@@ -322,11 +323,12 @@ pub trait Backend: Send + Sync {
         body: Source,
         content_type: Option<String>,
         given_up: GivenUp,
-        application: &'a Arc<str>,
+        application: &'a ApplicationName,
     ) -> Op<'a, Metadata>;
 
     /// Removes the file if there is one, and every folder it leaves empty.
-    fn delete<'a>(&'a self, key: Key, until: Until, application: &'a Arc<str>) -> Op<'a, ()>;
+    fn delete<'a>(&'a self, key: Key, until: Until, application: &'a ApplicationName)
+    -> Op<'a, ()>;
 
     /// A page of the keys beginning with the query's prefix, in the byte
     /// order of their UTF-8.
@@ -334,7 +336,7 @@ pub trait Backend: Send + Sync {
         &'a self,
         query: ListQuery,
         until: Until,
-        application: &'a Arc<str>,
+        application: &'a ApplicationName,
     ) -> Op<'a, Page>;
 }
 

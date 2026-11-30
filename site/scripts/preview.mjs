@@ -6,11 +6,10 @@ import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { join, extname, dirname, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
+import { basePath } from "../base.mjs";
 
 const DIST = join(dirname(fileURLToPath(import.meta.url)), "..", "dist");
-let BASE = process.env.BASE_PATH || "/";
-if (!BASE.startsWith("/")) BASE = "/" + BASE;
-if (!BASE.endsWith("/")) BASE += "/";
+const BASE = basePath();
 const PORT = Number(process.env.PORT || 4321);
 const TYPES = {
   ".html": "text/html; charset=utf-8",

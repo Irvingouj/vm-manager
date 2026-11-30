@@ -379,7 +379,7 @@ impl StorageWork {
             user: self
                 .activity
                 .is_in_flight()
-                .then_some(self.in_flight.user.id.as_str()),
+                .then_some(&self.in_flight.user.id),
             application: &self.in_flight.application,
             version: VersionNumber::new(self.in_flight.version).ok(),
             resource: self.target.name(),
@@ -754,7 +754,7 @@ impl StorageWork {
         // staging file until it has ended its body, and it counts among the
         // files open at once until then.
         let place = guard.as_ref().map(Arc::clone);
-        let application = Arc::clone(&self.in_flight.application);
+        let application = self.in_flight.application.clone();
         let task = OwnedTask::spawn(async move {
             let Some(backend) = resource.storage() else {
                 return;

@@ -33,7 +33,7 @@ pub struct InFlight {
     /// The request's id, as in `x-vm-request-id` and the log.
     pub request: Arc<str>,
     pub user: User,
-    pub application: Arc<str>,
+    pub application: crate::application_name::ApplicationName,
     /// The Version running the request.
     pub version: u64,
     /// That Version's Declared access.
@@ -247,7 +247,7 @@ impl RequestRunner {
         let head = RequestHead {
             request: in_flight.request.to_string(),
             version: version.clone(),
-            user_id: in_flight.user.id.clone(),
+            user_id: in_flight.user.id.as_str().to_owned(),
             groups: in_flight.user.groups.clone(),
             method: request.method,
             url: request.url,
@@ -543,15 +543,8 @@ fn split_request(
 
 fn record_printed(in_flight: &InFlight, level: &str, message: String, phase: PrintPhase) {
     let in_request = matches!(phase, PrintPhase::Request);
-    let kept_level = match level {
-        "error" => "error",
-        "warn" => "warn",
-        "info" => "info",
-        "log" => "log",
-        "debug" => "debug",
-        "trace" => "trace",
-        _ => "log",
-    };
+    let kept_level =
+        crate::app_logs::ConsoleLevel::of(level).unwrap_or(crate::app_logs::ConsoleLevel::Log);
     log::record(
         "printed",
         serde_json::json!({
@@ -563,8 +556,16 @@ fn record_printed(in_flight: &InFlight, level: &str, message: String, phase: Pri
         }),
     );
     match phase {
-        PrintPhase::Request => in_flight.collected.printed(kept_level, message, false),
-        PrintPhase::Loading => in_flight.collected.printed(kept_level, message, true),
+        PrintPhase::Request => {
+            in_flight
+                .collected
+                .printed(kept_level, message, crate::app_logs::Phase::Handling);
+        }
+        PrintPhase::Loading => {
+            in_flight
+                .collected
+                .printed(kept_level, message, crate::app_logs::Phase::Loading);
+        }
         PrintPhase::Ended => {}
     }
 }
@@ -608,13 +609,14 @@ fn outcome(
                         return (Outcome::Failed, None);
                     };
                     let mut held = vec![pump];
-                    let length =
-                        if let Some((pump, length)) = in_flight.bodies.take_for_sending(stream) {
-                            held.push(pump);
-                            length
-                        } else {
-                            None
-                        };
+                    let length = if let Some(crate::storage::bodies::Held { task, length }) =
+                        in_flight.bodies.take_for_sending(stream)
+                    {
+                        held.push(task);
+                        length
+                    } else {
+                        None
+                    };
                     (
                         AnswerBody::Streamed {
                             chunks,

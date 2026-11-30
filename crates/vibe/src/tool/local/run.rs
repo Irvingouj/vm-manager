@@ -428,8 +428,7 @@ impl Live {
             private_ranges,
             crate::outbound::Itself {
                 domain: Arc::from(DOMAIN),
-                bare: false,
-                local: true,
+                list: crate::outbound::ListOf::LocalRun,
             },
             Some(vault),
         )

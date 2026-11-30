@@ -215,7 +215,7 @@ pub struct Who<'a> {
 #[derive(Serialize)]
 pub struct Whoami<'a> {
     pub user: Who<'a>,
-    pub application: &'a str,
+    pub application: &'a crate::application_name::ApplicationName,
     pub version: u64,
     pub request: &'a str,
 }
@@ -304,7 +304,7 @@ impl Answer for Whoami<'_> {
                 id: "ada",
                 groups: &groups,
             },
-            application: "tickets",
+            application: &"tickets".into(),
             version: 3,
             request: "req-1",
         })]
