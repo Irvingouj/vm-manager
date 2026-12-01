@@ -1,8 +1,10 @@
 // Typed queries through ctx.user().db("stock"), checked by `tsc` only (no
 // route runs them): what a definition of `stock` must give the compiler
-// (CONTRACT.md, "Pulling a Resource's structure: The definition").
-// blackbox/tests/pull_compiles.rs also checks that removing an
-// `@ts-expect-error` line makes `tsc` fail, so that each one bites.
+// (CONTRACT.md, "Pulling a Resource's structure: The definition"). The
+// statements the compiler must refuse (an insert without a required column,
+// a label that is not one) are not here: blackbox/tests/pull_compiles.rs
+// writes each into a copy of this project and checks that `tsc` refuses it,
+// with its code and for its reason.
 import { defineApp } from "@vm/sdk";
 import { eq } from "drizzle-orm";
 import manifest from "../manifest.ts";
@@ -92,14 +94,6 @@ export default defineApp(manifest, {
     await db.insert(sites).values({ code: "east", name: "East depot" });
     await db.insert(movements).values({ itemId: 1, seq: 1, amount: 5 });
     await db.insert(crmAccounts).values({ name: "Initech" });
-
-    // And not without a required one.
-    // @ts-expect-error `label` is NOT NULL and has no default.
-    await db.insert(items).values({ siteId: 1, sku: "ZZ-9" });
-    // @ts-expect-error `amount` is NOT NULL and has no default.
-    await db.insert(movements).values({ itemId: 1, seq: 2 });
-    // @ts-expect-error "lost" is no label of `status`.
-    await db.insert(items).values({ siteId: 1, sku: "ZZ-9", label: "Washers", status: "lost" });
 
     return Response.json({});
   },

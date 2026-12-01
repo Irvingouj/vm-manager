@@ -32,7 +32,7 @@
 //                               the names of the change's own properties
 //                               (CONTRACT.md, "The Change history in the
 //                               platform database: Through the SDK")
-//   /shared/history?resource=   `history` forced past the types on a shared
+//   /shared/history?resource=   `history` from JavaScript (./hostile.js) on a shared
 //                               database's handle
 //   /forged?as=&op=insert|update|delete
 //                               a write through ./forged.ts (vm.history
@@ -50,7 +50,8 @@ import manifest from "../manifest.ts";
 import { incidents } from "../resources/devops/schema.ts";
 import { notes as sharedNotes } from "../resources/ops/schema.ts";
 import { archivedNotes, events, orderLines, recast, reshaped, tasks } from "./db/schema.ts";
-import { describe, describeError, forced, json } from "../../_helpers/index.ts";
+import { describe, describeError, json } from "../../_helpers/index.ts";
+import * as hostile from "./hostile.js";
 import { forgedHistory, forgedVmTable } from "./forged.ts";
 
 const noTags: string[] | null = null;
@@ -99,23 +100,57 @@ const tablesByName = new Map<string, unknown>(Object.entries(tables));
 /** The table a test names, or undefined. */
 const tableNamed = (name: string): unknown => tablesByName.get(name);
 
+/** The property `name` of `value` when it is an object, as JavaScript reads it. */
+function member(value: unknown, name: string): unknown {
+  return typeof value === "object" && value !== null ? Reflect.get(value, name) : undefined;
+}
+
+/** The names of the own properties of `value` when it is an object, in order. */
+function propertiesOf(value: unknown): string[] {
+  return typeof value === "object" && value !== null ? Object.keys(value).sort() : [];
+}
+
+/**
+ * The changes `history` answered, called from JavaScript (./hostile.js) and
+ * so read here: a list of objects, or a TypeError.
+ */
+function changesOf(answer: unknown): readonly unknown[] {
+  if (!Array.isArray(answer)) throw new TypeError("history did not answer a list");
+  const changes: readonly unknown[] = answer;
+  for (const change of changes) {
+    if (typeof change !== "object" || change === null) throw new TypeError("history answered a change that is not an object");
+  }
+  return changes;
+}
+
 /** A change, each property described; `atMs` is `at`'s milliseconds since the epoch. */
-function describeChange(change: Record<string, unknown>): Record<string, unknown> {
-  const at = change["at"];
+function describeChange(change: unknown): Record<string, unknown> {
+  const at = member(change, "at");
   return {
-    id: describe(change["id"]),
+    id: describe(member(change, "id")),
     at: describe(at),
     atMs: at instanceof Date ? at.getTime() : null,
-    kind: describe(change["kind"]),
-    old: describe(change["old"]),
-    new: describe(change["new"]),
-    changed: describe(change["changed"]),
-    userId: describe(change["userId"]),
-    application: describe(change["application"]),
-    actor: describe(change["actor"]),
-    request: describe(change["request"]),
-    migration: describe(change["migration"]),
+    kind: describe(member(change, "kind")),
+    old: describe(member(change, "old")),
+    new: describe(member(change, "new")),
+    changed: describe(member(change, "changed")),
+    userId: describe(member(change, "userId")),
+    application: describe(member(change, "application")),
+    actor: describe(member(change, "actor")),
+    request: describe(member(change, "request")),
+    migration: describe(member(change, "migration")),
   };
+}
+
+/**
+ * Each property given as "<undefined>" in the options a test sent is made
+ * present and `undefined` (JSON has no `undefined`).
+ */
+function markUndefined(options: unknown): void {
+  if (typeof options !== "object" || options === null) return;
+  for (const name of Object.keys(options)) {
+    if (member(options, name) === "<undefined>") Reflect.set(options, name, undefined);
+  }
 }
 
 /** The property names of `value` and its prototypes that mention history. */
@@ -216,21 +251,14 @@ export default defineApp(manifest, {
         // JSON has no `undefined`: a property given as "<undefined>" is
         // passed as present and `undefined`.
         const options = parsed(q("options"));
-        if (typeof options === "object" && options !== null) {
-          const record = forced<Record<string, unknown>>(options);
-          for (const [name, value] of Object.entries(record)) if (value === "<undefined>") record[name] = undefined;
-        }
+        markUndefined(options);
         // The key and the options come from the test, so they are passed
-        // past the types: the run-time checks are what is asserted.
-        const handle = forced<{
-          history(table: unknown, key?: unknown, options?: unknown): Promise<Record<string, unknown>[]>;
-        }>(own());
+        // from JavaScript (./hostile.js): the run-time checks are what is
+        // asserted.
+        const handle = own();
         try {
-          let changes: Record<string, unknown>[];
-          if (options !== undefined) changes = await handle.history(table, key, options);
-          else if (q("undefinedKey") === "1" || key !== undefined) changes = await handle.history(table, key);
-          else changes = await handle.history(table);
-          return json({ changes: changes.map(describeChange), isArray: Array.isArray(changes) });
+          const answer: unknown = await hostile.historyAsAsked(handle, table, key, options, q("undefinedKey") === "1");
+          return json({ changes: changesOf(answer).map(describeChange), isArray: Array.isArray(answer) });
         } catch (error) {
           return json({ caught: describeError(error) });
         }
@@ -242,23 +270,18 @@ export default defineApp(manifest, {
         if (table === undefined) return json({ error: `no table ${name}` }, 404);
         const key = parsed(q("key"));
         const options = parsed(q("options"));
-        // Passed past the types, as on /history; `structure` is read off
+        // Passed from JavaScript, as on /history; `structure` is read off
         // the change as a property like any other.
-        const handle = forced<{
-          history(table: unknown, key?: unknown, options?: unknown): Promise<Record<string, unknown>[]>;
-        }>(own());
+        const handle = own();
         try {
-          let changes: Record<string, unknown>[];
-          if (options !== undefined) changes = await handle.history(table, key, options);
-          else if (key !== undefined) changes = await handle.history(table, key);
-          else changes = await handle.history(table);
+          const answer: unknown = await hostile.historyAsAsked(handle, table, key, options, false);
           return json({
-            changes: changes.map((change) => ({
+            changes: changesOf(answer).map((change) => ({
               ...describeChange(change),
-              structure: describe(change["structure"]),
-              properties: Object.keys(change).sort(),
+              structure: describe(member(change, "structure")),
+              properties: propertiesOf(change),
             })),
-            isArray: Array.isArray(changes),
+            isArray: Array.isArray(answer),
           });
         } catch (error) {
           return json({ caught: describeError(error) });
@@ -269,9 +292,8 @@ export default defineApp(manifest, {
         const handle = q("resource") === "devops" ? ctx.user().db("devops") : ctx.user().db("ops");
         const table = q("resource") === "devops" ? incidents : sharedNotes;
         try {
-          // Forced past the types: a shared database's handle has no `history`.
-          const shared = forced<{ history(table: unknown, key?: unknown): Promise<unknown> }>(handle);
-          const answer = await shared.history(table, { id: 1 });
+          // From JavaScript (./hostile.js): a shared database's handle has no `history`.
+          const answer: unknown = await hostile.historyOnShared(handle, table);
           return json({ resolved: describe(answer) });
         } catch (error) {
           return json({ caught: describeError(error) });

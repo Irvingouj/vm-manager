@@ -34,15 +34,16 @@
 //   GET  /delete?key=                { result: typeof what it resolved to }
 //   GET  /serve?key=                 the file's bytes with its content type,
 //                                    or 404
-//   GET  /caught?case=               what one call forced past the types
+//   GET  /caught?case=               what one call (most made from
+//                                    JavaScript past the types, ./hostile.js)
 //                                    rejected with: { error }
 //   GET  /escape?case=refused|failed the rejection not caught
 //   GET  /type-error?case=           a call with arguments of the wrong
-//                                    type: { error }
+//                                    type (from ./hostile.js): { error }
 //   GET  /big?key=&size=             a put of `size` bytes of 7, then a get
 //                                    of it read back: { put, got, same }
 //   GET  /hostile                    every hostile key through the five
-//                                    calls, forced: { answers }
+//                                    calls: { answers }
 import {
   defineApp,
   PlatformError,
@@ -55,7 +56,8 @@ import {
 } from "@vm/sdk";
 import { integer, pgTable } from "drizzle-orm/pg-core";
 import manifest from "../manifest.ts";
-import { describeError, forced } from "../../_helpers/index.ts";
+import { describeError } from "../../_helpers/index.ts";
+import * as hostile from "./hostile.js";
 
 const anyTable = pgTable("anything", { id: integer("id") });
 
@@ -288,18 +290,16 @@ export default defineApp(manifest, {
           : new Response("none", { status: 404 });
       }
       case "/caught": {
-        const loud = forced<{
-          storage(name: string): Storage;
-          db(name: string): { select(): { from(t: typeof anyTable): Promise<unknown> } };
-        }>(ctx.user());
-        const app = forced<{ storage(name: string): Storage }>(ctx.app());
+        // The calls the types refuse are made from JavaScript (./hostile.js).
+        const user = ctx.user();
+        const app = ctx.app();
         const cases: Record<string, () => Promise<unknown>> = {
-          "put-through-read": () => forced<Storage>(archive).put("x.txt", "never"),
-          "delete-through-read": () => forced<Storage>(archive).delete("x.txt"),
-          "undeclared": () => loud.storage("payroll").head("x.txt"),
-          "declared-postgres": () => loud.storage("devops").head("x.txt"),
-          "db-on-storage": () => loud.db("marketing").select().from(anyTable),
-          "app-storage": () => app.storage("marketing").head("x.txt"),
+          "put-through-read": () => hostile.putThroughRead(archive),
+          "delete-through-read": () => hostile.deleteThroughRead(archive),
+          "undeclared": () => hostile.headUndeclared(user),
+          "declared-postgres": () => hostile.headDatabaseAsStorage(user),
+          "db-on-storage": () => hostile.selectStorageAsDatabase(user, anyTable),
+          "app-storage": () => hostile.headAsApplication(app),
           "invalid-key": () => files.get("../x"),
           "get": () => files.get(key),
           "put": () => files.put(key, "from caught"),
@@ -309,18 +309,12 @@ export default defineApp(manifest, {
         return Response.json(await caught(run));
       }
       case "/escape": {
-        if (q("case") === "refused") await forced<Storage>(archive).put("x.txt", "never");
+        if (q("case") === "refused") await hostile.putThroughRead(archive);
         else await files.get("../x");
         return Response.json({ escaped: false });
       }
       case "/type-error": {
-        const loose = forced<{
-          put(key: unknown, body: unknown, options?: unknown): Promise<unknown>;
-          get(key: unknown): Promise<unknown>;
-          head(key: unknown): Promise<unknown>;
-          delete(key: unknown): Promise<unknown>;
-          list(options?: unknown): Promise<unknown>;
-        }>(files);
+        // The calls the types refuse are made from JavaScript (./hostile.js).
         const locked = (): ReadableStream<Uint8Array> => {
           const stream = madeStream(1, 16, -1);
           stream.getReader();
@@ -337,19 +331,19 @@ export default defineApp(manifest, {
           return stream;
         };
         const cases: Record<string, () => Promise<unknown>> = {
-          "body-number": () => loose.put("x.txt", 5),
-          "body-object": () => loose.put("x.txt", { bytes: [1, 2] }),
-          "body-missing": () => loose.put("x.txt", undefined),
-          "body-boolean": () => loose.put("x.txt", true),
-          "body-locked-stream": () => loose.put("x.txt", locked()),
-          "body-read-stream": async () => loose.put("x.txt", await alreadyRead()),
-          "key-number": () => loose.get(5),
-          "key-missing": () => loose.head(undefined),
-          "delete-key-object": () => loose.delete({ key: "x.txt" }),
-          "put-options-number": () => loose.put("x.txt", "body", 5),
-          "content-type-number": () => loose.put("x.txt", "body", { contentType: 5 }),
-          "list-options-string": () => loose.list("reports/"),
-          "list-prefix-number": () => loose.list({ prefix: 5 }),
+          "body-number": () => hostile.putNumber(files),
+          "body-object": () => hostile.putObject(files),
+          "body-missing": () => hostile.putNothing(files),
+          "body-boolean": () => hostile.putBoolean(files),
+          "body-locked-stream": () => files.put("x.txt", locked()),
+          "body-read-stream": async () => files.put("x.txt", await alreadyRead()),
+          "key-number": () => hostile.getNumber(files),
+          "key-missing": () => hostile.headNothing(files),
+          "delete-key-object": () => hostile.deleteObject(files),
+          "put-options-number": () => hostile.putWithNumberOptions(files),
+          "content-type-number": () => hostile.putWithNumberContentType(files),
+          "list-options-string": () => hostile.listWithText(files),
+          "list-prefix-number": () => hostile.listWithNumberPrefix(files),
         };
         const run = cases[q("case") ?? ""];
         if (!run) return Response.json({ error: "no such case" }, { status: 404 });
@@ -368,15 +362,16 @@ export default defineApp(manifest, {
         return Response.json({ put: describeInfo(put), got: got === null ? null : describeInfo(got), same });
       }
       case "/hostile": {
-        const hostileFiles = forced<Storage>(files);
+        // Every key is a string, which the types take: the run-time checks
+        // are what is asserted.
         const answers: Record<string, unknown> = {};
-        for (const [label, hostile] of Object.entries(HOSTILE)) {
+        for (const [label, key] of Object.entries(HOSTILE)) {
           answers[label] = {
-            head: await caught(() => hostileFiles.head(hostile)),
-            get: await caught(() => hostileFiles.get(hostile)),
-            put: await caught(() => hostileFiles.put(hostile, "planted")),
-            delete: await caught(() => hostileFiles.delete(hostile)),
-            list: await caught(() => hostileFiles.list({ prefix: hostile })),
+            head: await caught(() => files.head(key)),
+            get: await caught(() => files.get(key)),
+            put: await caught(() => files.put(key, "planted")),
+            delete: await caught(() => files.delete(key)),
+            list: await caught(() => files.list({ prefix: key })),
           };
         }
         return Response.json({ answers });

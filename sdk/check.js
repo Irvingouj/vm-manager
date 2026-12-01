@@ -10,7 +10,10 @@
 //      counts, and no other: an `as` (but `as const`), a `<T>` assertion, a
 //      `!`, an `any`, an expression the compiler types as `any` (unless it
 //      goes straight to a place typed `unknown`), a `Function`, `object` or
-//      `{}` type, a compiler directive that silences an error.
+//      `{}` type, a compiler directive that silences an error. The template
+//      and the fixture projects hold none of the casts and directives; the
+//      calls a fixture makes past the types on purpose are JavaScript, the
+//      files `boundaries.json` counts in `hostile`, and no other.
 //   4. The declarations compile with nothing skipped (the projects that use
 //      them skip library checks), and the modules load.
 //   5. A bundle made by the tooling, evaluated, has the errors by their
@@ -145,22 +148,26 @@ function goesToUnknown(checker, node) {
 }
 // The template and the fixture projects are written with the SDK: what they
 // cast is counted the same way, by syntax alone (a project is compiled by its
-// own tests). The template has none; a fixture counts the ones that force a
-// call past the types on purpose, each file with its reason (`projects`).
+// own tests), and there is none. A call a fixture makes past the types on
+// purpose is JavaScript, as a hostile author without the types writes it:
+// the files of `hostile` in boundaries.json, each with its reason, and no
+// other JavaScript in the template or a fixture project.
 const root = path.resolve(here, "..");
-function tsFilesUnder(folder) {
+function filesUnder(folder, pattern) {
   const found = [];
   if (!fs.existsSync(folder)) return found;
   for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
     const full = path.join(folder, entry.name);
     if (entry.isDirectory()) {
-      if (entry.name !== "node_modules" && !entry.name.startsWith(".")) found.push(...tsFilesUnder(full));
-    } else if (entry.name.endsWith(".ts")) {
+      if (entry.name !== "node_modules" && !entry.name.startsWith(".")) found.push(...filesUnder(full, pattern));
+    } else if (pattern.test(entry.name)) {
       found.push(full);
     }
   }
   return found;
 }
+const tsFilesUnder = (folder) => filesUnder(folder, /\.(?:ts|mts|cts|tsx)$/);
+const jsFilesUnder = (folder) => filesUnder(folder, /\.(?:js|mjs|cjs|jsx)$/);
 const projectCounts = {};
 for (const file of [
   ...tsFilesUnder(path.join(root, "crates", "vibe", "template")),
@@ -207,7 +214,41 @@ const compare = (found, counted, why) => {
   }
 };
 compare(counts, allowed, "a cast is a named boundary where the host hands over an untyped value; add one only with its comment, and count it");
-compare(projectCounts, table.projects, "a project's cast is counted with its reason in `projects`: it forces a call past the types on purpose, or it is removed");
+for (const [name, kinds] of Object.entries(projectCounts)) {
+  for (const [kind, have] of Object.entries(kinds)) {
+    problems.push(
+      `${name}: ${have} \`${kind}\`: the template and the fixture projects cast nothing; a call made past the types on purpose is JavaScript, in a file of \`hostile\` (boundaries.json)`,
+    );
+  }
+}
+if (table.projects !== undefined) problems.push("boundaries.json: `projects` is gone: the template and the fixture projects cast nothing");
+
+// The JavaScript of the template and the fixture projects: the hostile
+// files `hostile` names, each with its reason, and no other; and no
+// declaration file, which would type a module by hand.
+{
+  const hostile = table.hostile.files;
+  const found = new Set(
+    [...jsFilesUnder(path.join(root, "crates", "vibe", "template")), ...jsFilesUnder(path.join(root, "blackbox", "fixtures", "sdk"))].map((file) =>
+      path.relative(root, file),
+    ),
+  );
+  for (const name of found) {
+    if (hostile[name] === undefined) {
+      problems.push(
+        `${name}: JavaScript in the template or a fixture project that boundaries.json does not count in \`hostile\`: write it in TypeScript, or, if it is a hostile call made past the types on purpose, count it with its reason`,
+      );
+    }
+  }
+  for (const [name, why] of Object.entries(hostile)) {
+    if (!found.has(name)) problems.push(`boundaries.json counts ${name} in \`hostile\`, and there is no such file: remove it from the table`);
+    if (typeof why !== "string" || why.length === 0) problems.push(`boundaries.json: ${name} in \`hostile\` gives no reason`);
+    if (path.basename(name) !== "hostile.js") problems.push(`boundaries.json: ${name} in \`hostile\` is not named hostile.js: a hostile file is named for what it is`);
+  }
+  for (const file of [...tsFilesUnder(path.join(root, "crates", "vibe", "template")), ...tsFilesUnder(path.join(root, "blackbox", "fixtures", "sdk"))]) {
+    if (file.endsWith(".d.ts")) problems.push(`${path.relative(root, file)}: a declaration file in the template or a fixture project types a module by hand: remove it`);
+  }
+}
 
 // 4. The declarations compile with nothing skipped, and the modules load.
 const declared = ts.createProgram([path.join(here, "index.d.ts"), path.join(here, "runtime.d.ts")], {
@@ -539,7 +580,8 @@ const STRICT_FLAGS = [
 
   // A fixture project writes none of the helpers `_helpers` has.
   const HELPERS = /(?:^|\n)\s*(?:export\s+)?(?:async\s+)?(?:const|function)\s+(json|sleep|forced|describe|describeRows|describeError)\b/;
-  for (const file of tsFilesUnder(path.join(root, "blackbox", "fixtures", "sdk"))) {
+  const fixtureSdk = path.join(root, "blackbox", "fixtures", "sdk");
+  for (const file of [...tsFilesUnder(fixtureSdk), ...jsFilesUnder(fixtureSdk)]) {
     const name = path.relative(root, file);
     if (name.includes(`${path.sep}_helpers${path.sep}`)) continue;
     const found = HELPERS.exec(fs.readFileSync(file, "utf8"));
@@ -582,6 +624,6 @@ if (problems.length > 0) {
   process.exitCode = 1;
 } else {
   console.log(
-    `ok    @vm/sdk: src/ compiles with no diagnostic, the committed output is what tsc makes (${emitted.size} files), the casts are the counted ones, modules load, a bundle keeps the errors' names, the Manifest's name rule and the SDK's calls are the host's, every tsconfig is strict`,
+    `ok    @vm/sdk: src/ compiles with no diagnostic, the committed output is what tsc makes (${emitted.size} files), the casts are the counted ones (none in the template and the fixtures, whose hostile calls are the ${Object.keys(table.hostile.files).length} counted JavaScript files), modules load, a bundle keeps the errors' names, the Manifest's name rule and the SDK's calls are the host's, every tsconfig is strict`,
   );
 }

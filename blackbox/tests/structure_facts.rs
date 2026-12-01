@@ -8,7 +8,8 @@
 //!   before the API would.
 //! - The `tsconfig.json` a new project is given (`crates/vibe/template/`)
 //!   and the copies the fixture projects carry: the fixtures stand for what
-//!   `vibe new` writes, so they are held to it.
+//!   `vibe new` writes, so they are held to it (but `allowJs`, in the ones
+//!   whose hostile calls are JavaScript).
 //! - The exact versions of the tools the npm workspace pins, one each
 //!   wherever a `package.json` pins one exactly.
 //! - The image a release publishes.
@@ -125,15 +126,42 @@ fn a_fixture_project_has_the_tsconfig_a_new_project_is_given() {
         copies.len() >= 5,
         "the fixture projects were not found: {copies:?}"
     );
+    // One line may differ, in a fixture project whose hostile calls are
+    // JavaScript (`src/hostile.js`, counted by sdk/check.js): `allowJs`, so
+    // that its TypeScript imports that module, which no type checker reads
+    // (no `checkJs`). A new project is given no JavaScript, and no `allowJs`.
+    let allow_js = "    \"forceConsistentCasingInFileNames\": true,\n    \"allowJs\": true,\n";
+    let without_allow_js = "    \"forceConsistentCasingInFileNames\": true,\n";
+    assert!(
+        given.contains(without_allow_js) && !given.contains(allow_js),
+        "crates/vibe/template/tsconfig.json: the line `allowJs` is held after is not there, \
+         or the template has `allowJs`: change this test with it"
+    );
+    let mut with_allow_js = Vec::new();
     let differing: Vec<_> = copies
         .iter()
-        .filter(|path| fs::read_to_string(path).unwrap() != given)
+        .filter(|path| {
+            let text = fs::read_to_string(path).unwrap();
+            let hostile = path.with_file_name("src").join("hostile.js");
+            if text.contains(allow_js) {
+                with_allow_js.push(*path);
+                !hostile.is_file() || text.replacen(allow_js, without_allow_js, 1) != given
+            } else {
+                hostile.exists() || text != given
+            }
+        })
         .collect();
     assert!(
         differing.is_empty(),
         "these fixture projects' tsconfig.json is not the one `vibe new` writes \
          (crates/vibe/template/tsconfig.json): {differing:?}. A fixture stands for a real \
-         project: when the template's file changes, copy it to each."
+         project: when the template's file changes, copy it to each. The one line that may \
+         differ is `\"allowJs\": true,` after `forceConsistentCasingInFileNames`, in a project \
+         that has a `src/hostile.js` (and must, in one that has)."
+    );
+    assert!(
+        with_allow_js.len() >= 4,
+        "the fixture projects with hostile JavaScript were not found: {with_allow_js:?}"
     );
 }
 

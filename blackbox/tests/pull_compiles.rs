@@ -10,13 +10,17 @@
 //! definition of the part of the fixture database it uses (so that it
 //! compiles in `npm test` before anything is pulled), application code
 //! (`src/index.ts`) and type checks (`src/typed.ts`: selects with typed
-//! columns, a join through a foreign key, inserts with and without the
-//! required columns, an enum's labels as a union, the unsupported columns
+//! columns, a join through a foreign key, inserts without the columns that
+//! have a default, an enum's labels as a union, the unsupported columns
 //! typed `unknown`). Each test copies it into a temporary project under the
 //! repository's `target/`, removes the hand-written `resources/stock/`,
-//! pulls with `vibe pull` into the copy, and runs `tsc` over the copy.
+//! pulls with `vibe pull` into the copy, and runs `tsc` over the copy. The
+//! statements the compiler must refuse ([`REFUSED`]: an insert without a
+//! required column, a label that is not one) are written here, each into a
+//! module of its own in the copy, and `tsc` must refuse each for its reason.
 
 use std::fs;
+use std::path::Path;
 
 use blackbox::people::rita;
 use blackbox::scenario::READERS;
@@ -26,6 +30,117 @@ use blackbox::tool::Machine;
 use serde_json::{Value, json};
 
 const PROJECT: &str = "stockroom";
+
+/// A statement the compiler must refuse against a definition of `stock`,
+/// pulled or hand-written, and why: the diagnostic's code and a part of its
+/// message that names the reason.
+struct Refused {
+    /// The module it is written into, under the project's `src/`.
+    module: &'static str,
+    statement: &'static str,
+    code: &'static str,
+    because: &'static str,
+}
+
+const REFUSED: [Refused; 3] = [
+    // `label` is NOT NULL and has no default.
+    Refused {
+        module: "refused_label.ts",
+        statement: r#"await db.insert(items).values({ siteId: 1, sku: "ZZ-9" });"#,
+        code: "TS2769",
+        because: "Property 'label' is missing",
+    },
+    // `amount` is NOT NULL and has no default.
+    Refused {
+        module: "refused_amount.ts",
+        statement: "await db.insert(movements).values({ itemId: 1, seq: 2 });",
+        code: "TS2769",
+        because: "Property 'amount' is missing",
+    },
+    // "lost" is no label of `status`.
+    Refused {
+        module: "refused_status.ts",
+        statement: r#"await db.insert(items).values({ siteId: 1, sku: "ZZ-9", label: "Washers", status: "lost" });"#,
+        code: "TS2769",
+        because: r#"Type '"lost"' is not assignable to type '"open" | "in progress" | "closed""#,
+    },
+];
+
+/// An Application module of the stockroom project that runs `statement`
+/// through `ctx.user().db("stock")`, as `src/typed.ts` runs its own.
+fn module_with(statement: &str) -> String {
+    format!(
+        r#"import {{ defineApp }} from "@vm/sdk";
+import manifest from "../manifest.ts";
+import {{ items, movements }} from "../resources/stock/schema.ts";
+
+export default defineApp(manifest, {{
+  async fetch(_request, ctx) {{
+    const db = ctx.user().db("stock");
+    {statement}
+    return Response.json({{}});
+  }},
+}});
+"#
+    )
+}
+
+/// The errors `tsc --pretty false` printed, each its first line and the
+/// indented lines that go on with its message.
+fn errors_of(printed: &str) -> Vec<String> {
+    let mut errors: Vec<String> = Vec::new();
+    for line in printed.lines() {
+        match errors.last_mut() {
+            Some(error) if line.starts_with(' ') => {
+                error.push('\n');
+                error.push_str(line);
+            }
+            _ if line.trim().is_empty() => {}
+            _ => errors.push(line.to_owned()),
+        }
+    }
+    errors
+}
+
+/// Writes each statement of [`REFUSED`] into the project in `dir`, a module
+/// of its own beside the application code, and checks that `tsc` refuses
+/// each once, with its code and for its reason, and reports nothing else.
+fn assert_each_statement_is_refused(dir: &Path) {
+    for refused in &REFUSED {
+        fs::write(
+            dir.join("src").join(refused.module),
+            module_with(refused.statement),
+        )
+        .unwrap();
+    }
+    let checked = type_check(dir);
+    assert_ne!(
+        checked.code,
+        Some(0),
+        "expected `tsc` to refuse the statements of REFUSED\n{}",
+        checked.describe()
+    );
+    let errors = errors_of(&checked.stdout);
+    assert_eq!(
+        errors.len(),
+        REFUSED.len(),
+        "expected one error for each statement of REFUSED and no other\n{}",
+        checked.describe()
+    );
+    for refused in &REFUSED {
+        let at = format!("src/{}(", refused.module);
+        let theirs: Vec<&String> = errors.iter().filter(|e| e.contains(&at)).collect();
+        let code = format!("error {}:", refused.code);
+        assert!(
+            theirs.len() == 1 && theirs[0].contains(&code) && theirs[0].contains(refused.because),
+            "expected `{}` refused once with {} because {:?}, got {theirs:#?}\n{}",
+            refused.statement,
+            refused.code,
+            refused.because,
+            checked.describe()
+        );
+    }
+}
 
 /// Sends a project built from `dir` as a Version, then `GET`s each route as
 /// [`rita`] and returns the bodies.
@@ -110,6 +225,7 @@ fn the_pulled_definition_compiles_and_typed_queries_type_check_against_it() {
         checked.describe(),
         fs::read_to_string(project.path("resources/stock/schema.ts")).unwrap_or_default()
     );
+    assert_each_statement_is_refused(&project.dir);
 }
 
 #[test]
@@ -133,33 +249,16 @@ fn a_version_built_from_the_pulled_definition_reads_the_fixture_database() {
 
 /// The harness's own check, which holds today: the fixture project, with
 /// its hand-written definition of the same fixture database, type-checks;
-/// without its `@ts-expect-error` lines it does not (each check bites);
-/// and built and sent as a Version, it reads the fixture database as the
-/// tests above expect.
+/// the statements of [`REFUSED`] are refused against it, each for its
+/// reason (each check bites); and built and sent as a Version, it reads the
+/// fixture database as the tests above expect.
 #[test]
 fn harness_the_hand_written_definition_type_checks_and_reads_the_fixture_database() {
     let checked = type_check(&fixture_project(PROJECT));
     assert_eq!(checked.code, Some(0), "{}", checked.describe());
 
     let project = copy_project(PROJECT);
-    let typed = fs::read_to_string(project.path("src/typed.ts")).unwrap();
-    let directive = |l: &str| l.trim_start().starts_with("// @ts-expect-error");
-    let expectations = typed.lines().filter(|l| directive(l)).count();
-    assert_eq!(expectations, 3);
-    let without: String = typed
-        .lines()
-        .filter(|l| !directive(l))
-        .map(|l| format!("{l}\n"))
-        .collect();
-    fs::write(project.path("src/typed.ts"), without).unwrap();
-    let failing = type_check(&project.dir);
-    assert_ne!(failing.code, Some(0), "{}", failing.describe());
-    assert_eq!(
-        failing.stdout.matches("src/typed.ts(").count(),
-        expectations,
-        "expected one error for each `@ts-expect-error` removed\n{}",
-        failing.describe()
-    );
+    assert_each_statement_is_refused(&project.dir);
 
     let wrong = copy_project(PROJECT);
     let typed = fs::read_to_string(wrong.path("src/typed.ts")).unwrap();

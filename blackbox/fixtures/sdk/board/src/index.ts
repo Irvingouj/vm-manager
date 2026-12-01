@@ -19,23 +19,24 @@
 //   /values/shared          every value type read from `devops`, and used as
 //                           a parameter there
 //   /refuse/no-grant        a select on `devops` (the test sends a User with no Grant)
-//   /refuse/not-declared    `payroll`, forced past the types
-//   /refuse/declared-lower  an insert through `devops`, forced past the types
-//   /refuse/not-own-database ctx.app().db("devops"), forced past the types
+//   /refuse/not-declared    `payroll`, from JavaScript (./hostile.js)
+//   /refuse/declared-lower  an insert through `devops`, from JavaScript
+//   /refuse/not-own-database ctx.app().db("devops"), from JavaScript
 //   /refuse/escape          a refused select on `devops`, not caught
-//   /refuse/construct       new Refused(...) at run time
+//   /refuse/construct       new PlatformError(...) at run time, from JavaScript
 //   /fail/unique?as=&tag=   the same tag inserted twice
 //   /fail/statement?as=     an update whose `sql` fragment the statement check refuses
 //   /fail/limit?as=         a select of more rows than the limit
 //   /fail/escape?tag=       the unique violation, not caught
 //   /throw                  an ordinary Error, not caught
-import { defineApp, PlatformError } from "@vm/sdk";
+import { defineApp } from "@vm/sdk";
 import { asc, eq, inArray, sql } from "drizzle-orm";
 import manifest from "../manifest.ts";
 import { incidents, services, teams, vals as sharedVals } from "../resources/devops/schema.ts";
 import { notes as sharedNotes } from "../resources/ops/schema.ts";
 import { counters, notes, tags, vals } from "./db/schema.ts";
-import { type Described, describe, describeError, describeRows, forced, json } from "../../_helpers/index.ts";
+import { type Described, describe, describeError, describeRows, json } from "../../_helpers/index.ts";
+import * as hostile from "./hostile.js";
 
 /** A query Drizzle built, not yet sent. */
 interface Built<T> extends PromiseLike<T> {
@@ -53,9 +54,10 @@ class Recorder {
   }
 }
 
-// Drizzle types an array column's elements as not null (`string[]`); the
-// contract keeps a null element intact, so the arrays below hold nulls and
-// are forced to the element type Drizzle declares.
+// The contract keeps a null element of an array intact, so the arrays below
+// hold nulls: the schemas declare those columns' elements nullable
+// (`$type<(string | null)[]>()`, ./db/schema.ts and
+// ../resources/devops/schema.ts).
 
 /** The values the Application writes, one of each type. */
 const WRITTEN = {
@@ -79,8 +81,8 @@ const WRITTEN = {
   d: "2026-01-02",
   j: { a: [1, "x", null], b: "123" },
   jb: "123",
-  texts: forced<string[]>(["a,b", 'q"uote', "back\\slash", "{brace}", "", null, "NULL", " spaced "]),
-  ints: forced<number[]>([1, null, -3]),
+  texts: ["a,b", 'q"uote', "back\\slash", "{brace}", "", null, "NULL", " spaced "],
+  ints: [1, null, -3],
 };
 
 /** What the update sets on the written row. */
@@ -90,7 +92,7 @@ const UPDATED = {
   num: "-0.000000000000000000001000",
   tstz: new Date("2030-06-07T08:09:10.123Z"),
   jb: ["x", "123", null, { k: null }],
-  texts: forced<string[]>([",", '"', "\\", "{}", "", null]),
+  texts: [",", '"', "\\", "{}", "", null],
 };
 
 
@@ -100,9 +102,6 @@ export default defineApp(manifest, {
     const actor = url.searchParams.get("as") === "application" ? "application" : "user";
     const own = () => (actor === "application" ? ctx.app().ownDb() : ctx.user().ownDb());
     const rec = new Recorder();
-    // A handle with every Drizzle method, for the casts that force a call
-    // past the types.
-    type OwnHandle = ReturnType<ReturnType<typeof ctx.user>["ownDb"]>;
 
     switch (url.pathname) {
       case "/shared/select": {
@@ -297,10 +296,8 @@ export default defineApp(manifest, {
 
       case "/refuse/not-declared": {
         try {
-          // Forced past the types: `payroll` is not in manifest.ts.
-          const loud = forced<{ db(name: string): OwnHandle }>(ctx.user());
-          const payroll = loud.db("payroll");
-          await rec.run(payroll.select().from(incidents));
+          // From JavaScript: `payroll` is not in manifest.ts.
+          await hostile.selectUndeclared(ctx, rec, incidents);
           return json({ ran: true, statements: rec.statements });
         } catch (error) {
           return json({ caught: describeError(error), statements: rec.statements });
@@ -309,9 +306,8 @@ export default defineApp(manifest, {
 
       case "/refuse/declared-lower": {
         try {
-          // Forced past the types: `devops` is declared at read.
-          const loud = forced<OwnHandle>(ctx.user().db("devops"));
-          await rec.run(loud.insert(sharedNotes).values({ body: "forced through a read declaration" }));
+          // From JavaScript: `devops` is declared at read.
+          await hostile.insertThroughRead(ctx, rec, sharedNotes, { body: "forced through a read declaration" });
           return json({ ran: true, statements: rec.statements });
         } catch (error) {
           return json({ caught: describeError(error), statements: rec.statements });
@@ -320,9 +316,8 @@ export default defineApp(manifest, {
 
       case "/refuse/not-own-database": {
         try {
-          // Forced past the types: the Application acts as itself only on its own database.
-          const loud = forced<{ db(name: string): OwnHandle }>(ctx.app());
-          await rec.run(loud.db("devops").select().from(incidents));
+          // From JavaScript: the Application acts as itself only on its own database.
+          await hostile.selectSharedAsApplication(ctx, rec, incidents);
           return json({ ran: true, statements: rec.statements });
         } catch (error) {
           return json({ caught: describeError(error), statements: rec.statements });
@@ -336,8 +331,7 @@ export default defineApp(manifest, {
 
       case "/refuse/construct": {
         try {
-          const Forced = forced<new (key: symbol, code: string, detail: Record<string, unknown>, said: Record<string, unknown>) => PlatformError>(PlatformError);
-          const made = new Forced(Symbol("made up"), "no-grant", { reason: "no-grant", resource: "devops" }, { message: "made up", refused: true });
+          const made = hostile.constructPlatformError();
           return json({ constructed: true, made: describeError(made) });
         } catch (error) {
           return json({ constructed: false, caught: describeError(error) });

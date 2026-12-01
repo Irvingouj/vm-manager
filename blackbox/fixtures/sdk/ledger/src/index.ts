@@ -18,7 +18,7 @@
 //                              it returns (the test reads meanwhile)
 //   /count?as=&marker=         how many notes hold the marker, outside any
 //                              transaction
-//   /nested?as=&marker=        tx.transaction(...) forced past the types,
+//   /nested?as=&marker=        tx.transaction(...) from JavaScript (./hostile.js),
 //                              inside a transaction that goes on
 //   /aborted?as=&marker=       a note, then a duplicate key caught in the
 //                              callback, which then returns
@@ -26,7 +26,7 @@
 //   /shared/throw?marker=      a note on `ops`, then the callback throws
 //   /shared/forced-write?marker=
 //                              an insert through a transaction on `devops`
-//                              (declared at read), forced past the types
+//                              (declared at read), from JavaScript
 //   /cascade/tx?as=&id=        db.transaction deleting `pa` row `id`, whose
 //                              cascade runs code a migration left
 //                              (migrations/0001_cascade.sql); answers
@@ -42,7 +42,8 @@ import { TransactionRollbackError, asc, eq, like, sql } from "drizzle-orm";
 import manifest from "../manifest.ts";
 import { incidents } from "../resources/devops/schema.ts";
 import { notes as sharedNotes } from "../resources/ops/schema.ts";
-import { describeError, forced, json, sleep } from "../../_helpers/index.ts";
+import { describeError, json, sleep } from "../../_helpers/index.ts";
+import * as hostile from "./hostile.js";
 import { ca, counters, notes, pa } from "./db/schema.ts";
 
 /** A query Drizzle built, not yet sent. */
@@ -154,14 +155,8 @@ export default defineApp(manifest, {
           await rec.run(tx.insert(notes).values({ body: `${marker}-outer-1`, author: actor }));
           let nested: unknown;
           try {
-            // Forced past the types: `tx` has no `transaction`.
-            const nesting = forced<{
-              transaction(callback: (inner: typeof tx) => Promise<unknown>): Promise<unknown>;
-            }>(tx);
-            await nesting.transaction(async (inner) => {
-              await inner.insert(notes).values({ body: `${marker}-inner`, author: actor });
-              return "inner";
-            });
+            // From JavaScript (./hostile.js): `tx` has no `transaction`.
+            await hostile.nestedTransaction(tx, notes, { body: `${marker}-inner`, author: actor });
             nested = { resolved: true };
           } catch (error) {
             nested = describeError(error);
@@ -224,11 +219,8 @@ export default defineApp(manifest, {
         try {
           await ctx.user().db("devops").transaction(async (tx) => {
             await rec.run(tx.select({ id: incidents.id }).from(incidents).limit(1));
-            // Forced past the types: `devops` is declared at read.
-            const writing = forced<{
-              insert(table: typeof sharedNotes): { values(row: { body: string }): Built<unknown> };
-            }>(tx);
-            await rec.run(writing.insert(sharedNotes).values({ body: `${marker}-forced` }));
+            // From JavaScript (./hostile.js): `devops` is declared at read.
+            await hostile.insertThroughRead(tx, rec, sharedNotes, { body: `${marker}-forced` });
           });
           return json({ resolved: true, statements: rec.statements });
         } catch (error) {

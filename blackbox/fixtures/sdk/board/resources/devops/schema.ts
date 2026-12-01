@@ -64,6 +64,9 @@ export const vals = pgTable("vals", {
   d: date("d"),
   j: json("j"),
   jb: jsonb("jb"),
-  texts: text("texts").array(),
-  ints: integer("ints").array(),
+  // A Postgres array may hold null elements, and the fixture compares with
+  // some: Drizzle's `.array()` types the elements as not null, so the type
+  // is stated (where `vibe pull` writes `.array()` alone).
+  texts: text("texts").array().$type<(string | null)[]>(),
+  ints: integer("ints").array().$type<(number | null)[]>(),
 });

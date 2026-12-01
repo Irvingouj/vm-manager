@@ -1,14 +1,13 @@
 {
-  "//": "The casts of sdk/src, counted (docs/adr/0031): none. What the host answers is read by wire.ts against the host's words (vocabulary.ts, generated from the host's enums), and checks every shape; a word it does not know is the error code `unknown`, never a cast. check.js counts: `as` (but `as const`), a `!`, an `any`, an expression the compiler types as `any` (unless it goes straight to a place typed `unknown`), a `Function`, `object` or `{}` type, a compiler directive; of sdk/src, of the template (crates/vibe/template) and of the fixture projects (blackbox/fixtures/sdk), whose counted casts are the ones that force a call past the types on purpose, each with its reason in `projects`. `as unknown as` counts two.",
+  "//": "The casts of sdk/src, counted (docs/adr/0031): none. What the host answers is read by wire.ts against the host's words (vocabulary.ts, generated from the host's enums), and checks every shape; a word it does not know is the error code `unknown`, never a cast. check.js counts: `as` (but `as const`), a `!`, an `any`, an expression the compiler types as `any` (unless it goes straight to a place typed `unknown`), a `Function`, `object` or `{}` type, a compiler directive; of sdk/src, and (`as`, `!`, `any`, a directive) of the template (crates/vibe/template) and of the fixture projects (blackbox/fixtures/sdk), which have none and may have none: there is no table of theirs. `as unknown as` counts two.",
   "boundaries": {},
-  "projects": {
-    "blackbox/fixtures/sdk/_helpers/index.ts": {
-      "as": 1,
-      "why": "The one `forced(...)` helper of every SDK fixture project: it forces a hostile call past the types on purpose (an undeclared Resource, a write through a read declaration, a db on the Application's handle, `history` on a handle that has none, a key or options of the wrong shape, a PlatformError constructed by Application code, a body of the wrong kind) and an array column holding nulls that Drizzle types as not null; the black-box tests assert what the SDK and the platform do then. A cast whose purpose is to defeat the types stays, once, here."
-    },
-    "blackbox/fixtures/sdk/stockroom/src/typed.ts": {
-      "directive": 4,
-      "why": "Each @ts-expect-error is a statement the compiler must refuse (a NOT NULL column left out, a label that is not one); blackbox/tests/pull_compiles.rs removes each and checks that tsc then fails. One more is the comment that names the directive."
+  "hostile": {
+    "why": "A fixture project's calls made past the types on purpose (the black-box tests assert what the SDK and the platform answer to each) are JavaScript, as an Application author without TypeScript writes them, in one file named hostile.js that its TypeScript imports; that project's tsconfig.json has `allowJs` and not `checkJs` (held by blackbox/tests/structure_facts.rs). check.js fails on any other JavaScript in the template or a fixture project, and on a declaration file there.",
+    "files": {
+      "blackbox/fixtures/sdk/board/src/hostile.js": "a select on an undeclared Resource, an insert through a read declaration, a shared database asked for as the Application, a PlatformError constructed by Application code",
+      "blackbox/fixtures/sdk/chronicle/src/hostile.js": "`history` with a key and options as the test sent them (any shape), and `history` on a shared database's handle",
+      "blackbox/fixtures/sdk/files/src/hostile.js": "a write through a read declaration, an undeclared Storage Resource, a database asked for as Storage and Storage as a database, Storage asked for as the Application, and each call with arguments of the wrong type",
+      "blackbox/fixtures/sdk/ledger/src/hostile.js": "a transaction begun inside a transaction, and an insert through a transaction on a database declared at read"
     }
   },
   "rawFixtures": {

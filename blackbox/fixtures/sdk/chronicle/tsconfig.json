@@ -17,6 +17,7 @@
     "verbatimModuleSyntax": true,
     "isolatedModules": true,
     "forceConsistentCasingInFileNames": true,
+    "allowJs": true,
     "paths": {
       "@vm/own-structure": ["./src/db/schema.ts"]
     }

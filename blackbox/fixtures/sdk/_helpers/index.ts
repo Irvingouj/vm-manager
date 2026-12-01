@@ -13,20 +13,6 @@ export const json = (value: unknown, status = 200): Response => Response.json(va
 /** Resolves after `ms` milliseconds. */
 export const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-/**
- * The one place the SDK fixtures force a value past the types on purpose: a
- * call the compiler refuses (an undeclared Resource, a write through a read
- * declaration, `history` on a handle that has none, a key or options of the
- * wrong shape, a PlatformError constructed by Application code, a body of
- * the wrong kind) and an array column holding nulls that Drizzle types as
- * not null. The black-box tests assert what the SDK and the platform answer
- * to each. `sdk/boundaries.json` counts this cast, and no other in a
- * fixture.
- */
-export function forced<T>(value: unknown): T {
-  return value as T;
-}
-
 /** What a value was inside the Application, as JSON can carry it: a BigInt and a Date do not survive JSON.stringify by themselves. */
 export type Described =
   | { type: "null" }
