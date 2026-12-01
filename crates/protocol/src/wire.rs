@@ -332,6 +332,7 @@ pub enum BodyHead {
     Chunk,
     End,
     Failure(String),
+    Gone,
 }
 
 /// A body message taken apart: the head that goes in the frame, and the
@@ -357,6 +358,10 @@ impl BodyHead {
                 head: Self::Failure(reason),
                 bytes: Bytes::new(),
             },
+            BodyMessage::Gone => BodyParts {
+                head: Self::Gone,
+                bytes: Bytes::new(),
+            },
         }
     }
 
@@ -365,7 +370,8 @@ impl BodyHead {
             Self::Chunk => Ok(BodyMessage::Chunk(bytes)),
             Self::End if bytes.is_empty() => Ok(BodyMessage::End),
             Self::Failure(reason) if bytes.is_empty() => Ok(BodyMessage::Failure(reason)),
-            Self::End | Self::Failure(_) => Err(WireError::Malformed),
+            Self::Gone if bytes.is_empty() => Ok(BodyMessage::Gone),
+            Self::End | Self::Failure(_) | Self::Gone => Err(WireError::Malformed),
         }
     }
 }
@@ -1041,5 +1047,26 @@ impl Turn {
     /// This turn is over: the one after it may go on.
     pub fn pass(&mut self) {
         self.done = None;
+    }
+}
+
+#[cfg(test)]
+mod body_head_tests {
+    use super::{BodyHead, BodyMessage, Bytes};
+
+    #[test]
+    fn a_source_gone_crosses_as_itself_never_as_a_failure() {
+        let parts = BodyHead::split(BodyMessage::Gone);
+        assert!(matches!(parts.head, BodyHead::Gone));
+        assert!(matches!(
+            parts.head.join(parts.bytes),
+            Ok(BodyMessage::Gone)
+        ));
+        assert!(BodyHead::Gone.join(Bytes::from_static(b"x")).is_err());
+        let parts = BodyHead::split(BodyMessage::Failure("boom".to_owned()));
+        assert!(matches!(
+            parts.head.join(parts.bytes),
+            Ok(BodyMessage::Failure(reason)) if reason == "boom"
+        ));
     }
 }

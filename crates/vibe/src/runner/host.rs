@@ -726,10 +726,9 @@ fn bytes_body(
                     let _send = sender.send(Err(error)).await;
                     break;
                 }
-                None => {
-                    let _send = sender
-                        .send(Err("the body's source ended without its end".to_owned()))
-                        .await;
+                // The connection is told the body did not end either way.
+                Some(BodyMessage::Gone) | None => {
+                    let _send = sender.send(Err(boundary::SOURCE_GONE.to_owned())).await;
                     break;
                 }
             }
@@ -775,20 +774,16 @@ fn boundary_body(mut source: mpsc::Receiver<BodyMessage>) -> (BodyReceiver, Owne
                     ended = true;
                     BodyMessage::Failure(error)
                 }
-                None => {
+                Some(BodyMessage::Gone) | None => {
                     ended = true;
-                    BodyMessage::Failure("the body's source ended without its end".to_owned())
+                    BodyMessage::Gone
                 }
             };
             let _send = sender.send(message).await;
             break;
         }
         if !ended {
-            let _send = sender
-                .send(BodyMessage::Failure(
-                    "the body's source ended without its end".to_owned(),
-                ))
-                .await;
+            let _send = sender.send(BodyMessage::Gone).await;
         }
         // Keep the host-fed program stream available: the code may pass its
         // unread remainder to a Gateway call after this engine-side read.
@@ -818,16 +813,11 @@ fn pump_program_body(
         let mut terminal_sent = false;
         loop {
             match chunks.recv().await {
-                None => {
-                    terminal_sent = streams
-                        .write(
-                            stream,
-                            BodyMessage::Failure(
-                                "the body's source ended without its end".to_owned(),
-                            ),
-                        )
-                        .await
-                        .is_ok();
+                // The engine's side went away without a word (its request
+                // ended, its process did, the exchange broke): the reader is
+                // told the source is gone, never that the body failed.
+                Some(BodyMessage::Gone) | None => {
+                    terminal_sent = streams.write(stream, BodyMessage::Gone).await.is_ok();
                     break;
                 }
                 Some(BodyMessage::Chunk(bytes)) => {
@@ -887,7 +877,7 @@ fn pump_native_body(sender: mpsc::Sender<BodyMessage>, mut chunks: BodyReceiver)
                 }
                 Some(BodyMessage::End) => BodyMessage::End,
                 Some(BodyMessage::Failure(error)) => BodyMessage::Failure(error),
-                None => BodyMessage::Failure("the body's source ended without its end".to_owned()),
+                Some(BodyMessage::Gone) | None => BodyMessage::Gone,
             };
             // Storage drops its body receiver when request teardown gives up
             // the put; fetch ends the upload on wire::STALL, its 30-second

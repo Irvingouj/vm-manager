@@ -36,6 +36,12 @@
 //   /own-stream-puts { resource, keyPrefix, count }
 //       `count` puts of streams that never yield a byte, none of them
 //       awaited, then one more awaited: { seventeenth: <answer> }
+//   /own-stream-puts-held { resource, keyPrefix, count, holdMs }
+//       `count` puts of streams that never yield a byte, none of them
+//       awaited, then the request is held open for `holdMs` and answers
+//       { held: true } (blackbox/tests/process_fault_operations.rs: the
+//       request is still in flight, its puts being carried out, when its
+//       engine process is killed)
 //   /copy-after-replace { resource, from, to, replaceWith }
 //       get `from`, put `replaceWith` at `from` (which leaves the body got
 //       before untouched: the file as it was opened), then put that body at
@@ -532,6 +538,17 @@ globalThis.default = {
           }
         }
         return json({ puts, bRead: await readAll(held.ok.body) });
+      }
+      case "/own-stream-puts-held": {
+        for (let i = 0; i < Number(b.count || 4); i++) {
+          call("storage.put", {
+            resource: b.resource,
+            key: `${b.keyPrefix || "held"}/${i}.bin`,
+            body: stalledStream(),
+          });
+        }
+        await sleep(Number(b.holdMs || 20000));
+        return json({ held: true });
       }
       case "/own-stream-puts": {
         const count = Number(b.count || 16);

@@ -271,9 +271,15 @@ pub struct Storage {
 impl Storage {
     /// The program with `--storage-root <place>/root`; nothing registered.
     pub fn start() -> Self {
+        Self::start_with(&VmOptions::new())
+    }
+
+    /// As [`Storage::start`], the program started from these options (a
+    /// memory cap of the test's own, say).
+    pub fn start_with(options: &VmOptions) -> Self {
         let place = Place::new("s");
         let root = place.root();
-        Self::start_on(place, Some(&root), &VmOptions::new())
+        Self::start_on(place, Some(&root), options)
     }
 
     /// The program on `place`, with `--storage-root <root>` when given,
@@ -297,7 +303,12 @@ impl Storage {
     /// Application [`FILES`] (`fixtures/operations.js`) declaring it at
     /// `write` and [`VIEWER`] (the same fixture) at `read`.
     pub fn ready() -> Self {
-        let s = Self::start();
+        Self::ready_with(&VmOptions::new())
+    }
+
+    /// As [`Storage::ready`], from these options.
+    pub fn ready_with(options: &VmOptions) -> Self {
+        let s = Self::start_with(options);
         s.register(MARKETING);
         s.grant(MARKETING, FILE_READERS, "read");
         s.grant(MARKETING, FILE_WRITERS, "write");
@@ -309,7 +320,12 @@ impl Storage {
     /// [`Storage::ready`] plus the stream fixtures declaring [`MARKETING`]
     /// at `write`: [`STREAM_READ`], [`STREAM_PUT`] and [`STREAM_HOSTILE`].
     pub fn ready_streams() -> Self {
-        let s = Self::ready();
+        Self::ready_streams_with(&VmOptions::new())
+    }
+
+    /// As [`Storage::ready_streams`], from these options.
+    pub fn ready_streams_with(options: &VmOptions) -> Self {
+        let s = Self::ready_with(options);
         for (name, file) in [
             (STREAM_READ, "storage-stream-read.js"),
             (STREAM_PUT, "storage-stream-put.js"),

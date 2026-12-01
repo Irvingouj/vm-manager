@@ -496,15 +496,11 @@ impl ProxyProgram {
                     Ok(Some(Message {
                         frame: Frame::BodyMessage(head),
                         bytes,
-                    })) => head.join(bytes).unwrap_or_else(|_| {
-                        BodyMessage::Failure("the program body channel failed".to_owned())
-                    }),
-                    Ok(None) => {
-                        BodyMessage::Failure("the program body ended without its end".to_owned())
-                    }
-                    Ok(Some(_)) | Err(_) => {
-                        BodyMessage::Failure("the program body channel failed".to_owned())
-                    }
+                    })) => head.join(bytes).unwrap_or(BodyMessage::Gone),
+                    // The exchange ended or broke before the body said its
+                    // end: the source is gone, which is no failure of the
+                    // body.
+                    Ok(None) | Ok(Some(_)) | Err(_) => BodyMessage::Gone,
                 };
                 if let BodyMessage::Chunk(bytes) = &message
                     && bytes.len() > MAX_BODY_CHUNK
@@ -723,12 +719,8 @@ async fn send_body_streams(
         let sender = body_sender.clone();
         body_tasks.spawn(async move {
             loop {
-                let message = match chunks.recv().await {
-                    Some(message) => message,
-                    None => {
-                        BodyMessage::Failure("the body's source ended without its end".to_owned())
-                    }
-                };
+                // A source that closed without a word is gone.
+                let message = chunks.recv().await.unwrap_or(BodyMessage::Gone);
                 let terminal = !matches!(message, BodyMessage::Chunk(_));
                 if let BodyMessage::Chunk(bytes) = &message
                     && bytes.len() > MAX_BODY_CHUNK

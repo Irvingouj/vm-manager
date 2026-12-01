@@ -1904,12 +1904,11 @@ async fn handle_operation(
             };
             let mut source = slot.program.take_body(stream, remaining).await;
             loop {
+                // A source that closed without a word, or the request's time
+                // past, is a source gone: never a failure of the body.
                 let message = match timeout_at(deadline, source.recv()).await {
                     Ok(Some(message)) => message,
-                    Ok(None) => {
-                        BodyMessage::Failure("the program body ended without its end".to_owned())
-                    }
-                    Err(_) => BodyMessage::Failure("the body exchange timed out".to_owned()),
+                    Ok(None) | Err(_) => BodyMessage::Gone,
                 };
                 let terminal = !matches!(message, BodyMessage::Chunk(_));
                 if let BodyMessage::Chunk(bytes) = &message
@@ -2141,6 +2140,15 @@ async fn handle_invoke(
     let mut until = deadline;
     let mut past_limit = false;
     loop {
+        if engine_gone {
+            // The engine process let go of the exchange: the bodies it was
+            // still sending will not come. Their readers are let go now, and
+            // see their sources gone (a closed channel), which an operation
+            // takes as given up with its request, never as a failed body.
+            for feed in &mut feeds {
+                feed.sender = None;
+            }
+        }
         if invoke_done && handoff_tasks.is_empty() {
             if !engine_gone {
                 while let Ok(reply) = replies.try_recv() {
@@ -2195,7 +2203,9 @@ async fn handle_invoke(
                                 malformed = true;
                                 break;
                             }
-                            BodyMessage::End | BodyMessage::Failure(_) => feed.due = false,
+                            BodyMessage::End | BodyMessage::Failure(_) | BodyMessage::Gone => {
+                                feed.due = false;
+                            }
                         }
                         // A body whose consumer is gone is still read from
                         // the stream, to its end, and what it says is dropped.

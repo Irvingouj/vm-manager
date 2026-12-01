@@ -929,7 +929,7 @@ async fn fill_request_body(
             Some(BodyMessage::Chunk(bytes)) => Ok(bytes),
             Some(BodyMessage::End) => break,
             Some(BodyMessage::Failure(error)) => Err(error),
-            None => Err("the program body ended without its end".to_owned()),
+            None | Some(BodyMessage::Gone) => Err(boundary::SOURCE_GONE.to_owned()),
         };
         let terminal = piece.is_err();
         if bridge.sender.send(piece).await.is_err() || terminal {

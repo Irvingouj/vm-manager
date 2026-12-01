@@ -1028,8 +1028,8 @@ impl Backend for Directory {
                                 }
                                 chunk = chunks.recv() => chunk,
                             };
-                            match chunk {
-                                Some(BodyMessage::Chunk(first)) => {
+                            match piece_of(chunk) {
+                                Piece::Bytes(first) => {
                                     // What has already arrived is gathered,
                                     // up to one chunk's worth, before the
                                     // write: a body arriving in very small
@@ -1043,8 +1043,13 @@ impl Backend for Directory {
                                     let mut batch = first;
                                     let mut ended = false;
                                     while batch.len() < CHUNK {
-                                        match chunks.try_recv() {
-                                            Ok(BodyMessage::Chunk(more)) => {
+                                        let next = match chunks.try_recv() {
+                                            Ok(message) => Some(message),
+                                            Err(TryRecvError::Disconnected) => None,
+                                            Err(TryRecvError::Empty) => break,
+                                        };
+                                        match piece_of(next) {
+                                            Piece::Bytes(more) => {
                                                 // Copied into the batch for
                                                 // the one write job — at most
                                                 // [`CHUNK`] bytes, once, in
@@ -1057,19 +1062,11 @@ impl Backend for Directory {
                                                 joined.extend_from_slice(&more);
                                                 batch = joined.freeze();
                                             }
-                                            Ok(BodyMessage::End) => {
+                                            Piece::End => {
                                                 ended = true;
                                                 break;
                                             }
-                                            // A stream of the code's own
-                                            // errored, or the request's body
-                                            // failed under the put: nothing
-                                            // lands.
-                                            Ok(BodyMessage::Failure(_))
-                                            | Err(TryRecvError::Disconnected) => {
-                                                return Err(Failure::BodyFailed);
-                                            }
-                                            Err(TryRecvError::Empty) => break,
+                                            Piece::Over(failure) => return Err(failure),
                                         }
                                     }
                                     let length = u64::try_from(batch.len()).unwrap_or(u64::MAX);
@@ -1086,14 +1083,9 @@ impl Backend for Directory {
                                         break;
                                     }
                                 }
-                                Some(BodyMessage::End) => break,
-                                // A stream of the code's own errored, or the
-                                // request's body failed under the put; the
-                                // source ended without its end. Nothing
-                                // lands.
-                                Some(BodyMessage::Failure(_)) | None => {
-                                    return Err(Failure::BodyFailed);
-                                }
+                                Piece::End => break,
+                                // Nothing lands.
+                                Piece::Over(failure) => return Err(failure),
                             }
                         }
                     }
@@ -2822,6 +2814,56 @@ log::record_type! {
 log::record_type! {
     /// A Resource's storage directory can be used again.
     StorageAvailable<'a> = "storage-available", Info { resource: &'a str }
+}
+
+/// What a put makes of the next message of its body's source.
+#[derive(Debug)]
+enum Piece {
+    Bytes(Bytes),
+    /// The source ended cleanly.
+    End,
+    /// The put ends with this, nothing landed.
+    Over(Failure),
+}
+
+/// The one rule of a put's body: a failure said in words ([`BodyMessage::
+/// Failure`]: the code's stream errored, the request's body failed under
+/// the put) is `body-failed`; a source that went away without a word
+/// ([`BodyMessage::Gone`], or its channel closed before its end: its
+/// request ended, its engine process did, the channel broke) is the put
+/// given up (`Failure::Stopped`, which the Gateway writes as a put whose
+/// request ended). Which of the two it is never depends on what the
+/// program saw first.
+fn piece_of(next: Option<BodyMessage>) -> Piece {
+    match next {
+        Some(BodyMessage::Chunk(bytes)) => Piece::Bytes(bytes),
+        Some(BodyMessage::End) => Piece::End,
+        Some(BodyMessage::Failure(_)) => Piece::Over(Failure::BodyFailed),
+        Some(BodyMessage::Gone) | None => Piece::Over(Failure::Stopped),
+    }
+}
+
+#[cfg(test)]
+mod piece_tests {
+    use super::{BodyMessage, Failure, Piece, piece_of};
+
+    #[test]
+    fn a_failure_in_words_is_a_failed_body_and_a_source_gone_is_a_put_given_up() {
+        assert!(matches!(
+            piece_of(Some(BodyMessage::Failure("boom".to_owned()))),
+            Piece::Over(Failure::BodyFailed)
+        ));
+        assert!(matches!(
+            piece_of(Some(BodyMessage::Gone)),
+            Piece::Over(Failure::Stopped)
+        ));
+        assert!(matches!(piece_of(None), Piece::Over(Failure::Stopped)));
+        assert!(matches!(piece_of(Some(BodyMessage::End)), Piece::End));
+        assert!(matches!(
+            piece_of(Some(BodyMessage::Chunk(bytes::Bytes::from_static(b"x")))),
+            Piece::Bytes(_)
+        ));
+    }
 }
 
 #[cfg(test)]

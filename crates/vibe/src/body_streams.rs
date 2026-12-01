@@ -467,6 +467,7 @@ mod tests {
                 BodyMessage::Chunk(_) => pieces += 1,
                 BodyMessage::End => break,
                 BodyMessage::Failure(error) => panic!("failed: {error}"),
+                BodyMessage::Gone => panic!("gone"),
             }
         }
         assert_eq!(pieces, QUEUE);

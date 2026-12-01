@@ -382,9 +382,9 @@ impl EngineHostOps {
                 match source.recv().await {
                     Some(StreamChunk::Data(bytes)) => {
                         if !output.send_data(bytes).await {
-                            output
-                                .fail("the body's receiver ended before its end".to_owned())
-                                .await;
+                            // The program's side let go of the body:
+                            // nobody reads what is said now.
+                            output.gone().await;
                             break;
                         }
                     }
@@ -392,14 +392,18 @@ impl EngineHostOps {
                         output.end().await;
                         break;
                     }
+                    // The code's stream errored: the one failure of the
+                    // body, said in its words.
                     Some(StreamChunk::Error(error)) => {
                         output.fail(error).await;
                         break;
                     }
+                    // The stream's writer was dropped without an end or an
+                    // error: the runtime let go of the code's streams at the
+                    // request's end (the code cannot close a stream given
+                    // to a call: it is locked). The source is gone.
                     None => {
-                        output
-                            .fail("the body's source ended without its end".to_owned())
-                            .await;
+                        output.gone().await;
                         break;
                     }
                 }
@@ -461,14 +465,20 @@ impl BodyChannelOutput {
         self.terminal = true;
         let _send = self.sender.send(BodyMessage::Failure(error)).await;
     }
+
+    async fn gone(&mut self) {
+        self.terminal = true;
+        let _send = self.sender.send(BodyMessage::Gone).await;
+    }
 }
 
 impl Drop for BodyChannelOutput {
+    /// Dropped before its end: its task was ended with the request's
+    /// handler. The source is gone; when there is no room to say so, the
+    /// channel's close says the same.
     fn drop(&mut self) {
         if !self.terminal {
-            let _send = self.sender.try_send(BodyMessage::Failure(
-                "the body's source ended without its end".to_owned(),
-            ));
+            let _send = self.sender.try_send(BodyMessage::Gone);
         }
     }
 }
@@ -642,11 +652,13 @@ async fn fill_host_fed_stream(
     let mut terminal_sent = false;
     loop {
         match source.recv().await {
-            None => {
+            // The code's read fails either way; what it is told says the
+            // source went away, not that the body failed.
+            None | Some(BodyMessage::Gone) => {
                 terminal_sent = streams
                     .write_chunk(
                         local_stream,
-                        StreamChunk::Error("the program body ended without its end".to_owned()),
+                        StreamChunk::Error(boundary::SOURCE_GONE.to_owned()),
                     )
                     .await
                     .is_ok();

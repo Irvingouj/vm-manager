@@ -872,6 +872,10 @@ impl Work {
             Ok(Err(Exchanged::Headers)) => Hop::Failed(limit(LimitWord::Headers)),
             Ok(Err(Exchanged::BodyTooLarge)) => Hop::Failed(limit(LimitWord::Bytes)),
             Ok(Err(Exchanged::BodyFailed)) => Hop::Failed(Failed::body_failed()),
+            // The body's source went away without a word: its request
+            // ended, or its engine process did. The call is given up as
+            // one whose request ended, whichever the program saw first.
+            Ok(Err(Exchanged::BodyGone)) => Hop::Ended,
             Ok(Ok(head)) => Hop::Head(Box::new(head)),
         }
     }

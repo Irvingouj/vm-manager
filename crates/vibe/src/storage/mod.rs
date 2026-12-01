@@ -226,7 +226,9 @@ pub enum Failure {
     #[error("the place of files cannot be used now")]
     Unavailable,
     /// Given up: its request ended or its Application was disabled. Looked
-    /// at before a put's landing step, and by the put's own body loop; a
+    /// at before a put's landing step, and by the put's own body loop, and
+    /// answered by a put whose body's source went away without a word
+    /// (`BodyMessage::Gone`, or its channel closed before its end); a
     /// put given up while its last system calls run (the rename, the
     /// `fsync`s) may have landed, whole, as one past its time may.
     #[error("the operation was given up")]

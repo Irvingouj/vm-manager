@@ -231,14 +231,32 @@ impl From<HeaderText> for [String; 2] {
     }
 }
 
-/// Body messages always say whether the source ended or failed. Closing the
-/// channel before either terminal message is a truncated body, not an end.
+/// Body messages always say whether the source ended, failed, or went away.
+/// Closing the channel before a terminal message is a source gone, as
+/// [`BodyMessage::Gone`] says: never an end, and never a failure of the
+/// body.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum BodyMessage {
     Chunk(Bytes),
+    /// The source ended cleanly: the body is whole.
     End,
+    /// The body itself failed while its request was in flight, said in
+    /// words by the side that saw it: the code's stream errored, the
+    /// request's body failed under its reader, a bound of the body was
+    /// passed. What an operation reading it answers `body-failed`.
     Failure(String),
+    /// The source went away without saying it ended or failed: its request
+    /// ended (answered, failed, at its limit, the Application disabled), its
+    /// engine process ended, the channel or the exchange broke, a side
+    /// dropped the stream at the request's end. An operation reading it is
+    /// given up, as one whose request ended is; never `body-failed`.
+    Gone,
 }
+
+/// What a reader that saw the source go away without a word is told: the
+/// words of [`BodyMessage::Gone`] where a text is wanted (the runtime's
+/// stream, the connection).
+pub const SOURCE_GONE: &str = "the body's source went away before its end";
 
 pub type BodyReceiver = mpsc::Receiver<BodyMessage>;
 pub type BodySender = mpsc::Sender<BodyMessage>;

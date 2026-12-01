@@ -146,6 +146,10 @@ pub enum Failed {
     /// The call's own body was more than 5 GiB.
     #[error("the call's own body was more than 5 GiB")]
     BodyTooLarge,
+    /// The call's own body's source went away without a word: its request
+    /// ended, or its engine process did.
+    #[error("the call's own body's source went away")]
+    BodyGone,
 }
 
 /// What `Payload::failed` holds: nothing happened to the body.
@@ -154,6 +158,9 @@ const UPLOAD_WELL: u8 = 0;
 const UPLOAD_FAILED: u8 = 1;
 /// The body passed [`MOST_BODY_BYTES`].
 const UPLOAD_TOO_LARGE: u8 = 2;
+/// The body's source went away without a word ([`BodyMessage::Gone`]):
+/// the call is given up with its request, never failed `body-failed`.
+const UPLOAD_GONE: u8 = 3;
 
 /// The answer's status and headers, and what remains to be read.
 pub struct Head {
@@ -217,6 +224,8 @@ fn failure(error: &hyper::Error, uploaded: &AtomicU8) -> Failed {
         Failed::BodyTooLarge
     } else if uploaded == UPLOAD_FAILED {
         Failed::BodyFailed
+    } else if uploaded == UPLOAD_GONE {
+        Failed::BodyGone
     } else if error.is_parse_too_large() {
         Failed::Headers
     } else {
@@ -322,10 +331,16 @@ impl Body for Payload {
                         *ended = true;
                         Poll::Ready(None)
                     }
-                    // An error, or a stream closed before its end.
-                    Poll::Ready(Some(BodyMessage::Failure(_)) | None) => {
+                    // The code's stream errored, or the request's body
+                    // failed: the body failed, in words.
+                    Poll::Ready(Some(BodyMessage::Failure(_))) => {
                         *ended = true;
                         this.fail(UPLOAD_FAILED)
+                    }
+                    // The source went away without a word: given up.
+                    Poll::Ready(Some(BodyMessage::Gone) | None) => {
+                        *ended = true;
+                        this.fail(UPLOAD_GONE)
                     }
                     Poll::Pending => {
                         if stall.as_mut().poll(cx).is_ready() {

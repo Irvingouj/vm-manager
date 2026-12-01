@@ -58,6 +58,11 @@
 //   GET /after-request?url=  a call made 300 ms after the request ended.
 //   GET /many?url=&n=      n calls at once, each read to its end:
 //       { results: [{ i, ok | failure | refused, ms }] } in the order made.
+//   POST /call-held { url, holdMs }
+//       one POST whose own body is a stream that gives 1 KiB and then
+//       never yields, started and not awaited; then the request is held for
+//       `holdMs` (none: it answers at once, the call under way) and answers
+//       { started: true } (blackbox/tests/process_fault_operations.rs).
 //   GET /whoami            ctx.user().
 //   GET /flood?url=&n=&pad=&settle=
 //       n calls made in a loop, none awaited, each with a header of `pad`
@@ -634,6 +639,19 @@ globalThis.default = {
           out = { rejected: rejection(e) };
         }
         return json({ answer: out });
+      }
+      case "/call-held": {
+        const b = await request.json();
+        try {
+          fetch(b.url, { method: "POST", body: bodyOf({ kind: "stalling" }, request) }).then(
+            () => {},
+            () => {},
+          );
+        } catch (e) {
+          return json({ threw: message(e) }, 500);
+        }
+        if (b.holdMs) await sleep(Number(b.holdMs));
+        return json({ started: true });
       }
       case "/put-answer": {
         const b = await request.json();
