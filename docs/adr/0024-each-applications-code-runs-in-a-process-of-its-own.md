@@ -111,4 +111,26 @@ In two stages, each of them the whole loop of `AGENTS.md`.
 
 The rows were run one after another on one program, so each starts from what the one before left. A request in flight that does nothing holds about 2 MB, and 256 of them (what 8 engine threads run at once) about 520 MB over the idle program. The limit was first written as 1 GiB; that leaves a request about 2 MB of its own before a full engine process is ended for all of them, so it is 2 GiB (chosen by the agent).
 
-To be filled in by the build, on the development machine and by the release pipeline's trial on macOS: the time of a first request to an Application whose process is not running; the memory of one idle engine process; what the boundary adds to one request and to one host call; which memory limit holds on each system.
+**After the split** (2026-11-30, the development machine: 12 cores, Linux 6.8, 23 GiB; "now" is this branch at `2af31fb`, "before" is `main` at `39736f5`, where the code runs in the program; each program in a capped scope, driven by the black-box rig's client over the stand-in sign-in, one request at a time; neither build has a V8 startup snapshot, as `vibe --version` says; measured by an agent with a one-off driver, the logs read by the driving session).
+
+What the boundary adds, the median of 500 requests in microseconds, two runs each (95th percentile in brackets):
+
+| Build | `/plain`, no host call | `/call`, one host call (`whoami`) |
+| --- | --- | --- |
+| before, release | 4,577 (4,853) and 4,564 (4,770) | 4,716 (4,930) and 4,698 (4,950) |
+| now, release | 4,731 (4,898) and 4,803 (5,004) | 5,047 (5,251) and 5,079 (5,412) |
+| before, debug | 5,345 (5,550) and 5,381 (6,044) | 5,543 (5,910) and 5,549 (5,805) |
+| now, debug | 6,126 (6,472) and 6,011 (6,312) | 7,101 (7,488) and 6,980 (7,473) |
+
+On a release build the crossing adds about 0.15 to 0.25 ms to a request and about 0.15 ms more for a host call (0.33 to 0.38 ms for the request with one call). Most of the 4.6 ms that both builds share is the rig's client and the sign-in, which was not taken apart.
+
+| | release | debug |
+| --- | --- | --- |
+| The first request to an Application whose process is not running (10 fresh Applications): median, largest | 10.0 ms, 24.7 ms | 14.4 ms, 52.1 ms |
+| One engine process that answered one request and has none in flight, resident memory and swap (three runs) | 28.3 to 28.5 MB | 45.7 to 46.2 MB |
+| The program's CPU with 1 idle engine process, and with 64 (CPU seconds a second, over 30 s) | 0.001, 0.031 | 0.002, 0.051 |
+| Code that allocates WebAssembly memory without bound (10 Applications): the largest the engine processes held, sampled every 50 ms; the program's own peak | 2,145 MB, 26 MB | 2,103 MB, 45 MB |
+
+So a first request pays about 5 ms for the start of its process on a release build (10.0 ms against the 4.7 ms of a request to a running one). Sixty-four idle engine processes cost the program about 3% of one core (the memory reader and the signs of life together; they were not told apart) and hold about 1.8 GB between them. All 20 runs of the unbounded code ended with `reason` `memory`; none was seen over the 2 GiB limit (2,147 MB), as sampled, and the program's own memory did not grow with the engine process's.
+
+**Which limit holds on which system.** Linux: the program's reader ends the process at 2 GiB, as measured above. macOS: the limit is not held in this version ("The memory limit", above). The release pipeline's trial on macOS (a rehearsal on this branch, run 46555053777) builds the tool there and sends one request with `vibe request`, which runs the project's code in an engine process as the local run does on Linux; it was answered. That is all that was tried on macOS: no number above was measured there.
