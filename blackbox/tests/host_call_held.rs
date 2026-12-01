@@ -2,14 +2,16 @@
 //! answered (CONTRACT.md, "A host call's arguments are bounded": "The
 //! bounds"): 16 MiB and 1,024 calls for one request, 256 MiB for the
 //! program. A call that would pass a bound is answered at once, never
-//! waited for; calls the host answers at once never count; a call counts
-//! until it is answered and then no longer.
+//! waited for; calls made together all count until each is answered, also
+//! those the host refuses at once; a call counts until it is answered and then
+//! no longer.
 //!
 //! Calls that wait are queries of the Application's own database that sleep
 //! (`select pg_sleep(..)`) with a parameter of the code's own making.
 //!
 //! Pins that hold before the ticket too: `a_request_may_make_...` (twenty
-//! calls of 8 MiB one after another), `calls_the_host_answers_at_once_...`.
+//! calls of 8 MiB one after another), `calls_made_together_up_to_the_bound_...`
+//! and `refused_calls_made_one_after_another_...`.
 //! The rest is red until the bounds are there.
 
 use std::time::Duration;
@@ -233,31 +235,108 @@ fn a_call_past_the_1024_calls_not_yet_answered_of_a_request_is_limit_calls_at_on
     );
 }
 
-#[test]
-fn calls_the_host_answers_at_once_are_never_limit_however_many_are_made_together() {
-    let h = Calls::start();
-    // 5,000 calls of an operation the host does not know, 2,000 malformed.
-    let (_, body) = h.post(
-        "/together",
-        &json!({ "calls": [
-            times(unknown(plain(&json!({ "a": 1 }))), 5000),
-            times(call("query", plain(&json!(5))), 2000),
-        ] }),
-    );
-    let results = h.results(&body, "results");
-    assert_eq!(results.len(), 7000);
-    for (n, result) in results.iter().enumerate() {
+/// The answer the host gives at once to the call `n` of the mixes below:
+/// calls `0..unknown` are of an operation it does not know, the rest are
+/// malformed (a `query` with arguments that are a number).
+fn assert_answered_by_the_host(results: &[Value], unknown: usize, from: usize, to: usize) {
+    for (n, result) in results.iter().enumerate().take(to).skip(from) {
         let answer = &result["answer"];
-        let ok = if n < 5000 {
+        let ok = if n < unknown {
             answer["refused"]["refusal"]["reason"] == "unknown-operation"
         } else {
             answer["error"]["kind"] == "malformed"
         };
         assert!(
             ok,
-            "expected call {n} (of {}) answered as the host answers it at once, never `limit`, got {}",
+            "expected call {} (of {}) answered as the host answers it, not `limit`, got {}",
+            n + 1,
             results.len(),
             short(result)
+        );
+    }
+}
+
+/// Red now: not known (the old test of this file, 5,000 and 2,000 calls
+/// made together, none `limit`, passed before the engine had a process of its
+/// own; with it, 1,024 calls are exactly the bound, so this one is expected to
+/// pass).
+///
+/// 1,024 calls made together (512 of an operation the host does not know, 512
+/// malformed) are exactly a request's 1,024 calls not yet answered: every one
+/// is answered as the host answers it, none is `limit`.
+#[test]
+fn calls_made_together_up_to_the_bound_are_answered_as_the_host_answers_them_none_limit() {
+    let h = Calls::start();
+    let (response, body) = h.post(
+        "/together",
+        &json!({ "calls": [
+            times(unknown(plain(&json!({ "a": 1 }))), 512),
+            times(call("query", plain(&json!(5))), 512),
+        ] }),
+    );
+    response.expect_status(200);
+    let results = h.results(&body, "results");
+    assert_eq!(results.len(), REQUEST_CALLS);
+    assert_answered_by_the_host(&results, 512, 0, REQUEST_CALLS);
+}
+
+/// Red now: not known (the driving session's run of 2026-11-30: the old test
+/// failed at call 1,024 of 7,000 with `limit` `calls`, so this may pass
+/// already).
+///
+/// 7,000 calls made together (700 unknown, 324 malformed, then 3,000 unknown
+/// and 2,976 malformed): the first 1,024 made are answered as the host
+/// answers them. The fixture's `/together` makes every call in one
+/// synchronous `map`, before any promise can settle, so no call can have been
+/// answered meanwhile: every call from the 1,025th on must be `limit` `calls`,
+/// and that is asserted for all 5,976 of them. The request is answered `200`.
+#[test]
+fn calls_made_together_past_the_bound_are_limit_calls_from_the_1025th_on() {
+    let h = Calls::start();
+    let (response, body) = h.post(
+        "/together",
+        &json!({ "calls": [
+            times(unknown(plain(&json!({ "a": 1 }))), 700),
+            times(call("query", plain(&json!(5))), 324),
+            times(unknown(plain(&json!({ "a": 1 }))), 3000),
+            times(call("query", plain(&json!(5))), 2976),
+        ] }),
+    );
+    response.expect_status(200);
+    let results = h.results(&body, "results");
+    assert_eq!(results.len(), 7000);
+    assert_answered_by_the_host(&results, 700, 0, REQUEST_CALLS);
+    for (n, result) in results.iter().enumerate().skip(REQUEST_CALLS) {
+        assert_limit(
+            result,
+            "calls",
+            &format!(
+                "call {} of 7,000 made together, past the 1,024 not yet answered",
+                n + 1
+            ),
+        );
+    }
+}
+
+/// Red now: not known; passes if the host answers a refused call before the
+/// next is made (the contract says calls one after another never pass the
+/// bound). 3,000 sequential round trips through the engine process must
+/// also fit the request's CPU limit; if they do not, the failure says so as
+/// a status other than `200`.
+///
+/// 3,000 calls of an operation the host does not know, each awaited before
+/// the next: all answered as the host answers them, none `limit`.
+#[test]
+fn refused_calls_made_one_after_another_are_never_limit_however_many() {
+    let h = Calls::start();
+    let (response, results) = h.seq(&[times(unknown(plain(&json!({ "a": 1 }))), 3000)]);
+    response.expect_status(200);
+    assert_eq!(results.len(), 3000);
+    for (n, result) in results.iter().enumerate() {
+        assert_taken(
+            result,
+            "nonesuch",
+            &format!("call {} of 3,000 made one after another", n + 1),
         );
     }
 }

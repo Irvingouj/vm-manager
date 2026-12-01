@@ -525,7 +525,7 @@ mod grants_of_tests {
         );
         let matching: Vec<&str> = kept
             .keys()
-            .filter(|group| user.is_in_group(group))
+            .filter(|group| group.includes(&user))
             .map(Group::as_str)
             .collect();
         assert_eq!(matching, ["staff"]);

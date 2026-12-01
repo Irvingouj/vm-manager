@@ -3,7 +3,7 @@
 //!
 //! 1. the arguments are read ([`read`]): malformed is answered so, with
 //!    nothing logged or touched. A put's `body` is one of the kinds the
-//!    raw interface takes, as the platform's glue (crate::engine's
+//!    raw interface takes, as the platform's glue (`vibe-engine`'s
 //!    `prelude.js`) hands it: a string, `null` (an empty file), or a
 //!    marker naming a stream — one the host itself feeds (the request's
 //!    own body, another file's) by its id, or one the glue pumps into
@@ -47,7 +47,6 @@ use std::time::{Duration, Instant};
 
 use authz::AccessLevel;
 use bytes::Bytes;
-use openworkers_runtime_v8::runtime::stream_manager::{StreamChunk, StreamId, StreamManager};
 use tokio::sync::{mpsc, oneshot};
 
 use super::Guard as CallGuard;
@@ -59,6 +58,8 @@ use super::{
     APPLICATION_DISABLED, Activity, Busy, Decision, Dispatched, Failed, On, OperationLogFailed,
     OperationsBusy, PlatformGateway, Refusal, Said, Target, malformed,
 };
+use crate::body_streams::{BodyStreams, StreamId};
+use crate::boundary::BodyMessage;
 use crate::calendar::Seconds;
 use crate::log;
 use crate::oplog::{Ending, Entry, Operation, OperationLog, Outcome};
@@ -126,7 +127,7 @@ impl Op {
 
     /// Whether the operation opens a body: a place among those open at
     /// once is waited for, and `unavailable` when none is.
-    fn opens_a_body(self) -> bool {
+    pub(super) fn opens_a_body(self) -> bool {
         matches!(self, Self::Get | Self::Put)
     }
 }
@@ -176,6 +177,7 @@ impl PlatformGateway {
         activity: Activity,
         args: Args,
         held: Option<CallGuard>,
+        place: Option<Guard>,
     ) -> Decision {
         let read = match read_storage(op.shape(), args, &self.storage.cursors) {
             Ok(read) => read,
@@ -193,10 +195,8 @@ impl PlatformGateway {
         {
             let streams = in_flight.streams.get();
             let known = match body {
-                PutBody::Native(id) => streams.is_some_and(|streams| streams.is_host_fed(*id)),
-                PutBody::Pumped { id, .. } => {
-                    streams.is_some_and(|streams| streams.is_guest_stream(*id))
-                }
+                PutBody::Native(id) => streams.is_some_and(|streams| streams.is_program_fed(*id)),
+                PutBody::Pumped { id, .. } => streams.is_some_and(|streams| streams.is_guest(*id)),
                 PutBody::Empty | PutBody::Text(_) | PutBody::Busy => true,
             };
             if !known {
@@ -218,10 +218,14 @@ impl PlatformGateway {
         // inside the code's call, so that the operations of one request
         // reach the registry in their own order; one that finds none free
         // waits in its task (up to [`WAIT`], ended by the request's end).
+        // The place may have been taken when the call's head was admitted
+        // ([`Gateway::body_place`]): a call refused here gives it back.
         let pre_taken = match (refusal.is_none(), op.opens_a_body()) {
-            (true, true) => in_flight
-                .bodies
-                .try_guard(&self.storage.open, &in_flight.application),
+            (true, true) => place.or_else(|| {
+                in_flight
+                    .bodies
+                    .try_guard(&self.storage.open, &in_flight.application)
+            }),
             _ => None,
         };
         // A stream the glue named is the put's from here on, inside the
@@ -230,15 +234,14 @@ impl PlatformGateway {
         // touches nothing: the stream is dropped, and with it the code's
         // body — the glue had it locked or taken, so the code cannot read
         // it either way).
-        let mut taken: Option<mpsc::Receiver<StreamChunk>> = None;
+        let mut taken: Option<mpsc::Receiver<BodyMessage>> = None;
         if refusal.is_none()
             && let Asked::Put { body, .. } = &read.asked
         {
             let streams = in_flight.streams.get();
             match body {
                 PutBody::Empty | PutBody::Text(_) | PutBody::Busy => {}
-                PutBody::Native(id) => match streams.and_then(|streams| streams.take_receiver(*id))
-                {
+                PutBody::Native(id) => match streams.and_then(|streams| streams.take(*id)) {
                     Some(chunks) => taken = Some(chunks),
                     // Another put of this request took it first.
                     None => {
@@ -247,16 +250,14 @@ impl PlatformGateway {
                         );
                     }
                 },
-                PutBody::Pumped { id, .. } => {
-                    match streams.and_then(|streams| streams.take_receiver(*id)) {
-                        Some(chunks) => taken = Some(chunks),
-                        None => {
-                            return malformed(
-                                "`body` is a ReadableStream that was already given to another put of this request",
-                            );
-                        }
+                PutBody::Pumped { id, .. } => match streams.and_then(|streams| streams.take(*id)) {
+                    Some(chunks) => taken = Some(chunks),
+                    None => {
+                        return malformed(
+                            "`body` is a ReadableStream that was already given to another put of this request",
+                        );
                     }
-                }
+                },
             }
         }
         let work = StorageWork {
@@ -295,7 +296,7 @@ pub(super) struct StorageWork {
     /// Taken by [`StorageWork::run`].
     asked: Option<Asked>,
     /// A put's body as a stream: the receiver taken in the code's call.
-    taken: Option<mpsc::Receiver<StreamChunk>>,
+    taken: Option<mpsc::Receiver<BodyMessage>>,
     /// The place among the bodies open at once, taken at the decision
     /// when one was free then.
     pre_taken: Option<Guard>,
@@ -677,7 +678,8 @@ impl StorageWork {
                 match self.answer_of_open_body(metadata, reader, guard).await {
                     Some(answer) => answer,
                     // No context to feed a stream through, which cannot
-                    // happen while a request is in flight.
+                    // happen while a request is in flight, or the request
+                    // has the most streams open (`body_streams::MAX_OPEN`).
                     None => Failed::unavailable().into(),
                 }
             }
@@ -715,8 +717,8 @@ impl StorageWork {
         guard: Arc<Guard>,
     ) -> Option<Said> {
         let streams = self.in_flight.streams.get()?;
-        let id = streams.create_stream("storage get".to_owned())?;
-        streams.mark_host_fed(id);
+        let id = streams.create()?;
+        streams.mark_program_fed(id);
         let pump = body_pump(
             reader,
             Arc::clone(streams),
@@ -939,17 +941,17 @@ pub(super) struct Answered {
 }
 
 /// Feeds a get's opened file into the stream the code reads: a chunk a
-/// read job on the file threads, the channel bounded by the runtime, so
+/// read job on the file threads, the stream bounded (`body_streams::QUEUE`), so
 /// the file is read only as fast as the code (or the response sending it)
 /// takes its bytes. Owned by the request's registry of open bodies (or,
 /// for a body given back unread, by the response that sends it, once the
 /// runner takes it over); the place the body holds among those open at
 /// once is given back with this task's end, and so is its entry in the
-/// registry and the runtime's own record of the stream — a body that has
+/// registry and the request's record of the stream (`BodyStreams`) — a body that has
 /// ended leaves nothing for its id.
 fn body_pump(
     reader: std::sync::Arc<dyn crate::storage::Reader>,
-    streams: Arc<StreamManager>,
+    streams: Arc<BodyStreams>,
     id: StreamId,
     guard: Arc<Guard>,
     bodies: Arc<crate::storage::bodies::Bodies>,
@@ -959,7 +961,7 @@ fn body_pump(
             let chunk = match reader.read().await {
                 // The file's exact end.
                 Ok(Read::End) => {
-                    drop(streams.write_chunk(id, StreamChunk::Done).await);
+                    drop(streams.write(id, BodyMessage::End).await);
                     break;
                 }
                 Ok(Read::Chunk(bytes)) => bytes,
@@ -968,7 +970,7 @@ fn body_pump(
                 Ok(Read::Failed) | Err(_) => {
                     drop(
                         streams
-                            .write_chunk(id, StreamChunk::Error(BODY_FAILED.to_owned()))
+                            .write(id, BodyMessage::Failure(BODY_FAILED.to_owned()))
                             .await,
                     );
                     break;
@@ -977,11 +979,7 @@ fn body_pump(
             // Waits for room when the channel is full (its owner ends it
             // when the request does, or the response when its sending
             // does; no timeout of its own is needed or wanted).
-            if streams
-                .write_chunk(id, StreamChunk::Data(chunk))
-                .await
-                .is_err()
-            {
+            if streams.write(id, BodyMessage::Chunk(chunk)).await.is_err() {
                 // The stream was closed: cancelled, or the request over.
                 break;
             }
@@ -993,14 +991,14 @@ fn body_pump(
         // ends either way. A body being sent empties as the client (or
         // the response sending it) takes it, so its place ends with the
         // sending (blackbox/CONTRACT.md, "Storage: Bounds").
-        if let Some(sender) = streams.sender(id) {
+        if let Some(sender) = streams.feed(id) {
             drop(sender.reserve_many(sender.max_capacity()).await);
         }
         // The source is finished. Unless the engine took it for a possible
         // handoff to another Gateway call, the stream state is now removed;
         // any engine handoff is bounded by the request's call limit and is
         // cleared at request end.
-        streams.finish_host_fed_source(id);
+        streams.source_finished(id);
         bodies.release(id);
         // The place the body holds is given back with this task's end.
         drop(guard);

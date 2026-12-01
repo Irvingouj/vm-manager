@@ -26,14 +26,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use blackbox::engine_process::{
-    self as engine, RETRY_PATIENCE, alive, ended_of, engine_of, engines, get_honouring_retry_after,
-    processes_started, signal_engine, wait_for_ended,
+    self as engine, Engines, RETRY_PATIENCE, alive, ended_of, engine_of, engines,
+    get_honouring_retry_after, note_engines, processes_started, signal_engine, wait_for_ended,
 };
 use blackbox::http::Response;
 use blackbox::logs::wait_for_entry;
 use blackbox::memory_cap::locked;
+use blackbox::natives::gone_within;
 use blackbox::people::installer;
-use blackbox::{User, Vm, VmOptions};
+use blackbox::{User, Vm, VmOptions, wait};
 use serde_json::Value;
 
 const APP: &str = "engine";
@@ -237,6 +238,15 @@ fn fall(how: Fall) {
             "signal in {record}"
         );
     }
+    // Red now: passes (no such record is written today); pins "A process that
+    // ended by itself or was ended from outside has no such record", for the
+    // signals and the out-of-memory ends alike (this helper is theirs).
+    assert!(
+        engine::faults_of_process(&vm, u64::from(warm.hostile)).is_empty(),
+        "expected no `{}` record for a process that was ended from outside or ended itself, got {:?}",
+        engine::FAULT,
+        engine::faults_of_process(&vm, u64::from(warm.hostile))
+    );
     let said = record["said"].as_str().unwrap_or_default();
     assert!(
         said.len() <= 4096,
@@ -327,6 +337,19 @@ fn a_segmentation_fault_sent_from_outside_ends_the_applications_requests_in_flig
 #[test]
 fn a_kill_sent_from_outside_ends_the_applications_requests_in_flight_and_nobodys_else() {
     fall(Fall::Signal("KILL", 9));
+}
+
+/// Red now: as above.
+///
+/// `SIGABRT` is a signal from outside like the others: the end is a `fault`
+/// with `signal` 6, never `memory`, and the requests in flight in the process
+/// are answered the fixed `500` saying "a fault". (What the process may have
+/// written to standard error as it died decides nothing: "`memory` or `fault`
+/// is what happened, not what was written".)
+#[test]
+fn an_abort_sent_from_outside_is_a_fault_and_not_memory_and_ends_the_applications_requests_in_flight()
+ {
+    fall(Fall::Signal("ABRT", 6));
 }
 
 // ---- A request ended at a limit, and a stack overflow, are as before ----
@@ -439,4 +462,218 @@ fn a_heap_filled_in_small_pieces_ends_that_request_only() {
 #[test]
 fn recursion_without_end_ends_that_request_only() {
     ends_that_request_only("/stack", Duration::from_secs(60));
+}
+
+// ---- A process that no longer answers ------------------------------------
+
+/// Ends by pid the engine processes it noted (each only while it is still
+/// the process noted), whatever the test did: a stopped process is ended by
+/// nobody else if the program does not hold.
+struct EndOnDrop(Engines);
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+/// Red now: no engine process, so the wait for the `application-process-started`
+/// records at the start (`warm`) fails before anything is stopped.
+///
+/// Worst case while red but with a process that is not held: an engine process
+/// stopped with `SIGSTOP` that nobody ends. The test holds a guard that sends
+/// `SIGKILL` to the engine processes it noted (by pid, each only while it is
+/// still the process noted) on every way out, a failure included; it also ends
+/// the stopped one itself after 16 seconds, so that the request in flight in it
+/// does not hold the test for its own limit.
+///
+/// An engine process is stopped with `SIGSTOP` while a request that waits 25
+/// seconds on a timer is in flight in it (so that the request's own limit of
+/// 30 seconds ends nothing here): it is ended as a `fault` between 7 and 16
+/// seconds after the stop (no sign of life for 10 seconds, signs every 2: the
+/// bound below is 10 seconds and its room; 7 is the 8 a late stop leaves
+/// less a second), the request in flight is answered the fixed `500` then and
+/// not at its 25 seconds, a request to another Application sent meanwhile is
+/// answered `200` within its usual time, and the next request to the stopped
+/// Application, after any wait, is served by a new process.
+#[test]
+fn an_engine_process_that_stops_answering_is_ended_as_a_fault_after_10_seconds() {
+    let _lock = locked();
+    let vm = start();
+    let warm = warm(&vm);
+    let guard = EndOnDrop(note_engines(vm.pid()));
+
+    let (stuck, beside, stopped_at, ended_at) = std::thread::scope(|scope| {
+        let stuck = scope.spawn(|| {
+            timed(
+                &vm,
+                APP,
+                "/wait?ms=25000",
+                &user(1),
+                Duration::from_secs(40),
+            )
+        });
+        let_them_begin();
+
+        let stopped_at = Instant::now();
+        signal_engine(&vm, warm.hostile, "STOP");
+
+        // A second after the stop, another Application is asked.
+        std::thread::sleep(Duration::from_secs(1));
+        let asked_at = Instant::now();
+        let beside = timed(&vm, OTHER, "/slow?ms=0", &user(2), Duration::from_secs(20));
+        let beside_took = beside.1.saturating_duration_since(asked_at);
+
+        // The end of the process, looked for every 50 ms for 16 seconds.
+        let ended_at = wait::within(
+            wait::left(stopped_at + Duration::from_secs(16)),
+            Duration::from_millis(50),
+            || {
+                if ended_of(&vm, APP).is_empty() {
+                    Err(())
+                } else {
+                    Ok(Instant::now())
+                }
+            },
+        )
+        .ok();
+        if ended_at.is_none() {
+            // Not ended in time: end it, so that the request in flight is
+            // answered and the test can say what it found.
+            guard.0.end();
+        }
+        (
+            stuck.join().expect("a request thread"),
+            (beside.0, beside_took),
+            stopped_at,
+            ended_at,
+        )
+    });
+
+    let ended_at = ended_at.unwrap_or_else(|| {
+        panic!(
+            "expected the program to end an engine process that gave no sign of life within 16 seconds of the stop (the contract says 10), there was no `{}` record",
+            engine::ENDED
+        )
+    });
+    let after_stop = ended_at.saturating_duration_since(stopped_at);
+    assert!(
+        after_stop >= Duration::from_secs(7),
+        "expected a process stopped just now not to be ended before it had been silent for most of 10 seconds, it was ended {after_stop:?} after the stop"
+    );
+
+    let ended = ended_of(&vm, APP);
+    assert_eq!(
+        ended.len(),
+        1,
+        "expected one `{}`, got {ended:?}",
+        engine::ENDED
+    );
+    let record = &ended[0];
+    assert_eq!(
+        record["process"].as_u64(),
+        Some(u64::from(warm.hostile)),
+        "process in {record}"
+    );
+    assert_eq!(record["reason"], "fault", "reason in {record}");
+    assert_eq!(
+        record["requests"].as_u64(),
+        Some(1),
+        "expected the one request in flight to be counted, in {record}"
+    );
+    // Red now: the `engine-fault` record does not exist yet, so none is found.
+    let faults = engine::faults_of_process(&vm, u64::from(warm.hostile));
+    assert_eq!(
+        faults.len(),
+        1,
+        "expected one `{}` record for the process that stopped answering, got {faults:?}",
+        engine::FAULT
+    );
+    let (fault, before_end) = &faults[0];
+    assert_eq!(fault["error"], "silent", "error in {fault}");
+    assert_eq!(fault["application"], APP, "application in {fault}");
+    assert!(
+        fault["detail"].is_string(),
+        "expected `detail` to be a string in {fault}"
+    );
+    assert!(
+        before_end,
+        "expected the `{}` record to stand before the `{}` record of the process in the log",
+        engine::FAULT,
+        engine::ENDED
+    );
+
+    // The request in flight in it: the fixed `500`, answered when the process
+    // was ended and not at its own 25 seconds.
+    let (answered, answered_at) = stuck;
+    let response = answered.unwrap_or_else(|e| {
+        panic!("expected the request in flight in the stopped process to be answered, got no answer: {e}")
+    });
+    assert_eq!(
+        response.status,
+        500,
+        "expected the fixed `500` for the request in flight in the process that stopped answering, got\n{}",
+        response.describe()
+    );
+    let took = answered_at.saturating_duration_since(stopped_at);
+    assert!(
+        took <= Duration::from_secs(18),
+        "expected the request to be answered when the process was ended (within 16 seconds of the stop), not at its own 25 seconds, it was answered {took:?} after the stop"
+    );
+    let records = vm.records_of(&response);
+    assert!(
+        records
+            .uncaught()
+            .iter()
+            .any(|r| r["error"].to_string().contains(A_FAULT)),
+        "expected the program's log to hold an `uncaught` record saying {A_FAULT:?} for the request, got {:?}",
+        records.all
+    );
+
+    // Another Application, asked during those seconds, noticed nothing.
+    let (beside, beside_took) = beside;
+    let beside = beside.unwrap_or_else(|e| {
+        panic!("expected the other Application's request to be answered, got no answer: {e}")
+    });
+    assert_eq!(
+        beside.status,
+        200,
+        "expected the other Application's request during the silence to be answered `200`, got\n{}",
+        beside.describe()
+    );
+    assert!(
+        beside_took <= Duration::from_secs(5),
+        "expected the other Application's request to be answered within its usual time, it took {beside_took:?}"
+    );
+
+    // The process is gone, and the next request is served by another.
+    assert!(
+        gone_within(warm.hostile, Duration::from_secs(5)),
+        "expected the stopped process {} to be gone",
+        warm.hostile
+    );
+    let (next, _) = get_honouring_retry_after(&vm, APP, "/plain", &user(3), RETRY_PATIENCE)
+        .unwrap_or_else(|e| panic!("expected the next request to {APP:?} to be answered: {e}"));
+    assert_eq!(
+        next.status,
+        200,
+        "expected the next request to {APP:?} to be answered normally, got\n{}",
+        next.describe()
+    );
+    let started = processes_started(&vm, APP);
+    assert_eq!(
+        started.len(),
+        2,
+        "expected one process started after the first, got {started:?}"
+    );
+    assert_ne!(
+        started[1],
+        u64::from(warm.hostile),
+        "expected the next request to be served by a new process"
+    );
+    assert_eq!(
+        vm.pid(),
+        warm.program,
+        "expected the program to be the same process"
+    );
 }

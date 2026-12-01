@@ -455,7 +455,23 @@ impl Reply {
 
 type Script = dyn Fn(&Seen) -> Reply + Send + Sync;
 
+/// When the origin answers a request.
+#[derive(Clone, Copy, Debug)]
+enum Answering {
+    /// As the script says, once the request's body has been read.
+    AfterBody,
+    /// Status and headers at once, when the head arrives, before a byte of
+    /// the body is read; then the body is read to its end; then the answer's
+    /// body, `<bytes read> <sha256 of them>`, and its end
+    /// ([`Origin::answers_at_the_head`]).
+    AtTheHead,
+}
+
 struct Shared {
+    answering: Mutex<Answering>,
+    /// How long the origin waits after each piece of 64 KiB of a request's
+    /// body it reads ([`Origin::reads_slowly`]); none: it reads as it comes.
+    body_pace: Mutex<Option<Duration>>,
     wire: Wire,
     script: Mutex<Arc<Script>>,
     seen: Mutex<Vec<Seen>>,
@@ -509,6 +525,8 @@ impl Origin {
 
     fn on(port: u16, listeners: Vec<TcpListener>, wire: Wire) -> Self {
         let shared = Arc::new(Shared {
+            answering: Mutex::new(Answering::AfterBody),
+            body_pace: Mutex::new(None),
             wire,
             script: Mutex::new(Arc::new(|_: &Seen| Reply::ok(b"ok"))),
             seen: Mutex::new(Vec::new()),
@@ -546,6 +564,22 @@ impl Origin {
     /// Answers as `script` says from now on.
     pub fn script(&self, script: impl Fn(&Seen) -> Reply + Send + Sync + 'static) {
         *locked(&self.shared.script) = Arc::new(script);
+    }
+
+    /// From now on answers each request's status and headers (`200`, a
+    /// chunked body) at once, when its head arrives, before reading a byte
+    /// of the request's body; then reads the body to its end; then writes
+    /// the answer's body, `<bytes read> <sha256 of them in lower-case hex>`,
+    /// and ends it. The script is not used while this holds.
+    pub fn answers_at_the_head(&self) {
+        *locked(&self.shared.answering) = Answering::AtTheHead;
+    }
+
+    /// From now on reads each request's body slowly: 64 KiB, then a wait of
+    /// `pace`, until its end (or until the other end goes away, which ends
+    /// the request as cut).
+    pub fn reads_slowly(&self, pace: Duration) {
+        *locked(&self.shared.body_pace) = Some(pace);
     }
 
     /// Answers every request with this reply.
@@ -823,6 +857,7 @@ impl Conn<'_> {
     /// Takes `n` body bytes into the sink.
     fn take_body(&mut self, mut n: u64, sink: &mut BodySink) -> Result<(), End> {
         let mut last = Instant::now();
+        let pace = *locked(&self.shared.body_pace);
         while n > 0 {
             if self.buf.is_empty() {
                 if self.fill()? > 0 {
@@ -832,10 +867,17 @@ impl Conn<'_> {
                 }
                 continue;
             }
-            let now = usize::try_from(n).unwrap_or(usize::MAX).min(self.buf.len());
+            let mut now = usize::try_from(n).unwrap_or(usize::MAX).min(self.buf.len());
+            if pace.is_some() {
+                now = now.min(CHUNK);
+            }
             let bytes: Vec<u8> = self.buf.drain(..now).collect();
             sink.take(&bytes);
             n -= u64::try_from(now).unwrap_or(0);
+            if let Some(pace) = pace {
+                self.wait(pace, true)?;
+                last = Instant::now();
+            }
         }
         Ok(())
     }
@@ -1018,6 +1060,12 @@ fn serve_request(
         len: 0,
         head: Vec::new(),
     };
+    let answering = *locked(&conn.shared.answering);
+    if let Answering::AtTheHead = answering {
+        conn.send(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\n\r\n",
+        )?;
+    }
     let mut complete = true;
     if chunked {
         loop {
@@ -1093,6 +1141,14 @@ fn serve_request(
         complete,
         sni,
     );
+    if let Answering::AtTheHead = answering {
+        let text = format!("{} {}", seen.body_len, seen.body_sha256);
+        let mut wire = format!("{:x}\r\n", text.len()).into_bytes();
+        wire.extend_from_slice(text.as_bytes());
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        conn.send(&wire)?;
+        return Ok(true);
+    }
     let script = Arc::clone(&locked(&conn.shared.script));
     let reply = script(&seen);
     answer(conn, &reply, method)
@@ -1327,6 +1383,15 @@ impl Setup {
             more,
         )
     }
+}
+
+/// The program with [`APP`], every loopback address open to calls
+/// ([`OPEN_LOOPBACK`]), watched past `cap_mib` MiB: what the hostile files
+/// start, one program at a time.
+pub fn open_loopback_capped(cap_mib: u64) -> Outbound {
+    let mut setup = Setup::new(&OPEN_LOOPBACK);
+    setup.options = setup.options.clone().memory_cap_mib(cap_mib);
+    setup.start(&[])
 }
 
 /// The program under test with the fixture Application [`APP`], the test

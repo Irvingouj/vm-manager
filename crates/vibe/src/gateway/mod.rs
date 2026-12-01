@@ -91,7 +91,7 @@ mod wire;
 #[cfg(test)]
 mod wire_samples;
 
-pub(crate) use calls::{Guard, Took};
+pub use calls::{Guard, Took};
 pub use calls::{ProgramCalls, RequestCalls, WORD_BYTES, WORD_CALLS, WORD_PROGRAM};
 pub use fetch::FetchDecision;
 pub use transaction::{CAP, PER_REQUEST, Transactions};
@@ -403,6 +403,31 @@ pub struct Decision {
     /// The reason, when refused, for the `host-call` record.
     pub refused: Option<&'static str>,
     pub answer: Answer,
+    /// Whether the answer needed no work: said by the kind of the decision,
+    /// never by how far the work has got when somebody looks.
+    pub ready: Ready,
+}
+
+/// Whether a decision's answer needs work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ready {
+    /// Answered as the call was made, with no work done and no entry
+    /// written (`malformed`, a bound, a refusal of a request that has
+    /// ended): a body of the code's own the call named was never asked for.
+    /// Also a refusal known before anything could be taken whose entry is
+    /// written all the same ([`Decision::handing_back`]).
+    AtOnce,
+    /// The answer takes work (an operation run, a refusal logged): a body
+    /// the call named is the call's, taken or not.
+    Later,
+}
+
+/// What taking a call's place at its size came to.
+pub enum Admit {
+    /// The place, held until the guard drops.
+    Taken(Guard),
+    /// The place was not to be had: the call is answered as this says.
+    Refused(Decision),
 }
 
 impl Decision {
@@ -411,35 +436,39 @@ impl Decision {
         Self {
             refused,
             answer: Box::pin(std::future::ready(said.into_boundary())),
+            ready: Ready::AtOnce,
         }
     }
 
-    /// Answered when `answer` is, and never inside the code's call.
+    /// Answered when `answer` is.
     ///
-    /// The runtime polls a call's answer once while the code's call is still
-    /// running, and settles the call there when the answer is ready
-    /// (`setup_invoke` in the vendored runtime's `bindings/fetch.rs`);
-    /// otherwise it settles it after the code's turn. An answer that waits
-    /// on a task (an Operation log entry written, a transaction's turn) was
-    /// ready at that poll or not as the task's thread happened to run, and
-    /// what the code saw in its own turn depended on it: a stream of its own
-    /// given to a refused `fetch` or put was drained by the glue's pump and
-    /// stayed locked, or was cancelled first and came back unlocked
-    /// (`outbound_streams.rs`, "What a refused call does to the body it was
-    /// given", failed under load). So such an answer is never settled at its
-    /// first poll ([`SettledLater`]), and it is settled after the code's turn
-    /// every time; its work still starts at that first poll, inside the
-    /// call, as it always did. An answer known at once is
-    /// [`Decision::answered`].
+    /// When the code's call is settled is not decided here: the program
+    /// polls this answer in its own task (`engine_processes::handle_invoke`)
+    /// and sends it across the boundary; the engine process settles the
+    /// call, after the code's turn every time (`SettledLater` in
+    /// `crates/engine/src/host.rs`). What the call did with a body of the
+    /// code's own is said with the answer ([`Ready`], `boundary::BodyFate`),
+    /// never inferred from when it came.
     fn pending(
         refused: Option<&'static str>,
         answer: impl Future<Output = Said> + Send + 'static,
     ) -> Self {
         Self {
             refused,
-            answer: Box::pin(SettledLater::First(Box::pin(async move {
-                answer.await.into_boundary()
-            }))),
+            answer: Box::pin(async move { answer.await.into_boundary() }),
+            ready: Ready::Later,
+        }
+    }
+
+    /// The same answer, a body of the code's own the call named handed back
+    /// though the answer takes work: `not-https` at the call is known before
+    /// anything could be taken, and its stream is cancelled and not locked,
+    /// its entry written or not (blackbox/CONTRACT.md, "A stream given to a
+    /// call that is refused is the call's all the same").
+    fn handing_back(self) -> Self {
+        Self {
+            ready: Ready::AtOnce,
+            ..self
         }
     }
 
@@ -452,52 +481,6 @@ impl Decision {
     }
 }
 
-/// An answer whose first poll drives its work and never settles it.
-///
-/// The first poll runs the work as far as it goes at once (admission, the
-/// task spawned, what ends it registered): a call the code does not await,
-/// whose request ends before the runtime polls it again, has started all the
-/// same and writes its own entry. What that poll finds ready is held, and
-/// the answer wakes itself, so it is given at the next poll, after the
-/// code's turn.
-enum SettledLater {
-    /// Not polled yet.
-    First(Answer),
-    /// Polled, not ready yet.
-    Running(Answer),
-    /// Ready at the first poll, given at the next (`None` once given).
-    Held(Option<Open>),
-}
-
-impl Future for SettledLater {
-    type Output = Open;
-
-    fn poll(
-        mut self: Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Open> {
-        use std::task::Poll;
-        let this = &mut *self;
-        match this {
-            Self::First(_) => {
-                let Self::First(mut work) = std::mem::replace(this, Self::Held(None)) else {
-                    return Poll::Pending;
-                };
-                match work.as_mut().poll(context) {
-                    Poll::Ready(open) => {
-                        *this = Self::Held(Some(open));
-                        context.waker().wake_by_ref();
-                    }
-                    Poll::Pending => *this = Self::Running(work),
-                }
-                Poll::Pending
-            }
-            Self::Running(work) => work.as_mut().poll(context),
-            Self::Held(open) => open.take().map_or(Poll::Pending, Poll::Ready),
-        }
-    }
-}
-
 /// Whether the request an operation was made in is still in flight: an
 /// operation made after it ended is answered `no-request`, its entry written
 /// with no request and no User. The engine says it with each call, so it is
@@ -506,30 +489,41 @@ pub use crate::boundary::Activity;
 
 /// Decides and runs the operations Application code asks for.
 pub trait Gateway: Send + Sync {
+    /// Takes a call's place in the Application's share and the program's
+    /// bound on calls not yet answered, at the call's `size`, before its
+    /// arguments are sent (blackbox/CONTRACT.md, "A host call's arguments
+    /// are bounded"; ADR 0024, "Where a call's bounds are decided"). The
+    /// place is given back when the [`Guard`] drops.
+    fn admit(&self, in_flight: &Arc<InFlight>, size: u64) -> Admit;
+
+    /// The place among the bodies a request has open that `operation` will
+    /// hold, taken now, when the call's head has been admitted and before
+    /// anything of it is sent: a put holds its place from the moment it is
+    /// made ("Storage: Bounds"), and the operations of one request take
+    /// their places in the order they were made, not in the order their
+    /// arguments come. `None` when the operation opens no body, or no place
+    /// is free now (the operation then waits for one, as it does).
+    fn body_place(
+        &self,
+        _in_flight: &Arc<InFlight>,
+        _operation: &str,
+    ) -> Option<crate::storage::Guard> {
+        None
+    }
+
     /// One operation, for the request that `in_flight` is; `activity` says
-    /// whether it is still in flight, and `size` is the call's
-    /// arguments' bytes as the native measured them
-    /// (vendor/VENDORED.md, patch 17) — 0 for arguments not given. Must
-    /// decide without waiting, and first against the request's and the
-    /// program's bounds on calls not yet answered
-    /// (blackbox/CONTRACT.md, "A host call's arguments are bounded").
+    /// whether it is still in flight. Must decide without waiting. `held`
+    /// is the call's place from [`Gateway::admit`], and `place` the body's
+    /// from [`Gateway::body_place`].
     fn operate(
         &self,
         in_flight: &Arc<InFlight>,
         activity: Activity,
         operation: &str,
         args: Open,
-        size: u64,
+        held: Guard,
+        place: Option<crate::storage::Guard>,
     ) -> Decision;
-
-    /// The program's count of host calls not yet answered, when this
-    /// gateway keeps one: asked once per request by the engine, to be
-    /// asked before a call's arguments are copied or parsed
-    /// (vendor/VENDORED.md, patch 17). `None` when the gateway holds
-    /// nothing, and then no call is refused before it is read.
-    fn held_calls(&self) -> Option<Arc<ProgramCalls>> {
-        None
-    }
 
     /// A `fetch` of Application code (blackbox/CONTRACT.md, "Outbound
     /// calls"), decided now and run in a task. A gateway with no outbound
@@ -1189,37 +1183,56 @@ impl PlatformGateway {
 }
 
 impl Gateway for PlatformGateway {
+    fn admit(&self, in_flight: &Arc<InFlight>, size: u64) -> Admit {
+        // The engine decided this request's limits before it copied or
+        // parsed the arguments (vendor/VENDORED.md, patch 17). Here the
+        // Gateway decides the Application's share and the program's held
+        // bytes, before the arguments are sent.
+        match in_flight
+            .calls
+            .take(&self.held, &in_flight.application, size)
+        {
+            // The guard travels with the call's arguments: into the work
+            // that runs the operation, and so into the future that waits
+            // for a permit and the task that runs it, which outlives a
+            // request that ended. A call answered at once drops it.
+            Took::Taken(guard) => Admit::Taken(guard),
+            // The Application's share is answered as the program's bound
+            // is; the share wrote its own `share-full` record when it
+            // refused.
+            Took::Share | Took::Program => Admit::Refused(call_unavailable()),
+        }
+    }
+
+    fn body_place(
+        &self,
+        in_flight: &Arc<InFlight>,
+        operation: &str,
+    ) -> Option<crate::storage::Guard> {
+        let op = HostCall::of(operation).and_then(storage::Op::of_call)?;
+        op.opens_a_body()
+            .then(|| {
+                in_flight
+                    .bodies
+                    .try_guard(&self.storage.open, &in_flight.application)
+            })
+            .flatten()
+    }
+
     fn operate(
         &self,
         in_flight: &Arc<InFlight>,
         activity: Activity,
         operation: &str,
         args: Open,
-        size: u64,
+        held: Guard,
+        place: Option<crate::storage::Guard>,
     ) -> Decision {
-        // The engine has already decided this request's limits before it
-        // copied or parsed the arguments (vendor/VENDORED.md, patch 17).
-        // Here the Gateway decides the Application's share and the
-        // program's held bytes, before anything else about the operation.
-        let held = match in_flight
-            .calls
-            .take(&self.held, &in_flight.application, size)
-        {
-            // The guard travels with the call's arguments: into the work
-            // below, and so into the future that waits for a permit and
-            // the task that runs the operation, which outlives a request
-            // that ended. A call answered at once drops it here, holding
-            // nothing after it returns.
-            Took::Taken(guard) => Some(guard),
-            // The Application's share is answered as the program's bound
-            // is; the share wrote its own `share-full` record when it
-            // refused.
-            Took::Share | Took::Program => return call_unavailable(),
-        };
+        let held = Some(held);
         let call = HostCall::of(operation);
         if let Some(op) = call.and_then(storage::Op::of_call) {
             // Owned: a put's body is moved on, never copied.
-            return self.storage(op, in_flight, activity, Args::of(args), held);
+            return self.storage(op, in_flight, activity, Args::of(args), held, place);
         }
         let args = &Args::of(args);
         match call {
@@ -1263,14 +1276,6 @@ impl Gateway for PlatformGateway {
             )
             | None => Decision::refused(&Refusal::unknown_operation(operation)),
         }
-    }
-
-    /// The program's count of host calls not yet answered
-    /// (blackbox/CONTRACT.md, "A host call's arguments are bounded"),
-    /// for the engine to ask before a call's arguments are copied or
-    /// parsed (vendor/VENDORED.md, patch 17).
-    fn held_calls(&self) -> Option<Arc<ProgramCalls>> {
-        Some(Arc::clone(&self.held))
     }
 
     fn fetch(&self, in_flight: &Arc<InFlight>, activity: Activity, args: &Open) -> FetchDecision {
@@ -1770,13 +1775,13 @@ impl Work {
 
 #[cfg(test)]
 mod tests {
-    //! When a call is settled does not depend on how fast the work behind
-    //! its answer ran: the runtime's one poll inside the code's call (the
-    //! vendored `setup_invoke`) finds an answer known at once ready, and an
-    //! answer that waits on work not ready, even when that work is done.
+    //! A decision's answer as the program polls it: one known at once is
+    //! ready at its first poll, and the work of one that waits starts there.
+    //! When the code's call is settled is the engine process's (`SettledLater`
+    //! in `crates/engine/src/host.rs`, with its own tests).
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::task::{Context, Wake, Waker};
+    use std::task::{Context, Waker};
 
     use super::{Decision, Refusal, Said};
 
@@ -1788,38 +1793,6 @@ mod tests {
     fn an_answer_known_at_once_is_ready_at_the_first_poll() {
         let mut context = Context::from_waker(Waker::noop());
         let mut answer = Decision::answered(Some("no-request"), refusal()).answer;
-        assert!(answer.as_mut().poll(&mut context).is_ready());
-    }
-
-    #[test]
-    fn an_answer_that_waits_is_not_ready_at_the_first_poll_though_its_work_is_done() {
-        let mut context = Context::from_waker(Waker::noop());
-        // The work behind it is already done: what a refusal's entry written
-        // before the runtime's first poll looks like.
-        let mut answer =
-            Decision::pending(Some("host-not-listed"), std::future::ready(refusal())).answer;
-        assert!(answer.as_mut().poll(&mut context).is_pending());
-        assert!(answer.as_mut().poll(&mut context).is_ready());
-    }
-
-    /// Counts the wakes it is given.
-    struct Wakes(AtomicUsize);
-
-    impl Wake for Wakes {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    #[test]
-    fn an_answer_ready_at_the_first_poll_wakes_itself_to_be_given_at_the_next() {
-        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&wakes));
-        let mut context = Context::from_waker(&waker);
-        let mut answer =
-            Decision::pending(Some("host-not-listed"), std::future::ready(refusal())).answer;
-        assert!(answer.as_mut().poll(&mut context).is_pending());
-        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
         assert!(answer.as_mut().poll(&mut context).is_ready());
     }
 
@@ -1849,5 +1822,43 @@ mod tests {
         assert!(finish.send(()).is_ok());
         assert!(answer.as_mut().poll(&mut context).is_ready());
         assert_eq!(started.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::{Decision, Failed, Ready, Refusal, Said, malformed};
+
+    /// The kind of a decision says whether its answer needed work, whatever
+    /// the work has got to when somebody looks: a call found `malformed`, or
+    /// refused with no entry (its request ended), is answered with none; an
+    /// operation, or a refusal logged by an operation's task, takes work.
+    #[test]
+    fn whether_a_decision_needs_work_is_its_kind() {
+        assert_eq!(malformed("`key` must be a string").ready, Ready::AtOnce);
+        assert_eq!(
+            Decision::refused(&Refusal::no_request()).ready,
+            Ready::AtOnce
+        );
+        let pending = Decision::pending(Some("not-declared"), async {
+            Said::from(Failed::unavailable())
+        });
+        assert_eq!(pending.ready, Ready::Later);
+        let ready_at_once =
+            Decision::pending(None, std::future::ready(Said::from(Failed::unavailable())));
+        assert_eq!(
+            ready_at_once.ready,
+            Ready::Later,
+            "a decision that took work stays one, even when its answer is already there"
+        );
+        let not_https = Decision::pending(Some("not-https"), async {
+            Said::from(Failed::unavailable())
+        })
+        .handing_back();
+        assert_eq!(
+            not_https.ready,
+            Ready::AtOnce,
+            "`not-https` at the call hands its body back, its entry written all the same"
+        );
     }
 }

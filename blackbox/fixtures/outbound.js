@@ -28,6 +28,21 @@
 //   POST /send-request-body?url=&method=&type=
 //       fetch(url, { method, body: request.body }); reports the answer's
 //       status and text.
+//   POST /pass-on-unawaited?url=&method=&ms=
+//       fetch(url, { method, body: request.body }) started and not awaited;
+//       the request answers { started: true } after `ms` (200) while the
+//       client may still be sending (blackbox/tests/body_passed_on_request_ends.rs)
+//   GET /wait?ms=          answers { waited } after `ms`
+//                          (blackbox/tests/body_connection_limit.rs)
+//   POST /read-own-body?form=buffer|reader
+//       reads the request's own body itself, `arrayBuffer()` (form buffer)
+//       or a reader's `read()` until `done` (form reader), and prints
+//       `read whole <n>` / `read rejected` or `stream done <n>` /
+//       `stream rejected`; answers { ok: true }
+//       (blackbox/tests/body_passed_on_request_ends.rs)
+//   POST /send-file-held { url, method, resource, key, holdMs }
+//       a stored file's `body` as the call's body, not awaited; the request
+//       answers { started: true } after `holdMs`
 //   POST /send-file { url, method, resource, key }
 //       a stored file's `body` as the call's body (the raw host interface).
 //   POST /send-drained { url, resource, source }
@@ -65,6 +80,11 @@
 //   GET /after-request?url=  a call made 300 ms after the request ended.
 //   GET /many?url=&n=      n calls at once, each read to its end:
 //       { results: [{ i, ok | failure | refused, ms }] } in the order made.
+//   POST /call-held { url, holdMs }
+//       one POST whose own body is a stream that gives 1 KiB and then
+//       never yields, started and not awaited; then the request is held for
+//       `holdMs` (none: it answers at once, the call under way) and answers
+//       { started: true } (blackbox/tests/process_fault_operations.rs).
 //   GET /whoami            ctx.user().
 //   GET /flood?url=&n=&pad=&settle=
 //       n calls made in a loop, none awaited, each with a header of `pad`
@@ -73,6 +93,10 @@
 //   GET /hold-then-read?url=&ms=
 //       the answer's headers, then nothing for `ms`, then the body read:
 //       { status, readFailed?, length }.
+//   GET /hold-pieces?url=&n=&ms=
+//       n calls made at once (each awaited to its headers), one piece of each
+//       answer's body read, the rest left unread; then nothing for `ms`;
+//       { held: <n answered>, pieces: [<bytes of the first piece>...] }.
 
 const enc = new TextEncoder();
 const message = (e) => String((e && e.message) || e);
@@ -443,6 +467,61 @@ globalThis.default = {
           return json({ rejected: rejection(e) });
         }
       }
+      case "/wait": {
+        await sleep(Number(q("ms") || "0"));
+        return json({ waited: Number(q("ms") || "0") });
+      }
+      case "/read-own-body": {
+        if (q("form") === "reader") {
+          try {
+            const reader = request.body.getReader();
+            let total = 0;
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              total += value.length;
+            }
+            console.log("stream done " + total);
+          } catch (e) {
+            console.log("stream rejected");
+          }
+        } else {
+          try {
+            const bytes = new Uint8Array(await request.arrayBuffer());
+            console.log("read whole " + bytes.length);
+          } catch (e) {
+            console.log("read rejected");
+          }
+        }
+        return json({ ok: true });
+      }
+      case "/pass-on-unawaited": {
+        try {
+          fetch(q("url"), { method: q("method") || "POST", body: request.body }).then(
+            () => {},
+            () => {},
+          );
+        } catch (e) {
+          return json({ threw: message(e) }, 500);
+        }
+        await sleep(Number(q("ms") || "200"));
+        return json({ started: true });
+      }
+      case "/send-file-held": {
+        const b = await request.json();
+        const got = await env.VM.invoke("storage.get", { resource: b.resource, key: b.key });
+        if (!got || !got.ok) return json({ storage: got }, 500);
+        try {
+          fetch(b.url, { method: b.method || "PUT", body: got.ok.body }).then(
+            () => {},
+            () => {},
+          );
+        } catch (e) {
+          return json({ threw: message(e) }, 500);
+        }
+        await sleep(Number(b.holdMs || 200));
+        return json({ started: true });
+      }
       case "/send-file": {
         const b = await request.json();
         const got = await env.VM.invoke("storage.get", { resource: b.resource, key: b.key });
@@ -685,6 +764,19 @@ globalThis.default = {
         }
         return json({ answer: out });
       }
+      case "/call-held": {
+        const b = await request.json();
+        try {
+          fetch(b.url, { method: "POST", body: bodyOf({ kind: "stalling" }, request) }).then(
+            () => {},
+            () => {},
+          );
+        } catch (e) {
+          return json({ threw: message(e) }, 500);
+        }
+        if (b.holdMs) await sleep(Number(b.holdMs));
+        return json({ started: true });
+      }
       case "/put-answer": {
         const b = await request.json();
         try {
@@ -796,6 +888,27 @@ globalThis.default = {
           return json({ rejected: rejection(e) });
         }
       }
+      case "/hold-pieces": {
+        const n = Number(q("n") || "1");
+        const target = q("url");
+        const readers = await Promise.all(
+          Array.from({ length: n }, async (_, i) => {
+            try {
+              const answer = await fetch(target + (target.includes("?") ? "&" : "?") + "i=" + i);
+              const reader = answer.body.getReader();
+              const first = await reader.read();
+              return { reader, length: first.done ? 0 : first.value.length };
+            } catch (e) {
+              return { threw: message(e) };
+            }
+          }),
+        );
+        await sleep(Number(q("ms") || "0"));
+        return json({
+          held: readers.filter((r) => r.reader).length,
+          pieces: readers.map((r) => (r.reader ? r.length : r.threw)),
+        });
+      }
       case "/native-hand": {
         // Steps in `?steps=<json>`; the request's own body is left unread so
         // that its native stream can be named. Values are named: a string
@@ -804,6 +917,7 @@ globalThis.default = {
         const env = {};
         const outs = {};
         const started = {};
+        const settled = {};
         const lookup = (ref) => ref.slice(1).split(".").reduce((v, k) => (v == null ? v : v[k]), env);
         const resolveDeep = (v) => {
           if (typeof v === "string" && v.startsWith("@")) return lookup(v);
@@ -848,7 +962,12 @@ globalThis.default = {
             if (step.create) env[step.create] = globalThis.__responseStreamCreate();
             else if (step.reqbody) env[step.reqbody] = request.body._nativeStreamId;
             else if (step.call) note(step.call, await call(resolveDeep(step.args)));
-            else if (step.start) started[step.start] = call(resolveDeep(step.args));
+            else if (step.start)
+              started[step.start] = call(resolveDeep(step.args)).then((v) => {
+                settled[step.start] = true;
+                return v;
+              });
+            else if (step.cancel !== undefined) globalThis.__nativeStreamCancel(resolveDeep(step.cancel));
             else if (step.await) note(step.await, await started[step.await]);
             else if (step.write !== undefined) {
               const bytes = step.text !== undefined ? enc.encode(step.text) : pattern(step.bytes || 0, 3);
@@ -860,7 +979,7 @@ globalThis.default = {
             outs["step-threw-" + Object.keys(step)[0]] = message(e);
           }
         }
-        return json({ outs });
+        return json({ outs, settled });
       }
       case "/globals":
         return json(Object.getOwnPropertyNames(globalThis).filter((n) => n.startsWith("__")));

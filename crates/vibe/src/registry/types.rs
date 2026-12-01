@@ -318,7 +318,7 @@ impl Named {
     pub fn names(&self, user: &User) -> bool {
         match self {
             Self::User(id) => id.as_str() == user.id.as_str(),
-            Self::Group(group) => user.is_in_group(group),
+            Self::Group(group) => group.includes(user),
             Self::Everyone => true,
             Self::OddUser(_) | Self::OddGroup(_) => false,
         }

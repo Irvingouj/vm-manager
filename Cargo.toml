@@ -40,6 +40,10 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 maud = { version = "0.27", default-features = false }
 # `rc`: a shared text (`ApplicationName`'s `Arc<str>`) is written as its text.
 serde = { version = "1", features = ["derive", "rc"] }
+h2 = "0.4"
+# Readiness for the engine child's inherited stdio sockets without enabling
+# Tokio's Unix process/signal driver in its runtimes (ADR 0024).
+async-io = "2"
 serde_json = "1"
 # The one writer of a query's text from the type the server reads it as
 # (crates/vibe/src/query.rs, ADR 0030): the tool writes what the API reads.
@@ -73,7 +77,7 @@ pg_query = "=18.1.0"
 postgres-protocol = "0.6"
 # How postgres-protocol hands over the fields of a message.
 fallible-iterator = "0.2"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "sync", "macros", "time", "io-util", "process", "signal"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "sync", "macros", "time", "io-util", "process", "signal", "fs"] }
 # A connection's own handle on its socket, for ending it early with a reset
 # when a body being sent is cut (crates/vibe/src/server.rs): already in the
 # tree through tokio.
@@ -185,6 +189,12 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# The black-box memory inspection walks every readable page of an engine
+# process. Optimize the harness library for tests without changing product
+# crate profiles, so the scan completes while its fixtures are in flight.
+[profile.test.package.blackbox]
+opt-level = 3
 
 [profile.release]
 strip = "debuginfo"

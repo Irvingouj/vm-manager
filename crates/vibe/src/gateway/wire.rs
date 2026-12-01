@@ -4,7 +4,7 @@
 //! `Serialize`, made by one constructor, and written once into the
 //! [`Open`] the engine's boundary takes, [`Said::into_boundary`] (the engine
 //! hands it to the vendored runtime as its `serde_json::Value` in one
-//! function, `engine/host.rs` `to_runtime`). The SDK's `wire.ts` reads these
+//! function, `vibe-engine`'s `host.rs` `to_runtime`). The SDK's `wire.ts` reads these
 //! shapes, and `wire_samples.rs` writes them to `sdk/wire-samples.json` from
 //! these types.
 //!

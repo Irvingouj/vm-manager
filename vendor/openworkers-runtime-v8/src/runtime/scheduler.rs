@@ -207,6 +207,9 @@ pub async fn run_event_loop(
     // event loop running for the next request on a reused context.
     let mut request_cancel = cancel.child_token();
 
+    // No request has begun in this context yet (see `BeginRequest`).
+    let mut first_request = true;
+
     // WebSocket state: each WS gets a command channel, the spawned task owns the receiver
     let mut ws_commands: HashMap<WebSocketId, mpsc::UnboundedSender<WebSocketCommand>> =
         HashMap::new();
@@ -629,10 +632,20 @@ pub async fn run_event_loop(
                     }
 
                     SchedulerMessage::BeginRequest(abort) => {
-                        request_cancel.cancel();
-                        request_cancel = cancel.child_token();
-                        ws_commands.clear();
-                        pairs = Some(HashSet::new());
+                        // Patched (vendor/VENDORED.md, patch 53): the first
+                        // request of a context owns the scope the context's
+                        // script was loaded in, so a call the script made
+                        // while it loaded (before any request began) is not
+                        // cancelled when that request begins. Only a later
+                        // request cancels what the earlier one left.
+                        if std::mem::replace(&mut first_request, false) {
+                            // The load scope is the first request's own.
+                        } else {
+                            request_cancel.cancel();
+                            request_cancel = cancel.child_token();
+                            ws_commands.clear();
+                            pairs = Some(HashSet::new());
+                        }
 
                         if let Some(abort) = abort {
                             let scope = request_cancel.clone();

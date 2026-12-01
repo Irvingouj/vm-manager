@@ -1,0 +1,31 @@
+[package]
+name = "vibe-protocol"
+version = "0.1.4"
+description = "What the program and an Application's engine process say to each other (ADR 0024)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# `FromSql` for the names with rules, for the program, which reads them from
+# its database. The engine has no database and does not take it.
+sql = ["dep:tokio-postgres"]
+# The conversions from a text the tests of the program write a name or a
+# User's id with (`From<&str>`): never in a build that serves.
+testing = []
+
+[dependencies]
+bytes.workspace = true
+h2.workspace = true
+hyper.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres = { workspace = true, optional = true }
+
+[lints]
+workspace = true

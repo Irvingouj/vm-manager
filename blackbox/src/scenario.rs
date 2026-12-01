@@ -850,3 +850,20 @@ pub fn assert_none_holds(texts: &[(String, String)], markers: &[(&str, String)],
         found.join("\n")
     );
 }
+
+/// Fails the test unless no round failed: `failures` holds what each failed
+/// round found wrong, in full, one entry a round; the first three are shown.
+pub fn every_round_passed(what: &str, rounds: usize, failures: &[String]) {
+    assert!(
+        failures.is_empty(),
+        "{what}: {} of {rounds} rounds failed; the first {} in full:\n\n{}",
+        failures.len(),
+        failures.len().min(3),
+        failures
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    );
+}

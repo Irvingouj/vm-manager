@@ -79,6 +79,11 @@ pub struct ExecutionContext {
 
     /// The server end of the pair the response of the event handed over.
     socket: Option<WebSocketId>,
+
+    /// No `reset` has run in this context yet: the script was loaded for the
+    /// event the first `reset` is for, and what the script started while it
+    /// loaded belongs to that event (vendor/VENDORED.md, patch 53).
+    fresh: bool,
 }
 
 /// The wall clock and CPU limits of one event, from its start to the end of
@@ -400,6 +405,7 @@ impl ExecutionContext {
             marks: ListenerMarks::default(),
             request_id: 0,
             socket: None,
+            fresh: true,
         })
     }
 
@@ -427,6 +433,7 @@ impl ExecutionContext {
             marks: ListenerMarks::default(),
             request_id: 0,
             socket: None,
+            fresh: false,
         }
     }
 
@@ -1666,17 +1673,25 @@ impl ExecutionContext {
         // 3. Clear stream manager (removes all senders/receivers/metadata)
         self.request.stream_manager.clear();
 
+        // A context's first event keeps what the script's loading started
+        // (patch 53): the callbacks it registered and the answers that came.
+        let first_event = std::mem::replace(&mut self.fresh, false);
+
         // 4. Drain stale callbacks (timers/fetch from previous request)
-        while self.request.callback_rx.try_recv().is_ok() {}
+        if !first_event {
+            while self.request.callback_rx.try_recv().is_ok() {}
+        }
 
         // 5. Reset fetch_response_tx
         *self.request.fetch_response_tx.borrow_mut() = None;
 
         // 6. Clear V8 callback storage (prevents Global handle leaks)
-        self.request.fetch_callbacks.borrow_mut().clear();
-        self.request.fetch_error_callbacks.borrow_mut().clear();
-        self.request.stream_callbacks.borrow_mut().clear();
-        self.request.ws_event_callbacks.borrow_mut().clear();
+        if !first_event {
+            self.request.fetch_callbacks.borrow_mut().clear();
+            self.request.fetch_error_callbacks.borrow_mut().clear();
+            self.request.stream_callbacks.borrow_mut().clear();
+            self.request.ws_event_callbacks.borrow_mut().clear();
+        }
         // The id counter keeps counting: an answer to the previous request that
         // lands late must find no callback, not the next request's.
 

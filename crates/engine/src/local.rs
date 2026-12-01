@@ -1,15 +1,12 @@
-//! The engine side of the request boundary.
+//! The engine side of the request boundary: [`LocalEngine`], the worker
+//! threads an engine process runs an Application's code on.
 //!
 //! Each request still gets its own isolate. Code is installed by Version and
 //! retained here; requests contain only the Version key and their request
 //! data. The engine and the program share no state because the engine will
 //! run in a process of its own (ADR 0024).
 
-mod glue;
-mod host;
-
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
@@ -26,34 +23,14 @@ use parking_lot::Mutex;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
-use crate::boundary::send_engine_event;
-use crate::boundary::{
+use crate::host::{EngineHostOps, event_deadline};
+use vibe_protocol::boundary::send_engine_event;
+use vibe_protocol::boundary::{
     self, BodyMessage, Engine as EngineInterface, EngineAnswer, EngineAnswerBody, EngineEnd,
     EngineEventReceiver, EngineEventSender, EngineFuture, EngineMessage, EngineRequest, HeaderText,
-    LoadFailed, RequestBody, SubmitError, SubmitFailure, VendorChunk, VersionCode, VersionKey,
+    LoadError, PoolLimits, RequestBody, SubmitError, SubmitFailure, VERSION_LOAD_WAIT, VendorChunk,
+    VersionCode, VersionKey,
 };
-use crate::log;
-use host::{EngineHostOps, event_deadline};
-
-/// Fixed queues and per-request runtime limits for one engine pool.
-#[derive(Clone)]
-pub struct PoolLimits {
-    pub threads: NonZeroUsize,
-    pub requests_per_thread: usize,
-    pub queue_per_thread: usize,
-}
-
-log::record_type! {
-    /// The engine could not run an Application's code: its thread's runtime
-    /// did not start (`error`), or a Version of the Application could not be
-    /// installed or run (`application`). The members not known are left out.
-    EngineFailed<'a> = "engine-failed", Error {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        application: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    }
-}
 
 /// Whether a request was told to stop: what its serving task watches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,7 +128,7 @@ impl RequestCallBounds {
 
     /// Associates the native's unique reservation token with its host call.
     /// Calls without a token have no reservation and therefore no hold.
-    fn take_hold(self: &Arc<Self>, size: u64, token: u64) -> Option<RequestCallHold> {
+    pub(crate) fn take_hold(self: &Arc<Self>, size: u64, token: u64) -> Option<RequestCallHold> {
         let mut held = self.held.lock();
         if held.reservations.get(&token) != Some(&size) {
             return None;
@@ -178,7 +155,7 @@ impl RequestCallBounds {
     }
 }
 
-struct RequestCallHold {
+pub(crate) struct RequestCallHold {
     bounds: Arc<RequestCallBounds>,
     size: u64,
 }
@@ -190,7 +167,6 @@ impl Drop for RequestCallHold {
 }
 
 const MOST_VERSIONS: usize = 64;
-const VERSION_LOAD_WAIT: Duration = Duration::from_secs(30);
 
 struct VersionEntry {
     script: Arc<str>,
@@ -409,10 +385,32 @@ pub struct LocalEngine {
     limits: PoolLimits,
 }
 
+/// How long the start of the engine waits for each thread's runtime to be
+/// made (chosen by the agent: it is made in microseconds; this is for a
+/// machine that cannot make one).
+const THREAD_START_WAIT: Duration = Duration::from_secs(5);
+
+/// Why the engine's threads could not be started.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StartError {
+    /// A thread could not be started, or its runtime could not be made.
+    #[error("{0}")]
+    Thread(#[from] std::io::Error),
+    /// A thread did not say within [`THREAD_START_WAIT`] that its runtime
+    /// was made.
+    #[error("an engine thread's runtime was not made in time")]
+    TimedOut,
+}
+
 impl LocalEngine {
-    pub fn start(limits: PoolLimits) -> std::io::Result<Self> {
+    /// Starts the threads, and answers once each has its runtime: a thread
+    /// that cannot make one is the engine's failure to start, said by the
+    /// engine process as it leaves (it is not left as a lane that drops what
+    /// it is given).
+    pub(crate) async fn start(limits: PoolLimits) -> Result<Self, StartError> {
         let mut lanes = Vec::with_capacity(limits.threads.get());
         let mut threads = Vec::with_capacity(limits.threads.get());
+        let mut started = Vec::with_capacity(limits.threads.get());
         let engine = Self {
             lanes: Mutex::new(None),
             next: AtomicUsize::new(0),
@@ -429,33 +427,49 @@ impl LocalEngine {
                 limits: engine.limits.clone(),
             });
             let (finished, done) = oneshot::channel::<()>();
+            let (ready, made) = oneshot::channel::<std::io::Result<()>>();
             let handle = std::thread::Builder::new()
                 .name(format!("vibe-engine-{index}"))
                 .spawn(move || {
                     // Dropped when this function returns or unwinds: `done`
                     // is then closed, and `stop` sees the thread's end.
                     let _finished = finished;
-                    thread_engine.run(receiver);
+                    thread_engine.run(receiver, ready);
                 })?;
             lanes.push(sender);
             threads.push(EngineThread { handle, done });
+            started.push(made);
         }
         *engine.lanes.lock() = Some(lanes);
         *engine.threads.lock() = threads;
+        let now = tokio::time::Instant::now();
+        let deadline = now.checked_add(THREAD_START_WAIT).unwrap_or(now);
+        for made in started {
+            match tokio::time::timeout_at(deadline, made).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(error))) => return Err(StartError::Thread(error)),
+                // The thread ended before it said: its runtime was not made.
+                Ok(Err(_)) | Err(_) => return Err(StartError::TimedOut),
+            }
+        }
         Ok(engine)
     }
 }
 
 impl EngineInterface for LocalEngine {
-    fn load_version<'a>(&'a self, code: VersionCode) -> EngineFuture<'a, Result<(), LoadFailed>> {
+    fn load_version<'a>(
+        &'a self,
+        code: VersionCode,
+        _deadline: tokio::time::Instant,
+    ) -> EngineFuture<'a, Result<(), LoadError>> {
         Box::pin(async move {
             let deadline = tokio::time::Instant::now()
                 .checked_add(VERSION_LOAD_WAIT)
                 .unwrap_or_else(tokio::time::Instant::now);
             let _loader = tokio::time::timeout_at(deadline, self.version_loader.acquire())
                 .await
-                .map_err(|_| LoadFailed::TableFull)?
-                .map_err(|_| LoadFailed::Stopped)?;
+                .map_err(|_| LoadError::TableFull)?
+                .map_err(|_| LoadError::Stopped)?;
             let mut changed = self.versions.lock().changed.subscribe();
             loop {
                 let room = {
@@ -470,19 +484,19 @@ impl EngineInterface for LocalEngine {
                 }
                 tokio::time::timeout_at(deadline, changed.changed())
                     .await
-                    .map_err(|_| LoadFailed::TableFull)?
-                    .map_err(|_| LoadFailed::Stopped)?;
+                    .map_err(|_| LoadError::TableFull)?
+                    .map_err(|_| LoadError::Stopped)?;
             }
 
             // Build the script outside the Version-table lock. The load
             // semaphore makes room for only one pending Version at a time.
-            let script: Arc<str> = Arc::from(glue::script(&code.code));
+            let script: Arc<str> = Arc::from(crate::glue::script(&code.code));
             let mut versions = self.versions.lock();
             if versions.touch(&code.key) == Held::Yes {
                 return Ok(());
             }
             if versions.make_room() == Room::Full {
-                return Err(LoadFailed::TableFull);
+                return Err(LoadError::TableFull);
             }
             versions.clock = versions.clock.saturating_add(1);
             let last_used = versions.clock;
@@ -607,23 +621,26 @@ struct ThreadEngine {
 }
 
 impl ThreadEngine {
-    fn run(self: Arc<Self>, mut jobs: mpsc::Receiver<Job>) {
+    fn run(
+        self: Arc<Self>,
+        mut jobs: mpsc::Receiver<Job>,
+        ready: oneshot::Sender<std::io::Result<()>>,
+    ) {
         let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
+            .enable_time()
             .build()
         {
             Ok(runtime) => runtime,
             Err(error) => {
-                log::report(&EngineFailed {
-                    application: None,
-                    error: Some(error.to_string()),
-                });
+                // The start of the engine is told, and fails with it.
+                let _told = ready.send(Err(error));
                 while let Ok(job) = jobs.try_recv() {
                     drop(job);
                 }
                 return;
             }
         };
+        let _told = ready.send(Ok(()));
         let local = tokio::task::LocalSet::new();
         local.block_on(&runtime, async move {
             // At most `requests_per_thread` requests run at once on a thread.
@@ -843,7 +860,7 @@ fn http_request(
     body: RequestBody,
     head: &boundary::RequestHead,
 ) -> Option<(HttpRequest, Option<RequestBodyBridge>)> {
-    let method: HttpMethod = head.method.parse().ok()?;
+    let method: HttpMethod = head.method.word().parse().ok()?;
     // The runtime owns its request: the headers are copied into its map (the
     // head stays borrowed by the host's handler made before).
     let headers = head
@@ -912,7 +929,7 @@ async fn fill_request_body(
             Some(BodyMessage::Chunk(bytes)) => Ok(bytes),
             Some(BodyMessage::End) => break,
             Some(BodyMessage::Failure(error)) => Err(error),
-            None => Err("the program body ended without its end".to_owned()),
+            None | Some(BodyMessage::Gone) => Err(boundary::SOURCE_GONE.to_owned()),
         };
         let terminal = piece.is_err();
         if bridge.sender.send(piece).await.is_err() || terminal {
@@ -1015,4 +1032,11 @@ async fn collect(
         headers,
         body,
     })
+}
+
+/// Whether the runtime was built with a V8 startup snapshot: what `vibe
+/// --version` says of the engine.
+#[must_use]
+pub fn has_startup_snapshot() -> bool {
+    openworkers_runtime_v8::platform::get_snapshot().is_some()
 }

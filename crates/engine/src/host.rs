@@ -3,8 +3,11 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::thread;
 use std::time::Duration;
 
@@ -21,15 +24,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
-use super::RequestCallBounds;
-use crate::boundary::{
-    self, Activity, BindingCall, BodyDescription, BodyHandoff, BodyMarkerKind, BodyMessage,
-    CallBody, CallDecision, ConsoleLevel, EngineEventSender, EngineMessage, FetchCall, HostCall,
-    PlatformCall, PrintPhase,
+use crate::local::RequestCallBounds;
+use vibe_protocol::boundary::{
+    self, Activity, BindingCall, BodyDescription, BodyFate, BodyHandoff, BodyMarkerKind,
+    BodyMessage, CallBody, CallDecision, CallHead, ConsoleLevel, EngineEventSender, EngineMessage,
+    FetchCall, HostCall, PlatformCall, PrintPhase,
 };
-use crate::open::{Open, lenient};
-use crate::task::OwnedTask;
-use crate::user::UserId;
+use vibe_protocol::open::{Open, lenient};
+use vibe_protocol::task::OwnedTask;
+use vibe_protocol::user::UserId;
 
 pub const EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -352,7 +355,14 @@ impl EngineHostOps {
         };
         let streams = Arc::clone(streams);
         let local_stream = description.local_stream;
+        // A stream of the code's own named by the call is the call's from
+        // the call on: until the program decides, a cancel of it does
+        // nothing (vendor/VENDORED.md, patch 54); taken, it is `taken`.
+        // Let go when this task ends, whatever ends it.
+        let hold = (description.marker == BodyMarkerKind::Pumped)
+            .then(|| CallHold::new(Arc::clone(&streams), local_stream));
         let task = OwnedTask::spawn(async move {
+            let _hold = hold;
             let handoff = requested.await.ok();
             let taken = matches!(handoff, Some(BodyHandoff::Taken));
             if let Some(claim) = claim {
@@ -382,9 +392,9 @@ impl EngineHostOps {
                 match source.recv().await {
                     Some(StreamChunk::Data(bytes)) => {
                         if !output.send_data(bytes).await {
-                            output
-                                .fail("the body's receiver ended before its end".to_owned())
-                                .await;
+                            // The program's side let go of the body:
+                            // nobody reads what is said now.
+                            output.gone().await;
                             break;
                         }
                     }
@@ -392,14 +402,18 @@ impl EngineHostOps {
                         output.end().await;
                         break;
                     }
+                    // The code's stream errored: the one failure of the
+                    // body, said in its words.
                     Some(StreamChunk::Error(error)) => {
                         output.fail(error).await;
                         break;
                     }
+                    // The stream's writer was dropped without an end or an
+                    // error: the runtime let go of the code's streams at the
+                    // request's end (the code cannot close a stream given
+                    // to a call: it is locked). The source is gone.
                     None => {
-                        output
-                            .fail("the body's source ended without its end".to_owned())
-                            .await;
+                        output.gone().await;
                         break;
                     }
                 }
@@ -426,6 +440,26 @@ impl EngineHostOps {
         let mut fillers = self.fillers.lock();
         fillers.retain(|task| !task.is_finished());
         fillers.push(task);
+    }
+}
+
+/// A call's hold on a stream of the code's own while the program decides
+/// (`StreamManager::hold_for_call`), let go when dropped.
+struct CallHold {
+    streams: Arc<StreamManager>,
+    stream: StreamId,
+}
+
+impl CallHold {
+    fn new(streams: Arc<StreamManager>, stream: StreamId) -> Self {
+        streams.hold_for_call(stream);
+        Self { streams, stream }
+    }
+}
+
+impl Drop for CallHold {
+    fn drop(&mut self) {
+        self.streams.release_call_hold(self.stream);
     }
 }
 
@@ -461,14 +495,20 @@ impl BodyChannelOutput {
         self.terminal = true;
         let _send = self.sender.send(BodyMessage::Failure(error)).await;
     }
+
+    async fn gone(&mut self) {
+        self.terminal = true;
+        let _send = self.sender.send(BodyMessage::Gone).await;
+    }
 }
 
 impl Drop for BodyChannelOutput {
+    /// Dropped before its end: its task was ended with the request's
+    /// handler. The source is gone; when there is no room to say so, the
+    /// channel's close says the same.
     fn drop(&mut self) {
         if !self.terminal {
-            let _send = self.sender.try_send(BodyMessage::Failure(
-                "the body's source ended without its end".to_owned(),
-            ));
+            let _send = self.sender.try_send(BodyMessage::Gone);
         }
     }
 }
@@ -642,11 +682,13 @@ async fn fill_host_fed_stream(
     let mut terminal_sent = false;
     loop {
         match source.recv().await {
-            None => {
+            // The code's read fails either way; what it is told says the
+            // source went away, not that the body failed.
+            None | Some(BodyMessage::Gone) => {
                 terminal_sent = streams
                     .write_chunk(
                         local_stream,
-                        StreamChunk::Error("the program body ended without its end".to_owned()),
+                        StreamChunk::Error(boundary::SOURCE_GONE.to_owned()),
                     )
                     .await
                     .is_ok();
@@ -693,6 +735,59 @@ async fn fill_host_fed_stream(
     if consumed_without_handoff {
         program.cancel_body(program_stream);
     }
+}
+
+/// The answer of a call the program decides: its first poll drives the call
+/// and never settles it.
+///
+/// The vendored runtime polls a call once inside the code's call
+/// (`setup_invoke`, `vendor/openworkers-runtime-v8/src/runtime/bindings/fetch.rs`)
+/// and settles there what that poll finds ready. A call the program decides
+/// is settled after the code's turn every time, whatever how fast its
+/// exchange ran: the first poll sends it (the exchange's task is spawned and
+/// its body pumps start, so a call the code does not await is made all the
+/// same), what that poll finds ready is held, and the answer wakes itself to
+/// be given at the next poll. What the engine answers itself, at once (a
+/// `begin` when the request ended, say), is not one of these and is settled
+/// inline.
+enum SettledLater<'a, T> {
+    /// Not polled yet.
+    First(OpFuture<'a, T>),
+    /// Polled, not ready yet.
+    Running(OpFuture<'a, T>),
+    /// Ready at the first poll, given at the next (`None` once given).
+    Held(Option<T>),
+}
+
+impl<T: Unpin> Future for SettledLater<'_, T> {
+    type Output = T;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<T> {
+        let this = &mut *self;
+        match this {
+            Self::First(_) => {
+                let Self::First(mut work) = std::mem::replace(this, Self::Held(None)) else {
+                    return Poll::Pending;
+                };
+                match work.as_mut().poll(context) {
+                    Poll::Ready(answer) => {
+                        *this = Self::Held(Some(answer));
+                        context.waker().wake_by_ref();
+                    }
+                    Poll::Pending => *this = Self::Running(work),
+                }
+                Poll::Pending
+            }
+            Self::Running(work) => work.as_mut().poll(context),
+            Self::Held(answer) => answer.take().map_or(Poll::Pending, Poll::Ready),
+        }
+    }
+}
+
+/// Says in an answer that the program never took the body of the call: the
+/// glue gives the code's stream back (`$returned`, taken off by the glue).
+fn mark_handed_back(answer: Open) -> Open {
+    answer.with_member("$returned", Open::TRUE)
 }
 
 /// The runtime's level of a printed line, as ours.
@@ -755,20 +850,41 @@ impl OperationsHandler for EngineHostOps {
         // the handler keeps its own request id for other calls. Keep local
         // binding and operation copies across the await to rewrite the answer.
         let call = BindingCall {
-            request: self.request.clone(),
-            remaining: self.remaining(),
-            active: activity,
-            binding: binding.to_owned(),
-            operation: name.to_owned(),
-            decision,
+            head: CallHead {
+                request: self.request.clone(),
+                remaining: self.remaining(),
+                active: activity,
+                binding: binding.to_owned(),
+                operation: name.to_owned(),
+                decision,
+            },
             args,
+            permit: None,
         };
         let binding = binding.to_owned();
         let operation = name.to_owned();
         let host = self;
         let program = Arc::clone(&self.program);
-        Box::pin(async move {
-            let answer = program.invoke(call, binding_bodies).await;
+        // The bodies the code's own streams are pumped into, by their index
+        // among the call's: what became of each is the program's to say, in
+        // its answer.
+        let pumped: Vec<usize> = binding_bodies
+            .iter()
+            .enumerate()
+            .filter(|(_, body)| matches!(body.description.marker, BodyMarkerKind::Pumped))
+            .map(|(index, _)| index)
+            .collect();
+        // Settled after the code's turn, every time, though its work starts
+        // inside the call ([`SettledLater`]).
+        Box::pin(SettledLater::First(Box::pin(async move {
+            let said = program.invoke_said(call, binding_bodies).await;
+            let handed_back = pumped
+                .iter()
+                .any(|index| said.fate(*index) == BodyFate::HandedBack);
+            let mut answer = said.answer;
+            if handed_back {
+                answer = mark_handed_back(answer);
+            }
             // The engine's request-call bound counts pending answers, not
             // Gateway work that continues feeding or writing a body. On
             // `main`, a Storage file's body pump could keep its call's place
@@ -777,7 +893,7 @@ impl OperationsHandler for EngineHostOps {
             // completion. Here the request-side call ends at its answer.
             drop(hold);
             to_runtime(host.rewrite_stream_answer(&binding, &operation, answer))
-        })
+        })))
     }
 
     fn handle_fetch(&self, _request: HttpRequest) -> OpFuture<'_, Result<HttpResponse, String>> {
@@ -831,7 +947,7 @@ fn remaining(ends: tokio::time::Instant) -> Duration {
 fn call_decision(
     call: Option<call_args::Call>,
     call_bounds: &Arc<RequestCallBounds>,
-) -> (CallDecision, Option<super::RequestCallHold>) {
+) -> (CallDecision, Option<crate::local::RequestCallHold>) {
     match call {
         Some(call_args::Call::Refused) => (CallDecision::Refused, None),
         Some(call_args::Call::WouldRefuse(word)) => {
@@ -842,5 +958,183 @@ fn call_decision(
             reservation.and_then(|token| call_bounds.take_hold(size, token)),
         ),
         None => (CallDecision::Missing, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The counting scan of the call's own bound (vendor/VENDORED.md,
+    //! patch 17), which the engine reads a call's arguments with
+    //! (`call_args::take`),
+    //! is pinned against a walk of the parsed `Value`.
+    use openworkers_runtime_v8::runtime::call_args::{BYTES_A_VALUE, VALUES, count_values};
+    use serde_json::{Value, json};
+
+    /// The values of `value`, as the contract counts them: each string,
+    /// number, boolean, `null`, array and object, and each key.
+    fn walk(value: &Value) -> u64 {
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => 1,
+            Value::Array(items) => 1 + items.iter().map(walk).sum::<u64>(),
+            Value::Object(fields) => {
+                1 + fields.iter().map(|(_, field)| 1 + walk(field)).sum::<u64>()
+            }
+        }
+    }
+
+    fn assert_counted(value: &Value) {
+        let text = serde_json::to_string(value).unwrap_or_default();
+        assert_eq!(count_values(&text), walk(value), "scan of {text}");
+    }
+
+    #[test]
+    fn the_scan_counts_what_the_walk_counts() {
+        assert_counted(&json!({ "resource": "devops", "sql": "select 1" }));
+        assert_eq!(walk(&json!({ "resource": "devops", "sql": "select 1" })), 5);
+        assert_counted(&json!([
+            "a[1]{b},c",
+            "before \" inside",
+            "backslash \\\" after",
+            "[{},]",
+        ]));
+        assert_counted(&json!([[], {}, [[], {}], { "a": [] }]));
+        assert_counted(&json!([
+            1e10,
+            -2.5E+3,
+            0.5e-1,
+            0,
+            -0.0,
+            true,
+            false,
+            null,
+            "",
+            "é",
+            "\u{1F600}",
+            "\u{FFFD}",
+        ]));
+        assert_counted(&json!({
+            "k\"y": 1,
+            "k\\y": 2,
+            "k,y": 3,
+            "é": 4,
+            "": 5
+        }));
+        assert_eq!(count_values(""), 0);
+    }
+
+    #[test]
+    fn the_scan_never_recurses_however_deep_the_text() {
+        let depth = 200_000;
+        let mut text = String::with_capacity(2 * depth);
+        for _ in 0..depth {
+            text.push('[');
+        }
+        for _ in 0..depth {
+            text.push(']');
+        }
+        assert_eq!(
+            count_values(&text),
+            u64::try_from(depth).unwrap_or(u64::MAX),
+        );
+    }
+
+    #[test]
+    fn the_bounds_are_the_contracts_numbers() {
+        assert_eq!(BYTES_A_VALUE * VALUES, 8_388_608);
+    }
+}
+
+#[cfg(test)]
+mod settled_later_tests {
+    //! When a call the program decides is settled does not depend on how
+    //! fast its exchange ran: the runtime's one poll inside the code's call
+    //! (the vendored `setup_invoke`) never finds it ready, even when its work
+    //! is done, and that poll starts its work.
+    use std::future::Future;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    use super::SettledLater;
+
+    #[test]
+    fn an_answer_whose_work_is_done_is_not_ready_at_the_first_poll() {
+        let mut context = Context::from_waker(Waker::noop());
+        let mut answer = SettledLater::First(Box::pin(std::future::ready(7_u32)));
+        assert!(
+            std::pin::Pin::new(&mut answer)
+                .poll(&mut context)
+                .is_pending()
+        );
+        assert!(
+            std::pin::Pin::new(&mut answer)
+                .poll(&mut context)
+                .is_ready()
+        );
+    }
+
+    /// Counts the wakes it is given.
+    struct Wakes(AtomicUsize);
+
+    impl Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn an_answer_ready_at_the_first_poll_wakes_itself_to_be_given_at_the_next() {
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut context = Context::from_waker(&waker);
+        let mut answer = SettledLater::First(Box::pin(std::future::ready(7_u32)));
+        assert!(
+            std::pin::Pin::new(&mut answer)
+                .poll(&mut context)
+                .is_pending()
+        );
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            std::pin::Pin::new(&mut answer).poll(&mut context),
+            std::task::Poll::Ready(7)
+        );
+    }
+
+    #[test]
+    fn the_work_of_an_answer_starts_at_the_first_poll() {
+        // What a call the code does not await needs: its exchange begun
+        // inside the call, though its answer is given later.
+        let mut context = Context::from_waker(Waker::noop());
+        let started = Arc::new(AtomicUsize::new(0));
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let counted = Arc::clone(&started);
+        let mut answer = SettledLater::First(Box::pin(async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+            drop(finished.await);
+            7_u32
+        }));
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+        assert!(
+            std::pin::Pin::new(&mut answer)
+                .poll(&mut context)
+                .is_pending()
+        );
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "started at the first poll"
+        );
+        assert!(
+            std::pin::Pin::new(&mut answer)
+                .poll(&mut context)
+                .is_pending()
+        );
+        assert!(finish.send(()).is_ok());
+        assert!(
+            std::pin::Pin::new(&mut answer)
+                .poll(&mut context)
+                .is_ready()
+        );
+        assert_eq!(started.load(Ordering::SeqCst), 1);
     }
 }

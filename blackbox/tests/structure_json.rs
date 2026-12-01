@@ -19,7 +19,7 @@
 //! matching braces, so that code after a test module is read too
 //! (`support::code_of`).
 //!
-//! `crates/vibe/src/open.rs` is the one home of `Value` (the type `Open`) and
+//! `crates/protocol/src/open.rs` is the one home of `Value` (the type `Open`) and
 //! is not counted. Each of the four counts has a table below of the files that
 //! still have some, with their number, and the number must be exact: a file
 //! with more fails, a file not in the table that has any fails, and a file
@@ -45,7 +45,7 @@ use support::{code_of, is_word, root, rust_files};
 const NOT_READ: [&str; 0] = [];
 
 /// The one file that may hold a `Value`: the type `Open`.
-const OPEN: &str = "crates/vibe/src/open.rs";
+const OPEN: &str = "crates/protocol/src/open.rs";
 
 /// `json!(` by file: none. (The tool credential's answer is
 /// `tool_credentials::MadeView`, written by `api/credentials.rs` and
@@ -66,7 +66,7 @@ const JSON_MACRO: [(&str, usize); 0] = [];
 /// `the_crates_typed_walk_misses_calls_the_check_must_see` shows each, and
 /// fails when a version of the crate visits them; a check that must fail
 /// closed walks the tree whole, as JSON), and
-/// `engine/host.rs` (the vendored runtime's `OperationsHandler`, whose
+/// `engine/src/host.rs` (the vendored runtime's `OperationsHandler`, whose
 /// `handle_binding_invoke` takes the arguments as a `serde_json::Value` and
 /// answers `InvokeResult::Value`: the one place a value crosses between the
 /// program's `Open` and the vendored signature, `Open::from` in and
@@ -97,7 +97,7 @@ const JSON_MACRO: [(&str, usize); 0] = [];
 const VALUE_AND_MAP: [(&str, usize); 3] = [
     ("crates/vibe/src/api/error.rs", 1),
     ("crates/vibe/src/check.rs", 11),
-    ("crates/vibe/src/engine/host.rs", 3),
+    ("crates/engine/src/host.rs", 3),
 ];
 
 /// `.get("` by file, in files that mention `serde_json`: `check.rs` (the
@@ -223,17 +223,22 @@ const HAND_SERDE: [(&str, usize); 8] = [
     ("crates/vibe/src/tool/test_users.rs", 3),
 ];
 
-/// `into_value(` by file: `engine/host.rs` 1, `to_runtime`, the one place an
+/// `into_value(` by file: `engine/src/host.rs` 1, `to_runtime`, the one place an
 /// answer leaves the program as the vendored runtime's `InvokeResult::Value`.
 /// (The gateway takes its arguments and gives its answers as `Open` since the
 /// last pass: `runner/host.rs` 2 and `own_db/history.rs` 1 are gone.)
-const INTO_VALUE: [(&str, usize); 1] = [("crates/vibe/src/engine/host.rs", 1)];
+const INTO_VALUE: [(&str, usize); 1] = [("crates/engine/src/host.rs", 1)];
 
 /// The program's source that is read: its path from the repository's root
 /// and its text without comments and without its test module.
 fn sources() -> Vec<(String, String)> {
     let mut files = Vec::new();
-    for folder in ["crates/vibe/src", "crates/authz/src"] {
+    for folder in [
+        "crates/vibe/src",
+        "crates/protocol/src",
+        "crates/engine/src",
+        "crates/authz/src",
+    ] {
         rust_files(&root().join(folder), &mut files);
     }
     files.sort();
@@ -594,7 +599,7 @@ fn no_value_is_walked() {
         &VALUE_AND_MAP,
         &format!(
             "Do not name `serde_json::Value` or `Map`. {WRITER} A member of no fixed shape (a \
-             cell, a stored value) is an `Open` (crates/vibe/src/open.rs), a member of a typed \
+             cell, a stored value) is an `Open` (crates/protocol/src/open.rs), a member of a typed \
              shape."
         ),
     );

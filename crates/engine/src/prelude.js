@@ -109,6 +109,16 @@ const __vm_platform_glue_5c1e = (function (global) {
       return null;
     }
   })();
+  // The default reader's own `releaseLock`, captured for the same reason: a
+  // stream handed back (see `release`) is given back with no reader on it.
+  const ReaderCtor = global.ReadableStreamDefaultReader;
+  const readerRelease = (function () {
+    try {
+      return ReaderCtor === undefined ? null : ReaderCtor.prototype.releaseLock;
+    } catch (e) {
+      return null;
+    }
+  })();
   // The stream's own `getReader`, captured before Application code runs: what
   // takes the lock of a stream given to a refused call back for the call
   // (see `releaseKeepingLock`).
@@ -327,6 +337,7 @@ const __vm_platform_glue_5c1e = (function (global) {
     let failed = null;
     try {
       const reader = stream.getReader();
+      gate.reader = reader;
       for (;;) {
         if (gate.over) return;
         const read = await reader.read();
@@ -465,7 +476,15 @@ const __vm_platform_glue_5c1e = (function (global) {
   // the stream towards the host: a pump waiting for room is woken and finds
   // it closed. A put the host took is over when it is answered, so nothing
   // it read is cut; cancelling a stream that already ended does nothing.
-  const release = function (gate) {
+  //
+  // `handedBack` says the host never took the body: it answered the call
+  // before the body was asked for (a call refused or found malformed with no
+  // work done, `$returned` in the answer). The stream is then given back as a
+  // call that was never made leaves it: cancelled, and with no reader on it,
+  // even when the pump had read what it could in the meantime. A call the
+  // host took the body of (or one it decided after its own work) leaves the
+  // stream the pump holds locked, as before.
+  const release = function (gate, handedBack) {
     if (gate.over) return;
     gate.over = true;
     const id = gate.id;
@@ -475,19 +494,36 @@ const __vm_platform_glue_5c1e = (function (global) {
         return apply(streamCancel, stream, []);
       });
     }
+    if (handedBack === true && gate.reader !== null && typeof readerRelease === 'function') {
+      try {
+        apply(readerRelease, gate.reader, []);
+      } catch (e) {
+        // A reader with a read still pending cannot be released: the cancel
+        // above settles the reads, so it is the stream's own business.
+      }
+    }
     if (id !== null) {
       quietly(function () {
         nativeStreamCancel(id);
       });
     }
   };
-  // A call refused with an Operation log entry (CONTRACT.md, "A stream given
-  // to a call that is refused is the call's all the same"): released as
-  // above, and the code's own stream stays the call's, locked, whatever its
-  // size. The runtime's `cancel` lets the lock go when the stream had not
-  // ended (the pump's reader is dropped from it, so a stream the pump had
-  // not read to its end came back unlocked, one that it had came back
-  // locked), so the lock is taken again here, at once, by a reader the
+  // Whether the host says it never took the body of the call it answers
+  // (`$returned`): the host's mark, taken off before the code sees the answer.
+  const takeReturned = function (answer) {
+    if (answer !== null && typeof answer === 'object' && answer.$returned === true) {
+      delete answer.$returned;
+      return true;
+    }
+    return false;
+  };
+  // A call refused that kept its body (the host's answer says so: no
+  // `$returned`; CONTRACT.md, "A stream given to a call that is refused is the
+  // call's all the same"): released as above, and the code's own stream stays
+  // the call's, locked, whatever its size. The runtime's `cancel` lets the
+  // lock go when the stream had not ended (the pump's reader is dropped from
+  // it, so a stream the pump had not read to its end came back unlocked, one
+  // that it had came back locked), so the lock is taken again here, at once, by a reader the
   // glue holds and never reads with. What the cancel did stands: the
   // source's `cancel` was called and it is pulled no more, the stream's own
   // queue is dropped, the pump's waiting read is settled, and the stream
@@ -495,7 +531,7 @@ const __vm_platform_glue_5c1e = (function (global) {
   // to it and wakes a pump waiting for room, which then stops.
   const releaseKeepingLock = function (gate) {
     const stream = gate.stream;
-    release(gate);
+    release(gate, false);
     if (stream === null || streamGetReader === null || lockedGetter === null) return;
     try {
       if (apply(lockedGetter, stream, []) !== true) apply(streamGetReader, stream, []);
@@ -503,21 +539,14 @@ const __vm_platform_glue_5c1e = (function (global) {
       // A stream that cannot be read from any more is held all the same.
     }
   };
-  // Whether a refusal leaves the code's stream with the call: every one with
-  // an Operation log entry. A refusal known before anything is taken (the
-  // address is not `https:`, or no address at all, at the call itself) lets
-  // the stream go, cancelled; at a redirect the body was the call's already.
-  const keepsTheStream = function (refused) {
-    try {
-      const refusal = refused.refusal;
-      return refusal.reason !== 'not-https' || (refusal.redirected_from !== undefined && refusal.redirected_from !== null);
-    } catch (e) {
-      return false;
-    }
-  };
   const invokeThrough = function (binding, command, args, resolve, reject) {
-    const gate = { over: false, id: null, stream: null };
-    let given = resolve;
+    const gate = { over: false, id: null, stream: null, reader: null };
+    // Whatever the call, the host's mark is taken off before the code sees
+    // the answer.
+    let given = function (answer) {
+      takeReturned(answer);
+      return resolve(answer);
+    };
     let failed = reject;
     if (command === 'storage.put' && args !== null && typeof args === 'object' && !Array.isArray(args)) {
       const body = args.body;
@@ -526,7 +555,7 @@ const __vm_platform_glue_5c1e = (function (global) {
         if (marked !== undefined) args.body = marked;
       }
       given = function (answer) {
-        release(gate);
+        release(gate, takeReturned(answer));
         return resolve(answer);
       };
       failed = function (error) {
@@ -640,7 +669,7 @@ const __vm_platform_glue_5c1e = (function (global) {
   };
   // A call made with these arguments: answered by the host, once.
   const fetchCall = function (spec, resolve, reject) {
-    const gate = { over: false, id: null, stream: null };
+    const gate = { over: false, id: null, stream: null, reader: null };
     const args = { url: spec.url, method: spec.method, headers: spec.headers };
     if (spec.redirect !== undefined) args.redirect = spec.redirect;
     if (spec.body !== undefined && spec.body !== null) {
@@ -656,12 +685,13 @@ const __vm_platform_glue_5c1e = (function (global) {
       args.body = marked;
     }
     const answered = function (answer) {
+      const returned = takeReturned(answer);
       if (answer !== null && typeof answer === 'object' && answer.ok !== null && typeof answer.ok === 'object') {
         let response;
         try {
           response = responseOf(answer.ok);
         } catch (e) {
-          release(gate);
+          release(gate, false);
           reject(failedError({ kind: 'unreachable', why: 'protocol' }));
           return;
         }
@@ -669,12 +699,15 @@ const __vm_platform_glue_5c1e = (function (global) {
         return;
       }
       if (answer !== null && typeof answer === 'object' && answer.refused !== undefined && answer.refused !== null) {
-        if (keepsTheStream(answer.refused)) releaseKeepingLock(gate);
-        else release(gate);
+        // What the call did with the body is the host's word, not the
+        // refusal's reason: one refused with no work done (`not-https` at
+        // the call, no address) handed it back, every other kept it.
+        if (returned) release(gate, true);
+        else releaseKeepingLock(gate);
         reject(refusedError(answer.refused));
         return;
       }
-      release(gate);
+      release(gate, returned);
       if (answer !== null && typeof answer === 'object' && answer.error !== undefined && answer.error !== null) {
         reject(failedError(answer.error));
       } else {

@@ -105,6 +105,15 @@ pub struct NotAGroup;
 pub struct Group(String);
 
 impl Group {
+    /// Whether the provider put `user` in this Group, the one a Grant or a
+    /// list names: the one place a Group is compared with a provider's
+    /// claim (`user::ProviderGroup`).
+    pub fn includes(&self, user: &crate::user::User) -> bool {
+        // A Group that breaks the rule (a stored grant edited by hand) is in
+        // nobody's Groups.
+        Self::check(self.as_str()).is_ok() && user.groups.iter().any(|g| g == self.as_str())
+    }
+
     pub fn new(text: &str) -> Result<Self, NotAGroup> {
         Self::check(text)?;
         Ok(Self(text.to_owned()))
@@ -121,7 +130,7 @@ impl Group {
 
     /// The Group a stored grant holds, as written. As for
     /// [`ResourceName::from_stored`], a row that breaks the rule is only
-    /// made by hand; it is listed as written and [`crate::user::User::is_in_group`]
+    /// made by hand; it is listed as written and [`Group::includes`]
     /// matches it to nobody. Only the readers of stored rows call this.
     #[must_use]
     pub(crate) fn from_stored(text: String) -> Self {

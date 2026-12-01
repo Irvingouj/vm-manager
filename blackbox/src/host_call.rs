@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::http::{Response, User};
 use crate::own_database::{Own, first_tables, version_body_with_migrations};
 use crate::people::alice;
-use crate::vm::fixture_bundle;
+use crate::vm::{VmOptions, fixture_bundle};
 
 /// The Application every test calls through.
 pub const APP: &str = "caller";
@@ -42,7 +42,16 @@ pub struct Calls {
 
 impl Calls {
     pub fn start() -> Self {
-        let own = Own::start();
+        Self::on(Own::start())
+    }
+
+    /// As [`Calls::start`], the program held to `mib` MiB (itself and its
+    /// engine processes together) by the rig instead of its default cap.
+    pub fn start_capped(mib: u64) -> Self {
+        Self::on(Own::start_with(&VmOptions::new().memory_cap_mib(mib)))
+    }
+
+    fn on(own: Own) -> Self {
         own.create(APP);
         let body = version_body_with_migrations(&fixture_bundle(FIXTURE), &[], &[first_tables()]);
         let sent = own.send_body(APP, &body);

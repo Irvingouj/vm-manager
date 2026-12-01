@@ -1,11 +1,14 @@
-//! The modules of the package `vibe` depend one way only
+//! The modules of each of the three crates of the executable (`vibe`,
+//! `vibe-protocol`, `vibe-engine`) depend one way only
 //! (`docs/architecture/module-map.md`): a module depends on modules listed
-//! before it in that file, except inside a cycle the file allows by name.
+//! before it in that crate's list, except inside a cycle the file allows by
+//! name.
 //!
-//! The file is the one statement of the order; this test reads it and the
-//! source (`crates/vibe/src`) and fails when they disagree: a dependence
-//! that points at a later module, a module the list does not have, or a
-//! listed module that is gone.
+//! The file is the one statement of the orders; this test reads it and the
+//! sources (`crates/vibe/src`, `crates/protocol/src`, `crates/engine/src`)
+//! and fails when they disagree: a dependence that points at a later module,
+//! a module the list does not have, or a listed module that is gone. How the
+//! crates depend on each other is `structure_crates.rs`.
 //!
 //! A dependence is a path beginning `crate::<module>` in a module's code:
 //! not in a comment, not in a line of SQL's comment inside a string, and
@@ -123,8 +126,8 @@ fn named_after_crate(code: &str) -> BTreeSet<String> {
     names
 }
 
-/// Each module of the package (a file or a folder of `crates/vibe/src`,
-/// without `lib.rs` and `main.rs`) with the modules its code names.
+/// Each module of a crate (a file or a folder of its source, without
+/// `lib.rs` and `main.rs`) with the modules its code names.
 fn dependences(source: &Path) -> BTreeMap<String, BTreeSet<String>> {
     let mut files = Vec::new();
     rust_files(source, &mut files);
@@ -152,20 +155,46 @@ fn dependences(source: &Path) -> BTreeMap<String, BTreeSet<String>> {
         .collect()
 }
 
-#[test]
-fn a_module_depends_only_on_modules_listed_before_it() {
+/// A crate's source folder, and the markers of its order and of its allowed
+/// cycles in the map.
+struct Crate {
+    source: &'static str,
+    order: &'static str,
+    cycles: &'static str,
+}
+
+const PROGRAM: Crate = Crate {
+    source: "crates/vibe/src",
+    order: "module-order",
+    cycles: "module-cycles",
+};
+
+const PROTOCOL: Crate = Crate {
+    source: "crates/protocol/src",
+    order: "protocol-order",
+    cycles: "protocol-cycles",
+};
+
+const ENGINE: Crate = Crate {
+    source: "crates/engine/src",
+    order: "engine-order",
+    cycles: "engine-cycles",
+};
+
+fn depends_only_on_modules_listed_before(krate: &Crate) {
     let repository = root();
     let map_path = repository.join("docs/architecture/module-map.md");
     let map = fs::read_to_string(&map_path).unwrap();
-    let order: Vec<String> = marked_lines(&map, "module-order")
+    let order: Vec<String> = marked_lines(&map, krate.order)
         .into_iter()
         .map(|mut names| {
             assert_eq!(names.len(), 1, "one module a line of the order: {names:?}");
             names.remove(0)
         })
         .collect();
-    let cycles = marked_lines(&map, "module-cycles");
-    let dependences = dependences(&repository.join("crates/vibe/src"));
+    let cycles = marked_lines(&map, krate.cycles);
+    let dependences = dependences(&repository.join(krate.source));
+    let source = krate.source;
 
     let listed: BTreeSet<&String> = order.iter().collect();
     assert_eq!(listed.len(), order.len(), "a module is listed twice");
@@ -174,7 +203,7 @@ fn a_module_depends_only_on_modules_listed_before_it() {
     let gone: Vec<_> = listed.difference(&there).collect();
     assert!(
         not_listed.is_empty() && gone.is_empty(),
-        "docs/architecture/module-map.md and crates/vibe/src do not have the same modules: \
+        "docs/architecture/module-map.md and {source} do not have the same modules: \
          not in the list {not_listed:?}; listed and gone {gone:?}. A new module goes into \
          the list at the place its dependences allow."
     );
@@ -193,7 +222,7 @@ fn a_module_depends_only_on_modules_listed_before_it() {
         for module in cycle {
             assert!(
                 place.contains_key(module.as_str()),
-                "an allowed cycle names {module}, which is not a module"
+                "an allowed cycle names {module}, which is not a module of {source}"
             );
         }
     }
@@ -207,25 +236,25 @@ fn a_module_depends_only_on_modules_listed_before_it() {
     }
     assert!(
         wrong.is_empty(),
-        "a module depends on a module listed after it in docs/architecture/module-map.md: \
-         {wrong:?}. Either what is depended on is in the wrong module (move it to one both \
-         may reach), or the module's place in the list is wrong; the file says how to tell."
+        "a module of {source} depends on a module listed after it in \
+         docs/architecture/module-map.md: {wrong:?}. Either what is depended on is in the \
+         wrong module (move it to one both may reach), or the module's place in the list is \
+         wrong; the file says how to tell."
     );
 }
 
-#[test]
-fn an_allowed_cycle_is_still_a_cycle() {
+fn allowed_cycles_are_still_cycles(krate: &Crate) {
     // An exception that is no longer needed is taken out of the file, so
     // that the list of them only shrinks.
     let repository = root();
     let map = fs::read_to_string(repository.join("docs/architecture/module-map.md")).unwrap();
-    let order: Vec<String> = marked_lines(&map, "module-order")
+    let order: Vec<String> = marked_lines(&map, krate.order)
         .into_iter()
         .flatten()
         .collect();
     let place = |name: &str| order.iter().position(|m| m == name).unwrap();
-    let dependences = dependences(&repository.join("crates/vibe/src"));
-    for cycle in marked_lines(&map, "module-cycles") {
+    let dependences = dependences(&repository.join(krate.source));
+    for cycle in marked_lines(&map, krate.cycles) {
         let backwards = cycle.iter().any(|module| {
             dependences[module]
                 .iter()
@@ -233,10 +262,33 @@ fn an_allowed_cycle_is_still_a_cycle() {
         });
         assert!(
             backwards,
-            "the modules {cycle:?} no longer depend on each other against the order: take \
-             the line out of docs/architecture/module-map.md"
+            "the modules {cycle:?} of {} no longer depend on each other against the order: \
+             take the line out of docs/architecture/module-map.md",
+            krate.source
         );
     }
+}
+
+#[test]
+fn a_module_depends_only_on_modules_listed_before_it() {
+    depends_only_on_modules_listed_before(&PROGRAM);
+}
+
+#[test]
+fn an_allowed_cycle_is_still_a_cycle() {
+    allowed_cycles_are_still_cycles(&PROGRAM);
+}
+
+#[test]
+fn a_module_of_the_protocol_depends_only_on_modules_listed_before_it() {
+    depends_only_on_modules_listed_before(&PROTOCOL);
+    allowed_cycles_are_still_cycles(&PROTOCOL);
+}
+
+#[test]
+fn a_module_of_the_engine_depends_only_on_modules_listed_before_it() {
+    depends_only_on_modules_listed_before(&ENGINE);
+    allowed_cycles_are_still_cycles(&ENGINE);
 }
 
 #[test]

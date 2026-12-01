@@ -69,7 +69,7 @@ impl Open {
     }
 
     /// The value it holds, for the one place it leaves the program as the
-    /// vendored runtime's `serde_json::Value` (`engine/host.rs`
+    /// vendored runtime's `serde_json::Value` (`vibe-engine`'s `host.rs`
     /// `to_runtime`).
     pub fn into_value(self) -> Value {
         self.0

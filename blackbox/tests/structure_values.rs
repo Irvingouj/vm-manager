@@ -972,7 +972,12 @@ fn test_modules(text: &str, file: &std::path::Path) -> Vec<String> {
 
 fn read_sources() -> Vec<(String, syn::File)> {
     let mut files = Vec::new();
-    for folder in ["crates/vibe/src", "crates/authz/src"] {
+    for folder in [
+        "crates/vibe/src",
+        "crates/protocol/src",
+        "crates/engine/src",
+        "crates/authz/src",
+    ] {
         rust_files(&root().join(folder), &mut files);
     }
     files.sort();
@@ -1244,7 +1249,7 @@ fn the_rule_of_a_name_is_its_types_constructor() {
     }
     // The three types exist, each once.
     for (name, home) in [
-        ("ApplicationName", "crates/vibe/src/application_name.rs"),
+        ("ApplicationName", "crates/protocol/src/application_name.rs"),
         ("ResourceName", "crates/vibe/src/resource_name.rs"),
         ("Group", "crates/vibe/src/resource_name.rs"),
     ] {

@@ -4,7 +4,7 @@
 //! moment the Gateway takes it until the host has let go of its arguments
 //! ("An Application's share of what the program holds"). The request's
 //! 16 MiB and 1,024-call limits are held by its engine before arguments are
-//! parsed (`crate::engine::RequestCallBounds`).
+//! parsed (`vibe-engine`'s `local::RequestCallBounds`).
 //!
 //! [`RequestCalls`] remains the request's Gateway handle in
 //! [`InFlight`](crate::runner::InFlight); [`ProgramCalls`] is the program's,

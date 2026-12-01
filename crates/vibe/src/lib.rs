@@ -75,15 +75,16 @@
 //!   the local run alike.
 
 #[macro_use]
+extern crate vibe_protocol;
+#[macro_use]
 mod words;
 
 pub mod answer;
 pub mod api;
 pub mod api_path;
 pub mod app_logs;
-pub mod application_name;
 pub mod body;
-pub mod boundary;
+pub mod body_streams;
 pub mod calendar;
 pub mod check;
 pub mod client;
@@ -93,7 +94,7 @@ pub mod cookies;
 pub mod credentials;
 pub mod dashboard;
 pub mod disk;
-pub mod engine;
+pub mod engine_processes;
 pub mod executor;
 pub mod gateway;
 pub mod hex;
@@ -105,7 +106,6 @@ pub mod ingress;
 pub mod log;
 pub mod migration_text;
 pub mod oidc;
-pub mod open;
 pub mod open_files;
 pub mod oplog;
 pub mod origin;
@@ -130,10 +130,10 @@ pub mod server;
 pub mod setup;
 pub mod shares;
 pub mod sign_in;
+pub mod signals;
 pub mod statement;
 pub mod storage;
 pub mod structure;
-pub mod task;
 pub mod theme;
 pub mod throttle;
 pub mod tool;
@@ -143,3 +143,8 @@ pub mod usage;
 pub mod user;
 pub mod version_number;
 pub mod wait;
+
+// What the program shares with an engine process, and the values the
+// protocol names, are `vibe-protocol`'s: their paths in the program stay
+// `crate::open` and the like.
+pub use vibe_protocol::{application_name, boundary, open, task};

@@ -25,6 +25,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use v8::IsolateHandle;
 
+/// The exit code of a process that ended because V8 could not make an
+/// allocation (VENDORED.md, patch 18): the one code the host reads as "out of
+/// memory", whichever of V8's ways of ending it was taken.
+pub const OUT_OF_MEMORY_EXIT_CODE: i32 = 120;
+
 /// State passed to the near-heap-limit callback.
 ///
 /// This struct is heap-allocated and passed to V8 as a raw pointer.
@@ -151,6 +156,52 @@ unsafe extern "C" fn oom_error_handler(location: *const c_char, details: &v8::Oo
         if detail_str.is_empty() { "" } else { ": " },
         detail_str
     );
+
+    // V8 ends the process after this returns, by `abort`: a signal, which
+    // the host cannot tell from a fault. End it with the code that says out
+    // of memory instead.
+    // SAFETY: `_exit` ends the process at once and returns never.
+    unsafe { libc::_exit(OUT_OF_MEMORY_EXIT_CODE) }
+}
+
+/// V8's own fatal error handler (the process-wide one: `V8_Fatal`, which every
+/// failed check and every `FATAL(..)` of V8 goes through). It is given a text
+/// and nothing else; V8 offers no fact apart from the text for the places that
+/// end in it (read in `openworkers-v8` 152.2.0, `v8/src`):
+///
+/// - `base/hashmap.h` `FATAL("Out of memory: HashMap::Initialize")`;
+/// - `objects/intl-objects.cc` `FATAL("Fatal JavaScript invalid size error when
+///   adding element")` and `runtime/runtime-internal.cc` `FATAL("Invalid size")`;
+/// - `api/api.cc` `FATAL("API fatal error handler returned after process out
+///   of memory")` (after an OOM callback that returned: ours never does) and
+///   `heap/cppgc-internal/platform.cc` `FATAL("Custom out of memory handler
+///   should not have returned")`.
+///
+/// The places that give a fact without a text do not come here: V8's
+/// `FatalProcessOutOfMemory` (`api/api.cc`) calls the isolate's OOM callback
+/// (`Isolate::SetOOMErrorHandler`, [`oom_error_handler`] above, installed on
+/// every isolate this runtime makes), and, with no isolate current, the
+/// process-wide `V8::SetFatalMemoryErrorCallback`, which the `v8` crate does
+/// not expose (no binding in `src/binding.cc`). `FatalNoSecurityImpact("Fatal
+/// JavaScript invalid size error ..")` (`heap/factory-base.cc`,
+/// `objects/fixed-array-inl.h` and others) and `base::FatalOOM` end the process
+/// by abort or `exit(-1)` without calling any handler, so no text reaches
+/// here for them. Hence the texts below stay: `out of memory` covers the
+/// first and the last two places, `invalid size` the next two.
+fn fatal_error_handler(_file: &str, _line: i32, message: &str) {
+    let text = message.to_ascii_lowercase();
+    if text.contains("out of memory")
+        || text.contains("invalid size")
+        || text.contains("allocation failed")
+    {
+        // SAFETY: `_exit` ends the process at once and returns never.
+        unsafe { libc::_exit(OUT_OF_MEMORY_EXIT_CODE) }
+    }
+}
+
+fn install_fatal_error_handler() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| v8::V8::set_fatal_error_handler(fatal_error_handler));
 }
 
 /// Install heap limit protection on an isolate.
@@ -189,6 +240,7 @@ pub fn install_heap_limit_callback(
     // Install OOM error handler for external memory (ICU, etc.)
     // This won't prevent the crash but provides better error reporting
     isolate.set_oom_error_handler(oom_error_handler);
+    install_fatal_error_handler();
 
     state
 }

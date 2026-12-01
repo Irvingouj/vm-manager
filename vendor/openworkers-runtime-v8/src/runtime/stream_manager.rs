@@ -97,6 +97,10 @@ pub struct StreamManager {
     /// boundary and may later be handed to a Gateway call. Bounded by the
     /// request's 1,024-call limit plus its one request-body stream.
     engine_handoffs: Arc<Mutex<HashSet<StreamId>>>,
+    /// Streams of the guest's own named as a call's body while the host
+    /// decides whether the call takes it (patch 54), with how many calls
+    /// name each: a cancel of one does nothing, as of one taken.
+    call_held: Arc<Mutex<HashMap<StreamId, usize>>>,
     /// The request's own body's stream, when it has one: the only stream
     /// whose reads (or the response taking it, or a put) tell the host to
     /// read the body from the client (patch 15). A file's body the host
@@ -278,6 +282,7 @@ impl StreamManager {
             host_fed_ended: Arc::new(Mutex::new(HashSet::new())),
             reads_in_flight: Arc::new(Mutex::new(HashSet::new())),
             engine_handoffs: Arc::new(Mutex::new(HashSet::new())),
+            call_held: Arc::new(Mutex::new(HashMap::new())),
             request_body: Arc::new(Mutex::new(None)),
             request_body_changed,
             asked: Arc::new(Mutex::new(None)),
@@ -838,6 +843,11 @@ impl StreamManager {
     /// host-fed stream the response took belongs to the host: the cancel is
     /// ignored. Any other stream closes as before.
     pub fn cancel_stream(&self, stream_id: StreamId) {
+        // A stream a call has taken, or holds while the host decides, is the
+        // call's: no function the guest can reach ends it (patch 54).
+        if self.is_given_to_call(stream_id) {
+            return;
+        }
         if !self.is_host_fed(stream_id) {
             self.close_stream(stream_id);
             return;
@@ -900,8 +910,59 @@ impl StreamManager {
         engine_handoffs.remove(&stream_id);
     }
 
+    /// Whether a call has taken the stream (`taken`), claims it (a host-fed
+    /// one, [`StreamManager::claim_host_fed_for_call`]) or holds it while the
+    /// host decides (a guest's own, [`StreamManager::hold_for_call`]).
+    pub fn is_given_to_call(&self, stream_id: StreamId) -> bool {
+        self.taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&stream_id)
+            || self
+                .call_held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&stream_id)
+            || self
+                .call_claims
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&stream_id)
+    }
+
+    /// A call names the guest's own stream as its body: until
+    /// [`StreamManager::release_call_hold`], a cancel of it does nothing
+    /// (patch 54). Counted: two calls may name one stream.
+    pub fn hold_for_call(&self, stream_id: StreamId) {
+        let mut held = self
+            .call_held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = held.entry(stream_id).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    /// The host decided a call that held the stream (it took it, which
+    /// marks it `taken`, or let it go).
+    pub fn release_call_hold(&self, stream_id: StreamId) {
+        let mut held = self
+            .call_held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = held.get_mut(&stream_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                held.remove(&stream_id);
+            }
+        }
+    }
+
     fn close_stream_contents(&self, stream_id: StreamId) {
         self.close_call_claim(stream_id);
+        self.call_held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&stream_id);
         let mut senders = self
             .senders
             .lock()
@@ -953,6 +1014,10 @@ impl StreamManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         engine_handoffs.clear();
         self.close_call_claims(|_| false);
+        self.call_held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         self.senders.lock().unwrap().clear();
         self.receivers.lock().unwrap().clear();
         self.metadata.lock().unwrap().clear();
@@ -1143,6 +1208,10 @@ impl StreamManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|stream| keep(stream));
+        self.call_held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|stream, _| keep(stream));
         self.host_fed_ended
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -34,6 +34,22 @@ use std::time::Duration;
 
 use super::{Turn, get_thread_cpu_time};
 
+/// Prepares Linux's CPU watchdog to receive timer signals without opening a
+/// socket in a process whose only files are its inherited channels.
+///
+/// Call this before creating any threads. Threads created afterward inherit
+/// the blocked SIGALRM mask, and the watchdog consumes those signals with
+/// `sigwaitinfo`.
+#[cfg(target_os = "linux")]
+pub fn prepare_cpu_signal_handling() -> std::io::Result<()> {
+    linux::prepare_signal_waiter()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn prepare_cpu_signal_handling() -> std::io::Result<()> {
+    Ok(())
+}
+
 pub struct CpuEnforcer {
     budget: Duration,
     remaining: Cell<Duration>,
@@ -146,6 +162,32 @@ mod linux {
 
     use super::Turn;
 
+    static USE_SIGWAIT: AtomicBool = AtomicBool::new(false);
+    static SIGNAL_THREAD_STARTED: Once = Once::new();
+
+    pub fn prepare_signal_waiter() -> std::io::Result<()> {
+        if SIGNAL_THREAD_STARTED.is_completed() {
+            return Err(std::io::Error::other(
+                "the CPU signal thread already started",
+            ));
+        }
+        let mut signals: libc::sigset_t = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sigemptyset(&mut signals) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe { libc::sigaddset(&mut signals, libc::SIGALRM) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let result = unsafe {
+            libc::pthread_sigmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut())
+        };
+        if result != 0 {
+            return Err(std::io::Error::from_raw_os_error(result));
+        }
+        USE_SIGWAIT.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// A one-shot POSIX timer on the CPU clock of the thread that creates it.
     pub struct Timer {
         id: libc::timer_t,
@@ -242,9 +284,12 @@ mod linux {
     }
 
     fn spawn_signal_thread() {
-        static SPAWNED: Once = Once::new();
-
-        SPAWNED.call_once(|| {
+        SIGNAL_THREAD_STARTED.call_once(|| {
+            let signal_thread: fn() = if USE_SIGWAIT.load(Ordering::Acquire) {
+                sigwait_signal_thread
+            } else {
+                signal_hook_thread
+            };
             std::thread::Builder::new()
                 .name("cpu-enforcer".into())
                 .spawn(signal_thread)
@@ -252,9 +297,8 @@ mod linux {
         });
     }
 
-    /// Receives SIGALRM off the signal handler, which only records it, and
-    /// terminates the request whose timer sent it.
-    fn signal_thread() {
+    /// Receives timer signals through signal-hook's self-pipe.
+    fn signal_hook_thread() {
         use futures::StreamExt;
         use signal_hook::consts::signal;
         use signal_hook::iterator::exfiltrator::raw::WithRawSiginfo;
@@ -271,19 +315,51 @@ mod linux {
 
             while let Some(siginfo) = signals.next().await {
                 let key = unsafe { siginfo.si_value().sival_ptr as usize };
-                let target = TARGETS.lock().unwrap().get(&key).cloned();
-
-                // A timer dropped after it fired leaves no target
-                let Some(target) = target else {
-                    continue;
-                };
-
-                if !target.terminated.swap(true, Ordering::SeqCst) {
-                    tracing::warn!("CPU time limit exceeded for request #{}", target.request);
-                    target.turn.terminate(target.request);
-                }
+                end_request(key);
             }
         });
+    }
+
+    /// Receives timer signals synchronously, without an extra self-pipe.
+    fn sigwait_signal_thread() {
+        let mut signals: libc::sigset_t = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sigemptyset(&mut signals) } != 0
+            || unsafe { libc::sigaddset(&mut signals, libc::SIGALRM) } != 0
+        {
+            tracing::error!(
+                "Cannot prepare the CPU signal thread: {}",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        loop {
+            let mut information: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let received = unsafe { libc::sigwaitinfo(&signals, &mut information) };
+            if received < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                tracing::error!("The CPU signal thread stopped: {error}");
+                return;
+            }
+            if received == libc::SIGALRM {
+                let key = unsafe { information.si_value().sival_ptr as usize };
+                end_request(key);
+            }
+        }
+    }
+
+    fn end_request(key: usize) {
+        let target = TARGETS.lock().unwrap().get(&key).cloned();
+        // A timer dropped after it fired leaves no target.
+        let Some(target) = target else {
+            return;
+        };
+        if !target.terminated.swap(true, Ordering::SeqCst) {
+            tracing::warn!("CPU time limit exceeded for request #{}", target.request);
+            target.turn.terminate(target.request);
+        }
     }
 }
 

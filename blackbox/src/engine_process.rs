@@ -159,6 +159,38 @@ pub fn signal_engine(vm: &Vm, pid: u32, name: &str) {
     signal(pid, name);
 }
 
+/// The process group of `pid` (the fifth field of `/proc/<pid>/stat`, counted
+/// after the command's name, which may itself hold spaces and brackets),
+/// `None` when the process is not there.
+pub fn process_group_of(pid: u32) -> Option<u32> {
+    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, after_name) = text.rsplit_once(')')?;
+    // After the name: the state, the parent, the process group.
+    after_name.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// Sends the signal `name` (`INT`, `TERM`) to the process group of the
+/// program, as Ctrl-C at a terminal does. Fails the test, and sends nothing,
+/// unless the program leads a process group of its own that the test
+/// process is not in ([`crate::VmOptions::own_process_group`]): a test never
+/// signals a group it is itself in.
+pub fn signal_programs_group(vm: &Vm, name: &str) {
+    let program = vm.pid();
+    let own = process_group_of(std::process::id());
+    let group = process_group_of(program);
+    if group != Some(program) || group == own {
+        vm.fail(&format!(
+            "refusing to send SIG{name} to a process group: expected the program ({program}) to lead a process group of its own that the test process (in {own:?}) is not in, but its group is {group:?}; start it with `VmOptions::own_process_group()`"
+        ));
+    }
+    drop(
+        Command::new("kill")
+            .args([&format!("-{name}"), "--", &format!("-{program}")])
+            .stderr(Stdio::null())
+            .status(),
+    );
+}
+
 // ---- The program's records ----------------------------------------------
 
 fn of_application(vm: &Vm, wanted_event: &str, application: &str) -> Vec<Value> {
@@ -179,6 +211,31 @@ pub fn processes_started(vm: &Vm, application: &str) -> Vec<u64> {
     started_of(vm, application)
         .iter()
         .filter_map(|r| r["process"].as_u64())
+        .collect()
+}
+
+/// The event the program writes when it ends an engine process as a fault
+/// for something it saw itself ("A fault the program saw says what it saw").
+pub const FAULT: &str = "engine-fault";
+
+/// The `engine-fault` records of `application`, in order.
+pub fn faults_of(vm: &Vm, application: &str) -> Vec<Value> {
+    of_application(vm, FAULT, application)
+}
+
+/// The `engine-fault` records of the process `process`, and whether each
+/// stands before the `application-process-ended` record of that process in
+/// the program's log (true for each; an empty list when there is none).
+pub fn faults_of_process(vm: &Vm, process: u64) -> Vec<(Value, bool)> {
+    let records = vm.records();
+    let ended_at = records
+        .iter()
+        .position(|r| event(r) == ENDED && r["process"].as_u64() == Some(process));
+    records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| event(r) == FAULT && r["process"].as_u64() == Some(process))
+        .map(|(i, r)| (r.clone(), ended_at.is_some_and(|e| i < e)))
         .collect()
 }
 
@@ -689,38 +746,45 @@ pub struct Stamp {
 
 /// Runs `work` while the program's records about `application`'s engine
 /// processes are read every 10 ms and stamped with the moment they were first
-/// seen; returns what `work` returned and the stamps in the order seen. The
-/// reader is told to stop before a panic of `work` goes on, so that it cannot
-/// hang.
+/// seen; returns what `work` returned and the stamps of the records written
+/// since `work` began, in the order the records stand in the log. (A record
+/// that was there before has no moment it was first seen: a process ended and
+/// another started before `work` would read as a fall followed at once by a
+/// start.) The reader is told to stop before a panic of `work` goes on, so
+/// that it cannot hang.
 pub fn with_stamps<T>(vm: &Vm, application: &str, work: impl FnOnce() -> T) -> (T, Vec<Stamp>) {
+    let life_of = |vm: &Vm| -> Vec<Value> {
+        vm.records()
+            .into_iter()
+            .filter(|r| {
+                (event(r) == STARTED || event(r) == ENDED) && application_of(r) == Some(application)
+            })
+            .collect()
+    };
+    let before = life_of(vm).len();
     let stop = AtomicBool::new(false);
     let mut outcome = None;
     let stamps = thread::scope(|scope| {
         let reader = scope.spawn(|| {
-            let mut seen_started = 0usize;
-            let mut seen_ended = 0usize;
+            // One reading of the log a round, and the records stamped in the
+            // order they stand in it: a process that ended and the one
+            // started 1 ms after it are often first seen in the same round,
+            // and "started before ended" would pair the end with a later
+            // start.
+            let mut seen = before;
             let mut stamps: Vec<Stamp> = Vec::new();
             wait::forever(Duration::from_millis(10), || {
                 let stopping = stop.load(Ordering::Relaxed);
                 let at = Instant::now();
-                let started = processes_started(vm, application);
-                for process in started.iter().skip(seen_started) {
+                let life = life_of(vm);
+                for record in life.iter().skip(seen) {
                     stamps.push(Stamp {
-                        started: true,
-                        process: *process,
-                        at,
-                    });
-                }
-                seen_started = started.len();
-                let ended = ended_of(vm, application);
-                for record in ended.iter().skip(seen_ended) {
-                    stamps.push(Stamp {
-                        started: false,
+                        started: event(record) == STARTED,
                         process: record["process"].as_u64().unwrap_or(0),
                         at,
                     });
                 }
-                seen_ended = ended.len();
+                seen = life.len();
                 stopping.then(|| std::mem::take(&mut stamps))
             })
         });

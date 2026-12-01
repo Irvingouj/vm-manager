@@ -11,18 +11,17 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use hyper::header::{HeaderName, HeaderValue};
-use openworkers_core::{HttpRequest, RequestBody};
-use openworkers_runtime_v8::runtime::stream_manager::StreamManager;
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::app_logs::{Collected, Phase};
+use crate::body_streams::BodyStreams;
 use crate::boundary::{
     self, AskedSignal, ConsoleLevel, EngineAnswerBody, EngineEnd, EngineLimits, EngineMessage,
-    EngineRequest, HeaderText, PrintPhase, RequestBody as BoundaryBody, RequestHead, SubmitError,
-    VersionCode, VersionKey,
+    EngineRequest, HeaderText, LoadError, LoadWord, PoolLimits, PrintPhase,
+    RequestBody as BoundaryBody, RequestHead, RequestMethod, SubmitError, VersionCode, VersionKey,
 };
-use crate::engine::{EngineFailed, LocalEngine, PoolLimits};
+use crate::engine_processes::ProcessEngine;
 use crate::gateway::{Gateway, Transactions};
 use crate::log;
 use crate::registry::{ApplicationName, Declared, Serving, Stop};
@@ -56,9 +55,10 @@ pub struct InFlight {
     pub calls: Arc<crate::gateway::RequestCalls>,
     /// The request's stated `content-length`, when there was one.
     pub content_length: Option<u64>,
-    /// The program-side stream manager. Gateway operations and request bodies
-    /// live here; the engine has only stand-ins for streams it reads.
-    pub streams: std::sync::OnceLock<Arc<StreamManager>>,
+    /// The program's side of the request's body streams. Gateway operations
+    /// and request bodies live here; the engine has only stand-ins for
+    /// streams it reads.
+    pub streams: std::sync::OnceLock<Arc<BodyStreams>>,
     /// Fired when an administrator disables the Application.
     pub stop: Arc<Stop>,
     /// The outbound calls of this request.
@@ -97,9 +97,10 @@ pub enum AnswerBody {
     Whole(Bytes),
     /// A body the host itself feeds, given back unread.
     Streamed {
-        /// The connection's byte channel (`crate::sent` takes it): a failure
-        /// is the text a reader of a failed body is told.
-        chunks: mpsc::Receiver<boundary::VendorChunk>,
+        /// The connection's channel (`crate::sent` takes it): its end is
+        /// said (`BodyMessage::End`); a failure, a source gone or a close
+        /// with no word is a body that ended early.
+        chunks: mpsc::Receiver<boundary::BodyMessage>,
         /// What feeds the body and must outlive the request's code.
         held: Vec<OwnedTask>,
         /// The length the platform states, when it knows one.
@@ -113,6 +114,7 @@ pub enum Outcome {
     Answered(Answer),
     Failed,
     Busy,
+    RetryAfter(u64),
     Stopped { given: bool },
 }
 
@@ -166,13 +168,18 @@ pub struct RequestRunner {
 }
 
 impl RequestRunner {
-    /// Starts the engine threads.
+    /// Starts the engine processes' manager: the processes themselves are
+    /// started for each Application when it has a request.
     pub fn start(limits: &Limits, gateway: &Arc<dyn Gateway>) -> std::io::Result<Self> {
-        let engine = LocalEngine::start(PoolLimits {
-            threads: limits.threads,
-            requests_per_thread: limits.requests_per_thread,
-            queue_per_thread: limits.queue_per_thread,
-        })?;
+        let executable = std::env::current_exe()?;
+        let engine = ProcessEngine::start(
+            &PoolLimits {
+                threads: limits.threads,
+                requests_per_thread: limits.requests_per_thread,
+                queue_per_thread: limits.queue_per_thread,
+            },
+            executable,
+        )?;
         let lane_capacity = limits
             .queue_per_thread
             .max(1)
@@ -190,9 +197,9 @@ impl RequestRunner {
         })
     }
 
-    /// Stops the engine threads. A thread still running at the limit ends by
-    /// itself when its request ends.
-    pub async fn stop(self, limit: Duration) -> bool {
+    /// Stops the engine processes. A process still there at the limit is
+    /// ended with its group by the program (never left to end by itself).
+    pub async fn stop(&self, limit: Duration) -> bool {
         let now = tokio::time::Instant::now();
         let deadline = now.checked_add(limit).unwrap_or(now);
         let engine_stopped = self.engine.stop(limit).await;
@@ -210,13 +217,13 @@ impl RequestRunner {
     }
 
     /// Runs one request to its end. `asked` says when its body is first
-    /// asked for: handed to the runtime, which gives the signal
-    /// (`StreamManager::watch_asked`).
+    /// asked for: held by the request's body streams, which give the signal
+    /// when the body's stream is taken (`BodyStreams::watch_asked`).
     pub async fn run(
         &self,
         in_flight: Arc<InFlight>,
         serving: Arc<Serving>,
-        request: HttpRequest,
+        request: Incoming,
         asked: AskedSignal,
     ) -> Outcome {
         if in_flight.stop.is_stopped() {
@@ -236,8 +243,8 @@ impl RequestRunner {
             version: serving.version,
         };
 
-        let streams = Arc::new(StreamManager::new());
-        streams.watch_asked(asked.into_runtime());
+        let streams = Arc::new(BodyStreams::new());
+        streams.watch_asked(asked);
         let Some((request, request_body)) = split_request(request, &streams) else {
             end_request(&in_flight);
             return Outcome::Failed;
@@ -345,6 +352,39 @@ impl RequestEndGuard {
     }
 }
 
+/// The engine's hold on a request that has not yet run: a request refused
+/// `NotLoaded` is kept its process's claim (a loan) until its next `run`.
+/// This is held by the loop that runs the request and lets the engine know
+/// the request is over wherever the loop is left (a stop, a Version that did
+/// not load, the limit), so that no path gives the claim back by a call of its
+/// own; the loop sets it aside once the request is running (the engine's own
+/// end then says it).
+struct LoanGuard {
+    engine: Arc<dyn boundary::Engine>,
+    request: Option<String>,
+}
+
+impl LoanGuard {
+    fn new(engine: Arc<dyn boundary::Engine>, request: String) -> Self {
+        Self {
+            engine,
+            request: Some(request),
+        }
+    }
+
+    fn running(&mut self) {
+        self.request = None;
+    }
+}
+
+impl Drop for LoanGuard {
+    fn drop(&mut self) {
+        if let Some(request) = self.request.take() {
+            self.engine.end(request);
+        }
+    }
+}
+
 impl Drop for RequestEndGuard {
     fn drop(&mut self) {
         self.finish(None);
@@ -353,6 +393,8 @@ impl Drop for RequestEndGuard {
 
 impl RequestTask {
     async fn run(self) -> Outcome {
+        // The moment the runner took the request (its task starts at once).
+        let taken = tokio::time::Instant::now();
         let Self {
             engine,
             limits,
@@ -369,11 +411,30 @@ impl RequestTask {
             return Outcome::Stopped { given: false };
         }
         let request_id = request.head.request.clone();
+        // The request's time limit counts from when the runner took it: a wait
+        // for a process to start, or for a Version's code, is inside it.
+        let limit = taken
+            .checked_add(limits.deadline)
+            .unwrap_or_else(tokio::time::Instant::now);
         let program_for_engine = Arc::clone(&program);
         let engine_program: Arc<dyn boundary::Program> = program_for_engine;
-        let events = match engine.run(request, Arc::clone(&engine_program)).await {
-            Ok(events) => events,
-            Err(failure) => match failure.reason {
+        // The request is given to its Application's engine process; a process
+        // that has not the Version says so, and the Version is given to it
+        // and the request is tried again. The process may end between the
+        // Version and the run (it fell, or it was ended for room): it is then
+        // tried again, until the request's own limit, not a number of times
+        // (every try waits on something bounded by `limit`).
+        let mut request = request;
+        let mut loan = LoanGuard::new(Arc::clone(&engine), request_id.clone());
+        let events = loop {
+            let failure = match engine.run(request, Arc::clone(&engine_program)).await {
+                Ok(events) => {
+                    loan.running();
+                    break events;
+                }
+                Err(failure) => failure,
+            };
+            match failure.reason {
                 SubmitError::NotLoaded => {
                     let retry_request = failure.request;
                     if in_flight.stop.is_stopped() {
@@ -381,44 +442,53 @@ impl RequestTask {
                         return Outcome::Stopped { given: false };
                     }
                     let code = VersionCode {
-                        key: version,
+                        key: version.clone(),
                         code: serving.bundle.to_string(),
                     };
-                    if engine.load_version(code).await.is_err() {
-                        log_engine_failure(&serving);
+                    if let Err(error) = engine.load_version(code, limit).await {
                         end_guard.finish(None);
+                        if let LoadError::RetryAfter(seconds) = error {
+                            return Outcome::RetryAfter(seconds);
+                        }
+                        log_engine_failure(&serving, error.word(), &error.to_string());
                         return Outcome::Failed;
                     }
                     if in_flight.stop.is_stopped() {
                         end_guard.finish(None);
                         return Outcome::Stopped { given: false };
                     }
-                    match engine.run(retry_request, engine_program).await {
-                        Ok(events) => events,
-                        Err(failure) if failure.reason == SubmitError::Busy => {
-                            end_guard.finish(None);
-                            return Outcome::Busy;
-                        }
-                        Err(_) => {
-                            if in_flight.stop.is_stopped() {
-                                end_guard.finish(None);
-                                return Outcome::Stopped { given: false };
-                            }
-                            log_engine_failure(&serving);
-                            end_guard.finish(None);
-                            return Outcome::Failed;
-                        }
+                    let remaining = limit.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        end_guard.finish(None);
+                        // Loading the Version took the request's whole limit.
+                        log_engine_failure(
+                            &serving,
+                            LoadError::TimedOut.word(),
+                            &LoadError::TimedOut.to_string(),
+                        );
+                        return Outcome::Failed;
                     }
+                    let mut retry_request = retry_request;
+                    retry_request.head.limits.deadline = remaining;
+                    request = retry_request;
                 }
                 SubmitError::Busy => {
                     end_guard.finish(None);
                     return Outcome::Busy;
                 }
+                SubmitError::RetryAfter(seconds) => {
+                    end_guard.finish(None);
+                    return Outcome::RetryAfter(seconds);
+                }
                 SubmitError::Stopped => {
+                    if in_flight.stop.is_stopped() {
+                        end_guard.finish(None);
+                        return Outcome::Stopped { given: false };
+                    }
                     end_guard.finish(None);
                     return Outcome::Failed;
                 }
-            },
+            }
         };
 
         let backstop = tokio::time::Instant::now()
@@ -506,10 +576,26 @@ impl RequestTask {
     }
 }
 
-fn log_engine_failure(serving: &Serving) {
+log::record_type! {
+    /// The engine could not run an Application's code: a Version of the
+    /// Application could not be installed or run.
+    EngineFailed<'a> = "engine-failed", Error {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        application: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// What the error was, in words, when `error` is a word of the
+        /// program's (`boundary::LoadWord`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<&'a str>,
+    }
+}
+
+fn log_engine_failure(serving: &Serving, error: LoadWord, detail: &str) {
     log::report(&EngineFailed {
         application: Some(&serving.application),
-        error: None,
+        error: Some(error.word().to_owned()),
+        detail: Some(detail),
     });
 }
 
@@ -535,9 +621,31 @@ log::record_type! {
     }
 }
 
-/// The request as the runtime handed it, without its body.
+/// A request as Ingress hands it to the runner: its head as the protocol
+/// carries it, and its body still on the program's side. Not the protocol's
+/// `RequestHead` itself, whose other members (the request's id, its
+/// Version, its User, its limits) are the runner's to fill in.
+pub struct Incoming {
+    pub method: RequestMethod,
+    /// The address the code sees (`http://<application>.<domain>/<path>`).
+    pub url: String,
+    /// One header a name, repeated ones joined.
+    pub headers: Vec<HeaderText>,
+    pub body: IncomingBody,
+}
+
+/// The body of a request Ingress hands the runner.
+pub enum IncomingBody {
+    /// None (or `content-length: 0`).
+    None,
+    /// Read from the client as it is asked for, in pieces; Ingress says its
+    /// end, and a channel that closes with no word is a body that failed.
+    Stream(mpsc::Receiver<boundary::BodyMessage>),
+}
+
+/// The request as Ingress handed it, without its body.
 struct SplitRequest {
-    method: String,
+    method: RequestMethod,
     url: String,
     headers: Vec<HeaderText>,
 }
@@ -545,30 +653,26 @@ struct SplitRequest {
 /// The request's head and its body as the boundary carries them; none when
 /// the body's stream cannot be made.
 fn split_request(
-    request: HttpRequest,
-    streams: &Arc<StreamManager>,
+    request: Incoming,
+    streams: &Arc<BodyStreams>,
 ) -> Option<(SplitRequest, BoundaryBody)> {
-    let HttpRequest {
+    let Incoming {
         method,
         url,
         headers,
         body,
     } = request;
     let body = match body {
-        RequestBody::None => BoundaryBody::None,
-        RequestBody::Bytes(bytes) => BoundaryBody::Bytes(bytes),
-        RequestBody::Stream(chunks) => {
+        IncomingBody::None => BoundaryBody::None,
+        IncomingBody::Stream(chunks) => {
             BoundaryBody::ProgramStream(streams.pump_request_body(chunks)?)
         }
     };
     Some((
         SplitRequest {
-            method: method.to_string(),
+            method,
             url,
-            headers: headers
-                .into_iter()
-                .map(|(name, value)| HeaderText { name, value })
-                .collect(),
+            headers,
         },
         body,
     ))

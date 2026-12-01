@@ -16,6 +16,10 @@
 //                          messages `<name> 0` ... `<name> <n-1>`; the
 //                          request lasts 300 ms after the loop, so that two
 //                          requests overlap
+//   /long?name=&n=&bytes= n calls of console.log in one loop, each message
+//                          `<name> <i> ` padded with `x` to `bytes` bytes
+//                          (ASCII), the request lasting 300 ms after the loop
+//                          so that requests overlap; answers `done`
 //   /print-then-throw?n=   n calls of console.log (`line 0` ...), then an
 //                          uncaught Error
 
@@ -45,6 +49,16 @@ globalThis.default = {
       case "/named": {
         const name = url.searchParams.get("name") || "x";
         for (let i = 0; i < n; i++) console.log(`${name} ${i}`);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        return text("done");
+      }
+      case "/long": {
+        const name = url.searchParams.get("name") || "x";
+        const bytes = Number(url.searchParams.get("bytes") || "100");
+        for (let i = 0; i < n; i++) {
+          const head = `${name} ${i} `;
+          console.log(head + "x".repeat(Math.max(0, bytes - head.length)));
+        }
         await new Promise((resolve) => setTimeout(resolve, 300));
         return text("done");
       }

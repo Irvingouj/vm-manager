@@ -215,3 +215,102 @@ fn what_an_engine_process_takes_at_once_each_doing_little_is_all_answered() {
         held.engines_peak / MIB
     );
 }
+
+/// Red now: not known; finding 5 of the review of stage 2 says the memory
+/// reader assumes 8 MiB of growth a millisecond for a process with up to 8
+/// engine threads, so that threads that all touch pages at once could take a
+/// process past its limit before it is read. The test passes if the limit
+/// holds, and then pins the promise.
+///
+/// **Hostile**, and the rig is set as for the test above: the program and
+/// its engine processes are ended by the rig at 3,072 MiB (`start()` sets
+/// `memory_cap_mib(3072)`: the contract's bound is 2 GiB and 256 MiB, 2,304
+/// MiB, and the program's own memory is a few hundred MiB, so the rig's cap
+/// is about 3 GiB plus what the program needs, well below the run's own
+/// scope cap of 6 GiB); one program at a time (`locked()`); the one hostile
+/// route is sent only after a plain request has been answered and the
+/// engine process has its `application-process-started` record, so that it
+/// is sent to a program that has an engine process. Worst case while red:
+/// the engine process holds what 8 threads touching 64 MiB memories at once
+/// can take before the rig's next look (it looks every 50 ms or less) and
+/// the rig ends the program with its engine processes at 3,072 MiB; the
+/// hostile requests end with them.
+#[test]
+fn eight_requests_filling_webassembly_memory_at_once_never_take_the_process_past_its_limit() {
+    let _lock = locked();
+    let vm = start();
+    let alice = alice();
+    vm.request(APP, "/plain")
+        .as_user(&alice)
+        .send()
+        .expect_status(200);
+    let process = engine_of(&vm, APP);
+    let program = vm.pid();
+    let program_before = resident_bytes(program).expect("the program's memory can be read");
+
+    let (answers, held): (Vec<_>, _) = sampled(program, || {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|n| {
+                    let vm = &vm;
+                    scope.spawn(move || {
+                        vm.request(APP, "/wasm")
+                            .as_user(&User::new(&format!("mallory-{n}")))
+                            .timeout(Duration::from_secs(60))
+                            .try_send()
+                            .map(|r| r.status)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("a request thread"))
+                .collect()
+        })
+    });
+    let wrong: Vec<String> = answers
+        .iter()
+        .enumerate()
+        .filter_map(|(n, a)| match a {
+            Ok(500) => None,
+            Ok(status) => Some(format!("request {n}: status {status}")),
+            Err(e) => Some(format!(
+                "request {n}: no answer: {}",
+                e.chars().take(100).collect::<String>()
+            )),
+        })
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "expected each of the 8 requests at once to /wasm to be answered the fixed `500`, these were not:\n{}",
+        wrong.join("\n")
+    );
+
+    let ended = wait_for_ended(&vm, APP, 1, Duration::from_secs(10));
+    let record = &ended[0];
+    assert_eq!(
+        record["process"].as_u64(),
+        Some(u64::from(process)),
+        "process in {record}"
+    );
+    assert_eq!(record["reason"], "memory", "reason in {record}");
+    assert!(
+        held.engines_peak <= HELD_AT_MOST,
+        "expected the engine process (and any it started) never to hold more than 2 GiB and 256 MiB together while 8 requests filled memory at once, sampled every 50 ms; it held {} MiB",
+        held.engines_peak / MIB
+    );
+    assert!(
+        held.program_peak <= program_before + 256 * MIB,
+        "expected the program's own memory not to grow by more than 256 MiB; it grew from {} MiB to {} MiB",
+        program_before / MIB,
+        held.program_peak / MIB
+    );
+
+    // The program serves on; a plain request, after any wait it is told to
+    // make, is answered `200`.
+    assert_eq!(vm.pid(), program, "expected the same program process");
+    assert!(alive(program), "expected the program to be there");
+    if let Some(problem) = serves_again_problem(&vm, APP, OTHER) {
+        panic!("expected the program to serve on after the limit ended the process: {problem}");
+    }
+}

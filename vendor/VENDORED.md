@@ -11,6 +11,7 @@ Only crates we change are copied here (ADR 0002). Everything else is a git or cr
 - Wired in by `[patch."https://github.com/openworkers/openworkers-runtime-v8"]` in `../Cargo.toml`, so our manifests still name the upstream tag. The crate is excluded from our workspace and is not held to our lint settings.
 - The unmodified copy is its own commit ("Vendor openworkers-runtime-v8 v0.18.7 unmodified"), so `git diff <that commit> -- vendor/openworkers-runtime-v8` shows exactly our changes.
 - Taken from the throwaway spike branches `spike/execution-core-cross-platform` and `spike/identity-pass-through`, where the patches were written and tested (`docs/research/execution-core-on-three-platforms.md`, `docs/research/identity-pass-through.md`).
+- Used by `vibe-engine` (`crates/engine`) alone, with `openworkers-core`: the program (`crates/vibe`) names no crate of the runtime (`blackbox/tests/structure_crates.rs`). Where a patch below speaks of the program-side `StreamManager` (the bodies of host calls and the request's own body on the program's side, in the patches of ADR 0024's seam, 40 and after) or of the request Ingress hands the runner, the program has its own since: `body_streams::BodyStreams` and `runner::Incoming`. The runtime's `StreamManager` keeps the code's streams in the engine process, and the engine crate converts between the protocol's messages and the runtime's.
 
 
 ## openworkers-serde-v8
@@ -211,7 +212,7 @@ CONTRACT.md, "A host call's arguments are bounded": the host takes a copy of a c
 | `src/runtime/stream_manager.rs` (`check_guest_stream`) | A stream of the guest's own counts against the 16 while it is open: its sender is in the manager's map and its receiver has not been dropped. One closed (the platform's glue closes the stream of a put when the put is answered, whether or not the host took it) or whose reader has gone stops counting, though its id stays the guest's own for the rest of the request (patch 12's refusals are unchanged). Before, every stream the guest made counted until the request ended, so twenty puts refused before their body was taken left no stream for the next. One the guest ended that nobody read still counts: what was written to it is held. The open ones are kept in a list of their own (`guest_open`, at most 16, pruned at each check), so a check does not walk every stream the request made. And since closed streams no longer hold a place, the set of ids (kept for the request, patch 12) is bounded by `MAX_GUEST_STREAMS_MADE` (16,384): the stream past it is refused as the 17th open one is, with an error thrown to the guest. |
 | `src/js/env.js` (`invoke`) | Arguments not given are passed as they are (`undefined`), no longer turned into `null` before the native: the host counts them as size 0 (blackbox/CONTRACT.md, "A host call's arguments are bounded"), and the native makes them `null` on the host's side, exactly as the rewrite did. |
 
-The host answers a refused call `{ error: { kind: "limit", limit: "arguments" } }` and writes its `host-call` record (`crates/vibe/src/runner/host.rs`). The engine holds each request's call count and exact argument bytes until its answer; the program holds only its own and each Application's bytes (`crates/vibe/src/engine/mod.rs`, `crates/vibe/src/gateway/calls.rs`). Measured with `blackbox/tests/host_call_memory.rs`: before the patch, one request giving one string of 1 MiB to 400 calls that wait rose the program's resident memory by 418 MiB, and 4 requests of calls of 20 MiB by 1052 MiB; after it, the same shapes rise by no more than the tests' own bounds (a call past the per-call text or value bound is refused before a `Value` is built; a call past a held bound is refused before it is parsed). The scan is pinned by unit tests against a walk of the parsed `Value` (`crates/vibe/src/runner/host.rs`), which run with the host's own tests: the vendored crate is excluded from the workspace, and its own test target cannot be built on a machine without the network.
+The host answers a refused call `{ error: { kind: "limit", limit: "arguments" } }` and writes its `host-call` record (`crates/vibe/src/runner/host.rs`). The engine holds each request's call count and exact argument bytes until its answer; the program holds only its own and each Application's bytes (`crates/engine/src/local.rs`, `crates/vibe/src/gateway/calls.rs`). Measured with `blackbox/tests/host_call_memory.rs`: before the patch, one request giving one string of 1 MiB to 400 calls that wait rose the program's resident memory by 418 MiB, and 4 requests of calls of 20 MiB by 1052 MiB; after it, the same shapes rise by no more than the tests' own bounds (a call past the per-call text or value bound is refused before a `Value` is built; a call past a held bound is refused before it is parsed). The scan is pinned by unit tests against a walk of the parsed `Value` (`crates/engine/src/host.rs`, beside the engine's reading of a call's decision), which run with the engine crate's own tests: the vendored crate is excluded from the workspace, and its own test target cannot be built on a machine without the network.
 
 ### Patch 18: the natives of the kinds the platform does not serve are never put into a context
 
@@ -666,5 +667,120 @@ Held by `blackbox/tests/storage_stream_put.rs`
 (`a_body_given_to_a_put_and_read_at_once_is_written_whole_and_the_read_gets_nothing`)
 and `blackbox/tests/outbound_streams.rs`
 (`a_body_given_to_a_call_and_read_at_once_is_sent_whole_or_rejected_and_the_read_gets_nothing`).
+
 The outbound test's expectation for a body begun before the call is disputed:
 the pre-split Gateway takes and uploads that stream's remaining receiver.
+
+### Patch 49: Linux CPU limits need no signal pipe
+
+ADR 0024, "Where the boundary is": the hidden engine child inherits only its
+two channels and standard error. The Linux CPU enforcer's signal-hook Tokio
+stream opened a self-pipe (and its Tokio I/O driver); use `sigwaitinfo` for
+the watchdog instead, so timer delivery needs no signal-pipe descriptors. The
+standalone runtime keeps the signal-hook path unless its host opts in.
+
+| File | Change |
+|---|---|
+| `src/security/cpu_enforcer.rs` (`prepare_cpu_signal_handling`, `sigwait_signal_thread`) | A host may block `SIGALRM` before making threads and select a blocking `sigwaitinfo` watchdog. Worker threads inherit the mask; the existing timer payload still identifies the request to terminate. Without the opt-in, the original signal-hook Tokio stream is used. |
+| `src/security/mod.rs` | Re-exports the opt-in for the embedding host. |
+| `Cargo.toml` | Requests only the Tokio features this crate uses instead of `full`. |
+
+The hidden child calls `prepare_cpu_signal_handling` before creating its
+runtime or engine threads. This avoids the signal stream's extra descriptors
+without changing CPU-limit behavior.
+
+### Patch 50: an externally sent SIGSEGV still ends the process
+
+V8 installs a SIGSEGV handler to report synchronous faults. It resets SIGSEGV
+to its default disposition and returns; a synchronous fault then repeats and
+ends the process, but a SIGSEGV sent by another process has no faulting
+instruction to retry and is consumed.
+
+| File | Change |
+|---|---|
+| `src/security/external_segv.rs` | After V8 initializes, a siginfo wrapper forwards synchronous faults to V8's original handler. For a software-generated SIGSEGV, it restores the default disposition and sends the signal again, so the operating system reports the actual signal to the parent. |
+| `src/security/mod.rs`, `src/platform.rs` | Exposes and installs the wrapper immediately after V8 initialization. |
+
+Held by `blackbox/tests/process_fault.rs`
+(`a_segmentation_fault_sent_from_outside_ends_the_applications_requests_in_flight_and_nobodys_else`).
+
+### Patch 51: every out-of-memory end of V8 leaves the process with one exit code
+
+ADR 0024, "The memory limit": whether the program records `memory` or `fault` is decided by what happened, never by what the process wrote to standard error. V8 ends the process by `abort` (a signal) when an allocation cannot be made, so the host had to read the text on standard error.
+
+| File | Change |
+|---|---|
+| `src/security/heap_limit.rs` | `OUT_OF_MEMORY_EXIT_CODE` (120), the one home of the number. The isolate's OOM error handler (`oom_error_handler`) ends the process with `_exit(OUT_OF_MEMORY_EXIT_CODE)` instead of returning to V8's `abort`. A process-wide fatal error handler (`fatal_error_handler`, installed once by `install_heap_limit_callback`) does the same for V8's fatal messages that are an allocation V8 cannot make (`out of memory`, `invalid size error`, `allocation failed`); every other fatal error returns to V8, which aborts as before. |
+| `src/security/mod.rs` | Exports `OUT_OF_MEMORY_EXIT_CODE`. |
+
+The program reads its own copy, `vibe_protocol::boundary::OUT_OF_MEMORY_EXIT_CODE` (`crates/vibe/src/engine_processes/mod.rs`), which the engine crate holds equal to this one when it is built (`const _: () = assert!(..)` in `crates/engine/src/lib.rs`).
+
+### Patch 52: the build script watches the bindings folder
+
+`src/runtime/bindings.rs` became the folder `src/runtime/bindings/`. The build
+script still named the file, which does not exist, and Cargo runs a build
+script again on every build when a path it watches is missing: every
+`cargo build` compiled the runtime and `vibe` again.
+
+| File | Change |
+|---|---|
+| `build.rs` | `cargo:rerun-if-changed=src/runtime/bindings` (the folder) instead of `src/runtime/bindings.rs`. |
+
+### Patch 51, amended: which texts the fatal handler reads, and why
+
+`src/security/heap_limit.rs`: the process-wide fatal handler now also ends the
+process with `OUT_OF_MEMORY_EXIT_CODE` for `FATAL("Invalid size")`
+(`runtime/runtime-internal.cc`), which the text `invalid size error` did not
+cover. Its comment lists the places in V8 that end there and the ones that do
+not (read in `openworkers-v8` 152.2.0): V8 offers no fact apart from the text
+for these, so the text match stays; the fact without a text (the isolate's OOM
+callback) is what [`oom_error_handler`] already uses.
+
+### Patch 53: a call made while the script loads lives into the first request
+
+A context's script is evaluated before the first request begins. A call the
+script made then (an invoke binding's call at the top level) that was not
+answered at once was cancelled by the scheduler when `exec` began the first
+request (`SchedulerMessage::BeginRequest` cancels the scope of the request
+before, for contexts that are reused), and `Worker::exec` first ran `reset()`,
+which drains the callbacks that had arrived and forgets the ones registered
+(for the same reason); its promise was never settled for the code, and the
+request never answered. With the engine in a process of its own
+no call is answered at once (it crosses a channel), so every host call made at
+the top level was lost (`hostile-at-load`, `calls-at-load`, `host-call-at-load`
+of the black-box tests). Stage 1 had them answered inline, in the same
+process.
+
+| File | Change |
+|---|---|
+| `src/runtime/scheduler.rs` | `run_event_loop` keeps `first_request`; the first `BeginRequest` of a context does not cancel the scope or clear the sockets, so what the script started while loading belongs to the first request. Every later `BeginRequest` cancels as before. |
+| `src/execution_context.rs` | `ExecutionContext` keeps `fresh` (true from `new`, false from `from_cached`); the first `reset()` of a context does not drain `callback_rx` or clear the callback tables (steps 4 and 6), so the answers to calls made while loading, and the functions that settle them, are there when the first event runs. Every later `reset()` clears as before. |
+
+Held by `blackbox/tests/no_request_in_flight.rs`
+(`a_host_call_at_the_top_level_while_loading_is_refused_with_no_request`),
+`blackbox/tests/hostile.rs`
+(`overwriting_globals_and_built_ins_before_the_handler_changes_nothing`) and
+`blackbox/tests/host_call_held.rs`
+(`a_call_made_with_no_request_in_flight_past_a_bound_is_limit_not_no_request`).
+
+### Patch 54: a stream given to a call is not the code's to cancel
+
+CONTRACT.md, "Storage", the stream a put or a `fetch` takes: once a call has
+been given a stream as its body, the code cannot end it from the side. The
+raw `__nativeStreamCancel` reached `StreamManager::cancel_stream` for any id
+the code knew, its own pumped stream included, after a put or a `fetch` had
+taken it: the call's source went away and the call was given up, or went on
+with a body cut short (`storage_stream_taken.rs`). Every way to a cancel (the
+binding, the scheduler's `StreamCancel`, the glue's own captured copy of the
+function) goes through `cancel_stream`, so the rule is there.
+
+| File | Change |
+|---|---|
+| `src/runtime/stream_manager.rs` (`call_held`, `is_given_to_call`, `hold_for_call`, `release_call_hold`) | `cancel_stream` does nothing for a stream a call has taken (`taken`), claims (a host-fed one, `call_claims`) or holds while the host decides (a guest's own, `call_held`, counted: two calls may name one stream). `close_stream_contents`, `clear` and `end_except` forget the hold with the stream. |
+
+The hold is taken by `crates/engine/src/host.rs` (`CallHold`) when the call is
+made and let go when the host has decided (the call took the stream, which
+marks it `taken`, or let it go). A write, an end or an error of the code's own
+stream given to a call is how the code feeds that body, and stays allowed; an
+id that is not the code's own is refused as before (patch 12); a second take
+finds no receiver. Held by `blackbox/tests/storage_stream_taken.rs`.

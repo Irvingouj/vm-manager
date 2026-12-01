@@ -34,8 +34,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::application_name::ApplicationName;
+use crate::boundary::BodyMessage;
 use bytes::Bytes;
-use openworkers_runtime_v8::runtime::stream_manager::StreamChunk;
 use tokio::sync::{mpsc, watch};
 
 pub mod bodies;
@@ -226,7 +226,9 @@ pub enum Failure {
     #[error("the place of files cannot be used now")]
     Unavailable,
     /// Given up: its request ended or its Application was disabled. Looked
-    /// at before a put's landing step, and by the put's own body loop; a
+    /// at before a put's landing step, and by the put's own body loop, and
+    /// answered by a put whose body's source went away without a word
+    /// (`BodyMessage::Gone`, or its channel closed before its end); a
     /// put given up while its last system calls run (the rename, the
     /// `fsync`s) may have landed, whole, as one past its time may.
     #[error("the operation was given up")]
@@ -348,7 +350,7 @@ pub trait Backend: Send + Sync {
 pub enum Source {
     Whole(Bytes),
     Stream {
-        chunks: mpsc::Receiver<StreamChunk>,
+        chunks: mpsc::Receiver<BodyMessage>,
         length: Option<u64>,
     },
 }

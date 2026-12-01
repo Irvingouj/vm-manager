@@ -399,6 +399,24 @@ impl Raw {
         self.stream.shutdown(std::net::Shutdown::Both).ok();
     }
 
+    /// Closes the client's side of the connection for writing only (the
+    /// connection stays open for reading): the body, if any is unfinished,
+    /// is ended by the client's end of the stream.
+    pub fn close_write(&self) {
+        // A connection already gone is what this wants: the error is moot.
+        self.stream.shutdown(std::net::Shutdown::Write).ok();
+    }
+
+    /// Resets the connection: `SO_LINGER` set to zero and the socket
+    /// dropped, which sends a reset (what a client that crashed, or a load
+    /// balancer that gave up, sends), not a clean close. No other handle of
+    /// the connection (a [`Writer`]) may be alive.
+    pub fn reset(self) {
+        // A connection already gone is what this wants: the error is moot.
+        rustix::net::sockopt::set_socket_linger(&self.stream, Some(Duration::ZERO)).ok();
+        drop(self.stream);
+    }
+
     /// Forgets the answer read so far, keeping the bytes that follow it in
     /// the buffer, for the next answer of a kept connection.
     fn forget_answer(&mut self) {

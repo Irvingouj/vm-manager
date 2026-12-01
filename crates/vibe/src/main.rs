@@ -52,6 +52,7 @@ struct Cli {
 /// The longest start-up may spend on the platform database: connecting,
 /// creating it, bringing its structure up to date, reading what serves.
 const DATABASE_START_TIMEOUT: Duration = Duration::from_secs(12);
+const SERVER_STOP_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Subcommand)]
 enum Command {
@@ -144,6 +145,10 @@ enum Command {
     /// The project's local runs: what they recorded (operation-log,
     /// change-history), and reset, which starts the local databases over.
     Local(tool::LocalArgs),
+    /// An Application's engine process, started by the program itself with
+    /// the hidden flag `--vibe-engine` and never by a person (ADR 0024).
+    #[command(long_flag = vibe::engine_processes::ENGINE_FLAG, hide = true)]
+    Engine,
 }
 
 #[derive(clap::Args)]
@@ -245,6 +250,8 @@ enum StartFailed {
     Open(#[from] platform_db::OpenError),
     #[error("cannot start the server's runtime: {0}")]
     ServerRuntime(std::io::Error),
+    #[error("{0}")]
+    Signals(#[from] vibe::signals::ListenError),
     #[error("cannot start the runtime: {0}")]
     Runtime(std::io::Error),
     #[error("the platform database did not answer in time")]
@@ -386,6 +393,15 @@ fn main() -> ExitCode {
         }
     };
     match cli.command {
+        // An Application's engine process: the program started its own
+        // executable with the hidden flag (ADR 0024).
+        Some(Command::Engine) => match vibe_engine::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                say_on_stderr(&format!("vibe engine: {error}"));
+                ExitCode::FAILURE
+            }
+        },
         _ if cli.version => match version() {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
@@ -449,9 +465,10 @@ fn say_on_stderr(line: &str) {
 /// Written through a handle, so that a closed standard output is an error,
 /// not a panic.
 fn version() -> std::io::Result<()> {
-    let snapshot = match openworkers_runtime_v8::platform::get_snapshot() {
-        Some(_) => "present",
-        None => "none",
+    let snapshot = if vibe_engine::has_startup_snapshot() {
+        "present"
+    } else {
+        "none"
     };
     let mut out = std::io::stdout().lock();
     writeln!(out, "vibe {}", env!("CARGO_PKG_VERSION"))?;
@@ -530,6 +547,10 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
         .build()
         .map_err(StartFailed::ServerRuntime)?;
     runtime.block_on(async move {
+        let mut signals = vibe::signals::Signals::listen(&[
+            vibe::signals::Stop::Interrupt,
+            vibe::signals::Stop::Terminate,
+        ])?;
         let limits = Limits {
             pool: PoolLimits::default(),
             executor: executor::Limits::default(),
@@ -702,7 +723,19 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
             decides_opening: true,
             usage: Some(usage),
         });
-        server::serve(listener, ingress, server::Limits::default(), tls).await;
+        // The platform's own surfaces are routed in `hosts` (ADR 0030), as
+        // `server::serve` does; the program stops on the first signal.
+        server::serve_until(
+            vec![listener],
+            Arc::new(vibe::hosts::Hosts::new(Arc::clone(&ingress))),
+            server::Limits::default(),
+            tls,
+            async move {
+                signals.next().await;
+            },
+        )
+        .await;
+        ingress.runner.stop(SERVER_STOP_WAIT).await;
         watching.shutdown().await;
         storage.files.stop(vibe::storage::files::STOP_WAIT).await;
         drop(writer);

@@ -37,7 +37,12 @@ use support::{code_of, hold, root, rust_files};
 /// and its text without comments and without its test module.
 fn sources() -> Vec<(String, String)> {
     let mut files = Vec::new();
-    for folder in ["crates/vibe/src", "crates/authz/src"] {
+    for folder in [
+        "crates/vibe/src",
+        "crates/protocol/src",
+        "crates/engine/src",
+        "crates/authz/src",
+    ] {
         rust_files(&root().join(folder), &mut files);
     }
     files.sort();
@@ -206,7 +211,12 @@ fn facts() -> &'static Vec<(String, scan::Facts)> {
     static FACTS: OnceLock<Vec<(String, scan::Facts)>> = OnceLock::new();
     FACTS.get_or_init(|| {
         let mut files = Vec::new();
-        for folder in ["crates/vibe/src", "crates/authz/src"] {
+        for folder in [
+            "crates/vibe/src",
+            "crates/protocol/src",
+            "crates/engine/src",
+            "crates/authz/src",
+        ] {
             rust_files(&root().join(folder), &mut files);
         }
         files.sort();
@@ -952,10 +962,10 @@ fn no_code_is_included_that_the_scan_does_not_read() {
 }
 
 /// Where a `Drop` writes to something: a count or a flag released, never a
-/// buffer that held a secret (`engine/mod.rs`: a hold on a bound; `sent.rs`: a
+/// buffer that held a secret (`engine/src/local.rs`: a hold on a bound; `sent.rs`: a
 /// body's control; `shares.rs`: a count of users).
 const WIPES_ALLOWED: [(&str, usize); 3] = [
-    ("crates/vibe/src/engine/mod.rs", 1),
+    ("crates/engine/src/local.rs", 1),
     ("crates/vibe/src/sent.rs", 1),
     ("crates/vibe/src/shares.rs", 1),
 ];
@@ -1495,7 +1505,7 @@ const THROTTLES_ALLOWED: [(&str, usize); 16] = [
     ("crates/vibe/src/credentials.rs", 2),
     // A deadline: the request's own end, past which a printed line the full
     // queue cannot take is dropped (a synchronous callback, no timer).
-    ("crates/vibe/src/engine/host.rs", 1),
+    ("crates/engine/src/host.rs", 1),
     // What was kept and for how long (a cache with its age).
     ("crates/vibe/src/oidc/provider.rs", 2),
     // A deadline: the call's own 30 seconds.

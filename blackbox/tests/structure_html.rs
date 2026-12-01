@@ -89,7 +89,13 @@ fn declared_test_files(files: &[(String, String)]) -> BTreeSet<String> {
 /// without comments and without its test modules.
 fn sources() -> Vec<(String, String)> {
     let mut files = Vec::new();
-    rust_files(&root().join("crates/vibe/src"), &mut files);
+    for folder in [
+        "crates/vibe/src",
+        "crates/protocol/src",
+        "crates/engine/src",
+    ] {
+        rust_files(&root().join(folder), &mut files);
+    }
     files.sort();
     let mut read = Vec::new();
     for file in files {

@@ -38,6 +38,15 @@ mod manifest;
 const LOG: &str = "crates/vibe/src/log.rs";
 const TOOL: &str = "crates/vibe/src/tool/";
 const MAIN: &str = "crates/vibe/src/main.rs";
+/// The engine process's side of its two channels. Its standard input and
+/// standard output are not streams it prints to: they are the two socket
+/// pairs the program gave it (docs/adr/0024), and this file takes each once,
+/// as a channel (standard input is not a stream this test reads as a print;
+/// standard output is). What it writes to standard error when it leaves by
+/// itself is `main.rs`'s `say_on_stderr`, a line of MAIN_PRINTS. Exact, by
+/// its text, so that a line that prints is looked at.
+const ENGINE_CHANNELS: &str = "crates/engine/src/child.rs";
+const ENGINE_CHANNEL_PRINTS: [&str; 1] = ["std::io::stdout in fn output"];
 
 /// What `main.rs` prints, each by its text: what a command line gets wrong,
 /// and the tool's ending. Exact: replacing one of them is a new line to look
@@ -61,11 +70,14 @@ const BY_NAME: [(&str, usize); 0] = [];
 /// ordinary course is `info`), which no test can apply to a name; this table
 /// is the record of what was chosen, and it is read both ways against the
 /// source (ADR 0028). Adding an event, or changing a level, is a line here.
-const EVENTS: [(&str, &str); 85] = [
+const EVENTS: [(&str, &str); 89] = [
     ("accept-failed", "Warn"),
     ("answer-not-written", "Error"),
     ("application-disabled", "Info"),
     ("application-enabled", "Info"),
+    ("application-process-ended", "Info"),
+    ("application-process-not-started", "Info"),
+    ("application-process-started", "Info"),
     ("application-unknown", "Warn"),
     ("capture-changed-outside", "Error"),
     ("contributors-changed", "Info"),
@@ -73,6 +85,7 @@ const EVENTS: [(&str, &str); 85] = [
     ("credentials-sealed-old-copies", "Info"),
     ("credentials-sealing-incomplete", "Error"),
     ("engine-failed", "Error"),
+    ("engine-fault", "Info"),
     ("grant-revoked", "Info"),
     ("grant-set", "Info"),
     ("grant-unsettled", "Warn"),
@@ -154,7 +167,12 @@ const EVENTS: [(&str, &str); 85] = [
 /// (the test fails on one that is described).
 const UNDESCRIBED: [&str; 0] = [];
 
-const PROGRAM_FOLDERS: [&str; 2] = ["crates/vibe/src", "crates/authz/src"];
+const PROGRAM_FOLDERS: [&str; 4] = [
+    "crates/vibe/src",
+    "crates/protocol/src",
+    "crates/engine/src",
+    "crates/authz/src",
+];
 
 fn program() -> Program {
     let mut files = Vec::new();
@@ -179,12 +197,17 @@ fn program() -> Program {
 fn disallowed_prints(found: &Program) -> Vec<String> {
     let mut problems = Vec::new();
     let mut main_prints: Vec<&str> = Vec::new();
+    let mut engine_prints: Vec<&str> = Vec::new();
     for (file, what) in &found.prints {
         if file == LOG || file.starts_with(TOOL) {
             continue;
         }
         if file == MAIN {
             main_prints.push(what);
+            continue;
+        }
+        if file == ENGINE_CHANNELS {
+            engine_prints.push(what);
             continue;
         }
         problems.push(format!(
@@ -201,6 +224,18 @@ fn disallowed_prints(found: &Program) -> Vec<String> {
             "{MAIN} prints {main_prints:?} and this test knows {expected:?}: what the program \
              has to say while it serves is a record; a command line's own message is a new \
              line of MAIN_PRINTS"
+        ));
+    }
+    engine_prints.sort_unstable();
+    let mut expected: Vec<&str> = ENGINE_CHANNEL_PRINTS.to_vec();
+    expected.sort_unstable();
+    // Read only where the file is among what was read (the self-tests read
+    // one file of their own).
+    if !engine_prints.is_empty() && engine_prints != expected {
+        problems.push(format!(
+            "{ENGINE_CHANNELS} names a standard stream {engine_prints:?} and this test knows \
+             {expected:?}, the one that takes standard output as the operations channel. An \
+             engine process prints nothing; what it has to say crosses the channels"
         ));
     }
     problems

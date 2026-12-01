@@ -26,7 +26,6 @@ use hyper::header::{
     HOST, HeaderMap, HeaderName, HeaderValue, LOCATION, TRANSFER_ENCODING, USER_AGENT,
 };
 use hyper::{Method, Request};
-use openworkers_runtime_v8::runtime::stream_manager::{StreamChunk, StreamId, StreamManager};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -37,6 +36,8 @@ use super::{
     Activity, Busy, Decision, Failed, MALFORMED, OperationLogFailed, Operations, OperationsBusy,
     PlatformGateway, Refusal, Said,
 };
+use crate::body_streams::{BodyStreams, StreamId};
+use crate::boundary::BodyMessage;
 use crate::log;
 use crate::open::Open;
 use crate::oplog::{Actor, Ending, Entry, Operation, OperationLog, Outcome};
@@ -178,7 +179,7 @@ enum Payloads {
     Text(Bytes),
     /// A stream: given to the first hop, and not to another.
     Stream {
-        chunks: Option<mpsc::Receiver<StreamChunk>>,
+        chunks: Option<mpsc::Receiver<BodyMessage>>,
         length: Option<u64>,
     },
 }
@@ -285,7 +286,11 @@ impl PlatformGateway {
             Ok(target) => target,
             Err(host) => {
                 let refusal = not_https(host.as_deref());
-                return self.refused_call(in_flight, activity, &refusal, host, admitted);
+                let refused = self.refused_call(in_flight, activity, &refusal, host, admitted);
+                return FetchDecision {
+                    decision: refused.decision.handing_back(),
+                    host: refused.host,
+                };
             }
         };
         let text = target.text.clone();
@@ -297,8 +302,8 @@ impl PlatformGateway {
         // it. Taken only for a call that is allowed.
         let streams = in_flight.streams.get();
         let known = match &body {
-            BodyArg::Native(id) => streams.is_some_and(|s| s.is_host_fed(*id)),
-            BodyArg::Pumped { id, .. } => streams.is_some_and(|s| s.is_guest_stream(*id)),
+            BodyArg::Native(id) => streams.is_some_and(|s| s.is_program_fed(*id)),
+            BodyArg::Pumped { id, .. } => streams.is_some_and(|s| s.is_guest(*id)),
             BodyArg::None | BodyArg::Text(_) | BodyArg::Busy => true,
         };
         if !known {
@@ -323,7 +328,7 @@ impl PlatformGateway {
                         BodyArg::Pumped { length, .. } => *length,
                         _ => self.length_of(in_flight, id),
                     };
-                    match streams.and_then(|streams| streams.take_receiver(id)) {
+                    match streams.and_then(|streams| streams.take(id)) {
                         Some(chunks) => Payloads::Stream {
                             chunks: Some(chunks),
                             length,
@@ -404,9 +409,12 @@ impl PlatformGateway {
         let entry_host = host.clone();
         let has_entry =
             host.is_some() || matches!(reason, super::NO_REQUEST | super::APPLICATION_DISABLED);
-        // Answered now (inside the code's call) or when its entry is written
-        // (after the code's turn): by what the refusal is, never by how fast
-        // the entry happens to be written (`Decision::pending`).
+        // The kind of the decision says whether the call took work, by what
+        // the refusal is, never by how fast its entry happens to be written:
+        // a refusal with no entry, or one answered at once while no request
+        // is in flight, is answered with none (a body of the code's own is
+        // handed back); a refusal in flight is answered once its entry is
+        // written (the body stays the call's).
         let decision = if !has_entry {
             drop(admitted);
             Decision::answered(Some(reason), said)
@@ -871,6 +879,10 @@ impl Work {
             Ok(Err(Exchanged::Headers)) => Hop::Failed(limit(LimitWord::Headers)),
             Ok(Err(Exchanged::BodyTooLarge)) => Hop::Failed(limit(LimitWord::Bytes)),
             Ok(Err(Exchanged::BodyFailed)) => Hop::Failed(Failed::body_failed()),
+            // The body's source went away without a word: its request
+            // ended, or its engine process did. The call is given up as
+            // one whose request ended, whichever the program saw first.
+            Ok(Err(Exchanged::BodyGone)) => Hop::Ended,
             Ok(Ok(head)) => Hop::Head(Box::new(head)),
         }
     }
@@ -969,10 +981,10 @@ impl Work {
             let Some(streams) = self.in_flight.streams.get() else {
                 return unavailable();
             };
-            let Some(id) = streams.create_stream("fetch".to_owned()) else {
+            let Some(id) = streams.create() else {
                 return unavailable();
             };
-            streams.mark_host_fed(id);
+            streams.mark_program_fed(id);
             let pump = pump(
                 Arc::clone(streams),
                 id,
@@ -1060,8 +1072,8 @@ async fn held_up<T>(
 /// bytes keep being taken: each further piece taken has [`wire::STALL`] to
 /// come, so that a slow taker is waited for and one that takes nothing is
 /// not.
-async fn drained(streams: &StreamManager, id: StreamId, bodies: &Bodies) {
-    let Some(sender) = streams.sender(id) else {
+async fn drained(streams: &BodyStreams, id: StreamId, bodies: &Bodies) {
+    let Some(sender) = streams.feed(id) else {
         return;
     };
     loop {
@@ -1088,7 +1100,7 @@ async fn drained(streams: &StreamManager, id: StreamId, bodies: &Bodies) {
 /// its `content-length`, no byte for 30 seconds, more than 5 GiB) fails the
 /// stream: never ended as if whole.
 fn pump(
-    streams: Arc<StreamManager>,
+    streams: Arc<BodyStreams>,
     id: StreamId,
     mut body: hyper::body::Incoming,
     mut connection: wire::Connection,
@@ -1142,7 +1154,7 @@ fn pump(
                         // sent to) has 30 seconds for each piece: a body on
                         // which no byte moves is failed in either direction.
                         match held_up(
-                            streams.write_chunk(id, StreamChunk::Data(piece)),
+                            streams.write(id, BodyMessage::Chunk(piece)),
                             cap,
                             &bodies,
                             id,
@@ -1165,15 +1177,7 @@ fn pump(
         };
         match outcome {
             Ok(()) => {
-                drop(
-                    held_up(
-                        streams.write_chunk(id, StreamChunk::Done),
-                        None,
-                        &bodies,
-                        id,
-                    )
-                    .await,
-                );
+                drop(held_up(streams.write(id, BodyMessage::End), None, &bodies, id).await);
             }
             Err(reason) => {
                 // What was passed before the failure is taken first, so
@@ -1184,7 +1188,7 @@ fn pump(
                 // gives the failure (`SentStream` is pending once first).
                 drop(
                     held_up(
-                        streams.write_chunk(id, StreamChunk::Error(reason.words().to_owned())),
+                        streams.write(id, BodyMessage::Failure(reason.words().to_owned())),
                         None,
                         &bodies,
                         id,
@@ -1200,7 +1204,7 @@ fn pump(
         // once when the stream is closed here (cancelled, or the request
         // over); a body being sent empties as the client takes it.
         drained(&streams, id, &bodies).await;
-        streams.finish_host_fed_source(id);
+        streams.source_finished(id);
         bodies.release(id);
         drop(holding);
     })

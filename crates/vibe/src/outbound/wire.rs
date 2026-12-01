@@ -20,11 +20,11 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use crate::boundary::BodyMessage;
 use bytes::Bytes;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use openworkers_runtime_v8::runtime::stream_manager::StreamChunk;
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
@@ -146,6 +146,10 @@ pub enum Failed {
     /// The call's own body was more than 5 GiB.
     #[error("the call's own body was more than 5 GiB")]
     BodyTooLarge,
+    /// The call's own body's source went away without a word: its request
+    /// ended, or its engine process did.
+    #[error("the call's own body's source went away")]
+    BodyGone,
 }
 
 /// What `Payload::failed` holds: nothing happened to the body.
@@ -154,6 +158,9 @@ const UPLOAD_WELL: u8 = 0;
 const UPLOAD_FAILED: u8 = 1;
 /// The body passed [`MOST_BODY_BYTES`].
 const UPLOAD_TOO_LARGE: u8 = 2;
+/// The body's source went away without a word ([`BodyMessage::Gone`]):
+/// the call is given up with its request, never failed `body-failed`.
+const UPLOAD_GONE: u8 = 3;
 
 /// The answer's status and headers, and what remains to be read.
 pub struct Head {
@@ -217,6 +224,8 @@ fn failure(error: &hyper::Error, uploaded: &AtomicU8) -> Failed {
         Failed::BodyTooLarge
     } else if uploaded == UPLOAD_FAILED {
         Failed::BodyFailed
+    } else if uploaded == UPLOAD_GONE {
+        Failed::BodyGone
     } else if error.is_parse_too_large() {
         Failed::Headers
     } else {
@@ -235,7 +244,7 @@ enum Source {
     Empty,
     Whole(Option<Bytes>),
     Stream {
-        chunks: mpsc::Receiver<StreamChunk>,
+        chunks: mpsc::Receiver<BodyMessage>,
         length: Option<u64>,
         sent: u64,
         stall: Pin<Box<Sleep>>,
@@ -261,7 +270,7 @@ impl Payload {
     }
 
     /// A body fed through `chunks`, chunked unless `length` is known.
-    pub fn stream(chunks: mpsc::Receiver<StreamChunk>, length: Option<u64>) -> Self {
+    pub fn stream(chunks: mpsc::Receiver<BodyMessage>, length: Option<u64>) -> Self {
         Self {
             source: Source::Stream {
                 chunks,
@@ -308,7 +317,7 @@ impl Body for Payload {
                     return Poll::Ready(None);
                 }
                 match chunks.poll_recv(cx) {
-                    Poll::Ready(Some(StreamChunk::Data(bytes))) => {
+                    Poll::Ready(Some(BodyMessage::Chunk(bytes))) => {
                         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                         *sent = sent.saturating_add(size);
                         if *sent > MOST_BODY_BYTES {
@@ -318,14 +327,20 @@ impl Body for Payload {
                         stall.as_mut().reset(Instant::now() + STALL);
                         Poll::Ready(Some(Ok(Frame::data(bytes))))
                     }
-                    Poll::Ready(Some(StreamChunk::Done)) => {
+                    Poll::Ready(Some(BodyMessage::End)) => {
                         *ended = true;
                         Poll::Ready(None)
                     }
-                    // An error, or a stream closed before its end.
-                    Poll::Ready(Some(StreamChunk::Error(_)) | None) => {
+                    // The code's stream errored, or the request's body
+                    // failed: the body failed, in words.
+                    Poll::Ready(Some(BodyMessage::Failure(_))) => {
                         *ended = true;
                         this.fail(UPLOAD_FAILED)
+                    }
+                    // The source went away without a word: given up.
+                    Poll::Ready(Some(BodyMessage::Gone) | None) => {
+                        *ended = true;
+                        this.fail(UPLOAD_GONE)
                     }
                     Poll::Pending => {
                         if stall.as_mut().poll(cx).is_ready() {
