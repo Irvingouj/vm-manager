@@ -21,10 +21,10 @@
 //! a million entries) either answers right or the program is ended by the
 //! rig; the test says which. None of this has been run by its author.
 
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use blackbox::body::memory_of;
+use blackbox::memory_cap::locked;
 use blackbox::natives::{alive, panic_lines, serves_problem_of};
 use blackbox::people::mallory;
 use blackbox::storage::sampled;
@@ -33,14 +33,6 @@ use blackbox::{Response, Vm, VmOptions};
 const HOSTILE: &str = "answer";
 const OTHER: &str = "payroll";
 const MIB: u64 = 1024 * 1024;
-
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-
-fn locked() -> MutexGuard<'static, ()> {
-    ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 fn start() -> Vm {
     Vm::start(

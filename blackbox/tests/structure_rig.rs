@@ -39,7 +39,13 @@
 //!   form). A User made from a variable, a field or a computed text, and a
 //!   literal that is not of a person's form (capitals, spaces, markup,
 //!   letters outside ASCII: the text a test tries on the program) are not
-//!   people and are allowed.
+//!   people and are allowed;
+//! - a helper written twice: a top-level function of `blackbox/tests/*.rs`
+//!   that is not a test, whose body (read as tokens: whitespace and comments
+//!   ignored, the name and the parameters not compared) is [`HELPER_TOKENS`]
+//!   tokens or more and is the body of a top-level function of another test
+//!   file too. A helper the files share has one home in `blackbox/src/` (for
+//!   the structure tests, `blackbox/tests/support/`).
 //!
 //! Unlike the program's structure tests, nothing is skipped by `#[test]` or
 //! `cfg(test)`: the rig is test code throughout.
@@ -58,7 +64,7 @@ use syn::visit::{self, Visit};
 use syn::{Expr, ExprCall, ItemFn, UseTree};
 
 mod support;
-use support::{root, rust_files};
+use support::{hold, root, rust_files};
 
 /// The rig's one home of a wait.
 const HOME: &str = "blackbox/src/wait.rs";
@@ -289,31 +295,6 @@ fn shown(file: &Path) -> String {
         .to_str()
         .unwrap()
         .replace('\\', "/")
-}
-
-/// Fails with every file whose count is over its row, and every row whose
-/// file now has fewer (the list only shrinks).
-fn hold(what: &str, advice: &str, found: &BTreeMap<String, usize>, allowed: &[(&str, usize)]) {
-    let allowed: BTreeMap<&str, usize> = allowed.iter().copied().collect();
-    let mut wrong = Vec::new();
-    for (file, has) in found {
-        let may = allowed.get(file.as_str()).copied().unwrap_or(0);
-        if *has > may {
-            wrong.push(format!(
-                "{file} has {has} of {what}; {may} allowed. {advice}"
-            ));
-        }
-    }
-    for (file, may) in allowed {
-        let has = found.get(file).copied().unwrap_or(0);
-        if has < may {
-            wrong.push(format!(
-                "{file} now has {has} of {what}, and this test allows {may}: lower the number \
-                 (the list only shrinks)."
-            ));
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
@@ -1052,4 +1033,278 @@ fn the_rig_s_lints_are_the_workspace_s_with_its_four_allowed() {
         "blackbox/Cargo.toml's [lints] must be the workspace's [workspace.lints] with only {RIG_ALLOWS:?} \
          set to \"allow\": copy what changed in the root Cargo.toml"
     );
+}
+
+/// The least size, in tokens (each identifier, literal and punctuation mark
+/// counts one, `::` two, and a pair of brackets one), of a helper's body
+/// that counts as written twice. Below it is a short call such as
+/// `Site::start(&[ada()])` (9): a name of the file's own for something the
+/// rig already has, which says what the file means by it. At it and above
+/// (`Vm::start(&VmOptions::new().stand_in_sign_in())` is 14) the body is a
+/// helper of its own. No body below it is in two files today.
+const HELPER_TOKENS: usize = 12;
+
+/// The files of `blackbox/tests/` that still hold a helper whose body is in
+/// another file too, with the number of such helpers and why. A helper the
+/// files share has one home in `blackbox/src/` (or, for the structure
+/// tests, `blackbox/tests/support/`).
+const HELPERS_TWICE_ALLOWED: [(&str, usize); 0] = [];
+
+/// A top-level function of a test file that is not a test: its name and
+/// its body as tokens.
+struct Helper {
+    name: String,
+    body: String,
+    tokens: usize,
+}
+
+/// How many tokens `stream` holds, a pair of brackets counting one.
+fn tokens_in(stream: &proc_macro2::TokenStream) -> usize {
+    stream
+        .clone()
+        .into_iter()
+        .map(|tree| match tree {
+            proc_macro2::TokenTree::Group(g) => 1 + tokens_in(&g.stream()),
+            _ => 1,
+        })
+        .sum()
+}
+
+/// Whether the attribute `#[..]` (its bracket's tokens) marks a test:
+/// `#[test]` by any path (`tokio::test`), or `#[cfg(test)]`.
+fn marks_test(attribute: &proc_macro2::TokenStream) -> bool {
+    let trees: Vec<proc_macro2::TokenTree> = attribute.clone().into_iter().collect();
+    let path: Vec<String> = trees
+        .iter()
+        .take_while(|t| !matches!(t, proc_macro2::TokenTree::Group(_)))
+        .filter_map(|t| match t {
+            proc_macro2::TokenTree::Ident(i) => Some(i.to_string()),
+            _ => None,
+        })
+        .collect();
+    match path.as_slice() {
+        [.., last] if last == "test" => true,
+        [only] if only == "cfg" => trees.iter().any(|t| match t {
+            proc_macro2::TokenTree::Group(g) => g
+                .stream()
+                .into_iter()
+                .any(|i| matches!(i, proc_macro2::TokenTree::Ident(i) if i == "test")),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+/// The top-level functions of `source` that are not tests, read as tokens:
+/// comments and whitespace are gone, and a function inside a test, a module
+/// or an `impl` is not top-level.
+fn helpers_of(source: &str) -> Vec<Helper> {
+    let stream: proc_macro2::TokenStream = source.parse().expect("a file of the rig tokenizes");
+    let trees: Vec<proc_macro2::TokenTree> = stream.into_iter().collect();
+    let mut found = Vec::new();
+    let mut test = false;
+    let mut name: Option<String> = None;
+    let mut i = 0;
+    while let Some(tree) = trees.get(i) {
+        match tree {
+            proc_macro2::TokenTree::Punct(p) if p.as_char() == '#' => {
+                if let Some(proc_macro2::TokenTree::Group(g)) = trees.get(i + 1) {
+                    test |= marks_test(&g.stream());
+                    i += 1;
+                }
+            }
+            proc_macro2::TokenTree::Ident(word) if word == "fn" => {
+                if let Some(proc_macro2::TokenTree::Ident(called)) = trees.get(i + 1) {
+                    name = Some(called.to_string());
+                }
+            }
+            proc_macro2::TokenTree::Punct(p) if p.as_char() == ';' => {
+                test = false;
+                name = None;
+            }
+            proc_macro2::TokenTree::Group(g) if g.delimiter() == proc_macro2::Delimiter::Brace => {
+                match name.take() {
+                    Some(called) if !test => found.push(Helper {
+                        name: called,
+                        body: g.stream().to_string(),
+                        tokens: tokens_in(&g.stream()),
+                    }),
+                    _ => {}
+                }
+                test = false;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    found
+}
+
+/// For each file of `files` (name, text), how many of its helpers of
+/// [`HELPER_TOKENS`] or more have a body that a helper of another file has
+/// too, and which.
+fn helpers_twice(files: &[(String, String)]) -> BTreeMap<String, Vec<String>> {
+    let mut by_body: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+    for (file, text) in files {
+        for helper in helpers_of(text) {
+            if helper.tokens >= HELPER_TOKENS {
+                by_body
+                    .entry(helper.body)
+                    .or_default()
+                    .insert((file.clone(), helper.name));
+            }
+        }
+    }
+    let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for holders in by_body.values() {
+        let files: BTreeSet<&String> = holders.iter().map(|(f, _)| f).collect();
+        if files.len() < 2 {
+            continue;
+        }
+        for (file, name) in holders {
+            let others: Vec<&str> = files
+                .iter()
+                .filter(|f| **f != file)
+                .map(|f| f.as_str())
+                .collect();
+            found
+                .entry(file.clone())
+                .or_default()
+                .push(format!("{name} (also in {})", others.join(", ")));
+        }
+    }
+    found
+}
+
+/// The test files of the rig, `blackbox/tests/*.rs`, with their text.
+fn test_files() -> Vec<(String, String)> {
+    rig_files()
+        .into_iter()
+        .filter(|(file, _)| {
+            file.strip_prefix("blackbox/tests/")
+                .is_some_and(|rest| !rest.contains('/'))
+        })
+        .collect()
+}
+
+#[test]
+fn a_helper_the_test_files_share_has_one_home() {
+    let twice = helpers_twice(&test_files());
+    let found: BTreeMap<String, usize> = twice.iter().map(|(f, h)| (f.clone(), h.len())).collect();
+    let named: Vec<String> = twice
+        .iter()
+        .map(|(f, h)| format!("{f}: {}", h.join("; ")))
+        .collect();
+    hold(
+        &format!(
+            "a helper of {HELPER_TOKENS} tokens or more whose body another test file has too ({})",
+            named.join(" | ")
+        ),
+        "Give the helper one home in `blackbox/src/` (the module of the thing it does, or a new \
+         small module named for it) and import it where the copies were; a helper of the \
+         structure tests goes to `blackbox/tests/support/`. Copies that differ only by a literal \
+         or a name become one function with a parameter. A copy that must stay is listed here \
+         with its reason",
+        &found,
+        &HELPERS_TWICE_ALLOWED,
+    );
+}
+
+#[test]
+fn the_check_for_helpers_written_twice_reads_what_it_should() {
+    let files = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(f, t)| ((*f).to_owned(), (*t).to_owned()))
+            .collect()
+    };
+    let counts = |pairs: &[(&str, &str)]| -> Vec<(String, usize)> {
+        helpers_twice(&files(pairs))
+            .into_iter()
+            .map(|(f, h)| (f, h.len()))
+            .collect()
+    };
+    let helper = "fn vm() -> Vm { Vm::start(&VmOptions::new().stand_in_sign_in()) }";
+    // The same body in two files, whatever the name, the parameters, the
+    // spacing, the comments and the visibility; counted in each file.
+    assert_eq!(
+        counts(&[("a.rs", helper), ("b.rs", helper)]),
+        [("a.rs".to_owned(), 1), ("b.rs".to_owned(), 1)]
+    );
+    assert_eq!(
+        counts(&[
+            ("a.rs", helper),
+            (
+                "b.rs",
+                "/// Doc.\npub(crate) fn start(_x: u8) -> Vm {\n    // A comment.\n    Vm::start(\n        &VmOptions::new()\n            .stand_in_sign_in(), /* more */\n    )\n}"
+            ),
+        ])
+        .len(),
+        0,
+        "a trailing comma is another token: not the same body"
+    );
+    assert_eq!(
+        counts(&[
+            ("a.rs", helper),
+            (
+                "b.rs",
+                "/// Doc.\npub(crate) fn start(_x: u8) -> Vm {\n    // A comment.\n    Vm::start(\n        &VmOptions::new()\n            .stand_in_sign_in() /* more */\n    )\n}"
+            ),
+        ]),
+        [("a.rs".to_owned(), 1), ("b.rs".to_owned(), 1)]
+    );
+    // After attributes, a `const`, a `use`, a struct and an `impl`.
+    assert_eq!(
+        counts(&[
+            ("a.rs", helper),
+            (
+                "b.rs",
+                &format!(
+                    "use x::y;\nconst N: usize = 3;\nstruct S {{ a: u8 }}\nimpl S {{ fn m() {{}} }}\n#[expect(dead_code, reason = \"r\")]\n{helper}"
+                )
+            ),
+        ])
+        .len(),
+        2
+    );
+    // Twice in one file only, or once in each of two files but different.
+    assert!(
+        counts(&[(
+            "a.rs",
+            &format!("{helper}\n{}", helper.replace("vm()", "vm2()"))
+        )])
+        .is_empty()
+    );
+    assert!(
+        counts(&[
+            ("a.rs", helper),
+            (
+                "b.rs",
+                &helper.replace("stand_in_sign_in", "administrators_group")
+            ),
+        ])
+        .is_empty()
+    );
+    // A test, a test module's function, a method and a function inside a
+    // test are not helpers of the file.
+    for not_a_helper in [
+        format!("#[test]\n{helper}"),
+        format!("#[tokio::test]\nasync {helper}"),
+        format!("#[test]\n#[ignore = \"needs Docker\"]\n{helper}"),
+        format!("#[cfg(test)]\n{helper}"),
+        format!("#[cfg(test)]\nmod tests {{ {helper} }}"),
+        format!("impl S {{ {helper} }}"),
+        format!("#[test]\nfn t() {{ {helper} }}"),
+    ] {
+        assert!(
+            counts(&[("a.rs", helper), ("b.rs", &not_a_helper)]).is_empty(),
+            "{not_a_helper}"
+        );
+    }
+    // A body below the threshold is not counted; one at it is.
+    let small = "fn site() -> Site { Site::start(&[ada()]) }";
+    let mut sizes: Vec<usize> = helpers_of(small).iter().map(|h| h.tokens).collect();
+    sizes.extend(helpers_of(helper).iter().map(|h| h.tokens));
+    assert_eq!(sizes, [9, 14]);
+    assert!(counts(&[("a.rs", small), ("b.rs", small)]).is_empty());
 }

@@ -1,13 +1,115 @@
 //! What the structure tests (`structure_*.rs`) share: where the repository
-//! is and how its files are read. A folder under `tests/` is not a test
-//! target, so this is compiled into each file that says `mod support;`.
+//! is and how its files are read, how a count a file is held against its
+//! table, and what is a test in a tree `syn` parsed. A folder under
+//! `tests/` is not a test target, so this is compiled into each file that
+//! says `mod support;`.
 #![expect(
     dead_code,
     reason = "each structure test uses some of these, none all of them"
 )]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use syn::punctuated::Punctuated;
+use syn::{Attribute, Meta, Token};
+
+/// Checks `found` (a count a file) against `allowed`, both ways: more than
+/// allowed fails, and fewer than allowed fails until the number is lowered
+/// (the list only shrinks).
+pub fn hold(what: &str, advice: &str, found: &BTreeMap<String, usize>, allowed: &[(&str, usize)]) {
+    let allowed: BTreeMap<&str, usize> = allowed.iter().copied().collect();
+    let mut wrong = Vec::new();
+    for (file, has) in found {
+        let may = allowed.get(file.as_str()).copied().unwrap_or(0);
+        if *has > may {
+            wrong.push(format!(
+                "{file} has {has} of {what}; {may} allowed. {advice}"
+            ));
+        }
+    }
+    for (file, may) in allowed {
+        let has = found.get(file).copied().unwrap_or(0);
+        if has < may {
+            wrong.push(format!(
+                "{file} now has {has} of {what}, and this test allows {may}: lower the number \
+                 (the list only shrinks)."
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Whether `c` can be part of a Rust identifier.
+pub fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Whether `attrs` mark a test: `#[test]` (by any path), or a `cfg` of
+/// `test` alone or inside an `all(..)`.
+pub fn is_test(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if attr
+            .path()
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "test")
+        {
+            return true;
+        }
+        attr.path().is_ident("cfg") && attr.parse_args::<Meta>().is_ok_and(|meta| test_only(&meta))
+    })
+}
+
+/// `test`, or an `all(..)` that has it.
+pub fn test_only(meta: &Meta) -> bool {
+    match meta {
+        Meta::Path(p) => p.is_ident("test"),
+        Meta::List(l) if l.path.is_ident("all") => l
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .is_ok_and(|inner| inner.iter().any(test_only)),
+        _ => false,
+    }
+}
+
+/// Whether `shown` (a path from the repository's root) is a file of tests
+/// (`<name>_tests.rs`) that its parent declares with `#[cfg(test)]`; one that
+/// is not so declared is read like any other file.
+pub fn is_test_module(shown: &str) -> bool {
+    let Some((folder, stem)) = shown
+        .rsplit_once('/')
+        .and_then(|(folder, f)| Some((folder, f.strip_suffix("_tests.rs")?)))
+    else {
+        return false;
+    };
+    let parent = fs::read_to_string(root().join(folder).join("mod.rs")).unwrap();
+    let declared = format!("mod {stem}_tests;");
+    let lines: Vec<&str> = parent.lines().collect();
+    lines.iter().enumerate().any(|(i, l)| {
+        l.trim_end().ends_with(&declared) && i > 0 && lines[i - 1].trim() == "#[cfg(test)]"
+    })
+}
+
+/// The names of the aliases in `sources` that `alias_names` finds (an alias
+/// of a type the test looks for), read four rounds so that an alias of an
+/// alias is found too.
+pub fn aliases_of(
+    sources: &[&str],
+    alias_names: fn(&syn::File, &mut BTreeSet<String>),
+) -> BTreeSet<String> {
+    let files: Vec<syn::File> = sources
+        .iter()
+        .map(|s| syn::parse_file(s).expect("a file of the program parses"))
+        .collect();
+    let mut known = BTreeSet::new();
+    for _ in 0..4 {
+        for file in &files {
+            alias_names(file, &mut known);
+        }
+    }
+    known
+}
 
 /// The repository's root: the folder above this crate's.
 pub fn root() -> PathBuf {

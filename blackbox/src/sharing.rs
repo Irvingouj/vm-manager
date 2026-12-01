@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 
 use crate::api::{Api, assert_recent_rfc3339, version_body};
 use crate::http::{Response, User};
+use crate::people::alice;
+use crate::scenario;
 use crate::tool::{Machine, Run};
 use crate::vm::{Vm, fixture_bundle};
 
@@ -280,6 +282,25 @@ pub fn create_unshared(vm: &Vm, creator: &User, name: &str, file: &str) {
             sent.describe()
         ));
     }
+}
+
+/// The Application [`with_board`] makes.
+pub const BOARD: &str = "board";
+
+/// The program of [`scenario::vm`] with [`BOARD`] (`fixtures/honest.js`)
+/// made by alice in `staff` and shared with nobody.
+pub fn with_board() -> Vm {
+    let vm = scenario::vm();
+    create_unshared(&vm, &alice().in_groups(&["staff"]), BOARD, TRACED);
+    vm
+}
+
+/// The `sharing-changed` records the program has written so far.
+pub fn sharing_records(vm: &Vm) -> Vec<Value> {
+    vm.records()
+        .into_iter()
+        .filter(|r| r["event"] == "sharing-changed")
+        .collect()
 }
 
 /// Changes whom `application` is shared with as `api`'s User, failing the

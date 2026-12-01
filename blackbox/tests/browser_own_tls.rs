@@ -13,24 +13,11 @@
 use blackbox::firefox::{self, Firefox};
 use blackbox::sessions::{ADA, ada};
 use blackbox::walks::{
-    Site, at_provider, authorizations, choose_at_provider, on_site, page_json, wait_for_element,
+    Site, at_provider, authorizations, choose_at_provider, on_site, page_json, shown,
+    wait_for_element,
 };
-use serde_json::Value;
 
 const APP: &str = "board";
-
-/// A cookie without its value, for a message.
-fn shown(cookie: &Value) -> String {
-    format!(
-        "{} (domain {}, path {}, secure {}, httpOnly {}, sameSite {})",
-        cookie["name"],
-        cookie["domain"],
-        cookie["path"],
-        cookie["secure"],
-        cookie["httpOnly"],
-        cookie["sameSite"]
-    )
-}
 
 /// Fails unless the browser, on a page of `host`, holds a session cookie
 /// there and every cookie it holds for `host` is a `__Host-` cookie of

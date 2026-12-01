@@ -9,7 +9,7 @@ use blackbox::http::keys_of;
 use blackbox::people::{administrator, alice, bob, carol, nobody, rita, wren};
 use blackbox::scenario::{Scenario, assert_none_holds, resource_body};
 use blackbox::shared_database::find_port;
-use blackbox::tool::{Machine, Run};
+use blackbox::tool::{Machine, Run, is_bidi};
 use blackbox::{DOMAIN, Vm, VmOptions};
 use serde_json::{Value, json};
 
@@ -310,11 +310,6 @@ fn escapes_in(text: &str) -> Vec<u32> {
             u32::from_str_radix(hex, 16).ok()
         })
         .collect()
-}
-
-/// The bidirectional marks and overrides the contract names.
-fn is_bidi(c: char) -> bool {
-    matches!(u32::from(c), 0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069)
 }
 
 /// Fails unless `text` holds no control character but its own line ends,

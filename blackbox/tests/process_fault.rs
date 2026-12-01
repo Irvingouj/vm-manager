@@ -23,7 +23,6 @@
 //! One program of this file at a time.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use blackbox::engine_process::{
@@ -32,6 +31,7 @@ use blackbox::engine_process::{
 };
 use blackbox::http::Response;
 use blackbox::logs::wait_for_entry;
+use blackbox::memory_cap::locked;
 use blackbox::people::installer;
 use blackbox::{User, Vm, VmOptions};
 use serde_json::Value;
@@ -43,14 +43,6 @@ const OTHER: &str = "waiter";
 /// program's log.
 const OUT_OF_MEMORY: &str = "the Application's process ended: out of memory";
 const A_FAULT: &str = "the Application's process ended: a fault";
-
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-
-fn locked() -> MutexGuard<'static, ()> {
-    ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 fn start() -> Vm {
     Vm::start(

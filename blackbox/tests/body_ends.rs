@@ -11,21 +11,23 @@
 //! Not here: "a request waiting to be given to the code has not had its body
 //! asked for". See the note at the end of this file.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::admin::{self, IN_FLIGHT_ALLOWED};
-use blackbox::body::{BodyEnd, Framing, MIB, Raw, assert_framed_truly, memory_of, pattern_block};
+use blackbox::body::{
+    BODY_REQUEST, BodyEnd, Framing, MIB, Raw, assert_framed_truly, collect, memory_of,
+    pattern_block, vm_request,
+};
 use blackbox::logs::wait_for_entry;
 use blackbox::people::{administrator, alice, bob, installer};
 use blackbox::wait;
 use blackbox::{Vm, fixture_bundle};
 
 /// The fixture of the request-body routes.
-const APP: &str = "body-request";
+const APP: &str = BODY_REQUEST;
 
 /// The fixture of the response-body routes.
 const ECHO: &str = "body-echo";
@@ -249,19 +251,6 @@ fn what_a_requests_body_held_is_given_back_when_the_request_ends() {
 
 fn encoded_marker(marker: &str) -> String {
     marker.replace('-', "%2D")
-}
-
-/// Runs `case`, noting in `failures` what it panicked with.
-fn collect(failures: &mut Vec<String>, what: &str, case: impl FnOnce()) {
-    if let Err(panic) = catch_unwind(AssertUnwindSafe(case)) {
-        let message = panic
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-            .unwrap_or_default();
-        let first: String = message.lines().take(3).collect::<Vec<_>>().join(" | ");
-        failures.push(format!("{what}: {first}"));
-    }
 }
 
 /// One request whose answer has no body on the wire. `body` is what the
@@ -501,10 +490,6 @@ fn a_client_that_expects_100_continue_is_told_only_after_the_code_ran_and_asked_
     );
     let answer: serde_json::Value = serde_json::from_slice(&body).expect("the code's JSON");
     assert_eq!(answer["bytes"], 16, "{answer}");
-}
-
-fn vm_request() -> Vm {
-    Vm::with_stand_in(&[(APP, "body-request.js")])
 }
 
 // ---------------------------------------------------------------------

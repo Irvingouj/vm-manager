@@ -8,11 +8,11 @@
 
 use std::time::Duration;
 
-use blackbox::outbound_surface::{add, asked, entries, hosts, signed_in, start};
+use blackbox::outbound_surface::{add, asked, entries, hosts, start};
 use blackbox::people::{administrator, alice};
 use blackbox::project::{help_commands, squashed};
 use blackbox::sharing::tool_json;
-use blackbox::tool::Machine;
+use blackbox::tool::{Machine, signed_in_as};
 use blackbox::wait;
 use serde_json::json;
 
@@ -75,7 +75,7 @@ fn outbound_prints_the_apis_answer_with_json_and_a_line_an_entry_in_words() {
     add(&vm, "api.example.com");
     add(&vm, "*.example.org:8443");
     // A plain User may run it.
-    let machine = signed_in(&vm, &alice().in_groups(&["staff"]));
+    let machine = signed_in_as(&vm, &alice().in_groups(&["staff"]));
     let printed = tool_json(&machine, &["outbound"]).ok_json();
     assert_eq!(
         printed,
@@ -113,7 +113,7 @@ fn outbound_prints_the_apis_answer_with_json_and_a_line_an_entry_in_words() {
 #[test]
 fn with_no_host_it_says_none_may_be_called_and_how_an_administrator_allows_one() {
     let vm = start();
-    let machine = signed_in(&vm, &alice().in_groups(&["staff"]));
+    let machine = signed_in_as(&vm, &alice().in_groups(&["staff"]));
     assert_eq!(
         tool_json(&machine, &["outbound"]).ok_json(),
         json!({ "hosts": [] })
@@ -133,7 +133,7 @@ fn with_no_host_it_says_none_may_be_called_and_how_an_administrator_allows_one()
 #[test]
 fn add_and_remove_print_the_apis_answer_with_json() {
     let vm = start();
-    let machine = signed_in(&vm, &administrator());
+    let machine = signed_in_as(&vm, &administrator());
     let added = tool_json(&machine, &["admin", "outbound", "add", "api.example.com"]).ok_json();
     let listed = entries(&vm);
     assert_eq!(
@@ -172,7 +172,7 @@ fn add_and_remove_print_the_apis_answer_with_json() {
 #[test]
 fn every_form_of_an_entry_reaches_the_installation_as_it_was_typed() {
     let vm = start();
-    let machine = signed_in(&vm, &administrator());
+    let machine = signed_in_as(&vm, &administrator());
     for (typed, kept) in [
         ("*.example.com:8443", "*.example.com:8443"),
         ("[2001:db8::7]:8443", "[2001:db8::7]:8443"),
@@ -203,7 +203,7 @@ fn every_form_of_an_entry_reaches_the_installation_as_it_was_typed() {
 #[test]
 fn add_says_in_words_that_applications_may_call_it_from_the_next_call() {
     let vm = start();
-    let machine = signed_in(&vm, &administrator());
+    let machine = signed_in_as(&vm, &administrator());
     let words = machine
         .run(&["admin", "outbound", "add", "api.example.com"])
         .ok_text();
@@ -247,7 +247,7 @@ fn add_says_in_words_that_applications_may_call_it_from_the_next_call() {
 fn remove_says_in_words_that_applications_may_no_longer_call_it() {
     let vm = start();
     add(&vm, "api.example.com");
-    let machine = signed_in(&vm, &administrator());
+    let machine = signed_in_as(&vm, &administrator());
     let words = machine
         .run(&["admin", "outbound", "remove", "api.example.com"])
         .ok_text();
@@ -279,7 +279,7 @@ fn remove_says_in_words_that_applications_may_no_longer_call_it() {
 fn someone_who_is_not_a_platform_administrator_is_refused_with_exit_code_3() {
     let vm = start();
     add(&vm, "there.example.com");
-    let machine = signed_in(&vm, &alice().in_groups(&["staff"]));
+    let machine = signed_in_as(&vm, &alice().in_groups(&["staff"]));
     for args in [
         vec!["admin", "outbound", "add", "api.example.com"],
         vec!["admin", "outbound", "remove", "there.example.com"],
@@ -295,7 +295,7 @@ fn someone_who_is_not_a_platform_administrator_is_refused_with_exit_code_3() {
 #[test]
 fn what_the_tool_checks_before_it_asks_is_exit_code_2_and_asks_nothing() {
     let vm = start();
-    let machine = signed_in(&vm, &administrator());
+    let machine = signed_in_as(&vm, &administrator());
     // The same commands well formed are asked and answered: what is
     // refused below is refused for what is wrong in it.
     for args in [
@@ -403,7 +403,7 @@ fn what_the_tool_checks_before_it_asks_is_exit_code_2_and_asks_nothing() {
 #[test]
 fn a_name_whose_last_label_is_a_number_is_refused_by_the_tool_before_it_asks() {
     let vm = start();
-    let machine = signed_in(&vm, &administrator());
+    let machine = signed_in_as(&vm, &administrator());
     for entry in [
         "127.1",
         "0x7f.0.0.1",

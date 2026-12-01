@@ -6,8 +6,8 @@
 
 use std::time::{Duration, Instant};
 
-use blackbox::admin::request_records;
-use blackbox::outbound_surface::signed_in;
+use blackbox::admin::Printed::{Json, Words};
+use blackbox::admin::{Printed, admin_run, request_records};
 use blackbox::people::{administrator, alice};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::project::help_commands;
@@ -16,19 +16,10 @@ use blackbox::scenario::Scenario;
 use blackbox::shared_database::token;
 use blackbox::sql::Sql;
 use blackbox::storage::{MARKETING, Storage, set_mode};
-use blackbox::tool::{Machine, Run};
+use blackbox::tool::{Machine, Run, signed_in_as};
 use blackbox::wait;
 use blackbox::{VmOptions, assert_api_error};
 use serde_json::{Value, json};
-
-fn admin_run(machine: &Machine, args: &[&str], json: bool) -> Run {
-    let mut all = vec!["admin"];
-    all.extend_from_slice(args);
-    if json {
-        all.push("--json");
-    }
-    machine.run(&all)
-}
 
 #[test]
 fn vm_admin_help_names_location_and_remove_and_remove_needs_yes() {
@@ -74,14 +65,14 @@ fn each_needs_a_sign_in() {
         vec!["resource", "location", "marketing", "--directory", "/srv/x"],
         vec!["resource", "remove", "marketing", "--yes"],
     ] {
-        admin_run(&machine, &args, true).json_error(4, "not-signed-in");
+        admin_run(&machine, &args, Json).json_error(4, "not-signed-in");
     }
 }
 
 #[test]
 fn what_the_tool_checks_before_it_asks_is_exit_code_2_and_asks_nothing() {
     let s = Storage::ready();
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     let dir = s.root().join("elsewhere");
     std::fs::create_dir_all(&dir).unwrap();
     let dir = dir.to_string_lossy().into_owned();
@@ -159,7 +150,7 @@ fn what_the_tool_checks_before_it_asks_is_exit_code_2_and_asks_nothing() {
             vec!["resource", "remove", MARKETING, "other", "--yes"],
         ),
     ];
-    for json in [false, true] {
+    for json in Printed::BOTH {
         for (what, args) in &cases {
             let before = request_records(&s.vm);
             let run = admin_run(&machine, args, json);
@@ -168,7 +159,7 @@ fn what_the_tool_checks_before_it_asks_is_exit_code_2_and_asks_nothing() {
                 Some(2),
                 "expected exit code 2 for {what}: `vibe admin {}`{}\n{}",
                 args.join(" "),
-                if json { " --json" } else { "" },
+                json.flag(),
                 run.describe()
             );
             assert!(
@@ -200,7 +191,7 @@ fn what_the_tool_checks_before_it_asks_is_exit_code_2_and_asks_nothing() {
 #[test]
 fn location_prints_the_apis_answer_and_in_words_the_new_directory_and_that_files_stay() {
     let s = Storage::ready();
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     let first = s.root().join("first");
     let second = s.root().join("second");
     for dir in [&first, &second] {
@@ -215,7 +206,7 @@ fn location_prints_the_apis_answer_and_in_words_the_new_directory_and_that_files
             "--directory",
             &first.to_string_lossy(),
         ],
-        true,
+        Json,
     )
     .ok_json();
     assert_eq!(printed["resource"], json!(MARKETING), "{printed}");
@@ -241,7 +232,7 @@ fn location_prints_the_apis_answer_and_in_words_the_new_directory_and_that_files
             "--directory",
             &first.to_string_lossy(),
         ],
-        true,
+        Json,
     )
     .ok_json();
     assert_eq!(again["changed"], json!(false), "{again}");
@@ -255,7 +246,7 @@ fn location_prints_the_apis_answer_and_in_words_the_new_directory_and_that_files
             "--directory",
             &second.to_string_lossy(),
         ],
-        false,
+        Words,
     )
     .ok_text();
     let lower = words
@@ -282,8 +273,8 @@ fn location_prints_the_apis_answer_and_in_words_the_new_directory_and_that_files
 #[test]
 fn remove_prints_the_apis_answer_and_in_words_what_went_with_it() {
     let s = Scenario::writable();
-    let machine = signed_in(&s.vm, &administrator());
-    let printed = admin_run(&machine, &["resource", "remove", "devops", "--yes"], true).ok_json();
+    let machine = signed_in_as(&s.vm, &administrator());
+    let printed = admin_run(&machine, &["resource", "remove", "devops", "--yes"], Json).ok_json();
     assert_eq!(printed["name"], json!("devops"), "{printed}");
     assert_eq!(printed["grants_removed"], json!(2), "{printed}");
     assert_eq!(
@@ -298,7 +289,7 @@ fn remove_prints_the_apis_answer_and_in_words_what_went_with_it() {
     s.register("second");
     s.grant("second", "readers", "read");
     s.install("watcher", "query.js", &[("second", "read")]);
-    let words = admin_run(&machine, &["resource", "remove", "second", "--yes"], false).ok_text();
+    let words = admin_run(&machine, &["resource", "remove", "second", "--yes"], Words).ok_text();
     let lower = words.to_lowercase();
     assert!(
         lower.contains("removed") && words.contains("second"),
@@ -321,8 +312,8 @@ fn remove_prints_the_apis_answer_and_in_words_what_went_with_it() {
 #[test]
 fn remove_of_a_storage_resource_says_its_files_were_not_touched() {
     let s = Storage::ready();
-    let machine = signed_in(&s.vm, &administrator());
-    let words = admin_run(&machine, &["resource", "remove", MARKETING, "--yes"], false).ok_text();
+    let machine = signed_in_as(&s.vm, &administrator());
+    let words = admin_run(&machine, &["resource", "remove", MARKETING, "--yes"], Words).ok_text();
     let lower = words.to_lowercase();
     assert!(
         lower.contains("files") && lower.contains("not touched"),
@@ -337,7 +328,7 @@ fn remove_of_a_storage_resource_says_its_files_were_not_touched() {
 
 /// The removal of a Storage Resource whose directory the program cannot
 /// clean (a directory it may not write to): `directory_cleaned` is false.
-fn removed_with_an_uncleanable_directory(json: bool) -> Option<Run> {
+fn removed_with_an_uncleanable_directory(json: Printed) -> Option<Run> {
     if blackbox::storage::my_uid() == 0 {
         return None;
     }
@@ -345,7 +336,7 @@ fn removed_with_an_uncleanable_directory(json: bool) -> Option<Run> {
     let dir = s.dir(MARKETING);
     std::fs::create_dir_all(&dir).unwrap();
     s.register_on(MARKETING, &dir);
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     set_mode(&dir, 0o555);
     let run = admin_run(&machine, &["resource", "remove", MARKETING, "--yes"], json);
     set_mode(&dir, 0o755);
@@ -358,7 +349,7 @@ fn removed_with_an_uncleanable_directory(json: bool) -> Option<Run> {
 
 #[test]
 fn remove_of_a_storage_resource_whose_directory_could_not_be_cleaned_says_so_in_words() {
-    let Some(run) = removed_with_an_uncleanable_directory(false) else {
+    let Some(run) = removed_with_an_uncleanable_directory(Words) else {
         return;
     };
     let words = run.ok_text();
@@ -391,7 +382,7 @@ fn remove_of_a_storage_resource_whose_directory_could_not_be_cleaned_says_so_in_
 #[test]
 fn remove_of_a_storage_resource_whose_directory_could_not_be_cleaned_prints_directory_cleaned_false()
  {
-    let Some(run) = removed_with_an_uncleanable_directory(true) else {
+    let Some(run) = removed_with_an_uncleanable_directory(Json) else {
         return;
     };
     let printed = run.ok_json();
@@ -401,8 +392,8 @@ fn remove_of_a_storage_resource_whose_directory_could_not_be_cleaned_prints_dire
 #[test]
 fn remove_of_a_database_resource_says_nothing_of_a_directory() {
     let s = Scenario::writable();
-    let machine = signed_in(&s.vm, &administrator());
-    let words = admin_run(&machine, &["resource", "remove", "devops", "--yes"], false).ok_text();
+    let machine = signed_in_as(&s.vm, &administrator());
+    let words = admin_run(&machine, &["resource", "remove", "devops", "--yes"], Words).ok_text();
     let lower = words.to_lowercase();
     assert!(
         !lower.contains("director") && !lower.contains(".vibe") && !lower.contains("files"),
@@ -414,19 +405,19 @@ fn remove_of_a_database_resource_says_nothing_of_a_directory() {
 fn the_apis_refusals_keep_their_reasons_and_end_with_3() {
     let s = Storage::ready();
     s.register_postgres("devops");
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     let t = token();
     let outside = format!("/etc/{t}");
     admin_run(
         &machine,
         &["resource", "location", MARKETING, "--directory", &outside],
-        true,
+        Json,
     )
     .json_error(3, "outside-storage-root");
     admin_run(
         &machine,
         &["resource", "location", "ghost", "--directory", &outside],
-        true,
+        Json,
     )
     .json_error(3, "not-found");
     let missing = s.root().join(format!("missing-{t}"));
@@ -439,7 +430,7 @@ fn the_apis_refusals_keep_their_reasons_and_end_with_3() {
             "--directory",
             &missing.to_string_lossy(),
         ],
-        true,
+        Json,
     )
     .json_error(3, "directory-missing");
     assert!(!message.contains(&t), "no path in a message: {message:?}");
@@ -454,15 +445,15 @@ fn the_apis_refusals_keep_their_reasons_and_end_with_3() {
             "--directory",
             &dir.to_string_lossy(),
         ],
-        true,
+        Json,
     )
     .json_error(3, "wrong-kind");
-    admin_run(&machine, &["resource", "remove", "ghost", "--yes"], true).json_error(3, "not-found");
+    admin_run(&machine, &["resource", "remove", "ghost", "--yes"], Json).json_error(3, "not-found");
     // In words, a refusal is on standard error.
-    admin_run(&machine, &["resource", "remove", "ghost", "--yes"], false).text_error(3);
+    admin_run(&machine, &["resource", "remove", "ghost", "--yes"], Words).text_error(3);
     // Not an administrator.
-    let alice = signed_in(&s.vm, &alice().in_groups(&["staff"]));
-    admin_run(&alice, &["resource", "remove", MARKETING, "--yes"], true)
+    let alice = signed_in_as(&s.vm, &alice().in_groups(&["staff"]));
+    admin_run(&alice, &["resource", "remove", MARKETING, "--yes"], Json)
         .json_error(3, "not-an-administrator");
     admin_run(
         &alice,
@@ -473,7 +464,7 @@ fn the_apis_refusals_keep_their_reasons_and_end_with_3() {
             "--directory",
             &dir.to_string_lossy(),
         ],
-        true,
+        Json,
     )
     .json_error(3, "not-an-administrator");
     admin_resource(&s.admin(), MARKETING).expect_status(200);
@@ -487,12 +478,12 @@ fn a_503_is_exit_code_1() {
     let platform = Platform::on(&postgres, name);
     let s = Scenario::start_with(&VmOptions::new().platform(&platform));
     s.register("devops");
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     let holder = Sql::connect(&postgres.url(name)).expect("the harness's own connection");
     holder.batch("BEGIN");
     holder.batch("SELECT id FROM resources WHERE name = 'devops' FOR UPDATE");
     let began = Instant::now();
-    let run = admin_run(&machine, &["resource", "remove", "devops", "--yes"], true);
+    let run = admin_run(&machine, &["resource", "remove", "devops", "--yes"], Json);
     holder.batch("ROLLBACK");
     run.json_error(1, "unavailable");
     assert!(

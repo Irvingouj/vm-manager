@@ -9,20 +9,11 @@
 //! looked at under it.
 
 use blackbox::api::send;
-use blackbox::people::{administrator, alice, mallory};
-use blackbox::resources::{admin_resource, records_waited};
+use blackbox::assert_api_error;
+use blackbox::people::{administrator, alice};
+use blackbox::resources::{admin_resource, not_administrators, records_waited};
 use blackbox::scenario::{RESOURCE, Scenario};
-use blackbox::{User, assert_api_error};
 use serde_json::json;
-
-fn not_administrators() -> Vec<User> {
-    vec![
-        alice().in_groups(&["staff"]),
-        mallory().in_groups(&["Platform-Admins", "platform-admins-x"]),
-        User::new(&administrator().id),
-        User::new("The DevOps team"),
-    ]
-}
 
 const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 const BODIES: [&str; 4] = ["{}", "", "not json", r#"{"group":"ops"}"#];

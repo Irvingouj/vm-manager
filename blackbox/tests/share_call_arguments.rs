@@ -10,8 +10,9 @@
 //!
 //! Time: about 15 seconds.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
+use blackbox::clock::unix_millis;
 use blackbox::host_call::{
     APP, Calls, MIB, assert_taken, assert_unavailable, short, sized, sleeper, times,
 };
@@ -25,16 +26,6 @@ const B: &str = "caller-b";
 
 /// How long the calls that wait sleep in the database.
 const SLEEP: u32 = 8;
-
-fn epoch_ms() -> i64 {
-    i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
-    )
-    .unwrap()
-}
 
 /// A request that holds 15 MiB in four calls that wait (under the
 /// request's 16 MiB): four of them hold 60 MiB.
@@ -140,7 +131,7 @@ fn a_call_that_would_pass_the_64_mib_of_an_application_is_unavailable_at_once_wh
             "nonesuch",
             "a call of 8 MiB of B while A holds 60 MiB",
         );
-        let probed_to = epoch_ms();
+        let probed_to = unix_millis();
         // A sleeper that finds no connection of the own database free is
         // answered `unavailable` after about 5 seconds (16 statements at once
         // are more than the pool gives): the probes must end well inside

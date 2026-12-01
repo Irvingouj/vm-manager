@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use blackbox::admin::{disable_ok, logged};
 use blackbox::admin_pages::{
     APPLICATIONS, INSTALLATION, OPERATION_LOG, RESOURCES, assert_admin_link, assert_no_admin_trace,
-    assert_not_an_administrator, disable_target, enable_target, get_paths,
+    assert_not_an_administrator, assert_plain_403, assert_same_body, disable_target, enable_target,
+    get_paths,
 };
 use blackbox::browser::describe_steps;
 use blackbox::dashboard::{
@@ -27,7 +28,7 @@ use blackbox::dashboard::{
 use blackbox::people::{administrator, alice, bob, carol};
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sessions::{ADA, GRACE, Installation, ada_administrator, grace};
-use blackbox::{Request, Response, Vm};
+use blackbox::{Request, Vm};
 
 const APP: &str = "board";
 
@@ -89,22 +90,6 @@ fn refused_posts() -> Vec<(String, String)> {
         ("/admin".to_owned(), String::new()),
         ("/admin/nope".to_owned(), String::new()),
     ]
-}
-
-fn assert_same_body(
-    first: &mut Option<(String, Vec<u8>)>,
-    response: &Response,
-    what: &str,
-    who: &str,
-) {
-    match first {
-        None => *first = Some((what.to_owned(), response.body().to_vec())),
-        Some((was, body)) => assert!(
-            body.as_slice() == response.body(),
-            "{who}: expected the refusal of {what} to be byte for byte that of {was}\n{}",
-            response.describe()
-        ),
-    }
 }
 
 #[test]
@@ -316,17 +301,6 @@ fn a_form_or_a_fetch_from_another_origin_or_an_iframe_is_refused_also_for_an_adm
         policy.contains("frame-ancestors 'none'"),
         "expected `frame-ancestors 'none'` on an administrator's page, got {policy:?}\n{}",
         page.describe()
-    );
-}
-
-fn assert_plain_403(answer: &Response, context: &str) {
-    assert!(
-        answer.status == 403
-            && answer
-                .header("content-type")
-                .is_some_and(|t| t.to_ascii_lowercase().starts_with("text/plain")),
-        "{context}: expected the origin rule's `403`, `text/plain`\n{}",
-        answer.describe()
     );
 }
 

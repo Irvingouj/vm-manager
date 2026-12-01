@@ -1244,6 +1244,12 @@ pub fn segment(value: &str) -> String {
     out
 }
 
+/// `path` with `spec` (JSON) as its query's `spec`, encoded by [`segment`]:
+/// how the stream fixtures are told what to do.
+pub fn spec_path(path: &str, spec: &Value) -> String {
+    format!("{path}?spec={}", segment(&spec.to_string()))
+}
+
 /// `PUT /v1/outbound-hosts/<entry>` on this program as a Platform
 /// administrator, which must be `200`.
 pub fn allow_on(vm: &Vm, entry: &str) -> Value {

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::people::{administrator, alice, mallory};
 use crate::scenario::{CONTACT, Scenario};
 use crate::server_log::{self, Sent};
 use crate::shared_database::{Login, SharedDatabase, token};
@@ -460,9 +461,30 @@ pub fn patch_resource(
     call(api, "PATCH", &format!("/v1/resources/{name}"), Some(body))
 }
 
+/// People signed in who are not Platform administrators: one in another
+/// Group, one in near misses of the administrators' Group, one with an
+/// administrator's id and no Group, and the Resource's owner as it is
+/// written in the registration (a text, not a person).
+pub fn not_administrators() -> Vec<crate::http::User> {
+    vec![
+        alice().in_groups(&["staff"]),
+        mallory().in_groups(&["Platform-Admins", "platform-admins-x"]),
+        crate::http::User::new(&administrator().id),
+        crate::http::User::new("The DevOps team"),
+    ]
+}
+
 /// `GET /v1/admin/resources/<name>`.
 pub fn admin_resource(api: &crate::api::Api<'_>, name: &str) -> crate::http::Response {
     call(api, "GET", &format!("/v1/admin/resources/{name}"), None)
+}
+
+/// [`admin_resource`] as the scenario's administrator asks it; fails unless
+/// it is `200`, and gives its JSON.
+pub fn admin_view(s: &crate::scenario::Scenario, name: &str) -> serde_json::Value {
+    let answer = admin_resource(&s.admin(), name);
+    answer.expect_status(200);
+    answer.json()
 }
 
 /// `GET /v1/admin/resources` with this query (`""` or `?limit=5`).

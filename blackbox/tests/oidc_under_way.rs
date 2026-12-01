@@ -10,13 +10,9 @@ use std::thread;
 use blackbox::browser::{query_param, set_cookies};
 use blackbox::sessions::{
     ADA, GRACE, Installation, Link, SESSION_COOKIE, SIGN_IN_COOKIE, ada, assert_failure_page,
-    assert_link,
+    assert_link, two_applications,
 };
 use blackbox::{DOMAIN, Request};
-
-fn two_applications() -> Installation {
-    Installation::start(&[("honest", "honest.js"), ("ledger", "honest.js")])
-}
 
 #[test]
 fn ten_thousand_sign_ins_begun_and_never_finished_stop_no_other() {

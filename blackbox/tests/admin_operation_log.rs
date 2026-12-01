@@ -17,7 +17,9 @@
     reason = "test code: a failed expectation is a failing test"
 )]
 
-use blackbox::admin::{OPERATION_LOG, every_entry, ids, log_page, micros, operation_log};
+use blackbox::admin::{
+    OPERATION_LOG, every_entry, ids, log_page, micros, operation_log, shift_to_plus_one,
+};
 use blackbox::logs::encode;
 use blackbox::people::{administrator, nobody, rita, wanda};
 use blackbox::scenario::{READERS, RESOURCE, Scenario, WRITERS, lines};
@@ -393,21 +395,6 @@ fn a_plus_in_a_filter_is_a_space_and_a_plus_is_written_2b() {
         json!(of("ann ops")),
         "user=ann%20ops: the User whose id holds a space"
     );
-}
-
-/// The same instant as `utc` (`...Z`), written with the offset `+01:00`.
-fn shift_to_plus_one(utc: &str) -> String {
-    let hour: u32 = utc[11..13].parse().unwrap();
-    assert!(
-        hour < 23,
-        "the harness's own bound: run this test before 23:00 UTC"
-    );
-    format!(
-        "{}{:02}{}+01:00",
-        &utc[..11],
-        hour + 1,
-        &utc[13..utc.len() - 1]
-    )
 }
 
 #[test]

@@ -17,17 +17,13 @@
 //! administrators"): "A Platform administrator reads the Operation log in
 //! the browser, filtered by User, Application, Resource, outcome and time,
 //! and paged."
-#![expect(
-    clippy::string_slice,
-    reason = "source text is sliced at positions found in that same text"
-)]
 
 use std::collections::BTreeSet;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::Vm;
-use blackbox::admin::{LIST, OPERATION_LOG as API_LOG, every_entry, log_page};
+use blackbox::admin::{LIST, OPERATION_LOG as API_LOG, every_entry, log_page, shift_to_plus_one};
 use blackbox::admin_pages::{
     OPERATION_LOG, as_datetime_local, entries, entry_ids, field_errors, field_value, let_go,
     lock_everything, log_target, query_pairs, to_the_minute, to_the_second, wait_for_lock_waiters,
@@ -369,21 +365,6 @@ fn an_empty_field_is_a_filter_not_given_white_space_is_dropped_and_each_field_ho
     );
     let until = field_value(&page, "until");
     assert_eq!(until.as_deref(), Some(""), "a field not given is empty");
-}
-
-/// `utc` (`...Z`) written with the offset `+01:00`.
-fn shift_to_plus_one(utc: &str) -> String {
-    let hour: u32 = utc[11..13].parse().unwrap();
-    assert!(
-        hour < 23,
-        "the harness's own bound: run this test before 23:00 UTC"
-    );
-    format!(
-        "{}{:02}{}+01:00",
-        &utc[..11],
-        hour + 1,
-        &utc[13..utc.len() - 1]
-    )
 }
 
 #[test]

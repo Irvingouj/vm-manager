@@ -18,11 +18,13 @@
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
 use crate::http::{User, first_header};
+use crate::vm::Vm;
 use crate::wait::poll_until;
 
 /// The most a request's body may state, under `vibe serve` and in the local
@@ -122,6 +124,50 @@ pub fn hex(bytes: &[u8]) -> String {
 /// The SHA-256 of `bytes`, in lower-case hex.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
+}
+
+/// The checksum of `blocks` blocks of `block`, as the client sent them.
+pub fn checksum_of_blocks(block: &[u8], blocks: usize) -> String {
+    let mut checksum = Checksum::new();
+    for _ in 0..blocks {
+        checksum.take(block);
+    }
+    checksum.hex()
+}
+
+/// The fixture Application of the tests of a response's body
+/// (`fixtures/body-response.js`).
+pub const BODY_ECHO: &str = "body-echo";
+
+/// A program with the stand-in sign-in and [`BODY_ECHO`], shared with
+/// everyone.
+pub fn vm() -> Vm {
+    Vm::with_stand_in(&[(BODY_ECHO, "body-response.js")])
+}
+
+/// The fixture Application of the tests of a request's body
+/// (`fixtures/body-request.js`).
+pub const BODY_REQUEST: &str = "body-request";
+
+/// A program with the stand-in sign-in and [`BODY_REQUEST`], shared with
+/// everyone.
+pub fn vm_request() -> Vm {
+    Vm::with_stand_in(&[(BODY_REQUEST, "body-request.js")])
+}
+
+/// Runs `case`, and notes in `failures` the first lines of what it panicked
+/// with: each case of a scenario is run, so that one case's failure does not
+/// hide the next.
+pub fn collect(failures: &mut Vec<String>, what: &str, case: impl FnOnce()) {
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(case)) {
+        let message = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default();
+        let first: String = message.lines().take(3).collect::<Vec<_>>().join(" | ");
+        failures.push(format!("{what}: {first}"));
+    }
 }
 
 /// How a request's body is framed on the wire.

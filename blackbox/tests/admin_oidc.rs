@@ -13,15 +13,11 @@ use std::time::{Duration, Instant};
 use blackbox::admin::{LIST, OPERATION_LOG, assert_disabled_page};
 use blackbox::api::version_body;
 use blackbox::browser::describe_steps;
-use blackbox::sessions::{ADA, GRACE, Installation, ada_administrator, grace, hrefs, post_as_tool};
+use blackbox::sessions::{ADA, GRACE, Installation, administered, hrefs, post_as_tool};
 use blackbox::sharing::TRACED;
 use blackbox::tool::bearer;
 use blackbox::{assert_api_error, fixture_bundle};
 use serde_json::json;
-
-fn installation(more: &[&str]) -> Installation {
-    Installation::start_with(&[], &[ada_administrator(), grace()], more)
-}
 
 /// `board`, made by Grace with `fixtures/honest.js`, shared with nobody
 /// else; Grace's credential.
@@ -40,7 +36,7 @@ fn graces_board(at: &Installation) -> String {
 
 #[test]
 fn a_tool_credential_of_an_administrator_may_and_anyone_elses_is_refused() {
-    let at = installation(&[]);
+    let at = administered(&[]);
     let grace = graces_board(&at);
     let ada = at.tool_credential_for(ADA);
     for target in [LIST.to_owned(), format!("{OPERATION_LOG}?user={GRACE}")] {
@@ -79,7 +75,7 @@ fn a_tool_credential_of_an_administrator_may_and_anyone_elses_is_refused() {
 
 #[test]
 fn taken_out_of_the_group_a_person_is_refused_from_the_next_renewal() {
-    let at = installation(&["--session-renewal", "5"]);
+    let at = administered(&["--session-renewal", "5"]);
     let began = Instant::now();
     let ada = at.tool_credential_for(ADA);
     let signed_in = Instant::now();
@@ -109,7 +105,7 @@ fn taken_out_of_the_group_a_person_is_refused_from_the_next_renewal() {
 
 #[test]
 fn a_disabled_applications_page_comes_after_the_sign_in_and_links_to_sign_out_only() {
-    let at = installation(&[]);
+    let at = administered(&[]);
     let _grace = graces_board(&at);
     let ada = at.tool_credential_for(ADA);
     post_as_tool(&at, &ada, "/v1/applications/board/disable", &json!({})).expect_status(200);

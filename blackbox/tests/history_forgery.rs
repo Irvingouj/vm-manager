@@ -48,7 +48,7 @@ use blackbox::history::{
     APP, VmFunction, guessed_calls, history, history_standard, session_as, vm_functions,
     wait_shipped,
 };
-use blackbox::own_database::{Migration, Own, OwnDatabase, literal, own_execute};
+use blackbox::own_database::{Migration, Own, OwnDatabase, literal, own_execute, sql_array};
 use blackbox::people::{alice, bob};
 use blackbox::scenario::op;
 use blackbox::vm::INSTALLER;
@@ -92,18 +92,6 @@ const DOCS: [&str; 6] = [
     r#"{"kind": "structure", "schema_name": "public", "table_name": "parents", "user_id": "mallory-forged", "actor": "migration", "migration": "0099_forged", "structure": {"change": "table-replaced"}}"#,
     r#"{"kind": "insert", "schema_name": "public", "table_name": "things", "key": {"id": 4242}, "new": {"id": 4242, "title": "forged"}, "user_id": "mallory-forged", "actor": "user", "request": "forged-request"}"#,
 ];
-
-/// A Postgres array literal of `items`, as SQL text.
-fn sql_array(items: &[&str]) -> String {
-    format!(
-        "ARRAY[{}]::text[]",
-        items
-            .iter()
-            .map(|t| literal(t))
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
-}
 
 /// `0003_forger`: `forge_all()`, which calls everything in `vm` it finds
 /// with the forger's arguments (module doc) and returns how many calls

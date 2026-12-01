@@ -10,18 +10,14 @@
 //! form".
 
 use blackbox::firefox::{self, Firefox};
-use blackbox::sessions::{ADA, ada, grace};
+use blackbox::sessions::ADA;
 use blackbox::walks::{
-    Site, at_provider, authorizations, choose_at_provider, on_site, page_json,
-    sign_in_to_dashboard, wait_for_element,
+    Site, at_provider, authorizations, choose_at_provider, on_site, page_json, shown,
+    sign_in_to_dashboard, site, wait_for_element,
 };
 use serde_json::Value;
 
 const APP: &str = "board";
-
-fn site() -> Site {
-    Site::start(&[ada(), grace()])
-}
 
 /// The cookies the browser holds for the page shown now (its host), as
 /// Marionette gives them; values are never printed.
@@ -31,19 +27,6 @@ fn cookies_here(browser: &mut Firefox) -> Vec<Value> {
         .as_array()
         .cloned()
         .unwrap_or_default()
-}
-
-/// A cookie without its value, for a message.
-fn shown(cookie: &Value) -> String {
-    format!(
-        "{} (domain {}, path {}, secure {}, httpOnly {}, sameSite {})",
-        cookie["name"],
-        cookie["domain"],
-        cookie["path"],
-        cookie["secure"],
-        cookie["httpOnly"],
-        cookie["sameSite"]
-    )
 }
 
 /// Fails unless the browser, on a page of `host`, holds a session cookie

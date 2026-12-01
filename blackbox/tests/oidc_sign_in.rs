@@ -19,16 +19,12 @@ use blackbox::connection::SecretKey;
 use blackbox::oidc::{CLIENT_ID, Key, Outage, Provider};
 use blackbox::sessions::{
     ADA, GRACE, Installation, Link, SESSION_COOKIE, SIGN_IN_COOKIE, ada, assert_256_bits,
-    assert_failure_page, assert_platform_cookie, assert_ten_minutes, grace, oidc_options,
-    the_set_cookie,
+    assert_failure_page, assert_platform_cookie, assert_ten_minutes, grace, oidc_options, set_of,
+    the_set_cookie, two_applications,
 };
 use blackbox::{DOMAIN, VmOptions};
 use serde_json::json;
 use url::Url;
-
-fn two_applications() -> Installation {
-    Installation::start(&[("honest", "honest.js"), ("ledger", "honest.js")])
-}
 
 fn scopes_of(url: &Url) -> BTreeSet<String> {
     query_param(url, "scope")
@@ -37,10 +33,6 @@ fn scopes_of(url: &Url) -> BTreeSet<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect()
-}
-
-fn set_of(items: &[&str]) -> BTreeSet<String> {
-    items.iter().map(|s| (*s).to_owned()).collect()
 }
 
 #[test]

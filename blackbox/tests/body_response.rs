@@ -22,13 +22,13 @@ use std::time::Duration;
 
 use blackbox::Vm;
 use blackbox::body::{
-    BodyEnd, CHUNK, Checksum, Framing, Head, MIB, Raw, assert_framed_truly, memory_of,
-    pattern_block, peak_rss_during,
+    BODY_ECHO, BodyEnd, CHUNK, Checksum, Framing, Head, MIB, Raw, assert_framed_truly,
+    checksum_of_blocks, memory_of, pattern_block, peak_rss_during, vm,
 };
 use blackbox::people::bob;
 
 /// The fixture Application of this file.
-const APP: &str = "body-echo";
+const APP: &str = BODY_ECHO;
 
 /// What the program's resident memory may rise by while a 200 MiB body
 /// passes.
@@ -36,12 +36,6 @@ const MEMORY_SLACK: u64 = 64 * MIB;
 
 /// What the program holds in memory for a body the code made or read: 8 MiB.
 const WHOLE_BODY_LIMIT: u64 = 8 * MIB;
-
-/// A program with the stand-in sign-in and this file's fixture, shared with
-/// everyone.
-fn vm() -> Vm {
-    Vm::with_stand_in(&[(APP, "body-response.js")])
-}
 
 /// Sends `blocks` blocks of `block` on a writer thread (chunked when
 /// `chunked`) while `read` runs: the two sides of a body have to overlap, or
@@ -93,15 +87,6 @@ fn checksum_of(raw: &mut Raw, within: Duration) -> (BodyEnd, u64, String) {
         checksum.take(bytes);
     });
     (end, received, checksum.hex())
-}
-
-/// The checksum of `blocks` blocks of `block`, as the client sent them.
-fn checksum_of_blocks(block: &[u8], blocks: usize) -> String {
-    let mut checksum = Checksum::new();
-    for _ in 0..blocks {
-        checksum.take(block);
-    }
-    checksum.hex()
 }
 
 /// A GET of a body the code makes, whole: head, bytes, and how it ended.

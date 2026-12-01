@@ -7,72 +7,19 @@
 //! two rows put in by a second, hand-written one, as in the tests of
 //! migrations at deploy.
 
-use std::fs;
-
 use blackbox::deploy::{
-    BUILDERS, Deployed, NOTES_WITH_TITLE_AND_TAGS_SCHEMA_TS, commit_all, deploy, git_ok,
-    init_repository, signed_in,
+    Deployed, NOTES_WITH_TITLE_AND_TAGS_SCHEMA_TS, commit_all, deploy, generated, git_ok,
+    hand_written, notes_project, own, signed_in, versions_of,
 };
-use blackbox::generate::{Generated, NOTES_WITH_TITLE_SCHEMA_TS, generate, project_with};
-use blackbox::own_database::OwnDatabase;
-use blackbox::people::dana;
-use blackbox::project::{NOTES_SCHEMA_TS, manifest_ts};
+use blackbox::project::NOTES_SCHEMA_TS;
 use blackbox::records::event;
-use blackbox::sdk::TempProject;
 use blackbox::tool::Machine;
-use blackbox::{Vm, VmOptions};
+use blackbox::vm::vm;
 use serde_json::{Value, json};
-
-fn vm() -> Vm {
-    Vm::start(&VmOptions::new().stand_in_sign_in())
-}
-
-/// The rows the second migration puts in.
-const SEED: &str = "INSERT INTO \"notes\" (\"body\", \"title\") VALUES ('first', 'kept title'), ('second', NULL);\n";
-
-/// Writes `sql` into a new empty migration named `name`; returns its tag.
-fn hand_written(machine: &Machine, project: &TempProject, name: &str, sql: &str) -> String {
-    let made = Generated::made(
-        &generate(machine, &project.dir, &["--empty", "--name", name]),
-        &project.dir,
-    );
-    fs::write(project.dir.join(&made.file), sql).unwrap();
-    made.name
-}
-
-/// Changes the own schema to `schema` and generates its migration.
-fn generated(machine: &Machine, project: &TempProject, schema: &str, extra: &[&str]) -> Generated {
-    project.write("src/db/schema.ts", schema);
-    Generated::made(&generate(machine, &project.dir, extra), &project.dir)
-}
-
-/// The project named `name`: `notes` and its rows, committed.
-fn notes_project(machine: &Machine, label: &str, name: &str) -> TempProject {
-    let project = project_with(label, NOTES_WITH_TITLE_SCHEMA_TS);
-    project.write("manifest.ts", &manifest_ts(name, "{}"));
-    hand_written(machine, &project, "seed_notes", SEED);
-    init_repository(&project.dir);
-    commit_all(&project.dir, "notes and their rows");
-    project
-}
-
-fn own(vm: &Vm, name: &str) -> OwnDatabase {
-    OwnDatabase::find(vm.platform(), name)
-        .unwrap_or_else(|| panic!("expected an own database for {name:?}"))
-}
 
 /// `vibe go-back <name> --json`, which must end with `0`.
 fn go_back(machine: &Machine, name: &str) -> Value {
     machine.run(&["go-back", name, "--json"]).ok_json()
-}
-
-/// The Application's Versions and which one serves.
-fn versions_of(vm: &Vm, name: &str) -> (usize, Value) {
-    let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
-    (
-        api.versions(name).len(),
-        api.application(name)["serving_version"].clone(),
-    )
 }
 
 #[test]

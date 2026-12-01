@@ -36,21 +36,18 @@ use std::thread;
 use std::time::Duration;
 
 use blackbox::api::{marked_bundle, version_body};
-use blackbox::lost_answer::answer_of;
 use blackbox::lost_answer::{
-    HeldPostgres, LOST_WRITE_TIMEOUT, assert_503_retry, host_call_of, host_call_refused, quickly,
+    CREW, HeldPostgres, LOST_WRITE_TIMEOUT, assert_503_retry, call, call_request, crew,
+    host_call_of, host_call_refused, marker, quickly,
 };
-use blackbox::lost_answer::{assert_lost, insert_note};
+use blackbox::lost_answer::{answer_of, assert_lost, insert_note};
 use blackbox::people::{administrator, installer, visitor};
 use blackbox::scenario::{
     CONTACT, Scenario, assert_executed, assert_refusal, assert_rows, op, resource_body, sql_on,
 };
-use blackbox::shared_database::{SharedDatabase, token};
+use blackbox::shared_database::SharedDatabase;
 use blackbox::{Request, Response, User, Vm, VmOptions, assert_api_error, wait};
 use serde_json::{Value, json};
-
-/// The Group every User of these tests is in.
-const CREW: &str = "crew";
 
 /// A Resource whose Grant to [`CREW`] is lowered from `write` to `read`.
 const LOWERED: &str = "lowered";
@@ -61,36 +58,9 @@ const UNCHANGED: &str = "unchanged";
 /// A Resource registered while commits are held.
 const LATE: &str = "late";
 
-/// A User of [`CREW`]. Each call made while commits are held is made by a
-/// User of its own, so that its `host-call` record can be found.
-fn crew(id: &str) -> User {
-    User::new(id).in_groups(&[CREW])
-}
-
 /// `{ resource, sql }` of a read.
 fn select_one(resource: &str) -> Value {
     sql_on(resource, "select 1 as one")
-}
-
-/// A fresh marker for a write.
-fn marker(what: &str) -> String {
-    format!("{what}-{}", token())
-}
-
-/// `POST /` of `fixtures/operations.js` on `application` as `user` with one
-/// call, waiting as long as a write the program gives up on.
-fn call_request(vm: &Vm, user: &User, application: &str, call: &Value) -> Request {
-    vm.request(application, "/")
-        .as_user(user)
-        .method("POST")
-        .json(&json!({ "calls": [call] }))
-        .timeout(LOST_WRITE_TIMEOUT)
-}
-
-/// One call, sent and answered now.
-fn call(vm: &Vm, user: &User, application: &str, call: &Value, context: &str) -> Value {
-    let response = call_request(vm, user, application, call).send();
-    answer_of(vm, &response, context)
 }
 
 /// Fails unless `answer` is the `grants-unknown` refusal for `resource`, as

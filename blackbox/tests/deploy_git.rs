@@ -11,6 +11,7 @@
 use std::fs;
 use std::path::Path;
 
+use blackbox::Vm;
 use blackbox::deploy::{
     BUILDERS, Deployed, commit_all, deploy, deploy_in_words, deploy_project, deploy_with_env,
     git_ok, head, init_repository, path_without_git, project_tree, signed_in,
@@ -19,12 +20,8 @@ use blackbox::people::dana;
 use blackbox::project::{manifest_ts, write_checked};
 use blackbox::sdk::TempProject;
 use blackbox::tool::Run;
-use blackbox::{Vm, VmOptions};
+use blackbox::vm::vm;
 use serde_json::{Value, json};
-
-fn vm() -> Vm {
-    Vm::start(&VmOptions::new().stand_in_sign_in())
-}
 
 /// Fails unless the Application `name` was not created: nothing was sent.
 fn assert_not_created(vm: &Vm, name: &str, context: &str) {

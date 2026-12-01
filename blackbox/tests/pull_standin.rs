@@ -15,7 +15,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use blackbox::api::assert_api_error;
@@ -27,25 +27,9 @@ use blackbox::project::{Tree, squashed};
 use blackbox::scenario::{CONTACT, READERS};
 use blackbox::shared_database::token;
 use blackbox::sql::Sql;
-use blackbox::structure::{IN_ANOTHER_ORDER, STOCK, Stock, body_with_structure};
+use blackbox::structure::{IN_ANOTHER_ORDER, STOCK, Stock, body_with_structure, pull_project};
 use blackbox::tool::Machine;
 use serde_json::json;
-
-const MANIFEST: &str = r#"import { defineManifest } from "@vm/sdk";
-export default defineManifest({
-  name: "stock-tool",
-  description: "A project to pull into.",
-  resources: { stock: { kind: "postgres", access: "read" } },
-});
-"#;
-
-/// A project directory on the machine, with a `manifest.ts`.
-fn project(machine: &Machine, name: &str) -> PathBuf {
-    let dir = machine.root().join(name);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("manifest.ts"), MANIFEST).unwrap();
-    dir
-}
 
 fn pull(machine: &Machine, dir: &Path, resource: &str) -> blackbox::tool::Run {
     machine.run(&[
@@ -417,7 +401,7 @@ fn the_pull_writes_standin_sql_with_its_three_first_lines_and_the_statements() {
     let answer = stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
     let machine = Machine::new();
     machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
-    let dir = project(&machine, "board");
+    let dir = pull_project(&machine, "board");
     let printed = pull(&machine, &dir, STOCK).ok_json();
     let files = printed["files"].as_array().unwrap();
     assert!(
@@ -487,7 +471,7 @@ fn a_description_of_several_lines_breaks_nothing_in_what_a_pull_writes() {
     let answer = stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
     let machine = Machine::new();
     machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
-    let dir = project(&machine, "board");
+    let dir = pull_project(&machine, "board");
     pull(&machine, &dir, STOCK).ok_json();
     let text = fs::read_to_string(dir.join("resources/stock/standin.sql")).unwrap();
     let third = text.lines().nth(2).unwrap_or_default();
@@ -512,7 +496,7 @@ fn pulling_twice_leaves_standin_sql_as_it_was_and_a_changed_structure_rewrites_i
     let stock = Stock::ready();
     let machine = Machine::new();
     machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
-    let dir = project(&machine, "board");
+    let dir = pull_project(&machine, "board");
     pull(&machine, &dir, STOCK).ok_json();
     let before = Tree::of(&dir);
     std::thread::sleep(Duration::from_millis(1100));
@@ -555,7 +539,7 @@ fn a_standin_sql_the_tool_did_not_write_is_not_overwritten_and_nothing_is_writte
     let stock = Stock::ready();
     let machine = Machine::new();
     machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
-    let dir = project(&machine, "hand");
+    let dir = pull_project(&machine, "hand");
     fs::create_dir_all(dir.join("resources/stock")).unwrap();
     let hand_written = "-- Written by hand.\nCREATE TABLE mine (id integer);\n";
     fs::write(dir.join("resources/stock/standin.sql"), hand_written).unwrap();
@@ -578,7 +562,7 @@ fn a_standin_sql_that_is_a_link_is_not_written_through() {
     let stock = Stock::ready();
     let machine = Machine::new();
     machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
-    let dir = project(&machine, "linked");
+    let dir = pull_project(&machine, "linked");
     let outside = machine.root().join("outside");
     fs::create_dir_all(&outside).unwrap();
     let target = outside.join("standin.sql");
@@ -611,7 +595,7 @@ fn a_refused_pull_writes_no_standin_and_leaves_an_earlier_one_as_it_was() {
     let nora_machine = Machine::new();
     nora_machine.sign_in(&stock.scenario.vm, &nora);
 
-    let fresh = project(&nora_machine, "fresh");
+    let fresh = pull_project(&nora_machine, "fresh");
     let before = Tree::of(&fresh);
     pull(&nora_machine, &fresh, STOCK).json_error(3, "no-grant");
     assert_eq!(
@@ -620,7 +604,7 @@ fn a_refused_pull_writes_no_standin_and_leaves_an_earlier_one_as_it_was() {
         "expected nothing written by a refused pull: no standin.sql, no vibe.dev.json"
     );
 
-    let pulled = project(&rita_machine, "pulled");
+    let pulled = pull_project(&rita_machine, "pulled");
     pull(&rita_machine, &pulled, STOCK).ok_json();
     for written in ["resources/stock/standin.sql", "vibe.dev.json"] {
         assert!(

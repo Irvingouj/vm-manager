@@ -37,7 +37,7 @@ use std::collections::BTreeMap;
 use std::fs;
 
 mod support;
-use support::{code_of, root, rust_files};
+use support::{code_of, is_word, root, rust_files};
 
 /// Files not read: none. The engine, the runner, `main.rs`, `boundary.rs`
 /// and `tool/project_tools.rs` were skipped until ADR 0024's rewrite; they
@@ -254,11 +254,6 @@ fn sources() -> Vec<(String, String)> {
     }
     assert!(read.len() > 80, "the source was not found: {}", read.len());
     read
-}
-
-/// Whether `c` can be part of a Rust identifier.
-fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
 }
 
 /// How many times `word` stands alone in `code` (`Value`, not `AValue` or

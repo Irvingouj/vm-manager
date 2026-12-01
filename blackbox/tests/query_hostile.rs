@@ -19,14 +19,11 @@ use std::thread;
 use blackbox::User;
 use blackbox::people::{nobody, rita};
 use blackbox::scenario::{
-    CONTACT, READERS, RESOURCE, Scenario, assert_malformed, assert_refusal, assert_rows, lines,
+    CONTACT, READERS, RESOURCE, Scenario, assert_malformed, assert_refusal, assert_rows,
+    hidden_set, lines, sql_on,
 };
 use blackbox::shared_database::token;
 use serde_json::{Value, json};
-
-fn ask(resource: &str, sql: &str) -> Value {
-    json!({ "resource": resource, "sql": sql })
-}
 
 fn probe(what: &str) -> (String, String) {
     let marker = format!("{what}-{}", token());
@@ -106,7 +103,7 @@ fn an_identity_claimed_in_the_arguments_changes_nothing() {
             &user,
             application,
             "/claim",
-            &json!({ "args": ask(RESOURCE, &sql) }),
+            &json!({ "args": sql_on(RESOURCE, &sql) }),
         );
         let answers = body["answers"].as_array().unwrap();
         assert_eq!(answers.len(), 3, "{body}");
@@ -145,7 +142,7 @@ fn an_identity_claimed_in_the_arguments_changes_nothing() {
         &rita().in_groups(&[READERS]),
         "loud",
         "/claim",
-        &json!({ "args": ask(RESOURCE, "select count(*)::int4 as n from incidents") }),
+        &json!({ "args": sql_on(RESOURCE, "select count(*)::int4 as n from incidents") }),
     );
     assert_malformed(
         &body["answers"][0],
@@ -177,7 +174,7 @@ fn an_identity_claimed_through_the_real_as_argument_gains_nothing() {
             &user,
             application,
             "/claim-as",
-            &json!({ "args": ask(RESOURCE, &sql) }),
+            &json!({ "args": sql_on(RESOURCE, &sql) }),
         );
         let answers = body["answers"].as_array().unwrap();
         assert_eq!(answers.len(), 2, "{body}");
@@ -221,7 +218,7 @@ fn overwritten_globals_and_built_ins_change_nothing() {
             &user,
             application,
             "/tamper",
-            &json!({ "args": ask(RESOURCE, &sql) }),
+            &json!({ "args": sql_on(RESOURCE, &sql) }),
         );
         assert_not_allowed(
             &body["answer"],
@@ -239,7 +236,7 @@ fn overwritten_globals_and_built_ins_change_nothing() {
     let (_, answer) = s.query(
         &rita().in_groups(&[READERS]),
         "board",
-        &ask(RESOURCE, "select count(*)::int4 as n from incidents"),
+        &sql_on(RESOURCE, "select count(*)::int4 as n from incidents"),
     );
     assert_rows(&answer, &["n"], &json!([[3]]), "after the tampering");
 }
@@ -261,7 +258,7 @@ fn a_resource_named_in_odd_case_or_with_whitespace_is_not_the_declared_one() {
         "devops;",
         "",
     ] {
-        let (_, answer) = s.query(&rita().in_groups(&[READERS]), "board", &ask(name, &sql));
+        let (_, answer) = s.query(&rita().in_groups(&[READERS]), "board", &sql_on(name, &sql));
         assert!(
             answer.get("ok").is_none(),
             "expected the Resource name {name:?} not to reach {RESOURCE:?}, got {answer}"
@@ -276,7 +273,7 @@ fn a_resource_named_in_odd_case_or_with_whitespace_is_not_the_declared_one() {
     let (_, answer) = s.query(
         &rita().in_groups(&[READERS]),
         "board",
-        &ask(RESOURCE, "select 'odd-control' as c"),
+        &sql_on(RESOURCE, "select 'odd-control' as c"),
     );
     assert_rows(&answer, &["c"], &json!([["odd-control"]]), "control");
     s.db.assert_received("odd-control", "the control");
@@ -345,7 +342,7 @@ fn statements_that_write_create_or_set_the_role_fail_and_change_nothing() {
             let (_, answer) = s.query(
                 &rita().in_groups(&[READERS]),
                 "board2",
-                &ask(resource, &sql),
+                &sql_on(resource, &sql),
             );
             assert!(
                 answer.get("ok").is_none(),
@@ -368,7 +365,7 @@ fn a_write_through_a_read_login_that_could_write_fails_as_read_only() {
     let (_, answer) = s.query(
         &rita().in_groups(&[READERS]),
         "board2",
-        &ask(
+        &sql_on(
             "loose",
             "insert into incidents values (9, 'injected', true, 1, now())",
         ),
@@ -379,14 +376,6 @@ fn a_write_through_a_read_login_that_could_write_fails_as_read_only() {
         "an insert through a read login that has the privilege, in a read-only transaction",
     );
     assert_eq!(s.db.fingerprint(), before);
-}
-
-/// `set_config` run by `ts_stat`: SQL text a statement check does not see
-/// (docs/research/what-postgres-sees.md).
-fn hidden_set(name: &str, value: &str) -> String {
-    format!(
-        "select * from ts_stat($vm$select to_tsvector('simple', 'set ' || set_config('{name}', '{value}', false))$vm$) limit 1"
-    )
 }
 
 /// Since "Write access, and the database role as the boundary" the
@@ -419,14 +408,14 @@ fn nothing_a_statement_sets_in_its_session_lets_a_later_one_write() {
         "reset all",
         "discard all",
     ];
-    let insert = ask(
+    let insert = sql_on(
         "loose",
         "insert into incidents values (9, 'injected', true, 1, now())",
     );
     for opener in openers {
         // The opener, then inserts in the same request and in later ones,
         // made together so that they spread over the pool's connections.
-        let calls: Vec<Value> = std::iter::once(ask("loose", opener))
+        let calls: Vec<Value> = std::iter::once(sql_on("loose", opener))
             .chain(std::iter::repeat_n(insert.clone(), 4))
             .collect();
         let (_, answers) = s.run(
@@ -470,7 +459,11 @@ fn several_statements_in_one_string_do_not_run() {
     ];
     for resource in [RESOURCE, "loose"] {
         for sql in &strings {
-            let (_, answer) = s.query(&rita().in_groups(&[READERS]), "board2", &ask(resource, sql));
+            let (_, answer) = s.query(
+                &rita().in_groups(&[READERS]),
+                "board2",
+                &sql_on(resource, sql),
+            );
             assert!(
                 answer.get("ok").is_none(),
                 "expected several statements in one string ({sql:?}) to fail or be refused, got {answer}"

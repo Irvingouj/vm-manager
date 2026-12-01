@@ -15,7 +15,7 @@ use std::time::Duration;
 use blackbox::connection::hide;
 use blackbox::people::dana;
 use blackbox::tls::{Authority, Behind, Files, Front, Handshake, api_name, place_at, text_of};
-use blackbox::tool::{Machine, Run, closed_address, sign_in_args};
+use blackbox::tool::{Machine, Run, closed_address, refs, sign_in_args};
 use blackbox::{DOMAIN, Vm};
 use serde_json::Value;
 
@@ -36,10 +36,6 @@ fn https_sign_in(port: u16) -> Vec<String> {
         "--json".to_owned(),
     ]);
     args
-}
-
-fn refs(args: &[String]) -> Vec<&str> {
-    args.iter().map(String::as_str).collect()
 }
 
 /// Runs `args` with `VIBE_CA_FILE` set to `ca_file` when given (else not

@@ -8,24 +8,10 @@
 //! database has `notes`, and whose handler reads `devops` and writes notes.
 
 use blackbox::api::assert_recent_rfc3339;
-use blackbox::generate::{Generated, generate};
-use blackbox::local::{APP, BUILDER, Board, DEVOPS, Local, Mirror, OUTSIDER, Serving, handler};
-use blackbox::project::NOTES_SCHEMA_TS;
+use blackbox::local::{APP, BUILDER, DEVOPS, Local, Mirror, OUTSIDER, Serving, board_with_notes};
 use blackbox::scenario::{Expected, assert_entry};
 use blackbox::tool::Run;
 use serde_json::{Value, json};
-
-/// A [`Board`] whose own database has `notes`, migrated by `0000_add_notes`.
-fn board_with_notes() -> Board {
-    let board = Board::start("read", "read");
-    board.project.write("src/db/schema.ts", NOTES_SCHEMA_TS);
-    board.project.write("src/index.ts", &handler(true, true));
-    Generated::made(
-        &generate(&board.local.machine, board.dir(), &["--name", "add_notes"]),
-        board.dir(),
-    );
-    board
-}
 
 fn entries(run: &Run) -> Vec<Value> {
     let body = run.ok_json();

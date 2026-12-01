@@ -10,15 +10,11 @@
 
 use blackbox::install::VIBE_OPEN_FILES;
 use blackbox::release::read_repository_file;
-use yaml_rust2::{Yaml, YamlLoader};
+use yaml_rust2::Yaml;
 
-fn compose(file: &str) -> Yaml {
-    let text = read_repository_file(file);
-    let mut docs = YamlLoader::load_from_str(&text)
-        .unwrap_or_else(|e| panic!("expected {file} to be YAML: {e}"));
-    assert_eq!(docs.len(), 1, "expected one YAML document in {file}");
-    docs.remove(0)
-}
+#[path = "support/yaml.rs"]
+mod yaml;
+use yaml::yaml_of;
 
 fn as_number(value: &Yaml) -> Option<u64> {
     match value {
@@ -30,7 +26,7 @@ fn as_number(value: &Yaml) -> Option<u64> {
 
 #[test]
 fn the_vibe_service_may_open_65536_files_soft_and_hard() {
-    let file = compose("deploy/compose.yaml");
+    let file = yaml_of("deploy/compose.yaml");
     let nofile = &file["services"]["vibe"]["ulimits"]["nofile"];
     assert_eq!(
         (as_number(&nofile["soft"]), as_number(&nofile["hard"])),
@@ -46,7 +42,7 @@ fn no_other_compose_file_changes_the_vibe_services_open_files() {
         "deploy/compose.own-postgres.yaml",
         "deploy/compose.own-tls.yaml",
     ] {
-        let yaml = compose(file);
+        let yaml = yaml_of(file);
         let ulimits = &yaml["services"]["vibe"]["ulimits"];
         assert!(
             ulimits.is_badvalue(),

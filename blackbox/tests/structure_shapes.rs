@@ -37,22 +37,18 @@
 //!
 //! Files only: nothing is built.
 #![expect(
-    clippy::string_slice,
     clippy::collapsible_if,
-    reason = "source text is sliced at positions found in that same text; nested `if`s that read as the rule they check"
+    reason = "nested `if`s that read as the rule they check"
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use syn::visit::{self, Visit};
-use syn::{
-    Attribute, Fields, FnArg, ImplItem, Item, Meta, Signature, Token, TraitItem, Type, Visibility,
-    punctuated::Punctuated,
-};
+use syn::{Attribute, Fields, FnArg, ImplItem, Item, Signature, TraitItem, Type, Visibility};
 
 mod support;
-use support::{root, rust_files};
+use support::{is_test, is_test_module, root, rust_files};
 
 /// What one file holds: the place of each hit.
 #[derive(Debug, Default, PartialEq)]
@@ -61,31 +57,6 @@ struct Hits {
     wide: Vec<String>,
     /// Two different types in a public place.
     roles: Vec<String>,
-}
-
-fn is_test(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        if attr
-            .path()
-            .segments
-            .last()
-            .is_some_and(|s| s.ident == "test")
-        {
-            return true;
-        }
-        attr.path().is_ident("cfg") && attr.parse_args::<Meta>().is_ok_and(|meta| test_only(&meta))
-    })
-}
-
-/// `test`, or an `all(..)` that has it.
-fn test_only(meta: &Meta) -> bool {
-    match meta {
-        Meta::Path(p) => p.is_ident("test"),
-        Meta::List(l) if l.path.is_ident("all") => l
-            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-            .is_ok_and(|inner| inner.iter().any(test_only)),
-        _ => false,
-    }
 }
 
 /// The aliases of the program by name, with the type each one stands for.
@@ -514,25 +485,6 @@ fn aliases_of(sources: &[&str]) -> Vec<Aliases> {
         .map(|s| syn::parse_file(s).expect("a file of the program parses"))
         .collect();
     aliases_for(&files)
-}
-
-/// Whether `shown` (a path from the repository's root) is a file of tests
-/// (`<name>_tests.rs`) that its parent declares with `#[cfg(test)]`.
-fn is_test_module(shown: &str) -> bool {
-    let Some(stem) = shown
-        .rsplit('/')
-        .next()
-        .and_then(|f| f.strip_suffix("_tests.rs"))
-    else {
-        return false;
-    };
-    let folder = &shown[..shown.rfind('/').unwrap()];
-    let parent = fs::read_to_string(root().join(folder).join("mod.rs")).unwrap();
-    let declared = format!("mod {stem}_tests;");
-    let lines: Vec<&str> = parent.lines().collect();
-    lines.iter().enumerate().any(|(i, l)| {
-        l.trim_end().ends_with(&declared) && i > 0 && lines[i - 1].trim() == "#[cfg(test)]"
-    })
 }
 
 /// Every non-test file of the program with what it holds.

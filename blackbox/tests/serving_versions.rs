@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use blackbox::api::{assert_served_by, marked_bundle};
 use blackbox::people::{alice, bob, carol};
 use blackbox::records::{event, request_of};
-use blackbox::{Response, User, Vm, VmOptions, assert_api_error, fixture_bundle};
+use blackbox::vm::vm;
+use blackbox::{Response, User, assert_api_error, fixture_bundle};
 use serde_json::Value;
 
 /// How long the slow request of the in-flight test takes: long enough for
@@ -22,10 +23,6 @@ const SLOW_MS: u64 = 3000;
 
 /// A request of the steady traffic: when it was sent, and its answer.
 type Served = (Instant, Response);
-
-fn vm() -> Vm {
-    Vm::start(&VmOptions::new().stand_in_sign_in())
-}
 
 #[test]
 fn an_application_with_no_version_is_404_and_runs_no_code() {

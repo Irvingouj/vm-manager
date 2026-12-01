@@ -12,11 +12,12 @@
 
 use blackbox::dashboard::{
     Dashboard, MAX_FORM_BODY, assert_changed, assert_refusal_words, assert_refused, create, deploy,
-    form_body, read_back, start,
+    form_body, read_back, start, strings,
 };
 use blackbox::people::{alice, bob, carol, dave};
 use blackbox::sharing::{
-    MAX_SHARED_WITH, add, assert_cannot_open, assert_opens, group, keys, share_ok, user,
+    MAX_SHARED_WITH, add, assert_cannot_open, assert_opens, group, keys, share_ok, sharing_records,
+    user,
 };
 use blackbox::{Response, User, Vm};
 use serde_json::Value;
@@ -38,17 +39,6 @@ fn shared_with(vm: &Vm) -> Vec<String> {
 
 fn contributors(vm: &Vm) -> Vec<String> {
     keys(&read_back(vm, &alice(), APP)["contributors"])
-}
-
-fn strings(wanted: &[&str]) -> Vec<String> {
-    wanted.iter().map(|k| (*k).to_owned()).collect()
-}
-
-fn sharing_records(vm: &Vm) -> Vec<Value> {
-    vm.records()
-        .into_iter()
-        .filter(|r| r["event"] == "sharing-changed")
-        .collect()
 }
 
 /// Fails unless `person` finds `board` on their Dashboard as `shared`.

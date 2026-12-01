@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 
 use blackbox::admin::{self, IN_FLIGHT_ALLOWED};
 use blackbox::body::{
-    BodyEnd, CHUNK, Checksum, Framing, MIB, Peeked, Raw, pattern_block, sockets_open_on,
+    BODY_ECHO, BodyEnd, CHUNK, Checksum, Framing, MIB, Peeked, Raw, checksum_of_blocks,
+    pattern_block, sockets_open_on, vm,
 };
 use blackbox::logs::wait_for_entry;
 use blackbox::people::{administrator, alice, bob, installer};
@@ -35,22 +36,7 @@ use blackbox::wait::poll_until;
 use blackbox::{Vm, fixture_bundle};
 
 /// The fixture Application of this file.
-const APP: &str = "body-echo";
-
-/// A program with the stand-in sign-in and this file's fixture, shared with
-/// everyone.
-fn vm() -> Vm {
-    Vm::with_stand_in(&[(APP, "body-response.js")])
-}
-
-/// The checksum of `blocks` blocks of `block`.
-fn checksum_of_blocks(block: &[u8], blocks: usize) -> String {
-    let mut checksum = Checksum::new();
-    for _ in 0..blocks {
-        checksum.take(block);
-    }
-    checksum.hex()
-}
+const APP: &str = BODY_ECHO;
 
 /// Waits until the connection has bytes buffered, taking none.
 fn wait_for_buffered(raw: &mut Raw, within: Duration) {

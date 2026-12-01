@@ -18,29 +18,14 @@ use std::time::Duration;
 
 use blackbox::deploy::{Deployed, commit_all, deploy, init_repository};
 use blackbox::dev::{Browser, Dev, html_unescaped, percent_decode, percent_encode};
-use blackbox::generate::{Generated, generate};
 use blackbox::http::Response;
 use blackbox::local::{
-    APP, BUILDER, Board, DEVOPS, Local, OUTSIDER, dev_json, handler, local_project, write_dev_json,
+    APP, BUILDER, Board, DEVOPS, Local, OUTSIDER, dev_json, notes_project, write_dev_json,
 };
 use blackbox::people::outsider;
-use blackbox::project::NOTES_SCHEMA_TS;
-use blackbox::sdk::TempProject;
 use serde_json::{Value, json};
 
 const NAME: &str = "browser-board";
-
-/// A project declaring nothing whose own database has `notes`, migrated.
-fn notes_project(local: &Local) -> TempProject {
-    let project = local_project(&local.machine, NAME, &[]);
-    project.write("src/db/schema.ts", NOTES_SCHEMA_TS);
-    project.write("src/index.ts", &handler(false, true));
-    Generated::made(
-        &generate(&local.machine, &project.dir, &["--name", "add_notes"]),
-        &project.dir,
-    );
-    project
-}
 
 /// The notes' bodies as `GET /notes` answers them to a browser that has
 /// chosen outsider.
@@ -74,7 +59,7 @@ fn location_path(response: &Response) -> String {
 #[test]
 fn its_own_name_with_or_without_the_port_is_the_applications() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     let dev = Dev::start(&local, &project.dir, NAME);
     for host in [dev.host(), format!("{NAME}.localhost")] {
         let mut browser = Browser::new(dev.address(), &host);
@@ -99,7 +84,7 @@ fn its_own_name_with_or_without_the_port_is_the_applications() {
 #[test]
 fn localhost_and_the_loopback_addresses_are_sent_to_the_same_path_at_its_own_name() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     let dev = Dev::start(&local, &project.dir, NAME);
     let port = dev.port;
     let target = "/notes?a=1&b=two%20words";
@@ -133,7 +118,7 @@ fn localhost_and_the_loopback_addresses_are_sent_to_the_same_path_at_its_own_nam
 #[test]
 fn another_host_is_answered_421_with_the_address_and_the_code_does_not_run() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     let dev = Dev::start(&local, &project.dir, NAME);
     let port = dev.port;
     for host in [
@@ -184,7 +169,7 @@ fn another_host_is_answered_421_with_the_address_and_the_code_does_not_run() {
 #[test]
 fn paths_under_vm_other_than_the_page_are_404_and_never_the_applications() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     let dev = Dev::start(&local, &project.dir, NAME);
     let mut browser = dev.browser();
     browser.choose(OUTSIDER);
@@ -340,7 +325,7 @@ fn the_page_lists_every_test_user_with_their_groups_and_access_on_each_pulled_re
 #[test]
 fn choosing_sets_the_cookie_and_sends_the_browser_to_a_local_next_only() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     let dev = Dev::start(&local, &project.dir, NAME);
     let mut browser = dev.browser();
     let origin = browser.origin();
@@ -397,7 +382,7 @@ fn choosing_sets_the_cookie_and_sends_the_browser_to_a_local_next_only() {
 #[test]
 fn a_user_not_in_the_file_is_400_with_the_page_and_another_sites_origin_is_403() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     let dev = Dev::start(&local, &project.dir, NAME);
     let mut browser = dev.browser();
     let origin = browser.origin();
@@ -455,7 +440,7 @@ fn a_user_not_in_the_file_is_400_with_the_page_and_another_sites_origin_is_403()
 #[test]
 fn with_no_user_chosen_a_page_is_sent_to_the_choice_and_anything_else_is_401() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     let dev = Dev::start(&local, &project.dir, NAME);
     let mut browser = dev.browser();
     let target = "/notes?a=1&b=two%20words";
@@ -517,7 +502,7 @@ fn with_no_user_chosen_a_page_is_sent_to_the_choice_and_anything_else_is_401() {
 #[test]
 fn a_cookie_naming_a_user_removed_from_the_file_is_no_user() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     let mut file = dev_json(&project.dir);
     file["users"]
         .as_array_mut()
@@ -546,7 +531,7 @@ fn a_cookie_naming_a_user_removed_from_the_file_is_no_user() {
 #[test]
 fn the_application_is_given_the_users_id_and_groups_as_the_file_has_them_now() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     let mut file = dev_json(&project.dir);
     file["users"]
         .as_array_mut()
@@ -578,7 +563,7 @@ fn the_application_is_given_the_users_id_and_groups_as_the_file_has_them_now() {
 fn an_id_with_markup_quotes_a_percent_and_a_semicolon_is_escaped_on_the_page_and_percent_encoded_in_the_cookie()
  {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     let id = "eve <i>\"x\"</i> 100%; é";
     // Every byte but letters, digits, `-`, `.`, `_` and `~` encoded.
     let encoded = "eve%20%3Ci%3E%22x%22%3C%2Fi%3E%20100%25%3B%20%C3%A9";
@@ -626,7 +611,7 @@ fn an_id_with_markup_quotes_a_percent_and_a_semicolon_is_escaped_on_the_page_and
 #[test]
 fn the_cookie_vm_test_user_is_taken_out_of_the_cookie_header_and_the_others_stay() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     let dev = Dev::start(&local, &project.dir, NAME);
     let mut browser = dev.browser();
     browser.set_cookie("first", "1");
@@ -740,7 +725,7 @@ fn on_an_installation_vm_test_user_is_a_path_like_any_other_given_to_the_code() 
 #[test]
 fn only_requests_given_to_the_applications_code_have_a_request_line() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     let dev = Dev::start(&local, &project.dir, NAME);
     let port = dev.port;
     // No User chosen: a page sent to the choice, anything else 401.
@@ -826,7 +811,7 @@ fn assert_locked_down(response: &Response, what: &str) {
 #[test]
 fn the_local_runs_own_answers_carry_no_store_nosniff_and_a_content_security_policy() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     let dev = Dev::start(&local, &project.dir, NAME);
     let port = dev.port;
     let mut browser = dev.browser();
@@ -871,7 +856,7 @@ fn the_local_runs_own_answers_carry_no_store_nosniff_and_a_content_security_poli
 #[test]
 fn a_cookie_with_bytes_that_are_not_ascii_does_not_hide_the_chosen_user() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     let dev = Dev::start(&local, &project.dir, NAME);
     let one_line = dev
         .request("/echo")

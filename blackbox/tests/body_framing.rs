@@ -14,38 +14,23 @@
 //! an answer of its own, must come back right. A lying length that was sent,
 //! or a connection closed or poisoned by what the code set, shows there.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use blackbox::Vm;
-use blackbox::body::{BodyEnd, Head, Raw, assert_framed_truly, pattern_block};
+use blackbox::body::{
+    BODY_ECHO, BodyEnd, Head, Raw, assert_framed_truly, collect, pattern_block, vm,
+};
+use blackbox::logs::encode;
 use blackbox::people::bob;
 
 /// The fixture Application of this file (shared with `body_response.rs`).
-const APP: &str = "body-echo";
+const APP: &str = BODY_ECHO;
 
 const WITHIN: Duration = Duration::from_secs(10);
 
-fn vm() -> Vm {
-    Vm::with_stand_in(&[(APP, "body-response.js")])
-}
-
-/// Percent-encodes a query value.
-fn encoded(text: &str) -> String {
-    text.bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                char::from(b).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect()
-}
-
 /// `&h=<name>:<value>` for a header the code sets on its response.
 fn sets(name: &str, value: &str) -> String {
-    format!("&h={}", encoded(&format!("{name}:{value}")))
+    format!("&h={}", encode(&format!("{name}:{value}")))
 }
 
 /// Each of the headers the contract lists, with a value the platform would
@@ -91,7 +76,7 @@ fn assert_next_request_is_answered_as_its_own(raw: &mut Raw, vm: &Vm, after: &st
     let marker = format!("answer-for-the-request-after-{after}");
     let (head, body, end) = raw.exchange(
         "GET",
-        &format!("/text?body={}", encoded(&marker)),
+        &format!("/text?body={}", encode(&marker)),
         &vm.host_of(APP),
         Some(&bob().in_groups(&["staff"])),
         None,
@@ -110,20 +95,6 @@ fn assert_next_request_is_answered_as_its_own(raw: &mut Raw, vm: &Vm, after: &st
 /// An echo case: its label, its `h=` parameter, and the listed header it
 /// sets (none for a lying length).
 type EchoCase = (String, String, Option<(&'static str, &'static str)>);
-
-/// Runs `case`, and notes in `failures` what it panicked with: each case of
-/// a scenario is run, so that one header's failure does not hide the next.
-fn collect(failures: &mut Vec<String>, what: &str, case: impl FnOnce()) {
-    if let Err(panic) = catch_unwind(AssertUnwindSafe(case)) {
-        let message = panic
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-            .unwrap_or_default();
-        let first: String = message.lines().take(3).collect::<Vec<_>>().join(" | ");
-        failures.push(format!("{what}: {first}"));
-    }
-}
 
 fn assert_no_failures(failures: &[String]) {
     assert!(

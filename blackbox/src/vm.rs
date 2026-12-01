@@ -63,6 +63,12 @@ pub fn refused_address(address: SocketAddr, message: &str) -> bool {
         ))
 }
 
+/// The program with the stand-in sign-in on and no fixture Application:
+/// what most tests of the API and of the tool start.
+pub fn vm() -> Vm {
+    Vm::start(&VmOptions::new().stand_in_sign_in())
+}
+
 /// The path of a fixture Application under `blackbox/fixtures/`.
 pub fn fixture(file: &str) -> PathBuf {
     let path = crate::program::manifest_dir().join("fixtures").join(file);

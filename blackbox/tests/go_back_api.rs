@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Instant;
 
 use blackbox::api::{
-    assert_json_content_type, assert_served_by, marked_bundle, version_body_declaring,
+    assert_json_content_type, assert_served_by, marked_bundle, state, version_body_declaring,
 };
 use blackbox::expect::assert_refused;
 use blackbox::logs::{GONE_BACK_KEYS, from_to, go_back};
@@ -44,13 +44,6 @@ fn with_versions(vm: &Vm, name: &str, n: u64) {
         api.send_bundle(name, &marked_bundle(&format!("v{i}")))
             .expect_status(201);
     }
-}
-
-/// The Application's record and its Versions, as the API answers them: what
-/// a refused go-back must leave as it was.
-fn state(vm: &Vm, name: &str) -> (Value, Vec<Value>) {
-    let api = vm.api_as(&installer());
-    (api.application(name), api.versions(name))
 }
 
 fn assert_nothing_changed(vm: &Vm, name: &str, before: &(Value, Vec<Value>), context: &str) {

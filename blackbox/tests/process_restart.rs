@@ -22,27 +22,19 @@
 //! process live 60 seconds).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use blackbox::engine_process::{
     self as engine, Stamp, ended_of, engine_of, processes_started, wait_for_ended, with_stamps,
 };
 use blackbox::logs::page;
+use blackbox::memory_cap::locked;
 use blackbox::people::{alice, bob, installer};
 use blackbox::records::{is_from_application_code, request_of};
 use blackbox::{Vm, VmOptions, wait};
 
 const APP: &str = "engine";
 const HEALTHY: &str = "payroll";
-
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-
-fn locked() -> MutexGuard<'static, ()> {
-    ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 fn start() -> Vm {
     Vm::start(

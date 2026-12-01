@@ -24,11 +24,15 @@
 //! case on one program meets the doubling wait of "An Application that falls
 //! again and again": each case is given up to 40 seconds for it).
 
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use blackbox::body::memory_of;
 use blackbox::engine_process::serves_again_problem;
+// One program of this file at a time, each ended by the rig at 768 MiB. The
+// contract lets one request grow the program by 256 MiB at most (128 MiB for
+// most cases); worst case while red: the program holds up to the 768 MiB cap
+// before the rig ends it.
+use blackbox::memory_cap::locked;
 use blackbox::natives::{self, alive, gone_within, panic_lines};
 use blackbox::people::mallory;
 use blackbox::storage::sampled;
@@ -36,18 +40,6 @@ use blackbox::{User, Vm, VmOptions};
 
 const HOSTILE: &str = "hostile";
 const OTHER: &str = "payroll";
-
-/// One program of this file at a time, each ended by the rig at 768 MiB. The
-/// contract lets one request grow the program by 256 MiB at most (128 MiB for
-/// most cases); worst case while red: the program holds up to the 768 MiB cap
-/// before the rig ends it.
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-
-fn locked() -> MutexGuard<'static, ()> {
-    ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 fn start() -> Vm {
     Vm::start(

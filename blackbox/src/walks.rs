@@ -29,7 +29,7 @@ use crate::api::version_body;
 use crate::connection::SecretKey;
 use crate::firefox::{COMMAND_TIMEOUT, Firefox, Options};
 use crate::oidc::{Person, Provider};
-use crate::sessions::Installation;
+use crate::sessions::{Installation, ada, grace};
 use crate::tls::{Authority, Bound, Files, Front, api_name, place_at, text_of};
 use crate::tool::bearer;
 use crate::tool_sign_ins::{Challenge, Decision};
@@ -45,6 +45,25 @@ pub fn names_of(applications: &[&str]) -> Vec<String> {
     let mut names = vec![format!("auth.{DOMAIN}"), format!("dashboard.{DOMAIN}")];
     names.extend(applications.iter().map(|a| format!("{a}.{DOMAIN}")));
     names
+}
+
+/// The site of Ada and Grace: [`Site::start`] with the two of them at the
+/// provider.
+pub fn site() -> Site {
+    Site::start(&[ada(), grace()])
+}
+
+/// A cookie as the browser gives it, without its value, for a message.
+pub fn shown(cookie: &Value) -> String {
+    format!(
+        "{} (domain {}, path {}, secure {}, httpOnly {}, sameSite {})",
+        cookie["name"],
+        cookie["domain"],
+        cookie["path"],
+        cookie["secure"],
+        cookie["httpOnly"],
+        cookie["sameSite"]
+    )
 }
 
 /// An installation reached over HTTPS: the program with OIDC connected to

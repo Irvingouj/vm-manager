@@ -51,6 +51,24 @@ pub fn stand_in_options() -> VmOptions {
         .args_extra(&["--public-scheme", "http"])
 }
 
+/// `wanted`, owned: what a page's list is compared with.
+pub fn strings(wanted: &[&str]) -> Vec<String> {
+    wanted.iter().map(|k| (*k).to_owned()).collect()
+}
+
+/// The methods an answer's `allow` header lists, in capitals and in order.
+pub fn allowed(response: &Response) -> Vec<String> {
+    let mut methods: Vec<String> = response
+        .header("allow")
+        .unwrap_or_default()
+        .split(',')
+        .map(|m| m.trim().to_ascii_uppercase())
+        .filter(|m| !m.is_empty())
+        .collect();
+    methods.sort();
+    methods
+}
+
 /// A program started with [`stand_in_options`].
 pub fn start() -> Vm {
     Vm::start(&stand_in_options())

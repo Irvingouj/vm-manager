@@ -11,8 +11,8 @@ use blackbox::DOMAIN;
 use blackbox::connection::SecretKey;
 use blackbox::dev::free_port;
 use blackbox::install::{
-    COMPOSE, DOCKER_WAIT, Install, OWN_POSTGRES, OWN_PROXY, UP_WAIT, image, read_deploy_file,
-    tag_of,
+    COMPOSE, DOCKER_WAIT, Install, OWN_POSTGRES, OWN_PROXY, UP_WAIT, assert_option, command_of,
+    configured, image, read_deploy_file, tag_of,
 };
 use blackbox::project::squashed;
 use blackbox::shared_database::token;
@@ -49,24 +49,6 @@ fn with_required(files: &[&str]) -> Install {
         install.set_secret("VIBE_DATABASE_URL", DATABASE_URL);
     }
     install
-}
-
-/// `docker compose config --format json` with the `.env` as set; fails
-/// unless it ends with `0`.
-fn configured(install: &Install) -> Value {
-    install.write_env();
-    let ran = install.compose(&["config", "--format", "json"], DOCKER_WAIT);
-    assert!(
-        ran.ok(),
-        "expected `docker compose config` to take the files with the values set\n{}",
-        ran.describe(&install.secrets())
-    );
-    serde_json::from_str(&ran.stdout).unwrap_or_else(|e| {
-        panic!(
-            "expected JSON from `docker compose config --format json` ({e})\n{}",
-            ran.describe(&install.secrets())
-        )
-    })
 }
 
 /// Fails unless `docker compose config` with the `.env` as set fails
@@ -115,31 +97,6 @@ fn published(config: &Value, service: &str) -> Vec<(String, String, String)> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// The service's entrypoint and command, as one list of words.
-fn command_of(config: &Value, service: &str) -> Vec<String> {
-    let words = |v: &Value| -> Vec<String> {
-        v.as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|w| w.as_str().unwrap_or_default().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let mut all = words(&config["services"][service]["entrypoint"]);
-    all.extend(words(&config["services"][service]["command"]));
-    all
-}
-
-/// Fails unless `words` holds `option` followed by `value`.
-fn assert_option(words: &[String], option: &str, value: &str) {
-    let found = words.windows(2).any(|w| w[0] == option && w[1] == value);
-    assert!(
-        found,
-        "expected `{option} {value}` in vibe's command {words:?}"
-    );
 }
 
 #[test]

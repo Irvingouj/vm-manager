@@ -8,41 +8,19 @@
 //! instruction file").
 //!
 //! Acceptance criterion: "Every command has a JSON form."
-#![expect(
-    clippy::indexing_slicing,
-    clippy::panic,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
-use blackbox::admin::{self, disable_ok, list_page, log_page, request_records};
+use blackbox::admin::{
+    self, disable_ok, json_run, list_page, log_page, request_records, words_run,
+};
 use blackbox::api::version_body_declaring;
 use blackbox::people::{administrator, alice, nobody, rita};
 use blackbox::project::{help_commands, new_project, paragraphs, squashed, vm_commands_in};
 use blackbox::scenario::{READERS, RESOURCE, Scenario};
 use blackbox::sharing::{TRACED, add, group, share_ok, user};
-use blackbox::tool::{Machine, Run};
+use blackbox::tool::{Machine, block_named, signed_in_as};
 use blackbox::wait;
-use blackbox::{DOMAIN, User, Vm, fixture_bundle};
+use blackbox::{DOMAIN, Vm, fixture_bundle};
 use serde_json::json;
-
-fn signed_in_as(vm: &Vm, user: &User) -> Machine {
-    let machine = Machine::new();
-    machine.sign_in(vm, user);
-    machine
-}
-
-fn json_run(machine: &Machine, args: &[&str]) -> Run {
-    let mut all = vec!["admin"];
-    all.extend_from_slice(args);
-    all.push("--json");
-    machine.run(&all)
-}
-
-fn words_run(machine: &Machine, args: &[&str]) -> Run {
-    let mut all = vec!["admin"];
-    all.extend_from_slice(args);
-    machine.run(&all)
-}
 
 /// A program, `board` made by alice declaring `devops` at read with
 /// contributors and sharing, and a machine signed in as the administrator.
@@ -261,7 +239,7 @@ fn vm_admin_applications_prints_the_apis_page_and_in_words_one_block_each() {
     );
 
     let words = words_run(&machine, &["applications"]).ok_text();
-    let block = block_of(&words, "board");
+    let block = block_named(&words, "board");
     let since = printed["applications"][0]["disabled"]["since"]
         .as_str()
         .unwrap()
@@ -291,7 +269,7 @@ fn vm_admin_applications_prints_the_apis_page_and_in_words_one_block_each() {
             && flat.contains("people"),
         "expected whom it is shared with as the counts say (1 Group, 2 people)\n{block}"
     );
-    let empty = block_of(&words, "empty");
+    let empty = block_named(&words, "empty");
     assert!(
         empty.to_lowercase().contains("none") || empty.to_lowercase().contains("no version"),
         "expected `empty` to say that no Version serves\n{empty}"
@@ -300,7 +278,7 @@ fn vm_admin_applications_prints_the_apis_page_and_in_words_one_block_each() {
         empty.to_lowercase().contains("nobody") || empty.to_lowercase().contains("not shared"),
         "expected `empty` to say it is shared with nobody\n{empty}"
     );
-    let all = block_of(&words, "open-to-all");
+    let all = block_named(&words, "open-to-all");
     assert!(
         all.to_lowercase().contains("everyone"),
         "expected `open-to-all` to say it is shared with everyone\n{all}"
@@ -309,22 +287,6 @@ fn vm_admin_applications_prints_the_apis_page_and_in_words_one_block_each() {
         !words.to_lowercase().contains("--after"),
         "no paging line when `next` is null\n{words}"
     );
-}
-
-/// The lines of `words` from the one that starts the block of `name` to
-/// the next blank line.
-fn block_of(words: &str, name: &str) -> String {
-    let lines: Vec<&str> = words.lines().collect();
-    let start = lines
-        .iter()
-        .position(|l| l.split_whitespace().next() == Some(name) || l.trim() == name)
-        .unwrap_or_else(|| panic!("expected a block starting with {name:?}\n{words}"));
-    lines[start..]
-        .iter()
-        .take_while(|l| !l.trim().is_empty())
-        .copied()
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[test]

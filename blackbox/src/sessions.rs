@@ -79,6 +79,28 @@ pub fn oidc_options() -> VmOptions {
         .env("VIBE_SECRET_KEY", SecretKey::fresh().expose())
 }
 
+/// An installation with one Application, `honest` (`fixtures/honest.js`).
+pub fn installation() -> Installation {
+    Installation::start(&[("honest", "honest.js")])
+}
+
+/// An installation with two Applications of `fixtures/honest.js`, `honest`
+/// and `ledger`.
+pub fn two_applications() -> Installation {
+    Installation::start(&[("honest", "honest.js"), ("ledger", "honest.js")])
+}
+
+/// An installation with no Application, Ada a Platform administrator and
+/// Grace not, `vibe serve` given `more`.
+pub fn administered(more: &[&str]) -> Installation {
+    Installation::start_with(&[], &[ada_administrator(), grace()], more)
+}
+
+/// The set of `items`, owned.
+pub fn set_of(items: &[&str]) -> std::collections::BTreeSet<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
+}
+
 /// A provider and a program signed in through it: started with an
 /// installation's key, then connected as an administrator would connect it
 /// (`vibe setup`, then `vibe admin connect-oidc` with the setup credential).

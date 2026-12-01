@@ -15,7 +15,7 @@
 //! tests of `blackbox/sdk-types/projects/storage/`.
 
 use blackbox::User;
-use blackbox::http::Response;
+use blackbox::http::{Response, form_encode};
 use blackbox::people::{nobody, rita, wanda};
 use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, install};
 use blackbox::storage::{
@@ -29,10 +29,6 @@ const APP: &str = "sdk-files";
 /// A body past the old 8 MiB bound: any size the file bound allows goes
 /// through the readers whole.
 const EIGHT_MIB: usize = 8 * 1024 * 1024;
-
-fn encode(text: &str) -> String {
-    url::form_urlencoded::byte_serialize(text.as_bytes()).collect()
-}
 
 /// The program with `marketing` and `archive` (Storage) and `devops` (a
 /// database never reached) registered; file-writers granted `write` on
@@ -264,7 +260,7 @@ fn put_get_head_list_and_delete_through_the_sdk_each_one_host_operation() {
             break;
         };
         assert!(pages < 100, "the pages do not end: {paged:?}");
-        target = format!("/list?prefix=notes/&limit=1&cursor={}", encode(cursor));
+        target = format!("/list?prefix=notes/&limit=1&cursor={}", form_encode(cursor));
     }
     assert_eq!(paged, ["notes/a.txt", "notes/b.bin"], "the pages together");
     let (_, all) = ok_json(

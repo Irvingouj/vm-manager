@@ -26,7 +26,7 @@ use blackbox::project::{
     schema_starting_a_child, stack_line_in, stand_ins, still_running_after, write_checked,
 };
 use blackbox::sdk::repository_root;
-use blackbox::tool::{Broken, Machine, Run};
+use blackbox::tool::{Broken, Machine, Run, assert_wrong_command_line};
 use blackbox::{Vm, VmOptions};
 
 fn utf8(path: &Path) -> &str {
@@ -556,20 +556,6 @@ fn a_timeout_outside_1_to_3600_is_a_wrong_command_line() {
     assert_unchanged(&before, &project.dir, "a wrong --timeout");
     Generated::nothing(&generate(&machine, &project.dir, &["--timeout", "3600"]));
     Generated::nothing(&generate(&machine, &project.dir, &["--timeout", "1"]));
-}
-
-/// Fails unless the run ended with `2`, said why on standard error, and
-/// printed on standard output at most the error object.
-fn assert_wrong_command_line(run: &Run) {
-    run.expect_code(2);
-    assert!(!run.stderr.trim().is_empty(), "{}", run.describe());
-    if !run.stdout.trim().is_empty() {
-        assert!(
-            run.json()["error"]["reason"].is_string(),
-            "{}",
-            run.describe()
-        );
-    }
 }
 
 #[test]

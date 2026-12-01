@@ -10,6 +10,7 @@
 
 use std::fs;
 
+use blackbox::Vm;
 use blackbox::api::marked_bundle;
 use blackbox::deploy::{
     BUILDERS, DEPLOY_TIMEOUT, Deployed, MANIFEST_DESCRIPTION, commit_all, deploy, deploy_args,
@@ -19,12 +20,8 @@ use blackbox::deploy::{
 use blackbox::people::{dana, erin};
 use blackbox::project::{manifest_ts, type_errors, write_checked};
 use blackbox::tool::Machine;
-use blackbox::{Vm, VmOptions};
+use blackbox::vm::vm;
 use serde_json::json;
-
-fn vm() -> Vm {
-    Vm::start(&VmOptions::new().stand_in_sign_in())
-}
 
 #[test]
 fn the_first_deploy_creates_the_application_with_the_manifests_description() {

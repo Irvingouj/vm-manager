@@ -30,36 +30,16 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use blackbox::history::APP;
-use blackbox::http::{Request, Response};
-use blackbox::out_of_reach::{base, base_and, can_log_in, install_seeded, start};
+use blackbox::http::Response;
+use blackbox::out_of_reach::{base, base_and, can_log_in, install_seeded, start, version_request};
 use blackbox::own_database::{
-    FIXTURE, Migration, Own, OwnDatabase, comment_of, literal, own_databases_of, own_execute,
-    try_login, version_body_with_migrations,
+    Migration, Own, OwnDatabase, comment_of, literal, own_databases_of, own_execute, try_login,
 };
 use blackbox::people::alice;
 use blackbox::shared_database::token;
 use blackbox::sql::Sql;
-use blackbox::vm::{Vm, fixture_bundle};
+use blackbox::vm::Vm;
 use blackbox::wait;
-
-/// The request that sends a Version of `application` with these
-/// migrations, waiting up to `timeout` for the answer.
-fn version_request(
-    own: &Own,
-    application: &str,
-    migrations: &[Migration],
-    timeout: Duration,
-) -> Request {
-    own.api()
-        .request(&format!("/v1/applications/{application}/versions"))
-        .method("POST")
-        .json(&version_body_with_migrations(
-            &fixture_bundle(FIXTURE),
-            &[],
-            migrations,
-        ))
-        .timeout(timeout)
-}
 
 /// A migration that gives the owner role `password` and then runs for
 /// `seconds`.

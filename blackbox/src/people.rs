@@ -18,6 +18,8 @@
 //! letters outside ASCII); a person written by hand, in a function or
 //! inline, belongs here (`blackbox/tests/structure_rig.rs`).
 
+use std::collections::BTreeSet;
+
 use crate::http::User;
 use crate::local::OUTSIDER;
 use crate::scenario::ADMINISTRATORS;
@@ -380,4 +382,10 @@ pub fn second_administrator() -> User {
 /// them: `other-admin`, in [`ADMINISTRATORS`].
 pub fn other_administrator() -> User {
     User::new("other-admin").in_groups(&[ADMINISTRATORS])
+}
+
+/// The Groups a request is made with as `user`, as a set: what the program
+/// says a person is in, compared without order.
+pub fn groups_of(user: &User) -> BTreeSet<String> {
+    user.groups.iter().cloned().collect()
 }

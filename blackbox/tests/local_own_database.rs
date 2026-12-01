@@ -13,12 +13,9 @@ use std::path::Path;
 
 use blackbox::deploy::NOTES_WITH_TITLE_AND_TAGS_SCHEMA_TS;
 use blackbox::generate::{Generated, NOTES_WITH_TITLE_SCHEMA_TS, generate};
-use blackbox::local::{
-    Local, OUTSIDER, Requested, dev_json, handler, local_project, write_dev_json,
-};
+use blackbox::local::{Local, OUTSIDER, dev_json, notes_project, rows_of, write_dev_json};
 use blackbox::project::{NOTES_AND_TAGS_SCHEMA_TS, NOTES_SCHEMA_TS};
 use blackbox::scenario::{Expected, assert_entry};
-use blackbox::sdk::TempProject;
 use serde_json::json;
 
 const NAME: &str = "notes-board";
@@ -29,29 +26,13 @@ fn generated(local: &Local, dir: &Path, extra: &[&str]) -> String {
     Generated::made(&generate(&local.machine, dir, extra), dir).name
 }
 
-/// The project: `notes` in the own schema, its first migration
-/// `0000_add_notes`, the handler with `/notes`.
-fn notes_project(local: &Local) -> TempProject {
-    let project = local_project(&local.machine, NAME, &[]);
-    project.write("src/db/schema.ts", NOTES_SCHEMA_TS);
-    project.write("src/index.ts", &handler(false, true));
-    let name = generated(local, &project.dir, &["--name", "add_notes"]);
-    assert_eq!(name, "0000_add_notes", "the harness's own check");
-    project
-}
-
-fn notes_of(requested: &Requested) -> serde_json::Value {
-    assert_eq!(requested.status(), 200, "{}", requested.describe());
-    requested.json()["notes"].clone()
-}
-
 #[test]
 fn a_write_to_the_own_database_in_one_run_is_there_in_the_next() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     let first = local.request_ok(&project.dir, "/notes", OUTSIDER, &["--data", "first note"]);
     assert_eq!(
-        notes_of(&first),
+        rows_of("notes", &first),
         json!([{ "id": 1, "body": "first note" }]),
         "{}",
         first.describe()
@@ -83,7 +64,7 @@ fn a_write_to_the_own_database_in_one_run_is_there_in_the_next() {
 
     let second = local.request_ok(&project.dir, "/notes", OUTSIDER, &[]);
     assert_eq!(
-        notes_of(&second),
+        rows_of("notes", &second),
         json!([{ "id": 1, "body": "first note" }]),
         "expected the note written by the earlier run: the local state persists\n{}",
         second.describe()
@@ -98,7 +79,7 @@ fn a_write_to_the_own_database_in_one_run_is_there_in_the_next() {
 #[test]
 fn a_migration_generated_between_two_runs_is_applied_by_the_second() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     local.request_ok(&project.dir, "/notes", OUTSIDER, &["--data", "before"]);
     project.write("src/db/schema.ts", NOTES_WITH_TITLE_SCHEMA_TS);
     let name = generated(&local, &project.dir, &["--name", "add_title"]);
@@ -110,7 +91,7 @@ fn a_migration_generated_between_two_runs_is_applied_by_the_second() {
         second.describe()
     );
     assert_eq!(
-        notes_of(&second),
+        rows_of("notes", &second),
         json!([
             { "id": 1, "body": "before", "title": null },
             { "id": 2, "body": "after", "title": null }
@@ -127,7 +108,7 @@ fn a_migration_generated_between_two_runs_is_applied_by_the_second() {
 #[test]
 fn a_migration_that_destroys_data_is_applied_with_no_question() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     project.write("src/db/schema.ts", NOTES_AND_TAGS_SCHEMA_TS);
     generated(&local, &project.dir, &["--name", "add_tags"]);
     local.request_ok(&project.dir, "/notes", OUTSIDER, &["--data", "kept"]);
@@ -208,7 +189,7 @@ impl Restore {
 #[test]
 fn a_failing_migration_ends_the_run_as_at_a_deploy_and_changes_nothing() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     local.request_ok(&project.dir, "/notes", OUTSIDER, &["--data", "kept"]);
     let saved = Restore::take(&project.dir);
     let broken = hand_written(
@@ -235,7 +216,7 @@ fn a_failing_migration_ends_the_run_as_at_a_deploy_and_changes_nothing() {
     let after = local.request_ok(&project.dir, "/notes", OUTSIDER, &[]);
     assert_eq!(after.migrations_applied(), [title], "{}", after.describe());
     assert_eq!(
-        notes_of(&after),
+        rows_of("notes", &after),
         json!([{ "id": 1, "body": "kept", "title": null }]),
         "expected the note kept"
     );
@@ -249,7 +230,7 @@ fn a_failing_migration_ends_the_run_as_at_a_deploy_and_changes_nothing() {
 #[test]
 fn a_migration_that_breaks_a_rule_is_refused_as_at_a_deploy() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     local.request_ok(&project.dir, "/notes", OUTSIDER, &[]);
     let refused = hand_written(&local, &project.dir, "commits", "COMMIT;\n");
     let run = local.request(&project.dir, "/notes", OUTSIDER, &[]);
@@ -267,7 +248,7 @@ fn a_migration_that_breaks_a_rule_is_refused_as_at_a_deploy() {
 #[test]
 fn migrations_that_no_longer_begin_with_what_the_local_database_has_are_diverged() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     local.request_ok(&project.dir, "/notes", OUTSIDER, &[]);
     // The migration not yet deployed is generated again, otherwise.
     fs::remove_dir_all(project.dir.join("migrations")).unwrap();
@@ -289,7 +270,7 @@ fn migrations_that_no_longer_begin_with_what_the_local_database_has_are_diverged
     let anew = local.request_ok(&project.dir, "/notes", OUTSIDER, &[]);
     assert_eq!(anew.migrations_applied(), [again], "{}", anew.describe());
     assert_eq!(
-        notes_of(&anew),
+        rows_of("notes", &anew),
         json!([]),
         "expected the local databases anew"
     );
@@ -298,7 +279,7 @@ fn migrations_that_no_longer_begin_with_what_the_local_database_has_are_diverged
 #[test]
 fn a_new_local_version_is_made_only_when_the_bundle_the_declared_access_or_the_migrations_differ() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     assert_eq!(
         local.request_ok(&project.dir, "/", OUTSIDER, &[]).version(),
         1

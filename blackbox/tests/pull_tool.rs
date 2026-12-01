@@ -13,25 +13,12 @@ use std::time::{Duration, SystemTime};
 
 use blackbox::people::{nora, rita, sam};
 use blackbox::scenario::READERS;
-use blackbox::structure::{FIRST_LINE, STOCK, Stock, UNSUPPORTED, assert_no_grant_message, link};
+use blackbox::structure::{
+    FIRST_LINE, PULL_MANIFEST, STOCK, Stock, UNSUPPORTED, assert_no_grant_message, link,
+    pull_project,
+};
 use blackbox::tool::Machine;
 use serde_json::{Value, json};
-
-const MANIFEST: &str = r#"import { defineManifest } from "@vm/sdk";
-export default defineManifest({
-  name: "stock-tool",
-  description: "A project to pull into.",
-  resources: { stock: { kind: "postgres", access: "read" } },
-});
-"#;
-
-/// A project directory on the machine, with a `manifest.ts`.
-fn project(machine: &Machine, name: &str) -> PathBuf {
-    let dir = machine.root().join(name);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("manifest.ts"), MANIFEST).unwrap();
-    dir
-}
 
 /// Every file under `dir`, with its bytes and modification time.
 fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
@@ -116,7 +103,7 @@ fn pull_writes_the_definition_and_the_link_and_prints_what_it_did() {
     let api_answer = stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
     let machine = Machine::new();
     machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
-    let dir = project(&machine, "board");
+    let dir = pull_project(&machine, "board");
     let run = machine.run(&pull_args(STOCK, dir.to_str().unwrap(), true));
     let printed = run.ok_json();
     let mut keys: Vec<&String> = printed.as_object().unwrap().keys().collect();
@@ -177,7 +164,7 @@ fn with_relations_the_link_has_the_relations_lines_and_relations_is_left_alone()
     let stock = Stock::ready();
     let machine = Machine::new();
     machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
-    let dir = project(&machine, "board");
+    let dir = pull_project(&machine, "board");
     let relations = "// The Builder's own.\nexport {};\n";
     fs::create_dir_all(dir.join("resources/stock")).unwrap();
     fs::write(dir.join("resources/stock/relations.ts"), relations).unwrap();
@@ -211,7 +198,7 @@ fn without_project_the_current_directory_is_the_project() {
     let stock = Stock::ready();
     let machine = Machine::new();
     machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
-    fs::write(machine.cwd().join("manifest.ts"), MANIFEST).unwrap();
+    fs::write(machine.cwd().join("manifest.ts"), PULL_MANIFEST).unwrap();
     machine.run(&["pull", STOCK, "--json"]).ok_json();
     assert!(
         machine.cwd().join("resources/stock/schema.ts").is_file()
@@ -225,7 +212,7 @@ fn pulling_twice_changes_nothing() {
     let stock = Stock::ready();
     let machine = Machine::new();
     machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
-    let dir = project(&machine, "board");
+    let dir = pull_project(&machine, "board");
     let first = machine
         .run(&pull_args(STOCK, dir.to_str().unwrap(), true))
         .ok_json();
@@ -255,7 +242,7 @@ fn a_changed_structure_rewrites_the_definition_and_the_standin_only() {
     let stock = Stock::ready();
     let machine = Machine::new();
     machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
-    let dir = project(&machine, "board");
+    let dir = pull_project(&machine, "board");
     let first = machine
         .run(&pull_args(STOCK, dir.to_str().unwrap(), true))
         .ok_json();
@@ -300,7 +287,7 @@ fn a_file_the_tool_did_not_write_is_not_overwritten() {
     let machine = Machine::new();
     machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     for file in ["schema.ts", "index.ts"] {
-        let dir = project(&machine, &format!("hand-{file}"));
+        let dir = pull_project(&machine, &format!("hand-{file}"));
         fs::create_dir_all(dir.join("resources/stock")).unwrap();
         let hand_written = "// Written by hand.\nexport const mine = 1;\n";
         fs::write(dir.join("resources/stock").join(file), hand_written).unwrap();
@@ -330,7 +317,7 @@ fn without_a_grant_the_pull_is_refused_and_nothing_is_written_or_changed() {
     let stock = Stock::ready();
     let nora_machine = Machine::new();
     nora_machine.sign_in(&stock.scenario.vm, &nora().in_groups(&["elsewhere"]));
-    let dir = project(&nora_machine, "board");
+    let dir = pull_project(&nora_machine, "board");
     let before = snapshot(&dir);
     let message = nora_machine
         .run(&pull_args(STOCK, dir.to_str().unwrap(), true))
@@ -387,7 +374,7 @@ fn a_builder_whose_grant_is_structure_only_can_pull() {
     let sam = sam().in_groups(&["viewers"]);
     let machine = Machine::new();
     machine.sign_in(&stock.scenario.vm, &sam);
-    let dir = project(&machine, "board");
+    let dir = pull_project(&machine, "board");
     let printed = machine
         .run(&pull_args(STOCK, dir.to_str().unwrap(), true))
         .ok_json();
@@ -400,7 +387,7 @@ fn a_resource_that_does_not_exist_is_refused_with_the_apis_reason() {
     let stock = Stock::ready();
     let machine = Machine::new();
     machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
-    let dir = project(&machine, "board");
+    let dir = pull_project(&machine, "board");
     machine
         .run(&pull_args("nothing_here", dir.to_str().unwrap(), true))
         .json_error(3, "not-found");
@@ -412,7 +399,7 @@ fn a_name_that_is_no_resource_name_is_a_wrong_command_line_and_writes_nothing_an
     let stock = Stock::ready();
     let machine = Machine::new();
     machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
-    let dir = project(&machine, "board");
+    let dir = pull_project(&machine, "board");
     // A name that is one pulls, and one that is a name but no Resource's is
     // the API's refusal: the command line was right.
     machine
@@ -450,7 +437,7 @@ fn a_name_that_is_no_resource_name_is_a_wrong_command_line_and_writes_nothing_an
 fn not_signed_in_is_exit_code_4() {
     let stock = Stock::ready();
     let machine = Machine::new();
-    let dir = project(&machine, "board");
+    let dir = pull_project(&machine, "board");
     machine
         .run(&pull_args(STOCK, dir.to_str().unwrap(), true))
         .json_error(4, "not-signed-in");
@@ -463,7 +450,7 @@ fn without_json_each_unsupported_column_is_one_line_saying_it_is_typed_unknown()
     let stock = Stock::ready();
     let machine = Machine::new();
     machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
-    let dir = project(&machine, "board");
+    let dir = pull_project(&machine, "board");
     let words = machine
         .run(&pull_args(STOCK, dir.to_str().unwrap(), false))
         .ok_text();
@@ -501,7 +488,7 @@ fn the_tool_writes_through_no_symbolic_link() {
         ("schema.ts", "resources/stock/schema.ts"),
         ("index.ts", "resources/stock/index.ts"),
     ] {
-        let dir = project(
+        let dir = pull_project(
             &machine,
             &format!("linked-{}", case.replace([' ', '\''], "-")),
         );

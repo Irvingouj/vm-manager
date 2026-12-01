@@ -5,14 +5,11 @@
 //! and takes `?limit=<n>`.
 
 use blackbox::api::marked_bundle;
+use blackbox::assert_api_error;
 use blackbox::logs::{from_to, go_back};
 use blackbox::people::{alice, bob};
-use blackbox::{Vm, VmOptions, assert_api_error};
+use blackbox::vm::vm;
 use serde_json::Value;
-
-fn vm() -> Vm {
-    Vm::start(&VmOptions::new().stand_in_sign_in())
-}
 
 fn numbers(versions: &Value) -> Vec<u64> {
     versions["versions"]

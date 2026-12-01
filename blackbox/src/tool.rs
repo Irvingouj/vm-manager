@@ -465,11 +465,41 @@ impl Machine {
     /// with `0`; returns what it printed.
     pub fn sign_in(&self, vm: &Vm, user: &User) -> Value {
         let args = sign_in_args(vm.address(), user);
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mut with_json = refs.clone();
+        let mut with_json = refs(&args);
         with_json.push("--json");
         self.run(&with_json).ok_json()
     }
+}
+
+/// Fails unless the run ended with `2`, said why on standard error, and
+/// printed on standard output at most the error object.
+pub fn assert_wrong_command_line(run: &Run) {
+    run.expect_code(2);
+    assert!(
+        !run.stderr.trim().is_empty(),
+        "expected the usage on standard error, got\n{}",
+        run.describe()
+    );
+    if !run.stdout.trim().is_empty() {
+        assert!(
+            run.json()["error"]["reason"].is_string(),
+            "expected nothing on standard output, or the error object, got\n{}",
+            run.describe()
+        );
+    }
+}
+
+/// Arguments made as `String`s, borrowed as the `&str`s [`Machine::run`]
+/// takes.
+pub fn refs(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
+
+/// A tool of a machine of its own, signed in to `vibe` as this User.
+pub fn signed_in_as(vm: &Vm, user: &User) -> Machine {
+    let machine = Machine::new();
+    machine.sign_in(vm, user);
+    machine
 }
 
 impl Drop for Machine {
@@ -559,6 +589,28 @@ pub fn credential_like_runs(bytes: &[u8]) -> Vec<String> {
 /// credential only.
 pub fn bearer(vm: &Vm, target: &str, credential: &str) -> Request {
     vm.api_request(target).bearer(credential)
+}
+
+/// Whether `c` is one of the bidirectional marks and overrides the contract
+/// names, which the tool never prints as they came.
+pub fn is_bidi(c: char) -> bool {
+    matches!(u32::from(c), 0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069)
+}
+
+/// The block of the tool's words that starts with the line naming `name`
+/// (its first word, or the whole line), up to the next empty line.
+pub fn block_named(words: &str, name: &str) -> String {
+    let lines: Vec<&str> = words.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| l.split_whitespace().next() == Some(name) || l.trim() == name)
+        .unwrap_or_else(|| panic!("expected a block starting with {name:?}\n{words}"));
+    lines[start..]
+        .iter()
+        .take_while(|l| !l.trim().is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Where any [`WINDOW`]-byte window of `secret` appears in these texts, as

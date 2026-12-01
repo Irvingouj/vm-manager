@@ -72,6 +72,16 @@ pub fn prints_bundle(marker: &str, at_load: usize) -> String {
         .replace("%AT_LOAD%", &at_load.to_string())
 }
 
+/// `board`, `fixtures/prints.js` marked `v1` printing `at_load` lines
+/// while it loads, on a program of its own (the stand-in sign-in and a
+/// Platform administrators' Group).
+pub fn board(at_load: usize) -> crate::own_database::Own {
+    let own = crate::own_database::Own::start();
+    own.api()
+        .create_with_bundle("board", &prints_bundle("v1", at_load));
+    own
+}
+
 /// One item of what `fixtures/prints.js` is asked to print.
 #[derive(Clone, Debug)]
 pub struct Print {

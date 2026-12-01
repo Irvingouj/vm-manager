@@ -17,13 +17,10 @@ use std::sync::Barrier;
 use std::time::{Duration, Instant};
 
 use blackbox::http::{Request, Response};
-use blackbox::out_of_reach::{base, base_and, start};
-use blackbox::own_database::{
-    FIXTURE, Migration, Own, OwnDatabase, literal, version_body_with_migrations,
-};
+use blackbox::out_of_reach::{base, base_and, start, version_request};
+use blackbox::own_database::{Migration, Own, OwnDatabase, literal};
 use blackbox::postgres::shared;
 use blackbox::sql::Sql;
-use blackbox::vm::fixture_bundle;
 use blackbox::wait;
 
 /// "At once": well before the slow migrations end.
@@ -38,23 +35,6 @@ fn slow(seconds: u32) -> Migration {
             &format!("SELECT pg_sleep({seconds});"),
         ],
     )
-}
-
-fn version_request(
-    own: &Own,
-    application: &str,
-    migrations: &[Migration],
-    timeout: Duration,
-) -> Request {
-    own.api()
-        .request(&format!("/v1/applications/{application}/versions"))
-        .method("POST")
-        .json(&version_body_with_migrations(
-            &fixture_bundle(FIXTURE),
-            &[],
-            migrations,
-        ))
-        .timeout(timeout)
 }
 
 fn has_slow_made(db: &OwnDatabase) -> bool {

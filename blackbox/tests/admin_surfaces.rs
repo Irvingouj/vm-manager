@@ -21,15 +21,9 @@ use blackbox::deploy::{
 use blackbox::people::{administrator, alice, bob, dana};
 use blackbox::project::{manifest_ts, squashed};
 use blackbox::sharing::{TRACED, add, create_unshared, share_ok, user};
-use blackbox::tool::{Machine, Run};
-use blackbox::{DOMAIN, User, Vm};
+use blackbox::tool::{Run, signed_in_as};
+use blackbox::{DOMAIN, Vm};
 use serde_json::{Value, json};
-
-fn signed_in_as(vm: &Vm, user: &User) -> Machine {
-    let machine = Machine::new();
-    machine.sign_in(vm, user);
-    machine
-}
 
 /// A program with `board` (alice's, shared with bob, disabled) and
 /// `other` (alice's, not disabled); the disable's `disabled`.

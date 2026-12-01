@@ -8,12 +8,10 @@
 use std::time::Duration;
 
 use blackbox::oidc::{ConfigFault, Provider, TokenAnswer, TokenFault, TokenStatus};
-use blackbox::sessions::{ADA, Installation, Link, SESSION_COOKIE, ada, assert_failure_page};
+use blackbox::sessions::{
+    ADA, Installation, Link, SESSION_COOKIE, ada, assert_failure_page, installation,
+};
 use serde_json::{Value, json};
-
-fn installation() -> Installation {
-    Installation::start(&[("honest", "honest.js")])
-}
 
 /// An installation whose program was started again after the provider's
 /// configuration went wrong: connecting asked for the configuration, and
@@ -65,20 +63,15 @@ fn unanswered(call: &str, problem: &str) -> [(&'static str, Value); 2] {
     [("call", json!(call)), ("problem", json!(problem))]
 }
 
-fn status(code: u16, error: &str, description: &str) -> TokenStatus {
-    TokenStatus {
-        status: code,
-        error: error.to_owned(),
-        description: description.to_owned(),
-    }
-}
-
 #[test]
 fn a_408_429_or_5xx_at_the_callback_is_a_502_page_and_logged_as_unanswered() {
     let at = installation();
     for code in [408, 429, 500, 503] {
-        at.provider
-            .token_status(Some(status(code, "temporarily_unavailable", "later")));
+        at.provider.token_status(Some(TokenStatus::new(
+            code,
+            "temporarily_unavailable",
+            "later",
+        )));
         assert_callback_fails(&at, 502, &format!("the token endpoint answers {code}"));
         at.assert_logged(
             "identity-provider-unanswered",
@@ -101,7 +94,7 @@ fn a_refusal_at_the_callback_is_logged_with_its_error_and_never_its_description(
     let at = installation();
     let description = "harness-description-Pw4kT2-never-logged";
     at.provider
-        .token_status(Some(status(400, "invalid_grant", description)));
+        .token_status(Some(TokenStatus::new(400, "invalid_grant", description)));
     assert_callback_fails(&at, 400, "the token endpoint refuses the code");
     at.assert_logged(
         "identity-provider-refused",

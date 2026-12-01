@@ -29,11 +29,13 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox::lost_answer::answer_of;
 use blackbox::lost_answer::behind_a_proxy;
 use blackbox::lost_answer::lose_dropped;
-use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, host_call_refused, quickly};
-use blackbox::lost_answer::{assert_lost, insert_note};
+use blackbox::lost_answer::{
+    CREW, HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, call, call_request, crew, host_call_refused,
+    lose_held, marker, quickly, who,
+};
+use blackbox::lost_answer::{answer_of, insert_note};
 use blackbox::people::{administrator, nora};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::resources::{
@@ -50,14 +52,6 @@ use blackbox::{Request, Response, User, Vm, VmOptions, assert_api_error, wait};
 use serde_json::{Value, json};
 
 const RESOURCE: &str = "devops";
-const CREW: &str = "crew";
-
-/// A User of [`CREW`], which holds `write` on the Resource. One User for
-/// each call made while commits are held, so that its `host-call` record
-/// can be found.
-fn crew(id: &str) -> User {
-    User::new(id).in_groups(&[CREW])
-}
 
 /// The setting: `devops` registered with a read login and a write login
 /// of their own, [`CREW`] granted `write`, and `board` declaring it at
@@ -85,29 +79,6 @@ impl Setting {
     fn vm(&self) -> &Vm {
         &self.s.vm
     }
-}
-
-fn marker(what: &str) -> String {
-    format!("{what}-{}", token())
-}
-
-/// `{ resource, sql }` saying which role the statement ran as.
-fn who() -> Value {
-    sql_on(RESOURCE, "select current_user as who")
-}
-
-fn call_request(vm: &Vm, user: &User, call: &Value) -> Request {
-    vm.request("board", "/")
-        .as_user(user)
-        .method("POST")
-        .json(&json!({ "calls": [call] }))
-        .timeout(LOST_WRITE_TIMEOUT)
-}
-
-/// One call to `board` as `user`, which must be answered `200`.
-fn call(vm: &Vm, user: &User, call: &Value, context: &str) -> Value {
-    let response = call_request(vm, user, call).send();
-    answer_of(vm, &response, context)
 }
 
 fn assert_grants_unknown(answer: &Value, context: &str) {
@@ -151,19 +122,6 @@ fn lost_patch(vm: &Vm, fields: &Value) -> Request {
         .timeout(LOST_WRITE_TIMEOUT)
 }
 
-/// Holds commits and sends `request`: answered `503` `unavailable` with its
-/// commit waiting.
-fn lose_held(postgres: &HeldPostgres, request: Request, what: &str) {
-    postgres.hold();
-    let waiting = postgres.waiting() + 1;
-    thread::scope(|scope| {
-        let sending = scope.spawn(move || request.try_send());
-        postgres.wait_for_waiting(waiting, what);
-        assert_lost(sending.join().unwrap(), what);
-    });
-    postgres.assert_waiting(waiting, what);
-}
-
 /// `GET` of the Resource's administrators' view, listing and Grants, and
 /// the Resource in the Resources a User may use: each `503` `unavailable`,
 /// at once.
@@ -192,7 +150,7 @@ fn settled(vm: &Vm, call_of: &Value, what: &str) -> Value {
         Duration::from_millis(300),
         || {
             let user = crew(&format!("settled-{}", token()));
-            call(vm, &user, call_of, what)
+            call(vm, &user, "board", call_of, what)
         },
         |answer| answer["refused"]["refusal"]["reason"] != "grants-unknown",
     )
@@ -249,6 +207,7 @@ fn a_replacement_removing_the_write_login_whose_answer_is_lost_never_uses_that_l
     let answer = call(
         vm,
         &crew("crew-before"),
+        "board",
         &op("execute", &insert_note(RESOURCE, &first)),
         "before the replacement",
     );
@@ -286,7 +245,7 @@ fn a_replacement_removing_the_write_login_whose_answer_is_lost_never_uses_that_l
         let sending: Vec<_> = calls
             .iter()
             .map(|(user, c)| {
-                let request = call_request(vm, user, c);
+                let request = call_request(vm, user, "board", c);
                 scope.spawn(move || request.try_send())
             })
             .collect();
@@ -418,7 +377,13 @@ fn a_read_login_replacement_that_lands_after_its_503_is_served_by_the_new_login_
     let new_reader = reader_direct(db);
 
     // Before: the old read login serves.
-    let answer = call(vm, &crew("before-read"), &op("query", &who()), "before");
+    let answer = call(
+        vm,
+        &crew("before-read"),
+        "board",
+        &op("query", &who()),
+        "before",
+    );
     assert_rows(
         &answer,
         &["who"],
@@ -462,6 +427,7 @@ fn a_contact_change_that_lands_after_its_503_is_named_in_the_next_no_grant() {
     let before = call(
         vm,
         &nora().in_groups(&["elsewhere"]),
+        "board",
         &op("query", &sql_on(RESOURCE, "select 1 as one")),
         "before the change",
     );
@@ -487,6 +453,7 @@ fn a_contact_change_that_lands_after_its_503_is_named_in_the_next_no_grant() {
             let answer = call(
                 vm,
                 &user,
+                "board",
                 &op("query", &sql_on(RESOURCE, "select 1 as one")),
                 "once the change landed",
             );
@@ -526,6 +493,7 @@ fn a_contact_change_that_never_lands_leaves_the_old_contact_in_the_next_no_grant
             let answer = call(
                 vm,
                 &user,
+                "board",
                 &op("query", &sql_on(RESOURCE, "select 1 as one")),
                 "once the change did not land",
             );
@@ -783,6 +751,7 @@ fn a_replacement_given_up_mid_write_that_lands_is_never_served_by_the_old_write_
     call(
         vm,
         &crew("given-up-before"),
+        "board",
         &op("execute", &insert_note(RESOURCE, &first)),
         "before",
     );
@@ -816,6 +785,7 @@ fn a_replacement_given_up_mid_write_that_lands_is_never_served_by_the_old_write_
             let answer = call(
                 vm,
                 &user,
+                "board",
                 &op("execute", &insert_note(RESOURCE, &m)),
                 "after the commit landed",
             );
@@ -879,6 +849,7 @@ fn a_contact_change_given_up_mid_write_that_lands_is_named_within_a_few_seconds(
             let answer = call(
                 vm,
                 &user,
+                "board",
                 &op("query", &sql_on(RESOURCE, "select 1 as one")),
                 "after the change landed",
             );
@@ -922,6 +893,7 @@ fn a_replacement_given_up_mid_write_that_never_lands_leaves_the_old_logins_servi
             call(
                 vm,
                 &user,
+                "board",
                 &op("execute", &insert_note(RESOURCE, &m)),
                 "after the connection was dropped",
             )

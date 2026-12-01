@@ -166,6 +166,16 @@
 //!   (`alice()`), the fixtures' installer and the Platform administrators;
 //!   the Groups a request needs are said at the request (`in_groups`).
 //!
+//! - [`clock`] is the system clock as the tests read it (seconds and
+//!   milliseconds since the Unix epoch), [`refused_stream`] what the tests
+//!   of a refused call share about the stream it was given, and
+//!   [`memory_cap`] also keeps the hostile tests of one file one at a time
+//!   (`locked`).
+//!
+//! A helper two test files need has its home here, in the module of the
+//! thing it does (`blackbox/tests/structure_rig.rs` fails on a helper
+//! written in two test files).
+//!
 //! Every wait has a timeout, so a failing test fails within seconds and
 //! never hangs. Each test starts its own program on its own port, so tests
 //! run in parallel.
@@ -176,6 +186,7 @@ pub mod api;
 pub mod body;
 pub mod browser;
 pub mod changed_outside;
+pub mod clock;
 pub mod connection;
 pub mod dashboard;
 pub mod deploy;
@@ -216,6 +227,7 @@ pub mod postgres;
 pub mod program;
 pub mod project;
 pub mod records;
+pub mod refused_stream;
 pub mod release;
 pub mod resources;
 pub mod scenario;

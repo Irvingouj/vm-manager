@@ -22,15 +22,13 @@ use std::time::{Duration, Instant};
 
 use blackbox::connection::{Connection, shown};
 use blackbox::scenario::{ADMINISTRATORS, resource_body};
-use blackbox::sessions::{ADA, GRACE, Installation, ada_administrator, grace, wait_past};
+use blackbox::sessions::{
+    ADA, GRACE, Installation, ada_administrator, administered, grace, wait_past,
+};
 use blackbox::shared_database::SharedDatabase;
 use blackbox::tool::{Machine, bearer};
 use blackbox::{Response, assert_api_error};
 use serde_json::json;
-
-fn installation(more: &[&str]) -> Installation {
-    Installation::start_with(&[], &[ada_administrator(), grace()], more)
-}
 
 fn me(at: &Installation, credential: &str) -> serde_json::Value {
     let answer = bearer(&at.vm, "/v1/me", credential).send();
@@ -50,7 +48,7 @@ fn register(at: &Installation, credential: &str, db: &SharedDatabase, name: &str
 
 #[test]
 fn a_member_of_the_administrators_group_can_run_administrators_requests() {
-    let at = installation(&[]);
+    let at = administered(&[]);
     let credential = at.tool_credential_for(ADA);
     assert_eq!(me(&at, &credential)["platform_administrator"], true);
     let db = SharedDatabase::create();
@@ -77,7 +75,7 @@ fn a_member_of_the_administrators_group_can_run_administrators_requests() {
 
 #[test]
 fn anyone_else_is_refused_as_not_an_administrator() {
-    let at = installation(&[]);
+    let at = administered(&[]);
     let credential = at.tool_credential_for(GRACE);
     assert_eq!(me(&at, &credential)["platform_administrator"], false);
     let db = SharedDatabase::create();
@@ -101,7 +99,7 @@ fn anyone_else_is_refused_as_not_an_administrator() {
 
 #[test]
 fn the_tool_signed_in_through_the_browser_says_who_is_an_administrator() {
-    let at = installation(&[]);
+    let at = administered(&[]);
     let ada_machine = Machine::new();
     let printed = at.sign_in_tool(&ada_machine, ADA);
     assert_eq!(printed["platform_administrator"], true, "{printed}");
@@ -139,7 +137,7 @@ fn the_administrators_group_is_the_one_named_when_connecting() {
 
 #[test]
 fn removing_someone_from_the_group_ends_their_administrators_access_at_the_next_renewal() {
-    let at = installation(&["--session-renewal", "5"]);
+    let at = administered(&["--session-renewal", "5"]);
     let began = Instant::now();
     let credential = at.tool_credential_for(ADA);
     let signed_in = Instant::now();
@@ -169,7 +167,7 @@ fn removing_someone_from_the_group_ends_their_administrators_access_at_the_next_
 
 #[test]
 fn putting_someone_into_the_group_makes_them_an_administrator_at_the_next_renewal() {
-    let at = installation(&["--session-renewal", "5"]);
+    let at = administered(&["--session-renewal", "5"]);
     let began = Instant::now();
     let credential = at.tool_credential_for(GRACE);
     let signed_in = Instant::now();
@@ -188,7 +186,7 @@ fn putting_someone_into_the_group_makes_them_an_administrator_at_the_next_renewa
 
 #[test]
 fn who_is_an_administrator_follows_a_new_connection_s_group_at_once() {
-    let at = installation(&[]);
+    let at = administered(&[]);
     let ada = at.tool_credential_for(ADA);
     let grace = at.tool_credential_for(GRACE);
     at.connect(&Connection::to(&at.provider).administrators_group("devops"));

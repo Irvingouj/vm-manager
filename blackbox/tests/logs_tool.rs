@@ -10,12 +10,12 @@ use std::time::Duration;
 use blackbox::api::parse_rfc3339;
 use blackbox::http::keys_of;
 use blackbox::logs::{
-    ENTRY_KEYS, Print, encode, page, post_to, printing, prints_bundle, record, wait_for_entries,
-    wait_for_entry,
+    ENTRY_KEYS, Print, board, encode, page, post_to, printing, prints_bundle, record,
+    wait_for_entries, wait_for_entry,
 };
 use blackbox::own_database::Own;
 use blackbox::people::{bob, installer};
-use blackbox::tool::{Broken, Machine, Running};
+use blackbox::tool::{Broken, Machine, Running, is_bidi, signed_in_as};
 use blackbox::wait;
 use blackbox::{Response, Vm, VmOptions};
 use serde_json::{Value, json};
@@ -26,20 +26,9 @@ const FOLLOW_WAIT: Duration = Duration::from_secs(15);
 // The Contributor of every Application these tests make is the
 // [`installer`]; bob, in `staff`, is not a Contributor.
 
-/// `board`, `fixtures/prints.js` marked `v1` printing `at_load` lines
-/// while it loads, on a program of its own.
-fn board(at_load: usize) -> Own {
-    let own = Own::start();
-    own.api()
-        .create_with_bundle("board", &prints_bundle("v1", at_load));
-    own
-}
-
 /// A machine signed in as the installer.
 fn signed_in(vm: &Vm) -> Machine {
-    let machine = Machine::new();
-    machine.sign_in(vm, &installer());
-    machine
+    signed_in_as(vm, &installer())
 }
 
 /// A `POST <path>` of `board` as bob printing one line `message`, whose
@@ -275,11 +264,6 @@ fn vm_logs_in_words_says_no_entries_and_says_an_entry_was_cut() {
             .any(|w| w == "cut"),
         "expected the words to say the entry was `cut`, got\n{text}"
     );
-}
-
-/// The bidirectional marks and overrides the contract names.
-fn is_bidi(c: char) -> bool {
-    matches!(u32::from(c), 0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069)
 }
 
 #[test]

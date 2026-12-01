@@ -17,7 +17,6 @@
 //! `natives_uncatchable.rs`).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -31,6 +30,7 @@ use blackbox::engine_process::{
     started_of, wait_for_ended, wait_for_started,
 };
 use blackbox::logs::{from_to, go_back};
+use blackbox::memory_cap::locked;
 use blackbox::people::{alice, installer, owner, wanda};
 use blackbox::postgres::Platform;
 use blackbox::records::event;
@@ -49,14 +49,6 @@ const QUIET: &str = "quiet";
 
 /// The text the fixture holds in its own code (`fixtures/engine-process.js`).
 const MARKER: &str = "vm-engine-marker-6e1d0b52a9c47f38";
-
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-
-fn locked() -> MutexGuard<'static, ()> {
-    ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 fn options() -> VmOptions {
     admin::options().memory_cap_mib(768)

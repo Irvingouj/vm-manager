@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::VmOptions;
-use blackbox::lost_answer::host_call_of;
+use blackbox::lost_answer::{CREW, host_call_of, who};
 use blackbox::people::{both, carl, flyer, runner, trent, wanda};
 use blackbox::records::{event, user_of};
 use blackbox::resources::revoke;
@@ -25,12 +25,7 @@ use blackbox::transactions::{APP, Target, Txs, begin, query_in, rollback, sleep,
 use blackbox::wait;
 use serde_json::{Value, json};
 
-const CREW: &str = "crew";
 const LOW: &str = "low-readers";
-
-fn who() -> Value {
-    sql_on(RESOURCE, "select current_user as who")
-}
 
 fn write() -> Value {
     sql_on(

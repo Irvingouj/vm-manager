@@ -8,8 +8,8 @@
 
 use std::time::{Duration, Instant};
 
-use blackbox::admin::{platform_sql, request_records, utc_day};
-use blackbox::outbound_surface::signed_in;
+use blackbox::admin::Printed::{Json, Words};
+use blackbox::admin::{Printed, admin_run, platform_sql, request_records, utc_day};
 use blackbox::people::{administrator, alice, other_administrator};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::project::help_commands;
@@ -17,24 +17,15 @@ use blackbox::resources::{fill_grants, forget_who_and_when, grants_of_group, rev
 use blackbox::scenario::{RESOURCE, Scenario};
 use blackbox::sql::Sql;
 use blackbox::storage::{MARKETING, Storage};
-use blackbox::tool::{Machine, Run};
+use blackbox::tool::{Machine, Run, signed_in_as};
 use blackbox::wait;
 use blackbox::{Vm, VmOptions};
 use serde_json::{Value, json};
 
-fn admin_run(machine: &Machine, args: &[&str], json: bool) -> Run {
-    let mut all = vec!["admin"];
-    all.extend_from_slice(args);
-    if json {
-        all.push("--json");
-    }
-    machine.run(&all)
-}
-
 fn world() -> (Scenario, Machine) {
     let s = Scenario::start();
     s.register(RESOURCE);
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     (s, machine)
 }
 
@@ -93,8 +84,8 @@ fn each_needs_a_sign_in() {
         vec!["grants", "--resource", "devops"],
         vec!["grants", "--group", "ops"],
     ] {
-        admin_run(&machine, &args, true).json_error(4, "not-signed-in");
-        admin_run(&machine, &args, false).text_error(4);
+        admin_run(&machine, &args, Json).json_error(4, "not-signed-in");
+        admin_run(&machine, &args, Words).text_error(4);
     }
 }
 
@@ -233,7 +224,7 @@ fn what_the_tool_checks_before_it_asks_is_exit_code_2_and_asks_nothing() {
             vec!["grants", "--resource", RESOURCE, "--limit", "5"],
         ),
     ];
-    for json in [false, true] {
+    for json in Printed::BOTH {
         for (what, args) in &cases {
             let before = request_records(&s.vm);
             let run = admin_run(&machine, args, json);
@@ -242,7 +233,7 @@ fn what_the_tool_checks_before_it_asks_is_exit_code_2_and_asks_nothing() {
                 Some(2),
                 "expected exit code 2 for {what}: `vibe admin {}`{}\n{}",
                 args.join(" ").replace('\u{1}', "<U+0001>"),
-                if json { " --json" } else { "" },
+                json.flag(),
                 run.describe()
             );
             assert!(
@@ -281,7 +272,7 @@ fn grant_prints_the_apis_answer_with_json() {
     let new = admin_run(
         &machine,
         &["grant", RESOURCE, "--group", "ops", "--access", "read"],
-        true,
+        Json,
     )
     .ok_json();
     assert_eq!(
@@ -291,7 +282,7 @@ fn grant_prints_the_apis_answer_with_json() {
     let changed = admin_run(
         &machine,
         &["grant", RESOURCE, "--group", "ops", "--access", "write"],
-        true,
+        Json,
     )
     .ok_json();
     assert_eq!(
@@ -301,7 +292,7 @@ fn grant_prints_the_apis_answer_with_json() {
     let same = admin_run(
         &machine,
         &["grant", RESOURCE, "--group", "ops", "--access", "write"],
-        true,
+        Json,
     )
     .ok_json();
     assert_eq!(
@@ -324,7 +315,7 @@ fn grant_prints_the_apis_answer_with_json() {
             "--access",
             "structure",
         ],
-        true,
+        Json,
     )
     .ok_json();
     assert_eq!(
@@ -339,7 +330,7 @@ fn grant_says_in_words_what_it_changed() {
     let new = admin_run(
         &machine,
         &["grant", RESOURCE, "--group", "ops", "--access", "read"],
-        false,
+        Words,
     )
     .ok_text();
     let lower = flat(&new);
@@ -357,7 +348,7 @@ fn grant_says_in_words_what_it_changed() {
     let changed = admin_run(
         &machine,
         &["grant", RESOURCE, "--group", "ops", "--access", "write"],
-        false,
+        Words,
     )
     .ok_text();
     let lower = flat(&changed);
@@ -368,7 +359,7 @@ fn grant_says_in_words_what_it_changed() {
     let same = admin_run(
         &machine,
         &["grant", RESOURCE, "--group", "ops", "--access", "write"],
-        false,
+        Words,
     )
     .ok_text();
     let lower = flat(&same);
@@ -387,12 +378,12 @@ fn revoke_prints_the_apis_answer_and_in_words_what_it_held() {
     let (s, machine) = world();
     s.grant(RESOURCE, "ops", "write");
     s.grant(RESOURCE, "dev", "read");
-    let json_run = admin_run(&machine, &["revoke", RESOURCE, "--group", "dev"], true).ok_json();
+    let json_run = admin_run(&machine, &["revoke", RESOURCE, "--group", "dev"], Json).ok_json();
     assert_eq!(
         json_run,
         json!({ "resource": RESOURCE, "group": "dev", "changed": true, "was": "read" })
     );
-    let words = admin_run(&machine, &["revoke", RESOURCE, "--group", "ops"], false).ok_text();
+    let words = admin_run(&machine, &["revoke", RESOURCE, "--group", "ops"], Words).ok_text();
     let lower = flat(&words);
     assert!(
         lower.contains("ops") && lower.contains("no longer") && lower.contains("write"),
@@ -406,13 +397,13 @@ fn revoke_prints_the_apis_answer_and_in_words_what_it_held() {
         words.contains("vibe admin grant"),
         "expected the words to name the command that gives it again\n{words}"
     );
-    let none = admin_run(&machine, &["revoke", RESOURCE, "--group", "ops"], false).ok_text();
+    let none = admin_run(&machine, &["revoke", RESOURCE, "--group", "ops"], Words).ok_text();
     let lower = flat(&none);
     assert!(
         lower.contains("none") && lower.contains("nothing changed"),
         "expected the words to say that the Group held none and nothing changed\n{none}"
     );
-    let none_json = admin_run(&machine, &["revoke", RESOURCE, "--group", "ops"], true).ok_json();
+    let none_json = admin_run(&machine, &["revoke", RESOURCE, "--group", "ops"], Json).ok_json();
     assert_eq!(
         none_json,
         json!({ "resource": RESOURCE, "group": "ops", "changed": false, "was": null })
@@ -435,7 +426,7 @@ fn a_group_with_a_slash_and_a_space_is_revoked_through_the_tool_and_no_other() {
         s.grant(RESOURCE, group, "read");
     }
     for group in ["ops/team x", "a+b", "100%", "équipe"] {
-        let answer = admin_run(&machine, &["revoke", RESOURCE, "--group", group], true).ok_json();
+        let answer = admin_run(&machine, &["revoke", RESOURCE, "--group", group], Json).ok_json();
         assert_eq!(
             answer,
             json!({ "resource": RESOURCE, "group": group, "changed": true, "was": "read" }),
@@ -458,10 +449,10 @@ fn grants_of_a_resource_prints_the_apis_answer_and_a_line_for_each_grant() {
     s.vm.api_as(&other_administrator())
         .grant(RESOURCE, "auditors", "read")
         .expect_status(200);
-    let json_run = admin_run(&machine, &["grants", "--resource", RESOURCE], true).ok_json();
+    let json_run = admin_run(&machine, &["grants", "--resource", RESOURCE], Json).ok_json();
     assert_eq!(json_run, s.admin().list_grants(RESOURCE).json());
     let today = utc_day(&platform_sql(&s.vm), 0);
-    let words = admin_run(&machine, &["grants", "--resource", RESOURCE], false).ok_text();
+    let words = admin_run(&machine, &["grants", "--resource", RESOURCE], Words).ok_text();
     let lines: Vec<String> = words.lines().map(flat_line).collect();
     let line_of = |group: &str| -> &String {
         lines
@@ -503,15 +494,15 @@ fn an_old_grant_is_not_recorded_in_words() {
         vm: blackbox::storage::terminate(vm).start(),
         db,
     };
-    let machine = signed_in(&s.vm, &administrator());
-    let words = admin_run(&machine, &["grants", "--resource", RESOURCE], false).ok_text();
+    let machine = signed_in_as(&s.vm, &administrator());
+    let words = admin_run(&machine, &["grants", "--resource", RESOURCE], Words).ok_text();
     let old = words
         .lines()
         .map(flat_line)
         .find(|l| l.starts_with("old "))
         .unwrap_or_else(|| panic!("expected a line for `old`\n{words}"));
     assert_eq!(old, "old read not recorded", "{words}");
-    let by_group = admin_run(&machine, &["grants", "--group", "alsoold"], false).ok_text();
+    let by_group = admin_run(&machine, &["grants", "--group", "alsoold"], Words).ok_text();
     let line = by_group
         .lines()
         .map(flat_line)
@@ -519,7 +510,7 @@ fn an_old_grant_is_not_recorded_in_words() {
         .unwrap_or_else(|| panic!("expected a line for the Resource\n{by_group}"));
     assert_eq!(line, "devops (postgres) write not recorded", "{by_group}");
     assert!(!words.contains("set by") && !by_group.contains("set by"));
-    let json_run = admin_run(&machine, &["grants", "--resource", RESOURCE], true).ok_json();
+    let json_run = admin_run(&machine, &["grants", "--resource", RESOURCE], Json).ok_json();
     assert_eq!(json_run["grants"][0]["granted_by"], Value::Null);
 }
 
@@ -531,11 +522,11 @@ fn grants_of_a_group_prints_the_apis_answer_and_a_line_for_each_resource() {
     s.grant("devops", "ops", "write");
     s.grant(MARKETING, "ops", "read");
     s.grant(MARKETING, "other", "write");
-    let machine = signed_in(&s.vm, &administrator());
-    let json_run = admin_run(&machine, &["grants", "--group", "ops"], true).ok_json();
+    let machine = signed_in_as(&s.vm, &administrator());
+    let json_run = admin_run(&machine, &["grants", "--group", "ops"], Json).ok_json();
     assert_eq!(json_run, grants_of_group(&s.admin(), "ops").json());
     let today = utc_day(&platform_sql(&s.vm), 0);
-    let words = admin_run(&machine, &["grants", "--group", "ops"], false).ok_text();
+    let words = admin_run(&machine, &["grants", "--group", "ops"], Words).ok_text();
     let lines: Vec<String> = words.lines().map(flat_line).collect();
     for want in [
         format!(
@@ -552,7 +543,7 @@ fn grants_of_a_group_prints_the_apis_answer_and_a_line_for_each_resource() {
     assert_eq!(lines.iter().filter(|l| l.contains(" set by ")).count(), 2);
     // A Group with a space and a slash is asked as the API takes it.
     s.grant("devops", "a b/c+d", "read");
-    let odd = admin_run(&machine, &["grants", "--group", "a b/c+d"], true).ok_json();
+    let odd = admin_run(&machine, &["grants", "--group", "a b/c+d"], Json).ok_json();
     assert_eq!(odd["group"], json!("a b/c+d"));
     assert_eq!(odd["grants"][0]["resource"], json!("devops"));
 }
@@ -560,21 +551,21 @@ fn grants_of_a_group_prints_the_apis_answer_and_a_line_for_each_resource() {
 #[test]
 fn the_empty_lists_say_so_and_name_the_command_that_gives_one() {
     let (s, machine) = world();
-    let words = admin_run(&machine, &["grants", "--resource", RESOURCE], false).ok_text();
+    let words = admin_run(&machine, &["grants", "--resource", RESOURCE], Words).ok_text();
     let lower = flat(&words);
     assert!(
         lower.contains("no group") && words.contains("vibe admin grant"),
         "expected the words to say that no Group holds a Grant on the Resource, and the command that gives one\n{words}"
     );
-    let json_run = admin_run(&machine, &["grants", "--resource", RESOURCE], true).ok_json();
+    let json_run = admin_run(&machine, &["grants", "--resource", RESOURCE], Json).ok_json();
     assert_eq!(json_run, json!({ "grants": [], "grants_more": 0 }));
-    let words = admin_run(&machine, &["grants", "--group", "nobody"], false).ok_text();
+    let words = admin_run(&machine, &["grants", "--group", "nobody"], Words).ok_text();
     let lower = flat(&words);
     assert!(
         lower.contains("nobody") && lower.contains("none") && words.contains("vibe admin grant"),
         "expected the words to say that the Group holds none, and the command that gives one\n{words}"
     );
-    let json_run = admin_run(&machine, &["grants", "--group", "nobody"], true).ok_json();
+    let json_run = admin_run(&machine, &["grants", "--group", "nobody"], Json).ok_json();
     assert_eq!(json_run, json!({ "group": "nobody", "grants": [] }));
     assert_eq!(
         grants_of_group(&s.admin(), "nobody").json(),
@@ -588,7 +579,7 @@ fn the_apis_refusals_keep_their_reasons_and_end_with_3() {
     s.register_postgres("devops");
     s.register(MARKETING);
     s.grant("devops", "ops", "read");
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     // `structure` on a Storage Resource: the API's `malformed`.
     let message = admin_run(
         &machine,
@@ -600,7 +591,7 @@ fn the_apis_refusals_keep_their_reasons_and_end_with_3() {
             "--access",
             "structure",
         ],
-        true,
+        Json,
     )
     .json_error(3, "malformed");
     assert!(
@@ -617,7 +608,7 @@ fn the_apis_refusals_keep_their_reasons_and_end_with_3() {
             "--access",
             "structure",
         ],
-        false,
+        Words,
     )
     .text_error(3);
     // No such Resource.
@@ -626,19 +617,19 @@ fn the_apis_refusals_keep_their_reasons_and_end_with_3() {
         vec!["revoke", "ghost", "--group", "ops"],
         vec!["grants", "--resource", "ghost"],
     ] {
-        admin_run(&machine, &args, true).json_error(3, "not-found");
-        admin_run(&machine, &args, false).text_error(3);
+        admin_run(&machine, &args, Json).json_error(3, "not-found");
+        admin_run(&machine, &args, Words).text_error(3);
     }
     // Not a Platform administrator.
-    let alice = signed_in(&s.vm, &alice().in_groups(&["staff"]));
+    let alice = signed_in_as(&s.vm, &alice().in_groups(&["staff"]));
     for args in [
         vec!["grant", "devops", "--group", "ops", "--access", "write"],
         vec!["revoke", "devops", "--group", "ops"],
         vec!["grants", "--resource", "devops"],
         vec!["grants", "--group", "ops"],
     ] {
-        admin_run(&alice, &args, true).json_error(3, "not-an-administrator");
-        admin_run(&alice, &args, false).text_error(3);
+        admin_run(&alice, &args, Json).json_error(3, "not-an-administrator");
+        admin_run(&alice, &args, Words).text_error(3);
     }
     assert_eq!(
         s.admin().list_grants("devops").json()["grants"][0]["access"],
@@ -654,13 +645,13 @@ fn a_1001st_grant_is_too_many_with_exit_3_and_a_revoke_makes_room() {
     admin_run(
         &machine,
         &["grant", RESOURCE, "--group", "overflow", "--access", "read"],
-        true,
+        Json,
     )
     .json_error(3, "too-many");
     admin_run(
         &machine,
         &["grant", RESOURCE, "--group", "overflow", "--access", "read"],
-        false,
+        Words,
     )
     .text_error(3);
     admin_run(
@@ -673,19 +664,19 @@ fn a_1001st_grant_is_too_many_with_exit_3_and_a_revoke_makes_room() {
             "--access",
             "write",
         ],
-        true,
+        Json,
     )
     .ok_json();
     admin_run(
         &machine,
         &["revoke", RESOURCE, "--group", "group0002"],
-        true,
+        Json,
     )
     .ok_json();
     admin_run(
         &machine,
         &["grant", RESOURCE, "--group", "overflow", "--access", "read"],
-        true,
+        Json,
     )
     .ok_json();
     assert_eq!(revoke(&s.admin(), RESOURCE, "overflow").status, 200);
@@ -700,7 +691,7 @@ fn while_the_row_is_locked(name: &str, run: impl Fn(&Machine) -> Run) -> (Run, D
     let s = Scenario::start_with(&VmOptions::new().platform(&platform));
     s.register(RESOURCE);
     s.grant(RESOURCE, "ops", "read");
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     let holder = Sql::connect(&postgres.url(name)).expect("the harness's own connection");
     holder.batch("BEGIN");
     holder.batch("SELECT id FROM resources WHERE name = 'devops' FOR UPDATE");
@@ -723,7 +714,7 @@ fn a_503_of_a_grant_is_exit_code_1() {
         admin_run(
             machine,
             &["grant", RESOURCE, "--group", "ops", "--access", "write"],
-            true,
+            Json,
         )
     });
     run.json_error(1, "unavailable");
@@ -737,7 +728,7 @@ fn a_503_of_a_grant_is_exit_code_1() {
 #[test]
 fn a_503_of_a_revoke_is_exit_code_1() {
     let (run, took) = while_the_row_is_locked("vm_platform_tool_revoke_503", |machine| {
-        admin_run(machine, &["revoke", RESOURCE, "--group", "ops"], true)
+        admin_run(machine, &["revoke", RESOURCE, "--group", "ops"], Json)
     });
     run.json_error(1, "unavailable");
     assert!(
@@ -757,7 +748,7 @@ fn the_tools_own_checks_come_before_the_sign_in_is_looked_for() {
         vec!["grants"],
         vec!["grants", "--resource", RESOURCE, "--group", "ops"],
     ] {
-        for json in [false, true] {
+        for json in Printed::BOTH {
             let run = admin_run(&machine, &args, json);
             assert_eq!(
                 run.code,
@@ -829,14 +820,14 @@ fn what_the_installation_answered_is_escaped_in_the_listings_in_words() {
         vm: blackbox::storage::terminate(vm).start(),
         db,
     };
-    let machine = signed_in(&s.vm, &administrator());
-    let words = admin_run(&machine, &["grants", "--resource", RESOURCE], false).ok_text();
+    let machine = signed_in_as(&s.vm, &administrator());
+    let words = admin_run(&machine, &["grants", "--resource", RESOURCE], Words).ok_text();
     assert_no_raw_control(&words, "`vibe admin grants --resource`");
     assert!(words.contains("\\u{1b}"), "{}", words.escape_debug());
-    let words = admin_run(&machine, &["grants", "--group", "plain"], false).ok_text();
+    let words = admin_run(&machine, &["grants", "--group", "plain"], Words).ok_text();
     assert_no_raw_control(&words, "`vibe admin grants --group`");
     assert!(words.contains("\\u{1b}"), "{}", words.escape_debug());
-    let run = admin_run(&machine, &["grants", "--resource", RESOURCE], true);
+    let run = admin_run(&machine, &["grants", "--resource", RESOURCE], Json);
     assert_eq!(
         run.ok_json()["grants"][0]["group"],
         json!(group),

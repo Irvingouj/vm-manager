@@ -34,8 +34,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::generate::{Generated, generate};
 use crate::http::Acceptor;
-use crate::project::{kill_all, manifest_ts, new_project_in_repository};
+use crate::project::{NOTES_SCHEMA_TS, kill_all, manifest_ts, new_project_in_repository};
 use crate::sdk::TempProject;
 use crate::shared_database::token;
 use crate::tool::{Machine, Run, Running};
@@ -469,6 +470,13 @@ pub fn request_args(dir: &Path, path: &str, user: &str, json: bool, extra: &[&st
     }
     args.extend(extra.iter().map(|a| (*a).to_owned()));
     args
+}
+
+/// The rows of `table` that [`handler`] answered with (`notes`,
+/// `incidents`); fails unless the answer is `200`.
+pub fn rows_of(table: &str, requested: &Requested) -> Value {
+    assert_eq!(requested.status(), 200, "{}", requested.describe());
+    requested.json()[table].clone()
 }
 
 /// What `vibe request --json` printed when it ended with `0`.
@@ -1159,6 +1167,32 @@ pub fn local_project(machine: &Machine, name: &str, declared: &[(&str, &str)]) -
     let devops = declared.iter().any(|(r, _)| *r == "devops");
     project.write("src/index.ts", &handler(devops, false));
     project
+}
+
+/// A [`local_project`] `name` declaring nothing whose own database has
+/// `notes`, migrated by `0000_add_notes`, and [`handler`] with `/notes`.
+pub fn notes_project(local: &Local, name: &str) -> TempProject {
+    let project = local_project(&local.machine, name, &[]);
+    project.write("src/db/schema.ts", NOTES_SCHEMA_TS);
+    project.write("src/index.ts", &handler(false, true));
+    let made = Generated::made(
+        &generate(&local.machine, &project.dir, &["--name", "add_notes"]),
+        &project.dir,
+    );
+    assert_eq!(made.name, "0000_add_notes", "the harness's own check");
+    project
+}
+
+/// A [`Board`] whose own database has `notes`, migrated by `0000_add_notes`.
+pub fn board_with_notes() -> Board {
+    let board = Board::start("read", "read");
+    board.project.write("src/db/schema.ts", NOTES_SCHEMA_TS);
+    board.project.write("src/index.ts", &handler(true, true));
+    Generated::made(
+        &generate(&board.local.machine, board.dir(), &["--name", "add_notes"]),
+        board.dir(),
+    );
+    board
 }
 
 /// The Resource the local tests pull: the harness's usual shared database

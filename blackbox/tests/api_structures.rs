@@ -10,12 +10,9 @@
 use blackbox::api::{marked_bundle, version_body_declaring};
 use blackbox::own_database::{Migration, migrations_json};
 use blackbox::people::{alice, bob};
-use blackbox::{Api, Vm, VmOptions, assert_api_error};
+use blackbox::vm::vm;
+use blackbox::{Api, Vm, assert_api_error};
 use serde_json::{Value, json};
-
-fn vm() -> Vm {
-    Vm::start(&VmOptions::new().stand_in_sign_in())
-}
 
 /// A fingerprint made of 64 times this hex digit.
 fn fp(digit: char) -> String {

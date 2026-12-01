@@ -28,7 +28,9 @@ use std::time::{Duration, Instant};
 
 use blackbox::User;
 use blackbox::admin;
-use blackbox::body::{BodyEnd, CHUNK, Framing, MIB, REQUEST_BODY_BOUND, Raw, pattern_block};
+use blackbox::body::{
+    BODY_REQUEST, BodyEnd, CHUNK, Framing, MIB, REQUEST_BODY_BOUND, Raw, pattern_block, vm_request,
+};
 use blackbox::dev::Dev;
 use blackbox::local::{Local, OUTSIDER, local_project};
 use blackbox::logs::{page, wait_for_entry};
@@ -39,17 +41,11 @@ use blackbox::{Vm, fixture_bundle};
 use serde_json::Value;
 
 /// The fixture Application of this file.
-const APP: &str = "body-request";
+const APP: &str = BODY_REQUEST;
 
 /// How long a test waits for the platform's own answer before it says the
 /// platform waited for the body.
 const ANSWER_WAIT: Duration = Duration::from_secs(5);
-
-/// A program with the stand-in sign-in and this file's fixture, shared with
-/// everyone.
-fn vm() -> Vm {
-    Vm::with_stand_in(&[(APP, "body-request.js")])
-}
 
 /// Every record of request `id` that Application code made (a `printed`, an
 /// `uncaught` or a `host-call`). It waits for the request's `request`
@@ -65,7 +61,7 @@ fn code_records(vm: &Vm, id: &str) -> Vec<Value> {
 
 #[test]
 fn a_request_whose_body_the_code_never_reads_is_answered_though_the_client_has_not_sent_it() {
-    let vm = vm();
+    let vm = vm_request();
     let mut raw = Raw::connect(vm.address());
     // The head states a MiB; not one byte of the body is sent, and the code
     // never reads it.
@@ -126,7 +122,7 @@ fn sign_in_sharing_and_not_there_are_answered_as_that_whatever_length_is_stated_
     // other check: ... answered as that, whatever length it states". Each
     // case is sent twice: with a MiB stated (under the bound: the answer
     // must not wait for the body) and with a length over the bound.
-    let vm = vm();
+    let vm = vm_request();
     let alice = alice();
     let api = vm.api_as(&alice);
     api.create_application("body-private").expect_status(201);
@@ -160,7 +156,7 @@ fn a_method_the_platform_does_not_hand_on_is_405_whatever_length_is_stated() {
     // answered as that, whatever length it states": a `PURGE` stating one
     // byte over the bound, its body never sent, is `405` and not `413`, and
     // no code ran for it.
-    let vm = vm();
+    let vm = vm_request();
     let mut raw = Raw::connect(vm.address());
     raw.send_head(
         "PURGE",
@@ -229,7 +225,7 @@ fn a_disabled_application_answers_as_disabled_whatever_length_is_stated() {
 
 #[test]
 fn a_stated_content_length_over_the_bound_is_413_before_the_code_and_has_no_log_entry() {
-    let vm = vm();
+    let vm = vm_request();
     let mut raw = Raw::connect(vm.address());
     // `/read-all` prints a line first, so that "the code ran" would show.
     raw.send_head(
@@ -280,7 +276,7 @@ fn a_stated_content_length_over_the_bound_is_413_before_the_code_and_has_no_log_
 
 #[test]
 fn a_stated_content_length_of_exactly_the_bound_is_taken_and_answered_without_the_body() {
-    let vm = vm();
+    let vm = vm_request();
     let mut raw = Raw::connect(vm.address());
     raw.send_head(
         "POST",
@@ -309,7 +305,7 @@ fn a_stated_content_length_of_exactly_the_bound_is_taken_and_answered_without_th
 
 #[test]
 fn the_body_reaches_the_code_as_it_arrives_while_the_client_holds_the_rest_back() {
-    let vm = vm();
+    let vm = vm_request();
     let first = pattern_block(CHUNK);
     let mut raw = Raw::connect(vm.address());
     // A MiB stated; only the first 64 KiB is ever sent, and the code answers
@@ -452,7 +448,7 @@ fn printed_records(vm: &Vm, id: &str) -> Vec<Value> {
 #[test]
 fn a_body_that_sends_no_byte_for_ten_seconds_is_408_with_its_log_entry_and_records() {
     // The platform waits 10 seconds without a byte; the test needs about 12.
-    let vm = vm();
+    let vm = vm_request();
     let mut raw = Raw::connect(vm.address());
     raw.send_head(
         "POST",
@@ -500,7 +496,7 @@ fn a_body_that_never_goes_quiet_for_ten_seconds_is_read_whole_however_long_it_ta
     // About 17 seconds. "A body from which no byte arrives for 10 seconds":
     // an idle limit, not a limit on the whole body. A chunk every 4 seconds
     // for 16 seconds is never quiet for 10.
-    let vm = vm();
+    let vm = vm_request();
     let mut raw = Raw::connect(vm.address());
     raw.send_head(
         "POST",
@@ -544,7 +540,7 @@ fn a_body_nobody_is_reading_is_not_timed_out_while_the_code_runs_for_longer_than
     // read": the code that never asks for it, and runs 12 seconds, is
     // answered as it answers (200), not `408`, though no byte of the stated
     // MiB arrives.
-    let vm = vm();
+    let vm = vm_request();
     let mut raw = Raw::connect(vm.address());
     raw.send_head(
         "POST",
@@ -578,7 +574,7 @@ fn a_body_the_code_asked_for_and_then_stopped_reading_fails_after_ten_quiet_seco
     // client sends 16 bytes and nothing more, so the platform is waiting for
     // a byte it has room for, and after 10 seconds the body fails. The code
     // goes on to its end (12 s), and the `408` is sent in place of its 200.
-    let vm = vm();
+    let vm = vm_request();
     let mut raw = Raw::connect(vm.address());
     raw.send_head(
         "POST",
@@ -616,7 +612,7 @@ fn a_body_nobody_asked_for_is_not_taken_from_the_client() {
     // read": the client's writes block once the socket buffers (about 10 MB
     // on loopback) are full, so far fewer than 64 MiB are accepted by the
     // time the answer comes. 32 MiB leaves a wide margin for the buffers.
-    let vm = vm();
+    let vm = vm_request();
     let total: u64 = 64 * MIB;
     let block = pattern_block(CHUNK);
     let mut raw = Raw::connect(vm.address());
@@ -662,7 +658,7 @@ fn an_unread_body_the_client_had_not_finished_sending_closes_the_connection_afte
     // closed after the answer when the client had not finished sending it."
     // (The platform's own close; the code's `connection` header is never
     // honoured, `body_framing.rs`.) The client states a MiB, sends none.
-    let vm = vm();
+    let vm = vm_request();
     let mut raw = Raw::connect_keep_alive(vm.address());
     raw.send_head(
         "POST",

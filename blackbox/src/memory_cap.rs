@@ -20,10 +20,21 @@
 
 use std::fs;
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+/// What the tests of a file that start a hostile program hold for their
+/// whole run, so that one program of the file is under the cap at a time.
+/// One for each test binary.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// Takes [`ONE_AT_A_TIME`], waiting for the test that holds it; a test that
+/// failed holding it does not stop the next.
+pub fn locked() -> MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Far above what any test of the contract lets the program take (the
 /// largest measured is about 1.4 GiB, after a burst of large puts), far

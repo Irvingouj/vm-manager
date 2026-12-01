@@ -12,20 +12,12 @@
 //! `application-process-started` record, which nothing writes yet. Each takes
 //! a few seconds when green.
 
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use blackbox::engine_process::{engine_of, resident_bytes, wait_for_started};
+use blackbox::memory_cap::locked;
 use blackbox::people::alice;
 use blackbox::{Vm, VmOptions};
-
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-
-fn locked() -> MutexGuard<'static, ()> {
-    ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 fn start(names: &[&str]) -> Vm {
     let options = names.iter().fold(

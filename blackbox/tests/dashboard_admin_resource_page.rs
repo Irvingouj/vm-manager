@@ -30,7 +30,7 @@ use blackbox::admin_pages::{
 use blackbox::dashboard::{Dashboard, Page, stand_in_options, whole};
 use blackbox::people::{administrator, wanda};
 use blackbox::resources::{
-    admin_resource, admin_resources, body as registration, connection, fill_grants,
+    admin_resource, admin_resources, admin_view, body as registration, connection, fill_grants,
     forget_who_and_when, login_holding_nothing, named_login, not_served,
 };
 use blackbox::scenario::Scenario;
@@ -39,7 +39,7 @@ use blackbox::shared_database::token;
 use blackbox::sharing::assert_own_page_headers;
 use blackbox::storage::{FILE_WRITERS, FILES, MARKETING, Place, Storage, get};
 use blackbox::wait;
-use serde_json::{Value, json};
+use serde_json::json;
 
 const NAME: &str = "devops";
 
@@ -75,12 +75,6 @@ fn storage_world() -> Storage {
     s
 }
 
-fn api_resource(s: &Scenario, name: &str) -> Value {
-    let answer = admin_resource(&s.admin(), name);
-    answer.expect_status(200);
-    answer.json()
-}
-
 fn title_of(page: &Page) -> Vec<String> {
     page.root()
         .named("title")
@@ -92,7 +86,7 @@ fn title_of(page: &Page) -> Vec<String> {
 #[test]
 fn the_page_shows_what_the_api_answers_of_the_resource_and_every_grant() {
     let s = world();
-    let api = api_resource(&s, NAME);
+    let api = admin_view(&s, NAME);
     let dashboard = Dashboard::new(&s.vm, &administrator());
     let page = dashboard.page(&resource_target(NAME), 200, "the Resource's page");
     assert_eq!(
@@ -454,7 +448,7 @@ fn the_form_sets_a_grant_with_a_visible_label_for_each_field_and_three_levels_fo
 #[test]
 fn one_step_away_the_owner_contact_who_registered_it_its_logins_and_its_operation_log() {
     let s = world();
-    let api = api_resource(&s, NAME);
+    let api = admin_view(&s, NAME);
     let dashboard = Dashboard::new(&s.vm, &administrator());
     let page = dashboard.page(&resource_target(NAME), 200, "the Resource's page");
     let root = page.root();
@@ -874,7 +868,7 @@ fn head_is_answered_as_get_without_a_body_and_with_the_headers_of_a_page() {
 fn the_list_and_the_page_agree_on_the_resources_grants() {
     let s = world();
     let list = admin_resources(&s.admin(), "").json();
-    let one = api_resource(&s, NAME);
+    let one = admin_view(&s, NAME);
     assert_eq!(list["resources"][0], one, "the harness's own check");
     let dashboard = Dashboard::new(&s.vm, &administrator());
     let page = dashboard.page(&resource_target(NAME), 200, "the page");

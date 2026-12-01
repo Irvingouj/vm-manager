@@ -26,37 +26,22 @@ use blackbox::people::{
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::scenario::{
     ADMINISTRATORS, CONTACT, Expected, READERS, RESOURCE, Scenario, assert_entry, assert_refusal,
+    vm,
 };
 use blackbox::sessions::hrefs;
 use blackbox::sharing::{
-    TRACED, add, assert_cannot_open, assert_not_shared_page, assert_not_shared_plain,
+    BOARD, TRACED, add, assert_cannot_open, assert_not_shared_page, assert_not_shared_plain,
     assert_not_shared_record, assert_opens, assert_own_page_headers, contributors_ok,
-    create_unshared, everyone, group, open, remove, share_ok, user,
+    create_unshared, everyone, group, open, remove, share_ok, user, with_board,
 };
 use blackbox::{Response, User, Vm, VmOptions, fixture_bundle};
 use serde_json::json;
 
-const APP: &str = "board";
-
-fn vm() -> Vm {
-    Vm::start(
-        &VmOptions::new()
-            .stand_in_sign_in()
-            .administrators_group(ADMINISTRATORS),
-    )
-}
+const APP: &str = BOARD;
 
 /// erin's Groups: near misses of `finance` that the stand-in's header keeps
 /// as they are (it trims, so a space around a Group is no near miss).
 const NEAR_MISSES_OF_FINANCE: [&str; 4] = ["Finance", "finance-team", "xfinance", "financ"];
-
-/// A program with `board` (`fixtures/honest.js`) made by alice and shared
-/// with nobody.
-fn with_board() -> Vm {
-    let vm = vm();
-    create_unshared(&vm, &alice().in_groups(&["staff"]), APP, TRACED);
-    vm
-}
 
 #[test]
 fn a_new_application_is_opened_by_its_contributors_and_by_nobody_else() {

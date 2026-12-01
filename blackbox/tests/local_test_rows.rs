@@ -13,7 +13,7 @@
 use std::fs;
 
 use blackbox::generate::{Generated, generate};
-use blackbox::local::{APP, BUILDER, Board, Local, OUTSIDER, Requested, handler, local_project};
+use blackbox::local::{APP, BUILDER, Board, Local, OUTSIDER, handler, local_project, rows_of};
 use blackbox::project::{NOTES_SCHEMA_TS, new_project};
 use blackbox::sdk::TempProject;
 use blackbox::tool::Run;
@@ -23,16 +23,6 @@ const DEVOPS_ROWS: &str = "test-rows/devops.sql";
 const OWN_ROWS: &str = "test-rows/own-database.sql";
 
 const TWO_INCIDENTS: &str = "INSERT INTO incidents (id, title, open, severity, reported_at) VALUES\n  (1, 'Printer on fire', true, 2, '2026-11-01 09:00:00+00'),\n  (2, 'Coffee machine down', false, 1, '2026-11-02 10:00:00+00');\n";
-
-fn incidents(requested: &Requested) -> Value {
-    assert_eq!(requested.status(), 200, "{}", requested.describe());
-    requested.json()["incidents"].clone()
-}
-
-fn notes_of(requested: &Requested) -> Value {
-    assert_eq!(requested.status(), 200, "{}", requested.describe());
-    requested.json()["notes"].clone()
-}
 
 /// Fails unless the run ended `test-rows-failed` naming `file`, with the
 /// first line of the statement that failed beginning with `statement` and
@@ -101,7 +91,7 @@ fn a_standins_file_is_loaded_when_the_standin_is_made_and_the_application_reads_
     board.project.write(DEVOPS_ROWS, TWO_INCIDENTS);
     let first = board.request_ok("/incidents", BUILDER, &[]);
     assert_eq!(
-        incidents(&first),
+        rows_of("incidents", &first),
         json!([
             { "id": 1, "title": "Printer on fire" },
             { "id": 2, "title": "Coffee machine down" }
@@ -121,7 +111,10 @@ fn a_standins_file_is_loaded_when_the_standin_is_made_and_the_application_reads_
         json!([]),
         "expected a file loaded already not loaded again"
     );
-    assert_eq!(incidents(&second).as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        rows_of("incidents", &second).as_array().map(Vec::len),
+        Some(2)
+    );
     // The shared database itself is untouched.
     assert_eq!(
         board
@@ -143,7 +136,7 @@ fn a_changed_file_is_loaded_again_from_empty_tables_whose_serial_values_start_ag
     );
     let first = board.request_ok("/devops-notes", BUILDER, &[]);
     assert_eq!(
-        notes_of(&first),
+        rows_of("notes", &first),
         json!([{ "id": 1, "body": "first" }, { "id": 2, "body": "second" }]),
         "{}",
         first.describe()
@@ -154,7 +147,7 @@ fn a_changed_file_is_loaded_again_from_empty_tables_whose_serial_values_start_ag
     );
     let again = board.request_ok("/devops-notes", BUILDER, &[]);
     assert_eq!(
-        notes_of(&again),
+        rows_of("notes", &again),
         json!([
             { "id": 1, "body": "first" },
             { "id": 2, "body": "second" },
@@ -177,7 +170,7 @@ fn rows_the_application_wrote_stay_while_the_file_is_the_same_and_a_changed_file
     assert_eq!(written.status(), 200, "{}", written.describe());
     let kept = board.request_ok("/incidents", BUILDER, &[]);
     assert_eq!(
-        incidents(&kept),
+        rows_of("incidents", &kept),
         json!([
             { "id": 1, "title": "Printer on fire" },
             { "id": 2, "title": "Coffee machine down" },
@@ -192,7 +185,7 @@ fn rows_the_application_wrote_stay_while_the_file_is_the_same_and_a_changed_file
     );
     let replaced = board.request_ok("/incidents", BUILDER, &[]);
     assert_eq!(
-        incidents(&replaced),
+        rows_of("incidents", &replaced),
         json!([{ "id": 7, "title": "Only this one" }]),
         "expected a changed file to replace every row of the stand-in\n{}",
         replaced.describe()
@@ -204,7 +197,7 @@ fn a_removed_file_empties_the_standin() {
     let board = Board::start("read", "read");
     board.project.write(DEVOPS_ROWS, TWO_INCIDENTS);
     assert_eq!(
-        incidents(&board.request_ok("/incidents", BUILDER, &[]))
+        rows_of("incidents", &board.request_ok("/incidents", BUILDER, &[]))
             .as_array()
             .map(Vec::len),
         Some(2)
@@ -212,7 +205,7 @@ fn a_removed_file_empties_the_standin() {
     fs::remove_file(board.dir().join(DEVOPS_ROWS)).unwrap();
     let emptied = board.request_ok("/incidents", BUILDER, &[]);
     assert_eq!(
-        incidents(&emptied),
+        rows_of("incidents", &emptied),
         json!([]),
         "expected the stand-in emptied when its file is removed\n{}",
         emptied.describe()
@@ -261,7 +254,7 @@ fn a_file_that_makes_a_table_fails_and_nothing_of_it_is_loaded() {
     }
     board.project.write(DEVOPS_ROWS, TWO_INCIDENTS);
     assert_eq!(
-        incidents(&board.request_ok("/incidents", BUILDER, &[]))
+        rows_of("incidents", &board.request_ok("/incidents", BUILDER, &[]))
             .as_array()
             .map(Vec::len),
         Some(2)
@@ -378,7 +371,7 @@ fn the_own_databases_file_is_loaded_after_the_migrations_and_recorded_as_test_ro
     );
     let first = local.request_ok(&project.dir, "/notes", OUTSIDER, &[]);
     assert_eq!(
-        notes_of(&first),
+        rows_of("notes", &first),
         json!([
             { "id": 1, "body": "from the file" },
             { "id": 2, "body": "also from the file" }
@@ -443,7 +436,7 @@ fn a_changed_own_database_file_makes_the_own_database_anew_first() {
     );
     let anew = local.request_ok(&project.dir, "/notes", OUTSIDER, &[]);
     assert_eq!(
-        notes_of(&anew),
+        rows_of("notes", &anew),
         json!([
             { "id": 1, "body": "changed file" },
             { "id": 2, "body": "second row" }
@@ -477,7 +470,7 @@ fn a_failing_statement_of_the_own_databases_file_leaves_it_as_the_migrations_mak
     project.write(OWN_ROWS, "INSERT INTO notes (body) VALUES ('whole');\n");
     let fixed = local.request_ok(&project.dir, "/notes", OUTSIDER, &[]);
     assert_eq!(
-        notes_of(&fixed),
+        rows_of("notes", &fixed),
         json!([{ "id": 1, "body": "whole" }]),
         "{}",
         fixed.describe()

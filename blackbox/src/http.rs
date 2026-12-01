@@ -744,6 +744,14 @@ pub fn keys_of(value: &Value) -> Vec<String> {
     keys
 }
 
+/// `text` as a form writes a value (`application/x-www-form-urlencoded`: a
+/// space is `+`, and `*` is kept), for a query an Application's code reads
+/// with `URLSearchParams`. [`crate::logs::encode`] writes every byte but
+/// the unreserved ones as `%XX`.
+pub fn form_encode(text: &str) -> String {
+    url::form_urlencoded::byte_serialize(text.as_bytes()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

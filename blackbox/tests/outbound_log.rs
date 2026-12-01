@@ -13,6 +13,7 @@ use std::time::Duration;
 use blackbox::admin::{every_entry, operation_log};
 use blackbox::api::assert_recent_rfc3339;
 use blackbox::assert_api_error;
+use blackbox::http::form_encode;
 use blackbox::outbound::listed;
 use blackbox::outbound::{
     APP, Origin, Outbound, Reply, Wire, assert_fetch_entry, assert_refused, assert_resolved,
@@ -282,7 +283,7 @@ fn the_entry_of_a_query_has_host_null_and_the_filter_takes_a_fetchs_host_exactly
             })
             .collect()
     };
-    let only_a = hosts_of(&format!("?host={}", encode(&a.host())));
+    let only_a = hosts_of(&format!("?host={}", form_encode(&a.host())));
     assert_eq!(
         only_a,
         vec![
@@ -293,7 +294,7 @@ fn the_entry_of_a_query_has_host_null_and_the_filter_takes_a_fetchs_host_exactly
     );
     let refused_unlisted = hosts_of(&format!(
         "?host={}&outcome=refused&application={APP}",
-        encode(&unlisted.host())
+        form_encode(&unlisted.host())
     ));
     assert_eq!(
         refused_unlisted,
@@ -308,10 +309,6 @@ fn the_entry_of_a_query_has_host_null_and_the_filter_takes_a_fetchs_host_exactly
         hosts_of("?host=nobody.example").is_empty(),
         "expected a host nobody called to match nothing"
     );
-}
-
-fn encode(text: &str) -> String {
-    url::form_urlencoded::byte_serialize(text.as_bytes()).collect()
 }
 
 #[test]

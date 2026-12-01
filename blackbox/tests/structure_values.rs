@@ -47,7 +47,7 @@ use syn::{
 };
 
 mod support;
-use support::{root, rust_files};
+use support::{hold, root, rust_files};
 
 /// Files not read: none. The engine, the runner, `main.rs`, `boundary.rs`
 /// and `tool/project_tools.rs` were skipped until ADR 0024's rewrite; they
@@ -1029,30 +1029,6 @@ fn all_sets(parsed: &[(String, syn::File)]) -> Vec<(String, String, Vec<String>)
         }
     }
     sets
-}
-
-/// Checks `found` (a count a file) against `allowed`, both ways.
-fn hold(what: &str, advice: &str, found: &BTreeMap<String, usize>, allowed: &[(&str, usize)]) {
-    let allowed: BTreeMap<&str, usize> = allowed.iter().copied().collect();
-    let mut wrong = Vec::new();
-    for (file, has) in found {
-        let may = allowed.get(file.as_str()).copied().unwrap_or(0);
-        if *has > may {
-            wrong.push(format!(
-                "{file} has {has} of {what}; {may} allowed. {advice}"
-            ));
-        }
-    }
-    for (file, may) in allowed {
-        let has = found.get(file).copied().unwrap_or(0);
-        if has < may {
-            wrong.push(format!(
-                "{file} now has {has} of {what}, and this test allows {may}: lower the number \
-                 (the list only shrinks)."
-            ));
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The words of every set, to be matched against literals.

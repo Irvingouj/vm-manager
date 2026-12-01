@@ -10,20 +10,10 @@
 //! of administrators).
 
 use blackbox::api::send;
-use blackbox::people::{administrator, alice, mallory, someone};
-use blackbox::resources::admin_resource;
+use blackbox::assert_api_error;
+use blackbox::people::{administrator, alice, someone};
+use blackbox::resources::{admin_resource, not_administrators};
 use blackbox::scenario::{ADMINISTRATORS, RESOURCE, Scenario};
-use blackbox::{User, assert_api_error};
-
-fn not_administrators() -> Vec<User> {
-    vec![
-        alice().in_groups(&["staff"]),
-        mallory().in_groups(&["Platform-Admins", "platform-admins-x"]),
-        User::new(&administrator().id),
-        // The Resource's owner, as it is written in the registration.
-        User::new("The DevOps team"),
-    ]
-}
 
 const BODIES: [&str; 4] = ["{}", "", "not json", r#"{"contact":"x"}"#];
 

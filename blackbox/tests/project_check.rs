@@ -23,21 +23,12 @@ use blackbox::people::bea;
 use blackbox::project::{
     NOTES_AND_TAGS_SCHEMA_TS, NOTES_RENAMED_SCHEMA_TS, NOTES_SCHEMA_TS, Report, SCHEMA_FIRST_LINE,
     Tree, check, check_in_words, checked_project, generate_migrations, holds_number, manifest_ts,
-    pulled_by_hand, sql_files, stack_line_in, type_errors,
+    pulled_by_hand, signed_in, sql_files, stack_line_in, type_errors,
 };
 use blackbox::scenario::{CONTACT, Scenario};
 use blackbox::sdk::{TempProject, run_tooling};
 use blackbox::tool::Machine;
-use blackbox::{Vm, VmOptions};
 use serde_json::{Value, json};
-
-/// A program, and a machine signed in to it as [`bea`].
-fn signed_in() -> (Vm, Machine) {
-    let vm = Vm::start(&VmOptions::new().stand_in_sign_in());
-    let machine = Machine::new();
-    machine.sign_in(&vm, &bea().in_groups(&["builders"]));
-    (vm, machine)
-}
 
 /// A program with `devops` and `inventory` registered, `builders` granted
 /// `read` on both, and a machine signed in as [`bea`].

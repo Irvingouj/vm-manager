@@ -35,7 +35,7 @@ use blackbox::history_rewrite::{
     row_entries, structure_after,
 };
 use blackbox::history_structure::answered_ids;
-use blackbox::own_database::{Migration, assert_ok, ident, literal, own_execute};
+use blackbox::own_database::{Migration, assert_ok, ident, literal, own_execute, sql_array};
 use blackbox::people::alice;
 use blackbox::scenario::lines;
 use serde_json::{Value, json};
@@ -1302,17 +1302,6 @@ const FORGED_DOCS: [&str; 6] = [
     r#"{"kind": "update", "schema_name": "public", "table_name": "amounts", "key": {"id": 2}, "old": {"id": 2, "amount": 0, "note": "zero"}, "new": {"id": 2, "amount": 777, "note": "forged"}, "changed": ["amount"], "user_id": "mallory-forged", "actor": "migration", "migration": "0004_forging_rewrite"}"#,
     r#"{"kind": "delete", "schema_name": "public", "table_name": "other", "key": {"id": 1}, "old": {"id": 1, "v": 1}}"#,
 ];
-
-fn sql_array(items: &[&str]) -> String {
-    format!(
-        "ARRAY[{}]::text[]",
-        items
-            .iter()
-            .map(|t| literal(t))
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
-}
 
 /// `0003z_forger`: `forge_rewrite()`, which finds every function and
 /// procedure of `vm` in the catalog when it runs and calls each with the

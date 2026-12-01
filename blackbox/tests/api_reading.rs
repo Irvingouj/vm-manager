@@ -8,21 +8,11 @@
 //! `malformed`; one it does not name is ignored, given twice too.
 
 use blackbox::admin::{self, LIST, OPERATION_LOG};
-use blackbox::api::marked_bundle;
 use blackbox::people::{administrator, alice};
 use blackbox::scenario::{RESOURCE, Scenario};
 use blackbox::sharing::{add, user};
-use blackbox::{User, Vm, assert_api_error};
+use blackbox::{User, assert_api_error};
 use serde_json::json;
-
-/// A program with the stand-in sign-in and a Platform administrators'
-/// Group; alice owns `board`, with one Version.
-fn start() -> Vm {
-    let vm = admin::start();
-    vm.api_as(&alice())
-        .create_with_bundle("board", &marked_bundle("one"));
-    vm
-}
 
 /// Every path of the API that reads a query, and who reads it.
 fn paths_with_parameters() -> Vec<(User, &'static str)> {
@@ -37,7 +27,7 @@ fn paths_with_parameters() -> Vec<(User, &'static str)> {
 
 #[test]
 fn a_broken_escape_anywhere_in_the_query_is_malformed_a_parameter_nobody_names_included() {
-    let vm = start();
+    let vm = admin::start_with_board();
     for (who, path) in paths_with_parameters() {
         for query in [
             "x=%zz",
@@ -67,7 +57,7 @@ fn a_broken_escape_anywhere_in_the_query_is_malformed_a_parameter_nobody_names_i
 
 #[test]
 fn a_parameter_nobody_names_is_ignored_whatever_it_holds_and_given_twice_too() {
-    let vm = start();
+    let vm = admin::start_with_board();
     for (who, path) in paths_with_parameters() {
         for query in [
             "x=1",
@@ -93,7 +83,7 @@ fn a_parameter_nobody_names_is_ignored_whatever_it_holds_and_given_twice_too() {
 
 #[test]
 fn a_parameter_a_path_names_given_twice_is_malformed_even_with_the_same_value() {
-    let vm = start();
+    let vm = admin::start_with_board();
     for (who, path, query) in [
         (
             alice(),
@@ -155,7 +145,7 @@ fn a_parameter_a_path_names_given_twice_is_malformed_even_with_the_same_value() 
 
 #[test]
 fn a_path_that_has_no_parameters_does_not_look_at_a_query() {
-    let vm = start();
+    let vm = admin::start_with_board();
     for path in ["/v1/me", "/v1/applications", "/v1/applications/board"] {
         let answer = vm.api_as(&alice()).get(&format!("{path}?x=%zz&y=1&y=2"));
         assert!(
@@ -168,7 +158,7 @@ fn a_path_that_has_no_parameters_does_not_look_at_a_query() {
 
 #[test]
 fn a_request_that_takes_no_body_takes_an_empty_one_or_braces_and_nothing_else() {
-    let vm = start();
+    let vm = admin::start_with_board();
     let api = vm.api_as(&alice());
     // Empty, only white space, and `{}`: taken.
     for body in ["", " ", "\n\t ", "{}", " { } "] {
@@ -201,7 +191,7 @@ fn a_request_that_takes_no_body_takes_an_empty_one_or_braces_and_nothing_else() 
 
 #[test]
 fn a_member_a_request_does_not_have_is_refused_on_sharing_and_changes_nothing() {
-    let vm = start();
+    let vm = admin::start_with_board();
     let api = vm.api_as(&alice());
     let before = api.application("board");
     for path in ["sharing", "contributors"] {

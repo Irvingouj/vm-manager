@@ -12,8 +12,9 @@
 //! calls of 8 MiB one after another), `calls_the_host_answers_at_once_...`.
 //! The rest is red until the bounds are there.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use blackbox::clock::unix_millis;
 use blackbox::host_call::{
     CALL_BOUND, Calls, MIB, REQUEST_BOUND, REQUEST_CALLS, assert_limit, assert_taken,
     assert_unavailable, at, call, plain, query_of, quick, short, sized, sleeper, times, unknown,
@@ -31,16 +32,6 @@ const SLEEP: u32 = 6;
 
 /// The refused call has to come back this long before the first sleeper.
 const AT_ONCE_BY: i64 = 2_000;
-
-fn epoch_ms() -> i64 {
-    i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
-    )
-    .unwrap()
-}
 
 /// Fails unless every held call of `body` (`heldNow`) was still waiting
 /// after the settling time: the test's own precondition.
@@ -355,7 +346,7 @@ fn program_scenario(h: &Calls) {
                 call("whoami", json!({ "undefined": true })),
             ],
         );
-        let to = epoch_ms();
+        let to = unix_millis();
         let holders: Vec<Value> = handles.into_iter().map(|t| t.join().unwrap()).collect();
         (holders, to, results, response)
     });

@@ -18,10 +18,12 @@
 //!   must be in `pg_catalog`, none of the statistics, and every statement in
 //!   a read-only transaction;
 //! - `tsc` over a project ([`type_check`]) and a copy of a fixture project
-//!   ([`copy_project`]).
+//!   ([`copy_project`]);
+//! - a project to pull into ([`pull_project`], its manifest
+//!   [`PULL_MANIFEST`]).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -33,10 +35,44 @@ use crate::sdk::{TempProject, Tooled, node};
 use crate::server_log::{Sent, begins_transaction, ends_transaction, entries, sent_by};
 use crate::shared_database::{Login, SharedDatabase, token};
 use crate::sql::Sql;
+use crate::tool::Machine;
 
 /// The name the fixture database is registered as, the one
 /// `fixtures/sdk/stockroom` declares.
 pub const STOCK: &str = "stock";
+
+/// The manifest of a project that `vibe pull` writes into: it declares
+/// [`STOCK`] at `read`.
+pub const PULL_MANIFEST: &str = r#"import { defineManifest } from "@vm/sdk";
+export default defineManifest({
+  name: "stock-tool",
+  description: "A project to pull into.",
+  resources: { stock: { kind: "postgres", access: "read" } },
+});
+"#;
+
+/// A project directory `name` on the machine, with [`PULL_MANIFEST`] as its
+/// `manifest.ts`.
+pub fn pull_project(machine: &Machine, name: &str) -> PathBuf {
+    let dir = machine.root().join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("manifest.ts"), PULL_MANIFEST).unwrap();
+    dir
+}
+
+/// `vibe pull <resource> --project <dir> --json` on `machine`; fails unless
+/// it ends with `0`, and gives what it printed.
+pub fn pull_into(machine: &Machine, dir: &Path, resource: &str) -> Value {
+    machine
+        .run(&[
+            "pull",
+            resource,
+            "--project",
+            dir.to_str().unwrap(),
+            "--json",
+        ])
+        .ok_json()
+}
 
 /// How long a pull through the API may take before the harness gives up:
 /// above the program's own 10 s.

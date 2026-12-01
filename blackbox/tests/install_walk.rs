@@ -26,7 +26,9 @@
 use blackbox::DOMAIN;
 use blackbox::browser::{Browser, describe_steps};
 use blackbox::deploy::{Deployed, commit_all, deploy_with_env, init_repository};
-use blackbox::install::{API_BODY_LIMIT, COMPOSE, DOCKER_WAIT, FrontDoor, Installed};
+use blackbox::install::{
+    API_BODY_LIMIT, COMPOSE, DOCKER_WAIT, FrontDoor, Installed, assert_option, command_line, uid_of,
+};
 use blackbox::project::new_project_in_repository;
 use blackbox::sessions::{ADA, ada};
 use blackbox::tls::{Authority, tls_get};
@@ -38,33 +40,6 @@ use std::time::Duration;
 
 /// The template's Application, as the person names it.
 const APPLICATION: &str = "greeter";
-
-/// The uid of a user as `docker inspect` gives it (`uid` or `uid:gid`).
-fn uid_of(user: &str) -> Option<u32> {
-    user.split(':').next().and_then(|u| u.parse().ok())
-}
-
-/// The words of a container's command line as it was started.
-fn command_line(inspected: &Value) -> Vec<String> {
-    let mut words = vec![inspected["Path"].as_str().unwrap_or_default().to_owned()];
-    words.extend(
-        inspected["Args"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(|w| w.as_str().unwrap_or_default().to_owned()),
-    );
-    words
-}
-
-/// Fails unless `words` holds `option` followed by `value`.
-fn assert_option(words: &[String], option: &str, value: &str) {
-    assert!(
-        words.windows(2).any(|w| w[0] == option && w[1] == value),
-        "expected `{option} {value}` in vibe's command line {words:?}"
-    );
-}
 
 /// What `docker inspect` says of the running `vibe` container and of what
 /// is published.

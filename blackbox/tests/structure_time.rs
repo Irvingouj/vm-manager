@@ -40,13 +40,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use syn::visit::{self, Visit};
-use syn::{
-    Attribute, FnArg, ImplItem, Item, Meta, Signature, Token, TraitItem, Type,
-    punctuated::Punctuated,
-};
+use syn::{Attribute, FnArg, ImplItem, Item, Signature, TraitItem, Type};
 
 mod support;
-use support::{root, rust_files};
+use support::{aliases_of, is_test, is_test_module, root, rust_files};
 
 #[derive(Debug, Default, PartialEq)]
 struct Hits {
@@ -61,30 +58,6 @@ struct Hits {
     /// A string with `+ $n` or `- $n` and no cast on the `$n`: a value that
     /// is added to or taken from a time must name its type.
     uncast: Vec<String>,
-}
-
-fn is_test(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        if attr
-            .path()
-            .segments
-            .last()
-            .is_some_and(|s| s.ident == "test")
-        {
-            return true;
-        }
-        attr.path().is_ident("cfg") && attr.parse_args::<Meta>().is_ok_and(|meta| test_only(&meta))
-    })
-}
-
-fn test_only(meta: &Meta) -> bool {
-    match meta {
-        Meta::Path(p) => p.is_ident("test"),
-        Meta::List(l) if l.path.is_ident("all") => l
-            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-            .is_ok_and(|inner| inner.iter().any(test_only)),
-        _ => false,
-    }
 }
 
 const WORDS: &[&str] = &[
@@ -543,37 +516,6 @@ fn hits_of(source: &str, aliases: &Aliases, file: &str) -> Hits {
     scan.hits
 }
 
-fn aliases_of(sources: &[&str]) -> Aliases {
-    let files: Vec<syn::File> = sources
-        .iter()
-        .map(|s| syn::parse_file(s).expect("a file of the program parses"))
-        .collect();
-    let mut known = Aliases::new();
-    for _ in 0..4 {
-        for file in &files {
-            alias_names(file, &mut known);
-        }
-    }
-    known
-}
-
-fn is_test_module(shown: &str) -> bool {
-    let Some(stem) = shown
-        .rsplit('/')
-        .next()
-        .and_then(|f| f.strip_suffix("_tests.rs"))
-    else {
-        return false;
-    };
-    let folder = &shown[..shown.rfind('/').unwrap()];
-    let parent = fs::read_to_string(root().join(folder).join("mod.rs")).unwrap();
-    let declared = format!("mod {stem}_tests;");
-    let lines: Vec<&str> = parent.lines().collect();
-    lines.iter().enumerate().any(|(i, l)| {
-        l.trim_end().ends_with(&declared) && i > 0 && lines[i - 1].trim() == "#[cfg(test)]"
-    })
-}
-
 fn sql_files_in(folder: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     for entry in fs::read_dir(folder).unwrap() {
         let path = entry.unwrap().path();
@@ -607,7 +549,10 @@ fn all() -> BTreeMap<String, Hits> {
     let mut sql_files = Vec::new();
     sql_files_in(&root().join("crates/vibe/src"), &mut sql_files);
     sql_files.sort();
-    let aliases = aliases_of(&texts.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>());
+    let aliases = aliases_of(
+        &texts.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(),
+        alias_names,
+    );
     let mut out = BTreeMap::new();
     for (shown, text) in &texts {
         out.insert(shown.clone(), hits_of(text, &aliases, shown));
@@ -774,7 +719,7 @@ fn units_of_time_are_converted_by_the_home() {
 }
 
 fn sample(source: &str, file: &str) -> Hits {
-    hits_of(source, &aliases_of(&[source]), file)
+    hits_of(source, &aliases_of(&[source], alias_names), file)
 }
 
 #[test]

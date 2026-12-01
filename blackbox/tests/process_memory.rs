@@ -25,13 +25,13 @@
 //! limit missing, `/wasm` would fill the engine process to the rig's cap of
 //! 3,072 MiB and be ended there.
 
-use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use blackbox::engine_process::{
     self as engine, alive, ended_of, engine_of, processes_started, resident_bytes, sampled,
     serves_again_problem, wait_for_ended,
 };
+use blackbox::memory_cap::locked;
 use blackbox::people::{alice, mallory};
 use blackbox::{User, Vm, VmOptions};
 
@@ -50,14 +50,6 @@ const HELD_AT_MOST: u64 = 2 * GIB + 256 * MIB;
 fn at_once() -> usize {
     let cores = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
     32 * cores.clamp(2, 8)
-}
-
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-
-fn locked() -> MutexGuard<'static, ()> {
-    ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn start() -> Vm {

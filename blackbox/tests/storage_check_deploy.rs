@@ -12,7 +12,6 @@
 //! for it.
 
 use std::fs;
-use std::path::Path;
 
 use blackbox::deploy::{
     BUILDERS, Deployed, commit_all, deploy, deploy_in_words, init_repository, status,
@@ -22,6 +21,7 @@ use blackbox::project::{Report, Tree, check, checked_project};
 use blackbox::sdk::TempProject;
 use blackbox::storage::{FILES_CONTACT, MARKETING, Storage};
 use blackbox::storage_tool::{assert_storage_json, stale_storage_json, storage_declaring};
+use blackbox::structure::pull_into;
 use blackbox::tool::Machine;
 use serde_json::{Value, json};
 
@@ -48,20 +48,6 @@ fn project(label: &str, name: &str, declared: &[(&str, &str, &str)]) -> TempProj
     project
 }
 
-/// `vibe pull <resource> --project <dir> --json`, which must end with `0`;
-/// what it printed.
-fn pull(machine: &Machine, dir: &Path, resource: &str) -> Value {
-    machine
-        .run(&[
-            "pull",
-            resource,
-            "--project",
-            dir.to_str().unwrap(),
-            "--json",
-        ])
-        .ok_json()
-}
-
 /// As [`project`], each declared Resource pulled, in a repository of its
 /// own, committed.
 fn deployable(
@@ -72,7 +58,7 @@ fn deployable(
 ) -> TempProject {
     let project = project(label, name, declared);
     for (resource, _, _) in declared {
-        pull(machine, &project.dir, resource);
+        pull_into(machine, &project.dir, resource);
     }
     init_repository(&project.dir);
     commit_all(&project.dir, "pulled");
@@ -118,7 +104,7 @@ fn a_declared_resource_registered_with_the_other_kind_fails_with_resource_kind_m
     ] {
         let project = project(label, name, declared);
         if pulled {
-            pull(&machine, &project.dir, resource);
+            pull_into(&machine, &project.dir, resource);
         }
         let report = Report::failed(&check(&machine, &project.dir));
         let problem = report.problem("resources", "resource-kind-mismatch");
@@ -202,7 +188,7 @@ fn a_pulled_storage_resource_passes_the_check_with_nothing_to_say() {
         "pulled-board",
         &[(MARKETING, "storage", "read")],
     );
-    pull(&machine, &project.dir, MARKETING);
+    pull_into(&machine, &project.dir, MARKETING);
     Report::clean(&check(&machine, &project.dir));
 }
 
@@ -215,7 +201,7 @@ fn a_builder_whose_grant_is_below_the_declared_level_is_warned_about() {
         "below-board",
         &[(MARKETING, "storage", "write")],
     );
-    pull(&machine, &below.dir, MARKETING);
+    pull_into(&machine, &below.dir, MARKETING);
     let report = Report::passed(&check(&machine, &below.dir));
     let warnings = report.warnings_for("own-grant-below-declared");
     assert_eq!(warnings.len(), 1, "{}", report.run.describe());
@@ -242,7 +228,7 @@ fn a_builder_whose_grant_is_below_the_declared_level_is_warned_about() {
         "no-grant-board",
         &[(MARKETING, "storage", "read")],
     );
-    pull(&machine, &project.dir, MARKETING);
+    pull_into(&machine, &project.dir, MARKETING);
     let other = Machine::new();
     other.sign_in(&s.vm, &nora().in_groups(&[NO_GRANT]));
     let report = Report::passed(&check(&other, &project.dir));
@@ -256,7 +242,7 @@ fn a_builder_whose_grant_is_below_the_declared_level_is_warned_about() {
 fn a_pulled_storage_resource_the_manifest_does_not_declare_is_a_note() {
     let (_s, machine) = ready("read");
     let project = checked_project("check-leftover");
-    pull(&machine, &project.dir, MARKETING);
+    pull_into(&machine, &project.dir, MARKETING);
     let report = Report::passed(&check(&machine, &project.dir));
     let notes = report.notes_for("pulled-not-declared");
     assert_eq!(notes.len(), 1, "{}", report.run.describe());

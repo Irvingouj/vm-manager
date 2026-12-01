@@ -6,7 +6,7 @@
 //! and a Storage Resource is never said or marked to be a database: the
 //! text of its element does not have the word `database`.
 
-use blackbox::admin_pages::{APPLICATIONS, OPERATION_LOG, RESOURCES};
+use blackbox::admin_pages::{APPLICATIONS, OPERATION_LOG, RESOURCES, element};
 use blackbox::dashboard::{Dashboard, Page, create, stand_in_options};
 use blackbox::page::Element;
 use blackbox::people::{administrator, alice};
@@ -37,18 +37,6 @@ fn world() -> Storage {
     );
     sent.expect_status(201);
     s
-}
-
-fn element<'a>(page: &'a Page, name: &str) -> Element<'a> {
-    let found = page.root().with_attr_value("data-vm-resource", name);
-    match found.as_slice() {
-        [one] => *one,
-        _ => panic!(
-            "expected one element `data-vm-resource={name:?}`, found {}\n{}",
-            found.len(),
-            page.describe()
-        ),
-    }
 }
 
 /// Fails unless the element of `name` on this page says its kind, and the

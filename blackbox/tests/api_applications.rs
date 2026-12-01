@@ -10,14 +10,11 @@ use std::thread;
 use blackbox::api::{assert_json_content_type, assert_recent_rfc3339};
 use blackbox::people::{alice, bob, carol};
 use blackbox::sharing::{assert_entry, keys};
+use blackbox::vm::vm;
 use blackbox::{DOMAIN, Response, User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
 const RESERVED: [&str; 6] = ["api", "auth", "dashboard", "git", "admin", "www"];
-
-fn vm() -> Vm {
-    Vm::start(&VmOptions::new().stand_in_sign_in())
-}
 
 /// Fails unless `application` is the record of a fresh Application `name`
 /// created by `creator`.

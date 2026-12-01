@@ -12,7 +12,9 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use blackbox::install::{DOCKER_WAIT, EXPORT_WAIT, Ran, docker, docker_ok, image, inspect_image};
+use blackbox::install::{
+    DOCKER_WAIT, EXPORT_WAIT, Ran, docker, docker_ok, image, inspect_image, uid_of,
+};
 use blackbox::program::{run_to_exit, vm_binary};
 use blackbox::sdk::repository_root;
 use blackbox::shared_database::token;
@@ -156,11 +158,6 @@ fn the_images_default_command_is_serve() {
         "expected `docker run <image>` to be `vibe serve`: to end as `vibe serve` with nothing ends\n{}",
         ran.describe(&[])
     );
-}
-
-/// The user an image's configuration names: `uid` or `uid:gid`.
-fn uid_of(user: &str) -> Option<u32> {
-    user.split(':').next().and_then(|u| u.parse().ok())
 }
 
 #[test]

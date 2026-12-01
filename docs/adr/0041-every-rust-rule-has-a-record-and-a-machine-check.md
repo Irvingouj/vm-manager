@@ -46,7 +46,7 @@ Rules 11 to 32, for completeness (each row is decided in the record it names and
 | 32 | 0040 | `structure_shapes.rs` |
 | The modules depend one way | 0026 | `structure_modules.rs` |
 | The SDK is one TypeScript program | 0031 | `sdk/check.js` (run by `npm test`), `structure_facts.rs` |
-| The rig: waits, lints, people | this record | `structure_rig.rs` |
+| The rig: waits, lints, people, helpers (a top-level function of two test files with the same body of 12 tokens or more has one home in `blackbox/src/`) | this record | `structure_rig.rs` (`HELPERS_TWICE_ALLOWED`, counted, empty) |
 
 Rule 12 (a word an outsider reads is a method, not `Display`) and rule 13 (a known library does a known job) are held in part: `structure_errors.rs` and `structure_values.rs` hold the forms a check can read (a hand `impl Error`, a set word compared as a literal, a reason written twice), and which library is the de facto one is a judgement recorded in ADR 0027 and ADR 0033 for each case.
 

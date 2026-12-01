@@ -15,15 +15,15 @@
 use std::time::{Duration, Instant};
 
 use blackbox::admin_pages::{
-    RESOURCES, api_grants, assert_not_an_administrator, grants_target, resource_target,
-    revoke_page_target, revoke_target,
+    RESOURCES, api_grants, assert_not_an_administrator, assert_plain_403, assert_same_body,
+    grants_target, resource_target, revoke_page_target, revoke_target,
 };
 use blackbox::dashboard::{Dashboard, form_body, stand_in_options};
 use blackbox::people::{administrator, alice, mallory};
 use blackbox::records::event;
 use blackbox::resources::records_waited;
 use blackbox::scenario::{ADMINISTRATORS, Scenario};
-use blackbox::{Request, Response, User};
+use blackbox::{Request, User};
 
 const NAME: &str = "devops";
 
@@ -112,22 +112,6 @@ fn refused_posts() -> Vec<(String, String)> {
         (resource_target(NAME), String::new()),
         (format!("{}/nope", resource_target(NAME)), String::new()),
     ]
-}
-
-fn assert_same_body(
-    first: &mut Option<(String, Vec<u8>)>,
-    response: &Response,
-    what: &str,
-    who: &str,
-) {
-    match first {
-        None => *first = Some((what.to_owned(), response.body().to_vec())),
-        Some((was, body)) => assert!(
-            body.as_slice() == response.body(),
-            "{who}: expected the refusal of {what} to be byte for byte that of {was}\n{}",
-            response.describe()
-        ),
-    }
 }
 
 #[test]
@@ -306,17 +290,6 @@ fn someone_not_signed_in_is_401_on_each_of_the_five_requests_and_nothing_changes
     assert_eq!(
         api_grants(&s.vm, NAME),
         [("sre".to_owned(), "write".to_owned())]
-    );
-}
-
-fn assert_plain_403(answer: &Response, context: &str) {
-    assert!(
-        answer.status == 403
-            && answer
-                .header("content-type")
-                .is_some_and(|t| t.to_ascii_lowercase().starts_with("text/plain")),
-        "{context}: expected the origin rule's `403`, `text/plain`\n{}",
-        answer.describe()
     );
 }
 

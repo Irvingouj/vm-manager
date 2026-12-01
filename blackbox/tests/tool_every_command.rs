@@ -6,7 +6,9 @@
 use blackbox::people::alice;
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::scenario::Scenario;
-use blackbox::tool::{Broken, Machine, Run, closed_address, sign_in_args};
+use blackbox::tool::{
+    Broken, Machine, Run, assert_wrong_command_line, closed_address, sign_in_args,
+};
 use blackbox::{DOMAIN, VmOptions};
 
 /// The commands that need a credential.
@@ -91,25 +93,6 @@ fn without_json_results_are_text_on_standard_output_and_errors_on_standard_error
         assert!(
             message.contains("vibe sign-in"),
             "expected the message to say to run `vibe sign-in`, got {message:?}"
-        );
-    }
-}
-
-/// Fails unless the run ended with `2`, said why on standard error, and
-/// with `--json` printed at most the error object on standard output.
-fn assert_wrong_command_line(run: &Run) {
-    run.expect_code(2);
-    assert!(
-        !run.stderr.trim().is_empty(),
-        "expected the usage on standard error, got\n{}",
-        run.describe()
-    );
-    if !run.stdout.trim().is_empty() {
-        let body = run.json();
-        assert!(
-            body["error"]["reason"].is_string(),
-            "expected nothing on standard output, or the error object, got\n{}",
-            run.describe()
         );
     }
 }

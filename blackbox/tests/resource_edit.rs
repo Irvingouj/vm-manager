@@ -9,17 +9,11 @@
 use blackbox::Response;
 use blackbox::api::assert_api_error;
 use blackbox::people::{administrator, nobody, rita};
-use blackbox::resources::{admin_resource, call, not_served, patch_resource};
+use blackbox::resources::{admin_view, call, not_served, patch_resource};
 use blackbox::scenario::{CONTACT, RESOURCE, Scenario, sql_on};
 use blackbox::sealed::DEVOPS;
 use blackbox::storage::{MARKETING, Storage};
 use serde_json::{Value, json};
-
-fn admin_view(s: &Scenario, name: &str) -> Value {
-    let answer = admin_resource(&s.admin(), name);
-    answer.expect_status(200);
-    answer.json()
-}
 
 fn changed_records(s: &Scenario, expected: usize) -> Vec<Value> {
     blackbox::resources::records_waited(&s.vm, "resource-changed", expected)

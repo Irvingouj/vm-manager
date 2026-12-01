@@ -11,18 +11,14 @@
 use std::time::Duration;
 
 use blackbox::firefox::{self, Firefox};
-use blackbox::sessions::{ADA, ada, grace};
+use blackbox::sessions::ADA;
 use blackbox::tool::{Machine, Running};
 use blackbox::tool_sign_ins::{
     BrowserCommand, OPEN_TIMEOUT, check_code_in, check_code_of, tool_address_in,
 };
 use blackbox::wait;
-use blackbox::walks::{Site, choose_at_provider, click_to_another_page, on_site};
+use blackbox::walks::{Site, choose_at_provider, click_to_another_page, on_site, site};
 use url::Url;
-
-fn site() -> Site {
-    Site::start(&[ada(), grace()])
-}
 
 /// Starts `vibe sign-in` reaching the installation over HTTPS (`--domain`,
 /// `--resolve`, `--port` of the front, `VIBE_CA_FILE` naming its

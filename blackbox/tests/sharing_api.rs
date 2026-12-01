@@ -16,38 +16,17 @@ use std::thread;
 
 use blackbox::api::assert_json_content_type;
 use blackbox::people::{administrator, alice, bob, carol, never_signed_in, oscar, x, zed};
-use blackbox::scenario::ADMINISTRATORS;
+use blackbox::scenario::vm;
 use blackbox::sharing::{
-    MAX_ENTRIES_A_REQUEST, MAX_SHARED_WITH, TRACED, add, add_remove, as_read,
+    BOARD, MAX_ENTRIES_A_REQUEST, MAX_SHARED_WITH, TRACED, add, add_remove, as_read,
     assert_application_members, assert_cannot_open, assert_entry, assert_error_email_entry,
     assert_error_entries, assert_opens, contributors_ok, create_unshared, email, entry_named,
-    everyone, expected, group, keys, remove, share_ok, user,
+    everyone, expected, group, keys, remove, share_ok, sharing_records, user, with_board,
 };
-use blackbox::{Response, User, Vm, VmOptions, assert_api_error};
+use blackbox::{Response, User, Vm, assert_api_error};
 use serde_json::{Value, json};
 
-const APP: &str = "board";
-
-fn vm() -> Vm {
-    Vm::start(
-        &VmOptions::new()
-            .stand_in_sign_in()
-            .administrators_group(ADMINISTRATORS),
-    )
-}
-
-fn with_board() -> Vm {
-    let vm = vm();
-    create_unshared(&vm, &alice().in_groups(&["staff"]), APP, TRACED);
-    vm
-}
-
-fn sharing_records(vm: &Vm) -> Vec<Value> {
-    vm.records()
-        .into_iter()
-        .filter(|r| r["event"] == "sharing-changed")
-        .collect()
-}
+const APP: &str = BOARD;
 
 /// The Application's object as `reader` reads it, which must be `200`.
 fn read(vm: &Vm, reader: &User) -> Value {

@@ -22,24 +22,16 @@
 //! idleness twice, 60 seconds apart; its own end is 4 minutes and 10
 //! seconds after its start), the 64 test about a minute and a half.
 
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use blackbox::engine_process::{
     self as engine, Engines, alive, ended_of, engine_of, note_engines, processes_started,
     running_engines, signal, started_of, wait_for_ended, wait_for_started,
 };
+use blackbox::memory_cap::locked;
 use blackbox::natives::gone_within;
 use blackbox::people::alice;
 use blackbox::{Vm, VmOptions, wait};
-
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-
-fn locked() -> MutexGuard<'static, ()> {
-    ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 fn get(vm: &Vm, application: &str, path: &str) {
     vm.request(application, path)

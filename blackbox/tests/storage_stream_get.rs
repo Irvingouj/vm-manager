@@ -36,29 +36,16 @@ use blackbox::User;
 use blackbox::admin::disable_ok;
 use blackbox::body::{BodyEnd, Framing, Head, MIB, Raw, assert_framed_truly, memory_of};
 use blackbox::people::wanda;
-use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, install};
+use blackbox::sdk::SDK_REQUEST_TIMEOUT;
 use blackbox::storage::{
-    CHUNK_BOUND, FILE_READERS, FILE_WRITERS, MARKETING, STREAM_READ, SparseCheck, Storage,
-    entries_by_request, fnv1a, place, place_sparse, post_raw, sampled,
+    CHUNK_BOUND, FILE_WRITERS, MARKETING, STREAM_READ, SparseCheck, Storage, entries_by_request,
+    fnv1a, place, place_sparse, post_raw, sampled, sdk_files,
 };
 use serde_json::{Value, json};
 
 /// 300 MiB: a file far past the heap of an Application's context (64 MB),
 /// so it can only reach a client by the host's own sending.
 const BIG: u64 = 300 * 1024 * 1024;
-
-/// The fixture project `fixtures/sdk/files`, installed on a program with
-/// `marketing` at `write`, `archive` at `read` and `devops` a database.
-fn sdk_files() -> Storage {
-    let built = built("files");
-    let s = Storage::ready_streams();
-    s.register("archive");
-    s.register_postgres("devops");
-    s.grant("archive", FILE_WRITERS, "write");
-    s.grant("archive", FILE_READERS, "read");
-    install(&s.vm, &built);
-    s
-}
 
 fn ok_json(s: &Storage, user: &User, application: &str, target: &str, body: &Value) -> Value {
     let response =

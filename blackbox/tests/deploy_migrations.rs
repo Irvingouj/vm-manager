@@ -13,10 +13,12 @@
 
 use std::fs;
 
+use blackbox::Vm;
 use blackbox::deploy::{
     BUILDERS, DataLossAtDeploy, Deployed, NOTES_WITH_TITLE_AND_COPY_SCHEMA_TS,
     NOTES_WITH_TITLE_AND_TAGS_SCHEMA_TS, NOTES_WITH_TITLE_REQUIRED_SCHEMA_TS, commit_all, deploy,
-    deploy_in_words, init_repository, project_tree, signed_in,
+    deploy_in_words, generated, hand_written, init_repository, notes_project, own, project_tree,
+    signed_in, versions_of,
 };
 use blackbox::generate::{
     Generated, NOTES_WITH_TITLE_SCHEMA_TS, amount_schema, assert_data_loss_message,
@@ -27,64 +29,14 @@ use blackbox::people::dana;
 use blackbox::project::{NOTES_SCHEMA_TS, manifest_ts, squashed};
 use blackbox::sdk::TempProject;
 use blackbox::tool::Machine;
-use blackbox::{Vm, VmOptions};
+use blackbox::vm::vm;
 use serde_json::{Value, json};
-
-fn vm() -> Vm {
-    Vm::start(&VmOptions::new().stand_in_sign_in())
-}
-
-/// The rows the second migration puts in.
-const SEED: &str = "INSERT INTO \"notes\" (\"body\", \"title\") VALUES ('first', 'kept title'), ('second', NULL);\n";
-
-/// Writes `sql` into a new empty migration of the project named `name`
-/// (`vibe generate --empty --name <name>`); returns its tag.
-fn hand_written(machine: &Machine, project: &TempProject, name: &str, sql: &str) -> String {
-    let made = Generated::made(
-        &generate(machine, &project.dir, &["--empty", "--name", name]),
-        &project.dir,
-    );
-    fs::write(project.dir.join(&made.file), sql).unwrap();
-    made.name
-}
-
-/// Changes the own schema to `schema` and runs `vibe generate` (with these
-/// arguments), which must generate a migration; its tag.
-fn generated(machine: &Machine, project: &TempProject, schema: &str, extra: &[&str]) -> Generated {
-    project.write("src/db/schema.ts", schema);
-    Generated::made(&generate(machine, &project.dir, extra), &project.dir)
-}
-
-/// The project named `name`: `notes` and its rows, in a repository of its
-/// own, committed.
-fn notes_project(machine: &Machine, label: &str, name: &str) -> TempProject {
-    let project = project_with(label, NOTES_WITH_TITLE_SCHEMA_TS);
-    project.write("manifest.ts", &manifest_ts(name, "{}"));
-    hand_written(machine, &project, "seed_notes", SEED);
-    init_repository(&project.dir);
-    commit_all(&project.dir, "notes and their rows");
-    project
-}
-
-fn own(vm: &Vm, name: &str) -> OwnDatabase {
-    OwnDatabase::find(vm.platform(), name)
-        .unwrap_or_else(|| panic!("expected an own database for {name:?}"))
-}
 
 /// The columns of `public.notes` in the own database, in order.
 fn notes_columns(db: &OwnDatabase) -> Vec<String> {
     db.column(
         "SELECT attname FROM pg_attribute WHERE attrelid = 'public.notes'::regclass \
          AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
-    )
-}
-
-/// The Application's Versions and which one serves.
-fn versions_of(vm: &Vm, name: &str) -> (usize, Value) {
-    let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
-    (
-        api.versions(name).len(),
-        api.application(name)["serving_version"].clone(),
     )
 }
 

@@ -8,17 +8,13 @@
 //! words".
 
 use blackbox::firefox::{self, Firefox};
-use blackbox::sessions::{ADA, GRACE, ada, grace};
+use blackbox::sessions::{ADA, GRACE};
 use blackbox::walks::{
-    Site, click_to_another_page, on_site, page_json, share_by_form, sign_in_to_dashboard,
+    click_to_another_page, on_site, page_json, share_by_form, sign_in_to_dashboard, site,
     unshare_by_form, wait_for_element,
 };
 
 const APP: &str = "board";
-
-fn site() -> Site {
-    Site::start(&[ada(), grace()])
-}
 
 /// The `data-vm-shared` entries of the Application's page shown, as
 /// `kind:id`.

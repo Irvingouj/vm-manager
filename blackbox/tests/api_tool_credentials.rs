@@ -9,28 +9,21 @@
 
 use std::collections::BTreeSet;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use blackbox::api::{assert_json_content_type, parse_rfc3339, version_body};
+use blackbox::clock::unix_seconds;
 use blackbox::http::keys_of;
-use blackbox::people::{administrator, alice, bob};
+use blackbox::people::{administrator, alice, bob, groups_of};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::records::event;
-use blackbox::scenario::{ADMINISTRATORS, Scenario, resource_body};
+use blackbox::scenario::{ADMINISTRATORS, Scenario, resource_body, vm};
 use blackbox::shared_database::token;
 use blackbox::tool::{bearer, platform_tables_holding, windows_in};
 use blackbox::{Response, User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
 const THIRTY_DAYS: i64 = 30 * 24 * 60 * 60;
-
-fn vm() -> Vm {
-    Vm::start(
-        &VmOptions::new()
-            .stand_in_sign_in()
-            .administrators_group(ADMINISTRATORS),
-    )
-}
 
 fn groups_set(value: &Value) -> BTreeSet<String> {
     value
@@ -45,18 +38,6 @@ fn groups_set(value: &Value) -> BTreeSet<String> {
         .collect()
 }
 
-fn set_of(user: &User) -> BTreeSet<String> {
-    user.groups.iter().cloned().collect()
-}
-
-fn now() -> i64 {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    i64::try_from(secs).unwrap()
-}
-
 /// Fails unless `value` is an RFC 3339 time `seconds` from now, give or
 /// take `slack`.
 fn assert_expires_in(value: &Value, seconds: i64, slack: i64, context: &str) {
@@ -65,7 +46,7 @@ fn assert_expires_in(value: &Value, seconds: i64, slack: i64, context: &str) {
         .unwrap_or_else(|| panic!("{context}: expected an RFC 3339 time, got {value}"));
     let at = parse_rfc3339(text)
         .unwrap_or_else(|| panic!("{context}: expected an RFC 3339 time, got {text:?}"));
-    let want = now() + seconds;
+    let want = unix_seconds() + seconds;
     assert!(
         (at - want).abs() <= slack,
         "{context}: expected a time {seconds} s from now (within {slack} s), got {text:?}"
@@ -153,7 +134,7 @@ fn a_user_signed_in_with_the_stand_in_is_given_a_tool_credential() {
         assert_eq!(body["user"], "alice");
         assert_eq!(
             groups_set(&body["groups"]),
-            set_of(&alice().in_groups(&["readers", "staff"]))
+            groups_of(&alice().in_groups(&["readers", "staff"]))
         );
         assert_eq!(body["platform_administrator"], false);
         assert_expires_in(&body["expires_at"], THIRTY_DAYS, 300, "expires_at");
@@ -181,7 +162,7 @@ fn get_me_says_who_is_signed_in() {
             "expected {{ user, groups, platform_administrator }}, got {body}"
         );
         assert_eq!(body["user"], user.id.as_str());
-        assert_eq!(groups_set(&body["groups"]), set_of(&user));
+        assert_eq!(groups_set(&body["groups"]), groups_of(&user));
         assert_eq!(body["platform_administrator"], admin);
     }
     not_signed_in(&vm);
@@ -200,7 +181,7 @@ fn a_tool_credential_signs_in_to_every_request_of_the_api() {
     assert_eq!(body["user"], "alice");
     assert_eq!(
         groups_set(&body["groups"]),
-        set_of(&alice().in_groups(&["readers", "staff"]))
+        groups_of(&alice().in_groups(&["readers", "staff"]))
     );
     assert_eq!(body["platform_administrator"], false);
     let record = s.vm.records_of(&me).request;
@@ -385,7 +366,7 @@ fn a_credential_of_one_user_never_answers_as_the_stand_in_beside_it() {
         );
         assert_eq!(
             groups_set(&body["groups"]),
-            set_of(&alice().in_groups(&["readers", "staff"])),
+            groups_of(&alice().in_groups(&["readers", "staff"])),
             "expected the Groups of the moment the credential was made, got {body}"
         );
         assert_eq!(body["platform_administrator"], false);

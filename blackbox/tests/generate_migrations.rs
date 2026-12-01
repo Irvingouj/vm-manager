@@ -21,7 +21,7 @@ use blackbox::project::{
     NOTES_AND_TAGS_SCHEMA_TS, NOTES_RENAMED_SCHEMA_TS, NOTES_SCHEMA_TS, Report, Tree, check,
     checked_project,
 };
-use blackbox::tool::{Machine, Run};
+use blackbox::tool::{Machine, assert_wrong_command_line};
 use blackbox::{Vm, VmOptions};
 use serde_json::Value;
 
@@ -185,20 +185,6 @@ fn name_gives_the_migrations_name_after_its_number() {
         &project.dir,
     );
     assert_eq!(generated.name, format!("0002_{long}"));
-}
-
-/// Fails unless the run ended with `2`, said why on standard error, and
-/// printed on standard output at most the error object.
-fn assert_wrong_command_line(run: &Run) {
-    run.expect_code(2);
-    assert!(!run.stderr.trim().is_empty(), "{}", run.describe());
-    if !run.stdout.trim().is_empty() {
-        assert!(
-            run.json()["error"]["reason"].is_string(),
-            "{}",
-            run.describe()
-        );
-    }
 }
 
 #[test]

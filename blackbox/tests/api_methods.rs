@@ -8,18 +8,8 @@
 use std::collections::BTreeSet;
 
 use blackbox::admin;
-use blackbox::api::marked_bundle;
 use blackbox::people::{administrator, alice};
-use blackbox::{Response, User, Vm, assert_api_error};
-
-/// A program with the stand-in sign-in and a Platform administrators'
-/// Group; alice owns `board`, with one Version.
-fn start() -> Vm {
-    let vm = admin::start();
-    vm.api_as(&alice())
-        .create_with_bundle("board", &marked_bundle("one"));
-    vm
-}
+use blackbox::{Response, User, assert_api_error};
 
 /// The methods an answer's `allow` header lists, in capitals.
 fn allowed(response: &Response) -> BTreeSet<String> {
@@ -38,7 +28,7 @@ fn set(methods: &[&str]) -> BTreeSet<String> {
 
 #[test]
 fn a_method_a_path_does_not_have_is_405_and_allow_lists_the_ones_it_has() {
-    let vm = start();
+    let vm = admin::start_with_board();
     // (who, method, path, the methods the path has)
     let admin_user = administrator();
     let owner = alice();
@@ -109,7 +99,7 @@ fn a_method_a_path_does_not_have_is_405_and_allow_lists_the_ones_it_has() {
 
 #[test]
 fn head_and_options_are_405_on_the_api_and_are_not_answered_as_get() {
-    let vm = start();
+    let vm = admin::start_with_board();
     for path in [
         "/v1/me",
         "/v1/applications",
@@ -173,7 +163,7 @@ fn head_and_options_are_405_on_the_api_and_are_not_answered_as_get() {
 
 #[test]
 fn head_is_refused_after_who_is_calling_as_any_other_method_is() {
-    let vm = start();
+    let vm = admin::start_with_board();
     // Not signed in: `401`, as for any method.
     for method in ["HEAD", "OPTIONS", "DELETE"] {
         let answer = vm.api_request("/v1/me").method(method).send();

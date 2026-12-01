@@ -12,14 +12,10 @@ use std::time::{Duration, Instant};
 
 use blackbox::people::rita;
 use blackbox::scenario::{
-    Expected, READERS, RESOURCE, Scenario, assert_database_error, assert_entry, assert_limit,
+    Expected, READERS, Scenario, ask, assert_database_error, assert_entry, assert_limit,
 };
 use blackbox::wait;
-use serde_json::{Value, json};
-
-fn ask(sql: &str) -> Value {
-    json!({ "resource": RESOURCE, "sql": sql })
-}
+use serde_json::json;
 
 /// Changed by "Write access, and the database role as the boundary": a
 /// statement that cannot be parsed used to be sent for Postgres to refuse

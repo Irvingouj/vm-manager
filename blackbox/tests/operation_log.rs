@@ -12,17 +12,13 @@ use std::time::{Duration, Instant};
 use blackbox::people::{administrator, carol, nina, nobody, rita};
 use blackbox::postgres::PrivatePostgres;
 use blackbox::scenario::{
-    CONTACT, Expected, READERS, RESOURCE, Scenario, assert_entry, assert_refusal, assert_rows,
+    CONTACT, Expected, READERS, RESOURCE, Scenario, ask, assert_entry, assert_refusal, assert_rows,
     lines,
 };
 use blackbox::shared_database::{find_standalone, token};
 use blackbox::wait;
 use blackbox::{Platform, User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
-
-fn ask(sql: &str) -> Value {
-    json!({ "resource": RESOURCE, "sql": sql })
-}
 
 #[test]
 fn no_value_from_a_statement_a_parameter_or_a_row_reaches_the_log() {

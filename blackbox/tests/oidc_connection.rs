@@ -22,7 +22,7 @@ use blackbox::http::keys_of;
 use blackbox::oidc::{ConfigFault, Person, Provider};
 use blackbox::people::{administrator, someone};
 use blackbox::scenario::ADMINISTRATORS;
-use blackbox::sessions::{ADA, GRACE, Installation, ada, grace, oidc_options};
+use blackbox::sessions::{ADA, GRACE, Installation, ada, grace, oidc_options, set_of};
 use blackbox::tool::{Machine, bearer, platform_tables_holding, windows_in};
 use blackbox::tool_sign_ins::Challenge;
 use blackbox::{DOMAIN, Response, User, Vm, VmOptions, assert_api_error};
@@ -63,10 +63,6 @@ fn strings(value: &Value) -> BTreeSet<String> {
         .iter()
         .map(|v| v.as_str().unwrap_or_default().to_owned())
         .collect()
-}
-
-fn set_of(items: &[&str]) -> BTreeSet<String> {
-    items.iter().map(|s| (*s).to_owned()).collect()
 }
 
 const CONNECTION_KEYS: [&str; 7] = [

@@ -66,7 +66,10 @@ use blackbox::browser::{Browser, describe_steps};
 use blackbox::connection::SecretKey;
 use blackbox::deploy::{Deployed, commit_all, deploy_with_env, init_repository};
 use blackbox::http::Response;
-use blackbox::install::{COMPOSE, DOCKER_WAIT, FrontDoor, Install, Installed};
+use blackbox::install::{
+    COMPOSE, DOCKER_WAIT, FrontDoor, Install, Installed, assert_option, command_line, command_of,
+    configured,
+};
 use blackbox::oidc::Person;
 use blackbox::project::pulled_by_hand;
 use blackbox::shared_database::token;
@@ -285,28 +288,6 @@ fn administrator_signed_in(at: &mut Installed) -> (Machine, String) {
     (machine, credential)
 }
 
-/// The words of the container's command line as it was started.
-fn command_line(inspected: &Value) -> Vec<String> {
-    let mut words = vec![inspected["Path"].as_str().unwrap_or_default().to_owned()];
-    words.extend(
-        inspected["Args"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(|w| w.as_str().unwrap_or_default().to_owned()),
-    );
-    words
-}
-
-/// Fails unless `words` holds `option` followed by `value`.
-fn assert_option(words: &[String], option: &str, value: &str) {
-    assert!(
-        words.windows(2).any(|w| w[0] == option && w[1] == value),
-        "expected `{option} {value}` in vibe's command line {words:?}"
-    );
-}
-
 /// What `docker inspect` says of the running `vibe` container (CONTRACT.md,
 /// "Storage: Installing"): the line of "What the install tests show"
 /// becomes *no mount but `/etc/vibe/ca` read-only and
@@ -469,41 +450,6 @@ fn get_through(at: &Installed, browser: &mut Browser, key: &str) -> Value {
         ));
     }
     response.json()
-}
-
-/// `docker compose config --format json` with the `.env` as set; fails
-/// unless it ends with `0`.
-fn configured(install: &Install) -> Value {
-    install.write_env();
-    let ran = install.compose(&["config", "--format", "json"], DOCKER_WAIT);
-    assert!(
-        ran.ok(),
-        "expected `docker compose config` to take the files with the values set\n{}",
-        ran.describe(&install.secrets())
-    );
-    serde_json::from_str(&ran.stdout).unwrap_or_else(|e| {
-        panic!(
-            "expected JSON from `docker compose config --format json` ({e})\n{}",
-            ran.describe(&install.secrets())
-        )
-    })
-}
-
-/// The service's command as one list of words.
-fn command_of(config: &Value, service: &str) -> Vec<String> {
-    let words = |value: &Value| -> Vec<String> {
-        value
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|w| w.as_str().unwrap_or_default().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let mut all = words(&config["services"][service]["entrypoint"]);
-    all.extend(words(&config["services"][service]["command"]));
-    all
 }
 
 /// The volume of the service mounted at `target`: its whole object.

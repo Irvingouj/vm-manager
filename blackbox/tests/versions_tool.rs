@@ -7,7 +7,7 @@
 
 use std::fs;
 
-use blackbox::api::{assert_served_by, marked_bundle};
+use blackbox::api::{assert_served_by, marked_bundle, state};
 use blackbox::http::keys_of;
 use blackbox::logs::{commit_of, from_to, go_back, version_body_with_commit};
 use blackbox::own_database::{Own, first_tables, helpers, more_tables};
@@ -41,12 +41,6 @@ fn machine_as(vm: &Vm, user: &User) -> Machine {
     let machine = Machine::new();
     machine.sign_in(vm, user);
     machine
-}
-
-/// The Application's record and its Versions.
-fn state(vm: &Vm, name: &str) -> (Value, Vec<Value>) {
-    let api = vm.api_as(&installer());
-    (api.application(name), api.versions(name))
 }
 
 #[test]

@@ -24,32 +24,27 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox::lost_answer::answer_of;
 use blackbox::lost_answer::behind_a_proxy;
 use blackbox::lost_answer::lose_dropped;
-use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, host_call_refused, quickly};
-use blackbox::lost_answer::{assert_lost, insert_note};
+use blackbox::lost_answer::{
+    CREW, HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, asked_again, call, call_request, crew,
+    give_up_held, host_call_refused, lose_held, marker, quickly, who,
+};
+use blackbox::lost_answer::{answer_of, insert_note};
 use blackbox::people::{administrator, kept, meanwhile_new, member_api, other_administrator};
 use blackbox::postgres::Platform;
 use blackbox::resources::{
     admin_resource, body, connection, encode_segment, grants_of_group, member_names, reader_direct,
     records_waited, revoke, writer_direct,
 };
-use blackbox::scenario::{
-    CONTACT, Scenario, assert_executed, assert_refusal, assert_rows, op, sql_on,
-};
+use blackbox::scenario::{CONTACT, Scenario, assert_executed, assert_refusal, assert_rows, op};
 use blackbox::shared_database::{Login, token};
 use blackbox::wait;
-use blackbox::{Request, Response, User, Vm, VmOptions, assert_api_error};
+use blackbox::{Request, User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
 const RESOURCE: &str = "devops";
-const CREW: &str = "crew";
 const OTHERS: &str = "others";
-
-fn crew(id: &str) -> User {
-    User::new(id).in_groups(&[CREW])
-}
 
 /// `devops` over a read and a write login of their own, these Grants given
 /// in this order (so that the last one is the Grant written last), and
@@ -78,58 +73,6 @@ impl Setting {
     fn vm(&self) -> &Vm {
         &self.s.vm
     }
-}
-
-fn marker(what: &str) -> String {
-    format!("{what}-{}", token())
-}
-
-fn who() -> Value {
-    sql_on(RESOURCE, "select current_user as who")
-}
-
-fn call_request(vm: &Vm, user: &User, call: &Value) -> Request {
-    vm.request("board", "/")
-        .as_user(user)
-        .method("POST")
-        .json(&json!({ "calls": [call] }))
-        .timeout(LOST_WRITE_TIMEOUT)
-}
-
-fn call(vm: &Vm, user: &User, call: &Value, context: &str) -> Value {
-    let response = call_request(vm, user, call).send();
-    answer_of(vm, &response, context)
-}
-
-fn lose_held(postgres: &HeldPostgres, request: Request, what: &str) {
-    postgres.hold();
-    let waiting = postgres.waiting() + 1;
-    thread::scope(|scope| {
-        let sending = scope.spawn(move || request.try_send());
-        postgres.wait_for_waiting(waiting, what);
-        assert_lost(sending.join().unwrap(), what);
-    });
-    postgres.assert_waiting(waiting, what);
-}
-
-fn given_up(request: Request, wait: Duration, what: &str) {
-    let answer = request.timeout(wait).try_send();
-    assert!(
-        answer.is_err(),
-        "the harness's own check, {what}: expected no answer within {wait:?} (the write is held), got {:?}",
-        answer.map(|a| a.status)
-    );
-}
-
-fn give_up_held(postgres: &HeldPostgres, request: Request, what: &str) {
-    postgres.hold();
-    let waiting = postgres.waiting() + 1;
-    thread::scope(|scope| {
-        let sending = scope.spawn(move || given_up(request, Duration::from_secs(4), what));
-        postgres.wait_for_waiting(waiting, what);
-        sending.join().unwrap();
-    });
-    postgres.assert_waiting(waiting, what);
 }
 
 fn lost_revoke(vm: &Vm, group: &str) -> Request {
@@ -178,30 +121,9 @@ fn settled(vm: &Vm, group: &str, call_of: &Value, what: &str) -> Value {
         Duration::from_millis(300),
         || {
             let user = User::new(&format!("settled-{}", token())).in_groups(&[group]);
-            call(vm, &user, call_of, what)
+            call(vm, &user, "board", call_of, what)
         },
         |answer| answer["refused"]["refusal"]["reason"] != "grants-unknown",
-    )
-}
-
-/// Sends the request `make` builds until it is answered something but `503`
-/// (allowed for a short while: the program is finding the Resource out),
-/// within 5 s. A `409` at any point fails.
-fn asked_again(make: &dyn Fn() -> Request, what: &str) -> Response {
-    wait::poll_until(
-        Duration::from_secs(5),
-        Duration::from_millis(250),
-        || {
-            let answer = make().send();
-            assert_ne!(
-                answer.status,
-                409,
-                "{what}: expected never `409` because of the program's own earlier write, got\n{}",
-                answer.describe()
-            );
-            answer
-        },
-        |answer| answer.status != 503,
     )
 }
 
@@ -251,6 +173,7 @@ fn a_revoke_held_and_landing(label: &str, grants: &[(&str, &str)]) {
     let answer = call(
         vm,
         &crew("crew-before"),
+        "board",
         &op("execute", &insert_note(RESOURCE, &first)),
         "before the revoke",
     );
@@ -267,7 +190,12 @@ fn a_revoke_held_and_landing(label: &str, grants: &[(&str, &str)]) {
     assert_not_shown_meanwhile(vm, CREW, "while the revoke's commit is held");
     let write = marker("meanwhile");
     let user = crew("meanwhile-execute");
-    let request = call_request(vm, &user, &op("execute", &insert_note(RESOURCE, &write)));
+    let request = call_request(
+        vm,
+        &user,
+        "board",
+        &op("execute", &insert_note(RESOURCE, &write)),
+    );
     let (decided, answer) = thread::scope(|scope| {
         let sending = scope.spawn(move || request.try_send());
         let decided = host_call_refused(vm, "meanwhile-execute", "grants-unknown");
@@ -315,6 +243,7 @@ fn a_revoke_held_and_landing(label: &str, grants: &[(&str, &str)]) {
     let kept = call(
         vm,
         &kept().in_groups(&[OTHERS]),
+        "board",
         &op("query", &who()),
         "another Group's Grant",
     );
@@ -423,7 +352,12 @@ fn a_setting_that_lands_after_its_503_leaves_one_unsettled_record_and_the_asker_
     assert_not_shown_meanwhile(vm, new_group, "while the setting's commit is held");
     let user = meanwhile_new().in_groups(&[new_group]);
     let write = marker("meanwhile");
-    let request = call_request(vm, &user, &op("execute", &insert_note(RESOURCE, &write)));
+    let request = call_request(
+        vm,
+        &user,
+        "board",
+        &op("execute", &insert_note(RESOURCE, &write)),
+    );
     let (decided, answer) = thread::scope(|scope| {
         let sending = scope.spawn(move || request.try_send());
         let decided = host_call_refused(vm, "meanwhile-new", "grants-unknown");

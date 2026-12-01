@@ -16,9 +16,12 @@ use blackbox::body::{
 use blackbox::outbound::listed;
 use blackbox::outbound::{
     APP, OPEN_LOOPBACK, Origin, Outbound, Reply, Setup, allow_on, assert_resolved,
-    host_call_records, pattern_sha256,
+    host_call_records, pattern_sha256, spec_path,
 };
 use blackbox::people::{bob, wanda};
+use blackbox::refused_stream::{
+    After, Refusal, check_after, expect_eq, expect_words, expected_after,
+};
 use blackbox::storage::{FILE_WRITERS, MARKETING, Place, Storage};
 use serde_json::{Value, json};
 
@@ -554,13 +557,6 @@ fn what_a_call_answers_does_not_depend_on_a_body_that_cannot_be_sent() {
 
 const REQUEST_BYTES: usize = 5000;
 
-fn spec_path(path: &str, spec: &Value) -> String {
-    format!(
-        "{path}?spec={}",
-        blackbox::outbound::segment(&spec.to_string())
-    )
-}
-
 #[test]
 fn a_marker_of_two_keys_given_to_a_call_is_refused_alike_whether_its_stream_was_begun_or_not() {
     let w = with_storage();
@@ -774,101 +770,18 @@ fn a_body_sent_by_its_stream_and_named_again_by_its_number_by_hand_is_not_sent_a
 //
 // Pins what the program does today, which the split of the runner must keep
 // (see the same section of storage_stream_put.rs). Worst case: a file of
-// 100 KiB, 24 requests of one or two calls.
-
-const HEAD_OF_ALL: &str = "000102030405060708090a0b0c0d0e0f";
-const HEAD_AFTER_FIRST_CHUNK: &str = "191a1b1c1d1e1f202122232425262728";
-
-/// What the code reads afterwards from the stream a refused call was given
-/// (main's behaviour): (bytes, first 16 as hex, words in the error, locked).
-/// A body the host feeds is as it was; a stream the code made is locked when
-/// the refusal came from `locks` (the Resource, the host), else empty.
-fn expected_after(
-    source: &str,
-    state: &str,
-    locks: bool,
-) -> (usize, &'static str, Option<&'static str>, bool) {
-    match (source, state) {
-        ("request", "unread") => (5000, HEAD_OF_ALL, None, false),
-        ("request", _) => (0, "", None, false),
-        ("file", "unread") => (102_400, HEAD_OF_ALL, None, false),
-        ("file", _) => (36_864, HEAD_AFTER_FIRST_CHUNK, None, false),
-        (_, _) if locks => (0, "", Some("ReadableStream is locked to a reader"), true),
-        _ => (0, "", None, false),
-    }
-}
-
-/// Pushes a problem naming the case unless the two are equal.
-fn expect_eq(case: &str, what: &str, expected: &Value, got: &Value, problems: &mut Vec<String>) {
-    if expected != got {
-        problems.push(format!("{case}: {what}: expected {expected}, got {got}"));
-    }
-}
-
-/// Pushes a problem unless the text of `got` holds `words`.
-fn expect_words(case: &str, what: &str, words: &str, got: &Value, problems: &mut Vec<String>) {
-    if !got.as_str().is_some_and(|text| text.contains(words)) {
-        problems.push(format!(
-            "{case}: {what}: expected words {words:?}, got {got}"
-        ));
-    }
-}
-
-/// Checks what the code read after the refusal.
-fn check_after(
-    case: &str,
-    report: &Value,
-    expected: (usize, &str, Option<&str>, bool),
-    problems: &mut Vec<String>,
-) {
-    let after = &report["afterwards"];
-    expect_eq(
-        case,
-        "bytes read",
-        &json!(expected.0),
-        &after["bytes"],
-        problems,
-    );
-    expect_eq(
-        case,
-        "first 16 bytes",
-        &json!(expected.1),
-        &after["firstBytes"],
-        problems,
-    );
-    match expected.2 {
-        None => expect_eq(case, "error", &Value::Null, &after["error"], problems),
-        Some(words) => expect_words(case, "error", words, &after["error"], problems),
-    }
-    expect_eq(
-        case,
-        "locked",
-        &json!(expected.3),
-        &after["locked"],
-        problems,
-    );
-    expect_eq(
-        case,
-        "locked before",
-        &json!(expected.3),
-        &after["lockedBefore"],
-        problems,
-    );
-}
-
-fn pattern_of(len: usize) -> Vec<u8> {
-    (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect()
-}
+// 100 KiB, 24 requests of one or two calls. What the code reads afterwards
+// is `blackbox::refused_stream`'s.
 
 #[test]
 fn a_refused_call_leaves_the_body_it_was_given_as_it_was() {
     let w = with_storage();
-    let file = pattern_of(100 * 1024);
+    let file = pattern_block(100 * 1024);
     std::fs::write(w.s.dir(MARKETING).join("a"), &file).unwrap();
     w.origin.always(Reply::ok(b"received"));
     let unlisted = Origin::start(w._setup.cert().wire());
     unlisted.always(Reply::ok(b"unlisted"));
-    let request_bytes = pattern_of(REQUEST_BYTES);
+    let request_bytes = pattern_block(REQUEST_BYTES);
     let mut problems = Vec::new();
     for source in ["request", "file", "own"] {
         for state in ["unread", "begun"] {
@@ -913,7 +826,15 @@ fn a_refused_call_leaves_the_body_it_was_given_as_it_was() {
                         check_after(
                             &case,
                             &report,
-                            expected_after(source, state, locks),
+                            expected_after(
+                                source,
+                                state,
+                                if locks {
+                                    Refusal::Locks
+                                } else {
+                                    Refusal::Leaves
+                                },
+                            ),
                             &mut problems,
                         );
                     } else {
@@ -1052,7 +973,7 @@ fn a_large_stream_of_the_codes_own_given_to_a_call_refused_for_its_host_is_locke
         check_after(
             &case,
             &report,
-            expected_after("own", state, true),
+            expected_after("own", state, Refusal::Locks),
             &mut problems,
         );
         match (
@@ -1122,7 +1043,7 @@ fn a_large_stream_of_the_codes_own_given_to_a_call_that_is_not_https_is_cancelle
         );
         // The refusal cancels the stream: a read of it ends at once with no
         // bytes and no error, and it is not locked.
-        check_after(&case, &report, (0, "", None, false), &mut problems);
+        check_after(&case, &report, After::NOTHING, &mut problems);
         // How often the source was pulled before the refusal is the
         // platform's (and the stream's own); after it, nothing more is taken.
         match (
@@ -1163,7 +1084,7 @@ fn a_large_stream_of_the_codes_own_given_to_a_call_that_is_not_https_is_cancelle
 fn a_body_given_to_a_call_and_read_at_once_is_sent_whole_or_rejected_and_the_read_gets_nothing() {
     const BIG: usize = 300 * 1024;
     let w = with_storage();
-    let body = pattern_of(BIG);
+    let body = pattern_block(BIG);
     std::fs::write(w.s.dir(MARKETING).join("a"), &body).unwrap();
     w.origin.always(Reply::ok(b"received"));
     let mut problems = Vec::new();
@@ -1289,7 +1210,7 @@ fn a_body_given_to_a_call_and_read_at_once_is_sent_whole_or_rejected_and_the_rea
     // before the shortfall is found, so the upstream may hold a cut request.
     // The line printed for each run (to standard error, in passing runs too)
     // lets the driving session see with `--nocapture` whether main writes one.
-    let big = pattern_of(2 * 1024 * 1024);
+    let big = pattern_block(2 * 1024 * 1024);
     std::fs::write(w.s.dir(MARKETING).join("a"), &big).unwrap();
     for run in 0..5 {
         let case = format!("call file-2mib/begun/run {run}");

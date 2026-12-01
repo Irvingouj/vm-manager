@@ -71,6 +71,30 @@ pub fn sql_on(resource: &str, sql: &str) -> Value {
     json!({ "resource": resource, "sql": sql })
 }
 
+/// A statement that runs `set_config(name, value, false)` inside
+/// `ts_stat`: SQL text a statement check does not see, out of a parser's
+/// sight (docs/research/what-postgres-sees.md).
+pub fn hidden_set(name: &str, value: &str) -> String {
+    format!(
+        "select * from ts_stat($vm$select to_tsvector('simple', 'set ' || set_config('{name}', '{value}', false))$vm$) limit 1"
+    )
+}
+
+/// `{ resource, sql }` on [`RESOURCE`]: what a test asks of it.
+pub fn ask(sql: &str) -> Value {
+    sql_on(RESOURCE, sql)
+}
+
+/// The program with the stand-in sign-in on and [`ADMINISTRATORS`] as its
+/// administrators' Group, with no fixture Application and no Resource.
+pub fn vm() -> Vm {
+    Vm::start(
+        &VmOptions::new()
+            .stand_in_sign_in()
+            .administrators_group(ADMINISTRATORS),
+    )
+}
+
 /// A call of `execute` on [`RESOURCE`] with this statement.
 pub fn execute_sql(sql: &str) -> Value {
     op("execute", &sql_on(RESOURCE, sql))

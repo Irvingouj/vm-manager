@@ -14,41 +14,25 @@ use std::time::Duration;
 use blackbox::deploy::{BUILDERS, deploy_in_words, deploy_ok, deploy_project, signed_in};
 use blackbox::people::{administrator, alice, bob, dana};
 use blackbox::project::{help_commands, new_project, paragraphs, squashed, vm_commands_in};
-use blackbox::scenario::ADMINISTRATORS;
+use blackbox::scenario::vm;
 use blackbox::sessions::{ADA, GRACE, Installation, ada, grace};
 use blackbox::sharing::{
-    MAX_ENTRIES_A_REQUEST, MAX_SHARED_WITH, TRACED, add, assert_change_printed, assert_opens,
-    contributors_ok, create_unshared, entry_named, expected, group, keys, share_ok, tool_json,
-    user,
+    BOARD, MAX_ENTRIES_A_REQUEST, MAX_SHARED_WITH, TRACED, add, assert_change_printed,
+    assert_opens, contributors_ok, create_unshared, entry_named, expected, group, keys, share_ok,
+    tool_json, user,
 };
-use blackbox::tool::{Machine, Run, bearer};
-use blackbox::{User, Vm, VmOptions, fixture_bundle, wait};
+use blackbox::tool::{Machine, Run, bearer, signed_in_as};
+use blackbox::{User, Vm, fixture_bundle, wait};
 use serde_json::{Value, json};
 
-const APP: &str = "board";
+const APP: &str = BOARD;
 
-fn vm() -> Vm {
-    Vm::start(
-        &VmOptions::new()
-            .stand_in_sign_in()
-            .administrators_group(ADMINISTRATORS),
-    )
-}
-
-/// The program with `board` made by alice and shared with nobody, and a
-/// machine signed in as alice.
+/// The program of [`blackbox::sharing::with_board`] and a machine signed in
+/// as alice.
 fn with_board() -> (Vm, Machine) {
-    let vm = vm();
-    create_unshared(&vm, &alice().in_groups(&["staff"]), APP, TRACED);
-    let machine = Machine::new();
-    machine.sign_in(&vm, &alice().in_groups(&["staff"]));
+    let vm = blackbox::sharing::with_board();
+    let machine = signed_in_as(&vm, &alice().in_groups(&["staff"]));
     (vm, machine)
-}
-
-fn signed_in_as(vm: &Vm, user: &User) -> Machine {
-    let machine = Machine::new();
-    machine.sign_in(vm, user);
-    machine
 }
 
 #[test]

@@ -38,27 +38,16 @@ use blackbox::User;
 use blackbox::body::hex;
 use blackbox::body::{BodyEnd, CHUNK, Framing, MIB, Raw, memory_of, pattern_block};
 use blackbox::http::Response;
+use blackbox::outbound::spec_path;
 use blackbox::people::wanda;
-use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, install};
+use blackbox::refused_stream::{Refusal, check_after, expect_eq, expect_words, expected_after};
+use blackbox::sdk::SDK_REQUEST_TIMEOUT;
 use blackbox::storage::{
-    FILE_READERS, FILE_WRITERS, MARKETING, STREAM_PUT, Storage, assert_host_calls, binary_with,
-    entries_by_request, fnv1a, sampled, staging_sizes, tree,
+    FILE_WRITERS, MARKETING, STREAM_PUT, Storage, assert_host_calls, binary_with,
+    entries_by_request, fnv1a, put_request_body_path, sampled, sdk_files, staging_sizes, tree,
 };
 use blackbox::wait::eventually;
 use serde_json::{Value, json};
-
-/// The fixture project `fixtures/sdk/files`, installed on a program with
-/// `marketing` at `write`, `archive` at `read` and `devops` a database.
-fn sdk_files() -> Storage {
-    let built = built("files");
-    let s = Storage::ready_streams();
-    s.register("archive");
-    s.register_postgres("devops");
-    s.grant("archive", FILE_WRITERS, "write");
-    s.grant("archive", FILE_READERS, "read");
-    install(&s.vm, &built);
-    s
-}
 
 fn ok_json(
     s: &Storage,
@@ -82,14 +71,6 @@ fn ok_json(
     }
     let json = response.json();
     (response, json)
-}
-
-/// The path of a put of the request's own body for `key`.
-fn put_request_body_path(key: &str) -> String {
-    format!(
-        "/put-request-body?resource={MARKETING}&key={}",
-        url::form_urlencoded::byte_serialize(key.as_bytes()).collect::<String>()
-    )
 }
 
 /// A raw request putting its own body at `key`, `size` bytes stated, none
@@ -1165,13 +1146,6 @@ fn which_fault_a_put_reports_does_not_depend_on_its_body_being_unusable() {
 
 const REQUEST_BYTES: usize = 5000;
 
-fn query_path(path: &str, spec: &Value) -> String {
-    format!(
-        "{path}?spec={}",
-        blackbox::outbound::segment(&spec.to_string())
-    )
-}
-
 /// The projection of the program's `host-call` records of a request that
 /// two runs must have alike.
 fn host_calls_of(s: &Storage, response: &Response) -> Value {
@@ -1226,7 +1200,7 @@ fn a_marker_with_pumped_length_or_an_extra_key_is_refused_alike_and_one_of_its_n
                 "read": state == "begun", "ref": state == "nothing",
             });
             let response =
-                s.vm.request(STREAM_PUT, &query_path("/hand-two-keys", &spec))
+                s.vm.request(STREAM_PUT, &spec_path("/hand-two-keys", &spec))
                     .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                     .method("POST")
                     .body(&request_bytes)
@@ -1360,7 +1334,7 @@ fn a_body_put_by_its_stream_and_named_again_by_its_number_by_hand_writes_nothing
             "keyA": key_a, "keyB": key_b, "keyC": key_c,
         });
         let response =
-            s.vm.request(STREAM_PUT, &query_path("/given-twice", &spec))
+            s.vm.request(STREAM_PUT, &spec_path("/given-twice", &spec))
                 .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                 .method("POST")
                 .body(&request_bytes)
@@ -1432,97 +1406,14 @@ fn a_body_put_by_its_stream_and_named_again_by_its_number_by_hand_writes_nothing
 // a refused put, and the code reads what was left of it; a stream the code
 // made is empty or locked, by the refusal; giving a stream to a second put
 // after the refusal throws or is `malformed`, and nothing is written. Worst
-// case: a file of 100 KiB, 24 requests of one or two puts.
-
-const HEAD_OF_ALL: &str = "000102030405060708090a0b0c0d0e0f";
-const HEAD_AFTER_FIRST_CHUNK: &str = "191a1b1c1d1e1f202122232425262728";
-
-/// What the code reads afterwards from the stream a refused call was given
-/// (main's behaviour): (bytes, first 16 as hex, words in the error, locked).
-/// A body the host feeds is as it was; a stream the code made is locked when
-/// the refusal came from `locks` (the Resource, the host), else empty.
-fn expected_after(
-    source: &str,
-    state: &str,
-    locks: bool,
-) -> (usize, &'static str, Option<&'static str>, bool) {
-    match (source, state) {
-        ("request", "unread") => (5000, HEAD_OF_ALL, None, false),
-        ("request", _) => (0, "", None, false),
-        ("file", "unread") => (102_400, HEAD_OF_ALL, None, false),
-        ("file", _) => (36_864, HEAD_AFTER_FIRST_CHUNK, None, false),
-        (_, _) if locks => (0, "", Some("ReadableStream is locked to a reader"), true),
-        _ => (0, "", None, false),
-    }
-}
-
-/// Pushes a problem naming the case unless the two are equal.
-fn expect_eq(case: &str, what: &str, expected: &Value, got: &Value, problems: &mut Vec<String>) {
-    if expected != got {
-        problems.push(format!("{case}: {what}: expected {expected}, got {got}"));
-    }
-}
-
-/// Pushes a problem unless the text of `got` holds `words`.
-fn expect_words(case: &str, what: &str, words: &str, got: &Value, problems: &mut Vec<String>) {
-    if !got.as_str().is_some_and(|text| text.contains(words)) {
-        problems.push(format!(
-            "{case}: {what}: expected words {words:?}, got {got}"
-        ));
-    }
-}
-
-/// Checks what the code read after the refusal.
-fn check_after(
-    case: &str,
-    report: &Value,
-    expected: (usize, &str, Option<&str>, bool),
-    problems: &mut Vec<String>,
-) {
-    let after = &report["afterwards"];
-    expect_eq(
-        case,
-        "bytes read",
-        &json!(expected.0),
-        &after["bytes"],
-        problems,
-    );
-    expect_eq(
-        case,
-        "first 16 bytes",
-        &json!(expected.1),
-        &after["firstBytes"],
-        problems,
-    );
-    match expected.2 {
-        None => expect_eq(case, "error", &Value::Null, &after["error"], problems),
-        Some(words) => expect_words(case, "error", words, &after["error"], problems),
-    }
-    expect_eq(
-        case,
-        "locked",
-        &json!(expected.3),
-        &after["locked"],
-        problems,
-    );
-    expect_eq(
-        case,
-        "locked before",
-        &json!(expected.3),
-        &after["lockedBefore"],
-        problems,
-    );
-}
-
-fn pattern_of(len: usize) -> Vec<u8> {
-    (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect()
-}
+// case: a file of 100 KiB, 24 requests of one or two puts. What the code
+// reads afterwards is `blackbox::refused_stream`'s.
 
 #[test]
 fn a_refused_put_leaves_the_body_it_was_given_as_it_was() {
     let s = Storage::ready_streams();
-    blackbox::storage::place(&s.dir(MARKETING).join("a"), &pattern_of(SMALL));
-    let request_bytes = pattern_of(REQUEST_BYTES);
+    blackbox::storage::place(&s.dir(MARKETING).join("a"), &pattern_block(SMALL));
+    let request_bytes = pattern_block(REQUEST_BYTES);
     let mut problems = Vec::new();
     for source in ["request", "file", "own"] {
         for state in ["unread", "begun"] {
@@ -1535,7 +1426,7 @@ fn a_refused_put_leaves_the_body_it_was_given_as_it_was() {
                         "resource": MARKETING, "second": second,
                     });
                     let response =
-                        s.vm.request(STREAM_PUT, &query_path("/refused-then", &spec))
+                        s.vm.request(STREAM_PUT, &spec_path("/refused-then", &spec))
                             .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                             .method("POST")
                             .body(&request_bytes)
@@ -1579,7 +1470,15 @@ fn a_refused_put_leaves_the_body_it_was_given_as_it_was() {
                         check_after(
                             &case,
                             &report,
-                            expected_after(source, state, locks),
+                            expected_after(
+                                source,
+                                state,
+                                if locks {
+                                    Refusal::Locks
+                                } else {
+                                    Refusal::Leaves
+                                },
+                            ),
                             &mut problems,
                         );
                         continue;
@@ -1653,8 +1552,8 @@ fn a_refused_put_leaves_the_body_it_was_given_as_it_was() {
 fn a_body_given_to_a_put_and_read_at_once_is_written_whole_and_the_read_gets_nothing() {
     const BIG: usize = 300 * 1024;
     let s = Storage::ready_streams();
-    blackbox::storage::place(&s.dir(MARKETING).join("a"), &pattern_of(BIG));
-    let body = pattern_of(BIG);
+    blackbox::storage::place(&s.dir(MARKETING).join("a"), &pattern_block(BIG));
+    let body = pattern_block(BIG);
     let mut problems = Vec::new();
     for source in ["request", "file"] {
         for state in ["unread", "begun"] {
@@ -1665,7 +1564,7 @@ fn a_body_given_to_a_put_and_read_at_once_is_written_whole_and_the_read_gets_not
                     "source": source, "state": state, "resource": MARKETING, "key": key,
                 });
                 let response =
-                    s.vm.request(STREAM_PUT, &query_path("/give-and-read", &spec))
+                    s.vm.request(STREAM_PUT, &spec_path("/give-and-read", &spec))
                         .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                         .method("POST")
                         .body(&body)

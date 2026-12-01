@@ -12,12 +12,8 @@ use std::time::{Duration, Instant};
 use blackbox::api::assert_recent_rfc3339;
 use blackbox::browser::{Browser, set_cookies};
 use blackbox::oidc::Person;
-use blackbox::sessions::{ADA, Installation, SESSION_COOKIE, ada, grace};
+use blackbox::sessions::{ADA, Installation, SESSION_COOKIE, ada, grace, two_applications};
 use serde_json::{Value, json};
-
-fn two_applications() -> Installation {
-    Installation::start(&[("honest", "honest.js"), ("ledger", "honest.js")])
-}
 
 /// A `POST` of the sign-out with this `Origin`, made up by the test (a
 /// form of another page); a person's sign-out is [`Installation::sign_out`].

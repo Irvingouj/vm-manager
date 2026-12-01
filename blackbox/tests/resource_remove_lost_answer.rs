@@ -27,18 +27,20 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox::lost_answer::answer_of;
 use blackbox::lost_answer::behind_a_proxy;
 use blackbox::lost_answer::lose_dropped;
-use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, host_call_refused, quickly};
-use blackbox::lost_answer::{assert_lost, insert_note};
+use blackbox::lost_answer::{
+    CREW, HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, asked_again, call, call_request, crew,
+    give_up_held, host_call_refused, lose_held, marker, quickly, who,
+};
+use blackbox::lost_answer::{answer_of, given_up, insert_note};
 use blackbox::people::{administrator, member_api};
 use blackbox::postgres::Platform;
 use blackbox::resources::{
     admin_resource, body, connection, connections_of, location_body, reader_direct, records_waited,
     sent_by_login, writer_direct,
 };
-use blackbox::scenario::{Scenario, assert_executed, assert_refusal, assert_rows, op, sql_on};
+use blackbox::scenario::{Scenario, assert_executed, assert_refusal, assert_rows, op};
 use blackbox::server_log::log_everything;
 use blackbox::shared_database::{Login, token};
 use blackbox::sql::Sql;
@@ -47,49 +49,9 @@ use blackbox::{Request, Response, User, Vm, VmOptions, assert_api_error, wait};
 use serde_json::{Value, json};
 
 const RESOURCE: &str = "devops";
-const CREW: &str = "crew";
-
-fn crew(id: &str) -> User {
-    User::new(id).in_groups(&[CREW])
-}
 
 fn filer(id: &str) -> User {
     User::new(id).in_groups(&[FILE_WRITERS])
-}
-
-fn marker(what: &str) -> String {
-    format!("{what}-{}", token())
-}
-
-fn who() -> Value {
-    sql_on(RESOURCE, "select current_user as who")
-}
-
-fn call_request(vm: &Vm, application: &str, user: &User, call: &Value) -> Request {
-    vm.request(application, "/")
-        .as_user(user)
-        .method("POST")
-        .json(&json!({ "calls": [call] }))
-        .timeout(LOST_WRITE_TIMEOUT)
-}
-
-/// One call to `application` as `user`, which must be answered `200`.
-fn call(vm: &Vm, application: &str, user: &User, call: &Value, context: &str) -> Value {
-    let response = call_request(vm, application, user, call).send();
-    answer_of(vm, &response, context)
-}
-
-/// Holds commits and sends `request`: answered `503` `unavailable` with its
-/// commit waiting.
-fn lose_held(postgres: &HeldPostgres, request: Request, what: &str) {
-    postgres.hold();
-    let waiting = postgres.waiting() + 1;
-    thread::scope(|scope| {
-        let sending = scope.spawn(move || request.try_send());
-        postgres.wait_for_waiting(waiting, what);
-        assert_lost(sending.join().unwrap(), what);
-    });
-    postgres.assert_waiting(waiting, what);
 }
 
 /// `GET` of what shows the Resource: each `503` `unavailable`, at once.
@@ -116,30 +78,9 @@ fn settled(vm: &Vm, application: &str, group: &str, call_of: &Value, what: &str)
         Duration::from_millis(300),
         || {
             let user = User::new(&format!("settled-{}", token())).in_groups(&[group]);
-            call(vm, application, &user, call_of, what)
+            call(vm, &user, application, call_of, what)
         },
         |answer| answer["refused"]["refusal"]["reason"] != "grants-unknown",
-    )
-}
-
-/// Sends the request `make` builds until it is answered something but `503`
-/// (allowed for a short while: the program is finding the Resource out),
-/// within 5 s. A `409` at any point fails.
-fn asked_again(make: &dyn Fn() -> Request, what: &str) -> Response {
-    wait::poll_until(
-        Duration::from_secs(5),
-        Duration::from_millis(250),
-        || {
-            let answer = make().send();
-            assert_ne!(
-                answer.status,
-                409,
-                "{what}: expected never `409` because of the program's own earlier write, got\n{}",
-                answer.describe()
-            );
-            answer
-        },
-        |answer| answer.status != 503,
     )
 }
 
@@ -202,8 +143,8 @@ fn a_removal_whose_answer_is_lost_never_serves_on_a_guess_and_lands_as_not_regis
     let first = marker("before");
     let answer = call(
         vm,
-        "board",
         &crew("crew-before"),
+        "board",
         &op("execute", &insert_note(RESOURCE, &first)),
         "before the removal",
     );
@@ -241,7 +182,7 @@ fn a_removal_whose_answer_is_lost_never_serves_on_a_guess_and_lands_as_not_regis
         let sending: Vec<_> = calls
             .iter()
             .map(|(user, c)| {
-                let request = call_request(vm, "board", user, c);
+                let request = call_request(vm, user, "board", c);
                 scope.spawn(move || request.try_send())
             })
             .collect();
@@ -437,7 +378,7 @@ fn a_location_change_whose_answer_is_lost_sends_nothing_to_the_directory_and_lan
         "while the change's commit is held",
     );
     let user = filer("meanwhile-put");
-    let request = call_request(vm, FILES, &user, &put_call(&format!("{key}.txt")));
+    let request = call_request(vm, &user, FILES, &put_call(&format!("{key}.txt")));
     let (decided, answer) = thread::scope(|scope| {
         let sending = scope.spawn(move || request.try_send());
         let decided = host_call_refused(vm, "meanwhile-put", "grants-unknown");
@@ -758,29 +699,6 @@ fn a_location_change_found_not_to_have_landed_removes_only_what_it_made_in_the_n
         before,
         "expected a change found not to have landed to leave what was in the new directory before it: the `.vibe-resource` naming this Resource and the `.vibe-staging/`"
     );
-}
-
-/// A request sent and given up on after `wait`: the client's connection is
-/// closed while the write is on its way.
-fn given_up(request: Request, wait: Duration, what: &str) {
-    let answer = request.timeout(wait).try_send();
-    assert!(
-        answer.is_err(),
-        "the harness's own check, {what}: expected no answer within {wait:?} (the write is held), got {:?}",
-        answer.map(|a| a.status)
-    );
-}
-
-/// Holds commits, sends `request`, gives up on it once its commit waits.
-fn give_up_held(postgres: &HeldPostgres, request: Request, what: &str) {
-    postgres.hold();
-    let waiting = postgres.waiting() + 1;
-    thread::scope(|scope| {
-        let sending = scope.spawn(move || given_up(request, Duration::from_secs(4), what));
-        postgres.wait_for_waiting(waiting, what);
-        sending.join().unwrap();
-    });
-    postgres.assert_waiting(waiting, what);
 }
 
 /// Takes 30 s or more.

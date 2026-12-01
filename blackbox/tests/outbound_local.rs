@@ -15,6 +15,7 @@
 use std::path::Path;
 
 use blackbox::dev::Dev;
+use blackbox::http::form_encode;
 use blackbox::local::{Local, OUTSIDER, dev_json, local_project, write_dev_json};
 use blackbox::outbound::{Origin, Reply, Setup};
 use blackbox::sdk::TempProject;
@@ -48,10 +49,6 @@ fn project(local: &Local) -> TempProject {
     project
 }
 
-fn encode(text: &str) -> String {
-    url::form_urlencoded::byte_serialize(text.as_bytes()).collect()
-}
-
 /// `outbound` written into the project's `vibe.dev.json`.
 fn set_outbound(dir: &Path, outbound: &Value) {
     let mut file = dev_json(dir);
@@ -65,7 +62,7 @@ fn call(local: &Local, dir: &Path, setup: &Setup, target: &str) -> Value {
     let ca = setup.ca_file.to_string_lossy().into_owned();
     let run = local.request_with_env(
         dir,
-        &format!("/call?url={}", encode(target)),
+        &format!("/call?url={}", form_encode(target)),
         OUTSIDER,
         &[],
         &[("VIBE_CA_FILE", ca.as_str())],
@@ -240,7 +237,7 @@ fn the_local_runs_own_address_is_refused_platform_itself_though_listed_and_opene
     browser.choose(OUTSIDER);
     let response = browser.get(&format!(
         "/call?url={}",
-        encode(&format!("https://{own}/x"))
+        form_encode(&format!("https://{own}/x"))
     ));
     assert_eq!(response.status, 200, "{}", response.describe());
     let answer = response.json();

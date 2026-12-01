@@ -15,28 +15,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::dev::{Dev, hex64_runs, local_files_but_postgres, local_files_holding};
-use blackbox::generate::{Generated, generate};
 use blackbox::local::{
-    APP, BUILDER, Board, Local, OUTSIDER, Requested, handler, local_project, postmaster_of,
+    APP, BUILDER, Board, Local, OUTSIDER, Requested, board_with_notes, local_project, postmaster_of,
 };
-use blackbox::project::{NOTES_SCHEMA_TS, is_running};
+use blackbox::project::is_running;
 use blackbox::tool::mode_of;
 use blackbox::wait::{self, Probe};
 use serde_json::json;
 
 const WAIT: [&str; 2] = ["--timeout", "60"];
-
-/// A [`Board`] whose own database has `notes`, migrated by `0000_add_notes`.
-fn board_with_notes() -> Board {
-    let board = Board::start("read", "read");
-    board.project.write("src/db/schema.ts", NOTES_SCHEMA_TS);
-    board.project.write("src/index.ts", &handler(true, true));
-    Generated::made(
-        &generate(&board.local.machine, board.dir(), &["--name", "add_notes"]),
-        board.dir(),
-    );
-    board
-}
 
 /// Fails unless `vibe dev` served the request `id` (a `request` line).
 fn assert_served_by(dev: &Dev, id: &str, context: &str) {

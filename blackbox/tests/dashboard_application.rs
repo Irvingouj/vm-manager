@@ -11,7 +11,7 @@
 //! "A signed-in person sees the Applications they contribute to and those
 //! shared with them, and no others".
 
-use blackbox::dashboard::{Dashboard, Page, create, deploy, start};
+use blackbox::dashboard::{Dashboard, Page, create, deploy, start, strings};
 use blackbox::people::{administrator, alice, bob, carol, dave};
 use blackbox::sharing::{
     add, assert_not_shared_page, contributors_ok, everyone, group, share_ok, user,
@@ -48,10 +48,6 @@ fn share_four(vm: &Vm) {
 }
 
 const FOUR: [&str; 4] = ["user:bob", "group:finance", "everyone", "user:never-signed"];
-
-fn keys(wanted: &[&str]) -> Vec<String> {
-    wanted.iter().map(|k| (*k).to_owned()).collect()
-}
 
 #[test]
 fn someone_it_is_not_shared_with_gets_403_naming_no_contributor() {
@@ -117,7 +113,7 @@ fn a_contributor_sees_every_contributor_its_address_and_whom_it_is_shared_with_i
         assert_eq!(board.description(), Some(DESCRIPTION));
         assert_eq!(
             page.contributor_keys(),
-            keys(&["user:alice", "group:staff"]),
+            strings(&["user:alice", "group:staff"]),
             "{}: expected every Contributor, in order\n{}",
             person.id,
             page.describe()
@@ -130,7 +126,7 @@ fn a_contributor_sees_every_contributor_its_address_and_whom_it_is_shared_with_i
         );
         assert_eq!(
             page.shared_keys(),
-            keys(&FOUR),
+            strings(&FOUR),
             "{}: expected whom it is shared with, in the order of the list, each `data-vm-shared` with `data-vm-id` for a person or a Group\n{}",
             person.id,
             page.describe()
@@ -149,7 +145,7 @@ fn a_contributor_gets_one_share_form_and_an_unshare_form_beside_each_entry() {
         choices.sort();
         assert_eq!(
             choices,
-            keys(&["email", "everyone", "group", "user"]),
+            strings(&["email", "everyone", "group", "user"]),
             "{}: expected the share form to offer the four kinds\n{}",
             person.id,
             page.describe()
@@ -206,7 +202,7 @@ fn someone_it_is_shared_with_sees_who_maintains_it_and_not_whom_else_it_is_share
     );
     assert_eq!(
         page.contributor_keys(),
-        keys(&["user:alice", "group:staff"]),
+        strings(&["user:alice", "group:staff"]),
         "expected who maintains it\n{}",
         page.describe()
     );
@@ -270,7 +266,7 @@ fn assert_administrator_cannot_open(page: &Page, context: &str) {
     );
     assert_eq!(
         page.contributor_keys(),
-        keys(&["user:alice", "group:staff"]),
+        strings(&["user:alice", "group:staff"]),
         "{context}"
     );
 }
@@ -300,7 +296,7 @@ fn a_platform_administrator_gets_the_page_and_whom_it_is_shared_with_and_no_form
     let page = dashboard.details(APP);
     assert_eq!(
         page.shared_keys(),
-        keys(&["user:bob", "group:finance"]),
+        strings(&["user:bob", "group:finance"]),
         "expected a Platform administrator to see whom it is shared with\n{}",
         page.describe()
     );
@@ -317,7 +313,7 @@ fn a_platform_administrator_gets_the_page_and_whom_it_is_shared_with_and_no_form
     let page = dashboard.details(APP);
     assert_eq!(
         page.shared_keys(),
-        keys(&FOUR),
+        strings(&FOUR),
         "expected a Platform administrator to see whom it is shared with\n{}",
         page.describe()
     );
@@ -341,7 +337,7 @@ fn a_platform_administrator_gets_the_page_and_whom_it_is_shared_with_and_no_form
     );
     assert_eq!(
         page.contributor_keys(),
-        keys(&["user:alice", "group:staff"])
+        strings(&["user:alice", "group:staff"])
     );
 }
 

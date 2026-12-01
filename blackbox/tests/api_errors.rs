@@ -10,12 +10,9 @@ use std::time::Duration;
 use blackbox::api::{marked_bundle, version_body};
 use blackbox::people::{alice, bob};
 use blackbox::records::user_of;
-use blackbox::{Response, Vm, VmOptions, assert_api_error};
+use blackbox::vm::vm;
+use blackbox::{Response, Vm, assert_api_error};
 use serde_json::{Value, json};
-
-fn vm() -> Vm {
-    Vm::start(&VmOptions::new().stand_in_sign_in())
-}
 
 #[test]
 fn each_row_of_the_table_has_its_status_reason_and_the_error_shape() {

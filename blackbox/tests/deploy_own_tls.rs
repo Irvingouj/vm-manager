@@ -15,17 +15,13 @@
 //! do it.
 
 use blackbox::release::read_repository_file;
-use yaml_rust2::{Yaml, YamlLoader};
+use yaml_rust2::Yaml;
+
+#[path = "support/yaml.rs"]
+mod yaml;
+use yaml::yaml_of;
 
 const OWN_TLS: &str = "deploy/compose.own-tls.yaml";
-
-fn load(file: &str) -> Yaml {
-    let text = read_repository_file(file);
-    let mut docs = YamlLoader::load_from_str(&text)
-        .unwrap_or_else(|e| panic!("expected {file} to be YAML: {e}"));
-    assert_eq!(docs.len(), 1, "expected one YAML document in {file}");
-    docs.remove(0)
-}
 
 fn key(name: &str) -> Yaml {
     Yaml::String(name.to_owned())
@@ -56,7 +52,7 @@ fn resets_the_proxy(text: &str) -> bool {
 fn the_harness_reads_composes_reset_as_compose_own_proxy_yaml_writes_it() {
     let text = read_repository_file("deploy/compose.own-proxy.yaml");
     assert!(resets_the_proxy(&text));
-    let doc = load("deploy/compose.own-proxy.yaml");
+    let doc = yaml_of("deploy/compose.own-proxy.yaml");
     assert!(
         services(&doc).iter().any(|(n, _)| n == "proxy"),
         "the harness's own check: `proxy: !reset null` is read as a key `proxy`"
@@ -70,7 +66,7 @@ fn the_own_tls_file_takes_the_proxy_away_and_adds_no_service() {
         resets_the_proxy(&text),
         "expected {OWN_TLS} to take the proxy away (`proxy: !reset null` under `services`), as compose.own-proxy.yaml does"
     );
-    let names: Vec<String> = services(&load(OWN_TLS))
+    let names: Vec<String> = services(&yaml_of(OWN_TLS))
         .into_iter()
         .map(|(n, _)| n)
         .collect();
@@ -86,7 +82,7 @@ fn the_own_tls_file_takes_the_proxy_away_and_adds_no_service() {
 /// The port `vibe` listens on inside its container: `--listen`'s in the
 /// command `compose.yaml` gives it (the own-TLS file gives none).
 fn listening_port() -> String {
-    let compose = load("deploy/compose.yaml");
+    let compose = yaml_of("deploy/compose.yaml");
     let command: Vec<String> = compose["services"]["vibe"]["command"]
         .as_vec()
         .cloned()
@@ -109,7 +105,7 @@ fn listening_port() -> String {
 
 #[test]
 fn vibe_is_published_at_vibe_bind_and_vibe_https_port_on_the_port_it_listens_on() {
-    let doc = load(OWN_TLS);
+    let doc = yaml_of(OWN_TLS);
     let vibe = &doc["services"]["vibe"];
     let ports = vibe["ports"]
         .as_vec()
@@ -172,7 +168,7 @@ fn mounts(service: &Yaml) -> Vec<(String, String, bool)> {
 
 #[test]
 fn the_two_variables_name_the_files_of_certs_mounted_read_only() {
-    let doc = load(OWN_TLS);
+    let doc = yaml_of(OWN_TLS);
     let vibe = &doc["services"]["vibe"];
     let environment = &vibe["environment"];
     let value = |name: &str| -> Option<String> {
@@ -206,7 +202,7 @@ fn the_two_variables_name_the_files_of_certs_mounted_read_only() {
     );
     // Merged after compose.yaml (lists are appended): /etc/vibe/ca and
     // /etc/vibe/certs read-only, /var/lib/vibe/storage read-write.
-    let compose = load("deploy/compose.yaml");
+    let compose = yaml_of("deploy/compose.yaml");
     let mut all = mounts(&compose["services"]["vibe"]);
     all.extend(own);
     let mut targets: Vec<(String, bool)> = all.into_iter().map(|(_, t, ro)| (t, ro)).collect();
@@ -224,7 +220,7 @@ fn the_two_variables_name_the_files_of_certs_mounted_read_only() {
 
 #[test]
 fn the_hardening_of_vibe_is_left_as_compose_yaml_gives_it() {
-    let doc = load(OWN_TLS);
+    let doc = yaml_of(OWN_TLS);
     let vibe = doc["services"]["vibe"]
         .as_hash()
         .unwrap_or_else(|| panic!("expected {OWN_TLS} to change the service vibe"));

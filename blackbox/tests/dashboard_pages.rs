@@ -8,8 +8,8 @@
 use std::time::Duration;
 
 use blackbox::dashboard::{
-    Dashboard, Page, assert_list_holds_nothing_of_an_applications_own_page, assert_refused, create,
-    deploy, form_body, stand_in_options, start,
+    Dashboard, Page, allowed, assert_list_holds_nothing_of_an_applications_own_page,
+    assert_refused, create, deploy, form_body, stand_in_options, start,
 };
 use blackbox::people::{alice, bob};
 use blackbox::postgres::{Platform, PrivatePostgres};
@@ -124,18 +124,6 @@ fn other_paths_are_404() {
         );
         assert_alices(&page, target);
     }
-}
-
-fn allowed(response: &blackbox::Response) -> Vec<String> {
-    let mut methods: Vec<String> = response
-        .header("allow")
-        .unwrap_or_default()
-        .split(',')
-        .map(|m| m.trim().to_ascii_uppercase())
-        .filter(|m| !m.is_empty())
-        .collect();
-    methods.sort();
-    methods
 }
 
 #[test]

@@ -22,7 +22,8 @@
 //! - the versions the root lock file holds ([`lock_version`]), the commands
 //!   `vibe --help` lists ([`help_commands`]), the `vibe <command>`s a Markdown
 //!   text names in code ([`vm_commands_in`]), and HTML text decoded
-//!   ([`html_text`]).
+//!   ([`html_text`]);
+//! - a program and a machine signed in to it as bea ([`signed_in`]).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -35,7 +36,16 @@ use serde_json::Value;
 use crate::program::run_to_exit;
 use crate::sdk::{TSCONFIG, TempProject, Tooled, repository_root};
 use crate::tool::{Machine, Run};
+use crate::vm::Vm;
 use crate::wait::poll_until;
+
+/// A program with the stand-in sign-in, and a machine signed in to it as
+/// [`crate::people::bea`] in `builders`.
+pub fn signed_in() -> (Vm, Machine) {
+    let vm = crate::vm::vm();
+    let machine = crate::tool::signed_in_as(&vm, &crate::people::bea().in_groups(&["builders"]));
+    (vm, machine)
+}
 
 /// How long a `vibe check` may take before the harness gives up: below the
 /// check's own 300 s, above what `tsc` and `drizzle-kit` take on a small

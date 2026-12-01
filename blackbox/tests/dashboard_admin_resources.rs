@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use blackbox::shared_database::{SharedDatabase, token};
 
-use blackbox::admin_pages::{OPERATION_LOG, RESOURCES, query_pairs};
+use blackbox::admin_pages::{OPERATION_LOG, RESOURCES, element, query_pairs};
 use blackbox::dashboard::{Dashboard, Page, stand_in_options, start, whole};
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, quickly};
 use blackbox::page::Element;
@@ -94,18 +94,6 @@ fn world_with_markers() -> (Scenario, Vec<(&'static str, Vec<String>)>) {
     s.grant("alpha", "ops", "write");
     s.grant("gamma", "finance", "structure");
     (s, all)
-}
-
-fn element<'a>(page: &'a Page, name: &str) -> Element<'a> {
-    let found = page.root().with_attr_value("data-vm-resource", name);
-    match found.as_slice() {
-        [one] => *one,
-        _ => panic!(
-            "expected one element `data-vm-resource={name:?}`, found {}\n{}",
-            found.len(),
-            page.describe()
-        ),
-    }
 }
 
 #[test]

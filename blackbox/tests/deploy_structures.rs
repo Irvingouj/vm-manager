@@ -27,7 +27,7 @@ use blackbox::project::{
 };
 use blackbox::scenario::{CONTACT, Scenario};
 use blackbox::sdk::TempProject;
-use blackbox::structure::pull;
+use blackbox::structure::{pull, pull_into};
 use blackbox::tool::Machine;
 use serde_json::{Value, json};
 
@@ -39,20 +39,6 @@ fn ready() -> (Scenario, Machine) {
     scenario.grant("devops", BUILDERS, "read");
     let machine = signed_in(&scenario.vm);
     (scenario, machine)
-}
-
-/// `vibe pull <resource> --project <dir> --json` on `machine`, which must end
-/// with `0`.
-fn pull_into(machine: &Machine, dir: &Path, resource: &str) -> Value {
-    machine
-        .run(&[
-            "pull",
-            resource,
-            "--project",
-            dir.to_str().unwrap(),
-            "--json",
-        ])
-        .ok_json()
 }
 
 /// A project named `name` declaring these Resources, whose code reads

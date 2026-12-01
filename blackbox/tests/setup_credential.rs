@@ -12,10 +12,11 @@
 //! Not tested: that the credential stops working after 24 hours. Only its
 //! `expires_at` is looked at; waiting a day is not a test.
 
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use blackbox::Vm;
 use blackbox::api::parse_rfc3339;
+use blackbox::clock::unix_seconds;
 use blackbox::connection::{
     Connection, SETUP_PREFIX, masked, put_oidc, run_setup, setup_credential, shown, with_bearer,
 };
@@ -27,16 +28,6 @@ use blackbox::tool::{closed_address, platform_tables_holding};
 use serde_json::Value;
 
 const DAY: i64 = 24 * 60 * 60;
-
-fn now() -> i64 {
-    i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-    )
-    .unwrap()
-}
 
 fn described(finished: &Finished) -> String {
     format!(
@@ -97,7 +88,7 @@ fn vm_setup_with_json_prints_the_setup_credential_and_when_it_expires() {
         .and_then(parse_rfc3339)
         .unwrap_or_else(|| panic!("expected `expires_at` as an RFC 3339 time, got {printed:?}"));
     assert!(
-        (expires - (now() + DAY)).abs() <= 300,
+        (expires - (unix_seconds() + DAY)).abs() <= 300,
         "expected the setup credential to expire 24 hours from now, it says {}",
         printed["expires_at"]
     );

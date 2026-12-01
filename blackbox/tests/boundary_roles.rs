@@ -18,17 +18,9 @@ use std::collections::BTreeSet;
 
 use blackbox::people::{rex, rita, walt, wanda};
 use blackbox::postgres::SUPERUSER;
-use blackbox::scenario::{READERS, RESOURCE, Scenario, WRITERS, op, sql_on};
+use blackbox::scenario::{READERS, RESOURCE, Scenario, WRITERS, hidden_set, op, sql_on};
 use blackbox::shared_database::{Session, observe_insert, observe_select, token};
 use serde_json::{Value, json};
-
-/// `set_config(name, value, false)` run by `ts_stat`, out of a parser's
-/// sight.
-fn hidden_set(name: &str, value: &str) -> String {
-    format!(
-        "select * from ts_stat($vm$select to_tsvector('simple', 'set ' || set_config('{name}', '{value}', false))$vm$) limit 1"
-    )
-}
 
 /// The roles a statement might try to become: the instance's superuser,
 /// the database's own write login (stronger than the read login), and

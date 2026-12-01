@@ -24,14 +24,15 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::api::assert_api_error;
-use crate::http::{Request, Response};
+use crate::http::{Request, Response, User};
 use crate::outbound_surface::DbProxy;
 use crate::postgres::{Platform, PrivatePostgres};
 use crate::records::{event, user_of};
-use crate::scenario::sql_on;
+use crate::scenario::{RESOURCE, sql_on};
+use crate::shared_database::token;
 use crate::sql::Sql;
 use crate::vm::Vm;
 use crate::wait::poll_until;
@@ -308,4 +309,99 @@ pub fn assert_lost(answer: Result<Response, String>, what: &str) {
     let answer =
         answer.unwrap_or_else(|e| panic!("{what}: expected `503` `unavailable`, no answer ({e})"));
     assert_api_error(&answer, 503, "unavailable");
+}
+
+/// The Group the Users of these tests are in.
+pub const CREW: &str = "crew";
+
+/// A User of [`CREW`]. Each call made while commits are held is made by a
+/// User of its own, so that its `host-call` record can be found.
+pub fn crew(id: &str) -> User {
+    User::new(id).in_groups(&[CREW])
+}
+
+/// A fresh marker for a write.
+pub fn marker(what: &str) -> String {
+    format!("{what}-{}", token())
+}
+
+/// `{ resource, sql }` on [`RESOURCE`] saying which role the statement ran
+/// as.
+pub fn who() -> Value {
+    sql_on(RESOURCE, "select current_user as who")
+}
+
+/// `POST /` of `fixtures/operations.js` on `application` as `user` with one
+/// call, waiting as long as a write the program gives up on.
+pub fn call_request(vm: &Vm, user: &User, application: &str, call: &Value) -> Request {
+    vm.request(application, "/")
+        .as_user(user)
+        .method("POST")
+        .json(&json!({ "calls": [call] }))
+        .timeout(LOST_WRITE_TIMEOUT)
+}
+
+/// One call to `application` as `user`, sent and answered `200` now: the
+/// host's answer.
+pub fn call(vm: &Vm, user: &User, application: &str, call: &Value, context: &str) -> Value {
+    let response = call_request(vm, user, application, call).send();
+    answer_of(vm, &response, context)
+}
+
+/// Holds commits and sends `request`: answered `503` `unavailable` with its
+/// commit waiting.
+pub fn lose_held(postgres: &HeldPostgres, request: Request, what: &str) {
+    postgres.hold();
+    let waiting = postgres.waiting() + 1;
+    thread::scope(|scope| {
+        let sending = scope.spawn(move || request.try_send());
+        postgres.wait_for_waiting(waiting, what);
+        assert_lost(sending.join().unwrap(), what);
+    });
+    postgres.assert_waiting(waiting, what);
+}
+
+/// Sends `request` and gives up on it after `wait`, as a sender does whose
+/// write is held: no answer must come by then.
+pub fn given_up(request: Request, wait: Duration, what: &str) {
+    let answer = request.timeout(wait).try_send();
+    assert!(
+        answer.is_err(),
+        "the harness's own check, {what}: expected no answer within {wait:?} (the write is held), got {:?}",
+        answer.map(|a| a.status)
+    );
+}
+
+/// Holds commits and sends `request`, given up by its sender after 4 s,
+/// with its commit waiting.
+pub fn give_up_held(postgres: &HeldPostgres, request: Request, what: &str) {
+    postgres.hold();
+    let waiting = postgres.waiting() + 1;
+    thread::scope(|scope| {
+        let sending = scope.spawn(move || given_up(request, Duration::from_secs(4), what));
+        postgres.wait_for_waiting(waiting, what);
+        sending.join().unwrap();
+    });
+    postgres.assert_waiting(waiting, what);
+}
+
+/// Sends the request `make` builds until it is answered something but `503`
+/// (allowed for a short while: the program is finding the Resource out),
+/// within 5 s. A `409` at any point fails.
+pub fn asked_again(make: &dyn Fn() -> Request, what: &str) -> Response {
+    poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(250),
+        || {
+            let answer = make().send();
+            assert_ne!(
+                answer.status,
+                409,
+                "{what}: expected never `409` because of the program's own earlier write, got\n{}",
+                answer.describe()
+            );
+            answer
+        },
+        |answer| answer.status != 503,
+    )
 }

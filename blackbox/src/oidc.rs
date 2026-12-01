@@ -208,6 +208,17 @@ pub struct TokenStatus {
     pub description: String,
 }
 
+impl TokenStatus {
+    /// The status `code` with this `error` and `error_description`.
+    pub fn new(code: u16, error: &str, description: &str) -> Self {
+        Self {
+            status: code,
+            error: error.to_owned(),
+            description: description.to_owned(),
+        }
+    }
+}
+
 /// What is wrong with the configuration while it is set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigFault {

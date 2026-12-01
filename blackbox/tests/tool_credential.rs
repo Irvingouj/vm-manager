@@ -14,13 +14,10 @@ use blackbox::tool::{
     ConfigHome, Machine, Run, bearer, mode_of, platform_tables_holding, set_mode, sign_in_args,
     windows_in,
 };
-use blackbox::{Vm, VmOptions, wait};
+use blackbox::vm::vm;
+use blackbox::wait;
 
 const SIGNED_IN_COMMANDS: [&str; 3] = ["whoami", "resources", "applications"];
-
-fn vm() -> Vm {
-    Vm::start(&VmOptions::new().stand_in_sign_in())
-}
 
 /// Fails unless the credential folder is `0700` and its one file `0600`,
 /// and returns the file.

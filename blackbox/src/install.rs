@@ -1833,6 +1833,71 @@ pub fn assert_open_files(install: &Install, inspected: &Value) {
     );
 }
 
+/// The uid of a user as `docker inspect` gives it (`uid` or `uid:gid`).
+pub fn uid_of(user: &str) -> Option<u32> {
+    user.split(':').next().and_then(|u| u.parse().ok())
+}
+
+/// A service's entrypoint and command in `docker compose config --format
+/// json`, as one list of words.
+pub fn command_of(config: &Value, service: &str) -> Vec<String> {
+    let words = |value: &Value| -> Vec<String> {
+        value
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|w| w.as_str().unwrap_or_default().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut all = words(&config["services"][service]["entrypoint"]);
+    all.extend(words(&config["services"][service]["command"]));
+    all
+}
+
+/// The words of a container's command line as it was started, from what
+/// `docker inspect` says of it.
+pub fn command_line(inspected: &Value) -> Vec<String> {
+    let mut words = vec![inspected["Path"].as_str().unwrap_or_default().to_owned()];
+    words.extend(
+        inspected["Args"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|w| w.as_str().unwrap_or_default().to_owned()),
+    );
+    words
+}
+
+/// Fails unless `words` (vibe's command line) holds `option` followed by
+/// `value`.
+pub fn assert_option(words: &[String], option: &str, value: &str) {
+    assert!(
+        words.windows(2).any(|w| w[0] == option && w[1] == value),
+        "expected `{option} {value}` in vibe's command line {words:?}"
+    );
+}
+
+/// `docker compose config --format json` with the `.env` as set; fails
+/// unless it ends with `0`.
+pub fn configured(install: &Install) -> Value {
+    install.write_env();
+    let ran = install.compose(&["config", "--format", "json"], DOCKER_WAIT);
+    assert!(
+        ran.ok(),
+        "expected `docker compose config` to take the files with the values set\n{}",
+        ran.describe(&install.secrets())
+    );
+    serde_json::from_str(&ran.stdout).unwrap_or_else(|e| {
+        panic!(
+            "expected JSON from `docker compose config --format json` ({e})\n{}",
+            ran.describe(&install.secrets())
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

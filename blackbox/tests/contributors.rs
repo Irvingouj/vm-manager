@@ -11,30 +11,16 @@
 use blackbox::api::{marked_bundle, version_body};
 use blackbox::logs::{from_to, go_back, page};
 use blackbox::people::{administrator, alice, bob, carol, dave, oscar};
-use blackbox::scenario::ADMINISTRATORS;
+use blackbox::scenario::{ADMINISTRATORS, vm};
 use blackbox::sharing::{
-    MAX_CONTRIBUTORS, MAX_ENTRIES_A_REQUEST, TRACED, add, add_remove, as_read,
-    assert_application_members, assert_entry, assert_error_entries, contributors_ok,
-    create_unshared, entry_named, expected, group, keys, remove, user,
+    BOARD, MAX_CONTRIBUTORS, MAX_ENTRIES_A_REQUEST, add, add_remove, as_read,
+    assert_application_members, assert_entry, assert_error_entries, contributors_ok, entry_named,
+    expected, group, keys, remove, user, with_board,
 };
-use blackbox::{User, Vm, VmOptions, assert_api_error};
+use blackbox::{User, Vm, assert_api_error};
 use serde_json::{Value, json};
 
-const APP: &str = "board";
-
-fn vm() -> Vm {
-    Vm::start(
-        &VmOptions::new()
-            .stand_in_sign_in()
-            .administrators_group(ADMINISTRATORS),
-    )
-}
-
-fn with_board() -> Vm {
-    let vm = vm();
-    create_unshared(&vm, &alice().in_groups(&["staff"]), APP, TRACED);
-    vm
-}
+const APP: &str = BOARD;
 
 fn read(vm: &Vm, reader: &User) -> Value {
     let application = vm.api_as(reader).application(APP);

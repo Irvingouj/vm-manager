@@ -6,7 +6,7 @@
 //! the handler it is the platform's fixed `500`. The fixture project is
 //! `fixtures/sdk/outbound`, built with the SDK's tooling.
 
-use blackbox::http::Response;
+use blackbox::http::{Response, form_encode};
 use blackbox::outbound::{OPEN_LOOPBACK, Origin, Outbound, Reply, Setup};
 use blackbox::people::bob;
 use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, install};
@@ -40,14 +40,13 @@ fn get(o: &Outbound, path: &str) -> Response {
         .send()
 }
 
-fn encode(text: &str) -> String {
-    url::form_urlencoded::byte_serialize(text.as_bytes()).collect()
-}
-
 #[test]
 fn a_refusal_rejects_with_a_platform_error_that_has_its_refusal_and_fix() {
     let (o, origin) = started_closed();
-    let response = get(&o, &format!("/caught?url={}", encode(&origin.url("/x"))));
+    let response = get(
+        &o,
+        &format!("/caught?url={}", form_encode(&origin.url("/x"))),
+    );
     assert_eq!(response.status, 200, "{}", response.describe());
     let caught = response.json();
     assert_eq!(
@@ -71,7 +70,10 @@ fn a_refusal_rejects_with_a_platform_error_that_has_its_refusal_and_fix() {
 #[test]
 fn a_refusal_that_escapes_the_handler_is_the_403_with_refusal_and_fix() {
     let (o, origin) = started_closed();
-    let response = get(&o, &format!("/escape?url={}", encode(&origin.url("/x"))));
+    let response = get(
+        &o,
+        &format!("/escape?url={}", form_encode(&origin.url("/x"))),
+    );
     assert_eq!(
         response.status,
         403,
@@ -102,7 +104,7 @@ fn a_listed_call_resolves_with_the_answer_whatever_its_status() {
     origin.always(Reply::new(404).body(b"nothing here"));
     let response = get(
         &o,
-        &format!("/caught?url={}", encode(&origin.url("/missing"))),
+        &format!("/caught?url={}", form_encode(&origin.url("/missing"))),
     );
     assert_eq!(response.status, 200, "{}", response.describe());
     let caught = response.json();
@@ -119,7 +121,7 @@ fn a_failure_rejects_with_a_platform_error_that_has_its_kind_and_detail() {
         &o,
         &format!(
             "/caught?url={}",
-            encode(&format!("https://localhost:{port}/"))
+            form_encode(&format!("https://localhost:{port}/"))
         ),
     );
     assert_eq!(response.status, 200, "{}", response.describe());
@@ -144,7 +146,7 @@ fn a_failure_that_escapes_the_handler_is_the_platforms_fixed_500() {
         &o,
         &format!(
             "/escape?url={}",
-            encode(&format!("https://localhost:{port}/"))
+            form_encode(&format!("https://localhost:{port}/"))
         ),
     );
     assert_eq!(response.status, 500, "{}", response.describe());

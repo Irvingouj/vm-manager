@@ -28,16 +28,38 @@
 //!   platform names them.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::api::assert_api_error;
 use crate::history::history_standard;
-use crate::http::Response;
-use crate::own_database::{Migration, Own, OwnDatabase, literal, own_execute};
+use crate::http::{Request, Response};
+use crate::own_database::{
+    FIXTURE, Migration, Own, OwnDatabase, literal, own_execute, version_body_with_migrations,
+};
 use crate::people::alice;
 use crate::postgres::Platform;
-use crate::vm::VmOptions;
+use crate::vm::{VmOptions, fixture_bundle};
+
+/// The request that sends a Version of `application` with these
+/// migrations, waiting up to `timeout` for the answer.
+pub fn version_request(
+    own: &Own,
+    application: &str,
+    migrations: &[Migration],
+    timeout: Duration,
+) -> Request {
+    own.api()
+        .request(&format!("/v1/applications/{application}/versions"))
+        .method("POST")
+        .json(&version_body_with_migrations(
+            &fixture_bundle(FIXTURE),
+            &[],
+            migrations,
+        ))
+        .timeout(timeout)
+}
 
 /// The name of the migration the Version before a hostile one ends with.
 pub const BASE_LAST: &str = "0003_reach_base";

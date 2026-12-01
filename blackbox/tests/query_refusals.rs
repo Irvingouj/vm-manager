@@ -14,7 +14,7 @@ use std::time::Duration;
 use blackbox::people::{abe, ada, fin, lena, nobody, rita, wes, will};
 use blackbox::scenario::{
     CONTACT, Expected, READERS, RESOURCE, Scenario, assert_entry, assert_malformed, assert_refusal,
-    assert_rows, lines,
+    assert_rows, lines, sql_on,
 };
 use blackbox::shared_database::token;
 use serde_json::{Value, json};
@@ -29,15 +29,15 @@ fn probe(what: &str) -> (String, String) {
     )
 }
 
-fn ask(resource: &str, sql: &str) -> Value {
-    json!({ "resource": resource, "sql": sql })
-}
-
 /// Sends a query that must reach the database, so that the absence of
 /// another in the server's log means something.
 fn control(s: &Scenario) {
     let (marker, sql) = probe("control");
-    let (_, answer) = s.query(&rita().in_groups(&[READERS]), "board", &ask(RESOURCE, &sql));
+    let (_, answer) = s.query(
+        &rita().in_groups(&[READERS]),
+        "board",
+        &sql_on(RESOURCE, &sql),
+    );
     assert!(
         answer.get("ok").is_some(),
         "expected the control query to run, got {answer}"
@@ -96,7 +96,7 @@ fn a_query_from_a_timer_after_its_request_ended_is_never_allowed() {
         &rita().in_groups(&[READERS]),
         "loader",
         "/later",
-        &json!({ "args": ask(RESOURCE, &sql), "delayMs": 100 }),
+        &json!({ "args": sql_on(RESOURCE, &sql), "delayMs": 100 }),
     );
     std::thread::sleep(Duration::from_millis(1500));
     control(&s);
@@ -125,8 +125,11 @@ fn a_resource_the_version_does_not_declare_is_refused_whether_or_not_it_is_regis
     s.grant("billing", READERS, "write");
     for resource in ["billing", "ghost"] {
         let (marker, sql) = probe(resource);
-        let (response, answer) =
-            s.query(&rita().in_groups(&[READERS]), "board", &ask(resource, &sql));
+        let (response, answer) = s.query(
+            &rita().in_groups(&[READERS]),
+            "board",
+            &sql_on(resource, &sql),
+        );
         assert_refusal(
             &answer,
             "not-declared",
@@ -158,7 +161,7 @@ fn a_declared_resource_that_is_not_registered_is_refused() {
         let (response, answer) = s.query(
             &rita().in_groups(&[READERS]),
             "dreamer",
-            &ask(resource, "select 1"),
+            &sql_on(resource, "select 1"),
         );
         // `phantom` is declared at structure: not-registered comes first.
         assert_refusal(
@@ -191,7 +194,7 @@ fn a_resource_declared_at_structure_cannot_be_read_whatever_the_users_grants() {
         nobody(),
     ] {
         let (marker, sql) = probe("declared-lower");
-        let (response, answer) = s.query(&user, "peek", &ask(RESOURCE, &sql));
+        let (response, answer) = s.query(&user, "peek", &sql_on(RESOURCE, &sql));
         assert_refusal(
             &answer,
             "declared-lower",
@@ -214,7 +217,7 @@ fn a_user_with_no_grant_is_refused_and_told_whom_to_ask() {
     s.grant(RESOURCE, "auditors", "structure");
     for user in [nobody(), fin().in_groups(&["finance", "everyone"])] {
         let (marker, sql) = probe("no-grant");
-        let (response, answer) = s.query(&user, "board", &ask(RESOURCE, &sql));
+        let (response, answer) = s.query(&user, "board", &sql_on(RESOURCE, &sql));
         assert_refusal(
             &answer,
             "no-grant",
@@ -259,7 +262,7 @@ fn a_grant_at_structure_does_not_let_rows_be_read() {
         ada().in_groups(&["auditors"]),
         abe().in_groups(&["auditors", "finance"]),
     ] {
-        let (response, answer) = s.query(&user, "board", &ask(RESOURCE, &sql));
+        let (response, answer) = s.query(&user, "board", &sql_on(RESOURCE, &sql));
         assert_refusal(
             &answer,
             "no-grant",
@@ -287,7 +290,7 @@ fn groups_are_compared_exactly() {
     // Letter case, a Cyrillic look-alike letter, a longer and a shorter name.
     for group in ["Readers", "READERS", "rеaders", "readers2", "reader"] {
         let user = lena().in_groups(&[group]);
-        let (_, answer) = s.query(&user, "board", &ask(RESOURCE, &sql));
+        let (_, answer) = s.query(&user, "board", &sql_on(RESOURCE, &sql));
         assert_refusal(
             &answer,
             "no-grant",
@@ -303,7 +306,7 @@ fn groups_are_compared_exactly() {
     let (_, answer) = s.query(
         &will().in_groups(&["writers"]),
         "board",
-        &ask(RESOURCE, &sql),
+        &sql_on(RESOURCE, &sql),
     );
     assert_refusal(
         &answer,
@@ -322,7 +325,7 @@ fn groups_are_compared_exactly() {
 fn the_rows_apply_in_the_contracts_order() {
     let s = Scenario::ready();
     // Not declared and not registered: not-declared.
-    let (_, answer) = s.query(&nobody(), "board", &ask("ghost", "select 1"));
+    let (_, answer) = s.query(&nobody(), "board", &sql_on("ghost", "select 1"));
     assert_refusal(
         &answer,
         "not-declared",
@@ -331,7 +334,7 @@ fn the_rows_apply_in_the_contracts_order() {
     );
     // Declared at structure and not registered: not-registered.
     s.install("dreamer", "query.js", &[("ghost", "structure")]);
-    let (_, answer) = s.query(&nobody(), "dreamer", &ask("ghost", "select 1"));
+    let (_, answer) = s.query(&nobody(), "dreamer", &sql_on("ghost", "select 1"));
     assert_refusal(
         &answer,
         "not-registered",
@@ -410,8 +413,8 @@ fn each_refused_answer_still_lets_the_application_answer_its_request() {
         &rita().in_groups(&[READERS]),
         "board",
         &json!({ "calls": [
-            ask("ghost", "select 1"),
-            ask(RESOURCE, "select count(*)::int4 as n from incidents"),
+            sql_on("ghost", "select 1"),
+            sql_on(RESOURCE, "select count(*)::int4 as n from incidents"),
         ] }),
     );
     assert_refusal(

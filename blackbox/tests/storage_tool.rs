@@ -8,9 +8,10 @@
 //! is unchanged (`kind` is `storage`); `vibe admin applications` says each
 //! declared Resource's kind with its level.
 
+use blackbox::admin::{json_run, words_run};
 use blackbox::people::{administrator, alice, nobody, rita, wanda};
 use blackbox::storage::{FILE_READERS, FILE_WRITERS, FILES_CONTACT, MARKETING, Storage};
-use blackbox::tool::{Machine, Run};
+use blackbox::tool::{Machine, block_named};
 use serde_json::json;
 
 /// A program with [`MARKETING`] (a Storage Resource) and `payroll` (a
@@ -44,37 +45,6 @@ fn block_of(words: &str, name: &str, next: Option<&str>) -> String {
 fn has_word(text: &str, word: &str) -> bool {
     text.split(|c: char| !c.is_alphanumeric())
         .any(|w| w == word)
-}
-
-/// `vibe admin <args> --json`.
-fn json_run(machine: &Machine, args: &[&str]) -> Run {
-    let mut all = vec!["admin"];
-    all.extend_from_slice(args);
-    all.push("--json");
-    machine.run(&all)
-}
-
-/// `vibe admin <args>` in words.
-fn words_run(machine: &Machine, args: &[&str]) -> Run {
-    let mut all = vec!["admin"];
-    all.extend_from_slice(args);
-    machine.run(&all)
-}
-
-/// The lines of `words` from the one that starts the block of `name` to
-/// the next blank line.
-fn lines_of(words: &str, name: &str) -> String {
-    let lines: Vec<&str> = words.lines().collect();
-    let start = lines
-        .iter()
-        .position(|l| l.split_whitespace().next() == Some(name) || l.trim() == name)
-        .unwrap_or_else(|| panic!("expected a block starting with {name:?}\n{words}"));
-    lines[start..]
-        .iter()
-        .take_while(|l| !l.trim().is_empty())
-        .copied()
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[test]
@@ -235,7 +205,7 @@ fn vm_admin_applications_says_each_declared_resources_kind_with_its_level() {
     );
 
     let words = words_run(&machine, &["applications"]).ok_text();
-    let block = lines_of(&words, "board");
+    let block = block_named(&words, "board");
     // Each Resource's kind and level are said beside its name: from the
     // name to the next Resource's name on its line, or to the line's end.
     let names = [MARKETING, "devops"];

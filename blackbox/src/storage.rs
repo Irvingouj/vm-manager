@@ -24,7 +24,9 @@
 //!   client would hide: a body held back, a client that reads slowly or
 //!   stops half way;
 //! - stopping the program with `SIGTERM` or `SIGKILL` and starting it
-//!   again against the same platform database and storage root.
+//!   again against the same platform database and storage root;
+//! - the fixture project `fixtures/sdk/files` installed ([`sdk_files`]) and
+//!   the path of its put of the request's own body.
 
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -1308,4 +1310,26 @@ pub fn sampled<T>(pid: u32, work: impl FnOnce() -> T) -> (T, u64) {
         Ok(value) => (value, peak),
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+/// The fixture project `fixtures/sdk/files`, installed on a program with
+/// `marketing` at `write`, `archive` at `read` and `devops` a database.
+pub fn sdk_files() -> Storage {
+    let built = crate::sdk::built("files");
+    let s = Storage::ready_streams();
+    s.register("archive");
+    s.register_postgres("devops");
+    s.grant("archive", FILE_WRITERS, "write");
+    s.grant("archive", FILE_READERS, "read");
+    crate::sdk::install(&s.vm, &built);
+    s
+}
+
+/// The path of a put of the request's own body for `key` on `marketing`,
+/// in the fixture project `fixtures/sdk/files`.
+pub fn put_request_body_path(key: &str) -> String {
+    format!(
+        "/put-request-body?resource={MARKETING}&key={}",
+        crate::http::form_encode(key)
+    )
 }

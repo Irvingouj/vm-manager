@@ -207,6 +207,18 @@ pub fn literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
+/// A Postgres array literal of `items`, as SQL text.
+pub fn sql_array(items: &[&str]) -> String {
+    format!(
+        "ARRAY[{}]::text[]",
+        items
+            .iter()
+            .map(|t| literal(t))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
 /// The comment CONTRACT.md gives an own database: `vibe application <name>`.
 pub fn comment_of(application: &str) -> String {
     format!("vibe application {application}")

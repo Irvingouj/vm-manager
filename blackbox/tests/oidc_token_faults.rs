@@ -7,11 +7,9 @@
 use std::time::Duration;
 
 use blackbox::oidc::{Key, Outage, TokenAnswer, TokenFault};
-use blackbox::sessions::{ADA, Installation, Link, SESSION_COOKIE, assert_failure_page};
-
-fn installation() -> Installation {
-    Installation::start(&[("honest", "honest.js")])
-}
+use blackbox::sessions::{
+    ADA, Installation, Link, SESSION_COOKIE, assert_failure_page, installation,
+};
 
 /// Goes through steps 1 to 3 and the callback with a fresh browser, and
 /// fails unless the callback is a failure page with one of `statuses`

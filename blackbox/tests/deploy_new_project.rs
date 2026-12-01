@@ -12,6 +12,7 @@
 
 use std::fs;
 
+use blackbox::DOMAIN;
 use blackbox::deploy::{
     BUILDERS, Deployed, commit_all, deploy, deploy_in_words, head, init_repository, project_tree,
     signed_in,
@@ -24,12 +25,8 @@ use blackbox::project::{
 use blackbox::sdk::run_tooling;
 use blackbox::sharing::keys;
 use blackbox::tool::Machine;
-use blackbox::{DOMAIN, Vm, VmOptions};
+use blackbox::vm::vm;
 use serde_json::json;
-
-fn vm() -> Vm {
-    Vm::start(&VmOptions::new().stand_in_sign_in())
-}
 
 /// The template's `src/index.ts` with its greeting changed to `Welcome
 /// back, <id>.`: a committed change of the page.

@@ -5,15 +5,12 @@
 //! Version's number). Whatever they send, nothing of anyone else's changes,
 //! and the program goes on answering.
 
-use blackbox::api::{assert_served_by, marked_bundle, version_body};
+use blackbox::api::{assert_served_by, marked_bundle, state_of, version_body};
 use blackbox::body::sha256_hex;
 use blackbox::people::{alice, eve, mallory};
-use blackbox::{Api, Response, Vm, VmOptions, assert_api_error};
+use blackbox::vm::vm;
+use blackbox::{Response, Vm, assert_api_error};
 use serde_json::{Value, json};
-
-fn vm() -> Vm {
-    Vm::start(&VmOptions::new().stand_in_sign_in())
-}
 
 /// alice owns `theirs` (one Version, marked "alice"); mallory owns `mine`.
 fn two_owners(vm: &Vm) {
@@ -21,10 +18,6 @@ fn two_owners(vm: &Vm) {
         .create_with_bundle("theirs", &marked_bundle("alice"));
     vm.api_as(&mallory())
         .create_with_bundle("mine", &marked_bundle("mallory"));
-}
-
-fn state_of(api: &Api<'_>, name: &str) -> (Value, Vec<Value>) {
-    (api.application(name), api.versions(name))
 }
 
 /// mallory owns `board`, with one Version.

@@ -18,6 +18,7 @@ use crate::logs::encode;
 use crate::people::administrator;
 use crate::records::event;
 use crate::sql::Sql;
+use crate::tool::{Machine, Run};
 use crate::vm::{Vm, VmOptions};
 use crate::wait::poll_until;
 
@@ -54,6 +55,49 @@ pub fn listed_keys() -> Vec<&'static str> {
     LISTED_KEYS.to_vec()
 }
 
+/// How a command of the tool is asked to print what it did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Printed {
+    /// In words, for a person.
+    Words,
+    /// With `--json`.
+    Json,
+}
+
+impl Printed {
+    /// Both, words first.
+    pub const BOTH: [Self; 2] = [Self::Words, Self::Json];
+
+    /// What it adds to a command line as a test's message shows it:
+    /// `" --json"`, or nothing.
+    pub fn flag(self) -> &'static str {
+        match self {
+            Self::Words => "",
+            Self::Json => " --json",
+        }
+    }
+}
+
+/// `vibe admin <args>`, printed as asked.
+pub fn admin_run(machine: &Machine, args: &[&str], printed: Printed) -> Run {
+    let mut all = vec!["admin"];
+    all.extend_from_slice(args);
+    if printed == Printed::Json {
+        all.push("--json");
+    }
+    machine.run(&all)
+}
+
+/// `vibe admin <args> --json`.
+pub fn json_run(machine: &Machine, args: &[&str]) -> Run {
+    admin_run(machine, args, Printed::Json)
+}
+
+/// `vibe admin <args>` in words.
+pub fn words_run(machine: &Machine, args: &[&str]) -> Run {
+    admin_run(machine, args, Printed::Words)
+}
+
 /// How long the contract gives a counted request to show in `usage`.
 pub const USAGE_PROMISED: Duration = Duration::from_secs(15);
 
@@ -76,6 +120,15 @@ pub fn options() -> VmOptions {
 /// A program with [`options`].
 pub fn start() -> Vm {
     Vm::start(&options())
+}
+
+/// A program with [`options`]; alice owns `board`, with one Version
+/// (`fixtures/which-version.js` marked `one`).
+pub fn start_with_board() -> Vm {
+    let vm = start();
+    vm.api_as(&crate::people::alice())
+        .create_with_bundle("board", &crate::api::marked_bundle("one"));
+    vm
 }
 
 /// `POST /v1/applications/<name>/disable` with `{}`.
@@ -639,4 +692,21 @@ pub fn wait_for_printed(vm: &Vm, id: &str, text: &str, within: Duration) {
 /// `not-an-administrator`.
 pub fn assert_not_an_administrator(response: &Response) {
     assert_api_error(response, 403, "not-an-administrator");
+}
+
+/// The same instant as `utc` (`...Z`), written with the offset `+01:00`.
+pub fn shift_to_plus_one(utc: &str) -> String {
+    let (Some(date), Some(hour), Some(rest)) = (
+        utc.get(..11),
+        utc.get(11..13),
+        utc.get(13..utc.len().saturating_sub(1)),
+    ) else {
+        panic!("expected a time `YYYY-MM-DDTHH:MM:SS...Z`, got {utc:?}")
+    };
+    let hour: u32 = hour.parse().unwrap();
+    assert!(
+        hour < 23,
+        "the harness's own bound: run this test before 23:00 UTC"
+    );
+    format!("{date}{:02}{rest}+01:00", hour + 1)
 }

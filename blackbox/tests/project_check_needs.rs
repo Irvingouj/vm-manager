@@ -15,19 +15,12 @@ use blackbox::people::bea;
 use blackbox::project::{
     CHECK_TIMEOUT, KillOnDrop, NODE_20, NOTES_SCHEMA_TS, Report, Tree, check, check_args,
     check_in_words, checked_project, escapes_in, generate_migrations, manifest_ts, pids_in,
-    pulled_by_hand, schema_starting_a_child, stand_ins, still_running_after, write_checked,
+    pulled_by_hand, schema_starting_a_child, signed_in, stand_ins, still_running_after,
+    write_checked,
 };
 use blackbox::scenario::{Scenario, resource_body_with_write};
 use blackbox::tool::{Broken, Machine};
-use blackbox::{Vm, VmOptions};
 use serde_json::json;
-
-fn signed_in() -> (Vm, Machine) {
-    let vm = Vm::start(&VmOptions::new().stand_in_sign_in());
-    let machine = Machine::new();
-    machine.sign_in(&vm, &bea().in_groups(&["builders"]));
-    (vm, machine)
-}
 
 #[test]
 fn not_signed_in_is_exit_code_4() {

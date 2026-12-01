@@ -10,25 +10,16 @@ use std::time::Duration;
 
 use blackbox::api::{
     SOME_GIT_COMMIT, assert_json_content_type, assert_recent_rfc3339, assert_served_by,
-    marked_bundle, version_body,
+    marked_bundle, state_of, version_body,
 };
 use blackbox::body::sha256_hex;
 use blackbox::people::{alice, bob, mallory};
-use blackbox::{Api, User, Vm, VmOptions, assert_api_error};
+use blackbox::vm::vm;
+use blackbox::{Api, User, assert_api_error};
 use serde_json::{Value, json};
 
 /// 16 MiB, the largest body the API takes.
 const LIMIT: usize = 16 * 1024 * 1024;
-
-fn vm() -> Vm {
-    Vm::start(&VmOptions::new().stand_in_sign_in())
-}
-
-/// The Application's record and its list of Versions, to compare before
-/// and after something that must change nothing.
-fn state_of(api: &Api<'_>, name: &str) -> (Value, Vec<Value>) {
-    (api.application(name), api.versions(name))
-}
 
 #[test]
 fn a_contributor_sends_a_version_and_gets_201_with_its_record() {

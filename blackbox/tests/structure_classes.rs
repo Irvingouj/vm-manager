@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use std::fs;
 
 mod support;
-use support::{code_of, root, rust_files};
+use support::{code_of, hold, root, rust_files};
 
 /// The program's source that is read: its path from the repository's root
 /// and its text without comments and without its test module.
@@ -60,31 +60,6 @@ fn sources() -> Vec<(String, String)> {
 /// thing counted.
 fn outside(home: &str) -> Vec<(String, String)> {
     sources().into_iter().filter(|(f, _)| f != home).collect()
-}
-
-/// Checks `found` (a count a file) against `allowed`, both ways: more than
-/// allowed fails, and fewer than allowed fails until the number is lowered.
-fn hold(what: &str, advice: &str, found: &BTreeMap<String, usize>, allowed: &[(&str, usize)]) {
-    let allowed: BTreeMap<&str, usize> = allowed.iter().copied().collect();
-    let mut wrong = Vec::new();
-    for (file, has) in found {
-        let may = allowed.get(file.as_str()).copied().unwrap_or(0);
-        if *has > may {
-            wrong.push(format!(
-                "{file} has {has} of {what}; {may} allowed. {advice}"
-            ));
-        }
-    }
-    for (file, may) in allowed {
-        let has = found.get(file).copied().unwrap_or(0);
-        if has < may {
-            wrong.push(format!(
-                "{file} now has {has} of {what}, and this test allows {may}: lower the number \
-                 (the list only shrinks)."
-            ));
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The words that make a value a secret.

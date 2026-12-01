@@ -25,7 +25,7 @@ use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, install};
 use blackbox::storage::{
     FILE_BOUND, FILE_READERS, FILE_WRITERS, MARKETING, REQUEST_BODY_BOUND, STREAM_HOSTILE,
     STREAM_PUT, STREAM_READ, Storage, assert_invalid_key, assert_ok_metadata, fnv1a, place,
-    place_sparse, sampled, staging_sizes, tree,
+    place_sparse, put_request_body_path, sampled, staging_sizes, tree,
 };
 use blackbox::wait::eventually;
 use serde_json::{Value, json};
@@ -39,14 +39,6 @@ fn assert_limit_bytes(answer: &Value, context: &str) {
         (Some("limit"), Some("bytes")),
         "{context}: expected {{ error: {{ kind: \"limit\", limit: \"bytes\" }} }}, got {answer}"
     );
-}
-
-/// The path of a put of the request's own body for `key`.
-fn put_request_body_path(key: &str) -> String {
-    format!(
-        "/put-request-body?resource={MARKETING}&key={}",
-        url::form_urlencoded::byte_serialize(key.as_bytes()).collect::<String>()
-    )
 }
 
 /// A raw request to put its own body at `key`, with `length` stated and no

@@ -11,6 +11,17 @@ use crate::vm::Vm;
 /// The `git_commit` the harness sends when a test does not care which.
 pub const SOME_GIT_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
+/// The Application's record and its Versions, as `api` is answered them:
+/// what a refused change must leave as it was.
+pub fn state_of(api: &Api<'_>, name: &str) -> (Value, Vec<Value>) {
+    (api.application(name), api.versions(name))
+}
+
+/// [`state_of`] as the [`crate::people::installer`] reads it.
+pub fn state(vm: &Vm, name: &str) -> (Value, Vec<Value>) {
+    state_of(&vm.api_as(&crate::people::installer()), name)
+}
+
 /// The body of a Version: this bundle, no resources in the Declared access,
 /// and [`SOME_GIT_COMMIT`].
 pub fn version_body(bundle: &str) -> Value {

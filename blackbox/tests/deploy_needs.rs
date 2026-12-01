@@ -9,6 +9,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
+use blackbox::Vm;
 use blackbox::deploy::{
     BUILDERS, DEPLOY_TIMEOUT, Deployed, commit_all, deploy, deploy_args, deploy_project,
     deploy_with_env, project_tree, signed_in, tool_path,
@@ -19,12 +20,8 @@ use blackbox::project::{
     KillOnDrop, pids_in, schema_starting_a_child, still_running_after, type_errors,
 };
 use blackbox::sdk::TempProject;
-use blackbox::tool::{Broken, Machine, Run};
-use blackbox::{Vm, VmOptions};
-
-fn vm() -> Vm {
-    Vm::start(&VmOptions::new().stand_in_sign_in())
-}
+use blackbox::tool::{Broken, Machine, Run, assert_wrong_command_line};
+use blackbox::vm::vm;
 
 /// A committed project named `name` whose `src/db/schema.ts`, when
 /// `drizzle-kit` runs it, records its process id and a child's in a file
@@ -235,20 +232,6 @@ fn a_timeout_outside_1_to_3600_is_a_wrong_command_line() {
     assert_not_created(&vm, "timeout-board", "a wrong --timeout");
     let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--timeout", "3600"]));
     assert_eq!(deployed.version, 1);
-}
-
-/// Fails unless the run ended with `2`, said why on standard error, and
-/// printed on standard output at most the error object.
-fn assert_wrong_command_line(run: &Run) {
-    run.expect_code(2);
-    assert!(!run.stderr.trim().is_empty(), "{}", run.describe());
-    if !run.stdout.trim().is_empty() {
-        assert!(
-            run.json()["error"]["reason"].is_string(),
-            "{}",
-            run.describe()
-        );
-    }
 }
 
 #[test]

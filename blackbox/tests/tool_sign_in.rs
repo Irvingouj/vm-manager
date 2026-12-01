@@ -6,15 +6,16 @@
 
 use std::collections::BTreeSet;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use blackbox::api::parse_rfc3339;
+use blackbox::clock::unix_seconds;
 use blackbox::http::keys_of;
-use blackbox::people::{administrator, alice, bob, solo};
+use blackbox::people::{administrator, alice, bob, groups_of, solo};
 use blackbox::records::event;
 use blackbox::scenario::{ADMINISTRATORS, Scenario};
 use blackbox::tool::{Machine, NotAnInstallation, Pretender, bearer, closed_address, sign_in_args};
-use blackbox::{DOMAIN, User, Vm, VmOptions, wait};
+use blackbox::{DOMAIN, Vm, VmOptions, wait};
 use serde_json::Value;
 
 const THIRTY_DAYS: i64 = 30 * 24 * 60 * 60;
@@ -42,27 +43,13 @@ fn groups_set(value: &Value) -> BTreeSet<String> {
         .collect()
 }
 
-fn set_of(user: &User) -> BTreeSet<String> {
-    user.groups.iter().cloned().collect()
-}
-
-fn now() -> i64 {
-    i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-    )
-    .unwrap()
-}
-
 fn assert_expires_in(value: &Value, seconds: i64, slack: i64) {
     let at = value
         .as_str()
         .and_then(parse_rfc3339)
         .unwrap_or_else(|| panic!("expected `expires_at` as an RFC 3339 time, got {value}"));
     assert!(
-        (at - (now() + seconds)).abs() <= slack,
+        (at - (unix_seconds() + seconds)).abs() <= slack,
         "expected `expires_at` {seconds} s from now (within {slack} s), got {value}"
     );
 }
@@ -106,7 +93,7 @@ fn signing_in_prints_the_user_their_groups_and_the_installation() {
     assert_eq!(printed["user"], "alice");
     assert_eq!(
         groups_set(&printed["groups"]),
-        set_of(&alice().in_groups(&["readers", "staff"]))
+        groups_of(&alice().in_groups(&["readers", "staff"]))
     );
     assert_eq!(printed["platform_administrator"], false);
     assert_eq!(printed["domain"], DOMAIN);
@@ -121,7 +108,7 @@ fn signing_in_prints_the_user_their_groups_and_the_installation() {
     assert_eq!(who["user"], "alice");
     assert_eq!(
         groups_set(&who["groups"]),
-        set_of(&alice().in_groups(&["readers", "staff"]))
+        groups_of(&alice().in_groups(&["readers", "staff"]))
     );
     assert_eq!(who["platform_administrator"], false);
     assert_eq!(who["domain"], DOMAIN);
@@ -212,7 +199,7 @@ fn signing_in_again_replaces_the_credential_and_ends_the_earlier_one() {
     assert_eq!(who["user"], "bob");
     assert_eq!(
         groups_set(&who["groups"]),
-        set_of(&bob().in_groups(&["bob-team"]))
+        groups_of(&bob().in_groups(&["bob-team"]))
     );
 }
 

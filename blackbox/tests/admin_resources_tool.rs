@@ -6,7 +6,6 @@
 //! checks before it asks; the exit code of each refusal; `vibe admin --help`.
 
 use blackbox::admin::request_records;
-use blackbox::outbound_surface::signed_in;
 use blackbox::people::{administrator, alice};
 use blackbox::project::help_commands;
 use blackbox::resources::{
@@ -15,7 +14,7 @@ use blackbox::resources::{
 use blackbox::scenario::{READERS, Scenario};
 use blackbox::sealed::DEVOPS;
 use blackbox::storage::{MARKETING, Storage};
-use blackbox::tool::{Machine, Run};
+use blackbox::tool::{Machine, Run, refs, signed_in_as};
 use blackbox::wait::{self, Probe};
 use serde_json::json;
 
@@ -59,10 +58,6 @@ fn register_args(
         "--read-role".to_owned(),
         read.to_owned(),
     ]
-}
-
-fn refs(args: &[String]) -> Vec<&str> {
-    args.iter().map(String::as_str).collect()
 }
 
 #[test]
@@ -147,7 +142,7 @@ fn each_needs_a_sign_in() {
 #[test]
 fn what_the_tool_checks_before_it_asks_is_exit_code_2_and_asks_nothing() {
     let s = Scenario::start();
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     let dir = machine.root().to_string_lossy().into_owned();
     let env = [
         (READ_PASSWORD, "pw-read"),
@@ -459,7 +454,7 @@ fn storage_args(name: &str, directory: &str) -> Vec<String> {
 fn a_role_without_its_password_variable_is_exit_code_2_naming_the_variable() {
     let s = Scenario::start();
     let db = &s.db;
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     let before = request_records(&s.vm);
     let base = register_args("devops", db, &db.reader.role);
     let with = |extra: &[&str]| -> Vec<String> {
@@ -546,7 +541,7 @@ fn a_role_without_its_password_variable_is_exit_code_2_naming_the_variable() {
 fn passwords_come_from_the_environment_and_are_never_printed_or_kept() {
     let s = Scenario::start();
     let db = &s.db;
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     let structure = blackbox::resources::login_holding_nothing(db);
     let mut args = register_args("devops", db, &db.reader.role);
     args.extend([
@@ -614,7 +609,7 @@ fn passwords_come_from_the_environment_and_are_never_printed_or_kept() {
 fn register_in_words_says_it_is_registered_each_warning_and_that_no_group_has_access() {
     let s = Scenario::start();
     let db = &s.db;
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     let careless = writing_login(db, &[Evidence::Table]);
     let args = register_args("devops", db, &careless.role);
     let run = admin_run(
@@ -676,7 +671,7 @@ fn register_in_words_says_it_is_registered_each_warning_and_that_no_group_has_ac
 fn a_login_that_failed_is_a_line_each_and_exit_code_3() {
     let s = Scenario::start();
     let db = &s.db;
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     let mut args = register_args("devops", db, &db.reader.role);
     args.extend(["--write-role".to_owned(), db.writer.role.clone()]);
     let env = [
@@ -742,7 +737,7 @@ fn a_login_that_failed_is_a_line_each_and_exit_code_3() {
     )
     .json_error(3, "not-found");
     // Someone who is not an administrator.
-    let alice = signed_in(&s.vm, &alice().in_groups(&["staff"]));
+    let alice = signed_in_as(&s.vm, &alice().in_groups(&["staff"]));
     admin_run(&alice, &["resources"], &[], true).json_error(3, "not-an-administrator");
     admin_run(
         &alice,
@@ -765,7 +760,7 @@ fn register_a_storage_resource_with_a_directory() {
     let s = Storage::start();
     let dir = s.dir(MARKETING);
     std::fs::create_dir_all(&dir).unwrap();
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     let args = storage_args(MARKETING, &dir.to_string_lossy());
     let printed = admin_run(&machine, &refs(&args), &[], true).ok_json();
     assert_eq!(printed["kind"], "storage", "{printed}");
@@ -817,7 +812,7 @@ fn resources_prints_the_apis_page_and_in_words_one_block_each() {
     for n in 0..201 {
         s.grant("beta", &format!("group{n:03}"), "read");
     }
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     let api = s.admin();
     let printed = admin_run(&machine, &["resources"], &[], true).ok_json();
     assert_eq!(
@@ -890,7 +885,7 @@ fn resources_prints_the_apis_page_and_in_words_one_block_each() {
 #[test]
 fn with_no_resource_it_says_none_is_registered_and_how() {
     let s = Scenario::start();
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     let printed = admin_run(&machine, &["resources"], &[], true).ok_json();
     assert_eq!(printed, json!({ "resources": [], "next": null }));
     let words = admin_run(&machine, &["resources"], &[], false).ok_text();
@@ -910,7 +905,7 @@ fn a_resource_that_is_not_served_says_what_to_do() {
         ("not-sealed", "vibe admin resource logins"),
     ] {
         let s = not_served(problem);
-        let machine = signed_in(&s.vm, &administrator());
+        let machine = signed_in_as(&s.vm, &administrator());
         let words = wait::probe(
             std::time::Duration::from_secs(20),
             std::time::Duration::from_millis(500),
@@ -953,7 +948,7 @@ fn a_resource_that_is_not_served_says_what_to_do() {
 fn logins_replaces_prints_the_apis_answer_and_in_words_what_follows() {
     let s = Scenario::ready();
     let db = &s.db;
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     let new_read = reader_of_its_own(db);
     let careless = writing_login(db, &[Evidence::Schema]);
     // --json: the API's answer (the Resource and `warnings`).
@@ -1046,7 +1041,7 @@ fn logins_replaces_prints_the_apis_answer_and_in_words_what_follows() {
 fn logins_for_a_resource_that_was_not_served_says_it_is_served_now() {
     let s = not_served("does-not-open");
     let db = &s.db;
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     let port = db.port().to_string();
     let args = [
         "resource",
@@ -1076,12 +1071,12 @@ fn logins_for_a_resource_that_was_not_served_says_it_is_served_now() {
     assert_eq!(read["ok"]["rows"], json!([[1]]), "{read}");
     // And without the key: the refusal is `3`, `no-secret-key`.
     let keyless = not_served("no-secret-key");
-    let machine = signed_in(&keyless.vm, &administrator());
+    let machine = signed_in_as(&keyless.vm, &administrator());
     let args = ["resource", "logins", DEVOPS, "--no-write"];
     admin_run(&machine, &args, &[], true).json_error(3, "no-secret-key");
     // A connection that is not whole: `connection-incomplete`.
     let partial = not_served("does-not-open");
-    let machine = signed_in(&partial.vm, &administrator());
+    let machine = signed_in_as(&partial.vm, &administrator());
     admin_run(
         &machine,
         &[
@@ -1100,7 +1095,7 @@ fn logins_for_a_resource_that_was_not_served_says_it_is_served_now() {
 #[test]
 fn edit_prints_the_resource_and_in_words_what_changed() {
     let s = Scenario::ready();
-    let machine = signed_in(&s.vm, &administrator());
+    let machine = signed_in_as(&s.vm, &administrator());
     let printed = admin_run(
         &machine,
         &[

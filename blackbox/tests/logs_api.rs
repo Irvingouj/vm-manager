@@ -12,10 +12,9 @@ use std::time::{Duration, Instant};
 
 use blackbox::api::assert_recent_rfc3339;
 use blackbox::logs::{
-    ENTRY_PROMISED, Page, Print, encode, from_to, go_back, logs, page, post_to, printing,
+    ENTRY_PROMISED, Page, Print, board, encode, from_to, go_back, logs, page, post_to, printing,
     prints_bundle, read_after, record, records_of, wait_for_entries, wait_for_entry,
 };
-use blackbox::own_database::Own;
 use blackbox::people::{administrator, bob, carol, installer};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::records::{event, request_of};
@@ -26,16 +25,6 @@ use serde_json::{Value, json};
 // The Contributor of every Application these tests make is the
 // [`installer`]; bob, in `staff`, is not a Contributor, and the
 // Application serves his requests.
-
-/// A program with the stand-in sign-in and a Platform administrators'
-/// Group, and `board`: `fixtures/prints.js` marked `v1`, printing
-/// `at_load` lines while it loads.
-fn board(at_load: usize) -> Own {
-    let own = Own::start();
-    own.api()
-        .create_with_bundle("board", &prints_bundle("v1", at_load));
-    own
-}
 
 /// A `GET <path>` of `board` as [`bob`], which prints nothing.
 fn quiet(vm: &Vm, path: &str) -> Response {

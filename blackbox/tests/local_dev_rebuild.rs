@@ -14,9 +14,9 @@ use blackbox::dev::{Dev, html_unescaped};
 use blackbox::generate::{Generated, NOTES_WITH_TITLE_SCHEMA_TS, generate};
 use blackbox::http::keys_of;
 use blackbox::local::{
-    APP, BUILDER, Board, DEVOPS, Local, OUTSIDER, dev_json, handler, local_project, write_dev_json,
+    APP, BUILDER, Board, DEVOPS, Local, OUTSIDER, dev_json, local_project, notes_project,
+    write_dev_json,
 };
-use blackbox::project::NOTES_SCHEMA_TS;
 use blackbox::sdk::TempProject;
 use serde_json::{Value, json};
 
@@ -36,17 +36,6 @@ fn change_code(project: &TempProject, from: &str, to: &str) {
         "the harness's own check: {from:?} is in the code"
     );
     fs::write(&path, changed).unwrap();
-}
-
-fn notes_project(local: &Local) -> TempProject {
-    let project = local_project(&local.machine, NAME, &[]);
-    project.write("src/db/schema.ts", NOTES_SCHEMA_TS);
-    project.write("src/index.ts", &handler(false, true));
-    Generated::made(
-        &generate(&local.machine, &project.dir, &["--name", "add_notes"]),
-        &project.dir,
-    );
-    project
 }
 
 #[test]
@@ -121,7 +110,7 @@ fn nothing_is_rebuilt_when_nothing_changed() {
 #[test]
 fn a_migration_generated_while_it_runs_is_applied_before_the_next_request() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     let dev = Dev::start(&local, &project.dir, NAME);
     let mut browser = dev.browser();
     browser.choose(OUTSIDER);
@@ -284,7 +273,7 @@ fn a_project_that_does_not_build_is_answered_500_with_the_reason_and_message_unt
 #[test]
 fn test_rows_that_fail_are_answered_with_the_page_until_the_file_is_corrected() {
     let local = Local::new();
-    let project = notes_project(&local);
+    let project = notes_project(&local, NAME);
     let dev = Dev::start(&local, &project.dir, NAME);
     let mut browser = dev.browser();
     browser.choose(OUTSIDER);

@@ -1082,3 +1082,47 @@ pub fn start_aged(people: &[crate::oidc::Person], admin: &str) -> (Site, Aged) {
     });
     (site, Aged { db, place })
 }
+
+/// Fails unless `answer` is the origin rule's `403`, in `text/plain`.
+pub fn assert_plain_403(answer: &Response, context: &str) {
+    assert!(
+        answer.status == 403
+            && answer
+                .header("content-type")
+                .is_some_and(|t| t.to_ascii_lowercase().starts_with("text/plain")),
+        "{context}: expected the origin rule's `403`, `text/plain`\n{}",
+        answer.describe()
+    );
+}
+
+/// Keeps the first refusal's body in `first` (with `what` it answered), and
+/// fails unless every later one (`response`, to `who`) is that body byte for
+/// byte.
+pub fn assert_same_body(
+    first: &mut Option<(String, Vec<u8>)>,
+    response: &Response,
+    what: &str,
+    who: &str,
+) {
+    match first {
+        None => *first = Some((what.to_owned(), response.body().to_vec())),
+        Some((was, body)) => assert!(
+            body.as_slice() == response.body(),
+            "{who}: expected the refusal of {what} to be byte for byte that of {was}\n{}",
+            response.describe()
+        ),
+    }
+}
+
+/// The one element of `page` that says `data-vm-resource` is `name`.
+pub fn element<'a>(page: &'a Page, name: &str) -> Element<'a> {
+    let found = page.root().with_attr_value("data-vm-resource", name);
+    match found.as_slice() {
+        [one] => *one,
+        _ => panic!(
+            "expected one element `data-vm-resource={name:?}`, found {}\n{}",
+            found.len(),
+            page.describe()
+        ),
+    }
+}

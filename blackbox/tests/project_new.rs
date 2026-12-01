@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 
 use blackbox::project::{Tree, help_commands, new_args, stand_ins, template_files};
-use blackbox::tool::{Broken, Machine, Run, set_mode};
+use blackbox::tool::{Broken, Machine, assert_wrong_command_line, set_mode};
 use serde_json::{Value, json};
 
 /// Fails unless what `vibe new --json` printed is the contract's object for
@@ -381,20 +381,6 @@ fn vm_help_lists_new_and_check() {
         let own = machine.run(&[command, "--help"]);
         own.expect_code(0);
         assert!(own.stdout.contains("--json"), "{}", own.describe());
-    }
-}
-
-/// Fails unless the run ended with `2`, said why on standard error, and
-/// printed on standard output at most the error object.
-fn assert_wrong_command_line(run: &Run) {
-    run.expect_code(2);
-    assert!(!run.stderr.trim().is_empty(), "{}", run.describe());
-    if !run.stdout.trim().is_empty() {
-        assert!(
-            run.json()["error"]["reason"].is_string(),
-            "{}",
-            run.describe()
-        );
     }
 }
 

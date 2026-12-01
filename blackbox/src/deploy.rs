@@ -25,7 +25,11 @@
 //! - the project's tree without `.git` ([`project_tree`]), to say that a
 //!   deploy wrote nothing in the project;
 //! - the fingerprint a pulled definition's second line gives
-//!   ([`fingerprint_in`]).
+//!   ([`fingerprint_in`]);
+//! - a project with `notes` and the rows its migration seeds, by hand or
+//!   generated ([`notes_project`], [`hand_written`], [`generated`]), an
+//!   Application's own database ([`own`]) and how many Versions it has with
+//!   which one serves ([`versions_of`]).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -35,11 +39,14 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::generate::{Generated, NOTES_WITH_TITLE_SCHEMA_TS, generate, project_with};
+use crate::own_database::OwnDatabase;
 use crate::people::dana;
 use crate::program::run_to_exit;
 use crate::project::{Tree, checked_project, manifest_ts};
 use crate::sdk::{TempProject, Tooled};
-use crate::tool::{Machine, Run};
+use crate::tool::{Machine, Run, signed_in_as};
+use crate::vm::Vm;
 
 /// How long a `vibe deploy` may take before the harness gives up: above the
 /// command's 120 s wait for the installation's answer, below the check's own
@@ -275,10 +282,62 @@ export default defineApp(manifest, {
 pub const BUILDERS: &str = "builders";
 
 /// A machine signed in to `vibe` as [`dana`] in [`BUILDERS`].
-pub fn signed_in(vm: &crate::vm::Vm) -> Machine {
-    let machine = Machine::new();
-    machine.sign_in(vm, &dana().in_groups(&[BUILDERS]));
-    machine
+pub fn signed_in(vm: &Vm) -> Machine {
+    signed_in_as(vm, &dana().in_groups(&[BUILDERS]))
+}
+
+/// The rows the second migration of a [`notes_project`] puts in.
+pub const SEED: &str = "INSERT INTO \"notes\" (\"body\", \"title\") VALUES ('first', 'kept title'), ('second', NULL);\n";
+
+/// Writes `sql` into a new empty migration of the project named `name`
+/// (`vibe generate --empty --name <name>`); returns its tag.
+pub fn hand_written(machine: &Machine, project: &TempProject, name: &str, sql: &str) -> String {
+    let made = Generated::made(
+        &generate(machine, &project.dir, &["--empty", "--name", name]),
+        &project.dir,
+    );
+    fs::write(project.dir.join(&made.file), sql).unwrap();
+    made.name
+}
+
+/// Changes the own schema to `schema` and runs `vibe generate` (with these
+/// arguments), which must generate a migration; its tag.
+pub fn generated(
+    machine: &Machine,
+    project: &TempProject,
+    schema: &str,
+    extra: &[&str],
+) -> Generated {
+    project.write("src/db/schema.ts", schema);
+    Generated::made(&generate(machine, &project.dir, extra), &project.dir)
+}
+
+/// The project named `name`: an own table `notes` (`id`, `body`, `title`)
+/// made by its first migration and two rows ([`SEED`]) put in by a second,
+/// hand-written one, in a repository of its own, committed.
+pub fn notes_project(machine: &Machine, label: &str, name: &str) -> TempProject {
+    let project = project_with(label, NOTES_WITH_TITLE_SCHEMA_TS);
+    project.write("manifest.ts", &manifest_ts(name, "{}"));
+    hand_written(machine, &project, "seed_notes", SEED);
+    init_repository(&project.dir);
+    commit_all(&project.dir, "notes and their rows");
+    project
+}
+
+/// The own database of the Application `name`, which must have one.
+pub fn own(vm: &Vm, name: &str) -> OwnDatabase {
+    OwnDatabase::find(vm.platform(), name)
+        .unwrap_or_else(|| panic!("expected an own database for {name:?}"))
+}
+
+/// The Application's Versions and which one serves, as [`dana`] in
+/// [`BUILDERS`] reads them.
+pub fn versions_of(vm: &Vm, name: &str) -> (usize, Value) {
+    let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    (
+        api.versions(name).len(),
+        api.application(name)["serving_version"].clone(),
+    )
 }
 
 /// An ambient module declared for the compiler only: `tsc` finds its types,

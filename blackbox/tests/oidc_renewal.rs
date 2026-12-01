@@ -400,14 +400,6 @@ fn a_renewal_goes_on_when_the_request_that_began_it_goes_away() {
     );
 }
 
-fn status(code: u16, error: &str, description: &str) -> TokenStatus {
-    TokenStatus {
-        status: code,
-        error: error.to_owned(),
-        description: description.to_owned(),
-    }
-}
-
 #[test]
 fn a_408_429_or_5xx_at_a_renewal_is_503_and_the_session_stays() {
     for code in [408, 429, 500, 503] {
@@ -417,8 +409,11 @@ fn a_408_429_or_5xx_at_a_renewal_is_503_and_the_session_stays() {
         at.sign_in(&mut browser, "honest", "/");
         at.provider.set_groups(ADA, &["devops"]);
         wait_past(signed_in, Duration::from_secs(2));
-        at.provider
-            .token_status(Some(status(code, "temporarily_unavailable", "try later")));
+        at.provider.token_status(Some(TokenStatus::new(
+            code,
+            "temporarily_unavailable",
+            "try later",
+        )));
         let answer = at.get_json(&mut browser, "honest", "/");
         assert_eq!(answer.status, 503, "{code}\n{}", answer.describe());
         assert!(
@@ -454,7 +449,7 @@ fn another_4xx_at_a_renewal_ends_the_session_and_its_description_is_never_logged
     wait_past(signed_in, Duration::from_secs(2));
     let description = "harness-description-Zq81vB-never-logged";
     at.provider
-        .token_status(Some(status(400, "invalid_request", description)));
+        .token_status(Some(TokenStatus::new(400, "invalid_request", description)));
     at.assert_no_session(
         &mut browser,
         "honest",

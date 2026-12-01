@@ -2,7 +2,8 @@
 //! "Outbound calls": "The list", "The tool", "The Dashboard", "The
 //! instruction file"): the list's three requests as a named User, the
 //! shape of what they answer, a reading of the list, the entries of the
-//! program's log that a change leaves, and a tool signed in as a User.
+//! program's log that a change leaves (a tool signed in as a User is
+//! [`crate::tool::signed_in_as`]).
 //!
 //! What a call does with the list (the decision, the wire, the Operation
 //! log's entries) is the core's tests' (`outbound_*` with `src/outbound.rs`).
@@ -17,7 +18,6 @@ use crate::api::{assert_json_content_type, assert_recent_rfc3339};
 use crate::http::{Request, Response, User};
 use crate::logs::encode;
 use crate::people::administrator;
-use crate::tool::Machine;
 use crate::vm::Vm;
 use crate::wait::poll_until;
 
@@ -235,13 +235,6 @@ pub fn wait_for_records(vm: &Vm, event: &str, host: &str, count: usize) -> Vec<V
 /// the program's log has.
 pub fn change_records(vm: &Vm) -> usize {
     logged(vm, "outbound-host-added").len() + logged(vm, "outbound-host-removed").len()
-}
-
-/// A tool of a machine of its own, signed in as this User.
-pub fn signed_in(vm: &Vm, user: &User) -> Machine {
-    let machine = Machine::new();
-    machine.sign_in(vm, user);
-    machine
 }
 
 /// How many `request` records the program's log has: what tells whether a
