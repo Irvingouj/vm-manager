@@ -27,6 +27,24 @@
 //! - at most [`MAX_GUEST_MADE`] numbers are noted as streams the code made
 //!   ([`BodyStreams::mark_guest`]): one more is not noted, and the stream is
 //!   then no stream of the code's.
+//!
+//! What the table holds at most, then (read from the code, not measured).
+//! Bytes are only in queues, 17 messages of at most `wire::MAX_BODY_CHUNK`
+//! (64 KiB) each, about 1.1 MiB a stream, and a queue holds bytes only for a
+//! body something took: a file's body until it is read to its end or
+//! cancelled, and a put's body from its decision on (16 files open at once
+//! for a request, "Storage: Bounds"), an outbound call's request body and its
+//! answer's body (8 calls under way), the request's own body and the
+//! response (one each). About 34 queues, under 40 MiB a request. A body of
+//! the code's that a call names is drained only once the call has taken it;
+//! a call that is refused, or fails before it takes its body, closes and
+//! forgets the stream it named (`runner::host`'s `prepare_call_bodies` and
+//! `finish_call_bodies`), so that body leaves nothing here. What else is
+//! open holds no bytes: a number, an empty queue and a mark (a stream the
+//! code made, noted until it ends or its request does), a few hundred bytes
+//! each, at most [`MAX_OPEN`] of them (under 8 MiB). No lower [`MAX_OPEN`]
+//! was taken: a request may rightly name a stream of its own in each of its
+//! 1,024 calls not yet answered, 16 bodies each.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -330,6 +348,17 @@ impl BodyStreams {
         }
         state.guest.insert(stream);
         true
+    }
+
+    /// Closes a stream the code's call did not take, and forgets it as one
+    /// of the code's: nothing of it stays.
+    pub fn forget_guest(&self, stream: StreamId) {
+        let removed = {
+            let mut state = self.state.lock();
+            state.guest.remove(&stream);
+            state.open.remove(&stream)
+        };
+        drop(removed);
     }
 
     /// Whether the code made a stream of that number in this request.

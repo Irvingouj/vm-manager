@@ -23,9 +23,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::local::RequestCallBounds;
 use vibe_protocol::boundary::{
-    self, Activity, BindingCall, BodyDescription, BodyHandoff, BodyMarkerKind, BodyMessage,
-    CallBody, CallDecision, CallHead, ConsoleLevel, EngineEventSender, EngineMessage, FetchCall,
-    HostCall, PlatformCall, PrintPhase,
+    self, Activity, BindingCall, BodyDescription, BodyFate, BodyHandoff, BodyMarkerKind,
+    BodyMessage, CallBody, CallDecision, CallHead, ConsoleLevel, EngineEventSender, EngineMessage,
+    FetchCall, HostCall, PlatformCall, PrintPhase,
 };
 use vibe_protocol::open::{Open, lenient};
 use vibe_protocol::task::OwnedTask;
@@ -352,7 +352,14 @@ impl EngineHostOps {
         };
         let streams = Arc::clone(streams);
         let local_stream = description.local_stream;
+        // A stream of the code's own named by the call is the call's from
+        // the call on: until the program decides, a cancel of it does
+        // nothing (vendor/VENDORED.md, patch 54); taken, it is `taken`.
+        // Let go when this task ends, whatever ends it.
+        let hold = (description.marker == BodyMarkerKind::Pumped)
+            .then(|| CallHold::new(Arc::clone(&streams), local_stream));
         let task = OwnedTask::spawn(async move {
+            let _hold = hold;
             let handoff = requested.await.ok();
             let taken = matches!(handoff, Some(BodyHandoff::Taken));
             if let Some(claim) = claim {
@@ -430,6 +437,26 @@ impl EngineHostOps {
         let mut fillers = self.fillers.lock();
         fillers.retain(|task| !task.is_finished());
         fillers.push(task);
+    }
+}
+
+/// A call's hold on a stream of the code's own while the program decides
+/// (`StreamManager::hold_for_call`), let go when dropped.
+struct CallHold {
+    streams: Arc<StreamManager>,
+    stream: StreamId,
+}
+
+impl CallHold {
+    fn new(streams: Arc<StreamManager>, stream: StreamId) -> Self {
+        streams.hold_for_call(stream);
+        Self { streams, stream }
+    }
+}
+
+impl Drop for CallHold {
+    fn drop(&mut self) {
+        self.streams.release_call_hold(self.stream);
     }
 }
 
@@ -788,22 +815,21 @@ impl OperationsHandler for EngineHostOps {
         let operation = name.to_owned();
         let host = self;
         let program = Arc::clone(&self.program);
-        // The bodies the code's own streams are pumped into: if the program
-        // answers without having said what it did with one, it never asked
-        // for it, and the answer says so.
-        let pumped: Vec<StreamId> = binding_bodies
+        // The bodies the code's own streams are pumped into, by their index
+        // among the call's: what became of each is the program's to say, in
+        // its answer.
+        let pumped: Vec<usize> = binding_bodies
             .iter()
-            .filter(|body| matches!(body.description.marker, BodyMarkerKind::Pumped))
-            .map(|body| body.description.local_stream)
+            .enumerate()
+            .filter(|(_, body)| matches!(body.description.marker, BodyMarkerKind::Pumped))
+            .map(|(index, _)| index)
             .collect();
         Box::pin(async move {
-            let mut answer = program.invoke(call, binding_bodies).await;
-            // Every body is asked about (and its note taken out), so that the
-            // program holds no note of a call that is answered.
-            let mut handed_back = false;
-            for local in &pumped {
-                handed_back |= !program.take_told_of_body(*local);
-            }
+            let said = program.invoke_said(call, binding_bodies).await;
+            let handed_back = pumped
+                .iter()
+                .any(|index| said.fate(*index) == BodyFate::HandedBack);
+            let mut answer = said.answer;
             if handed_back {
                 answer = mark_handed_back(answer);
             }

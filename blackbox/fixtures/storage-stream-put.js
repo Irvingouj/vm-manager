@@ -42,6 +42,18 @@
 //       { held: true } (blackbox/tests/process_fault_operations.rs: the
 //       request is still in flight, its puts being carried out, when its
 //       engine process is killed)
+//   /own-stream-puts-oom { resource, keyPrefix, count }
+//       `count` puts of streams that never yield a byte, none awaited; 300
+//       ms later `new Array(2**27).fill(0)`: the engine ends its process
+//       (blackbox/tests/process_fault_operations.rs)
+//   /pumped-cancel { resource, key, variant, chunks: [a, b, c] }
+//       a put whose body is a stream of the platform's own kind made by
+//       hand (`__responseStreamCreate()`, `{ $pumped: id }`), two chunks
+//       written, then `__nativeStreamCancel(id)`: variant "end" writes the
+//       third chunk and ends the stream, then awaits the put: { cancel,
+//       steps, answer }; variant "go-on" answers after 500 ms without ending
+//       it: { cancel, steps, settledBeforeAnswer }
+//       (blackbox/tests/storage_stream_taken.rs)
 //   /copy-after-replace { resource, from, to, replaceWith }
 //       get `from`, put `replaceWith` at `from` (which leaves the body got
 //       before untouched: the file as it was opened), then put that body at
@@ -549,6 +561,55 @@ globalThis.default = {
         }
         await sleep(Number(b.holdMs || 20000));
         return json({ held: true });
+      }
+      case "/own-stream-puts-oom": {
+        for (let i = 0; i < Number(b.count || 4); i++) {
+          call("storage.put", {
+            resource: b.resource,
+            key: `${b.keyPrefix || "held"}/${i}.bin`,
+            body: stalledStream(),
+          });
+        }
+        await sleep(300);
+        return json({ length: new Array(2 ** 27).fill(0).length });
+      }
+      case "/pumped-cancel": {
+        const enc = new TextEncoder();
+        const id = globalThis.__responseStreamCreate();
+        let settled = false;
+        const started = call("storage.put", {
+          resource: b.resource,
+          key: b.key,
+          body: { $pumped: id },
+        }).then((answer) => {
+          settled = true;
+          return answer;
+        });
+        const steps = {};
+        try {
+          await globalThis.__responseStreamWrite(id, enc.encode(b.chunks[0]));
+          await globalThis.__responseStreamWrite(id, enc.encode(b.chunks[1]));
+        } catch (e) {
+          steps.writeThrew = message(e);
+        }
+        const cancel = {};
+        try {
+          globalThis.__nativeStreamCancel(id);
+          cancel.ok = true;
+        } catch (e) {
+          cancel.threw = message(e);
+        }
+        if (b.variant === "end") {
+          try {
+            await globalThis.__responseStreamWrite(id, enc.encode(b.chunks[2]));
+            globalThis.__responseStreamEnd(id);
+          } catch (e) {
+            steps.finishThrew = message(e);
+          }
+          return json({ cancel, steps, answer: await started });
+        }
+        await sleep(500);
+        return json({ cancel, steps, settledBeforeAnswer: settled });
       }
       case "/own-stream-puts": {
         const count = Number(b.count || 16);

@@ -403,6 +403,21 @@ pub struct Decision {
     /// The reason, when refused, for the `host-call` record.
     pub refused: Option<&'static str>,
     pub answer: Answer,
+    /// Whether the answer needed no work: said by the kind of the decision,
+    /// never by how far the work has got when somebody looks.
+    pub ready: Ready,
+}
+
+/// Whether a decision's answer needs work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ready {
+    /// Answered as the call was made, with no work done and no entry
+    /// written (`malformed`, a bound, a refusal of a request that has
+    /// ended): a body of the code's own the call named was never asked for.
+    AtOnce,
+    /// The answer takes work (an operation run, a refusal logged): a body
+    /// the call named is the call's, taken or not.
+    Later,
 }
 
 /// What taking a call's place at its size came to.
@@ -419,6 +434,7 @@ impl Decision {
         Self {
             refused,
             answer: Box::pin(std::future::ready(said.into_boundary())),
+            ready: Ready::AtOnce,
         }
     }
 
@@ -430,6 +446,7 @@ impl Decision {
         Self {
             refused,
             answer: Box::pin(async move { answer.await.into_boundary() }),
+            ready: Ready::Later,
         }
     }
 
@@ -1728,5 +1745,34 @@ impl Work {
             own_database: self.target.name().is_none(),
             error: error.to_string(),
         });
+    }
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::{Decision, Failed, Ready, Refusal, Said, malformed};
+
+    /// The kind of a decision says whether its answer needed work, whatever
+    /// the work has got to when somebody looks: a call found `malformed`, or
+    /// refused with no entry (its request ended), is answered with none; an
+    /// operation, or a refusal logged by an operation's task, takes work.
+    #[test]
+    fn whether_a_decision_needs_work_is_its_kind() {
+        assert_eq!(malformed("`key` must be a string").ready, Ready::AtOnce);
+        assert_eq!(
+            Decision::refused(&Refusal::no_request()).ready,
+            Ready::AtOnce
+        );
+        let pending = Decision::pending(Some("not-declared"), async {
+            Said::from(Failed::unavailable())
+        });
+        assert_eq!(pending.ready, Ready::Later);
+        let ready_at_once =
+            Decision::pending(None, std::future::ready(Said::from(Failed::unavailable())));
+        assert_eq!(
+            ready_at_once.ready,
+            Ready::Later,
+            "a decision that took work stays one, even when its answer is already there"
+        );
     }
 }

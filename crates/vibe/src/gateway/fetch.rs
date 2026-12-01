@@ -405,9 +405,14 @@ impl PlatformGateway {
         let entry_host = host.clone();
         let has_entry =
             host.is_some() || matches!(reason, super::NO_REQUEST | super::APPLICATION_DISABLED);
-        let answer: Pending = if !has_entry {
+        // The kind of the decision says whether the call took work: a
+        // refusal with no entry, or one answered at once while no request
+        // is in flight, is answered with none (a body of the code's own is
+        // handed back); a refusal in flight is answered once its entry is
+        // written (the body stays the call's).
+        let decision = if !has_entry {
             drop(admitted);
-            Box::pin(std::future::ready(said))
+            Decision::answered(Some(reason), said)
         } else {
             let log = Arc::clone(&self.log);
             let in_flight = Arc::clone(in_flight);
@@ -420,7 +425,7 @@ impl PlatformGateway {
                 said
             };
             if activity.is_in_flight() {
-                self.spawn_answer(write, admitted)
+                Decision::pending(Some(reason), self.spawn_answer(write, admitted))
             } else {
                 // Answered at once: the runtime may not settle a call made
                 // while no event runs. Its entry is written meanwhile; past
@@ -438,13 +443,10 @@ impl PlatformGateway {
                         },
                     }),
                 }
-                Box::pin(std::future::ready(Said::refusal(refusal)))
+                Decision::answered(Some(reason), Said::refusal(refusal))
             }
         };
-        FetchDecision {
-            decision: Decision::pending(Some(reason), answer),
-            host,
-        }
+        FetchDecision { decision, host }
     }
 
     /// Runs `future` as a task of the gateway's and answers what it

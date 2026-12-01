@@ -259,6 +259,18 @@ pub enum BodyMessage {
 pub const SOURCE_GONE: &str = "the body's source went away before its end";
 
 pub type BodyReceiver = mpsc::Receiver<BodyMessage>;
+
+/// A body that cannot be had (no table of streams, nothing under its
+/// number, the exchange that would bring it broke or was refused): its
+/// source is gone, which its reader is told as [`BodyMessage::Gone`], never
+/// as a failure of the body.
+#[must_use]
+pub fn gone_body() -> BodyReceiver {
+    let (sender, receiver) = mpsc::channel(1);
+    // The one place of a channel just made: it is free.
+    drop(sender.try_send(BodyMessage::Gone));
+    receiver
+}
 pub type BodySender = mpsc::Sender<BodyMessage>;
 
 /// One piece of a body as the vendored runtime streams it: its
@@ -428,6 +440,49 @@ pub enum BodyHandoff {
     Released,
 }
 
+/// What a call did with one body of the code's own it named, said by the
+/// program with the call's answer (never inferred from what the engine
+/// process has seen of the call so far).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BodyFate {
+    /// Never asked for: the call was answered with no work done. The code's
+    /// stream is given back as a call never made leaves it (the glue cancels
+    /// it and lets go of its reader).
+    HandedBack,
+    /// The call's: it took the body, or it went on to work without it. The
+    /// code's stream stays locked.
+    Kept,
+}
+
+/// A call's answer and what it did with each body it named, by the body's
+/// index among the call's.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CallAnswer {
+    /// What the code receives.
+    pub answer: Open,
+    /// One fate for each body of the call, in its order.
+    pub bodies: Vec<BodyFate>,
+}
+
+impl CallAnswer {
+    /// An answer with every one of `bodies` bodies given the same fate.
+    pub fn with_every(answer: Open, bodies: usize, fate: BodyFate) -> Self {
+        Self {
+            answer,
+            bodies: vec![fate; bodies],
+        }
+    }
+
+    /// What the call did with its body at `index`; a body the answer does
+    /// not speak of was never asked for.
+    pub fn fate(&self, index: usize) -> BodyFate {
+        self.bodies
+            .get(index)
+            .copied()
+            .unwrap_or(BodyFate::HandedBack)
+    }
+}
+
 pub struct CallBody {
     pub description: BodyDescription,
     pub chunks: Option<BodyReceiver>,
@@ -573,24 +628,26 @@ pub trait Program: Send + Sync {
     /// One call of Application code, answered with what the code receives.
     fn invoke<'a>(&'a self, call: BindingCall, bodies: Vec<CallBody>) -> ProgramFuture<'a, Open>;
 
+    /// One call, answered with what the code receives and what the call did
+    /// with each body it named ([`BodyFate`]). A program that is in the
+    /// engine's own process keeps every body it was given.
+    fn invoke_said<'a>(
+        &'a self,
+        call: BindingCall,
+        bodies: Vec<CallBody>,
+    ) -> ProgramFuture<'a, CallAnswer> {
+        let count = bodies.len();
+        Box::pin(async move {
+            CallAnswer::with_every(self.invoke(call, bodies).await, count, BodyFate::Kept)
+        })
+    }
+
     /// Resolves when the program has decided `calls` of the calls the request
     /// made while it was in flight (each decided once: answered at its head,
     /// or its operation decided with its `host-call` record written). A
     /// program that decides each call as it is made is done at once.
     fn calls_decided(&self, _calls: u64) -> ProgramFuture<'_, ()> {
         Box::pin(std::future::ready(()))
-    }
-
-    /// Whether the program said, before it answered the call just made (and
-    /// the note is taken out, so that it is asked once), what
-    /// it did with the body whose stand-in in the engine is `local_stream`
-    /// (it took it, or it did not and said so after its own work). A body it
-    /// said nothing of was never asked for: the program answered the call
-    /// first, with no work done, and the code's stream is given back whole
-    /// (the glue cancels it and lets go of its reader). A program that is in
-    /// the engine's own process says it always.
-    fn take_told_of_body(&self, _local_stream: u64) -> bool {
-        true
     }
 
     fn take_body(&self, stream: u64, remaining: Duration) -> ProgramFuture<'_, BodyReceiver>;
@@ -646,4 +703,16 @@ pub fn unavailable_answer() -> Open {
     };
     // A shape of two fixed members always writes; `null` would be a defect.
     Open::from_typed(&answer).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod gone_tests {
+    use super::{BodyMessage, gone_body};
+
+    #[tokio::test]
+    async fn a_body_that_cannot_be_had_says_its_source_is_gone_and_nothing_more() {
+        let mut body = gone_body();
+        assert!(matches!(body.recv().await, Some(BodyMessage::Gone)));
+        assert!(body.recv().await.is_none());
+    }
 }

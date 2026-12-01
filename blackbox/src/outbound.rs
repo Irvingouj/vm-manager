@@ -455,7 +455,20 @@ impl Reply {
 
 type Script = dyn Fn(&Seen) -> Reply + Send + Sync;
 
+/// When the origin answers a request.
+#[derive(Clone, Copy, Debug)]
+enum Answering {
+    /// As the script says, once the request's body has been read.
+    AfterBody,
+    /// Status and headers at once, when the head arrives, before a byte of
+    /// the body is read; then the body is read to its end; then the answer's
+    /// body, `<bytes read> <sha256 of them>`, and its end
+    /// ([`Origin::answers_at_the_head`]).
+    AtTheHead,
+}
+
 struct Shared {
+    answering: Mutex<Answering>,
     wire: Wire,
     script: Mutex<Arc<Script>>,
     seen: Mutex<Vec<Seen>>,
@@ -509,6 +522,7 @@ impl Origin {
 
     fn on(port: u16, listeners: Vec<TcpListener>, wire: Wire) -> Self {
         let shared = Arc::new(Shared {
+            answering: Mutex::new(Answering::AfterBody),
             wire,
             script: Mutex::new(Arc::new(|_: &Seen| Reply::ok(b"ok"))),
             seen: Mutex::new(Vec::new()),
@@ -546,6 +560,15 @@ impl Origin {
     /// Answers as `script` says from now on.
     pub fn script(&self, script: impl Fn(&Seen) -> Reply + Send + Sync + 'static) {
         *locked(&self.shared.script) = Arc::new(script);
+    }
+
+    /// From now on answers each request's status and headers (`200`, a
+    /// chunked body) at once, when its head arrives, before reading a byte
+    /// of the request's body; then reads the body to its end; then writes
+    /// the answer's body, `<bytes read> <sha256 of them in lower-case hex>`,
+    /// and ends it. The script is not used while this holds.
+    pub fn answers_at_the_head(&self) {
+        *locked(&self.shared.answering) = Answering::AtTheHead;
     }
 
     /// Answers every request with this reply.
@@ -991,6 +1014,12 @@ fn serve_request(
         len: 0,
         head: Vec::new(),
     };
+    let answering = *locked(&conn.shared.answering);
+    if let Answering::AtTheHead = answering {
+        conn.send(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\n\r\n",
+        )?;
+    }
     let mut complete = true;
     if chunked {
         loop {
@@ -1066,6 +1095,14 @@ fn serve_request(
         complete,
         sni,
     );
+    if let Answering::AtTheHead = answering {
+        let text = format!("{} {}", seen.body_len, seen.body_sha256);
+        let mut wire = format!("{:x}\r\n", text.len()).into_bytes();
+        wire.extend_from_slice(text.as_bytes());
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        conn.send(&wire)?;
+        return Ok(true);
+    }
     let script = Arc::clone(&locked(&conn.shared.script));
     let reply = script(&seen);
     answer(conn, &reply, method)

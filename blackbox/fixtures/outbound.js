@@ -793,6 +793,7 @@ globalThis.default = {
         const env = {};
         const outs = {};
         const started = {};
+        const settled = {};
         const lookup = (ref) => ref.slice(1).split(".").reduce((v, k) => (v == null ? v : v[k]), env);
         const resolveDeep = (v) => {
           if (typeof v === "string" && v.startsWith("@")) return lookup(v);
@@ -837,7 +838,12 @@ globalThis.default = {
             if (step.create) env[step.create] = globalThis.__responseStreamCreate();
             else if (step.reqbody) env[step.reqbody] = request.body._nativeStreamId;
             else if (step.call) note(step.call, await call(resolveDeep(step.args)));
-            else if (step.start) started[step.start] = call(resolveDeep(step.args));
+            else if (step.start)
+              started[step.start] = call(resolveDeep(step.args)).then((v) => {
+                settled[step.start] = true;
+                return v;
+              });
+            else if (step.cancel !== undefined) globalThis.__nativeStreamCancel(resolveDeep(step.cancel));
             else if (step.await) note(step.await, await started[step.await]);
             else if (step.write !== undefined) {
               const bytes = step.text !== undefined ? enc.encode(step.text) : pattern(step.bytes || 0, 3);
@@ -849,7 +855,7 @@ globalThis.default = {
             outs["step-threw-" + Object.keys(step)[0]] = message(e);
           }
         }
-        return json({ outs });
+        return json({ outs, settled });
       }
       case "/globals":
         return json(Object.getOwnPropertyNames(globalThis).filter((n) => n.startsWith("__")));

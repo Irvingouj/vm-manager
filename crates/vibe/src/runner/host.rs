@@ -9,11 +9,12 @@ use tokio::sync::{mpsc, watch};
 
 use crate::body_streams::{self, BodyStreams};
 use crate::boundary::{
-    self, Activity, Admission, BindingCall, BodyHandoff, BodyMarkerKind, BodyMessage, BodyReceiver,
-    CallBody, CallDecision, CallHead, FetchCall, HostCall, Permit, Program, ProgramFuture,
+    self, Activity, Admission, BindingCall, BodyFate, BodyHandoff, BodyMarkerKind, BodyMessage,
+    BodyReceiver, CallAnswer, CallBody, CallDecision, CallHead, FetchCall, HostCall, Permit,
+    Program, ProgramFuture,
 };
 use crate::gateway::{
-    Admit, Decision, Failed, FetchDecision, Gateway, Guard, LIMIT, LimitWord, Refusal, Said,
+    Admit, Decision, Failed, FetchDecision, Gateway, Guard, LIMIT, LimitWord, Ready, Refusal, Said,
 };
 use crate::log;
 use crate::open::Open;
@@ -27,8 +28,9 @@ pub struct RequestProgram {
     gateway: Arc<dyn Gateway>,
     body_tasks: Mutex<Vec<ProgramBodyTask>>,
     guest_streams: Mutex<HashMap<u64, u64>>,
-    // At most one entry per source named by the request's 1,024 bounded
-    // calls, plus its one request-body stream.
+    // At most one entry per source named by a call being decided (the
+    // request's 1,024 bounded calls): an entry no call holds is forgotten
+    // when a call is decided.
     // Serializing its short handoff decision prevents concurrent calls from
     // taking a temporary receiver installed by a call that will be refused.
     body_locks: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
@@ -105,7 +107,13 @@ impl TakenBefore {
 }
 
 struct PendingCallBody {
+    /// The body's index among the call's.
+    index: usize,
     stream: u64,
+    /// The code's number of its stream (a pumped body's), and whether this
+    /// call made the program's stream for it.
+    local: u64,
+    made: Made,
     marker: BodyMarkerKind,
     chunks: Option<BodyReceiver>,
     sender: Option<mpsc::Sender<BodyMessage>>,
@@ -226,7 +234,9 @@ impl RequestProgram {
     async fn take_place(&self, head: &CallHead, size: u64) -> Result<Guard, Open> {
         match self.gateway.admit(&self.in_flight, size) {
             Admit::Taken(guard) => Ok(guard),
-            Admit::Refused(Decision { refused, answer }) => {
+            Admit::Refused(Decision {
+                refused, answer, ..
+            }) => {
                 self.host_call(head.active, &head.operation, refused);
                 Err(answer.await)
             }
@@ -263,7 +273,10 @@ impl RequestProgram {
         }
     }
 
-    async fn invoke_call(&self, call: BindingCall, bodies: Vec<CallBody>) -> Open {
+    async fn invoke_call(&self, call: BindingCall, bodies: Vec<CallBody>) -> CallAnswer {
+        let count = bodies.len();
+        // Answered before any body was asked for: each is handed back.
+        let never_asked = |answer| CallAnswer::with_every(answer, count, BodyFate::HandedBack);
         let BindingCall {
             head,
             mut args,
@@ -273,7 +286,7 @@ impl RequestProgram {
         let size = match self.settle(&head) {
             Settled::Answered(answer) => {
                 // Counted as decided when the permit (if any) is dropped.
-                return answer;
+                return never_asked(answer);
             }
             Settled::Fetch => {
                 let mut decide = match permit.and_then(Permit::into_held::<Decide>) {
@@ -293,18 +306,19 @@ impl RequestProgram {
                     decision:
                         Decision {
                             refused,
-                            mut answer,
+                            answer,
+                            ready,
                         },
                     host,
                 } = self.gateway.fetch(&self.in_flight, activity, &args);
-                let at_once = answered_at_once(&mut answer);
-                self.finish_call_bodies(pending, AnswerReady::of(at_once.as_ref()));
+                let bodies = self.finish_call_bodies(count, pending, ready);
                 self.host_call_to(activity, FetchCall::Fetch.word(), refused, host.as_deref());
                 decide.done();
                 drop(body_locks);
-                return match at_once {
-                    Some(answer) => answer,
-                    None => answer.await,
+                self.forget_idle_body_locks();
+                return CallAnswer {
+                    answer: answer.await,
+                    bodies,
                 };
             }
             Settled::Sized(size) => size,
@@ -325,7 +339,7 @@ impl RequestProgram {
                         place: None,
                         decide,
                     },
-                    Err(answer) => return answer,
+                    Err(answer) => return never_asked(answer),
                 }
             }
         };
@@ -341,7 +355,8 @@ impl RequestProgram {
         // (`gateway::Args`), a put's body moved, not copied.
         let Decision {
             refused,
-            mut answer,
+            answer,
+            ready,
         } = self.gateway.operate(
             &self.in_flight,
             activity,
@@ -350,14 +365,14 @@ impl RequestProgram {
             held,
             place,
         );
-        let at_once = answered_at_once(&mut answer);
-        self.finish_call_bodies(pending, AnswerReady::of(at_once.as_ref()));
+        let bodies = self.finish_call_bodies(count, pending, ready);
         self.host_call(activity, &head.operation, refused);
         decide.done();
         drop(body_locks);
-        match at_once {
-            Some(answer) => answer,
-            None => answer.await,
+        self.forget_idle_body_locks();
+        CallAnswer {
+            answer: answer.await,
+            bodies,
         }
     }
 
@@ -407,7 +422,7 @@ impl RequestProgram {
             return Vec::new();
         };
         let mut pending = Vec::new();
-        for body in bodies {
+        for (index, body) in bodies.into_iter().enumerate() {
             match body.description.marker {
                 BodyMarkerKind::Native => {
                     let Some(program_stream) = body.description.program_stream else {
@@ -438,7 +453,10 @@ impl RequestProgram {
                     // receiver could not be installed: the Gateway may take
                     // the original program stream directly.
                     pending.push(PendingCallBody {
+                        index,
                         stream: program_stream,
+                        local: body.description.local_stream,
+                        made: Made::Before,
                         marker: BodyMarkerKind::Native,
                         chunks,
                         sender,
@@ -483,21 +501,27 @@ impl RequestProgram {
                     replace_marker(args, BodyMarkerKind::Pumped, program_stream);
                     let taken_before = TakenBefore::of(&streams, program_stream);
                     let closes = created == Made::Now || taken_before == TakenBefore::No;
+                    let local = body.description.local_stream;
                     let Some(chunks) = body.chunks else {
                         if closes {
                             streams.close(program_stream);
+                            self.let_go_of_guest(&streams, local, program_stream, created);
                         }
                         continue;
                     };
                     let Some(handoff) = body.handoff else {
                         if closes {
                             streams.close(program_stream);
+                            self.let_go_of_guest(&streams, local, program_stream, created);
                         }
                         continue;
                     };
                     if taken_before == TakenBefore::No && streams.has_chunks(program_stream) {
                         pending.push(PendingCallBody {
+                            index,
                             stream: program_stream,
+                            local,
+                            made: created,
                             marker: BodyMarkerKind::Pumped,
                             chunks: Some(chunks),
                             sender: None,
@@ -513,24 +537,45 @@ impl RequestProgram {
     }
 
     /// Settles what the program did with each body of a call whose decision
-    /// has been made. `ready` says whether the answer needs no work (the call
-    /// was refused or found malformed as it was made). A body not taken by such a
-    /// call is not spoken of at all (the engine process gives the code's
-    /// stream back as a call never made leaves it); one not taken by a call
-    /// that went on to work is released, and the code's stream stays the
-    /// call's, locked (blackbox/CONTRACT.md, Storage, "a put that is refused").
-    fn finish_call_bodies(&self, pending: Vec<PendingCallBody>, ready: AnswerReady) {
+    /// has been made, and answers each body's fate (for the `count` bodies
+    /// of the call, by index), said with the answer. `ready` is the kind of
+    /// the decision: answered with no work (found malformed, or past a bound,
+    /// as the call was made) or with work (an operation, a refusal with its
+    /// entry). A body not taken by a call answered with no work is handed
+    /// back (the engine process gives the code's stream back as a call never
+    /// made leaves it); one not taken by a call that went on to work is
+    /// released, and the code's stream stays the call's, locked
+    /// (blackbox/CONTRACT.md, Storage, "a put that is refused"); a body taken
+    /// is the call's. A body the call could not be given (no stream of the
+    /// program's for it) was never asked for: handed back.
+    fn finish_call_bodies(
+        &self,
+        count: usize,
+        pending: Vec<PendingCallBody>,
+        ready: Ready,
+    ) -> Vec<BodyFate> {
+        let mut fates = vec![BodyFate::HandedBack; count];
         let Some(streams) = self.in_flight.streams.get().map(Arc::clone) else {
-            return;
+            return fates;
         };
         for mut body in pending {
             let taken = streams.was_taken(body.stream) && body.taken_before == TakenBefore::No;
+            if let Some(fate) = fates.get_mut(body.index) {
+                let took = if taken { Took::Body } else { Took::Nothing };
+                *fate = fate_of(took, ready);
+            }
             if !taken {
                 if body.receiver == Receiver::Temporary && !streams.was_taken(body.stream) {
                     streams.drop_given_back(body.stream);
                 }
+                // A stream this call made for the code's body and did not
+                // take is nobody's: nothing of it stays in the program (a
+                // later call that names the code's stream makes its own).
+                if body.marker == BodyMarkerKind::Pumped {
+                    self.let_go_of_guest(&streams, body.local, body.stream, body.made);
+                }
                 if let Some(handoff) = body.handoff.take()
-                    && ready == AnswerReady::Later
+                    && ready == Ready::Later
                 {
                     let _sent = handoff.send(BodyHandoff::Released);
                 }
@@ -558,6 +603,29 @@ impl RequestProgram {
                 let _sent = handoff.send(BodyHandoff::Taken);
             }
         }
+        fates
+    }
+
+    /// Lets go of the program's stream `stream`, made for the code's own
+    /// stream `local`, when this call made it: closed, forgotten as a stream
+    /// of the code's, and no longer the one `local` names.
+    fn let_go_of_guest(&self, streams: &BodyStreams, local: u64, stream: u64, made: Made) {
+        if made != Made::Now {
+            return;
+        }
+        streams.forget_guest(stream);
+        let mut guest_streams = self.guest_streams.lock();
+        if guest_streams.get(&local) == Some(&stream) {
+            guest_streams.remove(&local);
+        }
+    }
+
+    /// The locks of the code's streams that no call holds are forgotten: at
+    /// most one entry a stream named by a call not yet decided.
+    fn forget_idle_body_locks(&self) {
+        self.body_locks
+            .lock()
+            .retain(|_, lock| Arc::strong_count(lock) > 1);
     }
 
     fn own_body_task(&self, stream: u64, task: OwnedTask) {
@@ -611,40 +679,29 @@ impl RequestProgram {
     }
 }
 
+/// Whether a call took a body it named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Took {
+    Body,
+    Nothing,
+}
+
+/// What became of a body a call named, from whether the call took it and
+/// the kind of its decision alone: a body taken, or named by a call that
+/// went on to work, is the call's; one named by a call answered with no
+/// work was never asked for, and is handed back.
+fn fate_of(took: Took, ready: Ready) -> BodyFate {
+    match (took, ready) {
+        (Took::Body, _) | (Took::Nothing, Ready::Later) => BodyFate::Kept,
+        (Took::Nothing, Ready::AtOnce) => BodyFate::HandedBack,
+    }
+}
+
 /// Whether the program stream of a pumped body was made by this call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Made {
     Now,
     Before,
-}
-
-/// Whether a call's answer was ready as the call was decided.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AnswerReady {
-    /// Ready at once: the call was refused or found malformed as it was made.
-    AtOnce,
-    /// The answer takes work, and is awaited.
-    Later,
-}
-
-impl AnswerReady {
-    fn of(at_once: Option<&Open>) -> Self {
-        match at_once {
-            Some(_) => Self::AtOnce,
-            None => Self::Later,
-        }
-    }
-}
-
-/// The answer of a call, when it is ready at once (polled once, with no
-/// waker: a call decided with no work to wait for); otherwise `None`, and
-/// the answer is awaited as it was.
-fn answered_at_once(answer: &mut crate::gateway::Answer) -> Option<Open> {
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    match answer.as_mut().poll(&mut context) {
-        std::task::Poll::Ready(value) => Some(value),
-        std::task::Poll::Pending => None,
-    }
 }
 
 impl Program for RequestProgram {
@@ -653,6 +710,14 @@ impl Program for RequestProgram {
     }
 
     fn invoke<'a>(&'a self, call: BindingCall, bodies: Vec<CallBody>) -> ProgramFuture<'a, Open> {
+        Box::pin(async move { self.invoke_call(call, bodies).await.answer })
+    }
+
+    fn invoke_said<'a>(
+        &'a self,
+        call: BindingCall,
+        bodies: Vec<CallBody>,
+    ) -> ProgramFuture<'a, CallAnswer> {
         Box::pin(self.invoke_call(call, bodies))
     }
 
@@ -668,11 +733,11 @@ impl Program for RequestProgram {
         Box::pin(async move {
             self.set_request_ends(remaining);
             let Some(streams) = self.in_flight.streams.get().map(Arc::clone) else {
-                return failed_body("the program stream is unavailable");
+                return boundary::gone_body();
             };
             self.in_flight.bodies.retain_length_for_engine(stream);
             let Some(receiver) = streams.take_for_engine(stream) else {
-                return failed_body("the program stream is unavailable");
+                return boundary::gone_body();
             };
             let (body, task) = boundary_body(receiver);
             self.own_body_task(stream, task);
@@ -739,12 +804,6 @@ fn bytes_body(
         chunks: receiver,
         pump,
     }
-}
-
-fn failed_body(reason: &str) -> BodyReceiver {
-    let (sender, receiver) = mpsc::channel(1);
-    let _send = sender.try_send(BodyMessage::Failure(reason.to_owned()));
-    receiver
 }
 
 fn boundary_body(mut source: mpsc::Receiver<BodyMessage>) -> (BodyReceiver, OwnedTask) {
@@ -895,4 +954,23 @@ fn replace_marker(args: &mut Open, marker: BodyMarkerKind, stream: u64) {
 /// `{ error: { kind: "limit", limit } }`: a bound refused the call.
 fn limit(word: LimitWord) -> Open {
     Said::failure(&Failed::limit(word)).into_boundary()
+}
+
+#[cfg(test)]
+mod fate_tests {
+    use super::{BodyFate, Ready, Took, fate_of};
+
+    /// A body of the code's own a call named, begun or not (the program sees
+    /// no difference: the code's stream is the engine's), is handed back
+    /// only by a call answered with no work and that did not take it: a put
+    /// or a `fetch` found `malformed`, or past a bound, as it was made. A
+    /// refusal (with its entry), or any call that went on to work, keeps it;
+    /// a body taken is the call's whatever the answer.
+    #[test]
+    fn a_body_is_handed_back_only_by_a_call_answered_with_no_work_that_did_not_take_it() {
+        assert_eq!(fate_of(Took::Nothing, Ready::AtOnce), BodyFate::HandedBack);
+        assert_eq!(fate_of(Took::Nothing, Ready::Later), BodyFate::Kept);
+        assert_eq!(fate_of(Took::Body, Ready::AtOnce), BodyFate::Kept);
+        assert_eq!(fate_of(Took::Body, Ready::Later), BodyFate::Kept);
+    }
 }

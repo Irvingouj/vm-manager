@@ -28,9 +28,9 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::local::LocalEngine;
 use vibe_protocol::boundary::{
-    self, BodyMessage, CallBody, CallDecision, Engine as EngineInterface, EngineEventReceiver,
-    EngineMessage, EngineRequest, PoolLimits, Program, ProgramFuture, RequestBody, SubmitError,
-    VersionCode,
+    self, BodyFate, BodyMessage, CallBody, CallDecision, Engine as EngineInterface,
+    EngineEventReceiver, EngineMessage, EngineRequest, PoolLimits, Program, ProgramFuture,
+    RequestBody, SubmitError, VersionCode,
 };
 use vibe_protocol::open::Open;
 use vibe_protocol::task::OwnedTask;
@@ -302,12 +302,6 @@ struct ProxyProgram {
     /// The program's tasks on the engine process's own runtime: they end
     /// with it.
     tasks: Mutex<JoinSet<()>>,
-    /// The stand-ins (their streams) of the pumped bodies the program said
-    /// what it did with, before it answered a call. An entry is taken out when
-    /// it is asked ([`Program::take_told_of_body`], once the call is
-    /// answered), so the set holds at most the pumped bodies (each a number)
-    /// of the calls not yet answered: the request's calls in flight.
-    told: Arc<Mutex<std::collections::HashSet<u64>>>,
     /// The order the request's calls were made in: their heads are sent in
     /// it, though each call is sent by a task of its own.
     line: wire::Line,
@@ -356,7 +350,6 @@ impl ProxyProgram {
             request,
             state,
             tasks: Mutex::new(JoinSet::new()),
-            told: Arc::new(Mutex::new(std::collections::HashSet::new())),
             line: wire::Line::default(),
             calls: AtomicU64::new(0),
             exchanging: Arc::new(watch::channel(0).0),
@@ -397,23 +390,26 @@ impl ProxyProgram {
         });
     }
 
-    async fn invoke_remote(&self, call: boundary::BindingCall, bodies: Vec<CallBody>) -> Open {
+    async fn invoke_remote(
+        &self,
+        call: boundary::BindingCall,
+        bodies: Vec<CallBody>,
+    ) -> boundary::CallAnswer {
+        let count = bodies.len();
+        // The program did not answer (the call was not sent, the exchange
+        // broke or timed out): the bodies stay the call's, locked, and are
+        // cancelled by the glue; nothing else reads them.
+        let failed = move || boundary::CallAnswer::with_every(unavailable(), count, BodyFate::Kept);
         if bodies.len() > MAX_BODIES_PER_CALL {
-            return unavailable();
+            return failed();
         }
         if call.head.active.is_in_flight() {
             self.calls.fetch_add(1, Ordering::AcqRel);
         }
         let mut handoffs = HashMap::new();
-        let mut locals: Vec<Option<u64>> = Vec::with_capacity(bodies.len());
         let mut wire_bodies = Vec::with_capacity(bodies.len());
         let mut sources = Vec::new();
         for (index, mut body) in bodies.into_iter().enumerate() {
-            // Only a pumped body is asked about afterwards: only it is noted.
-            locals.push(
-                matches!(body.description.marker, boundary::BodyMarkerKind::Pumped)
-                    .then_some(body.description.local_stream),
-            );
             wire_bodies.push(WireBody {
                 // A description is a few numbers.
                 description: body.description.clone(),
@@ -434,8 +430,6 @@ impl ProxyProgram {
             handoffs,
             sources,
             deadline,
-            locals,
-            told: Arc::clone(&self.told),
             turn: self.line.join(),
         };
         // The exchange runs in a task of the engine process's own runtime,
@@ -444,22 +438,37 @@ impl ProxyProgram {
         // The call is delivered even if the code stops waiting for it (its
         // request ended): the task is this program's, not the waiter's, and
         // ends at the call's deadline at the latest.
+        // The answer is given to the code as soon as it comes; a body the
+        // call still sends goes on after it, in the same task, to its end or
+        // the call's deadline (an exchange lives until both are over).
         let (done, answered) = oneshot::channel();
         let exchanging = Exchanging::begin(&self.exchanging);
         self.own_task(async move {
             let _exchanging = exchanging;
-            let _sent = done.send(exchange.run().await.unwrap_or_else(|_| unavailable()));
+            match exchange.run().await {
+                Ok(Answered { answer, upload }) => {
+                    let _sent = done.send(answer);
+                    if let Some(upload) = upload {
+                        let _ended = upload.finished(deadline).await;
+                    }
+                }
+                Err(_) => {
+                    let _sent = done.send(failed());
+                }
+            }
         });
         match timeout_at(deadline, answered).await {
             Ok(Ok(answer)) => answer,
-            Ok(Err(_)) | Err(_) => unavailable(),
+            Ok(Err(_)) | Err(_) => failed(),
         }
     }
 
     async fn take_body_remote(&self, stream: u64, remaining: Duration) -> boundary::BodyReceiver {
-        // What the code that reads the body is told says why it cannot.
-        fn unavailable_because(cause: impl std::fmt::Display) -> boundary::BodyReceiver {
-            failed_body(&format!("the program stream is unavailable: {cause}"))
+        // The exchange that would bring the body broke, timed out or was
+        // refused (the request is over on the program's side): the source
+        // is gone, never a failed body.
+        fn unavailable_because(_cause: impl std::fmt::Display) -> boundary::BodyReceiver {
+            boundary::gone_body()
         }
         let mut client = self.state.client();
         let deadline = request_deadline(remaining);
@@ -528,11 +537,15 @@ impl Program for ProxyProgram {
         call: boundary::BindingCall,
         bodies: Vec<CallBody>,
     ) -> ProgramFuture<'a, Open> {
-        Box::pin(self.invoke_remote(call, bodies))
+        Box::pin(async move { self.invoke_remote(call, bodies).await.answer })
     }
 
-    fn take_told_of_body(&self, local_stream: u64) -> bool {
-        self.told.lock().remove(&local_stream)
+    fn invoke_said<'a>(
+        &'a self,
+        call: boundary::BindingCall,
+        bodies: Vec<CallBody>,
+    ) -> ProgramFuture<'a, boundary::CallAnswer> {
+        Box::pin(self.invoke_remote(call, bodies))
     }
 
     fn take_body(
@@ -582,16 +595,18 @@ struct Invocation {
     handoffs: HashMap<usize, oneshot::Sender<boundary::BodyHandoff>>,
     sources: Vec<BodySource>,
     deadline: Instant,
-    /// The stream of each body, by its index.
-    locals: Vec<Option<u64>>,
-    /// Where the bodies the program has said something of are noted.
-    told: Arc<Mutex<std::collections::HashSet<u64>>>,
     /// This call's place in the order the request's calls were made in.
     turn: wire::Turn,
 }
 
+/// A call's answer, and what is still being sent of its bodies when it came.
+struct Answered {
+    answer: boundary::CallAnswer,
+    upload: Option<Upload>,
+}
+
 impl Invocation {
-    async fn run(self) -> Result<Open, ExchangeError> {
+    async fn run(self) -> Result<Answered, ExchangeError> {
         let Self {
             mut client,
             call,
@@ -599,8 +614,6 @@ impl Invocation {
             mut handoffs,
             sources,
             deadline,
-            locals,
-            told,
             mut turn,
         } = self;
         let boundary::BindingCall { head, args, .. } = call;
@@ -634,7 +647,10 @@ impl Invocation {
                 Reply::Go => {}
                 Reply::Answer(answer) => {
                     sink.end();
-                    return Ok(answer);
+                    return Ok(Answered {
+                        answer,
+                        upload: None,
+                    });
                 }
                 Reply::Hello(_) | Reply::Handoff { .. } | Reply::Acknowledged => {
                     return Err(ExchangeError::Malformed);
@@ -646,19 +662,15 @@ impl Invocation {
             match next_reply(&mut reader, &mut stream, deadline).await? {
                 Reply::Handoff { index, handoff } => {
                     let sender = handoffs.remove(&index).ok_or(ExchangeError::Malformed)?;
-                    if let Some(Some(local)) = locals.get(index) {
-                        told.lock().insert(*local);
-                    }
                     let _sent = sender.send(handoff);
                 }
                 Reply::Answer(answer) => {
+                    // The answer may come before a body the call sends has
+                    // ended (a put the host refused at once, a fetch whose
+                    // server answered early): it is given now, and the
+                    // upload goes on (`invoke_remote`).
                     drop(handoffs);
-                    if let Some(upload) = upload
-                        && upload.finished(deadline).await.is_err()
-                    {
-                        return Err(ExchangeError::Malformed);
-                    }
-                    return Ok(answer);
+                    return Ok(Answered { answer, upload });
                 }
                 Reply::Hello(_) | Reply::Acknowledged | Reply::Go => {
                     return Err(ExchangeError::Malformed);
@@ -768,7 +780,8 @@ async fn send_body_streams(
                 let message = Message::with(Frame::Body { index, message: head }, bytes);
                 match sink.put(&message, part, deadline).await {
                     Ok(Written::Done) => {}
-                    // The program let go of the exchange: it answered.
+                    // The program let go of the exchange: its request
+                    // ended, or it read every body it was due.
                     Ok(Written::Closed) => break Ok(()),
                     Err(error) => break Err(error.into()),
                 }
@@ -1102,12 +1115,6 @@ async fn stream_events(
 fn request_deadline(remaining: Duration) -> Instant {
     let now = Instant::now();
     now.checked_add(remaining).unwrap_or(now)
-}
-
-fn failed_body(reason: &str) -> boundary::BodyReceiver {
-    let (sender, receiver) = mpsc::channel(1);
-    let _sent = sender.try_send(BodyMessage::Failure(reason.to_owned()));
-    receiver
 }
 
 fn unavailable() -> Open {

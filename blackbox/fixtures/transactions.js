@@ -16,6 +16,8 @@
 //                             every inner step made before any is awaited;
 //                             its answer is the array of theirs
 //   { "throw": "<message>" }  throw an Error, not caught: the request fails
+//   { "oom": true }           `new Array(2**27).fill(0)`: the engine ends
+//                             its process (blackbox/tests/process_fault_operations.rs)
 //   { "fire": <step> }        make the inner step and do not await it;
 //                             answers { fired: true }
 //   { "later": { "delayMs": <n>, "steps": [ <step>, ... ] } }
@@ -79,6 +81,10 @@ async function run(step, kept) {
   }
   if (step.throw !== undefined) {
     throw new Error(String(step.throw));
+  }
+  if (step.oom !== undefined) {
+    // One allocation of 1 GiB in one piece: the engine ends its process.
+    return { length: new Array(2 ** 27).fill(0).length };
   }
   if (step.later !== undefined) {
     const steps = step.later.steps || [];

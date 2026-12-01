@@ -1992,6 +1992,40 @@ async fn parse_arguments(bytes: Bytes) -> Option<Open> {
 /// program's side of a call waits past the request's limit.
 const OPERATION_GRACE: Duration = Duration::from_secs(60);
 
+/// Whether an invoke exchange's answer has been written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answered {
+    Not,
+    Yes,
+}
+
+/// What handing one body message to its consumer came to: delivered, the
+/// consumer gone (the message back), or the time up.
+type Delivered =
+    Result<Result<(), mpsc::error::SendError<BodyMessage>>, tokio::time::error::Elapsed>;
+
+/// One body message on its way to its consumer, within a time: the one
+/// waiting at a time on an invoke exchange.
+struct Delivery {
+    /// The body's index among the call's.
+    index: usize,
+    sending: std::pin::Pin<Box<dyn std::future::Future<Output = Delivered> + Send>>,
+}
+
+impl Delivery {
+    fn start(
+        index: usize,
+        sender: mpsc::Sender<BodyMessage>,
+        message: BodyMessage,
+        until: Instant,
+    ) -> Self {
+        Self {
+            index,
+            sending: Box::pin(async move { timeout_at(until, sender.send(message)).await }),
+        }
+    }
+}
+
 /// The program's side of one body of a call: where the pieces the engine
 /// process sends go, and whether more are due.
 struct BodyFeed {
@@ -2000,6 +2034,42 @@ struct BodyFeed {
     sender: Option<mpsc::Sender<BodyMessage>>,
     /// More messages of this body are due from the engine process.
     due: bool,
+}
+
+impl BodyFeed {
+    /// More of this body is due, and its consumer still wants it.
+    fn wanted(&self) -> bool {
+        self.due
+            && self
+                .sender
+                .as_ref()
+                .is_some_and(|sender| !sender.is_closed())
+    }
+
+    /// Starts handing `message` to the body's consumer, within `until`;
+    /// none when the body has no consumer any more (its message is read
+    /// from the stream and dropped).
+    fn deliver(&self, index: usize, message: BodyMessage, until: Instant) -> Option<Delivery> {
+        // A sender is a handle on the channel, cloned for the one delivery.
+        let sender = self.sender.clone()?;
+        Some(Delivery::start(index, sender, message, until))
+    }
+
+    /// What a delivery came to. Delivered: a terminal message ends the
+    /// body. The consumer gone, or the message not taken within the
+    /// request's time: the body is done with for good (its consumer sees its
+    /// source gone, and nothing after the message not taken ever reaches
+    /// it); the call's other bodies go on.
+    fn settle(&mut self, delivered: &Delivered) {
+        match delivered {
+            Ok(Ok(())) => {
+                if !self.due {
+                    self.sender = None;
+                }
+            }
+            Ok(Err(_)) | Err(_) => self.sender = None,
+        }
+    }
 }
 
 /// One host call. Its head says how large its arguments are and the program
@@ -2052,6 +2122,12 @@ async fn handle_invoke(
     let permit = match admitted {
         Ok(Admission::Take(permit)) => permit,
         Ok(Admission::Answer(answer)) => {
+            // Answered at its head: no body of the call was asked for.
+            let answer = boundary::CallAnswer::with_every(
+                answer,
+                bodies.len(),
+                boundary::BodyFate::HandedBack,
+            );
             let _written = wire::respond(
                 &mut response_sender,
                 Message::reply(Reply::Answer(answer)),
@@ -2124,12 +2200,13 @@ async fn handle_invoke(
     let (answer_sender, mut answer_receiver) = oneshot::channel();
     // The operation's task: owned here, so that it ends with this handler.
     let _invoke = OwnedTask::spawn(async move {
-        let answer = program.invoke(call, call_bodies).await;
+        let answer = program.invoke_said(call, call_bodies).await;
         let _sent = answer_sender.send(answer);
     });
 
     let mut answer = None;
     let mut invoke_done = false;
+    let mut answered = Answered::Not;
     let mut malformed = false;
     // The engine process let go of the exchange (its request ended, its time
     // passed, or the stream broke): nothing is written to it, nothing more is
@@ -2139,17 +2216,25 @@ async fn handle_invoke(
     // then what the operation is given to end.
     let mut until = deadline;
     let mut past_limit = false;
+    // The one body message being handed to its consumer, if any: no frame
+    // is read while it waits (the consumer's room is the exchange's), and
+    // the answer and the replies are not made to wait for it.
+    let mut delivery: Option<Delivery> = None;
     loop {
         if engine_gone {
             // The engine process let go of the exchange: the bodies it was
             // still sending will not come. Their readers are let go now, and
             // see their sources gone (a closed channel), which an operation
             // takes as given up with its request, never as a failed body.
+            delivery = None;
             for feed in &mut feeds {
                 feed.sender = None;
             }
         }
-        if invoke_done && handoff_tasks.is_empty() {
+        if malformed {
+            break;
+        }
+        if invoke_done && handoff_tasks.is_empty() && answered == Answered::Not {
             if !engine_gone {
                 while let Ok(reply) = replies.try_recv() {
                     match output.put(&Message::reply(reply), Part::More, until).await {
@@ -2166,10 +2251,10 @@ async fn handle_invoke(
                 }
             }
             if !engine_gone && !malformed {
-                // The answer is the last message of the exchange, said when
-                // it is known: not when the question has ended (a put the
-                // host has answered with an error settles the code's promise
-                // at once).
+                // The answer is the last message the program writes on the
+                // exchange, said when it is known: not when the question
+                // has ended (a put the host has answered with an error
+                // settles the code's promise at once).
                 if let Some(answer) = answer.take()
                     && output
                         .put(&Message::reply(Reply::Answer(answer)), Part::Last, until)
@@ -2179,66 +2264,56 @@ async fn handle_invoke(
                     malformed = true;
                 }
             }
+            answered = Answered::Yes;
+            continue;
+        }
+        // Answered, and every body the call sends has ended (its end, its
+        // failure, its source gone), will not come, or is wanted by nobody
+        // (a body the call did not take: its consumer let go before the
+        // answer, and the engine process is told by the exchange's end, so
+        // that the code's stream is not drained for nothing): the exchange
+        // is over.
+        // A body still being sent when the answer came goes on to its end
+        // (blackbox/CONTRACT.md, "Outbound calls", "Time").
+        if answered == Answered::Yes
+            && (engine_gone
+                || (delivery.is_none() && (input_ended || !feeds.iter().any(BodyFeed::wanted))))
+        {
             break;
         }
         tokio::select! {
-            frame = reader.next(&mut input), if !input_ended && !engine_gone => {
+            frame = reader.next(&mut input), if !input_ended && !engine_gone && delivery.is_none() => {
                 match frame {
                     Ok(Some(Message { frame: Frame::Body { index, message: head }, bytes })) => {
                         let Ok(message) = head.join(bytes) else {
                             malformed = true;
-                            break;
+                            continue;
                         };
                         let Some(feed) = feeds.get_mut(index) else {
                             malformed = true;
-                            break;
+                            continue;
                         };
                         if !feed.due {
                             malformed = true;
-                            break;
+                            continue;
                         }
                         match &message {
                             BodyMessage::Chunk(bytes) if bytes.len() <= MAX_BODY_CHUNK => {}
                             BodyMessage::Chunk(_) => {
                                 malformed = true;
-                                break;
+                                continue;
                             }
                             BodyMessage::End | BodyMessage::Failure(_) | BodyMessage::Gone => {
                                 feed.due = false;
                             }
                         }
-                        // A body whose consumer is gone is still read from
-                        // the stream, to its end, and what it says is dropped.
-                        let Some(sender) = feed.sender.clone() else {
-                            continue;
-                        };
-                        let terminal = !matches!(message, BodyMessage::Chunk(_));
-                        // The consumer may be slow, and the answer may come
-                        // while it is: the answer is not made to wait for it.
-                        let sent = tokio::select! {
-                            biased;
-                            result = &mut answer_receiver, if !invoke_done => {
-                                invoke_done = true;
-                                answer = Some(result.unwrap_or_else(|_| boundary::unavailable_answer()));
-                                None
-                            }
-                            sent = timeout_at(until, sender.send(message)) => Some(sent),
-                        };
-                        match sent {
-                            Some(Ok(Ok(()))) => {}
-                            // The body's consumer is gone: that body is
-                            // done with, the others go on.
-                            Some(Ok(Err(_))) => feed.sender = None,
-                            // The time is up: the sleep below says so.
-                            Some(Err(_)) | None => {}
-                        }
-                        if terminal {
-                            feed.sender = None;
-                        }
+                        // A body whose consumer is gone, or that was cut, is
+                        // still read from the stream, to its end, and what it
+                        // says is dropped.
+                        delivery = feed.deliver(index, message, until);
                     }
                     Ok(Some(_)) => {
                         malformed = true;
-                        break;
                     }
                     Ok(None) => {
                         input_ended = true;
@@ -2254,18 +2329,34 @@ async fn handle_invoke(
                     }
                 }
             }
+            delivered = async {
+                match delivery.as_mut() {
+                    Some(delivery) => delivery.sending.as_mut().await,
+                    None => std::future::pending().await,
+                }
+            }, if delivery.is_some() => {
+                let index = delivery.take().map_or(usize::MAX, |delivery| delivery.index);
+                if let Some(feed) = feeds.get_mut(index) {
+                    feed.settle(&delivered);
+                }
+            }
             result = &mut answer_receiver, if !invoke_done => {
                 invoke_done = true;
-                answer = Some(result.unwrap_or_else(|_| boundary::unavailable_answer()));
+                // The operation's task ended without an answer: what it did
+                // with the bodies is not known, so they stay the call's.
+                answer = Some(result.unwrap_or_else(|_| {
+                    boundary::CallAnswer::with_every(
+                        boundary::unavailable_answer(),
+                        feeds.len(),
+                        boundary::BodyFate::Kept,
+                    )
+                }));
             }
-            Some(reply) = replies.recv(), if !engine_gone => {
+            Some(reply) = replies.recv(), if !engine_gone && answered == Answered::Not => {
                 match output.put(&Message::reply(reply), Part::More, until).await {
                     Ok(Written::Done) => {}
                     Ok(Written::Closed) => engine_gone = true,
-                    Err(_) => {
-                        malformed = true;
-                        break;
-                    }
+                    Err(_) => malformed = true,
                 }
             }
             Some(_) = handoff_tasks.join_next(), if !handoff_tasks.is_empty() => {}
@@ -2274,7 +2365,9 @@ async fn handle_invoke(
                     break;
                 }
                 // The request's limit: the engine process has let go, and the
-                // operation is given its own time to end.
+                // operation is given its own time to end. A message still
+                // waiting for its consumer is not delivered, and its body is
+                // cut (above).
                 past_limit = true;
                 engine_gone = true;
                 until = deadline
@@ -2299,8 +2392,53 @@ fn request_deadline(remaining: Duration) -> Instant {
 
 #[cfg(test)]
 mod tests {
-    use super::{SaidTail, retry_seconds};
+    use super::{BodyFeed, SaidTail, retry_seconds};
+    use bytes::Bytes;
     use std::time::Duration;
+    use tokio::sync::mpsc;
+    use tokio::time::Instant;
+    use vibe_protocol::boundary::BodyMessage;
+
+    /// A body message its consumer does not take within the request's time
+    /// ends that body: the consumer reads what it was given before, then
+    /// its source gone, and nothing sent after the hole ever reaches it.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_not_taken_in_time_ends_its_body_for_good() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let mut feed = BodyFeed {
+            sender: Some(sender),
+            due: true,
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        let chunk = |text: &'static str| BodyMessage::Chunk(Bytes::from_static(text.as_bytes()));
+
+        // The first fills the consumer's room.
+        let mut first = feed.deliver(0, chunk("a"), until).expect("a consumer");
+        let delivered = first.sending.as_mut().await;
+        feed.settle(&delivered);
+        assert!(feed.sender.is_some());
+
+        // The second waits for room that never comes; the time passes.
+        let mut second = feed.deliver(0, chunk("b"), until).expect("a consumer");
+        let delivered = second.sending.as_mut().await;
+        assert!(delivered.is_err(), "the time passed: {delivered:?}");
+        drop(second);
+        feed.settle(&delivered);
+
+        // What comes after the hole is read from the stream and dropped.
+        assert!(feed.deliver(0, chunk("c"), until).is_none());
+        assert!(feed.deliver(0, BodyMessage::End, until).is_none());
+
+        // The consumer reads the prefix, then its source gone.
+        let mut read = Vec::new();
+        while let Some(message) = receiver.recv().await {
+            read.push(message);
+        }
+        assert!(
+            matches!(read.as_slice(), [BodyMessage::Chunk(bytes)] if bytes.as_ref() == b"a"),
+            "{read:?}"
+        );
+    }
 
     #[test]
     fn retry_after_rounds_up_to_a_whole_second() {

@@ -725,3 +725,305 @@ fn an_outbound_call_under_way_when_its_engine_process_is_killed_ends_as_that_of_
         &failures,
     );
 }
+
+// ---- T1: the engine process ends for its own code's memory ---------------
+//
+// "This holds however the process ends, its end for the memory its own code
+// took included: 5 seconds after the process's end no entry of a request that
+// was in flight in it is `unfinished`." The process is not killed by the
+// test: the request's own code ends it, with `new Array(2**27).fill(0)` (one
+// allocation of 1 GiB in one piece, which the engine ends its process for
+// long before the process's 2 GiB, as `process_fault.rs`'s `/oom` does), 300
+// ms after it started its operations (the code cannot see the program's log;
+// the test checks afterwards that the `host-call` records stand before the
+// process's end in the log). Worst case while red: the one 1 GiB allocation
+// of a round, which the engine ends its process for, or at worst the program
+// and its processes held by the rig's cap of 768 MiB; the operations are
+// puts of streams that never yield and a statement that sleeps 30 s.
+
+/// Waits for the `application-process-ended` record of `application`; its
+/// moment is the one this is seen at (the entries are looked for within 5
+/// seconds of it, the polling's 50 ms more at most).
+fn the_end_for_memory(vm: &Vm, application: &str, pid: Option<u32>) -> Result<Instant, String> {
+    let ended = poll_until(
+        BEGUN_WITHIN,
+        Duration::from_millis(50),
+        || ended_of(vm, application),
+        |found| !found.is_empty(),
+    );
+    let seen_at = Instant::now();
+    let [record] = ended.as_slice() else {
+        return Err(format!(
+            "expected one `{}` record for {application:?} within {BEGUN_WITHIN:?}, got {ended:?}",
+            engine::ENDED
+        ));
+    };
+    if record["reason"] != "memory" {
+        return Err(format!(
+            "expected `reason` `memory` for a process ended for its own code's memory, got {record}"
+        ));
+    }
+    if let Some(pid) = pid
+        && record["process"].as_u64() != Some(u64::from(pid))
+    {
+        return Err(format!("expected the process {pid}, got {record}"));
+    }
+    Ok(seen_at)
+}
+
+/// Whether each of the application's `host-call` records of these
+/// operations stands before its `application-process-ended` record in the
+/// log, and there are at least `count`.
+fn calls_before_the_end(
+    vm: &Vm,
+    application: &str,
+    operations: &[&str],
+    count: usize,
+) -> Result<(), String> {
+    let records = vm.records();
+    let ended_at = records
+        .iter()
+        .position(|r| event(r) == engine::ENDED && application_of(r) == Some(application))
+        .ok_or_else(|| "no end of the process in the log".to_owned())?;
+    let before = records
+        .iter()
+        .take(ended_at)
+        .filter(|r| {
+            event(r) == "host-call"
+                && application_of(r) == Some(application)
+                && r["operation"]
+                    .as_str()
+                    .is_some_and(|o| operations.contains(&o))
+        })
+        .count();
+    if before < count {
+        return Err(format!(
+            "expected {count} `host-call` records of {operations:?} before the process's end in the log, found {before}"
+        ));
+    }
+    Ok(())
+}
+
+fn a_memory_put_round(s: &Storage, round: usize) -> Result<(), String> {
+    let application = format!("puts-memory-{round}");
+    let prefix = format!("memory-{round}");
+    s.install(
+        &application,
+        "storage-stream-put.js",
+        &[(MARKETING, "storage", "write")],
+    );
+    let writer = wanda().in_groups(&[FILE_WRITERS]);
+    let vm = &s.vm;
+    let (answer, seen_at) = std::thread::scope(|scope| {
+        let sender = scope.spawn(|| {
+            vm.request(&application, "/own-stream-puts-oom")
+                .as_user(&writer)
+                .method("POST")
+                .json(&json!({ "resource": MARKETING, "keyPrefix": prefix, "count": PUTS }))
+                .timeout(REQUEST_PATIENCE)
+                .try_send()
+        });
+        let pid = processes_started(vm, &application)
+            .first()
+            .and_then(|p| u32::try_from(*p).ok());
+        let seen_at = the_end_for_memory(vm, &application, pid);
+        (
+            sender
+                .join()
+                .unwrap_or_else(|_| Err("the request thread panicked".to_owned())),
+            seen_at,
+        )
+    });
+    let seen_at = seen_at?;
+    let response = answer.map_err(|e| format!("expected the fixed `500`, got no answer: {e}"))?;
+    if response.status != 500 {
+        return Err(format!(
+            "expected the fixed `500` for the request lost with its process, got\n{}",
+            response.describe()
+        ));
+    }
+    calls_before_the_end(vm, &application, &["storage.put"], PUTS)?;
+    let id = response.request_id();
+    let entries = poll_until(
+        left(seen_at + SETTLED_WITHIN),
+        Duration::from_millis(100),
+        || entries_by_request(s, &id),
+        |found| found.len() >= PUTS && found.iter().all(|e| e["outcome"] != "unfinished"),
+    );
+    let right = entries.len() == PUTS
+        && entries.iter().all(|e| {
+            e["operation"] == "storage.put"
+                && e["outcome"] == "failed"
+                && e["error"] == "request-ended"
+        });
+    if !right {
+        return Err(format!(
+            "expected {PUTS} entries of the request {id}, each `storage.put` `failed` with `error` `request-ended`, none `unfinished`, within {SETTLED_WITHIN:?} of the process's end, got {}:\n{}",
+            entries.len(),
+            lines(&entries)
+        ));
+    }
+    if s.dir(MARKETING).join(&prefix).exists() {
+        return Err(format!("expected nothing to land under {prefix:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn puts_being_carried_out_when_their_code_ends_its_engine_process_for_memory_are_not_left_unfinished()
+ {
+    // Red now: an entry of a request lost with a process that ended for
+    // memory may be left `unfinished` (the program does not look at that end
+    // as it does at a signal's), or say another cause. 10 rounds, a fresh
+    // Application and process each (no early-fall wait: it is a first fall
+    // for each); the request's own code ends the process, the test sends no
+    // signal. Worst case: see the section's header; cap 768 MiB; the program
+    // and its processes are ended by the rig when the test ends, whatever
+    // happens.
+    let _lock = locked();
+    let s = Storage::ready_streams_with(&options());
+    let rounds = 10;
+    let failures: Vec<String> = (0..rounds)
+        .filter_map(|round| {
+            a_memory_put_round(&s, round)
+                .err()
+                .map(|e| format!("round {round}: {e}"))
+        })
+        .collect();
+    failed_rounds(
+        "puts carried out when the code ends its process",
+        rounds,
+        &failures,
+    );
+}
+
+fn a_memory_statement_round(t: &Txs, round: usize) -> Result<(), String> {
+    let application = format!("tx-memory-{round}");
+    tx::install(t.vm(), &application, &[(RESOURCE, "write")]);
+    let target = Target::Shared(RESOURCE);
+    let user = wanda().in_groups(&[WRITERS, READERS]);
+    let vm = t.vm();
+    let kept = format!("kept-{}", token());
+    let slow = format!("slow-{}", token());
+    let steps = [
+        begin(target, "write", "t"),
+        execute_in("t", &insert_marker(target, &kept)),
+        fire(&query_in("t", &slow_select(30.0, &slow))),
+        sleep(300),
+        json!({ "oom": true }),
+    ];
+    let (database, roles) = t.logins_of(target);
+    let superuser = t.superuser_of(target);
+    let (answer, seen_at) = std::thread::scope(|scope| {
+        let sender = scope.spawn(|| {
+            vm.request(&application, "/")
+                .as_user(&user)
+                .method("POST")
+                .json(&json!({ "steps": steps }))
+                .timeout(REQUEST_PATIENCE)
+                .try_send()
+        });
+        let pid = poll_until(
+            BEGUN_WITHIN,
+            Duration::from_millis(20),
+            || processes_started(vm, &application).first().copied(),
+            Option::is_some,
+        )
+        .and_then(|p| u32::try_from(p).ok());
+        let seen_at = the_end_for_memory(vm, &application, pid);
+        (
+            sender
+                .join()
+                .unwrap_or_else(|_| Err("the request thread panicked".to_owned())),
+            seen_at,
+        )
+    });
+    let seen_at = seen_at?;
+    let response = answer.map_err(|e| format!("expected the fixed `500`, got no answer: {e}"))?;
+    if response.status != 500 {
+        return Err(format!(
+            "expected the fixed `500` for the request lost with its process, got\n{}",
+            response.describe()
+        ));
+    }
+    calls_before_the_end(vm, &application, &["query"], 1)?;
+    let entries = poll_until(
+        left(seen_at + SETTLED_WITHIN),
+        Duration::from_millis(100),
+        || t.entries_of(&response),
+        |found| {
+            found.iter().any(|e| e["operation"] == "rollback")
+                && found.iter().all(|e| e["outcome"] != "unfinished")
+        },
+    );
+    if let Some(open) = entries.iter().find(|e| e["outcome"] == "unfinished") {
+        return Err(format!(
+            "expected no entry `unfinished` {SETTLED_WITHIN:?} after the process's end, got {open}:\n{}",
+            lines(&entries)
+        ));
+    }
+    let statements: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e["operation"] == "query")
+        .collect();
+    match statements.as_slice() {
+        [one] if one["outcome"] == "failed" && one["error"] == "request-ended" => {}
+        _ => {
+            return Err(format!(
+                "expected one `query` entry (the sleeping statement), `failed` with `error` `request-ended`, got {} :\n{}",
+                statements.len(),
+                lines(&entries)
+            ));
+        }
+    }
+    if !entries
+        .iter()
+        .any(|e| e["operation"] == "rollback" && e["error"] == "request-ended")
+    {
+        return Err(format!(
+            "expected the host's `rollback` entry with `error` `request-ended`, got:\n{}",
+            lines(&entries)
+        ));
+    }
+    let still = wait_for_none(left(seen_at + SETTLED_WITHIN), || {
+        in_transaction(&superuser, &database, &roles)
+    });
+    if !still.is_empty() {
+        return Err(format!(
+            "expected no session of the transaction's login left in a transaction within {SETTLED_WITHIN:?} of the process's end, Postgres shows:\n{still:#?}"
+        ));
+    }
+    let rows = t.rows_with(target, &kept);
+    if rows != 0 {
+        return Err(format!(
+            "expected the row the transaction wrote to be rolled back, {rows} found"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_statement_running_when_its_code_ends_its_engine_process_for_memory_is_not_left_unfinished() {
+    // Red now: as the puts' test above, for a statement running in a
+    // transaction (`pg_sleep(30)` in the shared database, which must be
+    // stopped and rolled back within 5 seconds of the process's end, not
+    // after its 30). 5 rounds, a fresh Application each; the request's own
+    // code ends the process 300 ms after the statement was started. Worst
+    // case: one `pg_sleep(30)` a round and the allocation of the section's
+    // header; cap 768 MiB; ended by the rig when the test ends.
+    let _lock = locked();
+    let t = Txs::start_with(&options());
+    let rounds = 5;
+    let failures: Vec<String> = (0..rounds)
+        .filter_map(|round| {
+            a_memory_statement_round(&t, round)
+                .err()
+                .map(|e| format!("round {round}: {e}"))
+        })
+        .collect();
+    failed_rounds(
+        "a statement running when the code ends its process",
+        rounds,
+        &failures,
+    );
+}

@@ -123,6 +123,44 @@ async function cancelled(b) {
   return out;
 }
 
+// /refused-bodies { resource, count, kind, holdMs }: `count` puts, `kind`
+// "stream" (a ReadableStream of the code's own for each, never pulled) or
+// "string" (a short string), each at a key of its own on `resource`, which
+// is refused at once (the User holds no Grant on it), made in batches of 50
+// together and every one awaited; then the request is held for `holdMs` and
+// answers { made, refused, others, first, ms }: `refused` counts the answers
+// `{ refused: { refusal, fix } }`; any other answer (an `error`, a landing)
+// is one of `others`
+// (blackbox/tests/host_call_refused_bodies.rs).
+async function refusedBodies(b) {
+  const began = Date.now();
+  let made = 0;
+  let refused = 0;
+  let first = null;
+  for (let at = 0; at < b.count; at += 50) {
+    const batch = [];
+    for (let i = at; i < Math.min(at + 50, b.count); i++) {
+      const body =
+        b.kind === "stream"
+          ? new ReadableStream({
+              pull(controller) {
+                controller.enqueue(new Uint8Array(16));
+              },
+            })
+          : "a short body";
+      batch.push(put(b.resource, "refused/" + i, body));
+    }
+    for (const result of await Promise.all(batch)) {
+      made += 1;
+      if (first === null) first = result;
+      if (result.answer && result.answer.refused) refused += 1;
+    }
+  }
+  const ms = Date.now() - began;
+  await sleep(Number(b.holdMs || 0));
+  return { made, refused, others: made - refused, first, ms };
+}
+
 globalThis.default = {
   async fetch(request) {
     const body = await request.json();
@@ -130,6 +168,7 @@ globalThis.default = {
     if (route === "/forty") return json(await forty(body));
     if (route === "/cap") return json(await cap(body));
     if (route === "/cancel") return json(await cancelled(body));
+    if (route === "/refused-bodies") return json(await refusedBodies(body));
     const streams = [];
     for (let i = 0; i < (body.streams || 0); i++) {
       try {

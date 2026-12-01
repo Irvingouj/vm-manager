@@ -33,10 +33,10 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::application_name::ApplicationName;
 use crate::boundary::{
-    BodyDescription, BodyHandoff, BodyMessage, CallHead, EngineAnswer, EngineAnswerBody, EngineEnd,
-    EngineMessage, EngineRequest, HeaderText, LoadError, RequestBody, RequestHead, VersionKey,
+    BodyDescription, BodyHandoff, BodyMessage, CallAnswer, CallHead, EngineAnswer,
+    EngineAnswerBody, EngineEnd, EngineMessage, EngineRequest, HeaderText, LoadError, RequestBody,
+    RequestHead, VersionKey,
 };
-use crate::open::Open;
 
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -319,8 +319,9 @@ pub enum Reply {
         index: usize,
         handoff: BodyHandoff,
     },
-    /// A call's answer: a JSON value of no fixed shape, the program's.
-    Answer(Open),
+    /// A call's answer (a JSON value of no fixed shape, the program's) and
+    /// what the call did with each body it named.
+    Answer(CallAnswer),
     Acknowledged,
     /// The program takes the call: send its arguments.
     Go,

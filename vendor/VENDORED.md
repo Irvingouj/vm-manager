@@ -762,3 +762,25 @@ Held by `blackbox/tests/no_request_in_flight.rs`
 (`overwriting_globals_and_built_ins_before_the_handler_changes_nothing`) and
 `blackbox/tests/host_call_held.rs`
 (`a_call_made_with_no_request_in_flight_past_a_bound_is_limit_not_no_request`).
+
+### Patch 54: a stream given to a call is not the code's to cancel
+
+CONTRACT.md, "Storage", the stream a put or a `fetch` takes: once a call has
+been given a stream as its body, the code cannot end it from the side. The
+raw `__nativeStreamCancel` reached `StreamManager::cancel_stream` for any id
+the code knew, its own pumped stream included, after a put or a `fetch` had
+taken it: the call's source went away and the call was given up, or went on
+with a body cut short (`storage_stream_taken.rs`). Every way to a cancel (the
+binding, the scheduler's `StreamCancel`, the glue's own captured copy of the
+function) goes through `cancel_stream`, so the rule is there.
+
+| File | Change |
+|---|---|
+| `src/runtime/stream_manager.rs` (`call_held`, `is_given_to_call`, `hold_for_call`, `release_call_hold`) | `cancel_stream` does nothing for a stream a call has taken (`taken`), claims (a host-fed one, `call_claims`) or holds while the host decides (a guest's own, `call_held`, counted: two calls may name one stream). `close_stream_contents`, `clear` and `end_except` forget the hold with the stream. |
+
+The hold is taken by `crates/engine/src/host.rs` (`CallHold`) when the call is
+made and let go when the host has decided (the call took the stream, which
+marks it `taken`, or let it go). A write, an end or an error of the code's own
+stream given to a call is how the code feeds that body, and stays allowed; an
+id that is not the code's own is refused as before (patch 12); a second take
+finds no receiver. Held by `blackbox/tests/storage_stream_taken.rs`.
