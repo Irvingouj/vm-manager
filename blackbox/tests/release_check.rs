@@ -155,7 +155,7 @@ fn a_version_that_disagrees_in_one_place_fails_naming_the_place() {
     let clone = Clone::of_repository();
     let version = package_version_in(clone.root());
     let other = "9.8.7";
-    let places: [(&str, String, String, &str); 4] = [
+    let places: [(&str, String, String, &str); 5] = [
         (
             "Dockerfile",
             format!("ARG VIBE_VERSION={version}"),
@@ -179,6 +179,12 @@ fn a_version_that_disagrees_in_one_place_fails_naming_the_place() {
             format!("/releases/download/v{version}/"),
             format!("/releases/download/v{other}/"),
             "getting-started.md",
+        ),
+        (
+            "site/content/commands.md",
+            format!("Every command of the tool `vibe` {version}, "),
+            format!("Every command of the tool `vibe` {other}, "),
+            "commands.md",
         ),
     ];
     for (file, from, to, named) in &places {

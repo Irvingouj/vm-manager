@@ -38,6 +38,9 @@ case "$out" in /*) ;; *) out="$(pwd)/$out" ;; esac
 cd "$(dirname "$0")/.."
 export LC_ALL=C
 
+# The same lines as in scripts/third-party-licenses.sh, which the Dockerfile
+# copies alone and so cannot source scripts/lib.sh;
+# blackbox/tests/structure_facts.rs holds the two equal.
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$1" | awk '{ print $1 }'

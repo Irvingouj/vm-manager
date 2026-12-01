@@ -21,6 +21,9 @@
 # of the user's own is read or changed.
 set -euo pipefail
 
+# refuse: "try-tool: <words>" on standard error, then exit 1.
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
 usage() {
   echo "usage: scripts/try-tool.sh --archive <vibe-<version>-<target>.tar.gz>" >&2
   exit 2
@@ -39,7 +42,7 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$archive" ] || usage
 case "$archive" in /*) ;; *) archive="$(pwd)/$archive" ;; esac
-[ -f "$archive" ] || { echo "try-tool: $archive is not there (or is not a file): nothing was tried" >&2; exit 1; }
+[ -f "$archive" ] || refuse "$archive is not there (or is not a file): nothing was tried"
 
 cd "$(dirname "$0")/.."
 package="$(scripts/package-version.sh)"
@@ -63,10 +66,6 @@ export XDG_CONFIG_HOME="$work/config" XDG_DATA_HOME="$work/data"
 mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
 
 step() { echo "== try-tool: $*"; }
-fail() {
-  echo "try-tool: $*" >&2
-  exit 1
-}
 
 # The archive must hold exactly one folder, named as the archive is without
 # .tar.gz (vibe-<the package's version>-<target>), with an executable vibe
@@ -76,31 +75,31 @@ step "unpack $(basename "$archive")"
 file_name="$(basename "$archive")"
 case "$file_name" in
   "vibe-$package-"?*.tar.gz) folder="${file_name%.tar.gz}" ;;
-  *) fail "$file_name is not named vibe-$package-<target>.tar.gz (the package's version is $package): nothing was tried" ;;
+  *) refuse "$file_name is not named vibe-$package-<target>.tar.gz (the package's version is $package): nothing was tried" ;;
 esac
 if ! tar -tzf "$archive" >"$work/listing" 2>"$work/listing.err"; then
-  fail "$archive is not a gzip'd tar ($(head -n 1 "$work/listing.err")): nothing was tried"
+  refuse "$archive is not a gzip'd tar ($(head -n 1 "$work/listing.err")): nothing was tried"
 fi
 if [ -z "$(awk 'NF' "$work/listing")" ]; then
-  fail "$file_name holds nothing tar can list: it is not a gzip'd tar of the tool, or an empty one; nothing was tried"
+  refuse "$file_name holds nothing tar can list: it is not a gzip'd tar of the tool, or an empty one; nothing was tried"
 fi
 if grep -E -q -e '^/' -e '(^|/)\.\.(/|$)' "$work/listing"; then
-  fail "$file_name holds a path outside its folder (absolute, or with ..): nothing was tried"
+  refuse "$file_name holds a path outside its folder (absolute, or with ..): nothing was tried"
 fi
 tops="$(sed -e 's|^\./||' -e 's|/.*$||' "$work/listing" | awk 'NF' | sort -u)"
 if [ "$tops" != "$folder" ]; then
-  fail "$file_name must hold exactly one folder, $folder/, and holds at its top: $(printf '%s' "$tops" | tr '\n' ' ' | sed 's/ $//'); nothing was tried"
+  refuse "$file_name must hold exactly one folder, $folder/, and holds at its top: $(printf '%s' "$tops" | tr '\n' ' ' | sed 's/ $//'); nothing was tried"
 fi
 mkdir "$work/unpacked"
 tar -xzf "$archive" -C "$work/unpacked"
 vibe="$work/unpacked/$folder/vibe"
 if [ -L "$vibe" ] || [ ! -f "$vibe" ] || [ ! -x "$vibe" ]; then
-  fail "$file_name holds no executable file $folder/vibe (it holds: $(sed -e 's|^\./||' "$work/listing" | tr '\n' ' ')): nothing was tried"
+  refuse "$file_name holds no executable file $folder/vibe (it holds: $(sed -e 's|^\./||' "$work/listing" | tr '\n' ' ')): nothing was tried"
 fi
-said="$("$vibe" --version 2>/dev/null)" || fail "$folder/vibe --version failed: nothing was tried"
+said="$("$vibe" --version 2>/dev/null)" || refuse "$folder/vibe --version failed: nothing was tried"
 first="${said%%$'\n'*}"
 echo "$first"
-[ "$first" = "vibe $package" ] || fail "the unpacked vibe says \"$first\" first, not \"vibe $package\": nothing was tried"
+[ "$first" = "vibe $package" ] || refuse "the unpacked vibe says \"$first\" first, not \"vibe $package\": nothing was tried"
 
 step "vibe new"
 cd "$work"
@@ -111,7 +110,7 @@ npm install --no-audit --no-fund
 
 step "vibe request --as outsider / (downloads the local run's Postgres)"
 "$vibe" request --as outsider / | tee "$work/answer"
-grep -q 'Hello, outsider' "$work/answer" || fail "the project's page did not greet outsider"
+grep -q 'Hello, outsider' "$work/answer" || refuse "the project's page did not greet outsider"
 
 # A free port of loopback, as the system gives one.
 free_port() {
@@ -120,14 +119,14 @@ free_port() {
 
 step "an installation on loopback for vibe check (Postgres 18, vibe serve --stand-in-sign-in)"
 pg_bin="$(echo "$XDG_DATA_HOME"/vibe/postgres/*/bin)"
-[ -x "$pg_bin/initdb" ] || fail "vibe request left no Postgres in $XDG_DATA_HOME/vibe/postgres"
+[ -x "$pg_bin/initdb" ] || refuse "vibe request left no Postgres in $XDG_DATA_HOME/vibe/postgres"
 "$pg_bin/initdb" -D "$work/pg" -U postgres -A trust -E UTF8 --no-sync >"$work/initdb.log" 2>&1 \
-  || { cat "$work/initdb.log" >&2; fail "initdb failed"; }
+  || { cat "$work/initdb.log" >&2; refuse "initdb failed"; }
 pg_port="$(free_port)"
 mkdir "$work/sock"
 "$pg_bin/pg_ctl" -D "$work/pg" -l "$work/pg.log" -w -t 60 \
   -o "-p $pg_port -k $work/sock -c listen_addresses=127.0.0.1 -c fsync=off" start >/dev/null \
-  || { cat "$work/pg.log" >&2; fail "Postgres did not start"; }
+  || { cat "$work/pg.log" >&2; refuse "Postgres did not start"; }
 
 domain="vibe-try.test"
 port="$(free_port)"
@@ -141,11 +140,11 @@ for _ in $(seq 1 120); do
   if curl -fsS --max-time 2 -H "Host: api.$domain" "http://127.0.0.1:$port/v1/installation" >/dev/null 2>&1; then
     break
   fi
-  kill -0 "$serve_pid" 2>/dev/null || { cat "$work/serve.log" >&2; fail "vibe serve ended"; }
+  kill -0 "$serve_pid" 2>/dev/null || { cat "$work/serve.log" >&2; refuse "vibe serve ended"; }
   sleep 1
 done
 curl -fsS --max-time 5 -H "Host: api.$domain" "http://127.0.0.1:$port/v1/installation" >/dev/null \
-  || { cat "$work/serve.log" >&2; fail "vibe serve did not answer within 120 seconds"; }
+  || { cat "$work/serve.log" >&2; refuse "vibe serve did not answer within 120 seconds"; }
 
 step "vibe sign-in (the stand-in), vibe check"
 "$vibe" sign-in --domain "$domain" --connect "127.0.0.1:$port" --stand-in-user try-tool-builder

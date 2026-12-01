@@ -68,6 +68,11 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/third-party-licenses.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 sep=$'\x1f'
 
+# Written here, not sourced from scripts/lib.sh: the Dockerfile copies this
+# script into the image's build stage alone (`COPY
+# scripts/third-party-licenses.sh`, and .dockerignore lets in no other
+# script). scripts/release-files.sh has the same lines;
+# blackbox/tests/structure_facts.rs holds the two equal.
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$1" | awk '{ print $1 }'

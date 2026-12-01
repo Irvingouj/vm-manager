@@ -9,6 +9,20 @@
 //! are on disk before it returns (the file and, as far as the system lets
 //! it, its folder), a crash's leftover is replaced and a failed write leaves
 //! none.
+//!
+//! Why not `tempfile` (rule 13; read in tempfile 3.27.0, 2026-12-01; ADR
+//! 0033, "`disk` stays ours beside `tempfile`"): its `persist` and
+//! `persist_noclobber` sync neither the file nor the folder
+//! (`src/file/mod.rs` lines 174-177, 738-741); it opens the file with the
+//! mode asked or `0o600`, under the umask, and never sets it again
+//! (`src/file/imp/unix.rs` lines 13-27), where a write with no mode here
+//! gets the system's default; its temporary's name comes from `fastrand`
+//! (`src/util.rs` lines 45-63), not `crate::random`, and a crash's leftover
+//! is never found again; and `persist_noclobber` fails where the file system
+//! takes neither `RENAME_NOREPLACE` nor a hard link (`src/file/imp/unix.rs`
+//! lines 94-135), where [`write_new_atomic`] makes the target with
+//! `create_new`. Its temporary in the target's folder and its removal on a
+//! failure are what these do too.
 
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Write};

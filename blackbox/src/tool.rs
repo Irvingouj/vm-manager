@@ -975,14 +975,8 @@ fn answer(mut stream: TcpStream, content_type: &str, body: &str) {
     drop(stream.set_nonblocking(false));
     drop(stream.set_read_timeout(Some(Duration::from_secs(2))));
     drop(stream.set_write_timeout(Some(Duration::from_secs(10))));
-    let mut head = Vec::new();
-    let mut chunk = [0_u8; 1024];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 64 * 1024 {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => head.extend_from_slice(chunk.get(..n).unwrap_or_default()),
-        }
-    }
+    // The request is read and not looked at: every request gets this answer.
+    drop(crate::http::read_head_lossy(&mut stream));
     let head = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()

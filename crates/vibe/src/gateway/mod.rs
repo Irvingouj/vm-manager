@@ -1363,6 +1363,20 @@ impl On {
             On::Resource { .. } => None,
         }
     }
+
+    /// A record of an entry of a statement's work (a `query`, an `execute`,
+    /// a transaction's `begin`, `commit` or `rollback`) that could not be
+    /// written or completed. It carries no request id: it may come after
+    /// its request ended. Storage's and a fetch's say `own_database: false`
+    /// and write their own.
+    fn unlogged(&self, in_flight: &InFlight, error: &crate::platform_db::DbError) {
+        log::report(&OperationLogFailed {
+            application: &in_flight.application,
+            resource: self.name(),
+            own_database: self.name().is_none(),
+            error: error.to_string(),
+        });
+    }
 }
 
 /// One `query` or `execute`, decided, to be logged and run.
@@ -1419,7 +1433,7 @@ impl Work {
     async fn run(self) -> Said {
         if let Some(refusal) = &self.refusal {
             if let Err(error) = self.log.refused(&self.entry(), refusal.reason).await {
-                self.unlogged(&error);
+                self.target.unlogged(&self.in_flight, &error);
             }
             return Said::refusal(refusal);
         }
@@ -1489,7 +1503,7 @@ impl Work {
         let id = match self.log.begin(&self.entry()).await {
             Ok(id) => id,
             Err(error) => {
-                self.unlogged(&error);
+                self.target.unlogged(&self.in_flight, &error);
                 return Said::refusal(&Refusal::log_unavailable(self.target.name()));
             }
         };
@@ -1526,7 +1540,7 @@ impl Work {
                 began_nothing: false,
             };
             if let Err(error) = self.log.finish(id, &ending).await {
-                self.unlogged(&error);
+                self.target.unlogged(&self.in_flight, &error);
             }
             return Said::refusal(&Refusal::application_disabled());
         };
@@ -1538,7 +1552,7 @@ impl Work {
         }
         let ending = self.ending_of(&outcome);
         if let Err(error) = self.log.finish(id, &ending).await {
-            self.unlogged(&error);
+            self.target.unlogged(&self.in_flight, &error);
         }
         self.answer_of(outcome)
     }
@@ -1551,7 +1565,7 @@ impl Work {
         let id = match self.log.begin(&self.entry()).await {
             Ok(id) => id,
             Err(error) => {
-                self.unlogged(&error);
+                self.target.unlogged(&self.in_flight, &error);
                 return Said::refusal(&Refusal::log_unavailable(None));
             }
         };
@@ -1594,7 +1608,7 @@ impl Work {
             began_nothing: false,
         };
         if let Err(error) = self.log.finish(id, &ending).await {
-            self.unlogged(&error);
+            self.target.unlogged(&self.in_flight, &error);
         }
         answer
     }
@@ -1617,7 +1631,7 @@ impl Work {
         let id = match self.log.begin(&self.entry()).await {
             Ok(id) => id,
             Err(error) => {
-                self.unlogged(&error);
+                self.target.unlogged(&self.in_flight, &error);
                 let answer = Said::refusal(&Refusal::log_unavailable(self.target.name()));
                 return (answer, transaction::After::Open);
             }
@@ -1633,7 +1647,7 @@ impl Work {
         // nothing is sent.
         if transaction::has_ended(alive) {
             if let Err(error) = self.log.finish(id, &request_ended).await {
-                self.unlogged(&error);
+                self.target.unlogged(&self.in_flight, &error);
             }
             let after = transaction::After::Ended(transaction::ended_why(&self.in_flight));
             return (Failed::no_transaction().into(), after);
@@ -1653,7 +1667,7 @@ impl Work {
             // The request ended while the statement ran: what the
             // connection is doing is not known, so it is stopped.
             if let Err(error) = self.log.finish(id, &request_ended).await {
-                self.unlogged(&error);
+                self.target.unlogged(&self.in_flight, &error);
             }
             return (
                 Failed::no_transaction().into(),
@@ -1662,7 +1676,7 @@ impl Work {
         };
         let ending = self.ending_of(&outcome);
         if let Err(error) = self.log.finish(id, &ending).await {
-            self.unlogged(&error);
+            self.target.unlogged(&self.in_flight, &error);
         }
         let after = if held.is_open() {
             transaction::After::Open
@@ -1731,7 +1745,7 @@ impl Work {
         match self.log.failed(&self.entry(), failure.entry_word()).await {
             Ok(()) => Said::failure(&failure),
             Err(error) => {
-                self.unlogged(&error);
+                self.target.unlogged(&self.in_flight, &error);
                 Said::refusal(&Refusal::log_unavailable(self.target.name()))
             }
         }
@@ -1751,17 +1765,6 @@ impl Work {
             Some(refusal) => Said::refusal(refusal),
             None => Failed::unavailable().into(),
         }
-    }
-
-    /// A record of an entry that could not be written or completed. It
-    /// carries no request id: it may come after its request ended.
-    fn unlogged(&self, error: &crate::platform_db::DbError) {
-        log::report(&OperationLogFailed {
-            application: &self.in_flight.application,
-            resource: self.target.name(),
-            own_database: self.target.name().is_none(),
-            error: error.to_string(),
-        });
     }
 }
 

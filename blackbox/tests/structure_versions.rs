@@ -61,6 +61,28 @@ fn the_release_tests_name_the_package_s_version() {
     );
 }
 
+/// The page of the tool's commands (`site/content/commands.md`) names the
+/// version of the program its help was captured from, which
+/// `site/scripts/capture-commands.sh` writes from `vibe --version`: it is
+/// the package `vibe`'s, so a release that changes the version captures the
+/// page again. `scripts/release-check.sh` says the same before a release.
+#[test]
+fn the_commands_page_names_the_package_s_version() {
+    const MARK: &str = "Every command of the tool `vibe` ";
+    assert!(
+        read("site/scripts/capture-commands.sh").contains(&format!("{MARK}%s")),
+        "site/scripts/capture-commands.sh no longer writes {MARK:?} before the version: \
+         change MARK here and in scripts/release-check.sh"
+    );
+    let package = version_after("crates/vibe/Cargo.toml", "version = \"");
+    let page = version_after("site/content/commands.md", MARK);
+    assert_eq!(
+        page, package,
+        "site/content/commands.md was captured from vibe {page}, the package vibe is \
+         {package}: run site/scripts/capture-commands.sh <a built vibe> again"
+    );
+}
+
 #[test]
 fn postgres_is_one_major_version() {
     let compose = version_after("deploy/compose.yaml", "image: postgres:");

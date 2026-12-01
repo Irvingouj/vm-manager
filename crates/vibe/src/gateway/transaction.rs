@@ -46,7 +46,7 @@ use tokio::time::Instant;
 
 use super::vocabulary::{FailureKind, LimitWord, Reason};
 use super::wire::Begun;
-use super::{Failed, On, OperationLogFailed, Refusal, Said, Work};
+use super::{Failed, On, Refusal, Said, Work};
 use crate::executor::{Finish, Held, Isolation, Label, Level, Pool};
 use crate::log;
 use crate::oplog::{Ending, Entry, Operation, OperationLog, Outcome};
@@ -406,7 +406,7 @@ impl Opened {
         {
             Ok(()) => Said::failure(&failure),
             Err(error) => {
-                self.unlogged(&error);
+                self.target.unlogged(&self.in_flight, &error);
                 Said::refusal(&Refusal::log_unavailable(self.target.name()))
             }
         }
@@ -425,7 +425,7 @@ impl Opened {
         {
             Ok(entry) => entry,
             Err(failure) => {
-                self.unlogged(&failure);
+                self.target.unlogged(&self.in_flight, &failure);
                 held.release();
                 return Err(Said::refusal(&Refusal::log_unavailable(self.target.name())));
             }
@@ -452,7 +452,7 @@ impl Opened {
             began_nothing: began_in.is_err(),
         };
         if let Err(failure) = self.log.finish(entry, &ending).await {
-            self.unlogged(&failure);
+            self.target.unlogged(&self.in_flight, &failure);
         }
         match began_in {
             Ok(_) => Ok(held),
@@ -474,7 +474,7 @@ impl Opened {
         let entry = match self.log.begin(&self.entry(operation, Some(&self.id))).await {
             Ok(entry) => entry,
             Err(failure) => {
-                self.unlogged(&failure);
+                self.target.unlogged(&self.in_flight, &failure);
                 // Not committed: nothing is done that cannot be logged.
                 held.finish(Finish::Rollback).await.ok();
                 return Said::refusal(&Refusal::log_unavailable(self.target.name()));
@@ -510,7 +510,7 @@ impl Opened {
             began_nothing: false,
         };
         if let Err(failure) = self.log.finish(entry, &ending).await {
-            self.unlogged(&failure);
+            self.target.unlogged(&self.in_flight, &failure);
         }
         match &failure {
             Some(failure) => Said::failure(failure),
@@ -523,18 +523,7 @@ impl Opened {
     async fn rolled_back_by_host(&self, why: &str) {
         let entry = self.entry(Operation::Rollback, Some(&self.id));
         if let Err(failure) = self.log.whole(&entry, Outcome::Allowed, Some(why)).await {
-            self.unlogged(&failure);
+            self.target.unlogged(&self.in_flight, &failure);
         }
-    }
-
-    /// A record of an entry that could not be written or completed. It
-    /// carries no request id: it may come after its request ended.
-    fn unlogged(&self, error: &crate::platform_db::DbError) {
-        log::report(&OperationLogFailed {
-            application: &self.in_flight.application,
-            resource: self.target.name(),
-            own_database: self.target.name().is_none(),
-            error: error.to_string(),
-        });
     }
 }

@@ -9,7 +9,8 @@ A release is the image on GitHub's container registry and a GitHub release with 
    - `crates/vibe/Cargo.toml` (the package `vibe`), then `cargo build` so that `Cargo.lock` follows;
    - the `Dockerfile`: `ARG VIBE_VERSION=<version>`;
    - `deploy/compose.yaml` (`${VIBE_IMAGE:-ghcr.io/irvingouj/vibe:<version>}`) and `deploy/.env.example`;
-   - `docs/getting-started.md`: every address `.../releases/download/v<version>/...` and every archive `vibe-<version>-<target>.tar.gz`.
+   - `docs/getting-started.md`: every address `.../releases/download/v<version>/...` and every archive `vibe-<version>-<target>.tar.gz`;
+   - `site/content/commands.md`: run `site/scripts/capture-commands.sh <a built vibe>` again, which writes every command's help and the version `vibe --version` prints.
 3. Write the release's notes in `docs/releases/v<version>.md`: what works, what is missing (the open issues, in a user's words), and what was and was not tried.
 4. Run `scripts/release-check.sh`. It names each place that does not agree, and says when `LICENSE` is missing. Run it until it passes.
 5. Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and the test files that touch what the release changes (`AGENTS.md`, "The loop for every ticket", step 6). The whole gate (`scripts/gate.sh`) and the install gate (`scripts/install-gate.sh`) are run only when the product owner asks. Say in the notes what was run.

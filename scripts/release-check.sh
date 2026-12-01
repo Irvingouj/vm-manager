@@ -12,7 +12,9 @@
 #     deploy/compose.yaml takes without VIBE_IMAGE
 #     (ghcr.io/irvingouj/vibe:<version>), every such image of deploy/'s
 #     Compose files, .env.example and README.md, and every address of a
-#     release's file and every archive's name in docs/getting-started.md;
+#     release's file and every archive's name in docs/getting-started.md,
+#     and the version site/content/commands.md was captured from
+#     (site/scripts/capture-commands.sh writes it);
 #   - docs/releases/v<version>.md, the release's notes, exists;
 #   - with a tag: the tag is v<version>, its commit is on main (origin/main
 #     or an ancestor of it), and LICENSE exists. Without a tag a missing
@@ -113,6 +115,18 @@ else
       fi
     done
   done
+fi
+
+# The site's page of the tool's commands: the version its help was captured
+# from (blackbox/tests/structure_versions.rs holds the same).
+commands=site/content/commands.md
+if [ ! -f "$commands" ]; then
+  problem "$commands is not there"
+else
+  captured="$(sed -n 's/^Every command of the tool `vibe` \([^ ,]*\), .*/\1/p' "$commands" | head -n 1)"
+  if [ "$captured" != "$version" ]; then
+    problem "$commands was captured from vibe ${captured:-no version}, not $version (run site/scripts/capture-commands.sh <a built vibe>)"
+  fi
 fi
 
 # The release's notes.

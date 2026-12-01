@@ -15,10 +15,8 @@
 # `vibe <version>` first, and a version other than the package's.
 set -euo pipefail
 
-refuse() {
-  echo "package-tool: $*" >&2
-  exit 1
-}
+# refuse: "package-tool: <words>" on standard error, then exit 1.
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 usage() {
   echo "usage: scripts/package-tool.sh --binary <file> --target <triple> --out <folder>" >&2

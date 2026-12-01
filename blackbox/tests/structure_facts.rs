@@ -12,6 +12,9 @@
 //! - The exact versions of the tools the npm workspace pins, one each
 //!   wherever a `package.json` pins one exactly.
 //! - The image a release publishes.
+//! - The commands the site's page of commands is captured for
+//!   (`site/scripts/capture-commands.sh`) and the commands the tool's clap
+//!   derive declares.
 //!
 //! Files only: nothing is built or started.
 #![expect(
@@ -656,5 +659,260 @@ fn the_sites_base_path_is_read_in_one_module_by_the_name_the_readme_gives() {
     assert!(
         read("site/README.md").contains("BASE_PATH=/"),
         "site/README.md no longer says how to set BASE_PATH, which site/base.mjs reads"
+    );
+}
+
+/// The lines of the shell function `name` in `path`: from `name() {` to the
+/// first line that is `}` alone.
+fn shell_function(path: &str, name: &str) -> String {
+    let text = read(path);
+    let start = format!("{name}() {{");
+    let mut lines = text.lines().skip_while(|line| *line != start);
+    let mut body = Vec::new();
+    for line in lines.by_ref() {
+        body.push(line);
+        if line == "}" {
+            return body.join("\n");
+        }
+    }
+    panic!("{path}: no function {name} (a line {start:?} and, after it, a line \"}}\")")
+}
+
+/// `sha256_of` is written twice: in `scripts/release-files.sh` and in
+/// `scripts/third-party-licenses.sh`, which cannot source `scripts/lib.sh`
+/// because the Dockerfile copies it into the image's build stage alone
+/// (`COPY scripts/third-party-licenses.sh`; `.dockerignore` lets in no other
+/// script). The two are the same lines.
+#[test]
+fn the_release_scripts_take_a_files_sum_the_same_way() {
+    let files = shell_function("scripts/release-files.sh", "sha256_of");
+    let licences = shell_function("scripts/third-party-licenses.sh", "sha256_of");
+    assert_eq!(
+        files, licences,
+        "sha256_of differs between scripts/release-files.sh and \
+         scripts/third-party-licenses.sh: write the change in both"
+    );
+    assert!(
+        read("Dockerfile").contains("COPY scripts/third-party-licenses.sh "),
+        "the Dockerfile no longer copies scripts/third-party-licenses.sh alone: if the \
+         script is now run in place, it can source sha256_of from scripts/lib.sh, and this \
+         test goes"
+    );
+}
+
+/// Whether `attrs` has `#[derive(..)]` naming `name` (by its last segment:
+/// `Subcommand` and `clap::Subcommand` alike).
+fn derives(attrs: &[syn::Attribute], name: &str) -> bool {
+    attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("derive"))
+        .any(|attr| {
+            attr.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+            )
+            .unwrap()
+            .iter()
+            .any(|path| path.segments.last().is_some_and(|s| s.ident == name))
+        })
+}
+
+/// The last segment's name of a path type (`tool::AdminArgs` is
+/// `AdminArgs`, `ChangeArgs<Contributors>` is `ChangeArgs`).
+fn type_name(ty: &syn::Type) -> Option<String> {
+    match ty {
+        syn::Type::Path(path) => path.path.segments.last().map(|s| s.ident.to_string()),
+        _ => None,
+    }
+}
+
+/// A variant's name as clap writes a command by default: kebab case
+/// (`ConnectOidc` is `connect-oidc`).
+fn kebab(name: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c.is_ascii_uppercase() && i > 0 {
+            out.push('-');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+/// The tool's commands as its clap derive declares them, read from
+/// `crates/vibe/src` with `syn`, each written as on the command line
+/// (`admin resource register`), the commands that only hold others
+/// (`admin`, `admin resource`) included. The top is the enum `Command`
+/// (`main.rs`); a variant whose argument struct has a
+/// `#[command(subcommand)]` field holds that field's enum. A command is its
+/// variant's name in kebab case, clap's default: a variant or an enum that
+/// says otherwise (`#[command(..)]`, `#[clap(..)]`) fails here, so that this
+/// reading is taught what it says.
+fn declared_commands() -> BTreeSet<String> {
+    let mut files = Vec::new();
+    support::rust_files(&root().join("crates/vibe/src"), &mut files);
+    // Each `Subcommand` enum: its variants' commands and argument types.
+    let mut enums: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
+    // Each `Args` struct that holds a subcommand: that enum's name.
+    let mut holders: BTreeMap<String, String> = BTreeMap::new();
+    for path in &files {
+        let shown = path.strip_prefix(root()).unwrap().display().to_string();
+        let file = syn::parse_file(&fs::read_to_string(path).unwrap())
+            .unwrap_or_else(|e| panic!("{shown}: {e}"));
+        for item in &file.items {
+            match item {
+                syn::Item::Enum(item) if derives(&item.attrs, "Subcommand") => {
+                    let named_by_hand = |attrs: &[syn::Attribute]| {
+                        attrs
+                            .iter()
+                            .any(|a| a.path().is_ident("command") || a.path().is_ident("clap"))
+                    };
+                    assert!(
+                        !named_by_hand(&item.attrs),
+                        "{shown}: the enum {} sets clap's attributes; teach declared_commands \
+                         what they do to the commands' names",
+                        item.ident
+                    );
+                    let mut variants = Vec::new();
+                    for variant in &item.variants {
+                        assert!(
+                            !named_by_hand(&variant.attrs),
+                            "{shown}: {}::{} sets clap's attributes; teach declared_commands \
+                             what they do to the command's name",
+                            item.ident,
+                            variant.ident
+                        );
+                        let argument = match &variant.fields {
+                            syn::Fields::Unnamed(fields) => {
+                                fields.unnamed.first().and_then(|f| type_name(&f.ty))
+                            }
+                            _ => None,
+                        };
+                        variants.push((kebab(&variant.ident.to_string()), argument));
+                    }
+                    let before = enums.insert(item.ident.to_string(), variants);
+                    assert!(
+                        before.is_none(),
+                        "{shown}: a second Subcommand enum named {}",
+                        item.ident
+                    );
+                }
+                syn::Item::Struct(item) if derives(&item.attrs, "Args") => {
+                    for field in &item.fields {
+                        let holds = field.attrs.iter().any(|a| {
+                            a.path().is_ident("command")
+                                && a.parse_args_with(
+                                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                                )
+                                .is_ok_and(|metas| {
+                                    metas.iter().any(|m| m.path().is_ident("subcommand"))
+                                })
+                        });
+                        if holds {
+                            let inner = type_name(&field.ty).unwrap();
+                            let before = holders.insert(item.ident.to_string(), inner);
+                            assert!(
+                                before.is_none(),
+                                "{shown}: a second Args struct named {} holds a subcommand",
+                                item.ident
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn walk(
+        name: &str,
+        prefix: &str,
+        enums: &BTreeMap<String, Vec<(String, Option<String>)>>,
+        holders: &BTreeMap<String, String>,
+        into: &mut BTreeSet<String>,
+    ) {
+        let variants = enums
+            .get(name)
+            .unwrap_or_else(|| panic!("no Subcommand enum named {name} in crates/vibe/src"));
+        for (command, argument) in variants {
+            let line = if prefix.is_empty() {
+                command.clone()
+            } else {
+                format!("{prefix} {command}")
+            };
+            into.insert(line.clone());
+            if let Some(inner) = argument.as_ref().and_then(|a| holders.get(a)) {
+                walk(inner, &line, enums, holders, into);
+            }
+        }
+    }
+    let mut commands = BTreeSet::new();
+    walk("Command", "", &enums, &holders, &mut commands);
+    commands
+}
+
+/// The commands `site/scripts/capture-commands.sh` captures the help of,
+/// in its order: each `cmd <words>` and each word of a `for c in <words>;
+/// do cmd <prefix> "$c"; done`.
+fn captured_commands() -> Vec<String> {
+    const SCRIPT: &str = "site/scripts/capture-commands.sh";
+    let mut captured = Vec::new();
+    for line in read(SCRIPT).lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("for c in ") {
+            let (words, body) = rest
+                .split_once("; do ")
+                .unwrap_or_else(|| panic!("{SCRIPT}: a `for` this test cannot read: {line}"));
+            let prefix = body
+                .strip_suffix("; done")
+                .and_then(|b| b.strip_prefix("cmd"))
+                .and_then(|b| b.trim_end().strip_suffix("\"$c\""))
+                .unwrap_or_else(|| panic!("{SCRIPT}: a `for` this test cannot read: {line}"))
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            for word in words.split_whitespace() {
+                let mut command = prefix.clone();
+                command.push(word);
+                captured.push(command.join(" "));
+            }
+        } else {
+            for statement in line.split(';') {
+                if let Some(words) = statement.trim().strip_prefix("cmd ") {
+                    captured.push(words.split_whitespace().collect::<Vec<_>>().join(" "));
+                }
+            }
+        }
+    }
+    captured
+}
+
+/// The page of the tool's commands (`site/content/commands.md`) is written
+/// by `site/scripts/capture-commands.sh` from a list of commands typed in
+/// it. This compares that list, as a set, with the commands the tool's clap
+/// derive declares (`declared_commands`): a command added to the tool and
+/// not to the script, or one the script names that the tool no longer has,
+/// fails here, naming it. It does not compare the page's text with the
+/// help: the page is captured from a built program when the script is run.
+#[test]
+fn the_commands_page_captures_every_command_the_tool_has() {
+    let captured = captured_commands();
+    let mut once = BTreeSet::new();
+    for command in &captured {
+        assert!(
+            once.insert(command.clone()),
+            "site/scripts/capture-commands.sh captures `vibe {command}` twice"
+        );
+    }
+    let declared = declared_commands();
+    assert!(
+        declared.len() > 20 && declared.contains("admin resource register"),
+        "declared_commands read only {declared:?}"
+    );
+    let missing: Vec<&String> = declared.difference(&once).collect();
+    let extra: Vec<&String> = once.difference(&declared).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "site/scripts/capture-commands.sh and the tool's commands differ: the tool has \
+         {missing:?} that the script does not capture, and the script captures {extra:?} that \
+         the tool does not have. Change the script's list and run it again \
+         (site/scripts/capture-commands.sh <a built vibe>)"
     );
 }

@@ -540,7 +540,9 @@ where
 
     fn on_event(&self, event: &Event<'_>, cx: Context<'_, S>) {
         if event.metadata().target() != TARGET {
-            // Where a later batch formats the events of dependencies.
+            // A dependency's event is not written: its name and text are
+            // not the contract's (ADR 0028, "What a dependency says is not
+            // written"; held by `an_event_of_another_target_writes_nothing`).
             return;
         }
         // The innermost span of the event's scope that holds a request id.
