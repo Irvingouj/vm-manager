@@ -17,16 +17,31 @@ use crate::application_name::ApplicationName;
 use crate::open::Open;
 use crate::user::UserId;
 
+/// Fixed queues and per-request runtime limits for one engine pool: what the
+/// program asks of an engine process (`wire::EngineConfig` carries them).
+#[derive(Clone)]
+pub struct PoolLimits {
+    pub threads: std::num::NonZeroUsize,
+    pub requests_per_thread: usize,
+    pub queue_per_thread: usize,
+}
+
 pub const APPLICATION_BINDING: &str = "VM";
 pub const PLATFORM_BINDING: &str = "__vm_platform";
 pub const FETCH_BINDING: &str = "__vm_fetch";
 pub const NO_REQUEST_REASON: &str = "no-request";
 pub const NO_REQUEST_FIX: &str = "no request in flight: call the platform while handling a request, not at the top level of the script, and not from a timer or a reference kept after the request is over";
 
-/// A body marker that names no stream. StreamManager never gives this number
-/// out: its allocator must advance to a representable next id before it
-/// returns the current one.
+/// A body marker that names no stream. Neither table of body streams (the
+/// program's, the runtime's `StreamManager`) gives this number out: each
+/// advances to a representable next id before it returns the current one.
 pub const NO_STREAM_ID: u64 = u64::MAX;
+
+/// The code an engine process exits with when an isolate's heap reached
+/// its bound: the program says the process ended for its memory. The
+/// runtime's own constant, which the engine crate holds equal to this one
+/// when it is built.
+pub const OUT_OF_MEMORY_EXIT_CODE: i32 = 120;
 
 /// Maximum calls whose answers one request is waiting for.
 pub const REQUEST_CALLS: u64 = 1024;
@@ -43,13 +58,14 @@ pub const EVENT_CHANNEL_CAPACITY: usize = 256;
 
 /// The signal that a body was first asked for, on the side that waits for
 /// it. The vendored runtime says it on a `watch` channel of `bool`
-/// (`StreamManager::watch_asked` takes the sender, `watch_host_fed_read`
-/// answers a receiver) and only ever sends `true`; the `bool` is read here
-/// and nowhere else, and the program waits on [`BodyAsked::wait`].
+/// (`StreamManager::watch_host_fed_read` answers a receiver), as does the
+/// program's table of body streams ([`AskedSignal`]), and each only ever
+/// sends `true`; the `bool` is read here and nowhere else, and the program
+/// waits on [`BodyAsked::wait`].
 pub struct BodyAsked(tokio::sync::watch::Receiver<bool>);
 
-/// The sending side of [`BodyAsked`], until it is handed to the runtime
-/// ([`AskedSignal::into_runtime`]).
+/// The sending side of [`BodyAsked`], held by the program's table of body
+/// streams, which gives it ([`AskedSignal::give`]).
 pub struct AskedSignal(tokio::sync::watch::Sender<bool>);
 
 /// What a wait for the body to be asked for came to.
@@ -97,10 +113,25 @@ impl BodyAsked {
 }
 
 impl AskedSignal {
-    /// The sender, for the runtime's `StreamManager::watch_asked`.
-    #[must_use]
-    pub fn into_runtime(self) -> tokio::sync::watch::Sender<bool> {
-        self.0
+    /// Gives the signal: the body was asked for. Giving it again does
+    /// nothing more.
+    pub fn give(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+words! {
+    /// The methods of a request Ingress hands Application code: the seven
+    /// the runtime's request takes. Any other is refused by Ingress with
+    /// `405` before the code runs.
+    RequestMethod {
+        Get => "GET",
+        Post => "POST",
+        Put => "PUT",
+        Delete => "DELETE",
+        Patch => "PATCH",
+        Head => "HEAD",
+        Options => "OPTIONS",
     }
 }
 
@@ -263,7 +294,7 @@ pub struct RequestHead {
     pub version: VersionKey,
     pub user_id: UserId,
     pub groups: Vec<String>,
-    pub method: String,
+    pub method: RequestMethod,
     pub url: String,
     pub headers: Vec<HeaderText>,
     pub has_body: bool,

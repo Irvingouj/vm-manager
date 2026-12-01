@@ -1,0 +1,594 @@
+//! The program's own table of one request's body streams.
+//!
+//! An Application's code runs in an engine process of its own (ADR 0024):
+//! a body crosses the channel as messages, and what the program holds is
+//! only its side of each body. The streams it feeds (a file a get opened, an
+//! outbound call's answer, the request's own body from Ingress) and the ones
+//! it drains (a put's or a call's body the code made, whose bytes the
+//! engine process sends) are here, by the number the protocol names them
+//! with (`boundary::BodyDescription::program_stream`). The engine process
+//! keeps the runtime's table of the guest's own streams; nothing of it is
+//! here: no guest reads, no wakers of an isolate, no pre-check or
+//! reservation of a call, no pump of a body into an isolate.
+//!
+//! What a stream's chunk is, is the protocol's [`BodyMessage`]: a piece, the
+//! end, or a failure with the words a reader is told.
+//!
+//! Bounds (chosen by the agent, each above what a request can reach before
+//! a bound of its own refuses it first: 16 files open at once,
+//! "Storage: Bounds"; the calls a request has not had answered; the streams
+//! the engine lets the code make):
+//! - a stream holds at most [`QUEUE`] pieces and one place more, kept for
+//!   its end or its failure; a writer waits for room (the writer's own
+//!   bound on the wait is its business: every writer here has one);
+//! - at most [`MAX_OPEN`] streams are open at once in a request: one more
+//!   is not made ([`BodyStreams::create`] answers none, as when no number
+//!   is left), and the caller refuses what needed it;
+//! - at most [`MAX_GUEST_MADE`] numbers are noted as streams the code made
+//!   ([`BodyStreams::mark_guest`]): one more is not noted, and the stream is
+//!   then no stream of the code's.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use tokio::sync::mpsc;
+
+use crate::boundary::{AskedSignal, BodyMessage, VendorChunk};
+use crate::task::OwnedTask;
+
+/// A stream's number in its request, as the protocol carries it.
+pub type StreamId = u64;
+
+/// The pieces a stream holds before its writer waits: 16 (and one place
+/// more, for its end or its failure: a stream has one writer, and an end
+/// that does not fit is a reader waiting for a body that ended).
+pub const QUEUE: usize = 16;
+
+/// The most streams open at once in one request.
+pub const MAX_OPEN: usize = 16_384;
+
+/// The most numbers noted in one request as streams the code made: the most
+/// the engine process lets the code make in one request, open or closed.
+pub const MAX_GUEST_MADE: usize = 16_384;
+
+/// The reader of a stream.
+pub type Chunks = mpsc::Receiver<BodyMessage>;
+
+/// The writer of a stream.
+pub type Feed = mpsc::Sender<BodyMessage>;
+
+/// Why a piece was not written into a stream.
+#[derive(Debug, thiserror::Error)]
+pub enum WriteError {
+    /// There is no stream of that number, or it was closed.
+    #[error("there is no stream {0}")]
+    Unknown(StreamId),
+    /// The stream's reader is gone.
+    #[error("the stream's reader is gone")]
+    Closed,
+}
+
+/// Who feeds a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fed {
+    /// The program: a file's body, an answer's body, the request's own.
+    ByProgram,
+    /// The code (through the engine process), or not said.
+    Otherwise,
+}
+
+/// Whether a stream's reader was handed away (to a put, a call or the
+/// response).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Taken {
+    Yes,
+    No,
+}
+
+/// Whether the engine process reads a program-fed stream, and so may give
+/// its unread rest back for another call to take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Handoff {
+    ToEngine,
+    None,
+}
+
+struct Entry {
+    feed: Option<Feed>,
+    chunks: Option<Chunks>,
+    fed: Fed,
+    taken: Taken,
+    handoff: Handoff,
+}
+
+struct State {
+    /// The next number; 0 is never one, and the last one is never given.
+    next: StreamId,
+    open: HashMap<StreamId, Entry>,
+    /// The numbers of streams the code made, for the request's whole life.
+    guest: HashSet<StreamId>,
+    /// The request's own body's stream, when it has one: the one stream
+    /// whose taking tells Ingress to read the body from the client.
+    request_body: Option<StreamId>,
+    /// The signal that the request's body was asked for.
+    asked: Option<AskedSignal>,
+    /// The task that feeds the request's own body from Ingress.
+    request_pump: Option<OwnedTask>,
+}
+
+impl State {
+    fn mark_asked_for(&self, stream: StreamId) {
+        if self.request_body == Some(stream)
+            && let Some(asked) = &self.asked
+        {
+            asked.give();
+        }
+    }
+}
+
+/// One request's body streams on the program's side. Shared by the
+/// request's Gateway operations, its runner and the pumps of its bodies;
+/// one lock, never held across a wait.
+pub struct BodyStreams {
+    state: Mutex<State>,
+}
+
+impl Default for BodyStreams {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BodyStreams {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(State {
+                next: 1,
+                open: HashMap::new(),
+                guest: HashSet::new(),
+                request_body: None,
+                asked: None,
+                request_pump: None,
+            }),
+        }
+    }
+
+    /// Makes a stream and answers its number; none when [`MAX_OPEN`] are
+    /// open or no number is left.
+    pub fn create(&self) -> Option<StreamId> {
+        let mut state = self.state.lock();
+        if state.open.len() >= MAX_OPEN {
+            return None;
+        }
+        let id = state.next;
+        state.next = id.checked_add(1)?;
+        let (feed, chunks) = mpsc::channel(QUEUE.saturating_add(1));
+        state.open.insert(
+            id,
+            Entry {
+                feed: Some(feed),
+                chunks: Some(chunks),
+                fed: Fed::Otherwise,
+                taken: Taken::No,
+                handoff: Handoff::None,
+            },
+        );
+        Some(id)
+    }
+
+    /// Writes a piece into a stream, waiting for room. A stream whose reader
+    /// is gone loses its writer here.
+    pub async fn write(&self, stream: StreamId, message: BodyMessage) -> Result<(), WriteError> {
+        let feed = self.feed(stream).ok_or(WriteError::Unknown(stream))?;
+        if feed.send(message).await.is_ok() {
+            return Ok(());
+        }
+        if let Some(entry) = self.state.lock().open.get_mut(&stream) {
+            entry.feed = None;
+        }
+        Err(WriteError::Closed)
+    }
+
+    /// The writer of a stream, to wait for room in it.
+    pub fn feed(&self, stream: StreamId) -> Option<Feed> {
+        self.state
+            .lock()
+            .open
+            .get(&stream)
+            // A sender's clone is a handle to the same channel.
+            .and_then(|entry| entry.feed.clone())
+    }
+
+    /// Whether a stream still has its writer.
+    pub fn has_feed(&self, stream: StreamId) -> bool {
+        self.state
+            .lock()
+            .open
+            .get(&stream)
+            .is_some_and(|entry| entry.feed.is_some())
+    }
+
+    /// Whether a stream's reader is here, not handed away.
+    pub fn has_chunks(&self, stream: StreamId) -> bool {
+        self.state
+            .lock()
+            .open
+            .get(&stream)
+            .is_some_and(|entry| entry.chunks.is_some())
+    }
+
+    /// Takes a stream's reader for a put, a call or the response: the
+    /// stream is taken from then on. Taking the request's own body asks
+    /// for it.
+    pub fn take(&self, stream: StreamId) -> Option<Chunks> {
+        let mut state = self.state.lock();
+        let entry = state.open.get_mut(&stream)?;
+        let chunks = entry.chunks.take()?;
+        entry.taken = Taken::Yes;
+        state.mark_asked_for(stream);
+        Some(chunks)
+    }
+
+    /// Takes a stream's reader for the engine process, which reads it for
+    /// the code: not taken for an operation, and a program-fed one may come
+    /// back ([`BodyStreams::give_back`]). Taking the request's own body
+    /// asks for it.
+    pub fn take_for_engine(&self, stream: StreamId) -> Option<Chunks> {
+        let mut state = self.state.lock();
+        let entry = state.open.get_mut(&stream)?;
+        let chunks = entry.chunks.take()?;
+        if entry.fed == Fed::ByProgram {
+            entry.handoff = Handoff::ToEngine;
+        }
+        state.mark_asked_for(stream);
+        Some(chunks)
+    }
+
+    /// Puts back the unread rest of a program-fed stream the engine process
+    /// was reading, so that a call can take it under its own number; false
+    /// when the stream is not one the engine reads, has lost its writer,
+    /// was taken, or has its reader here.
+    pub fn give_back(&self, stream: StreamId, rest: Chunks) -> bool {
+        let mut state = self.state.lock();
+        let Some(entry) = state.open.get_mut(&stream) else {
+            return false;
+        };
+        if entry.handoff != Handoff::ToEngine
+            || entry.feed.is_none()
+            || entry.fed != Fed::ByProgram
+            || entry.taken == Taken::Yes
+            || entry.chunks.is_some()
+        {
+            return false;
+        }
+        entry.chunks = Some(rest);
+        true
+    }
+
+    /// Drops a rest put back with [`BodyStreams::give_back`] that the call
+    /// did not take; false when there was none, or the stream was taken.
+    pub fn drop_given_back(&self, stream: StreamId) -> bool {
+        let mut state = self.state.lock();
+        let Some(entry) = state.open.get_mut(&stream) else {
+            return false;
+        };
+        if entry.taken == Taken::Yes {
+            return false;
+        }
+        entry.chunks.take().is_some()
+    }
+
+    /// The source of a program-fed stream is finished: the stream is
+    /// forgotten, unless the engine process reads it (its rest may still be
+    /// given to a call; the request's end closes it).
+    pub fn source_finished(&self, stream: StreamId) {
+        let mut state = self.state.lock();
+        if state
+            .open
+            .get(&stream)
+            .is_some_and(|entry| entry.handoff == Handoff::ToEngine)
+        {
+            return;
+        }
+        state.open.remove(&stream);
+    }
+
+    /// Whether a stream's reader was handed away.
+    pub fn was_taken(&self, stream: StreamId) -> bool {
+        self.state
+            .lock()
+            .open
+            .get(&stream)
+            .is_some_and(|entry| entry.taken == Taken::Yes)
+    }
+
+    /// Whether the program feeds a stream.
+    pub fn is_program_fed(&self, stream: StreamId) -> bool {
+        self.state
+            .lock()
+            .open
+            .get(&stream)
+            .is_some_and(|entry| entry.fed == Fed::ByProgram)
+    }
+
+    /// Notes that the program feeds a stream it made.
+    pub fn mark_program_fed(&self, stream: StreamId) {
+        if let Some(entry) = self.state.lock().open.get_mut(&stream) {
+            entry.fed = Fed::ByProgram;
+        }
+    }
+
+    /// Notes a stream as one the code made: the only kind a put or a call
+    /// may name as the code's own. False, and nothing noted, past
+    /// [`MAX_GUEST_MADE`].
+    pub fn mark_guest(&self, stream: StreamId) -> bool {
+        let mut state = self.state.lock();
+        if state.guest.len() >= MAX_GUEST_MADE && !state.guest.contains(&stream) {
+            return false;
+        }
+        state.guest.insert(stream);
+        true
+    }
+
+    /// Whether the code made a stream of that number in this request.
+    pub fn is_guest(&self, stream: StreamId) -> bool {
+        self.state.lock().guest.contains(&stream)
+    }
+
+    /// The request's own body's stream, when it has one.
+    pub fn request_body(&self) -> Option<StreamId> {
+        self.state.lock().request_body
+    }
+
+    /// Closes a stream and forgets it.
+    pub fn close(&self, stream: StreamId) {
+        let removed = self.state.lock().open.remove(&stream);
+        // The reader and the writer are dropped outside the lock.
+        drop(removed);
+    }
+
+    /// Ends the request's streams, except the one being sent as its
+    /// response's body: its writer stays until the response's pump closes
+    /// it.
+    pub fn end_except(&self, response: Option<StreamId>) {
+        let ended = {
+            let mut state = self.state.lock();
+            let kept = response.and_then(|stream| state.open.remove(&stream));
+            let ended = std::mem::take(&mut state.open);
+            if let (Some(stream), Some(entry)) = (response, kept) {
+                state.open.insert(stream, entry);
+            }
+            state.guest.clear();
+            state.request_body = None;
+            ended
+        };
+        drop(ended);
+    }
+
+    /// The signal Ingress waits on before it reads the request's body from
+    /// the client: given when the body's stream is taken.
+    pub fn watch_asked(&self, asked: AskedSignal) {
+        self.state.lock().asked = Some(asked);
+    }
+
+    /// Makes the request's own body's stream and feeds it from Ingress's
+    /// chunks, in a task this table owns; none when no stream can be made.
+    pub fn pump_request_body(
+        self: &Arc<Self>,
+        mut chunks: mpsc::Receiver<VendorChunk>,
+    ) -> Option<StreamId> {
+        let stream = self.create()?;
+        self.mark_program_fed(stream);
+        self.state.lock().request_body = Some(stream);
+        // The task holds the table while it feeds it, as the stream's writer
+        // must; it ends when the body ends or its reader goes, and the table
+        // holds its handle until it is dropped.
+        let streams = Arc::clone(self);
+        let pump = OwnedTask::spawn(async move {
+            while let Some(chunk) = chunks.recv().await {
+                match chunk {
+                    Ok(bytes) => {
+                        if streams
+                            .write(stream, BodyMessage::Chunk(bytes))
+                            .await
+                            .is_err()
+                        {
+                            // The stream's reader is gone.
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        drop(streams.write(stream, BodyMessage::Failure(error)).await);
+                        break;
+                    }
+                }
+            }
+            drop(streams.write(stream, BodyMessage::End).await);
+        });
+        self.state.lock().request_pump = Some(pump);
+        Some(stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    fn piece(text: &'static str) -> BodyMessage {
+        BodyMessage::Chunk(Bytes::from_static(text.as_bytes()))
+    }
+
+    #[tokio::test]
+    async fn a_stream_is_made_written_and_read() {
+        let streams = BodyStreams::new();
+        let id = streams.create().expect("a stream");
+        assert_eq!(id, 1);
+        streams.write(id, piece("test")).await.expect("written");
+        let mut chunks = streams.take(id).expect("its reader");
+        match chunks.recv().await {
+            Some(BodyMessage::Chunk(bytes)) => assert_eq!(bytes, Bytes::from_static(b"test")),
+            other => panic!("expected a piece, got {other:?}"),
+        }
+        assert!(streams.was_taken(id));
+        assert!(streams.take(id).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_closed_stream_is_forgotten() {
+        let streams = BodyStreams::new();
+        let id = streams.create().expect("a stream");
+        streams.close(id);
+        assert!(!streams.has_feed(id));
+        assert!(!streams.has_chunks(id));
+        assert!(matches!(
+            streams.write(id, piece("late")).await,
+            Err(WriteError::Unknown(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_full_stream_still_takes_its_end() {
+        let streams = BodyStreams::new();
+        let id = streams.create().expect("a stream");
+        let feed = streams.feed(id).expect("its writer");
+        for _ in 0..QUEUE {
+            feed.try_send(piece("x")).expect("room below the mark");
+        }
+        // The place past the mark is the end's.
+        feed.try_send(BodyMessage::End).expect("room for the end");
+        assert!(feed.try_send(piece("more")).is_err());
+        let mut chunks = streams.take(id).expect("its reader");
+        let mut pieces = 0;
+        while let Some(message) = chunks.recv().await {
+            match message {
+                BodyMessage::Chunk(_) => pieces += 1,
+                BodyMessage::End => break,
+                BodyMessage::Failure(error) => panic!("failed: {error}"),
+            }
+        }
+        assert_eq!(pieces, QUEUE);
+    }
+
+    #[tokio::test]
+    async fn a_writer_waits_for_room() {
+        let streams = Arc::new(BodyStreams::new());
+        let id = streams.create().expect("a stream");
+        for _ in 0..=QUEUE {
+            streams.write(id, piece("x")).await.expect("room");
+        }
+        let waiting = streams.write(id, piece("one more"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), waiting)
+                .await
+                .is_err(),
+            "a full stream's writer waits"
+        );
+        let mut chunks = streams.take(id).expect("its reader");
+        drop(chunks.recv().await);
+        streams
+            .write(id, piece("one more"))
+            .await
+            .expect("room again");
+    }
+
+    #[tokio::test]
+    async fn a_writer_whose_reader_left_loses_its_writer() {
+        let streams = BodyStreams::new();
+        let id = streams.create().expect("a stream");
+        drop(streams.take(id));
+        assert!(matches!(
+            streams.write(id, piece("x")).await,
+            Err(WriteError::Closed)
+        ));
+        assert!(!streams.has_feed(id));
+    }
+
+    #[test]
+    fn no_more_than_the_bound_are_open() {
+        let streams = BodyStreams::new();
+        for _ in 0..MAX_OPEN {
+            assert!(streams.create().is_some());
+        }
+        assert!(streams.create().is_none());
+        streams.close(1);
+        assert!(streams.create().is_some());
+    }
+
+    #[test]
+    fn no_more_than_the_bound_are_noted_as_the_code_s() {
+        let streams = BodyStreams::new();
+        let made = u64::try_from(MAX_GUEST_MADE).expect("a number");
+        for id in 1..=made {
+            assert!(streams.mark_guest(id));
+        }
+        assert!(!streams.mark_guest(made + 1));
+        assert!(streams.mark_guest(1));
+        assert!(!streams.is_guest(made + 1));
+    }
+
+    #[test]
+    fn a_rest_comes_back_only_to_a_program_fed_stream_the_engine_reads() {
+        let streams = BodyStreams::new();
+        let id = streams.create().expect("a stream");
+        // The code's own stream: the engine's taking is no handoff.
+        let rest = streams.take_for_engine(id).expect("its reader");
+        assert!(!streams.give_back(id, rest));
+
+        let fed = streams.create().expect("a stream");
+        streams.mark_program_fed(fed);
+        let rest = streams.take_for_engine(fed).expect("its reader");
+        assert!(!streams.was_taken(fed));
+        assert!(streams.give_back(fed, rest));
+        // The source's end does not forget a stream the engine reads.
+        streams.source_finished(fed);
+        assert!(streams.has_chunks(fed));
+        assert!(streams.drop_given_back(fed));
+        assert!(!streams.drop_given_back(fed));
+    }
+
+    #[test]
+    fn a_finished_source_is_forgotten_when_the_engine_does_not_read_it() {
+        let streams = BodyStreams::new();
+        let id = streams.create().expect("a stream");
+        streams.mark_program_fed(id);
+        streams.source_finished(id);
+        assert!(!streams.has_feed(id));
+        assert!(!streams.is_program_fed(id));
+    }
+
+    #[test]
+    fn the_end_keeps_only_the_response_s_stream() {
+        let streams = BodyStreams::new();
+        let kept = streams.create().expect("a stream");
+        let gone = streams.create().expect("a stream");
+        assert!(streams.mark_guest(gone));
+        streams.end_except(Some(kept));
+        assert!(streams.has_feed(kept));
+        assert!(!streams.has_feed(gone));
+        assert!(!streams.is_guest(gone));
+    }
+
+    #[tokio::test]
+    async fn taking_the_request_s_body_asks_for_it() {
+        let streams = Arc::new(BodyStreams::new());
+        let crate::boundary::AskedChannel { signal, mut asked } =
+            crate::boundary::BodyAsked::channel();
+        streams.watch_asked(signal);
+        let (sender, receiver) = mpsc::channel(4);
+        let id = streams.pump_request_body(receiver).expect("a stream");
+        assert_eq!(streams.request_body(), Some(id));
+        assert!(streams.is_program_fed(id));
+        sender
+            .send(Ok(Bytes::from_static(b"body")))
+            .await
+            .expect("sent");
+        drop(sender);
+        let mut chunks = streams.take(id).expect("its reader");
+        assert_eq!(asked.wait().await, crate::boundary::Asked::Asked);
+        assert!(matches!(chunks.recv().await, Some(BodyMessage::Chunk(_))));
+        assert!(matches!(chunks.recv().await, Some(BodyMessage::End)));
+    }
+}

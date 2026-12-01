@@ -4,12 +4,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use openworkers_runtime_v8::runtime::stream_manager::{
-    DEFAULT_HIGH_WATER_MARK, StreamChunk, StreamManager,
-};
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch};
 
+use crate::body_streams::{self, BodyStreams};
 use crate::boundary::{
     self, Activity, Admission, BindingCall, BodyHandoff, BodyMarkerKind, BodyMessage, BodyReceiver,
     CallBody, CallDecision, CallHead, FetchCall, HostCall, Permit, Program, ProgramFuture,
@@ -97,7 +95,7 @@ enum TakenBefore {
 }
 
 impl TakenBefore {
-    fn of(streams: &StreamManager, stream: u64) -> Self {
+    fn of(streams: &BodyStreams, stream: u64) -> Self {
         if streams.was_taken(stream) {
             Self::Yes
         } else {
@@ -110,7 +108,7 @@ struct PendingCallBody {
     stream: u64,
     marker: BodyMarkerKind,
     chunks: Option<BodyReceiver>,
-    sender: Option<mpsc::Sender<StreamChunk>>,
+    sender: Option<mpsc::Sender<BodyMessage>>,
     handoff: Option<tokio::sync::oneshot::Sender<BodyHandoff>>,
     receiver: Receiver,
     taken_before: TakenBefore,
@@ -429,8 +427,8 @@ impl RequestProgram {
                     if taken_before == TakenBefore::No
                         && let Some(source) = chunks.take()
                     {
-                        let (pump, temporary) = mpsc::channel(DEFAULT_HIGH_WATER_MARK + 1);
-                        if streams.replace_host_fed_receiver(program_stream, temporary) {
+                        let (pump, temporary) = mpsc::channel(body_streams::QUEUE + 1);
+                        if streams.give_back(program_stream, temporary) {
                             chunks = Some(source);
                             sender = Some(pump);
                             receiver = Receiver::Temporary;
@@ -457,15 +455,20 @@ impl RequestProgram {
                         .copied();
                     let (program_stream, created) = match existing {
                         Some(program_stream) => (Some(program_stream), Made::Before),
-                        None => match streams.create_stream("engine body".to_owned()) {
-                            Some(program_stream) => {
-                                streams.mark_guest_stream(program_stream);
+                        None => match streams.create() {
+                            Some(program_stream) if streams.mark_guest(program_stream) => {
                                 self.guest_streams
                                     .lock()
                                     .insert(body.description.local_stream, program_stream);
                                 (Some(program_stream), Made::Now)
                             }
-                            None => {
+                            // Past the most the code may make in a request
+                            // (the engine refuses its own stream first): no
+                            // stream, as when none can be made.
+                            made => {
+                                if let Some(program_stream) = made {
+                                    streams.close(program_stream);
+                                }
                                 self.guest_streams
                                     .lock()
                                     .insert(body.description.local_stream, boundary::NO_STREAM_ID);
@@ -482,17 +485,17 @@ impl RequestProgram {
                     let closes = created == Made::Now || taken_before == TakenBefore::No;
                     let Some(chunks) = body.chunks else {
                         if closes {
-                            streams.close_stream(program_stream);
+                            streams.close(program_stream);
                         }
                         continue;
                     };
                     let Some(handoff) = body.handoff else {
                         if closes {
-                            streams.close_stream(program_stream);
+                            streams.close(program_stream);
                         }
                         continue;
                     };
-                    if taken_before == TakenBefore::No && streams.has_receiver(program_stream) {
+                    if taken_before == TakenBefore::No && streams.has_chunks(program_stream) {
                         pending.push(PendingCallBody {
                             stream: program_stream,
                             marker: BodyMarkerKind::Pumped,
@@ -524,7 +527,7 @@ impl RequestProgram {
             let taken = streams.was_taken(body.stream) && body.taken_before == TakenBefore::No;
             if !taken {
                 if body.receiver == Receiver::Temporary && !streams.was_taken(body.stream) {
-                    streams.remove_deferred_host_fed_receiver(body.stream);
+                    streams.drop_given_back(body.stream);
                 }
                 if let Some(handoff) = body.handoff.take()
                     && ready == AnswerReady::Later
@@ -540,7 +543,7 @@ impl RequestProgram {
                         .take()
                         .map(|sender| pump_native_body(sender, chunks)),
                     BodyMarkerKind::Pumped => {
-                        if !streams.has_sender(body.stream) {
+                        if !streams.has_feed(body.stream) {
                             None
                         } else {
                             Some(pump_program_body(Arc::clone(&streams), body.stream, chunks))
@@ -668,7 +671,7 @@ impl Program for RequestProgram {
                 return failed_body("the program stream is unavailable");
             };
             self.in_flight.bodies.retain_length_for_engine(stream);
-            let Some(receiver) = streams.take_receiver_for_engine(stream) else {
+            let Some(receiver) = streams.take_for_engine(stream) else {
                 return failed_body("the program stream is unavailable");
             };
             let (body, task) = boundary_body(receiver);
@@ -683,7 +686,7 @@ impl Program for RequestProgram {
         body_tasks.retain(|task| task.stream != stream);
         drop(body_tasks);
         if let Some(streams) = self.in_flight.streams.get() {
-            streams.close_stream(stream);
+            streams.close(stream);
         }
     }
 
@@ -699,27 +702,27 @@ impl RequestProgram {
     /// conversion to the connection's byte channel, outlive the request.
     pub fn take_stream(&self, stream: u64) -> Option<TakenStream> {
         let streams = Arc::clone(self.in_flight.streams.get()?);
-        let receiver = streams.take_receiver(stream)?;
+        let receiver = streams.take(stream)?;
         Some(bytes_body(streams, stream, receiver))
     }
 }
 
 fn bytes_body(
-    streams: Arc<StreamManager>,
+    streams: Arc<BodyStreams>,
     stream: u64,
-    mut source: mpsc::Receiver<StreamChunk>,
+    mut source: mpsc::Receiver<BodyMessage>,
 ) -> TakenStream {
-    let (sender, receiver) = mpsc::channel(DEFAULT_HIGH_WATER_MARK);
+    let (sender, receiver) = mpsc::channel(body_streams::QUEUE);
     let pump = OwnedTask::spawn(async move {
         loop {
             match source.recv().await {
-                Some(StreamChunk::Data(bytes)) => {
+                Some(BodyMessage::Chunk(bytes)) => {
                     if sender.send(Ok(bytes)).await.is_err() {
                         break;
                     }
                 }
-                Some(StreamChunk::Done) => break,
-                Some(StreamChunk::Error(error)) => {
+                Some(BodyMessage::End) => break,
+                Some(BodyMessage::Failure(error)) => {
                     let _send = sender.send(Err(error)).await;
                     break;
                 }
@@ -731,7 +734,7 @@ fn bytes_body(
                 }
             }
         }
-        streams.close_stream(stream);
+        streams.close(stream);
     });
     TakenStream {
         chunks: receiver,
@@ -745,14 +748,14 @@ fn failed_body(reason: &str) -> BodyReceiver {
     receiver
 }
 
-fn boundary_body(mut source: mpsc::Receiver<StreamChunk>) -> (BodyReceiver, OwnedTask) {
-    let (sender, receiver) = mpsc::channel(DEFAULT_HIGH_WATER_MARK + 1);
+fn boundary_body(mut source: mpsc::Receiver<BodyMessage>) -> (BodyReceiver, OwnedTask) {
+    let (sender, receiver) = mpsc::channel(body_streams::QUEUE + 1);
     let task = OwnedTask::spawn(async move {
         let mut ended = false;
         loop {
             let next = source.recv().await;
             let message = match next {
-                Some(StreamChunk::Data(bytes)) => {
+                Some(BodyMessage::Chunk(bytes)) => {
                     if sender.capacity() <= 1 {
                         let count = sender.max_capacity().saturating_sub(1);
                         if count == 0 || sender.reserve_many(count).await.is_err() {
@@ -764,11 +767,11 @@ fn boundary_body(mut source: mpsc::Receiver<StreamChunk>) -> (BodyReceiver, Owne
                     }
                     continue;
                 }
-                Some(StreamChunk::Done) => {
+                Some(BodyMessage::End) => {
                     ended = true;
                     BodyMessage::End
                 }
-                Some(StreamChunk::Error(error)) => {
+                Some(BodyMessage::Failure(error)) => {
                     ended = true;
                     BodyMessage::Failure(error)
                 }
@@ -799,14 +802,14 @@ impl Drop for RequestProgram {
         let body_tasks = self.body_tasks.get_mut();
         if let Some(streams) = self.in_flight.streams.get() {
             for task in body_tasks.iter() {
-                streams.close_stream(task.stream);
+                streams.close(task.stream);
             }
         }
     }
 }
 
 fn pump_program_body(
-    streams: Arc<StreamManager>,
+    streams: Arc<BodyStreams>,
     stream: u64,
     mut chunks: BodyReceiver,
 ) -> OwnedTask {
@@ -817,9 +820,9 @@ fn pump_program_body(
             match chunks.recv().await {
                 None => {
                     terminal_sent = streams
-                        .write_chunk(
+                        .write(
                             stream,
-                            StreamChunk::Error(
+                            BodyMessage::Failure(
                                 "the body's source ended without its end".to_owned(),
                             ),
                         )
@@ -829,7 +832,7 @@ fn pump_program_body(
                 }
                 Some(BodyMessage::Chunk(bytes)) => {
                     if streams
-                        .write_chunk(stream, StreamChunk::Data(bytes))
+                        .write(stream, BodyMessage::Chunk(bytes))
                         .await
                         .is_err()
                     {
@@ -842,7 +845,7 @@ fn pump_program_body(
                 }
                 Some(BodyMessage::Failure(error)) => {
                     terminal_sent = streams
-                        .write_chunk(stream, StreamChunk::Error(error))
+                        .write(stream, BodyMessage::Failure(error))
                         .await
                         .is_ok();
                     break;
@@ -850,16 +853,16 @@ fn pump_program_body(
             }
         }
         if source_ended {
-            terminal_sent = streams.write_chunk(stream, StreamChunk::Done).await.is_ok();
+            terminal_sent = streams.write(stream, BodyMessage::End).await.is_ok();
         }
-        if terminal_sent && let Some(sender) = streams.sender(stream) {
+        if terminal_sent && let Some(sender) = streams.feed(stream) {
             drop(sender.reserve_many(sender.max_capacity()).await);
         }
-        streams.close_stream(stream);
+        streams.close(stream);
     })
 }
 
-fn pump_native_body(sender: mpsc::Sender<StreamChunk>, mut chunks: BodyReceiver) -> OwnedTask {
+fn pump_native_body(sender: mpsc::Sender<BodyMessage>, mut chunks: BodyReceiver) -> OwnedTask {
     OwnedTask::spawn(async move {
         loop {
             let message = match chunks.recv().await {
@@ -877,14 +880,14 @@ fn pump_native_body(sender: mpsc::Sender<StreamChunk>, mut chunks: BodyReceiver)
                     // ended by request teardown; fetch has its own deadline
                     // for the exchange. Either path drops this receiver and
                     // wakes a send held by backpressure.
-                    if sender.send(StreamChunk::Data(bytes)).await.is_err() {
+                    if sender.send(BodyMessage::Chunk(bytes)).await.is_err() {
                         break;
                     }
                     continue;
                 }
-                Some(BodyMessage::End) => StreamChunk::Done,
-                Some(BodyMessage::Failure(error)) => StreamChunk::Error(error),
-                None => StreamChunk::Error("the body's source ended without its end".to_owned()),
+                Some(BodyMessage::End) => BodyMessage::End,
+                Some(BodyMessage::Failure(error)) => BodyMessage::Failure(error),
+                None => BodyMessage::Failure("the body's source ended without its end".to_owned()),
             };
             // Storage drops its body receiver when request teardown gives up
             // the put; fetch ends the upload on wire::STALL, its 30-second
@@ -902,85 +905,4 @@ fn replace_marker(args: &mut Open, marker: BodyMarkerKind, stream: u64) {
 /// `{ error: { kind: "limit", limit } }`: a bound refused the call.
 fn limit(word: LimitWord) -> Open {
     Said::failure(&Failed::limit(word)).into_boundary()
-}
-
-#[cfg(test)]
-mod tests {
-    //! The counting scan of the call's own bound (vendor/VENDORED.md,
-    //! patch 17) is pinned against a walk of the parsed `Value`.
-    use openworkers_runtime_v8::runtime::call_args::{BYTES_A_VALUE, VALUES, count_values};
-    use serde_json::{Value, json};
-
-    /// The values of `value`, as the contract counts them: each string,
-    /// number, boolean, `null`, array and object, and each key.
-    fn walk(value: &Value) -> u64 {
-        match value {
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => 1,
-            Value::Array(items) => 1 + items.iter().map(walk).sum::<u64>(),
-            Value::Object(fields) => {
-                1 + fields.iter().map(|(_, field)| 1 + walk(field)).sum::<u64>()
-            }
-        }
-    }
-
-    fn assert_counted(value: &Value) {
-        let text = serde_json::to_string(value).unwrap_or_default();
-        assert_eq!(count_values(&text), walk(value), "scan of {text}");
-    }
-
-    #[test]
-    fn the_scan_counts_what_the_walk_counts() {
-        assert_counted(&json!({ "resource": "devops", "sql": "select 1" }));
-        assert_eq!(walk(&json!({ "resource": "devops", "sql": "select 1" })), 5);
-        assert_counted(&json!([
-            "a[1]{b},c",
-            "before \" inside",
-            "backslash \\\" after",
-            "[{},]",
-        ]));
-        assert_counted(&json!([[], {}, [[], {}], { "a": [] }]));
-        assert_counted(&json!([
-            1e10,
-            -2.5E+3,
-            0.5e-1,
-            0,
-            -0.0,
-            true,
-            false,
-            null,
-            "",
-            "é",
-            "\u{1F600}",
-            "\u{FFFD}",
-        ]));
-        assert_counted(&json!({
-            "k\"y": 1,
-            "k\\y": 2,
-            "k,y": 3,
-            "é": 4,
-            "": 5
-        }));
-        assert_eq!(count_values(""), 0);
-    }
-
-    #[test]
-    fn the_scan_never_recurses_however_deep_the_text() {
-        let depth = 200_000;
-        let mut text = String::with_capacity(2 * depth);
-        for _ in 0..depth {
-            text.push('[');
-        }
-        for _ in 0..depth {
-            text.push(']');
-        }
-        assert_eq!(
-            count_values(&text),
-            u64::try_from(depth).unwrap_or(u64::MAX),
-        );
-    }
-
-    #[test]
-    fn the_bounds_are_the_contracts_numbers() {
-        assert_eq!(BYTES_A_VALUE * VALUES, 8_388_608);
-    }
 }

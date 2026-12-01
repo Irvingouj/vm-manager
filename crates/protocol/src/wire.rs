@@ -34,33 +34,33 @@ use tokio::time::{Instant, timeout_at};
 use crate::application_name::ApplicationName;
 use crate::boundary::{
     BodyDescription, BodyHandoff, BodyMessage, CallHead, EngineAnswer, EngineAnswerBody, EngineEnd,
-    EngineMessage, EngineRequest, HeaderText, RequestBody, RequestHead, VersionKey,
+    EngineMessage, EngineRequest, HeaderText, LoadError, RequestBody, RequestHead, VersionKey,
 };
 use crate::open::Open;
 
-pub(super) const PROTOCOL_VERSION: u16 = 1;
-pub(super) const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
-pub(super) const MAX_CONTROL_BYTES: usize = 16 * 1024 * 1024;
-pub(super) const MAX_BODY_CHUNK: usize = 64 * 1024;
-pub(super) const MAX_BODIES_PER_CALL: usize = 16;
-pub(super) const MAX_INLINE_BODY: usize = 64 * 1024 * 1024;
+pub const PROTOCOL_VERSION: u16 = 1;
+pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_CONTROL_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_BODY_CHUNK: usize = 64 * 1024;
+pub const MAX_BODIES_PER_CALL: usize = 16;
+pub const MAX_INLINE_BODY: usize = 64 * 1024 * 1024;
 
 /// How long after its limit a request's events are still read, for the engine
 /// process to say how it ended. Said once, for both sides: the program waits
 /// for a request's events until its limit and this much more, and the engine
 /// process, told the limit in the request's head, ends the stream of events
 /// at the same moment (nothing here is a wait of its own).
-pub(super) const LIMIT_GRACE: Duration = Duration::from_secs(2);
+pub const LIMIT_GRACE: Duration = Duration::from_secs(2);
 /// How long a Version's code is waited for lives in `crate::boundary`
 /// ([`VERSION_LOAD_WAIT`]), the module both sides are above: the engine
 /// process takes no longer than it to load a Version, and the program asks
 /// for no longer than the request that needs the Version has.
-pub(super) use crate::boundary::VERSION_LOAD_WAIT;
+pub use crate::boundary::VERSION_LOAD_WAIT;
 
 /// What one stream may have in flight to its reader, on each channel. This is
 /// the bound on what one body that nobody reads holds (ADR 0024, "a window per
 /// exchange").
-pub(super) const STREAM_WINDOW: u32 = 64 * 1024;
+pub(crate) const STREAM_WINDOW: u32 = 64 * 1024;
 /// What one channel may have in flight to its readers, over all its streams:
 /// the largest window HTTP/2 allows (2^31 - 1), so that the streams together
 /// cannot use it up and a small message (an answer, a `Go`, a `Handoff`, the
@@ -77,7 +77,7 @@ pub(super) const STREAM_WINDOW: u32 = 64 * 1024;
 /// hundred), 64 KiB each. The window is a ceiling that is never reached, not
 /// a buffer: the memory is the streams' windows, not this number. (A window
 /// of 1 MiB was used up by sixteen unread bodies of 64 KiB.)
-pub(super) const CONNECTION_WINDOW: u32 = i32::MAX.unsigned_abs();
+pub(crate) const CONNECTION_WINDOW: u32 = i32::MAX.unsigned_abs();
 /// The size of one DATA frame the program and the engine process send: HTTP/2's
 /// default largest frame, so that a message goes out in as few frames as the
 /// protocol allows (a message is one frame up to this size).
@@ -106,7 +106,7 @@ const H2_FRAME_OVERHEAD: usize = 256;
 /// DATA frames that do not end a stream are counted another way and never
 /// given back (`MAX_RECV_EMPTY_DATA_FRAMES`, 100 over the connection's life):
 /// nothing here sends one.
-pub(super) const DATA_FRAME_BUDGET: usize = H2_FRAME_OVERHEAD * (CONNECTION_WINDOW as usize);
+pub(crate) const DATA_FRAME_BUDGET: usize = H2_FRAME_OVERHEAD * (CONNECTION_WINDOW as usize);
 
 /// How many streams that were opened and then reset by the peer before this
 /// end accepted them h2 keeps in its accept queue before it closes the
@@ -154,7 +154,7 @@ fn operation_streams(config: &EngineConfig) -> u32 {
 /// The program's end of the requests channel, and the engine process's end of
 /// the operations channel. The streams of both are opened by their own side:
 /// what the other end may open (pushes) is nothing.
-pub(super) fn client_builder() -> h2::client::Builder {
+pub fn client_builder() -> h2::client::Builder {
     let mut builder = h2::client::Builder::new();
     builder
         .initial_window_size(STREAM_WINDOW)
@@ -164,12 +164,12 @@ pub(super) fn client_builder() -> h2::client::Builder {
 }
 
 /// The engine process's end of the requests channel.
-pub(super) fn requests_server_builder() -> h2::server::Builder {
+pub fn requests_server_builder() -> h2::server::Builder {
     server_builder(REQUEST_STREAMS)
 }
 
 /// The program's end of the operations channel.
-pub(super) fn operations_server_builder(config: &EngineConfig) -> h2::server::Builder {
+pub fn operations_server_builder(config: &EngineConfig) -> h2::server::Builder {
     server_builder(operation_streams(config))
 }
 
@@ -221,6 +221,20 @@ pub enum ExchangeError {
     Malformed,
 }
 
+/// A Version's code could not be loaded because its exchange failed: what
+/// the program answers the request with.
+impl From<ExchangeError> for LoadError {
+    fn from(error: ExchangeError) -> Self {
+        match error {
+            ExchangeError::TimedOut => Self::TimedOut,
+            ExchangeError::Wire(error) => Self::ChannelFailed(error.to_string()),
+            ExchangeError::NoChannel => Self::ChannelFailed(ExchangeError::NoChannel.to_string()),
+            ExchangeError::Refused(status) => Self::Refused(status.as_u16()),
+            ExchangeError::Malformed => Self::Malformed,
+        }
+    }
+}
+
 impl From<WireError> for ExchangeError {
     fn from(error: WireError) -> Self {
         match error {
@@ -237,7 +251,7 @@ impl From<h2::Error> for ExchangeError {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(super) struct EngineConfig {
+pub struct EngineConfig {
     pub application: ApplicationName,
     pub threads: usize,
     pub requests_per_thread: usize,
@@ -245,26 +259,26 @@ pub(super) struct EngineConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct WireRequest {
+pub struct WireRequest {
     pub head: RequestHead,
     pub body: WireRequestBody,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) enum WireRequestBody {
+pub enum WireRequestBody {
     None,
     Inline { length: usize },
     ProgramStream(u64),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct WireBody {
+pub struct WireBody {
     pub description: BodyDescription,
     pub carries_chunks: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) enum Control {
+pub enum Control {
     Hello {
         version: u16,
     },
@@ -299,7 +313,7 @@ pub(super) enum Control {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) enum Reply {
+pub enum Reply {
     Hello(EngineConfig),
     Handoff {
         index: usize,
@@ -314,7 +328,7 @@ pub(super) enum Reply {
 
 /// A body's message as the head says it; a chunk's bytes follow the head.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) enum BodyHead {
+pub enum BodyHead {
     Chunk,
     End,
     Failure(String),
@@ -322,7 +336,7 @@ pub(super) enum BodyHead {
 
 /// A body message taken apart: the head that goes in the frame, and the
 /// chunk's bytes that follow it.
-pub(super) struct BodyParts {
+pub struct BodyParts {
     pub head: BodyHead,
     pub bytes: Bytes,
 }
@@ -359,7 +373,7 @@ impl BodyHead {
 /// What a request's engine says: the engine's messages, an answer's body
 /// apart as bytes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) enum Event {
+pub enum Event {
     /// A message with no bytes in it.
     Said(EngineMessage),
     /// The request ended with an answer whose whole body follows as bytes.
@@ -417,7 +431,7 @@ impl Event {
 
 /// The head of a message.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) enum Frame {
+pub enum Frame {
     Control(Control),
     Reply(Reply),
     Event(Event),
@@ -468,7 +482,7 @@ impl Frame {
 
 /// A head and the bytes that follow it.
 #[derive(Debug)]
-pub(super) struct Message {
+pub struct Message {
     pub frame: Frame,
     pub bytes: Bytes,
 }
@@ -502,7 +516,7 @@ struct Head<'a> {
 }
 
 /// The reader of one stream's messages.
-pub(super) struct FrameReader {
+pub struct FrameReader {
     buffered: BytesMut,
     maximum: usize,
     ended: bool,
@@ -601,7 +615,7 @@ impl FrameReader {
 /// Whether a message is the last of its exchange's side: the last one's last
 /// DATA frame ends the stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Part {
+pub enum Part {
     /// More messages follow on the stream.
     More,
     /// The last message: it ends the stream.
@@ -610,7 +624,7 @@ pub(super) enum Part {
 
 /// What a write came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Written {
+pub enum Written {
     /// All of the message is written.
     Done,
     /// The stream is no longer open: the other end answered, or let go of
@@ -620,7 +634,7 @@ pub(super) enum Written {
 }
 
 /// The writing end of one stream of an exchange.
-pub(super) struct Sink {
+pub struct Sink {
     stream: SendStream<Bytes>,
     closed: Option<h2::Error>,
     over: bool,
@@ -814,13 +828,13 @@ words! {
 }
 
 /// An exchange opened: its writing end, and the future of its answer.
-pub(super) struct Opened {
+pub struct Opened {
     pub sink: Sink,
     pub response: ResponseFuture,
 }
 
 /// Opens an exchange: its writing end and the future of its answer.
-pub(super) async fn open(
+pub async fn open(
     sender: &mut SendRequest<Bytes>,
     route: Route,
     deadline: Instant,
@@ -838,7 +852,7 @@ pub(super) async fn open(
 
 /// The answer's head. A write of the question that found the stream closed
 /// is what is said only when there is no answer either.
-pub(super) async fn answer(
+pub async fn answer(
     response: ResponseFuture,
     sink: &mut Sink,
     deadline: Instant,
@@ -855,7 +869,7 @@ pub(super) async fn answer(
 
 /// An exchange: `messages` as the question (the last ends it), and the
 /// answer's head. One way for every exchange of a channel.
-pub(super) async fn ask(
+pub async fn ask(
     sender: &mut SendRequest<Bytes>,
     route: Route,
     messages: impl IntoIterator<Item = Message>,
@@ -879,7 +893,7 @@ pub(super) async fn ask(
 
 /// An exchange of one message each way: the question, and the one message of
 /// an answer that is `200`, read to its end.
-pub(super) async fn ask_one(
+pub async fn ask_one(
     sender: &mut SendRequest<Bytes>,
     route: Route,
     question: Message,
@@ -900,7 +914,7 @@ pub(super) async fn ask_one(
 // ---- The answerer -----------------------------------------------------------------------
 
 /// That a question has no more messages: its stream ended, within `wait`.
-pub(super) async fn read_end(
+pub async fn read_end(
     reader: &mut FrameReader,
     stream: &mut RecvStream,
     wait: Duration,
@@ -914,7 +928,7 @@ pub(super) async fn read_end(
     }
 }
 
-pub(super) fn status_response(status: StatusCode) -> Response<()> {
+pub(crate) fn status_response(status: StatusCode) -> Response<()> {
     let mut response = Response::new(());
     *response.status_mut() = status;
     *response.version_mut() = Version::HTTP_2;
@@ -922,31 +936,43 @@ pub(super) fn status_response(status: StatusCode) -> Response<()> {
 }
 
 /// An answer that is a status alone, ending the stream.
-pub(super) fn send_status(
-    sender: &mut SendResponse<Bytes>,
-    status: StatusCode,
-) -> Result<(), h2::Error> {
+pub fn send_status(sender: &mut SendResponse<Bytes>, status: StatusCode) -> Result<(), h2::Error> {
     sender
         .send_response(status_response(status), true)
         .map(|_| ())
 }
 
 /// An answer of `503` with `retry-after`, `wait` in whole seconds.
-pub(super) fn send_retry_after(sender: &mut SendResponse<Bytes>, wait: Duration) {
+pub fn send_retry_after(sender: &mut SendResponse<Bytes>, wait: Duration) {
     let mut response = status_response(StatusCode::SERVICE_UNAVAILABLE);
-    crate::theme::retry_after_in(response.headers_mut(), wait);
+    retry_after_in(response.headers_mut(), wait);
     let _sent = sender.send_response(response, true);
 }
 
+/// A `503` that knows how long the wait is (an Application's engine process
+/// that is being started again): `retry-after` in whole seconds, a part of a
+/// second counted as a whole one (a wait is never said shorter than it is).
+/// The one writer of it: the engine process's refusal here, and the
+/// program's own answer (`ingress`).
+pub fn retry_after_in(headers: &mut hyper::HeaderMap, wait: Duration) {
+    let seconds = wait
+        .as_secs()
+        .saturating_add(u64::from(wait.subsec_nanos() > 0));
+    headers.insert(
+        hyper::header::RETRY_AFTER,
+        hyper::header::HeaderValue::from(seconds),
+    );
+}
+
 /// Begins an answer that is a stream of messages: its writing end.
-pub(super) fn begin(sender: &mut SendResponse<Bytes>) -> Result<Sink, WireError> {
+pub fn begin(sender: &mut SendResponse<Bytes>) -> Result<Sink, WireError> {
     Ok(Sink::new(
         sender.send_response(status_response(StatusCode::OK), false)?,
     ))
 }
 
 /// An answer of one message.
-pub(super) async fn respond(
+pub async fn respond(
     sender: &mut SendResponse<Bytes>,
     message: Message,
     deadline: Instant,
@@ -954,7 +980,7 @@ pub(super) async fn respond(
     begin(sender)?.put(&message, Part::Last, deadline).await
 }
 
-pub(super) fn request_head(request: &EngineRequest) -> WireRequest {
+pub fn request_head(request: &EngineRequest) -> WireRequest {
     let body = match &request.body {
         RequestBody::None => WireRequestBody::None,
         RequestBody::Bytes(bytes) => WireRequestBody::Inline {
@@ -981,13 +1007,13 @@ pub(super) fn request_head(request: &EngineRequest) -> WireRequest {
 /// turn before it has passed. A turn that is dropped passes: nothing waits for
 /// a task that ended, and nothing waits past the wait it is given.
 #[derive(Debug, Default)]
-pub(super) struct Line {
+pub struct Line {
     last: parking_lot::Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 impl Line {
     /// The next turn: after every turn joined before it.
-    pub(super) fn join(&self) -> Turn {
+    pub fn join(&self) -> Turn {
         let (done, after) = oneshot::channel();
         let before = self.last.lock().replace(after);
         Turn {
@@ -999,21 +1025,21 @@ impl Line {
 
 /// One place in a [`Line`].
 #[derive(Debug)]
-pub(super) struct Turn {
+pub struct Turn {
     before: Option<oneshot::Receiver<()>>,
     done: Option<oneshot::Sender<()>>,
 }
 
 impl Turn {
     /// Waits until the turn before this one has passed, or `deadline`.
-    pub(super) async fn wait(&mut self, deadline: Instant) {
+    pub async fn wait(&mut self, deadline: Instant) {
         if let Some(before) = self.before.take() {
             let _passed = timeout_at(deadline, before).await;
         }
     }
 
     /// This turn is over: the one after it may go on.
-    pub(super) fn pass(&mut self) {
+    pub fn pass(&mut self) {
         self.done = None;
     }
 }

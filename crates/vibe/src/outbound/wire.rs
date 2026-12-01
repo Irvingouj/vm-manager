@@ -20,11 +20,11 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use crate::boundary::BodyMessage;
 use bytes::Bytes;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use openworkers_runtime_v8::runtime::stream_manager::StreamChunk;
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
@@ -235,7 +235,7 @@ enum Source {
     Empty,
     Whole(Option<Bytes>),
     Stream {
-        chunks: mpsc::Receiver<StreamChunk>,
+        chunks: mpsc::Receiver<BodyMessage>,
         length: Option<u64>,
         sent: u64,
         stall: Pin<Box<Sleep>>,
@@ -261,7 +261,7 @@ impl Payload {
     }
 
     /// A body fed through `chunks`, chunked unless `length` is known.
-    pub fn stream(chunks: mpsc::Receiver<StreamChunk>, length: Option<u64>) -> Self {
+    pub fn stream(chunks: mpsc::Receiver<BodyMessage>, length: Option<u64>) -> Self {
         Self {
             source: Source::Stream {
                 chunks,
@@ -308,7 +308,7 @@ impl Body for Payload {
                     return Poll::Ready(None);
                 }
                 match chunks.poll_recv(cx) {
-                    Poll::Ready(Some(StreamChunk::Data(bytes))) => {
+                    Poll::Ready(Some(BodyMessage::Chunk(bytes))) => {
                         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                         *sent = sent.saturating_add(size);
                         if *sent > MOST_BODY_BYTES {
@@ -318,12 +318,12 @@ impl Body for Payload {
                         stall.as_mut().reset(Instant::now() + STALL);
                         Poll::Ready(Some(Ok(Frame::data(bytes))))
                     }
-                    Poll::Ready(Some(StreamChunk::Done)) => {
+                    Poll::Ready(Some(BodyMessage::End)) => {
                         *ended = true;
                         Poll::Ready(None)
                     }
                     // An error, or a stream closed before its end.
-                    Poll::Ready(Some(StreamChunk::Error(_)) | None) => {
+                    Poll::Ready(Some(BodyMessage::Failure(_)) | None) => {
                         *ended = true;
                         this.fail(UPLOAD_FAILED)
                     }

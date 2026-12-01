@@ -21,15 +21,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
-use super::RequestCallBounds;
-use crate::boundary::{
+use crate::local::RequestCallBounds;
+use vibe_protocol::boundary::{
     self, Activity, BindingCall, BodyDescription, BodyHandoff, BodyMarkerKind, BodyMessage,
     CallBody, CallDecision, CallHead, ConsoleLevel, EngineEventSender, EngineMessage, FetchCall,
     HostCall, PlatformCall, PrintPhase,
 };
-use crate::open::{Open, lenient};
-use crate::task::OwnedTask;
-use crate::user::UserId;
+use vibe_protocol::open::{Open, lenient};
+use vibe_protocol::task::OwnedTask;
+use vibe_protocol::user::UserId;
 
 pub const EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -857,7 +857,7 @@ fn remaining(ends: tokio::time::Instant) -> Duration {
 fn call_decision(
     call: Option<call_args::Call>,
     call_bounds: &Arc<RequestCallBounds>,
-) -> (CallDecision, Option<super::RequestCallHold>) {
+) -> (CallDecision, Option<crate::local::RequestCallHold>) {
     match call {
         Some(call_args::Call::Refused) => (CallDecision::Refused, None),
         Some(call_args::Call::WouldRefuse(word)) => {
@@ -868,5 +868,88 @@ fn call_decision(
             reservation.and_then(|token| call_bounds.take_hold(size, token)),
         ),
         None => (CallDecision::Missing, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The counting scan of the call's own bound (vendor/VENDORED.md,
+    //! patch 17), which the engine reads a call's arguments with
+    //! (`call_args::take`),
+    //! is pinned against a walk of the parsed `Value`.
+    use openworkers_runtime_v8::runtime::call_args::{BYTES_A_VALUE, VALUES, count_values};
+    use serde_json::{Value, json};
+
+    /// The values of `value`, as the contract counts them: each string,
+    /// number, boolean, `null`, array and object, and each key.
+    fn walk(value: &Value) -> u64 {
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => 1,
+            Value::Array(items) => 1 + items.iter().map(walk).sum::<u64>(),
+            Value::Object(fields) => {
+                1 + fields.iter().map(|(_, field)| 1 + walk(field)).sum::<u64>()
+            }
+        }
+    }
+
+    fn assert_counted(value: &Value) {
+        let text = serde_json::to_string(value).unwrap_or_default();
+        assert_eq!(count_values(&text), walk(value), "scan of {text}");
+    }
+
+    #[test]
+    fn the_scan_counts_what_the_walk_counts() {
+        assert_counted(&json!({ "resource": "devops", "sql": "select 1" }));
+        assert_eq!(walk(&json!({ "resource": "devops", "sql": "select 1" })), 5);
+        assert_counted(&json!([
+            "a[1]{b},c",
+            "before \" inside",
+            "backslash \\\" after",
+            "[{},]",
+        ]));
+        assert_counted(&json!([[], {}, [[], {}], { "a": [] }]));
+        assert_counted(&json!([
+            1e10,
+            -2.5E+3,
+            0.5e-1,
+            0,
+            -0.0,
+            true,
+            false,
+            null,
+            "",
+            "é",
+            "\u{1F600}",
+            "\u{FFFD}",
+        ]));
+        assert_counted(&json!({
+            "k\"y": 1,
+            "k\\y": 2,
+            "k,y": 3,
+            "é": 4,
+            "": 5
+        }));
+        assert_eq!(count_values(""), 0);
+    }
+
+    #[test]
+    fn the_scan_never_recurses_however_deep_the_text() {
+        let depth = 200_000;
+        let mut text = String::with_capacity(2 * depth);
+        for _ in 0..depth {
+            text.push('[');
+        }
+        for _ in 0..depth {
+            text.push(']');
+        }
+        assert_eq!(
+            count_values(&text),
+            u64::try_from(depth).unwrap_or(u64::MAX),
+        );
+    }
+
+    #[test]
+    fn the_bounds_are_the_contracts_numbers() {
+        assert_eq!(BYTES_A_VALUE * VALUES, 8_388_608);
     }
 }

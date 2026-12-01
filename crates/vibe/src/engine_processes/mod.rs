@@ -1,7 +1,8 @@
-//! Owns each Application's engine process and the program's side of both
-//! HTTP/2 channels (ADR 0024). The engine process's own side is
-//! `child.rs`; how a process is started is `spawn.rs`; its
-//! memory limit is `memory.rs`.
+//! The program's side of the engine processes: owns each Application's
+//! engine process and the program's side of both HTTP/2 channels (ADR 0024).
+//! The engine process's own side is the crate `vibe-engine`; what both say
+//! is `vibe-protocol`; how a process is started is `spawn.rs`; its memory
+//! limit is `memory.rs`.
 //!
 //! Who owns what. The [`Manager`] is shared by the engine and by its tasks and
 //! owns the table of Applications, the idle sweeper, the tasks that start
@@ -10,12 +11,10 @@
 //! standard error and records its end) and the tasks of its channels and of
 //! the requests in flight in it. `Drop` of the engine ends every one of them.
 
-mod child;
 mod memory;
 pub(crate) mod spawn;
 #[cfg(test)]
 mod start_tests;
-mod wire;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,19 +36,35 @@ use crate::application_name::ApplicationName;
 use crate::boundary::{
     self, Admission, BodyMessage, CallBody, Engine as EngineInterface, EngineEnd,
     EngineEventReceiver, EngineEventSender, EngineFuture, EngineMessage, EngineRequest, LoadError,
-    Program, SubmitError, SubmitFailure, VersionCode,
+    PoolLimits, Program, SubmitError, SubmitFailure, VersionCode,
 };
-use crate::engine::PoolLimits;
 use crate::log;
 use crate::open::Open;
 use crate::task::OwnedTask;
 
 use self::spawn::{Channel, Child, Exit, ProgramSpawner, SpawnError, Spawned, Spawner};
-use self::wire::{
-    BodyHead, Control, EngineConfig, ExchangeError, Frame, FrameReader, LIMIT_GRACE,
+use vibe_protocol::wire::{
+    self, BodyHead, Control, EngineConfig, ExchangeError, Frame, FrameReader, LIMIT_GRACE,
     MAX_BODIES_PER_CALL, MAX_BODY_CHUNK, MAX_CONTROL_BYTES, MAX_FRAME_BYTES, MAX_INLINE_BODY,
     Message, Part, Reply, Route, WireBody, Written, request_head,
 };
+
+/// The name of the hidden flag the program is started with as an engine
+/// process: written once, here, for both its forms below.
+macro_rules! engine_flag {
+    () => {
+        "vibe-engine"
+    };
+}
+
+/// The hidden flag as `main`'s command line names it (clap's `long_flag`):
+/// `main` hands the process to `vibe_engine::run` when it is given.
+pub const ENGINE_FLAG: &str = engine_flag!();
+
+/// The first argument of the program when it is started as an engine process
+/// (the one home of this text: the program's `main` reads it as
+/// [`ENGINE_FLAG`], and the spawner of [`spawn`] passes it).
+pub const ENGINE_ARGUMENT: &str = concat!("--", engine_flag!());
 
 /// The most engine processes at once (chosen by the agent).
 const PROCESS_LIMIT: usize = 64;
@@ -1100,8 +1115,7 @@ impl Manager {
         requested: Option<End>,
         said: &str,
     ) {
-        let out_of_memory =
-            exit == Exit::Code(openworkers_runtime_v8::security::OUT_OF_MEMORY_EXIT_CODE);
+        let out_of_memory = exit == Exit::Code(crate::boundary::OUT_OF_MEMORY_EXIT_CODE);
         let end = match requested {
             Some(End::Memory) => End::Memory,
             Some(End::Fault) | None if out_of_memory => End::Memory,
@@ -1420,7 +1434,7 @@ impl EngineInterface for ProcessEngine {
                         format!("exchange /version: {error}"),
                     );
                     if process.served.load(Ordering::Acquire) {
-                        return Err(error.into_load_error());
+                        return Err(LoadError::from(error));
                     }
                     // The first exchange with a process that has served
                     // nothing failed: the start failed, not the request.
@@ -1619,18 +1633,6 @@ fn retry_seconds(remaining: Duration) -> u64 {
 }
 
 // ---- Exchanges on the requests channel -------------------------------------------------
-
-impl ExchangeError {
-    fn into_load_error(self) -> LoadError {
-        match self {
-            Self::TimedOut => LoadError::TimedOut,
-            Self::Wire(error) => LoadError::ChannelFailed(error.to_string()),
-            Self::NoChannel => LoadError::ChannelFailed(Self::NoChannel.to_string()),
-            Self::Refused(status) => LoadError::Refused(status.as_u16()),
-            Self::Malformed => LoadError::Malformed,
-        }
-    }
-}
 
 enum RunFailure {
     /// The process said no, for a reason the request is answered with.
@@ -2283,12 +2285,6 @@ async fn handle_invoke(
 fn request_deadline(remaining: Duration) -> Instant {
     let now = Instant::now();
     now.checked_add(remaining).unwrap_or(now)
-}
-
-pub use self::child::EngineProcessError;
-
-pub(crate) fn run_hidden() -> Result<(), EngineProcessError> {
-    child::run_hidden()
 }
 
 #[cfg(test)]

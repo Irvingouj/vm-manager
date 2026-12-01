@@ -250,7 +250,13 @@ fn in_use(flat: &str, at: usize) -> bool {
 /// The sources: path from the root, whole text.
 fn sources() -> Vec<(String, String)> {
     let mut files = Vec::new();
-    rust_files(&root().join("crates/vibe/src"), &mut files);
+    for folder in [
+        "crates/vibe/src",
+        "crates/protocol/src",
+        "crates/engine/src",
+    ] {
+        rust_files(&root().join(folder), &mut files);
+    }
     files.sort();
     files
         .into_iter()

@@ -82,12 +82,12 @@ use super::{
 };
 use crate::answer::RefusalReason;
 use crate::application_name::ApplicationName;
+use crate::boundary::BodyMessage;
 use crate::disk;
 use crate::log;
 use crate::random;
 use crate::resource_name::ResourceName;
 use bytes::{Bytes, BytesMut};
-use openworkers_runtime_v8::runtime::stream_manager::StreamChunk;
 use rustix::io::{pread, pwrite};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -1029,7 +1029,7 @@ impl Backend for Directory {
                                 chunk = chunks.recv() => chunk,
                             };
                             match chunk {
-                                Some(StreamChunk::Data(first)) => {
+                                Some(BodyMessage::Chunk(first)) => {
                                     // What has already arrived is gathered,
                                     // up to one chunk's worth, before the
                                     // write: a body arriving in very small
@@ -1044,7 +1044,7 @@ impl Backend for Directory {
                                     let mut ended = false;
                                     while batch.len() < CHUNK {
                                         match chunks.try_recv() {
-                                            Ok(StreamChunk::Data(more)) => {
+                                            Ok(BodyMessage::Chunk(more)) => {
                                                 // Copied into the batch for
                                                 // the one write job — at most
                                                 // [`CHUNK`] bytes, once, in
@@ -1057,7 +1057,7 @@ impl Backend for Directory {
                                                 joined.extend_from_slice(&more);
                                                 batch = joined.freeze();
                                             }
-                                            Ok(StreamChunk::Done) => {
+                                            Ok(BodyMessage::End) => {
                                                 ended = true;
                                                 break;
                                             }
@@ -1065,7 +1065,7 @@ impl Backend for Directory {
                                             // errored, or the request's body
                                             // failed under the put: nothing
                                             // lands.
-                                            Ok(StreamChunk::Error(_))
+                                            Ok(BodyMessage::Failure(_))
                                             | Err(TryRecvError::Disconnected) => {
                                                 return Err(Failure::BodyFailed);
                                             }
@@ -1086,12 +1086,12 @@ impl Backend for Directory {
                                         break;
                                     }
                                 }
-                                Some(StreamChunk::Done) => break,
+                                Some(BodyMessage::End) => break,
                                 // A stream of the code's own errored, or the
                                 // request's body failed under the put; the
                                 // source ended without its end. Nothing
                                 // lands.
-                                Some(StreamChunk::Error(_)) | None => {
+                                Some(BodyMessage::Failure(_)) | None => {
                                     return Err(Failure::BodyFailed);
                                 }
                             }

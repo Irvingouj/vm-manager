@@ -141,7 +141,7 @@ impl Spawner for ProgramSpawner {
             .into();
 
         let mut child = tokio::process::Command::new(&self.executable)
-            .arg(crate::engine::ENGINE_ARGUMENT)
+            .arg(super::ENGINE_ARGUMENT)
             .env_clear()
             .current_dir("/")
             .process_group(0)

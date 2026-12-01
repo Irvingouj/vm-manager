@@ -3,7 +3,7 @@
 //! tooling is JavaScript, a fixture project is a folder of plain files, and
 //! the release's image is named in a workflow, a script and the harness.
 //!
-//! - The names no Application may take: `crates/vibe/src/origin.rs` and the
+//! - The names no Application may take: `crates/protocol/src/application_name.rs` and the
 //!   SDK's check of a Manifest (`sdk/src/tooling/manifest.ts`), which refuses
 //!   before the API would.
 //! - The `tsconfig.json` a new project is given (`crates/vibe/template/`)
@@ -62,7 +62,7 @@ fn files_named(folder: &Path, name: &str, into: &mut Vec<PathBuf>) {
 
 #[test]
 fn the_sdk_reserves_the_names_the_program_reserves() {
-    let origin = read("crates/vibe/src/origin.rs");
+    let origin = read("crates/protocol/src/application_name.rs");
     // `pub const API_NAME: &str = "api";` and its like, by name.
     let named: BTreeMap<&str, String> = origin
         .lines()
@@ -72,7 +72,10 @@ fn the_sdk_reserves_the_names_the_program_reserves() {
             Some((name, quoted(value).into_iter().next()?))
         })
         .collect();
-    let list = line_with("crates/vibe/src/origin.rs", "pub const RESERVED_NAMES");
+    let list = line_with(
+        "crates/protocol/src/application_name.rs",
+        "pub const RESERVED_NAMES",
+    );
     let list = &list[list.find("= [").unwrap() + 3..list.rfind(']').unwrap()];
     let program: BTreeSet<String> = list
         .split(',')
@@ -82,7 +85,7 @@ fn the_sdk_reserves_the_names_the_program_reserves() {
             Some(text) => text.trim_end_matches('"').to_owned(),
             None => named
                 .get(part)
-                .unwrap_or_else(|| panic!("origin.rs: {part} is not a text constant"))
+                .unwrap_or_else(|| panic!("application_name.rs: {part} is not a text constant"))
                 .clone(),
         })
         .collect();
@@ -94,11 +97,11 @@ fn the_sdk_reserves_the_names_the_program_reserves() {
     .collect();
     assert!(
         program.len() >= 3,
-        "origin.rs: the reserved names were not read: {program:?}"
+        "application_name.rs: the reserved names were not read: {program:?}"
     );
     assert_eq!(
         program, sdk,
-        "the names no Application may take differ between crates/vibe/src/origin.rs (left) \
+        "the names no Application may take differ between crates/protocol/src/application_name.rs (left) \
          and sdk/src/tooling/manifest.ts (right): `vibe check` and the API would disagree about \
          a name. Change both."
     );
@@ -487,7 +490,7 @@ fn the_sdk_sends_only_operations_the_gateway_dispatches() {
     // `words!` block of `Variant => "word"` lines (ADR 0036), in
     // `boundary.rs` (the engine reads two of its words too; the gateway's
     // vocabulary re-exports it).
-    let vocabulary = read("crates/vibe/src/boundary.rs");
+    let vocabulary = read("crates/protocol/src/boundary.rs");
     let block = vocabulary
         .split_once("HostCall {")
         .and_then(|(_, rest)| rest.split_once("\n    }"))

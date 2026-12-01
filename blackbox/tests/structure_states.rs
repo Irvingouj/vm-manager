@@ -426,7 +426,12 @@ fn is_test_module(shown: &str) -> bool {
 /// Every non-test file of the program with what it holds.
 fn all() -> BTreeMap<String, Hits> {
     let mut files = Vec::new();
-    for folder in ["crates/vibe/src", "crates/authz/src"] {
+    for folder in [
+        "crates/vibe/src",
+        "crates/protocol/src",
+        "crates/engine/src",
+        "crates/authz/src",
+    ] {
         rust_files(&root().join(folder), &mut files);
     }
     files.sort();
@@ -510,7 +515,7 @@ fn pick<F: Fn(&Hits) -> &Vec<String>>(pick: F) -> BTreeMap<String, Vec<String>> 
 /// 2, the runner 1 and the engine's host 1 are gone.
 const ASKED: &str = "`BodyAsked::of_runtime(watch::Receiver<bool>)`: the one function that takes the vendored runtime's channel of `bool` (`StreamManager::watch_host_fed_read`) into the program's `BodyAsked`; the type is the vendor's";
 
-const PARAMS: &[(&str, usize, &str)] = &[("crates/vibe/src/boundary.rs", 1, ASKED)];
+const PARAMS: &[(&str, usize, &str)] = &[("crates/protocol/src/boundary.rs", 1, ASKED)];
 
 const OPTIONS: &[(&str, usize, &str)] = &[];
 

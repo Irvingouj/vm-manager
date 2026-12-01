@@ -73,7 +73,13 @@ const NAME_PASSED_ON: (&str, &str) = ("crates/vibe/src/platform_db/mod.rs", "col
 
 fn sources() -> Vec<(String, String)> {
     let mut files = Vec::new();
-    rust_files(&root().join("crates/vibe/src"), &mut files);
+    for folder in [
+        "crates/vibe/src",
+        "crates/protocol/src",
+        "crates/engine/src",
+    ] {
+        rust_files(&root().join(folder), &mut files);
+    }
     files.sort();
     let mut read = Vec::new();
     for file in files {

@@ -26,15 +26,16 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::boundary::{
+use crate::local::LocalEngine;
+use vibe_protocol::boundary::{
     self, BodyMessage, CallBody, CallDecision, Engine as EngineInterface, EngineEventReceiver,
-    EngineMessage, EngineRequest, Program, ProgramFuture, RequestBody, SubmitError, VersionCode,
+    EngineMessage, EngineRequest, PoolLimits, Program, ProgramFuture, RequestBody, SubmitError,
+    VersionCode,
 };
-use crate::engine::{LocalEngine, PoolLimits};
-use crate::open::Open;
-use crate::task::OwnedTask;
+use vibe_protocol::open::Open;
+use vibe_protocol::task::OwnedTask;
 
-use super::wire::{
+use vibe_protocol::wire::{
     self, BodyHead, Control, EngineConfig, Event, ExchangeError, Frame, FrameReader, LIMIT_GRACE,
     MAX_BODIES_PER_CALL, MAX_BODY_CHUNK, MAX_CONTROL_BYTES, MAX_FRAME_BYTES, MAX_INLINE_BODY,
     Message, Opened, Part, Reply, Route, Sink, VERSION_LOAD_WAIT, WireBody, WireError, WireRequest,
@@ -47,7 +48,7 @@ const CHILD_START_WAIT: Duration = Duration::from_secs(2);
 const FIRST_MESSAGE_WAIT: Duration = Duration::from_secs(5);
 
 /// Why an engine process ends. It ends only by one of these: the program ends
-/// it from outside (a signal), and so every way out of [`run_hidden`] says
+/// it from outside (a signal), and so every way out of [`run`] says
 /// what happened on standard error and leaves with a code that is not 0
 /// (CONTRACT.md, "An engine process that leaves by itself says why").
 #[derive(Debug, thiserror::Error)]
@@ -83,7 +84,12 @@ pub enum EngineProcessError {
     Unsupported,
 }
 
-pub(super) fn run_hidden() -> Result<(), EngineProcessError> {
+/// The engine process: what the executable runs when the program starts it
+/// with the engine flag (ADR 0024). It takes its two channels on standard
+/// input and output, serves the program until the program ends it, and
+/// answers only with why it could not go on; the caller says that on
+/// standard error and leaves with a code that is not 0.
+pub fn run() -> Result<(), EngineProcessError> {
     openworkers_runtime_v8::security::prepare_cpu_signal_handling()
         .map_err(EngineProcessError::Signals)?;
     set_oom_score_adj();
@@ -195,8 +201,10 @@ async fn run_unix() -> Result<(), EngineProcessError> {
     let operation_socket = output().map_err(EngineProcessError::OperationsChannel)?;
 
     let connections = tokio::time::timeout(CHILD_START_WAIT, async {
-        let request_connection = super::wire::requests_server_builder().handshake(request_socket);
-        let operation_connection = super::wire::client_builder().handshake(operation_socket);
+        let request_connection =
+            vibe_protocol::wire::requests_server_builder().handshake(request_socket);
+        let operation_connection =
+            vibe_protocol::wire::client_builder().handshake(operation_socket);
         tokio::try_join!(request_connection, operation_connection)
     })
     .await
@@ -221,6 +229,7 @@ async fn run_unix() -> Result<(), EngineProcessError> {
             requests_per_thread: config.requests_per_thread.max(1),
             queue_per_thread: config.queue_per_thread.max(1),
         })
+        .await
         .map_err(|error| EngineProcessError::Engine(error.to_string()))?,
     );
     let state = Arc::new(ChildState {

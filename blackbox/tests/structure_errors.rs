@@ -40,10 +40,10 @@ const NOT_READ: [&str; 0] = [];
 /// `String` is the message Application code reads from a failed body. It is
 /// written once there and named by Ingress, the engine, the runner and
 /// `sent`, each of which wrote it before (7 in 5 files).
-/// `engine/host.rs`'s is the vendored `OperationsHandler::handle_fetch`'s
+/// `engine/src/host.rs`'s is the vendored `OperationsHandler::handle_fetch`'s
 /// signature (`OpFuture<Result<HttpResponse, String>>`), which the engine
 /// implements to refuse (a fetch of the program is a binding call).
-/// `engine/mod.rs`'s is the vendored runtime's too: the
+/// `engine/src/local.rs`'s is the vendored runtime's too: the
 /// `call_args::Reservation` trait's `reserve` answers
 /// `Result<Option<u64>, &'static str>` (the word of the bound refused).
 ///
@@ -52,9 +52,12 @@ const NOT_READ: [&str; 0] = [];
 /// error of `from_sql`, and what the box holds is a `DbError` (or nothing, for
 /// a total reader). Since ADR 0036 every such enum is made by `words!` and
 /// `sql_words!`, and the two impls that read and write a column of words are
-/// written once, in `words.rs`: `Stored`'s (2), the macro's own copy that
-/// delegates to it (2), and `sql_name!`'s (1: a name read through its
-/// constructor, whose error is boxed), 5. They stay while the trait is that.
+/// written once: in the program's `words.rs`, `Stored`'s (2) and the
+/// macro's own copy that delegates to it (2), 4; and `sql_name!`'s (1: a name
+/// read through its constructor, whose error is boxed), which moved with
+/// `ApplicationName` to `vibe-protocol`'s `words.rs` (the orphan rule: the
+/// impl of a trait of `tokio_postgres` for a type of that crate is written
+/// there). They stay while the trait is that.
 ///
 /// The same for the impls of `calendar.rs` that read and write a column of
 /// time: `Timestamp`'s `from_sql` and `to_sql` (a `timestamptz`), `Interval`'s
@@ -62,12 +65,13 @@ const NOT_READ: [&str; 0] = [];
 /// nullable `timestamptz` where an infinite value reads as none) and `Day`'s
 /// `from_sql` (a `date`), 6; what the box holds is a `TimestampError` or the
 /// protocol's own error.
-const RESULTS_ALLOWED: [(&str, usize); 5] = [
-    ("crates/vibe/src/boundary.rs", 1),
+const RESULTS_ALLOWED: [(&str, usize); 6] = [
+    ("crates/protocol/src/boundary.rs", 1),
     ("crates/vibe/src/calendar.rs", 6),
-    ("crates/vibe/src/engine/host.rs", 1),
-    ("crates/vibe/src/engine/mod.rs", 1),
-    ("crates/vibe/src/words.rs", 5),
+    ("crates/engine/src/host.rs", 1),
+    ("crates/engine/src/local.rs", 1),
+    ("crates/protocol/src/words.rs", 1),
+    ("crates/vibe/src/words.rs", 4),
 ];
 
 /// The files with an `impl serde::de::Error for` (one each): the page
@@ -82,7 +86,12 @@ const FLATTENED_ALLOWED: [&str; 0] = [];
 /// and its text without comments and without its test module.
 fn sources() -> Vec<(String, String)> {
     let mut files = Vec::new();
-    for folder in ["crates/vibe/src", "crates/authz/src"] {
+    for folder in [
+        "crates/vibe/src",
+        "crates/protocol/src",
+        "crates/engine/src",
+        "crates/authz/src",
+    ] {
         rust_files(&root().join(folder), &mut files);
     }
     // The build script is the program's too: it answers with a type of its own.
@@ -197,6 +206,8 @@ fn no_crate_depends_on_anyhow() {
     for manifest in [
         "Cargo.toml",
         "crates/vibe/Cargo.toml",
+        "crates/protocol/Cargo.toml",
+        "crates/engine/Cargo.toml",
         "crates/authz/Cargo.toml",
     ] {
         let text = fs::read_to_string(root().join(manifest)).unwrap();

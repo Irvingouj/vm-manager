@@ -79,16 +79,6 @@ pub fn retry_after(headers: &mut HeaderMap) {
     headers.insert(RETRY_AFTER, HeaderValue::from(RETRY_AFTER_WAIT.as_secs()));
 }
 
-/// A `503` that knows how long the wait is (an Application's engine process
-/// that is being started again): `retry-after` in whole seconds, a part of a
-/// second counted as a whole one (a wait is never said shorter than it is).
-pub fn retry_after_in(headers: &mut HeaderMap, wait: std::time::Duration) {
-    let seconds = wait
-        .as_secs()
-        .saturating_add(u64::from(wait.subsec_nanos() > 0));
-    headers.insert(RETRY_AFTER, HeaderValue::from(seconds));
-}
-
 /// The stylesheet: the tokens of THEME.md for light and for dark, the type
 /// scale, the shell and the components (card, buttons, fields, notices,
 /// rows of people, identifiers, pills, empty states).

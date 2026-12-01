@@ -1,6 +1,12 @@
-# The modules of the program, and which way they depend
+# The crates and modules of the program, and which way they depend
 
-The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe serve`) and the Builder's tool are the same binary. Inside it the modules have a direction. This file says it, and `blackbox/tests/structure_modules.rs` reads this file and the source and fails when they disagree.
+The executable `vibe` is built of three crates of ours (and `authz`, the Authorization decision):
+
+1. `vibe-protocol` (`crates/protocol`): what the program and an engine process say to each other, and nothing else: the request boundary (`boundary`), its wire (`wire`) and the few values those name. It depends on no other crate of ours.
+2. `vibe-engine` (`crates/engine`): everything that runs inside an Application's engine process: the vendored runtime's worker threads, the host side of the natives, the glue, the engine process's side of the wire. It depends on `vibe-protocol` and never on `vibe`. Its one public entry is `run` (with `EngineProcessError`, what it answers); `has_startup_snapshot` answers `vibe --version`. It keeps the vendored runtime's own table of body streams (`StreamManager`) for the code's streams, and converts between the protocol's request and body messages and the runtime's.
+3. `vibe` (`crates/vibe`): the program (`vibe serve`) and the Builder's tool, the same binary. It depends on `vibe-protocol` (with the feature `sql`, so that a name of the protocol is read from a column), and names `vibe-engine` in one place, `main.rs`, which hands the process to `vibe_engine::run` when it is started with the engine flag (`engine_processes::ENGINE_FLAG`). `main.rs` also asks it whether it has a startup snapshot, for `vibe --version` (`vibe_engine::has_startup_snapshot`). It depends on no crate of the vendored runtime (`structure_crates`): its table of body streams is its own (`body_streams`), the request Ingress hands the runner is `runner::Incoming` (its method the protocol's `boundary::RequestMethod`), and the exit code of an engine process out of memory is the protocol's (`boundary::OUT_OF_MEMORY_EXIT_CODE`, held equal to the runtime's by the engine crate when it is built).
+
+The compiler holds that boundary; `blackbox/tests/structure_crates.rs` holds it too. Inside each crate the modules have a direction. This file says it, and `blackbox/tests/structure_modules.rs` reads this file and the sources and fails when they disagree.
 
 ## The rule
 
@@ -11,14 +17,43 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - What counts as a dependence: a path beginning `crate::<module>` in a module's code, outside comments and outside its `#[cfg(test)]` module at the end of a file.
 - `main.rs` is above everything and is not in the list.
 
-## The order
+## The order of `vibe-protocol`
+
+<!-- protocol-order:begin -->
+- `words`: the one macro for a closed set of words (`words!`, exported: the program takes it), and `sql_name!`, which reads a name with rules from a column (ADR 0036).
+- `open`: the one type for a JSON value of no fixed shape, always a member of a typed shape (ADR 0029); a query's cells and rows are made of it (`Open::text`, `integer`, `number`, `TRUE`, `FALSE`, `array`), read by `Open::cell` (`CellRead`) and moved into an answer by `Open::with_member`.
+- `user`: a User's id (`UserId`, with `fits_text` and `MAX_NAME_BYTES`, the rule of a short text a person gives); the program's `user` re-exports them beside `User`.
+- `application_name`: an Application's name, its subdomain, and the one rule of it (`ApplicationName`, `is_dns_label`); the names under the domain that are the platform's own (`API_NAME`, `AUTH_NAME`, `DASHBOARD_NAME`, `RESERVED_NAMES`), which the program's `origin` re-exports; the program's `registry` re-exports the type.
+- `task`: a spawned task and the value that owns it; the one place the program calls `tokio::spawn` (`clippy.toml` bans it elsewhere).
+- `boundary`: the messages shared by the program and an Application's engine, and the words both read (`RequestMethod`, `HostCall`, `PlatformCall`, `FetchCall`, `PrintLevel`, `Activity`; the gateway re-exports `HostCall` and `Activity`). `PoolLimits`, what the program asks of an engine process.
+- `wire`: the channels of an engine process: the h2 builders over any byte stream, their windows, budgets and stream allowances, the framing of a message (a typed head, then its bytes as they are), an exchange on either side (`ask`, `respond`, `Sink`), the protocol's version said in the first word, and `retry_after_in`, the one writer of a `retry-after` in whole seconds.
+<!-- protocol-order:end -->
+
+<!-- protocol-cycles:begin -->
+<!-- protocol-cycles:end -->
+
+## The order of `vibe-engine`
+
+<!-- engine-order:begin -->
+- `glue`: the glue an Application's script is wrapped in (`prelude.js`, then the script, then the line that hands it to the runtime).
+- `host`: the host side of the natives Application code calls, as the vendored runtime's `OperationsHandler`: a call is put to the program (`boundary::Program`).
+- `local`: `LocalEngine`, the vendored runtime's worker threads and their bounded queues, the Versions installed, the bound on what one request's calls hold.
+- `child`: the engine process: its two channels on standard input and output, the engine process's side of the wire, `run` and `EngineProcessError`.
+<!-- engine-order:end -->
+
+<!-- engine-cycles:begin -->
+- `host`, `local`: the threads (`local`) hand each request to the host (`host::EngineHostOps`), and the host reserves a call's size against the request's bound, which the threads keep (`local::RequestCallBounds`). They were one module, `engine`, before the engine became a crate of its own.
+<!-- engine-cycles:end -->
+
+## The order of `vibe`
+
+The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol`'s; the program names them `crate::open` and the like through the re-export in `lib.rs`, and they are not in this list.
 
 <!-- module-order:begin -->
 - `clock`: the one reader of the system clock, microseconds and milliseconds since 1970, an error when it cannot be read.
 - `throttle`: "at most once in this time": when something was last done.
 - `wait`: waiting for something outside the program (a process, a server, a lock, a file): `until(deadline, pause, probe)`, the one polling loop; what happens inside the program wakes its waiter instead.
-- `open`: the one type for a JSON value of no fixed shape, always a member of a typed shape (ADR 0029); a query's cells and rows are made of it (`Open::text`, `integer`, `number`, `TRUE`, `FALSE`, `array`), read by `Open::cell` (`CellRead`) and moved into an answer by `Open::with_member`.
-- `words`: the one macro for a closed set of words (`words!`), used by the modules that have one; its `Stored` and `UnknownWord` read a set that lives in another crate (ADR 0036). The names with rules have one home each: `application_name::ApplicationName` (re-exported by `registry`), `resource_name::ResourceName` and `resource_name::Group` (re-exported by `resources`).
+- `words`: a closed set of words as a column stores it: `sql_words!`, `listed!`, and `Stored` and `UnknownWord`, which read a set that lives in another crate; `words!` and `sql_name!` are `vibe-protocol`'s, taken by `#[macro_use] extern crate vibe_protocol` (ADR 0036). The names with rules have one home each: `application_name::ApplicationName` (re-exported by `registry`), `resource_name::ResourceName` and `resource_name::Group` (re-exported by `resources`).
 - `scheme`: the URL schemes the program speaks (`Scheme`: `https`, `http`), one set, which `origin` re-exports and `config` reads a scheme by.
 - `hidden`: a value never shown: the one secret type, overwritten when dropped, and the one comparison of secrets.
 - `config`: the one configuration: the environment read once into typed settings (a path, a key that does not print, a level, a pair of files), each a value or an error that names the variable and never its value; no other module reads the environment (ADR 0035).
@@ -30,6 +65,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `client`: the parts of an HTTP/1.1 client call: TLS with the trust passed in, hyper's handshake, one request and its answer read whole to a bound.
 - `calendar`: points in time and lengths of time: `Timestamp` (from the clock, a `timestamptz` column, RFC 3339 text; written as JSON in one form), `Interval` (a `Duration` bound as a Postgres `interval`), seconds to a civil date and back.
 - `body`: reading a bounded request body within a time bound.
+- `body_streams`: one request's body streams on the program's side (`BodyStreams`): the ones the program feeds (a file a get opened, an outbound call's answer, the request's own body) and the ones it drains (a put's or a call's body the code made), by the number the protocol names them with, each a bounded queue of the protocol's `BodyMessage`; at most `MAX_OPEN` open at once in a request. Nothing of the guest's own streams, which the engine process keeps in the runtime's table.
 - `percent`: percent-encoding and strict percent-decoding of UTF-8 text.
 - `query`: the one reader of a query's or a form's text as a serde type (`+` a space, a broken escape refused anywhere, a parameter named twice refused, the others ignored), generic over the caller's error; the API's `ApiQuery` and the pages' `PageQuery` and `PageForm` call it (ADR 0030).
 - `route_table`: what the API's and the pages' routes are built of: `Taking` (the methods a route takes, the refusal of the others, whether `HEAD` is `GET`'s), `allow_header`, `register` (a path and its forms with an empty segment) and `segment` (a capture as sent, the empty one included) (ADR 0030).
@@ -37,12 +73,9 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `host_port`: `host[:port]` split in two, the one splitter, which keeps an IPv6 address in brackets whole.
 - `user`: a User, as the platform knows one (`UserId`, and `ProviderGroup`, a Group as the identity provider sent it, kept apart from `resource_name::Group`).
 - `version_number`: a Version's number (positive, never 0) and `GoBack`, the two numbers of a going back, named (ADR 0036).
-- `task`: a spawned task and the value that owns it; the one place the program calls `tokio::spawn` (`clippy.toml` bans it elsewhere).
 - `signals`: the signals that end a run (`SIGINT`, `SIGTERM`, `SIGHUP`), listened for through `tokio::signal::unix`: the one place.
 - `statement`: a statement without its values, for the Operation log.
 - `origin`: the addresses a browser reaches and the one writer of an address's text (`Address`), the names under the domain that are the platform's own, and the rule that refuses a request from another origin.
-- `application_name`: an Application's name, its subdomain, and the one rule of it (`ApplicationName`, `is_dns_label`); `registry` re-exports it.
-- `boundary`: the messages shared by the program and an Application's engine, and the words both read (`HostCall`, `PlatformCall`, `FetchCall`, `PrintLevel`, `Activity`; the gateway re-exports `HostCall` and `Activity`).
 - `cookies`: the platform's cookies, kept from Application code.
 - `theme`: the one theme of every page of the platform's own, and the markup they share (the shell, the marks, the notice), written in `maud::html!` (ADR 0035).
 - `page_input`: what a page of the platform's own takes in: a query and a form's body, read strictly as a serde type (`PageQuery`, `PageForm`, over `query` and `body`), and the name in a path.
@@ -54,7 +87,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `shares`: what one Application may hold of a bound the program shares out.
 - `open_files`: the limit on open files, raised at start.
 - `own_tls`: the program serving HTTPS itself.
-- `engine`: the engine that runs Application code.
+- `engine_processes`: the program's side of the engine processes: starts and ends each Application's engine process (through the `Spawner`/`Child` seam, `spawn.rs`: the pairs of sockets, the pids, the signals and the exit codes are there), reads its memory (`memory.rs`, `/proc`), and speaks the program's side of the protocol; `ENGINE_FLAG` and `ENGINE_ARGUMENT`, the flag the executable is started with as an engine process.
 - `platform_db`: the platform database: connecting, its structure in numbered steps, a bounded pool.
 - `resource_name`: a Resource's name and a Group's name, each with its one rule (`ResourceName`, `Group`); `resources` re-exports them (ADR 0036).
 - `answer`: an answer of the API, and the one shape of an error's body.
@@ -134,19 +167,19 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | The own-database connection timeout | `own_db::CONNECT_TIMEOUT` |
 | The maximum length of a presented credential, verifier or grant | `tool_credentials::MAX_PRESENTED` |
 | Percent-encoding and strict percent-decoding | `percent` |
-| The owner of a spawned task (`OwnedTask::spawn`) | `task::OwnedTask` |
+| The owner of a spawned task (`OwnedTask::spawn`) | `vibe_protocol::task::OwnedTask` (`crate::task` in the program) |
 | Listening for `SIGINT`, `SIGTERM`, `SIGHUP` (`vibe serve`, the tool) | `signals::Signals` |
-| The engine process's first argument, the exit code for out of memory | `engine::ENGINE_ARGUMENT` (and `ENGINE_FLAG`, its name as `main` reads it), `openworkers_runtime_v8::security::OUT_OF_MEMORY_EXIT_CODE` |
-| The channels of an engine process: the h2 builders, their windows, budgets and stream allowances, the framing of a message (a typed head, then its bytes as they are), and an exchange on either side (`ask`, `respond`, `Sink`) | `engine::process::wire` |
-| The answer of a call that could not be put to the program | `boundary::unavailable_answer` |
-| Why an engine process ends by itself (what it writes to standard error) | `engine::EngineProcessError` |
-| Why an engine did not take a Version's code, and the word the log says | `boundary::LoadError` |
+| The engine process's first argument, the exit code for out of memory | `engine_processes::ENGINE_ARGUMENT` (and `ENGINE_FLAG`, its name as `main` reads it), `boundary::OUT_OF_MEMORY_EXIT_CODE` |
+| The channels of an engine process: the h2 builders, their windows, budgets and stream allowances, the framing of a message (a typed head, then its bytes as they are), and an exchange on either side (`ask`, `respond`, `Sink`) | `vibe_protocol::wire` |
+| The answer of a call that could not be put to the program | `vibe_protocol::boundary::unavailable_answer` |
+| Why an engine process ends by itself (what it writes to standard error) | `vibe_engine::EngineProcessError` |
+| Why an engine did not take a Version's code, and the word the log says | `vibe_protocol::boundary::LoadError` |
 | The tool's signed request, JSON of an accepted answer, the API's error body | `tool::{call, json_of, error_words}` |
 | The tool's kept sign-in, a time's day, a project's resource folders | `tool::{signed_in, day_of, resource_folder, resources_folder}` |
-| The names under the domain the platform keeps (`api`, `auth`, `dashboard`, and the reserved ones) | `origin` |
+| The names under the domain the platform keeps (`api`, `auth`, `dashboard`, and the reserved ones) | `vibe_protocol::application_name` (re-exported by `origin`) |
 | A URL's text, `<scheme>://<host>[:<port>]<path>` (an origin compared with `Origin`, an Application's `request.url`, the local run's address, the tool's loopback redirect and its policy) | `origin::Address` (`blackbox/tests/structure_classes.rs` fails on a format macro or `push_str` of `://` elsewhere); a `Uri` made of another's parts is `http`'s `Uri::builder` |
 | The URL schemes the program speaks | `scheme::Scheme` (re-exported by `origin`) |
-| An Application's name read with the rule of `shaped` (a name that may be one of the platform's own) | `application_name::shaped_member` (`#[serde(deserialize_with = ..)]`) |
+| An Application's name read with the rule of `shaped` (a name that may be one of the platform's own) | `vibe_protocol::application_name::shaped_member` (`#[serde(deserialize_with = ..)]`) |
 | An API answer and the error body's shape | `answer::Answer` |
 | A refusal of the axum-routed API: its status, `reason`, `Allow` on a `405`, `Retry-After` on a `503` | `api::ApiError` (`api/error.rs`); an `Answer` as a response, `api::answered` |
 | Who is calling the API, and the bounded, timed read of its body before routing decides anything | `api::Api::identify` and the gate of `api/extract.rs` (`Signed`, `Administrator`, `Connecting`) |
@@ -180,4 +213,4 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | A fixed statement prepared once per connection, in a client or a transaction | `platform_db::Client`, `Transaction` and `Prepared` (`platform_db/prepared.rs`); built-at-run-time text through `Transaction::unprepared()` |
 | The tool's transport to the installation | `tool::client` |
 | Running a child process with a time limit | `tool::child` |
-| The pages' stylesheet and shell, the marks and the notice (`maud::html!`, which escapes), shared own-response headers and policy, `Retry-After` of a 503 (`theme::retry_after`) | `theme` |
+| The pages' stylesheet and shell, the marks and the notice (`maud::html!`, which escapes), shared own-response headers and policy, `Retry-After` of a 503 (`theme::retry_after`; a wait in whole seconds, `vibe_protocol::wire::retry_after_in`) | `theme` |

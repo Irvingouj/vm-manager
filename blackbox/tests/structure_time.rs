@@ -587,7 +587,12 @@ fn sql_files_in(folder: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 
 fn all() -> BTreeMap<String, Hits> {
     let mut files = Vec::new();
-    for folder in ["crates/vibe/src", "crates/authz/src"] {
+    for folder in [
+        "crates/vibe/src",
+        "crates/protocol/src",
+        "crates/engine/src",
+        "crates/authz/src",
+    ] {
         rust_files(&root().join(folder), &mut files);
     }
     files.sort();

@@ -6,7 +6,19 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::origin::RESERVED_NAMES;
+/// The name under the domain where the platform's API is.
+pub const API_NAME: &str = "api";
+
+/// The name of the sign-in address under the domain.
+pub const AUTH_NAME: &str = "auth";
+
+/// The name under the domain where the Dashboard is.
+pub const DASHBOARD_NAME: &str = "dashboard";
+
+/// Names that are the platform's own and can never be an Application's (the
+/// one place that says them; `origin` re-exports them):
+/// its three addresses, and three kept for what may come.
+pub const RESERVED_NAMES: [&str; 6] = [API_NAME, AUTH_NAME, DASHBOARD_NAME, "git", "admin", "www"];
 
 /// Why a name cannot be an Application's.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -127,6 +139,7 @@ impl std::fmt::Display for ApplicationName {
     }
 }
 
+#[cfg(feature = "sql")]
 sql_name!(ApplicationName, ApplicationName::shaped);
 
 /// Reads a member with [`ApplicationName::shaped`]'s rule, for a name of
@@ -144,8 +157,12 @@ where
     ApplicationName::shaped(&text).map_err(serde::de::Error::custom)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 impl From<&str> for ApplicationName {
+    #[expect(
+        clippy::expect_used,
+        reason = "for the tests of the crates that depend on this one (the feature `testing`): a text a test gives as a name is one"
+    )]
     fn from(text: &str) -> Self {
         Self::shaped(text).expect("a test Application name is a name")
     }

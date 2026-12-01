@@ -8,7 +8,9 @@
 #
 # Checks, and says each thing that does not hold:
 #   - the version of the package vibe (crates/vibe/Cargo.toml) is the one
-#     Cargo.lock holds, the Dockerfile's default of VIBE_VERSION, the image
+#     the two crates built into the same executable say (vibe-protocol,
+#     crates/protocol/Cargo.toml; vibe-engine, crates/engine/Cargo.toml),
+#     the one Cargo.lock holds, the Dockerfile's default of VIBE_VERSION, the image
 #     deploy/compose.yaml takes without VIBE_IMAGE
 #     (ghcr.io/irvingouj/vibe:<version>), every such image of deploy/'s
 #     Compose files, .env.example and README.md, and every address of a
@@ -55,6 +57,14 @@ locked="$(awk '
 if [ "$locked" != "$version" ]; then
   problem "Cargo.lock holds the package vibe at ${locked:-no version}, not $version (run cargo build to bring it up to date)"
 fi
+
+# The crates built into the same executable: the protocol and the engine.
+for manifest in crates/protocol/Cargo.toml crates/engine/Cargo.toml; do
+  said="$(awk '/^\[/ { p = ($0 == "[package]") } p && /^version *=/ { sub(/^version *= *"/, ""); sub(/".*/, ""); print; exit }' "$manifest")"
+  if [ "$said" != "$version" ]; then
+    problem "$manifest says the version ${said:-none}, not $version (the crates of the one executable have the package vibe's version)"
+  fi
+done
 
 # The Dockerfile's default of VIBE_VERSION.
 defaults="$(sed -n 's/^[[:space:]]*ARG VIBE_VERSION=\([^[:space:]]*\).*/\1/p' Dockerfile)"

@@ -47,7 +47,6 @@
 //! a `HEAD`, `204` or `304` answer has no body on the wire
 //! (blackbox/CONTRACT.md, "What an Application is handed").
 
-use std::collections::HashMap;
 use std::error::Error;
 use std::sync::Arc;
 
@@ -60,13 +59,12 @@ use hyper::body::Body;
 use hyper::header::{CONTENT_LENGTH, HOST, HeaderName, HeaderValue, SET_COOKIE, TRANSFER_ENCODING};
 use hyper::http::request::Parts;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
-use openworkers_core::{HttpMethod, HttpRequest, RequestBody};
 use tokio::sync::mpsc;
 use tokio_postgres::error::SqlState;
 
 use crate::api::Api;
 use crate::app_logs::{Collected, Logs};
-use crate::boundary::{Asked, AskedChannel, BodyAsked, VendorChunk};
+use crate::boundary::{Asked, AskedChannel, BodyAsked, HeaderText, RequestMethod, VendorChunk};
 use crate::cookies;
 use crate::gateway::Transactions;
 use crate::log;
@@ -75,7 +73,7 @@ use crate::oidc::{Oidc, asks_for_a_page, pages, signs_in_to};
 use crate::origin::{AUTH_NAME, Address, Host, Public, Scheme, from_another_origin};
 use crate::registry::{ApplicationName, ForRequest, Found, Registry};
 use crate::resources::{Resources, read_back_deadline};
-use crate::runner::{AnswerBody, InFlight, Outcome, RequestRunner};
+use crate::runner::{AnswerBody, InFlight, Incoming, IncomingBody, Outcome, RequestRunner};
 use crate::sent::{Sent, SentControl, SentStream};
 use crate::sign_in::{
     RESERVED_HEADER_PREFIX, SignIn, SignedIn, not_signed_in_refusal, remove_reserved_headers,
@@ -109,10 +107,10 @@ pub const MAX_REQUEST_BODY_BYTES: usize = 5 * 1024 * 1024 * 1024 + 64 * 1024;
 const BODY_CHUNK: usize = 64 * 1024;
 
 /// Chunks of a request's body in flight between the connection and the
-/// runtime's own stream: when the channel is full the pump waits, so the
-/// connection is read only as the code (or the host, for a body being sent)
-/// takes chunks. Two here, and the runtime's own stream holds at most
-/// `stream_buffer_size + 1` = 17 chunks between its pump and the code: at
+/// request's own body stream: when the channel is full the pump waits, so
+/// the connection is read only as the code (or the host, for a body being
+/// sent) takes chunks. Two here, and the request's body stream holds at
+/// most `body_streams::QUEUE + 1` = 17 chunks between its pump and the code: at
 /// most 19 × 64 KiB ≈ 1.2 MiB is read ahead of the reader, under the 4 MiB
 /// the contract states.
 const BODY_CHUNKS: usize = 2;
@@ -526,7 +524,10 @@ impl Ingress {
             ..known
         };
 
-        let Ok(http_method) = parts.method.as_str().parse::<HttpMethod>() else {
+        // The seven methods the code is handed, in any case of letters, as
+        // the runtime's request read them before.
+        let Some(http_method) = RequestMethod::of(&parts.method.as_str().to_ascii_uppercase())
+        else {
             return finish(
                 &known,
                 own(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed.\n"),
@@ -557,27 +558,27 @@ impl Ingress {
         // the checks above came before its first byte. A request with no
         // body (or `content-length: 0`) is `None`, as before. Nothing is
         // read, and no clock runs, until the body is asked for (the code's
-        // first read, or the response taking it to send): the runtime says
-        // when that is, on `asked`.
+        // first read, or the response taking it to send): the request's
+        // body streams say when that is, on `asked`.
         let AskedChannel {
             signal: asked_tx,
             asked: asked_rx,
         } = BodyAsked::channel();
         let (body, mut pump) = if body.is_end_stream() {
-            (RequestBody::None, None)
+            (IncomingBody::None, None)
         } else {
             // Bound: `BODY_CHUNKS` chunks; when the channel is full the pump
             // waits, so the connection is read only as the code (or the
             // body's sending) takes its chunks.
             let (chunks_tx, chunks_rx) = mpsc::channel(BODY_CHUNKS);
             let pump = Pump::start(body, chunks_tx, self.max_request_body_bytes, asked_rx);
-            (RequestBody::Stream(chunks_rx), Some(pump))
+            (IncomingBody::Stream(chunks_rx), Some(pump))
         };
         remove_reserved_headers(&mut parts.headers);
         tool_credentials::remove_credentials(&mut parts.headers);
         cookies::remove_platform_cookies(&mut parts.headers);
         let path_and_query = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-        let request = HttpRequest {
+        let request = Incoming {
             method: http_method,
             url: Address {
                 scheme: Scheme::Http,
@@ -728,7 +729,7 @@ impl Ingress {
                     "Busy: try again shortly.\n",
                 )
                 .map(Sent::from);
-                crate::theme::retry_after_in(
+                vibe_protocol::wire::retry_after_in(
                     response.headers_mut(),
                     std::time::Duration::from_secs(seconds),
                 );
@@ -794,21 +795,21 @@ pub(crate) struct HostName {
     pub port: Option<u16>,
 }
 
-/// The headers as the runtime takes them: one value per name, repeated
+/// The headers as the code is handed them: one value per name, repeated
 /// headers joined as the Fetch standard joins them.
-fn for_application(headers: &HeaderMap) -> HashMap<String, String> {
-    let mut joined: HashMap<String, String> = HashMap::with_capacity(headers.keys_len());
-    for (name, value) in headers {
-        let value = String::from_utf8_lossy(value.as_bytes());
-        joined
-            .entry(name.as_str().to_owned())
-            .and_modify(|v| {
-                v.push_str(", ");
-                v.push_str(&value);
-            })
-            .or_insert_with(|| value.into_owned());
-    }
-    joined
+fn for_application(headers: &HeaderMap) -> Vec<HeaderText> {
+    headers
+        .keys()
+        .map(|name| HeaderText {
+            name: name.as_str().to_owned(),
+            value: headers
+                .get_all(name)
+                .iter()
+                .map(|value| String::from_utf8_lossy(value.as_bytes()))
+                .collect::<Vec<_>>()
+                .join(", "),
+        })
+        .collect()
 }
 
 /// The `404` of an address that is no Application's, or of one with no
@@ -943,7 +944,7 @@ enum BodyEnd {
     Gone,
 }
 
-/// The request's body, read off the connection into the runtime's stream by
+/// The request's body, read off the connection into its body stream by
 /// a task of its own, with an owner: dropping the [`Pump`] ends the task,
 /// which drops the rest of the body unread. The task is handed to the
 /// response when the response is the body itself, so that a body being sent

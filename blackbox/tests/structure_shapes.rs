@@ -538,7 +538,12 @@ fn is_test_module(shown: &str) -> bool {
 /// Every non-test file of the program with what it holds.
 fn all() -> BTreeMap<String, Hits> {
     let mut files = Vec::new();
-    for folder in ["crates/vibe/src", "crates/authz/src"] {
+    for folder in [
+        "crates/vibe/src",
+        "crates/protocol/src",
+        "crates/engine/src",
+        "crates/authz/src",
+    ] {
         rust_files(&root().join(folder), &mut files);
     }
     files.sort();

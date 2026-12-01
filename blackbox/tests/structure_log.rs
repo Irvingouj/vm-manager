@@ -45,7 +45,7 @@ const MAIN: &str = "crates/vibe/src/main.rs";
 /// standard output is). What it writes to standard error when it leaves by
 /// itself is `main.rs`'s `say_on_stderr`, a line of MAIN_PRINTS. Exact, by
 /// its text, so that a line that prints is looked at.
-const ENGINE_CHANNELS: &str = "crates/vibe/src/engine/process/child.rs";
+const ENGINE_CHANNELS: &str = "crates/engine/src/child.rs";
 const ENGINE_CHANNEL_PRINTS: [&str; 1] = ["std::io::stdout in fn output"];
 
 /// What `main.rs` prints, each by its text: what a command line gets wrong,
@@ -167,7 +167,12 @@ const EVENTS: [(&str, &str); 89] = [
 /// (the test fails on one that is described).
 const UNDESCRIBED: [&str; 0] = [];
 
-const PROGRAM_FOLDERS: [&str; 2] = ["crates/vibe/src", "crates/authz/src"];
+const PROGRAM_FOLDERS: [&str; 4] = [
+    "crates/vibe/src",
+    "crates/protocol/src",
+    "crates/engine/src",
+    "crates/authz/src",
+];
 
 fn program() -> Program {
     let mut files = Vec::new();

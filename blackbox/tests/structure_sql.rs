@@ -1165,7 +1165,13 @@ fn scan_all(files: &[(String, syn::File)]) -> BTreeMap<String, Found> {
 
 fn scanned() -> BTreeMap<String, Found> {
     let mut paths = Vec::new();
-    rust_files(&scan_root().join("crates/vibe/src"), &mut paths);
+    for folder in [
+        "crates/vibe/src",
+        "crates/protocol/src",
+        "crates/engine/src",
+    ] {
+        rust_files(&scan_root().join(folder), &mut paths);
+    }
     paths.sort();
     let mut files = Vec::new();
     for path in paths {
@@ -1414,7 +1420,13 @@ const SENDERS: [&str; 7] = [
 #[test]
 fn nothing_outside_the_clients_home_names_a_tokio_postgres_sender() {
     let mut files = Vec::new();
-    rust_files(&scan_root().join("crates/vibe/src"), &mut files);
+    for folder in [
+        "crates/vibe/src",
+        "crates/protocol/src",
+        "crates/engine/src",
+    ] {
+        rust_files(&scan_root().join(folder), &mut files);
+    }
     let mut problems = Vec::new();
     for file in files {
         let shown = file
@@ -1481,7 +1493,13 @@ fn a_tokio_postgres_sender_is_found_by_any_spelling() {
 #[test]
 fn the_program_leaks_nothing() {
     let mut files = Vec::new();
-    rust_files(&scan_root().join("crates/vibe/src"), &mut files);
+    for folder in [
+        "crates/vibe/src",
+        "crates/protocol/src",
+        "crates/engine/src",
+    ] {
+        rust_files(&scan_root().join(folder), &mut files);
+    }
     let mut problems = Vec::new();
     for file in files {
         let shown = file
@@ -1533,7 +1551,13 @@ fn a_prepare_of_any_spelling_is_found() {
 #[test]
 fn only_the_home_names_the_quoting_and_the_macros_inside() {
     let mut files = Vec::new();
-    rust_files(&scan_root().join("crates/vibe/src"), &mut files);
+    for folder in [
+        "crates/vibe/src",
+        "crates/protocol/src",
+        "crates/engine/src",
+    ] {
+        rust_files(&scan_root().join(folder), &mut files);
+    }
     let mut problems = Vec::new();
     for file in files {
         let shown = file

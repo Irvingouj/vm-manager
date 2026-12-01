@@ -10,8 +10,8 @@
 //! call another Application as the same User, post a form to it, or show
 //! it in a frame.
 //!
-//! The names under the domain that are the platform's own are here too
-//! ([`RESERVED_NAMES`]): the one place that says them.
+//! The names under the domain that are the platform's own are said once,
+//! beside the rule of an Application's name ([`RESERVED_NAMES`]).
 
 use hyper::header::{HeaderName, ORIGIN};
 use hyper::{HeaderMap, Method};
@@ -20,18 +20,10 @@ use hyper::{HeaderMap, Method};
 /// an `https` address.
 pub const HTTPS_PORT: u16 = 443;
 
-/// The name under the domain where the platform's API is.
-pub const API_NAME: &str = "api";
-
-/// The name of the sign-in address under the domain.
-pub const AUTH_NAME: &str = "auth";
-
-/// The name under the domain where the Dashboard is.
-pub const DASHBOARD_NAME: &str = "dashboard";
-
-/// Names that are the platform's own and can never be an Application's:
-/// its three addresses, and three kept for what may come.
-pub const RESERVED_NAMES: [&str; 6] = [API_NAME, AUTH_NAME, DASHBOARD_NAME, "git", "admin", "www"];
+/// The names under the domain that are the platform's own: their home is
+/// `vibe_protocol::application_name`, beside the rule of an Application's
+/// name that refuses them.
+pub use crate::application_name::{API_NAME, AUTH_NAME, DASHBOARD_NAME, RESERVED_NAMES};
 
 /// Where a request arrived, read once from its `Host` by the service that
 /// routes it (crate::hosts) and left in the request's extensions for the

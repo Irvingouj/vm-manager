@@ -2935,7 +2935,6 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "vibe"
 version = "0.1.4"
 dependencies = [
- "async-io",
  "authz",
  "axum",
  "base64 0.22.1",
@@ -2952,8 +2951,6 @@ dependencies = [
  "hyper-util",
  "liblzma",
  "maud",
- "openworkers-core",
- "openworkers-runtime-v8",
  "parking_lot",
  "percent-encoding",
  "pg_query",
@@ -2979,10 +2976,46 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+ "vibe-engine",
+ "vibe-protocol",
  "webpki-roots",
  "x509-parser",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "vibe-engine"
+version = "0.1.4"
+dependencies = [
+ "async-io",
+ "bytes",
+ "h2",
+ "hyper",
+ "openworkers-core",
+ "openworkers-runtime-v8",
+ "parking_lot",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "vibe-protocol",
+]
+
+[[package]]
+name = "vibe-protocol"
+version = "0.1.4"
+dependencies = [
+ "bytes",
+ "h2",
+ "hyper",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]

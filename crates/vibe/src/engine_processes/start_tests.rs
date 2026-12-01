@@ -5,13 +5,13 @@
 //!
 //! No test from outside can make the program's own executable fail to start,
 //! so these are unit tests of `ProcessEngine` against one seam: the
-//! [`Spawner`] the implementer writes in `engine/process/spawn.rs`, given a
+//! [`Spawner`] the implementer writes in `engine_processes/spawn.rs`, given a
 //! stand-in here that counts its calls and answers as each test scripts.
 //!
 //! What this file needs that is not in this file (the implementer provides it,
 //! and these tests do not compile until then, which is their red):
 //!
-//! - `crate::engine::process::spawn` with the signatures of the brief, and
+//! - `crate::engine_processes::spawn` with the signatures of the brief, and
 //!   `ProcessEngine::with_spawner(Arc<dyn Spawner>, &PoolLimits)`;
 //! - `#[cfg(test)] pub(crate) fn crate::log::capture() -> Capture` in
 //!   `log.rs`: sets the program's own layer (`Records`, which only `log.rs`
@@ -46,22 +46,25 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::application_name::ApplicationName;
-use crate::open::Open;
 use crate::wait::{self, Probe};
 
-use crate::boundary::{
+// The stand-in engine process speaks the protocol with `vibe_protocol`'s
+// public items alone; what is under test is the program's side.
+use vibe_protocol::application_name::ApplicationName;
+use vibe_protocol::boundary::{
     BindingCall, BodyReceiver, CallBody, Engine, EngineAnswer, EngineAnswerBody, EngineEnd,
-    EngineEventReceiver, EngineLimits, EngineMessage, EngineRequest, LoadError, Program,
-    ProgramFuture, RequestBody, RequestHead, SubmitError, SubmitFailure, VersionCode, VersionKey,
+    EngineEventReceiver, EngineLimits, EngineMessage, EngineRequest, LoadError, PoolLimits,
+    Program, ProgramFuture, RequestBody, RequestHead, SubmitError, SubmitFailure, VersionCode,
+    VersionKey,
 };
-use crate::engine::PoolLimits;
-use crate::engine::process::ProcessEngine;
-use crate::engine::process::spawn::{Child, Exit, SpawnError, Spawned, Spawner};
-use crate::engine::process::wire::{
+use vibe_protocol::open::Open;
+use vibe_protocol::wire::{
     self, Control, Event, Frame, FrameReader, MAX_CONTROL_BYTES, MAX_FRAME_BYTES, Message, Opened,
     PROTOCOL_VERSION, Part, Reply, Route,
 };
+
+use super::ProcessEngine;
+use super::spawn::{Child, Exit, SpawnError, Spawned, Spawner};
 
 const APPLICATION: &str = "shop";
 
@@ -662,9 +665,9 @@ fn request(id: &str) -> EngineRequest {
                 application: ApplicationName::from(APPLICATION),
                 version: 1,
             },
-            user_id: crate::user::UserId::from("alice"),
+            user_id: vibe_protocol::user::UserId::from("alice"),
             groups: Vec::new(),
-            method: "GET".to_owned(),
+            method: crate::boundary::RequestMethod::Get,
             url: "/".to_owned(),
             headers: Vec::new(),
             has_body: false,
@@ -684,7 +687,7 @@ fn request(id: &str) -> EngineRequest {
 fn submit<'a>(
     engine: &'a ProcessEngine,
     id: &str,
-) -> crate::boundary::EngineFuture<'a, Result<EngineEventReceiver, SubmitFailure>> {
+) -> vibe_protocol::boundary::EngineFuture<'a, Result<EngineEventReceiver, SubmitFailure>> {
     engine.run(request(id), Arc::new(Quiet))
 }
 
@@ -854,7 +857,7 @@ async fn a_failed_spawn_is_said(error: SpawnError, word: &str) {
     );
 }
 
-/// Red now: `engine::process::spawn`, `ProcessEngine::with_spawner` and
+/// Red now: `engine_processes::spawn`, `ProcessEngine::with_spawner` and
 /// `crate::log::capture` do not exist, so the file does not compile.
 #[tokio::test(start_paused = true)]
 async fn a_start_that_fails_because_the_executable_was_not_found_says_not_found() {

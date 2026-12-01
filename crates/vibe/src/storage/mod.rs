@@ -34,8 +34,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::application_name::ApplicationName;
+use crate::boundary::BodyMessage;
 use bytes::Bytes;
-use openworkers_runtime_v8::runtime::stream_manager::StreamChunk;
 use tokio::sync::{mpsc, watch};
 
 pub mod bodies;
@@ -348,7 +348,7 @@ pub trait Backend: Send + Sync {
 pub enum Source {
     Whole(Bytes),
     Stream {
-        chunks: mpsc::Receiver<StreamChunk>,
+        chunks: mpsc::Receiver<BodyMessage>,
         length: Option<u64>,
     },
 }

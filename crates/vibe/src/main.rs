@@ -147,7 +147,7 @@ enum Command {
     Local(tool::LocalArgs),
     /// An Application's engine process, started by the program itself with
     /// the hidden flag `--vibe-engine` and never by a person (ADR 0024).
-    #[command(long_flag = vibe::engine::ENGINE_FLAG, hide = true)]
+    #[command(long_flag = vibe::engine_processes::ENGINE_FLAG, hide = true)]
     Engine,
 }
 
@@ -395,7 +395,7 @@ fn main() -> ExitCode {
     match cli.command {
         // An Application's engine process: the program started its own
         // executable with the hidden flag (ADR 0024).
-        Some(Command::Engine) => match vibe::engine::run_hidden() {
+        Some(Command::Engine) => match vibe_engine::run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 say_on_stderr(&format!("vibe engine: {error}"));
@@ -465,9 +465,10 @@ fn say_on_stderr(line: &str) {
 /// Written through a handle, so that a closed standard output is an error,
 /// not a panic.
 fn version() -> std::io::Result<()> {
-    let snapshot = match openworkers_runtime_v8::platform::get_snapshot() {
-        Some(_) => "present",
-        None => "none",
+    let snapshot = if vibe_engine::has_startup_snapshot() {
+        "present"
+    } else {
+        "none"
     };
     let mut out = std::io::stdout().lock();
     writeln!(out, "vibe {}", env!("CARGO_PKG_VERSION"))?;

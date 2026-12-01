@@ -11,19 +11,18 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use hyper::header::{HeaderName, HeaderValue};
-use openworkers_core::{HttpRequest, RequestBody};
-use openworkers_runtime_v8::runtime::stream_manager::StreamManager;
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::app_logs::{Collected, Phase};
+use crate::body_streams::BodyStreams;
 use crate::boundary::{
     self, AskedSignal, ConsoleLevel, EngineAnswerBody, EngineEnd, EngineLimits, EngineMessage,
-    EngineRequest, HeaderText, LoadError, LoadWord, PrintPhase, RequestBody as BoundaryBody,
-    RequestHead, SubmitError, VersionCode, VersionKey,
+    EngineRequest, HeaderText, LoadError, LoadWord, PoolLimits, PrintPhase,
+    RequestBody as BoundaryBody, RequestHead, RequestMethod, SubmitError, VendorChunk, VersionCode,
+    VersionKey,
 };
-use crate::engine::process::ProcessEngine;
-use crate::engine::{EngineFailed, PoolLimits};
+use crate::engine_processes::ProcessEngine;
 use crate::gateway::{Gateway, Transactions};
 use crate::log;
 use crate::registry::{ApplicationName, Declared, Serving, Stop};
@@ -57,9 +56,10 @@ pub struct InFlight {
     pub calls: Arc<crate::gateway::RequestCalls>,
     /// The request's stated `content-length`, when there was one.
     pub content_length: Option<u64>,
-    /// The program-side stream manager. Gateway operations and request bodies
-    /// live here; the engine has only stand-ins for streams it reads.
-    pub streams: std::sync::OnceLock<Arc<StreamManager>>,
+    /// The program's side of the request's body streams. Gateway operations
+    /// and request bodies live here; the engine has only stand-ins for
+    /// streams it reads.
+    pub streams: std::sync::OnceLock<Arc<BodyStreams>>,
     /// Fired when an administrator disables the Application.
     pub stop: Arc<Stop>,
     /// The outbound calls of this request.
@@ -217,13 +217,13 @@ impl RequestRunner {
     }
 
     /// Runs one request to its end. `asked` says when its body is first
-    /// asked for: handed to the runtime, which gives the signal
-    /// (`StreamManager::watch_asked`).
+    /// asked for: held by the request's body streams, which give the signal
+    /// when the body's stream is taken (`BodyStreams::watch_asked`).
     pub async fn run(
         &self,
         in_flight: Arc<InFlight>,
         serving: Arc<Serving>,
-        request: HttpRequest,
+        request: Incoming,
         asked: AskedSignal,
     ) -> Outcome {
         if in_flight.stop.is_stopped() {
@@ -243,8 +243,8 @@ impl RequestRunner {
             version: serving.version,
         };
 
-        let streams = Arc::new(StreamManager::new());
-        streams.watch_asked(asked.into_runtime());
+        let streams = Arc::new(BodyStreams::new());
+        streams.watch_asked(asked);
         let Some((request, request_body)) = split_request(request, &streams) else {
             end_request(&in_flight);
             return Outcome::Failed;
@@ -576,6 +576,21 @@ impl RequestTask {
     }
 }
 
+log::record_type! {
+    /// The engine could not run an Application's code: a Version of the
+    /// Application could not be installed or run.
+    EngineFailed<'a> = "engine-failed", Error {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        application: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// What the error was, in words, when `error` is a word of the
+        /// program's (`boundary::LoadWord`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<&'a str>,
+    }
+}
+
 fn log_engine_failure(serving: &Serving, error: LoadWord, detail: &str) {
     log::report(&EngineFailed {
         application: Some(&serving.application),
@@ -606,9 +621,30 @@ log::record_type! {
     }
 }
 
-/// The request as the runtime handed it, without its body.
+/// A request as Ingress hands it to the runner: its head as the protocol
+/// carries it, and its body still on the program's side. Not the protocol's
+/// `RequestHead` itself, whose other members (the request's id, its
+/// Version, its User, its limits) are the runner's to fill in.
+pub struct Incoming {
+    pub method: RequestMethod,
+    /// The address the code sees (`http://<application>.<domain>/<path>`).
+    pub url: String,
+    /// One header a name, repeated ones joined.
+    pub headers: Vec<HeaderText>,
+    pub body: IncomingBody,
+}
+
+/// The body of a request Ingress hands the runner.
+pub enum IncomingBody {
+    /// None (or `content-length: 0`).
+    None,
+    /// Read from the client as it is asked for, in chunks.
+    Stream(mpsc::Receiver<VendorChunk>),
+}
+
+/// The request as Ingress handed it, without its body.
 struct SplitRequest {
-    method: String,
+    method: RequestMethod,
     url: String,
     headers: Vec<HeaderText>,
 }
@@ -616,30 +652,26 @@ struct SplitRequest {
 /// The request's head and its body as the boundary carries them; none when
 /// the body's stream cannot be made.
 fn split_request(
-    request: HttpRequest,
-    streams: &Arc<StreamManager>,
+    request: Incoming,
+    streams: &Arc<BodyStreams>,
 ) -> Option<(SplitRequest, BoundaryBody)> {
-    let HttpRequest {
+    let Incoming {
         method,
         url,
         headers,
         body,
     } = request;
     let body = match body {
-        RequestBody::None => BoundaryBody::None,
-        RequestBody::Bytes(bytes) => BoundaryBody::Bytes(bytes),
-        RequestBody::Stream(chunks) => {
+        IncomingBody::None => BoundaryBody::None,
+        IncomingBody::Stream(chunks) => {
             BoundaryBody::ProgramStream(streams.pump_request_body(chunks)?)
         }
     };
     Some((
         SplitRequest {
-            method: method.to_string(),
+            method,
             url,
-            headers: headers
-                .into_iter()
-                .map(|(name, value)| HeaderText { name, value })
-                .collect(),
+            headers,
         },
         body,
     ))

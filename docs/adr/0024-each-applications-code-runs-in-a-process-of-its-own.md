@@ -67,6 +67,26 @@ What the program does hold, because it needs no hostile code to happen: an engin
 - **Where a call's bounds are decided.** The request's own bounds on its calls (1,024 calls, 16 MiB, "A host call's arguments are bounded") are kept by the engine, which asks them before it copies a call's arguments; the Application's share and the program's 256 MiB are the program's, decided when the call reaches it. A call counts against its request from when it is made to its answer, as the contract says; before the split a stored file's body still being fed held its call's place after the answer too (at most the 16 files a request may have open). Known and accepted. The engine process says a call's size before it sends the arguments, and the program refuses on the size, so that it holds nothing of a call it does not take.
 - **The memory limit is the process's.** Requests in flight on one Application share its 2 GiB: sixteen requests each at its own bounds (a heap of 64 MiB, buffers of 64 MiB) reach it, and all of them are then lost. A bound for one request, and setting the limit, are the ticket "Limits per request".
 
+## Three crates
+
+The product owner's decision of 2026-11-30: what runs in another process is a crate of its own, so that the compiler holds the boundary and not only a test that reads files; and the split leaves room for the platform to run on two or three hosts later.
+
+- **`vibe-protocol`** (`crates/protocol`) is what the program and an engine process say to each other and nothing else: the request boundary (the traits `Engine` and `Program` and their messages), its wire over the two channels (frames, exchanges, windows, the protocol's version), and the few values those name (a JSON value of no fixed shape, a closed set of words, an Application's name, a User's id, a task with an owner). It depends on no other crate of ours and on nothing of the vendored runtime.
+- **`vibe-engine`** (`crates/engine`) is everything that runs inside an engine process: the vendored runtime and its worker threads, the host side of the natives, the glue, the engine process's side of the protocol. It depends on `vibe-protocol` and never on the program, so code in an engine process cannot name the platform database, a credential or the Gateway. Its public items are three: the entry `run`, the error that entry answers, and `has_startup_snapshot` for `vibe --version`.
+- **`vibe`** (`crates/vibe`) is the program: everything else, with the part that starts, watches and ends engine processes (`engine_processes/`). It depends on `vibe-protocol`, names `vibe-engine` in `main.rs` alone, and depends on nothing of the vendored runtime: its table of body streams is its own (`body_streams.rs`), where before the split it was the runtime's.
+- **One executable still** (chosen by the agent): the program starts itself again with the engine flag, and `main.rs` hands over to `vibe_engine::run`. The install, the image and `vibe dev` are as they were, and two executables remain possible without moving code between crates.
+- `blackbox/tests/structure_crates.rs` holds the directions (the protocol on neither, the engine not on the program, the program on the engine in `main.rs` only and not on the runtime) and the engine's public items; the other structure tests read all three crates.
+
+**Room for more hosts** is three things kept, and nothing built (chosen by the agent):
+
+- No message of the protocol carries something that means something on one machine only: no process id, no local path, no file descriptor, no shared memory; a Version's code and every body cross the channel as bytes; a time on the wire is a length of time, not a clock's reading.
+- The protocol's functions take any byte stream. The socket pairs, the process ids, the signals, the exit codes and the reading of a process's memory stay behind the program's one seam for starting a process (`engine_processes/spawn.rs`) and beside it (`memory.rs`): running an engine process on another host replaces that seam.
+- The protocol's version is said in the engine process's first word, and a version the program does not speak is refused.
+
+Not built: a transport between hosts, the authentication of a channel (today a channel is trusted because the program made it and handed it down), and the choice of a host for a process. Not solved either, and a matter of its own: what one program holds in its memory alone (the bounds on calls and bodies, an Application's share, the table of engine processes) is per program when several programs serve side by side.
+
+A bound that came with the program's own table of body streams (chosen by the agent): a request holds at most 16,384 streams in it, far past what the contract's bounds on open bodies let a request reach, and one more is refused `unavailable`.
+
 ## How it is built
 
 In two stages, each of them the whole loop of `AGENTS.md`.
