@@ -109,6 +109,16 @@ const __vm_platform_glue_5c1e = (function (global) {
       return null;
     }
   })();
+  // The stream's own `getReader`, captured before Application code runs: what
+  // takes the lock of a stream given to a refused call back for the call
+  // (see `releaseKeepingLock`).
+  const streamGetReader = (function () {
+    try {
+      return StreamCtor === undefined ? null : StreamCtor.prototype.getReader;
+    } catch (e) {
+      return null;
+    }
+  })();
   const lockedGetter = (function () {
     try {
       const descriptor =
@@ -471,6 +481,40 @@ const __vm_platform_glue_5c1e = (function (global) {
       });
     }
   };
+  // A call refused with an Operation log entry (CONTRACT.md, "A stream given
+  // to a call that is refused is the call's all the same"): released as
+  // above, and the code's own stream stays the call's, locked, whatever its
+  // size. The runtime's `cancel` lets the lock go when the stream had not
+  // ended (the pump's reader is dropped from it, so a stream the pump had
+  // not read to its end came back unlocked, one that it had came back
+  // locked), so the lock is taken again here, at once, by a reader the
+  // glue holds and never reads with. What the cancel did stands: the
+  // source's `cancel` was called and it is pulled no more, the stream's own
+  // queue is dropped, the pump's waiting read is settled, and the stream
+  // towards the host is closed, which drops the chunks the pump had written
+  // to it and wakes a pump waiting for room, which then stops.
+  const releaseKeepingLock = function (gate) {
+    const stream = gate.stream;
+    release(gate);
+    if (stream === null || streamGetReader === null || lockedGetter === null) return;
+    try {
+      if (apply(lockedGetter, stream, []) !== true) apply(streamGetReader, stream, []);
+    } catch (e) {
+      // A stream that cannot be read from any more is held all the same.
+    }
+  };
+  // Whether a refusal leaves the code's stream with the call: every one with
+  // an Operation log entry. A refusal known before anything is taken (the
+  // address is not `https:`, or no address at all, at the call itself) lets
+  // the stream go, cancelled; at a redirect the body was the call's already.
+  const keepsTheStream = function (refused) {
+    try {
+      const refusal = refused.refusal;
+      return refusal.reason !== 'not-https' || (refusal.redirected_from !== undefined && refusal.redirected_from !== null);
+    } catch (e) {
+      return false;
+    }
+  };
   const invokeThrough = function (binding, command, args, resolve, reject) {
     const gate = { over: false, id: null, stream: null };
     let given = resolve;
@@ -624,10 +668,14 @@ const __vm_platform_glue_5c1e = (function (global) {
         resolve(response);
         return;
       }
-      release(gate);
       if (answer !== null && typeof answer === 'object' && answer.refused !== undefined && answer.refused !== null) {
+        if (keepsTheStream(answer.refused)) releaseKeepingLock(gate);
+        else release(gate);
         reject(refusedError(answer.refused));
-      } else if (answer !== null && typeof answer === 'object' && answer.error !== undefined && answer.error !== null) {
+        return;
+      }
+      release(gate);
+      if (answer !== null && typeof answer === 'object' && answer.error !== undefined && answer.error !== null) {
         reject(failedError(answer.error));
       } else {
         reject(new ErrorCtor('fetch: the platform gave no answer'));

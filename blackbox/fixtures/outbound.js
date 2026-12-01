@@ -46,6 +46,13 @@
 //   POST /refused-then?spec={ source, state, refuse, then, resource, url, bad }
 //       a stream given the ordinary way to a call refused for a reason of
 //       its own, then read by the code or given to a valid call
+//   POST /refused-large?spec={ state, refuse, then, chunks, chunkBytes, url, bad }
+//       the same with a stream of the code's own of `chunks` chunks of
+//       `chunkBytes` bytes that counts how often its `pull` is called: after
+//       the refusal, whether it is locked; with `then` "put", a second call
+//       to `<url>/second` with it; then read to its end by the code:
+//       { refusedAnswer, pulledAtRefusal, lockedAfter, second?, afterwards,
+//         pulledAtEnd } (`pulledAtEnd` counted 300 ms after the rest)
 //   POST /give-and-read?spec={ source, state, resource, url }
 //       a call started and not awaited, the same stream read at once
 //   POST /order { url, resource, kind, marker }
@@ -318,6 +325,27 @@ async function streamFor(source, resource, request) {
   return { body: got.ok.body };
 }
 
+// A stream of the code's own of `chunks` chunks of `chunkBytes` bytes of the
+// pattern `index % 251`, and how often its `pull` was called.
+function countedStream(chunks, chunkBytes) {
+  const state = { pulled: 0, sent: 0 };
+  const body = new ReadableStream({
+    pull(controller) {
+      state.pulled += 1;
+      if (state.sent >= chunks) {
+        controller.close();
+        return;
+      }
+      const chunk = new Uint8Array(chunkBytes);
+      const at = state.sent * chunkBytes;
+      for (let i = 0; i < chunkBytes; i++) chunk[i] = (at + i) % 251;
+      state.sent += 1;
+      controller.enqueue(chunk);
+    },
+  });
+  return { body, state };
+}
+
 async function readToEnd(body) {
   const reader = body.getReader();
   for (;;) {
@@ -554,6 +582,32 @@ globalThis.default = {
           second = { rejected: rejection(e) };
         }
         return json({ refusedAnswer, lockedAfter, second });
+      }
+      case "/refused-large": {
+        const spec = JSON.parse(q("spec") || "{}");
+        const { body, state } = countedStream(spec.chunks, spec.chunkBytes);
+        if (spec.state === "begun") await beginOnce(body);
+        const target = spec.refuse === "host" ? spec.bad + "/x" : "https://[not an address/x";
+        let refusedAnswer;
+        try {
+          const answer = await fetch(target, { method: "POST", body });
+          refusedAnswer = { status: answer.status, text: await answer.text() };
+        } catch (e) {
+          refusedAnswer = { rejected: rejection(e) };
+        }
+        const out = { refusedAnswer, pulledAtRefusal: state.pulled, lockedAfter: body.locked };
+        if (spec.then === "put") {
+          try {
+            const answer = await fetch(spec.url + "/second", { method: "POST", body });
+            out.second = { status: answer.status, text: await answer.text() };
+          } catch (e) {
+            out.second = { rejected: rejection(e) };
+          }
+        }
+        out.afterwards = await afterwards(body);
+        await sleep(300);
+        out.pulledAtEnd = state.pulled;
+        return json(out);
       }
       case "/give-and-read": {
         // { source, state, resource, url }: a `fetch` started and not

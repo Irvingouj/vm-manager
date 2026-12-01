@@ -964,6 +964,187 @@ fn a_refused_call_leaves_the_body_it_was_given_as_it_was() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
+// ---- A large stream given to a call that is refused ------------------------
+//
+// CONTRACT.md, "A stream given to a call that is refused is the call's all
+// the same": a stream of the code's own is locked after a refusal with an
+// Operation log entry whatever its size, and a refusal known before anything
+// is taken cancels it, unlocked, and takes nothing more. The small stream (5 chunks) is pinned above;
+// this is the one of 64 chunks of 64 KiB.
+// Worst case while red: the code makes 4 MiB in chunks of 64 KiB, and the
+// second call, which today takes the stream, sends those 4 MiB to the listed
+// origin; four requests, one at a time.
+
+const LARGE_CHUNKS: usize = 64;
+const LARGE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// How often the source's `pull` may have been called by the end of the
+/// request after a refusal that locks: far below the stream's 64 chunks.
+/// What the platform took before the refusal came is its own matter (the
+/// contract: "It does not depend on how much of the stream the platform had
+/// taken"; 17 pulls today, read in this session); nothing of the stream
+/// reaches any host, so after the refusal nothing more is taken (at most one
+/// pull more, the stream refilling its queue). The exact numbers are the
+/// platform's; these bounds (half the stream, one pull) only say it is not
+/// read on to its end.
+const MOST_PULLS_BY_THE_END: u64 = 32;
+const MOST_PULLS_AFTER_THE_REFUSAL: u64 = 1;
+
+#[test]
+fn a_large_stream_of_the_codes_own_given_to_a_call_refused_for_its_host_is_locked_and_sent_nowhere()
+{
+    let w = with_storage();
+    w.origin.always(Reply::ok(b"received"));
+    let unlisted = Origin::start(w._setup.cert().wire());
+    unlisted.always(Reply::ok(b"unlisted"));
+    let mut problems = Vec::new();
+    for state in ["unread", "begun"] {
+        let case = format!("own stream of 64 x 64 KiB/{state}/refused host");
+        let before = w.origin.requests().len();
+        let spec = json!({
+            "state": state, "refuse": "host", "then": "put",
+            "chunks": LARGE_CHUNKS, "chunkBytes": LARGE_CHUNK_BYTES,
+            "url": w.origin.url(""), "bad": unlisted.url(""),
+        });
+        let response =
+            w.s.vm
+                .request(APP, &spec_path("/refused-large", &spec))
+                .as_user(&wanda().in_groups(&[FILE_WRITERS]))
+                .method("POST")
+                .timeout(Duration::from_secs(60))
+                .send();
+        if response.status != 200 {
+            problems.push(format!(
+                "{case}: expected the request answered 200, got {}",
+                response.describe()
+            ));
+            continue;
+        }
+        let report = response.json();
+        expect_eq(
+            &case,
+            "refusal reason",
+            &json!("host-not-listed"),
+            &report["refusedAnswer"]["rejected"]["refused"]["refusal"]["reason"],
+            &mut problems,
+        );
+        expect_eq(
+            &case,
+            "locked after",
+            &json!(true),
+            &report["lockedAfter"],
+            &mut problems,
+        );
+        expect_words(
+            &case,
+            "second call",
+            "the body is a stream that was read or is locked",
+            &report["second"]["rejected"]["message"],
+            &mut problems,
+        );
+        expect_eq(
+            &case,
+            "second call's error",
+            &json!("TypeError"),
+            &report["second"]["rejected"]["name"],
+            &mut problems,
+        );
+        check_after(
+            &case,
+            &report,
+            expected_after("own", state, true),
+            &mut problems,
+        );
+        match (
+            report["pulledAtRefusal"].as_u64(),
+            report["pulledAtEnd"].as_u64(),
+        ) {
+            (Some(at_refusal), Some(at_end))
+                if at_end <= MOST_PULLS_BY_THE_END
+                    && at_end <= at_refusal + MOST_PULLS_AFTER_THE_REFUSAL => {}
+            _ => problems.push(format!(
+                "{case}: expected the source pulled at most {MOST_PULLS_BY_THE_END} times by the end and at most {MOST_PULLS_AFTER_THE_REFUSAL} more after the refusal, got {} by the end and {} at the refusal",
+                report["pulledAtEnd"], report["pulledAtRefusal"]
+            )),
+        }
+        let received = w.origin.requests().len() - before;
+        if received != 0 || !unlisted.requests().is_empty() {
+            problems.push(format!(
+                "{case}: expected nothing to reach either host, the listed host saw {received} and the unlisted {}",
+                unlisted.requests().len()
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_large_stream_of_the_codes_own_given_to_a_call_that_is_not_https_is_cancelled_and_not_taken_from()
+ {
+    let w = with_storage();
+    w.origin.always(Reply::ok(b"received"));
+    let mut problems = Vec::new();
+    for state in ["unread", "begun"] {
+        let case = format!("own stream of 64 x 64 KiB/{state}/not https");
+        let spec = json!({
+            "state": state, "refuse": "url", "then": "read",
+            "chunks": LARGE_CHUNKS, "chunkBytes": LARGE_CHUNK_BYTES,
+            "url": w.origin.url(""), "bad": w.origin.url(""),
+        });
+        let response =
+            w.s.vm
+                .request(APP, &spec_path("/refused-large", &spec))
+                .as_user(&wanda().in_groups(&[FILE_WRITERS]))
+                .method("POST")
+                .timeout(Duration::from_secs(60))
+                .send();
+        if response.status != 200 {
+            problems.push(format!(
+                "{case}: expected the request answered 200, got {}",
+                response.describe()
+            ));
+            continue;
+        }
+        let report = response.json();
+        expect_eq(
+            &case,
+            "refusal reason",
+            &json!("not-https"),
+            &report["refusedAnswer"]["rejected"]["refused"]["refusal"]["reason"],
+            &mut problems,
+        );
+        expect_eq(
+            &case,
+            "locked after",
+            &json!(false),
+            &report["lockedAfter"],
+            &mut problems,
+        );
+        // The refusal cancels the stream: a read of it ends at once with no
+        // bytes and no error, and it is not locked.
+        check_after(&case, &report, (0, "", None, false), &mut problems);
+        // How often the source was pulled before the refusal is the
+        // platform's (and the stream's own); after it, nothing more is taken.
+        match (
+            report["pulledAtRefusal"].as_u64(),
+            report["pulledAtEnd"].as_u64(),
+        ) {
+            (Some(at_refusal), Some(at_end)) if at_end == at_refusal => {}
+            _ => problems.push(format!(
+                "{case}: expected no pull after the refusal, got {} at the refusal and {} by the end",
+                report["pulledAtRefusal"], report["pulledAtEnd"]
+            )),
+        }
+    }
+    if !w.origin.requests().is_empty() {
+        problems.push(format!(
+            "expected nothing to reach the origin, it saw {}",
+            w.origin.requests().len()
+        ));
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
 // ---- A body given onward and read at once -----------------------------------
 //
 // The code starts a call and does not await it; in the same turn it reads the
