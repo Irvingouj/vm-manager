@@ -1,6 +1,6 @@
 [package]
 name = "vibe-protocol"
-version = "0.1.4"
+version = "0.1.5"
 description = "What the program and an Application's engine process say to each other (ADR 0024)"
 edition.workspace = true
 license.workspace = true

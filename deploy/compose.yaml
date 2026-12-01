@@ -51,7 +51,7 @@ name: vibe
 
 services:
   vibe:
-    image: ${VIBE_IMAGE:-ghcr.io/irvingouj/vibe:0.1.4}
+    image: ${VIBE_IMAGE:-ghcr.io/irvingouj/vibe:0.1.5}
     command:
       - serve
       - --domain

@@ -31,7 +31,7 @@ Read from the code on 2026-11-29: 1,217 lines of JavaScript that no type checker
 
 ## What the port changed
 
-For the release notes of the version that carries it: `docs/releases/next-sdk-breaking.md` lists every change with before and after. In short:
+The release that carries it is 0.1.5: its notes, `docs/releases/v0.1.5.md` ("Changes to the SDK"), list every change with before and after. In short:
 
 - `Refused` and `OperationFailed` are replaced by `PlatformError` (`code`, typed `detail`, `refused`, `fix`, `sqlstate`); `error.name` is `PlatformError`.
 - The SDK's types `Refusal`, `OperationError` and `OperationErrorKind` are replaced by `RefusalDetail`, `FailureDetail` and `FailureKind`; `ErrorCode`, `ErrorDetails`, `UnreadableDetail`, `UnknownDetail`, `UserIdentity` and the generated word types are new.

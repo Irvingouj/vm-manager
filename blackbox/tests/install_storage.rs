@@ -621,12 +621,13 @@ fn storage_mounted_read_write_the_file_a_request_puts_is_on_the_host_and_answere
     // container reaches, a role and a database the test makes in the
     // Compose file's own `postgres` service (reached by its service name).
     let password = format!("pw-devops-{}", blackbox::shared_database::token());
+    // Two calls: `psql -c` runs what it is given as one transaction, and
+    // `CREATE DATABASE` cannot run inside one.
     at.install.psql(
         "postgres",
-        &format!(
-            "CREATE ROLE devops_reader LOGIN PASSWORD '{password}'; CREATE DATABASE devops_db"
-        ),
+        &format!("CREATE ROLE devops_reader LOGIN PASSWORD '{password}'"),
     );
+    at.install.psql("postgres", "CREATE DATABASE devops_db");
     let mut devops_body = postgres_body(DEVOPS);
     devops_body["connection"] = json!({
         "host": "postgres", "port": 5432, "database": "devops_db",

@@ -715,10 +715,40 @@ pub fn key_of(schema_ts: &str, export: &str, column: &str) -> Option<String> {
 /// Copies the fixture project `fixtures/sdk/<name>` into a new
 /// [`TempProject`] (under the repository's `target/`, so that `@vm/sdk` and
 /// `drizzle-orm` resolve from the root's `node_modules`).
+///
+/// The fixture projects import one file they share,
+/// `fixtures/sdk/_helpers/index.ts`, by a path that leaves the project
+/// (`../../_helpers/index.ts`): it is put beside the copy, where that path
+/// finds it.
 pub fn copy_project(name: &str) -> TempProject {
     let project = TempProject::new(name);
     copy_dir(&crate::sdk::fixture_project(name), &project.dir);
+    place_shared_helpers(&project.dir);
     project
+}
+
+/// Puts the fixture projects' shared file beside `project`. Every copy
+/// shares the one place, so each file is written under a name of this
+/// call's own and moved onto its name: a reader sees the whole file or the
+/// one that was there, which has the same bytes.
+fn place_shared_helpers(project: &Path) {
+    let from = crate::sdk::fixture_project("_helpers");
+    let to = project
+        .parent()
+        .unwrap_or_else(|| panic!("{} has no parent", project.display()))
+        .join("_helpers");
+    fs::create_dir_all(&to).unwrap_or_else(|e| panic!("cannot make {}: {e}", to.display()));
+    for entry in
+        fs::read_dir(&from).unwrap_or_else(|e| panic!("cannot read {}: {e}", from.display()))
+    {
+        let entry = entry.unwrap_or_else(|e| panic!("cannot read {}: {e}", from.display()));
+        let name = entry.file_name();
+        let part = to.join(format!(".{}-{}", name.to_string_lossy(), token()));
+        fs::copy(entry.path(), &part)
+            .unwrap_or_else(|e| panic!("cannot copy to {}: {e}", part.display()));
+        fs::rename(&part, to.join(&name))
+            .unwrap_or_else(|e| panic!("cannot move {} onto its name: {e}", part.display()));
+    }
 }
 
 fn copy_dir(from: &Path, to: &Path) {
