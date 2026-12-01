@@ -28,6 +28,21 @@
 //   POST /send-request-body?url=&method=&type=
 //       fetch(url, { method, body: request.body }); reports the answer's
 //       status and text.
+//   POST /pass-on-unawaited?url=&method=&ms=
+//       fetch(url, { method, body: request.body }) started and not awaited;
+//       the request answers { started: true } after `ms` (200) while the
+//       client may still be sending (blackbox/tests/body_passed_on_request_ends.rs)
+//   GET /wait?ms=          answers { waited } after `ms`
+//                          (blackbox/tests/body_connection_limit.rs)
+//   POST /read-own-body?form=buffer|reader
+//       reads the request's own body itself, `arrayBuffer()` (form buffer)
+//       or a reader's `read()` until `done` (form reader), and prints
+//       `read whole <n>` / `read rejected` or `stream done <n>` /
+//       `stream rejected`; answers { ok: true }
+//       (blackbox/tests/body_passed_on_request_ends.rs)
+//   POST /send-file-held { url, method, resource, key, holdMs }
+//       a stored file's `body` as the call's body, not awaited; the request
+//       answers { started: true } after `holdMs`
 //   POST /send-file { url, method, resource, key }
 //       a stored file's `body` as the call's body (the raw host interface).
 //   POST /send-drained { url, resource, source }
@@ -423,6 +438,61 @@ globalThis.default = {
         } catch (e) {
           return json({ rejected: rejection(e) });
         }
+      }
+      case "/wait": {
+        await sleep(Number(q("ms") || "0"));
+        return json({ waited: Number(q("ms") || "0") });
+      }
+      case "/read-own-body": {
+        if (q("form") === "reader") {
+          try {
+            const reader = request.body.getReader();
+            let total = 0;
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              total += value.length;
+            }
+            console.log("stream done " + total);
+          } catch (e) {
+            console.log("stream rejected");
+          }
+        } else {
+          try {
+            const bytes = new Uint8Array(await request.arrayBuffer());
+            console.log("read whole " + bytes.length);
+          } catch (e) {
+            console.log("read rejected");
+          }
+        }
+        return json({ ok: true });
+      }
+      case "/pass-on-unawaited": {
+        try {
+          fetch(q("url"), { method: q("method") || "POST", body: request.body }).then(
+            () => {},
+            () => {},
+          );
+        } catch (e) {
+          return json({ threw: message(e) }, 500);
+        }
+        await sleep(Number(q("ms") || "200"));
+        return json({ started: true });
+      }
+      case "/send-file-held": {
+        const b = await request.json();
+        const got = await env.VM.invoke("storage.get", { resource: b.resource, key: b.key });
+        if (!got || !got.ok) return json({ storage: got }, 500);
+        try {
+          fetch(b.url, { method: b.method || "PUT", body: got.ok.body }).then(
+            () => {},
+            () => {},
+          );
+        } catch (e) {
+          return json({ threw: message(e) }, 500);
+        }
+        await sleep(Number(b.holdMs || 200));
+        return json({ started: true });
       }
       case "/send-file": {
         const b = await request.json();

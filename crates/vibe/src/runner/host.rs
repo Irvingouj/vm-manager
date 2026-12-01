@@ -135,9 +135,9 @@ struct Held {
 /// A stream an answer gave back unread, as the connection takes it: its
 /// bytes, and the task that feeds them, which outlives the request.
 pub struct TakenStream {
-    /// The connection's byte channel (`crate::sent`): a failure is the text
-    /// a reader of a failed body is told.
-    pub chunks: mpsc::Receiver<boundary::VendorChunk>,
+    /// The connection's channel (`crate::sent`): the body's end is said;
+    /// anything else that ends it is a body that ended early.
+    pub chunks: mpsc::Receiver<BodyMessage>,
     pub pump: OwnedTask,
 }
 
@@ -780,22 +780,13 @@ fn bytes_body(
     let (sender, receiver) = mpsc::channel(body_streams::QUEUE);
     let pump = OwnedTask::spawn(async move {
         loop {
-            match source.recv().await {
-                Some(BodyMessage::Chunk(bytes)) => {
-                    if sender.send(Ok(bytes)).await.is_err() {
-                        break;
-                    }
-                }
-                Some(BodyMessage::End) => break,
-                Some(BodyMessage::Failure(error)) => {
-                    let _send = sender.send(Err(error)).await;
-                    break;
-                }
-                // The connection is told the body did not end either way.
-                Some(BodyMessage::Gone) | None => {
-                    let _send = sender.send(Err(boundary::SOURCE_GONE.to_owned())).await;
-                    break;
-                }
+            // The table's messages are the connection's: a piece, the end,
+            // a failure; a source gone (or a closed table stream) is said as
+            // gone, which the connection takes as a body that ended early.
+            let message = source.recv().await.unwrap_or(BodyMessage::Gone);
+            let terminal = !matches!(message, BodyMessage::Chunk(_));
+            if sender.send(message).await.is_err() || terminal {
+                break;
             }
         }
         streams.close(stream);

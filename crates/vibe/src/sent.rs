@@ -37,7 +37,7 @@ use http_body_util::Full;
 use hyper::body::{Body, Frame, SizeHint};
 use tokio::sync::{mpsc, watch};
 
-use crate::boundary::VendorChunk;
+use crate::boundary::BodyMessage;
 use crate::registry::Stop;
 use crate::task::OwnedTask;
 
@@ -118,6 +118,9 @@ enum Flow {
     /// closed end once its sender is gone, which must never read as a
     /// clean end).
     Failed,
+    /// The source said the body's end: the body is over, whatever the
+    /// channel says after.
+    Ended,
 }
 
 /// The body the host itself feeds, as the connection sends it.
@@ -126,7 +129,7 @@ pub struct SentStream {
     /// The chunks, from the runner: at most 16 in the channel (the
     /// runtime's bound), each at most 64 KiB; an error ends the connection
     /// without a clean end.
-    chunks: mpsc::Receiver<VendorChunk>,
+    chunks: mpsc::Receiver<BodyMessage>,
     flow: Flow,
     /// When the last chunk was handed to the connection's writes: the
     /// watchdog's clock (see [`NO_BYTE`]).
@@ -144,7 +147,7 @@ impl SentStream {
     /// watched and cut when the client takes no byte for [`NO_BYTE`] or the
     /// Application is disabled.
     pub fn new(
-        chunks: mpsc::Receiver<VendorChunk>,
+        chunks: mpsc::Receiver<BodyMessage>,
         control: Option<SentControl>,
         stop: Option<Arc<Stop>>,
         mut owned: Vec<OwnedTask>,
@@ -177,24 +180,35 @@ impl Body for SentStream {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
         let this = self.get_mut();
-        if this.flow == Flow::Failed {
-            return Poll::Ready(Some(Err(io::Error::other(
-                "the body being sent ended early",
-            ))));
+        match this.flow {
+            Flow::Failed => {
+                return Poll::Ready(Some(Err(io::Error::other(
+                    "the body being sent ended early",
+                ))));
+            }
+            Flow::Ended => return Poll::Ready(None),
+            Flow::Flushed | Flow::Unflushed => {}
         }
         match this.chunks.poll_recv(cx) {
             Poll::Pending => {
                 this.flow = Flow::Flushed;
                 Poll::Pending
             }
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(Ok(bytes))) => {
+            Poll::Ready(Some(BodyMessage::Chunk(bytes))) => {
                 this.flow = Flow::Unflushed;
                 // A change the watchdog sees; nothing waits on the send.
                 let _ = this.progress.send_replace(Instant::now());
                 Poll::Ready(Some(Ok(Frame::data(bytes))))
             }
-            Poll::Ready(Some(Err(_))) => {
+            // The source said the body ended whole: the one clean end.
+            Poll::Ready(Some(BodyMessage::End)) => {
+                this.flow = Flow::Ended;
+                Poll::Ready(None)
+            }
+            // A failure, a source gone, or a channel closed with no word
+            // (its feeder ended without saying the end): the body ended
+            // early, never a clean end.
+            Poll::Ready(Some(BodyMessage::Failure(_) | BodyMessage::Gone) | None) => {
                 if this.flow == Flow::Unflushed {
                     // What came before the failure is in the connection's
                     // buffer, the head with it, and a body that fails now
@@ -352,8 +366,13 @@ mod tests {
     async fn a_streamed_body_sends_its_chunks_and_says_when_it_is_over() {
         let (tx, rx) = mpsc::channel(4);
         let stream = SentStream::new(rx, None, None, Vec::new());
-        tx.send(Ok(Bytes::from_static(b"one"))).await.unwrap();
-        tx.send(Ok(Bytes::from_static(b"two"))).await.unwrap();
+        tx.send(BodyMessage::Chunk(Bytes::from_static(b"one")))
+            .await
+            .unwrap();
+        tx.send(BodyMessage::Chunk(Bytes::from_static(b"two")))
+            .await
+            .unwrap();
+        tx.send(BodyMessage::End).await.unwrap();
         drop(tx);
 
         let mut body = Sent::Stream(stream);
@@ -364,15 +383,31 @@ mod tests {
             (Bytes::from_static(b"one"), Bytes::from_static(b"two"))
         );
         assert!(body.frame().await.is_none());
+        assert!(body.frame().await.is_none(), "and stays over");
+    }
+
+    #[tokio::test]
+    async fn a_channel_that_closes_with_no_end_is_a_body_that_ended_early() {
+        let (tx, rx) = mpsc::channel(4);
+        let mut body = Sent::Stream(SentStream::new(rx, None, None, Vec::new()));
+        tx.send(BodyMessage::Chunk(Bytes::from_static(b"one")))
+            .await
+            .unwrap();
+        // The feeder ended without saying the end.
+        drop(tx);
+        assert!(body.frame().await.unwrap().unwrap().is_data());
+        assert!(body.frame().await.unwrap().is_err(), "not a clean end");
     }
 
     #[tokio::test]
     async fn a_failed_source_fails_the_body() {
         let (tx, rx) = mpsc::channel(4);
         let mut body = Sent::Stream(SentStream::new(rx, None, None, Vec::new()));
-        tx.send(Err("the request's body stalled".to_owned()))
-            .await
-            .unwrap();
+        tx.send(BodyMessage::Failure(
+            "the request's body stalled".to_owned(),
+        ))
+        .await
+        .unwrap();
         let failed = body.frame().await.unwrap();
         assert!(failed.is_err());
     }
@@ -381,8 +416,12 @@ mod tests {
     async fn a_failure_right_behind_a_chunk_is_never_a_clean_end() {
         let (tx, rx) = mpsc::channel(4);
         let mut body = Sent::Stream(SentStream::new(rx, None, None, Vec::new()));
-        tx.send(Ok(Bytes::from_static(b"one"))).await.unwrap();
-        tx.send(Err("the source failed".to_owned())).await.unwrap();
+        tx.send(BodyMessage::Chunk(Bytes::from_static(b"one")))
+            .await
+            .unwrap();
+        tx.send(BodyMessage::Failure("the source failed".to_owned()))
+            .await
+            .unwrap();
         // The source is gone at once, as a pump that ended is.
         drop(tx);
         assert!(body.frame().await.unwrap().unwrap().is_data());

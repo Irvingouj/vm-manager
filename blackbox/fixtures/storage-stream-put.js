@@ -321,6 +321,24 @@ globalThis.default = {
       // as it arrives from the socket.
       return json({ answer: await call("storage.put", argsFor(b, request.body)) });
     }
+    if (url.pathname === "/wait") {
+      // GET /wait?ms=: answers after `ms` (blackbox/tests/body_connection_limit.rs).
+      const ms = Number(url.searchParams.get("ms") || "0");
+      await sleep(ms);
+      return json({ waited: ms });
+    }
+    if (url.pathname === "/put-request-body-unawaited") {
+      // The request's own body given to a put that is not awaited; the
+      // request answers after 200 ms (blackbox/tests/body_passed_on_request_ends.rs).
+      const target = new URL(request.url);
+      const b = {
+        resource: target.searchParams.get("resource") || "marketing",
+        key: target.searchParams.get("key") || "upload.bin",
+      };
+      call("storage.put", argsFor(b, request.body));
+      await sleep(200);
+      return json({ started: true });
+    }
     if (url.pathname === "/hand-two-keys" || url.pathname === "/given-twice") {
       const spec = JSON.parse(url.searchParams.get("spec") || "{}");
       const made = await streamFor(spec.source, spec.resource, request);

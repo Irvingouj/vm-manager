@@ -469,6 +469,9 @@ enum Answering {
 
 struct Shared {
     answering: Mutex<Answering>,
+    /// How long the origin waits after each piece of 64 KiB of a request's
+    /// body it reads ([`Origin::reads_slowly`]); none: it reads as it comes.
+    body_pace: Mutex<Option<Duration>>,
     wire: Wire,
     script: Mutex<Arc<Script>>,
     seen: Mutex<Vec<Seen>>,
@@ -523,6 +526,7 @@ impl Origin {
     fn on(port: u16, listeners: Vec<TcpListener>, wire: Wire) -> Self {
         let shared = Arc::new(Shared {
             answering: Mutex::new(Answering::AfterBody),
+            body_pace: Mutex::new(None),
             wire,
             script: Mutex::new(Arc::new(|_: &Seen| Reply::ok(b"ok"))),
             seen: Mutex::new(Vec::new()),
@@ -569,6 +573,13 @@ impl Origin {
     /// and ends it. The script is not used while this holds.
     pub fn answers_at_the_head(&self) {
         *locked(&self.shared.answering) = Answering::AtTheHead;
+    }
+
+    /// From now on reads each request's body slowly: 64 KiB, then a wait of
+    /// `pace`, until its end (or until the other end goes away, which ends
+    /// the request as cut).
+    pub fn reads_slowly(&self, pace: Duration) {
+        *locked(&self.shared.body_pace) = Some(pace);
     }
 
     /// Answers every request with this reply.
@@ -819,6 +830,7 @@ impl Conn<'_> {
     /// Takes `n` body bytes into the sink.
     fn take_body(&mut self, mut n: u64, sink: &mut BodySink) -> Result<(), End> {
         let mut last = Instant::now();
+        let pace = *locked(&self.shared.body_pace);
         while n > 0 {
             if self.buf.is_empty() {
                 if self.fill()? > 0 {
@@ -828,10 +840,17 @@ impl Conn<'_> {
                 }
                 continue;
             }
-            let now = usize::try_from(n).unwrap_or(usize::MAX).min(self.buf.len());
+            let mut now = usize::try_from(n).unwrap_or(usize::MAX).min(self.buf.len());
+            if pace.is_some() {
+                now = now.min(CHUNK);
+            }
             let bytes: Vec<u8> = self.buf.drain(..now).collect();
             sink.take(&bytes);
             n -= u64::try_from(now).unwrap_or(0);
+            if let Some(pace) = pace {
+                self.wait(pace, true)?;
+                last = Instant::now();
+            }
         }
         Ok(())
     }

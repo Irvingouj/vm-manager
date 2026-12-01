@@ -45,8 +45,9 @@ tokio-rustls.workspace = true
 # What the tests of Storage look at on the host's directory themselves
 # (CONTRACT.md, "Storage: What is on the directory"): a file's extended
 # attribute `user.vibe.content-type`, and a FIFO planted. The workspace's
-# rustix, safe Rust.
-rustix.workspace = true
+# rustix, safe Rust; its `net` feature sets a socket's linger (a client that
+# resets its connection, `Raw::reset`).
+rustix = { workspace = true, features = ["net"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [dev-dependencies]

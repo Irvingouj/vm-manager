@@ -52,7 +52,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
-use crate::boundary::{AskedSignal, BodyMessage, VendorChunk};
+use crate::boundary::{AskedSignal, BodyMessage};
 use crate::task::OwnedTask;
 
 /// A stream's number in its request, as the protocol carries it.
@@ -65,6 +65,13 @@ pub const QUEUE: usize = 16;
 
 /// The most streams open at once in one request.
 pub const MAX_OPEN: usize = 16_384;
+
+/// What a reader of the request's own body is told when the body failed:
+/// it is too large, it stalled, or its client's connection went away (also
+/// when the platform closed it under the request). Ingress's words, here so
+/// that the table's feeder of that body says them too.
+pub const REQUEST_BODY_FAILED: &str =
+    "the request's body failed: it is too large, or it stalled, or the client went away";
 
 /// The most numbers noted in one request as streams the code made: the most
 /// the engine process lets the code make in one request, open or closed.
@@ -403,10 +410,14 @@ impl BodyStreams {
     }
 
     /// Makes the request's own body's stream and feeds it from Ingress's
-    /// chunks, in a task this table owns; none when no stream can be made.
+    /// pieces, in a task this table owns; none when no stream can be made.
+    /// Ingress says the body's end; a channel that closes with no word (or a
+    /// source said gone) is a body that failed, in Ingress's words: the
+    /// connection went away under it while the request ran on. One message
+    /// ends the body, its end or its failure, and nothing follows it.
     pub fn pump_request_body(
         self: &Arc<Self>,
-        mut chunks: mpsc::Receiver<VendorChunk>,
+        mut chunks: mpsc::Receiver<BodyMessage>,
     ) -> Option<StreamId> {
         let stream = self.create()?;
         self.mark_program_fed(stream);
@@ -416,25 +427,28 @@ impl BodyStreams {
         // holds its handle until it is dropped.
         let streams = Arc::clone(self);
         let pump = OwnedTask::spawn(async move {
-            while let Some(chunk) = chunks.recv().await {
-                match chunk {
-                    Ok(bytes) => {
+            loop {
+                let ending = match chunks.recv().await {
+                    Some(BodyMessage::Chunk(bytes)) => {
                         if streams
                             .write(stream, BodyMessage::Chunk(bytes))
                             .await
                             .is_err()
                         {
                             // The stream's reader is gone.
-                            break;
+                            return;
                         }
+                        continue;
                     }
-                    Err(error) => {
-                        drop(streams.write(stream, BodyMessage::Failure(error)).await);
-                        break;
+                    Some(BodyMessage::End) => BodyMessage::End,
+                    Some(BodyMessage::Failure(words)) => BodyMessage::Failure(words),
+                    Some(BodyMessage::Gone) | None => {
+                        BodyMessage::Failure(REQUEST_BODY_FAILED.to_owned())
                     }
-                }
+                };
+                drop(streams.write(stream, ending).await);
+                return;
             }
-            drop(streams.write(stream, BodyMessage::End).await);
         });
         self.state.lock().request_pump = Some(pump);
         Some(stream)
@@ -612,13 +626,74 @@ mod tests {
         assert_eq!(streams.request_body(), Some(id));
         assert!(streams.is_program_fed(id));
         sender
-            .send(Ok(Bytes::from_static(b"body")))
+            .send(BodyMessage::Chunk(Bytes::from_static(b"body")))
             .await
             .expect("sent");
+        sender.send(BodyMessage::End).await.expect("sent");
         drop(sender);
         let mut chunks = streams.take(id).expect("its reader");
         assert_eq!(asked.wait().await, crate::boundary::Asked::Asked);
         assert!(matches!(chunks.recv().await, Some(BodyMessage::Chunk(_))));
         assert!(matches!(chunks.recv().await, Some(BodyMessage::End)));
+    }
+
+    /// What the reader of the request's body reads after `said`, the body's
+    /// one piece and then what Ingress said or did not say.
+    async fn read_after(said: Option<BodyMessage>) -> Vec<BodyMessage> {
+        let streams = Arc::new(BodyStreams::new());
+        let (sender, receiver) = mpsc::channel(4);
+        let id = streams.pump_request_body(receiver).expect("a stream");
+        sender
+            .send(BodyMessage::Chunk(Bytes::from_static(b"piece")))
+            .await
+            .expect("sent");
+        if let Some(said) = said {
+            sender.send(said).await.expect("sent");
+        }
+        drop(sender);
+        let mut chunks = streams.take(id).expect("its reader");
+        let mut read = Vec::new();
+        // To the first message that ends the body; then nothing is queued
+        // behind it.
+        while let Some(message) = chunks.recv().await {
+            let terminal = !matches!(message, BodyMessage::Chunk(_));
+            read.push(message);
+            if terminal {
+                break;
+            }
+        }
+        tokio::task::yield_now().await;
+        assert!(
+            chunks.try_recv().is_err(),
+            "nothing after the end: {read:?}"
+        );
+        read
+    }
+
+    #[tokio::test]
+    async fn a_request_body_whose_end_is_said_ends() {
+        let read = read_after(Some(BodyMessage::End)).await;
+        assert!(
+            matches!(read.as_slice(), [BodyMessage::Chunk(_), BodyMessage::End]),
+            "{read:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_body_whose_channel_closes_with_no_word_failed_and_nothing_follows() {
+        let read = read_after(None).await;
+        assert!(
+            matches!(read.as_slice(), [BodyMessage::Chunk(_), BodyMessage::Failure(words)] if words == REQUEST_BODY_FAILED),
+            "{read:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_body_that_failed_is_failed_once_and_never_ended() {
+        let read = read_after(Some(BodyMessage::Failure("stalled".to_owned()))).await;
+        assert!(
+            matches!(read.as_slice(), [BodyMessage::Chunk(_), BodyMessage::Failure(words)] if words == "stalled"),
+            "{read:?}"
+        );
     }
 }

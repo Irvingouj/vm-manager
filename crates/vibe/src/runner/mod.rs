@@ -19,8 +19,7 @@ use crate::body_streams::BodyStreams;
 use crate::boundary::{
     self, AskedSignal, ConsoleLevel, EngineAnswerBody, EngineEnd, EngineLimits, EngineMessage,
     EngineRequest, HeaderText, LoadError, LoadWord, PoolLimits, PrintPhase,
-    RequestBody as BoundaryBody, RequestHead, RequestMethod, SubmitError, VendorChunk, VersionCode,
-    VersionKey,
+    RequestBody as BoundaryBody, RequestHead, RequestMethod, SubmitError, VersionCode, VersionKey,
 };
 use crate::engine_processes::ProcessEngine;
 use crate::gateway::{Gateway, Transactions};
@@ -98,9 +97,10 @@ pub enum AnswerBody {
     Whole(Bytes),
     /// A body the host itself feeds, given back unread.
     Streamed {
-        /// The connection's byte channel (`crate::sent` takes it): a failure
-        /// is the text a reader of a failed body is told.
-        chunks: mpsc::Receiver<boundary::VendorChunk>,
+        /// The connection's channel (`crate::sent` takes it): its end is
+        /// said (`BodyMessage::End`); a failure, a source gone or a close
+        /// with no word is a body that ended early.
+        chunks: mpsc::Receiver<boundary::BodyMessage>,
         /// What feeds the body and must outlive the request's code.
         held: Vec<OwnedTask>,
         /// The length the platform states, when it knows one.
@@ -638,8 +638,9 @@ pub struct Incoming {
 pub enum IncomingBody {
     /// None (or `content-length: 0`).
     None,
-    /// Read from the client as it is asked for, in chunks.
-    Stream(mpsc::Receiver<VendorChunk>),
+    /// Read from the client as it is asked for, in pieces; Ingress says its
+    /// end, and a channel that closes with no word is a body that failed.
+    Stream(mpsc::Receiver<boundary::BodyMessage>),
 }
 
 /// The request as Ingress handed it, without its body.

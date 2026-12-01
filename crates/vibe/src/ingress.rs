@@ -64,7 +64,8 @@ use tokio_postgres::error::SqlState;
 
 use crate::api::Api;
 use crate::app_logs::{Collected, Logs};
-use crate::boundary::{Asked, AskedChannel, BodyAsked, HeaderText, RequestMethod, VendorChunk};
+use crate::body_streams::REQUEST_BODY_FAILED;
+use crate::boundary::{Asked, AskedChannel, BodyAsked, BodyMessage, HeaderText, RequestMethod};
 use crate::cookies;
 use crate::gateway::Transactions;
 use crate::log;
@@ -957,7 +958,7 @@ struct Pump {
 impl Pump {
     /// Starts reading `body` into `chunks`, at most `max` bytes, once
     /// `asked` says the body is wanted.
-    fn start<B>(body: B, chunks: mpsc::Sender<VendorChunk>, max: usize, asked: BodyAsked) -> Self
+    fn start<B>(body: B, chunks: mpsc::Sender<BodyMessage>, max: usize, asked: BodyAsked) -> Self
     where
         B: Body<Data = Bytes> + Send + Unpin + 'static,
         B::Error: Into<Box<dyn Error + Send + Sync>>,
@@ -987,12 +988,15 @@ impl Pump {
 
 /// Reads the request's body into `chunks` a piece of at most [`BODY_CHUNK`]
 /// at a time, under the body's bound and the no-byte wait, once `asked` says
-/// the code (or the response) wants it. A failure is put on the stream (the
-/// code's read fails with it) and kept for the platform's answer
-/// ([`Pump::ended`]).
+/// the code (or the response) wants it. The body's end is said here, as
+/// [`BodyMessage::End`], when it arrived whole, and nowhere else: a reader
+/// whose channel closes with no word takes the body as failed (the
+/// connection went away under it, and this task with it). A failure is put
+/// on the stream (the code's read fails with it) and kept for the platform's
+/// answer ([`Pump::ended`]).
 async fn read_body<B>(
     body: B,
-    chunks: mpsc::Sender<VendorChunk>,
+    chunks: mpsc::Sender<BodyMessage>,
     max: usize,
     ended: Arc<Mutex<Option<BodyEnd>>>,
     mut asked: BodyAsked,
@@ -1011,12 +1015,27 @@ async fn read_body<B>(
         finish_body(&ended, BodyEnd::GivenUp);
         return;
     }
+    // The length the request stated, when it stated one: its body ends whole
+    // only when that many bytes were read (hyper's body reads as ended when
+    // its sender is dropped, whatever was stated).
+    let stated = Stated::of(body.size_hint().exact());
+    let mut read: u64 = 0;
     let mut body = Limited::new(body, max);
     loop {
         let frame = match tokio::time::timeout(BODY_STALLED_AFTER, body.frame()).await {
             Ok(Some(Ok(frame))) => frame,
             Ok(None) => {
-                finish_body(&ended, BodyEnd::Ended);
+                if stated.reached_by(read) == Reached::Yes {
+                    finish_body(&ended, BodyEnd::Ended);
+                    // As below: bounded by the reader or by the pump's owner.
+                    chunks.send(BodyMessage::End).await.ok();
+                } else {
+                    finish_body(&ended, BodyEnd::Gone);
+                    chunks
+                        .send(BodyMessage::Failure(REQUEST_BODY_FAILED.to_owned()))
+                        .await
+                        .ok();
+                }
                 return;
             }
             Ok(Some(Err(error))) => {
@@ -1033,14 +1052,20 @@ async fn read_body<B>(
                 // dropped with the receiver, and the pump is aborted at the
                 // request's end, or (for a body being sent) by the 30-second
                 // watchdog or the response body being dropped.
-                chunks.send(Err(BODY_FAILED.to_owned())).await.ok();
+                chunks
+                    .send(BodyMessage::Failure(REQUEST_BODY_FAILED.to_owned()))
+                    .await
+                    .ok();
                 return;
             }
             Err(_) => {
                 finish_body(&ended, BodyEnd::Stalled);
                 // As above: bounded by the reader or by the pump's owner,
                 // not by a timeout here.
-                chunks.send(Err(BODY_FAILED.to_owned())).await.ok();
+                chunks
+                    .send(BodyMessage::Failure(REQUEST_BODY_FAILED.to_owned()))
+                    .await
+                    .ok();
                 return;
             }
         };
@@ -1055,12 +1080,13 @@ async fn read_body<B>(
         while !rest.is_empty() {
             let take = rest.len().min(BODY_CHUNK);
             let piece = rest.split_to(take);
+            read = read.saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
             // Waits while the room is full (backpressure), and is ended by
             // its owner: the receiver going away (the code stopped reading,
             // the request ended) makes it fail at once; a body being sent
             // cannot stall here for ever either (the response body's drop,
             // or its 30-second watchdog, aborts the pump).
-            if chunks.send(Ok(piece)).await.is_err() {
+            if chunks.send(BodyMessage::Chunk(piece)).await.is_err() {
                 // The body was dropped before it was read: nothing more.
                 finish_body(&ended, BodyEnd::GivenUp);
                 return;
@@ -1069,9 +1095,34 @@ async fn read_body<B>(
     }
 }
 
-/// What a code read of a failed body sees.
-const BODY_FAILED: &str =
-    "the request's body failed: it is too large, or it stalled, or the client went away";
+/// The length a request's body stated, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stated {
+    Length(u64),
+    Unstated,
+}
+
+/// Whether the bytes read reached what was stated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reached {
+    Yes,
+    No,
+}
+
+impl Stated {
+    fn of(exact: Option<u64>) -> Self {
+        exact.map_or(Self::Unstated, Self::Length)
+    }
+
+    /// A body with no stated length ends where its framing says; one with a
+    /// stated length only when that many bytes were read.
+    fn reached_by(self, read: u64) -> Reached {
+        match self {
+            Self::Length(length) if read != length => Reached::No,
+            Self::Length(_) | Self::Unstated => Reached::Yes,
+        }
+    }
+}
 
 /// Notes how the body ended, once.
 fn finish_body(ended: &Mutex<Option<BodyEnd>>, kind: BodyEnd) {
@@ -1142,5 +1193,85 @@ mod record_tests {
             Severity::Warn,
             r#"{"application":"notes","event":"set-cookie-dropped","reason":"domain","time_ms":0}"#,
         );
+    }
+}
+
+#[cfg(test)]
+mod read_body_tests {
+    use super::{BodyEnd, Mutex, read_body};
+    use crate::body_streams::REQUEST_BODY_FAILED;
+    use crate::boundary::{AskedChannel, BodyAsked, BodyMessage};
+    use bytes::Bytes;
+    use hyper::body::{Body, Frame, SizeHint};
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+    use tokio::sync::mpsc;
+
+    /// A body that states `stated` bytes and gives `given`, then reads as
+    /// ended: hyper's body when its connection's task is dropped.
+    struct Short {
+        given: Option<Bytes>,
+        stated: u64,
+    }
+
+    impl Body for Short {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+            Poll::Ready(self.given.take().map(|bytes| Ok(Frame::data(bytes))))
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            SizeHint::with_exact(self.stated)
+        }
+    }
+
+    /// What `read_body` says of `body`, asked at once, and how it noted
+    /// the end.
+    async fn said_of(body: Short) -> (Vec<BodyMessage>, Option<BodyEnd>) {
+        let (sender, mut receiver) = mpsc::channel(8);
+        let AskedChannel { signal, asked } = BodyAsked::channel();
+        signal.give();
+        let ended = Arc::new(Mutex::new(None));
+        read_body(body, sender, 1 << 20, Arc::clone(&ended), asked).await;
+        let mut said = Vec::new();
+        while let Some(message) = receiver.recv().await {
+            said.push(message);
+        }
+        let end = *ended.lock();
+        (said, end)
+    }
+
+    #[tokio::test]
+    async fn a_body_read_whole_says_its_end() {
+        let (said, end) = said_of(Short {
+            given: Some(Bytes::from_static(b"whole")),
+            stated: 5,
+        })
+        .await;
+        assert!(
+            matches!(said.as_slice(), [BodyMessage::Chunk(_), BodyMessage::End]),
+            "{said:?}"
+        );
+        assert_eq!(end, Some(BodyEnd::Ended));
+    }
+
+    #[tokio::test]
+    async fn a_body_that_ends_before_its_stated_length_failed() {
+        let (said, end) = said_of(Short {
+            given: Some(Bytes::from_static(b"part")),
+            stated: 4_194_304,
+        })
+        .await;
+        assert!(
+            matches!(said.as_slice(), [BodyMessage::Chunk(_), BodyMessage::Failure(words)] if words == REQUEST_BODY_FAILED),
+            "{said:?}"
+        );
+        assert_eq!(end, Some(BodyEnd::Gone));
     }
 }
