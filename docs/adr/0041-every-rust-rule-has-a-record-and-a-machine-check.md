@@ -50,6 +50,8 @@ Rules 11 to 32, for completeness (each row is decided in the record it names and
 
 Rule 12 (a word an outsider reads is a method, not `Display`) and rule 13 (a known library does a known job) are held in part: `structure_errors.rs` and `structure_values.rs` hold the forms a check can read (a hand `impl Error`, a set word compared as a literal, a reason written twice), and which library is the de facto one is a judgement recorded in ADR 0027 and ADR 0033 for each case.
 
+Each lint of the first table was seen to fail on 2026-11-30: a probe module with one violation of each (an `unsafe` block, a clone of an `Arc` by `.clone()`, a redundant clone, an argument taken by value and not consumed, an unbounded channel, `unwrap`, `expect`, `panic!`, `todo!`, `unimplemented!`, `process::exit`, an index, a string slice, a `parking_lot` guard held across an `await`, `std::thread::sleep`, `tokio::spawn`, `let _ =` on a future, the three casts, an `#[allow]` with no reason, and also `std::sync::Mutex`, `Uuid::new_v4` and `std::env::var`) was added to `crates/vibe`, and `cargo clippy -p vibe --lib -- -D warnings` refused it with 26 errors, one or more for each. The probe was not committed.
+
 ## What was considered
 
 - **A record for each of rules 1 to 10.** Ten records that each say "clippy lint X is denied" would be ten files to keep true. One record with one table is read at once and changed in one place.
