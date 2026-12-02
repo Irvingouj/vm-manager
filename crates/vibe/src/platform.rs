@@ -62,6 +62,11 @@ pub struct Platform {
     /// storage root. Its threads are ended by [`Files::stop`], which the
     /// caller calls as it stops.
     pub storage: Arc<Storage>,
+    /// Who is a Platform administrator, followed from the platform
+    /// database.
+    pub administrators: Arc<crate::administrators::Administrators>,
+    /// The task that follows the list: owned here; dropping it ends it.
+    pub administrators_follower: crate::administrators::Follower,
 }
 
 impl Platform {
@@ -186,10 +191,23 @@ impl Platform {
             let cursors = storage::cursor::Sealer::from_database(&database)
                 .await
                 .map_err(unreadable)?;
-            Ok::<_, OpenError>((own, registry, resources, outbound, cursors))
+            let administrators = crate::administrators::Administrators::load(Arc::clone(&database))
+                .await
+                .map_err(unreadable)?;
+            Ok::<_, OpenError>((own, registry, resources, outbound, cursors, administrators))
         })
         .await;
-        let (own, registry, resources, outbound, cursors) = match started {
+        let (
+            own,
+            registry,
+            resources,
+            outbound,
+            cursors,
+            crate::administrators::Loaded {
+                administrators,
+                follower: administrators_follower,
+            },
+        ) = match started {
             Ok(started) => started?,
             Err(_) => return Err(not_ready()),
         };
@@ -243,6 +261,8 @@ impl Platform {
             usage,
             usage_writer,
             storage,
+            administrators,
+            administrators_follower,
         })
     }
 }

@@ -120,7 +120,7 @@ At your identity provider, register a client for the platform (an OpenID Connect
 - the person's Groups in the ID token, in the claim `groups` (another claim can be given with `--groups-claim`);
 - the ID token signed with `RS256` or `ES256`.
 
-Note the issuer, the client id and the client secret, and choose the Group whose members are Platform administrators.
+Note the issuer, the client id and the client secret, and choose who the first Platform administrators are: people by their email address (`--administrator-email`) or user id (`--administrator-user`), or a Group of the identity provider (`--administrator-group`), each as often as needed.
 
 ## 7. Connect OIDC
 
@@ -132,10 +132,12 @@ read -rs VIBE_OIDC_CLIENT_SECRET && export VIBE_OIDC_CLIENT_SECRET
 vibe admin connect-oidc --domain vibe.example.com \
     --issuer https://idp.example.com \
     --client-id vibe \
-    --administrators-group vibe-administrators
+    --administrator-email you@example.com
 ```
 
 The two `read` lines ask for the setup credential and the client secret without showing them or keeping them in the shell's history. With `VIBE_HTTPS_PORT` other than 443, add `--port <the port>`; while the domain is not in DNS yet, `--resolve <the machine's address>` connects there in its place.
+
+Those named are the administrators' list. An address nobody has signed in with yet is kept until its person signs in; the tool's `vibe admin administrators` shows the list and changes it, and when nobody on it can sign in any more, `vibe setup administrator --email <address>` beside the platform database (as `vibe setup`) adds one back.
 
 The platform asks the identity provider for its configuration before it takes the connection; when it cannot use it, the command says why and nothing is changed. When it is taken, `curl https://api.vibe.example.com/v1/installation` says `"sign_in":"oidc"`.
 

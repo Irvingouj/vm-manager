@@ -13,7 +13,7 @@ use super::{Api, ApiHost, SignedInWith};
 use crate::answer::Answer;
 use crate::log;
 use crate::oidc::connection::{
-    self as oidc_connection, By, ConnectionBody, FORM as CONNECTION_FORM,
+    self as oidc_connection, By, ConnectionBody, FORM as CONNECTION_FORM, NotConnected,
 };
 use crate::oidc::tool::TakeBody;
 use crate::platform_db::DbError;
@@ -26,6 +26,7 @@ use crate::tool_credentials::{MadeView, MakeError};
 struct MeView<'a> {
     user: &'a crate::user::UserId,
     groups: &'a [String],
+    groups_read: crate::user::GroupsRead,
     platform_administrator: bool,
 }
 
@@ -56,6 +57,7 @@ pub(super) async fn me<H: ApiHost>(State(host): State<Arc<H>>, signed: Signed) -
         &MeView {
             user: &signed.user.id,
             groups: &signed.user.groups,
+            groups_read: signed.user.groups_read,
             platform_administrator: host.is_administrator(&signed.user),
         },
     )
@@ -132,8 +134,15 @@ pub(super) async fn oidc_read<H: ApiHost>(
     _administrator: Administrator,
     State(host): State<Arc<H>>,
 ) -> Result<Answer, ApiError> {
-    match host.api().oidc_connection().await? {
-        Some(stored) => Ok(Answer::json(StatusCode::OK, &stored.view())),
+    let api = host.api();
+    match api.oidc_connection().await? {
+        Some(stored) => {
+            let counts = oidc_connection::groups_counts(&api.signing.database).await?;
+            Ok(Answer::json(
+                StatusCode::OK,
+                &stored.view().with_counts(counts),
+            ))
+        }
         None => Err(ApiError::OidcNotConnected),
     }
 }
@@ -164,11 +173,15 @@ pub(super) async fn oidc_connect<H: ApiHost>(
     let connected = match who {
         Connecting::Setup(digest) => oidc.connect(body, By::Setup(digest.bytes())).await,
         Connecting::Administrator(administrator) => {
-            oidc.connect(body, By::User(administrator.user.id.as_str()))
-                .await
+            oidc.connect(body, By::User(&administrator.user.id)).await
         }
     };
-    connected.map_err(|_: crate::oidc::connection::SetupUsedUp| ApiError::SetupRefused)
+    connected.map_err(|why| match why {
+        NotConnected::SetupUsedUp => ApiError::SetupRefused,
+        NotConnected::NoAdministrator => ApiError::NoAdministrator,
+        NotConnected::AmbiguousEmail(email) => ApiError::AmbiguousEmail(email),
+        NotConnected::TooMany(added) => ApiError::TooManyAdministrators(added),
+    })
 }
 
 impl Api {

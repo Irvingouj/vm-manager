@@ -47,6 +47,40 @@ impl From<&str> for ProviderGroup<'static> {
     }
 }
 
+words! {
+    /// How a person's Groups were read at their last sign-in or renewal
+    /// (blackbox/CONTRACT.md, "The administrators' list, and Group
+    /// information that is missing: Group information that is missing is
+    /// said"), decided where the ID token's Groups claim is read
+    /// (crate::oidc::token) and carried with the Groups: on the User's
+    /// record, a session and a tool credential.
+    GroupsRead {
+        /// The claim is there, an array of strings or one string.
+        Read => "read",
+        /// The token says its Groups are elsewhere (`_claim_names` names
+        /// the claim, or `hasgroups` is `true`), and no claim can be read.
+        Elsewhere => "elsewhere",
+        /// The claim is there in another shape.
+        Unreadable => "unreadable",
+        /// None of these: no claim, or a `null` one.
+        Absent => "absent",
+    }
+}
+
+sql_words!(
+    GroupsRead,
+    "a state of a person's Groups the program does not know"
+);
+
+impl GroupsRead {
+    /// Whether the provider has Groups for the person that were not read:
+    /// what the person and the Platform administrators are told of.
+    #[must_use]
+    pub fn missed(self) -> bool {
+        matches!(self, Self::Elsewhere | Self::Unreadable)
+    }
+}
+
 /// An employee signed in to an Application, with the Groups the identity
 /// provider (for now: the stand-in sign-in) reports for them, in the order
 /// they were first stated.
@@ -59,6 +93,9 @@ pub struct User {
     /// Group's rule does not hold); they are made only by [`User::new`], from
     /// [`ProviderGroup`]s.
     pub groups: Vec<String>,
+    /// How the Groups were read: `read` unless the sign-in says otherwise
+    /// ([`User::read_as`]); the stand-in states them, so they are read.
+    pub groups_read: GroupsRead,
     made_by_new: MadeByNew,
 }
 
@@ -73,8 +110,16 @@ impl User {
         Self {
             id,
             groups: groups.into_iter().map(|g| g.0.into_owned()).collect(),
+            groups_read: GroupsRead::Read,
             made_by_new: MadeByNew,
         }
+    }
+
+    /// The same User, their Groups read as `state` said.
+    #[must_use]
+    pub fn read_as(mut self, state: GroupsRead) -> Self {
+        self.groups_read = state;
+        self
     }
 
     /// The Groups' names as the Authorization decision takes them:

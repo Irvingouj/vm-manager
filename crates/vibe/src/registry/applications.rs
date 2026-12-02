@@ -384,8 +384,11 @@ impl Registry {
                     return Ok(Changed::SameInBoth(match add.swap_remove(at) {
                         Named::User(name) => name.into_string(),
                         Named::Group(name) => name.into_string(),
+                        Named::Pending(address) => address.into_string(),
                         Named::Everyone => "everyone".to_owned(),
-                        Named::OddUser(name) | Named::OddGroup(name) => name,
+                        Named::OddUser(name) | Named::OddGroup(name) | Named::OddPending(name) => {
+                            name
+                        }
                     }));
                 }
                 let removed = removed_from(&transaction, id, list, &remove).await?;

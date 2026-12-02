@@ -245,14 +245,16 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
 ///   made by hand is kept and listed (`ResourceName::from_stored`, called by
 ///   `resources/mod.rs` for every Resource loaded; `Group::from_stored`, by
 ///   `resources/read_back.rs` for every Grant; `registry::Named::OddUser` and
-///   `OddGroup` for a list's entries): `api/wire.rs` 5 (`NamedView.user`,
-///   `NamedView.group`, `AdminGrant.group`, `GrantView.group`,
-///   `GroupGrantView.resource`), `api/applications.rs` 2 (`KeptView.user`
+///   `OddGroup` for a list's entries): `who.rs` 2 (`NamedView.user`,
+///   `NamedView.group`, the one writer of every list's entry, moved there
+///   from `api/wire.rs` with ticket #110), `api/wire.rs` 3
+///   (`AdminGrant.group`, `GrantView.group`, `GroupGrantView.resource`), `api/applications.rs` 2 (`KeptView.user`
 ///   and `.group`, the same entries in the program's log). A typed view would
 ///   make the tool refuse an answer that lists such a row;
 /// - request bodies the route refuses with its own reason after the body's
-///   other refusals (`api/forms.rs` 3: `GrantIn.group`, `EntryIn.user`,
-///   `EntryIn.group` become a type in `into_asked`, with `entry-bounds`); a
+///   other refusals (`api/forms.rs` 1: `GrantIn.group`; `who.rs` 2:
+///   `EntryIn.user`, `EntryIn.group`, moved from `api/forms.rs` with ticket
+///   #110, become a type in `EntryIn::read`, with `entry-bounds`); a
 ///   typed member would make serde refuse it first, as `malformed`;
 /// - filters and forms as typed: `api/queries.rs` 6 (`LogParams`,
 ///   `LogQuery`: an admin's filter on the Operation log, which also holds
@@ -306,9 +308,9 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
 const NAMED_FIELDS_AS_TEXT: &[(&str, usize)] = &[
     ("crates/authz/src/lib.rs", 1),
     ("crates/vibe/src/api/applications.rs", 2),
-    ("crates/vibe/src/api/forms.rs", 3),
+    ("crates/vibe/src/api/forms.rs", 1),
     ("crates/vibe/src/api/queries.rs", 6),
-    ("crates/vibe/src/api/wire.rs", 5),
+    ("crates/vibe/src/api/wire.rs", 3),
     ("crates/vibe/src/app_logs.rs", 1),
     ("crates/vibe/src/dashboard/admin.rs", 5),
     ("crates/vibe/src/dashboard/admin_pages.rs", 4),
@@ -326,6 +328,7 @@ const NAMED_FIELDS_AS_TEXT: &[(&str, usize)] = &[
     ("crates/vibe/src/tool/sharing.rs", 2),
     ("crates/vibe/src/tool/versions.rs", 2),
     ("crates/vibe/src/tool/wire.rs", 3),
+    ("crates/vibe/src/who.rs", 4),
 ];
 
 // ---------------------------------------------------------------------------

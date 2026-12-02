@@ -54,6 +54,7 @@ use super::provider::Tokens;
 use super::sessions::log_database;
 use super::under_way::{MAX_MACHINE, ToolUnderWay};
 use super::{Oidc, SIGN_IN_COOKIE_LIFETIME};
+use crate::administrators::Standing;
 use crate::answer::{Answer, RefusalReason};
 use crate::calendar::Interval;
 use crate::cookies;
@@ -61,7 +62,7 @@ use crate::credentials::secret::{Secret, digest, looks_random, same};
 use crate::log;
 use crate::platform_db::{DbError, FromRow, all, column};
 use crate::tool_credentials::{FromSignIn, MadeView, MakeError, NotSealed};
-use crate::user::{ProviderGroup, User, UserId};
+use crate::user::{GroupsRead, ProviderGroup, User, UserId};
 
 /// The most sign-ins of the tool awaiting an answer for one User.
 pub const MAX_AWAITING: i64 = 5;
@@ -245,6 +246,7 @@ impl FromRow for Confirmed {
             user: UserId::from_owned(column(row, "user_id")?)
                 .map_err(|_| DbError::unexpected("a stored user id"))?,
             groups: column(row, "groups")?,
+            groups_read: column(row, "groups_read")?,
             refresh_token: column(row, "refresh_token")?,
         })
     }
@@ -377,14 +379,9 @@ impl Oidc {
                 // The User's row, made or updated first, is locked to the
                 // end: two sign-ins of one User take turns.
                 let transaction = client.transaction().await?;
-                transaction
-                    .execute(
-                        "INSERT INTO users (id, name, email) VALUES ($1, $2, $3)
-                         ON CONFLICT (id) DO UPDATE
-                             SET name = excluded.name, email = excluded.email, updated_at = now()",
-                        &[&claims.sub.as_str(), &claims.name, &claims.email],
-                    )
-                    .await?;
+                // A pending address of the administrators' list is bound
+                // here, as at a sign-in of the browser.
+                let bound = self.sessions.person_signed_in(&transaction, claims).await?;
                 transaction
                     .execute(
                         "DELETE FROM tool_sign_ins
@@ -395,8 +392,8 @@ impl Oidc {
                 transaction
                     .execute(
                         "INSERT INTO tool_sign_ins (digest, browser, challenge, port, machine,
-                             user_id, name, email, groups, refresh_token)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                             user_id, name, email, groups, refresh_token, groups_read)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
                         &[
                             &row_digest.as_slice(),
                             &browser.as_slice(),
@@ -408,6 +405,7 @@ impl Oidc {
                             &claims.email,
                             &claims.groups,
                             &sealed,
+                            &claims.groups_read,
                         ],
                     )
                     .await?;
@@ -419,12 +417,16 @@ impl Oidc {
                         &[&claims.sub.as_str(), &MAX_AWAITING],
                     )
                     .await?;
-                transaction.commit().await.map_err(DbError::from)
+                transaction.commit().await?;
+                Ok(bound)
             })
             .await;
-        if let Err(error) = stored {
-            log_database(&error);
-            return pages::unavailable(&self.domain, None);
+        match stored {
+            Ok(bound) => self.sessions.bound(bound),
+            Err(error) => {
+                log_database(&error);
+                return pages::unavailable(&self.domain, None);
+            }
         }
         pages::tool_ask(
             &self.domain,
@@ -663,9 +665,9 @@ impl Oidc {
         {
             return not_confirmed();
         }
-        let Some(connected) = self.connected() else {
+        if self.connected().is_none() {
             return not_confirmed();
-        };
+        }
         let challenge: [u8; 32] = Sha256::digest(verifier.as_str().as_bytes()).into();
         let found = match self.confirmed_of(&challenge).await {
             Ok(found) => found,
@@ -690,7 +692,8 @@ impl Oidc {
         }) else {
             return not_confirmed();
         };
-        let user = User::new(taken.user, ProviderGroup::all(taken.groups));
+        let user =
+            User::new(taken.user, ProviderGroup::all(taken.groups)).read_as(taken.groups_read);
         let refresh = taken
             .refresh_token
             .as_deref()
@@ -730,7 +733,8 @@ impl Oidc {
                 );
             }
         };
-        let administrator = user.is_in(&ProviderGroup::borrowed(&connected.administrators));
+        // No stand-in with OIDC: the list alone decides.
+        let administrator = self.administrators.standing(&user, None) == Standing::Administrator;
         Answer::json(
             StatusCode::CREATED,
             &MadeView {
@@ -753,7 +757,7 @@ impl Oidc {
                 client
                     .query(
                         "SELECT id, digest, port IS NOT NULL AS with_port, grant_digest, user_id, groups,
-                                refresh_token
+                                groups_read, refresh_token
                          FROM tool_sign_ins
                          WHERE challenge = $1 AND confirmed
                            AND made_at > now() - $2::interval
@@ -776,6 +780,7 @@ struct Confirmed {
     grant: Option<[u8; 32]>,
     user: UserId,
     groups: Vec<String>,
+    groups_read: GroupsRead,
     refresh_token: Option<Vec<u8>>,
 }
 

@@ -12,24 +12,22 @@
 //! must be refused, not decided by the last.
 
 use std::collections::BTreeMap;
-use std::fmt;
 
-use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use super::error::ApiError;
 use super::extract::{ApiJson, Sends};
+pub(crate) use crate::bounded::{AtMost, TOO_MANY, UniqueMap};
 use crate::open::ObjectOnly;
 use crate::own_db::Migration;
 use crate::platform_db::IDENTIFIER_BYTES;
 use crate::registry::{
-    ApplicationName, Asked, Change, DeclaredAccess, List, NameProblem, Named, NewVersion, Resource,
+    ApplicationName, Asked, Change, DeclaredAccess, List, NameProblem, NewVersion, Resource,
 };
-use crate::resource_name::Group;
 use crate::resources::{self, Connection, DatabaseHost, Login, ResourceKind};
 use crate::structure;
-use crate::user::UserId;
 use crate::version_number::{GoBack, VersionNumber};
+pub(crate) use crate::who::{EntryIn, EntryProblem, Takes, given};
 use authz::AccessLevel;
 
 /// Why a body that is the JSON asked for holds what the path cannot take:
@@ -62,127 +60,14 @@ pub(crate) enum FormProblem {
     TooManyEntries,
     #[error("{key} is not 1 to {MAX_ENTRY_BYTES} bytes without control characters")]
     EntryBounds { key: &'static str },
+    #[error("{}", EntryProblem::NotAnAddress)]
+    NotAnAddress,
     #[error("migrations[{index}].name is not 1 to 200 letters, digits, _ and -")]
     MigrationName { index: usize },
     #[error("migrations[{index}].sql holds a NUL character")]
     MigrationNul { index: usize },
     #[error("migrations[{index}].name is given twice")]
     MigrationTwice { index: usize },
-}
-
-/// What a collection of a body is read as: the one visitor of this file
-/// ([`Reads`]) calls the method of the shape the body has. What a type does
-/// not read is refused as a value of the wrong type.
-trait Collects<'de>: Sized {
-    /// What is said of the shape asked for.
-    const EXPECTING: &'static str;
-
-    fn from_map<A: MapAccess<'de>>(_: A) -> Result<Self, A::Error> {
-        Err(de::Error::invalid_type(
-            de::Unexpected::Other("an object"),
-            &Self::EXPECTING,
-        ))
-    }
-
-    fn from_seq<A: SeqAccess<'de>>(_: A) -> Result<Self, A::Error> {
-        Err(de::Error::invalid_type(
-            de::Unexpected::Other("an array"),
-            &Self::EXPECTING,
-        ))
-    }
-}
-
-/// The visitor of every [`Collects`].
-struct Reads<C>(std::marker::PhantomData<C>);
-
-impl<'de, C: Collects<'de>> Visitor<'de> for Reads<C> {
-    type Value = C;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(C::EXPECTING)
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<C, A::Error> {
-        C::from_map(map)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<C, A::Error> {
-        C::from_seq(seq)
-    }
-}
-
-/// A JSON object as a map of one kind of value, each key once, **at most `N`
-/// keys**: a key twice is refused as a member of a struct given twice is, and
-/// the key past `N` is refused as it is met (before its value is read), with
-/// the words of [`TOO_MANY`].
-#[derive(Debug)]
-pub(crate) struct UniqueMap<const N: usize, V>(pub(crate) BTreeMap<String, V>);
-
-impl<'de, const N: usize, V: Deserialize<'de>> Collects<'de> for UniqueMap<N, V> {
-    const EXPECTING: &'static str = "a JSON object";
-
-    fn from_map<A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
-        let mut entries = BTreeMap::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if entries.len() == N {
-                return Err(de::Error::custom(format_args!("{TOO_MANY}{N}")));
-            }
-            if entries.contains_key(&key) {
-                return Err(de::Error::custom(format_args!("duplicate field `{key}`")));
-            }
-            entries.insert(key, map.next_value::<V>()?);
-        }
-        Ok(Self(entries))
-    }
-}
-
-impl<'de, const N: usize, V: Deserialize<'de>> Deserialize<'de> for UniqueMap<N, V> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(Reads(std::marker::PhantomData))
-    }
-}
-
-/// A JSON array of at most `N` elements, **bounded while it is read**: the
-/// element past `N` is refused as it is met, so a body of millions of
-/// elements never becomes a `Vec` of them. The refusal's words are
-/// [`TOO_MANY`], which [`BodyProblem`] reads back.
-#[derive(Debug)]
-pub(crate) struct AtMost<const N: usize, T>(pub(crate) Vec<T>);
-
-/// What a list past its bound says (`serde` carries it as a custom error).
-pub(crate) const TOO_MANY: &str = "too many elements: at most ";
-
-impl<'de, const N: usize, T: Deserialize<'de>> Collects<'de> for AtMost<N, T> {
-    const EXPECTING: &'static str = "an array";
-
-    fn from_seq<A: SeqAccess<'de>>(mut seq: A) -> Result<Self, A::Error> {
-        // Grown as it is read: nothing is reserved on what the body says it
-        // holds.
-        let mut items = Vec::new();
-        while let Some(item) = seq.next_element::<T>()? {
-            if items.len() == N {
-                return Err(de::Error::custom(format_args!("{TOO_MANY}{N}")));
-            }
-            items.push(item);
-        }
-        Ok(Self(items))
-    }
-}
-
-impl<'de, const N: usize, T: Deserialize<'de>> Deserialize<'de> for AtMost<N, T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_seq(Reads(std::marker::PhantomData))
-    }
-}
-
-/// A member that, when it is there, is a `T`: `null` is not (a member that
-/// may be `null` is an `Option` without this).
-fn given<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
 }
 
 /// A member that, when it is there, is a `T` or `null`: `null` is
@@ -714,22 +599,7 @@ pub(crate) fn list_form(list: List) -> &'static str {
 const MAX_ENTRIES_A_CHANGE: usize = 100;
 
 /// The longest a user id, a Group or an email may be, in bytes.
-pub(crate) const MAX_ENTRY_BYTES: usize = 256;
-
-/// One entry of a change: exactly one of `user`, `group`, `everyone` (for
-/// whom it is shared with only, and only `true`) and `email`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EntryIn {
-    #[serde(default, deserialize_with = "given")]
-    user: Option<String>,
-    #[serde(default, deserialize_with = "given")]
-    group: Option<String>,
-    #[serde(default, deserialize_with = "given")]
-    email: Option<String>,
-    #[serde(default, deserialize_with = "given")]
-    everyone: Option<bool>,
-}
+pub(crate) use crate::who::MAX_ENTRY_BYTES;
 
 /// The list a body changes is the Contributors.
 pub(super) struct OfContributors;
@@ -737,6 +607,10 @@ pub(super) struct OfContributors;
 /// The list a body changes is whom the Application is shared with
 /// (`everyone` may be an entry).
 pub(super) struct OfSharing;
+
+/// The list a body changes is the administrators' (an address may be
+/// kept pending).
+pub(super) struct OfAdministrators;
 
 /// The body of a change of a list, of the list `W` names.
 #[derive(Deserialize)]
@@ -758,45 +632,30 @@ impl Sends for ChangeIn<OfSharing> {
     const FORM: &'static str = SHARING_FORM;
 }
 
-impl EntryIn {
-    fn into_asked(self, list: List) -> Result<Asked, FormProblem> {
-        let text = |key: &'static str, value: Option<String>| match value {
-            Some(text) if !resources::fits_text(&text, MAX_ENTRY_BYTES) => {
-                Err(FormProblem::EntryBounds { key })
-            }
-            other => Ok(other),
-        };
-        let user = text("user", self.user)?;
-        let group = text("group", self.group)?;
-        let email = text("email", self.email)?;
-        let everyone = match self.everyone {
-            None => false,
-            Some(true) => true,
-            Some(false) => return Err(FormProblem::Fixed("everyone is not true")),
-        };
-        if everyone && list == List::Contributors {
-            return Err(FormProblem::Fixed(
-                "everyone cannot be a Contributor: name a person or a Group",
-            ));
+/// `POST /v1/administrators`
+/// The administrators' list takes the entries the Contributors take: one
+/// shape, written once.
+pub(super) const ADMINISTRATORS_FORM: &str = CONTRIBUTORS_FORM;
+
+impl Sends for ChangeIn<OfAdministrators> {
+    const FORM: &'static str = ADMINISTRATORS_FORM;
+}
+
+impl From<EntryProblem> for FormProblem {
+    fn from(problem: EntryProblem) -> Self {
+        match problem {
+            EntryProblem::Fixed(text) => Self::Fixed(text),
+            EntryProblem::Bounds { member } => Self::EntryBounds { key: member },
+            EntryProblem::NotAnAddress => Self::NotAnAddress,
         }
-        match (user, group, email, everyone) {
-            // Both texts passed `fits_text` above, which is the rule of both
-            // types: the refusal is the one that check makes.
-            (Some(id), None, None, false) => UserId::from_owned(id)
-                .map(|id| Asked::Entry(Named::User(id)))
-                .map_err(|_| FormProblem::EntryBounds { key: "user" }),
-            (None, Some(group), None, false) => Group::from_owned(group)
-                .map(|group| Asked::Entry(Named::Group(group)))
-                .map_err(|_| FormProblem::EntryBounds { key: "group" }),
-            (None, None, Some(email), false) => Ok(Asked::Email(email)),
-            (None, None, None, true) => Ok(Asked::Entry(Named::Everyone)),
-            (None, None, None, false) => Err(FormProblem::Fixed(
-                "an entry names nothing: give user, group, email or everyone",
-            )),
-            _ => Err(FormProblem::Fixed(
-                "an entry names more than one thing: give one of user, group, email, everyone",
-            )),
-        }
+    }
+}
+
+/// What a list of an Application takes.
+fn takes(list: List) -> Takes {
+    match list {
+        List::Contributors => Takes::People,
+        List::SharedWith => Takes::PeopleAndEveryone,
     }
 }
 
@@ -805,6 +664,14 @@ impl<W> ChangeIn<W> {
     /// [`MAX_ENTRIES_A_CHANGE`] entries in all, none in both (an email
     /// compared letter case ignored).
     pub(super) fn into_change(self, list: List) -> Result<Change, FormProblem> {
+        let crate::administrators::Change { add, remove } = self.entries(takes(list))?;
+        Ok(Change { list, add, remove })
+    }
+
+    /// What is added and what removed, each entry read as a list that
+    /// takes `takes` reads it, with the rules of a change (the change of a
+    /// list as the administrators' list holds it, the one pair of sides).
+    fn entries(self, takes: Takes) -> Result<crate::administrators::Change, FormProblem> {
         let given_any = self.add.is_some() || self.remove.is_some();
         let mut lists: [Vec<Asked>; 2] = [Vec::new(), Vec::new()];
         for ((key, entries), into) in [("add", self.add), ("remove", self.remove)]
@@ -816,10 +683,10 @@ impl<W> ChangeIn<W> {
                 return Err(FormProblem::TooManyEntries);
             }
             for (index, ObjectOnly(entry)) in entries.into_iter().enumerate() {
-                into.push(entry.into_asked(list).map_err(|inner| FormProblem::Entry {
+                into.push(entry.read(takes).map_err(|inner| FormProblem::Entry {
                     list: key,
                     index,
-                    inner: Box::new(inner),
+                    inner: Box::new(inner.into()),
                 })?);
             }
         }
@@ -834,16 +701,22 @@ impl<W> ChangeIn<W> {
         if count > MAX_ENTRIES_A_CHANGE {
             return Err(FormProblem::TooManyEntries);
         }
-        let same = |a: &Asked, b: &Asked| match (a, b) {
-            (Asked::Email(a), Asked::Email(b)) => a.to_lowercase() == b.to_lowercase(),
-            _ => a == b,
-        };
-        if add.iter().any(|a| remove.iter().any(|r| same(a, r))) {
+        if add.iter().any(|a| remove.iter().any(|r| a.same(r))) {
             return Err(FormProblem::Fixed(
                 "the same entry is both in add and in remove",
             ));
         }
-        Ok(Change { list, add, remove })
+        Ok(crate::administrators::Change { add, remove })
+    }
+}
+
+impl ChangeIn<OfAdministrators> {
+    /// The change of the administrators' list, with the rules of a change
+    /// of the Contributors (an address must be one: it may be kept).
+    pub(super) fn into_administrators_change(
+        self,
+    ) -> Result<crate::administrators::Change, FormProblem> {
+        self.entries(Takes::Administrators)
     }
 }
 

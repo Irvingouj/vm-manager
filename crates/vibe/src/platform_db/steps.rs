@@ -600,6 +600,72 @@ pub const STEPS: &[Step] = &[
                (SELECT max(g.revision) FROM grants g WHERE g.resource_id = r.id), 0);
     ",
     },
+    Step {
+        number: 20,
+        name: "the administrators' list, and the state of a person's Groups",
+        sql: "
+        -- Who is a Platform administrator (crate::administrators; blackbox/
+        -- CONTRACT.md, \"The administrators' list, and Group information
+        -- that is missing\"; ADR 0025): people by id (`user`), Groups
+        -- (`group`), and addresses of people who have not signed in yet
+        -- (`email`, pending; bound to the person at the sign-in that brings
+        -- it, crate::who). `id` is the order entries were added in. At most
+        -- 100 entries: the writer counts them under the generation row's
+        -- lock, in the transaction that adds.
+        CREATE TABLE administrators (
+            id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            kind text NOT NULL CHECK (kind IN ('user', 'group', 'email')),
+            name text NOT NULL,
+            added_by text NOT NULL,
+            added_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE (kind, name)
+        );
+        -- An address is one entry whatever its letter case.
+        CREATE UNIQUE INDEX administrators_pending
+            ON administrators (lower(name)) WHERE kind = 'email';
+        -- One row: one more at every change of the list, under the row's
+        -- lock, in the change's transaction; the program reads it every
+        -- second and the list again when it moved.
+        CREATE TABLE administrators_generation (
+            id integer PRIMARY KEY CHECK (id = 1),
+            generation bigint NOT NULL
+        );
+        INSERT INTO administrators_generation (id, generation) VALUES (1, 0);
+        -- The Group of an installation connected before the list is its
+        -- first entry, added when it was connected; the column that held it
+        -- goes: the list is the one source of who is an administrator.
+        INSERT INTO administrators (kind, name, added_by, added_at)
+            SELECT 'group', administrators_group, 'upgrade', connected_at
+              FROM oidc_connection;
+        ALTER TABLE oidc_connection DROP COLUMN administrators_group;
+        -- Whether a person's Groups were read at their last sign-in or
+        -- renewal (crate::user::GroupsRead): `read`, `elsewhere`,
+        -- `unreadable`, `absent`. Null for a person who has not signed in
+        -- since this step. Each session, tool credential and tool sign-in
+        -- carries the state its Groups were read in, as it carries them.
+        ALTER TABLE users ADD COLUMN groups_read text
+            CHECK (groups_read IN ('read', 'elsewhere', 'unreadable', 'absent'));
+        ALTER TABLE sessions ADD COLUMN groups_read text NOT NULL DEFAULT 'read'
+            CHECK (groups_read IN ('read', 'elsewhere', 'unreadable', 'absent'));
+        ALTER TABLE tool_sign_ins ADD COLUMN groups_read text NOT NULL DEFAULT 'read'
+            CHECK (groups_read IN ('read', 'elsewhere', 'unreadable', 'absent'));
+        ALTER TABLE tool_credentials ADD COLUMN groups_read text NOT NULL DEFAULT 'read'
+            CHECK (groups_read IN ('read', 'elsewhere', 'unreadable', 'absent'));
+        -- The rows made before this step were read as before it: `read`.
+        -- From here on every writer states it: a writer that forgets the
+        -- column fails rather than say `read` of Groups nobody read.
+        ALTER TABLE sessions ALTER COLUMN groups_read DROP DEFAULT;
+        ALTER TABLE tool_sign_ins ALTER COLUMN groups_read DROP DEFAULT;
+        ALTER TABLE tool_credentials ALTER COLUMN groups_read DROP DEFAULT;
+        -- What the provider said of the person's address at their last
+        -- sign-in or renewal (crate::who::Verified): `checked`,
+        -- `not-checked`, `unsaid`. Null for a person who has not signed in
+        -- since this step. Someone whose address was `not-checked` is known
+        -- by no address (crate::who::person_of).
+        ALTER TABLE users ADD COLUMN email_verified text
+            CHECK (email_verified IN ('checked', 'not-checked', 'unsaid'));
+    ",
+    },
 ];
 
 /// The advisory lock every step's transaction takes first: "vm steps".

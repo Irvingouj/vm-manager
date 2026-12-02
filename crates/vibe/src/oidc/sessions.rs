@@ -72,15 +72,19 @@ use tokio_postgres::Row;
 
 use super::connection::Live;
 use super::provider::Problem;
+use super::settings::DEFAULT_GROUPS_CLAIM;
 use super::token::Claims;
+use crate::administrators::Administrators;
 use crate::calendar::{Interval, Timestamp, whole_seconds};
 use crate::credentials::seal::Sealer;
 use crate::credentials::secret::Secret;
 use crate::log;
+use crate::platform_db::Prepared;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
 use crate::registry::ApplicationName;
 use crate::tool_credentials::end_by_digest;
-use crate::user::{ProviderGroup, User, UserId};
+use crate::user::{GroupsRead, ProviderGroup, User, UserId};
+use crate::who::{Bound, SignedInPerson, When, bind_at_sign_in};
 
 /// The most sessions a User holds.
 pub const MAX_SESSIONS: i64 = 20;
@@ -156,6 +160,9 @@ pub enum Subject {
 struct Renewal {
     database: Arc<PlatformDatabase>,
     live: Arc<Live>,
+    /// The administrators' list, which a sign-in or a renewal may bind a
+    /// pending address of.
+    administrators: Arc<Administrators>,
     sealer: Sealer,
     renewal: Duration,
     /// The renewals under way, by what is renewed: where each one's
@@ -186,7 +193,8 @@ pub struct Sessions {
     tasks: Mutex<JoinSet<()>>,
 }
 
-/// A session by the columns `id`, `user_id`, `groups` and `due`.
+/// A session by the columns `id`, `user_id`, `groups`, `groups_read` and
+/// `due`.
 impl FromRow for Found {
     type Error = DbError;
 
@@ -197,7 +205,8 @@ impl FromRow for Found {
                 UserId::from_owned(column(row, "user_id")?)
                     .map_err(|_| DbError::unexpected("a stored user id"))?,
                 ProviderGroup::all(column(row, "groups")?),
-            ),
+            )
+            .read_as(column(row, "groups_read")?),
             due: column(row, "due")?,
         })
     }
@@ -219,7 +228,7 @@ impl FromRow for TakenCode {
 }
 
 /// What a renewal reads of a session or a tool credential: `user_id`,
-/// `groups`, `due`, `refresh_token` and `digest`.
+/// `groups`, `groups_read`, `due`, `refresh_token` and `digest`.
 impl FromRow for RenewalState {
     type Error = DbError;
 
@@ -230,7 +239,8 @@ impl FromRow for RenewalState {
                 UserId::from_owned(column(row, "user_id")?)
                     .map_err(|_| DbError::unexpected("a stored user id"))?,
                 ProviderGroup::all(column(row, "groups")?),
-            ),
+            )
+            .read_as(column(row, "groups_read")?),
             due: column(row, "due")?,
             refresh_token: column(row, "refresh_token")?,
             digest: <[u8; 32]>::try_from(digest.as_slice())
@@ -246,6 +256,7 @@ pub struct UserRecord {
     email: Option<String>,
     first_sign_in: Timestamp,
     groups: Vec<String>,
+    groups_read: GroupsRead,
     id: String,
     name: Option<String>,
     session_renewed: Timestamp,
@@ -261,6 +272,7 @@ impl FromRow for UserRecord {
             name: column(row, "name")?,
             email: column(row, "email")?,
             groups: column(row, "groups")?,
+            groups_read: column(row, "groups_read")?,
             first_sign_in: column(row, "first_sign_in")?,
             session_started: column(row, "session_started")?,
             session_renewed: column(row, "session_renewed")?,
@@ -272,6 +284,7 @@ impl Sessions {
     pub fn new(
         database: Arc<PlatformDatabase>,
         live: Arc<Live>,
+        administrators: Arc<Administrators>,
         sealer: Sealer,
         renewal: Duration,
         lifetime: Duration,
@@ -280,6 +293,7 @@ impl Sessions {
             renewal: Arc::new(Renewal {
                 database: Arc::clone(&database),
                 live,
+                administrators,
                 sealer,
                 renewal: whole_seconds(renewal),
                 under_way: Mutex::new(HashMap::new()),
@@ -322,32 +336,32 @@ impl Sessions {
             None => None,
         };
         let lifetime = Interval(self.lifetime);
-        self.database
+        let claim = self.renewal.claim_name();
+        let (id, bound) = self
+            .database
             .pool()
             .run(async |client: &mut Client| {
                 // The User's row, made or updated first, is locked to the
-                // end: two sign-ins of one User take turns.
+                // end: two sign-ins of one User take turns. A pending
+                // address of the administrators' list is bound in the same
+                // transaction, so the session is an administrator's from
+                // its first request.
                 let transaction = client.transaction().await?;
-                transaction
-                    .execute(
-                        "INSERT INTO users (id, name, email) VALUES ($1, $2, $3)
-                         ON CONFLICT (id) DO UPDATE
-                             SET name = excluded.name, email = excluded.email, updated_at = now()",
-                        &[&claims.sub.as_str(), &claims.name, &claims.email],
-                    )
-                    .await?;
+                let bound = person_signed_in(&transaction, claims, When::SignIn, &claim).await?;
                 transaction
                     .execute("DELETE FROM sessions WHERE ends_at <= now()", &[])
                     .await?;
                 let row = transaction
                     .query_one(
-                        "INSERT INTO sessions (digest, user_id, groups, refresh_token, ends_at)
-                         VALUES ($1, $2, $3, $4, now() + $5::interval)
+                        "INSERT INTO sessions (digest, user_id, groups, groups_read, refresh_token,
+                                               ends_at)
+                         VALUES ($1, $2, $3, $4, $5, now() + $6::interval)
                          RETURNING id",
                         &[
                             &digest.as_slice(),
                             &claims.sub.as_str(),
                             &claims.groups,
+                            &claims.groups_read,
                             &sealed,
                             &lifetime,
                         ],
@@ -362,10 +376,34 @@ impl Sessions {
                     )
                     .await?;
                 transaction.commit().await?;
-                row.try_get("id")
-                    .map_err(|_| DbError::unexpected("a session's id"))
+                let id: i64 = row
+                    .try_get("id")
+                    .map_err(|_| DbError::unexpected("a session's id"))?;
+                Ok((id, bound))
             })
-            .await
+            .await?;
+        if let Some(bound) = bound {
+            self.renewal.administrators.bound(bound);
+        }
+        Ok(id)
+    }
+
+    /// The person's record written at a sign-in in `client`'s transaction,
+    /// for a sign-in of the tool (crate::oidc::tool), as [`Self::begin`]
+    /// writes it.
+    pub(super) async fn person_signed_in<C: Prepared>(
+        &self,
+        client: &C,
+        claims: &Claims,
+    ) -> Result<Option<Bound>, DbError> {
+        person_signed_in(client, claims, When::SignIn, &self.renewal.claim_name()).await
+    }
+
+    /// A binding committed: put in the administrators' memory.
+    pub(super) fn bound(&self, bound: Option<Bound>) {
+        if let Some(bound) = bound {
+            self.renewal.administrators.bound(bound);
+        }
     }
 
     /// The platform session of a cookie, if it has not ended.
@@ -377,7 +415,7 @@ impl Sessions {
             .run(async |client: &mut Client| {
                 client
                     .query_opt(
-                        "SELECT id, user_id, groups,
+                        "SELECT id, user_id, groups, groups_read,
                                 renewed_at + $2::interval <= now() AS due
                          FROM sessions WHERE digest = $1 AND ends_at > now()",
                         &[&digest.as_slice(), &renewal],
@@ -403,7 +441,7 @@ impl Sessions {
             .run(async |client: &mut Client| {
                 client
                     .query_opt(
-                        "SELECT s.id, s.user_id, s.groups,
+                        "SELECT s.id, s.user_id, s.groups, s.groups_read,
                                 s.renewed_at + $3::interval <= now() AS due
                          FROM application_sessions a JOIN sessions s ON s.id = a.session_id
                          WHERE a.digest = $1 AND a.application = $2 AND s.ends_at > now()",
@@ -609,7 +647,7 @@ impl Sessions {
             .run(async |client: &mut Client| {
                 client
                     .query_opt(
-                        "SELECT u.id, u.name, u.email, s.groups, u.first_sign_in AS first_sign_in, s.started_at AS session_started, s.renewed_at AS session_renewed FROM sessions s JOIN users u ON u.id = s.user_id
+                        "SELECT u.id, u.name, u.email, s.groups, s.groups_read, u.first_sign_in AS first_sign_in, s.started_at AS session_started, s.renewed_at AS session_renewed FROM sessions s JOIN users u ON u.id = s.user_id
                               WHERE s.id = $1 AND s.ends_at > now()",
                         &[&session],
                     )
@@ -668,11 +706,17 @@ impl Renewal {
             None => None,
         };
         match self.renewed(session, &tokens.claims, sealed).await {
-            Ok(true) => Outcome::User(User::new(
-                tokens.claims.sub,
-                ProviderGroup::all(tokens.claims.groups),
-            )),
-            Ok(false) => Outcome::None,
+            Ok((true, bound)) => {
+                if let Some(bound) = bound {
+                    self.administrators.bound(bound);
+                }
+                let state = tokens.claims.groups_read;
+                Outcome::User(
+                    User::new(tokens.claims.sub, ProviderGroup::all(tokens.claims.groups))
+                        .read_as(state),
+                )
+            }
+            Ok((false, _)) => Outcome::None,
             Err(error) => {
                 log_database(&error);
                 Outcome::Unavailable
@@ -711,7 +755,7 @@ impl Renewal {
             .run(async |client: &mut Client| match subject {
                 Subject::Session(session) => client
                     .query_opt(
-                        "SELECT user_id, groups,
+                        "SELECT user_id, groups, groups_read,
                                     renewed_at + $2::interval <= now() AS due,
                                     refresh_token, digest
                              FROM sessions WHERE id = $1 AND ends_at > now()",
@@ -721,7 +765,7 @@ impl Renewal {
                     .map_err(DbError::from),
                 Subject::Tool(digest) => client
                     .query_opt(
-                        "SELECT user_id, groups,
+                        "SELECT user_id, groups, groups_read,
                                     renewed_at + $2::interval <= now() AS due,
                                     refresh_token, digest
                              FROM tool_credentials
@@ -743,7 +787,8 @@ impl Renewal {
         subject: Subject,
         claims: &Claims,
         refresh_token: Option<Vec<u8>>,
-    ) -> Result<bool, DbError> {
+    ) -> Result<(bool, Option<Bound>), DbError> {
+        let claim = self.claim_name();
         self.database
             .pool()
             .run(async |client: &mut Client| {
@@ -753,10 +798,15 @@ impl Renewal {
                         transaction
                             .execute(
                                 "UPDATE sessions
-                             SET groups = $2, renewed_at = now(),
+                             SET groups = $2, groups_read = $4, renewed_at = now(),
                                  refresh_token = coalesce($3, refresh_token)
                              WHERE id = $1 AND ends_at > now()",
-                                &[&session, &claims.groups, &refresh_token],
+                                &[
+                                    &session,
+                                    &claims.groups,
+                                    &refresh_token,
+                                    &claims.groups_read,
+                                ],
                             )
                             .await?
                     }
@@ -764,25 +814,120 @@ impl Renewal {
                         transaction
                             .execute(
                                 "UPDATE tool_credentials
-                             SET groups = $2, renewed_at = now(),
+                             SET groups = $2, groups_read = $4, renewed_at = now(),
                                  refresh_token = coalesce($3, refresh_token)
                              WHERE digest = $1 AND expires_at > now()",
-                                &[&digest.as_slice(), &claims.groups, &refresh_token],
+                                &[
+                                    &digest.as_slice(),
+                                    &claims.groups,
+                                    &refresh_token,
+                                    &claims.groups_read,
+                                ],
                             )
                             .await?
                     }
                 };
-                transaction
-                    .execute(
-                        "UPDATE users SET name = $2, email = $3, updated_at = now() WHERE id = $1",
-                        &[&claims.sub.as_str(), &claims.name, &claims.email],
-                    )
-                    .await?;
+                let bound = if updated == 1 {
+                    person_signed_in(&transaction, claims, When::Renewal, &claim).await?
+                } else {
+                    None
+                };
                 transaction.commit().await?;
-                Ok(updated == 1)
+                Ok((updated == 1, bound))
             })
             .await
     }
+
+    /// The name of the Groups claim of the connection in use, for the
+    /// `groups-not-read` record.
+    fn claim_name(&self) -> String {
+        // Copied once a sign-in or renewal, a short name.
+        self.live.get().map_or_else(
+            || DEFAULT_GROUPS_CLAIM.to_owned(),
+            |connected| connected.settings.groups_claim.clone(),
+        )
+    }
+}
+
+/// The person's record at a sign-in or a renewal, in `client`'s
+/// transaction: made or brought up to date (name, address, the state of
+/// their Groups), `groups-not-read` written when the Groups were not read
+/// (at a renewal only when the state changed), and a pending address of
+/// the administrators' list bound to them (crate::who). What the binding
+/// made, for the list's memory once the transaction is committed.
+async fn person_signed_in<C: Prepared>(
+    client: &C,
+    claims: &Claims,
+    when: When,
+    claim: &str,
+) -> Result<Option<Bound>, DbError> {
+    let state = claims.groups_read;
+    let changed = match when {
+        When::SignIn => {
+            client
+                .execute(
+                    "INSERT INTO users (id, name, email, groups_read, email_verified)
+                     VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (id) DO UPDATE
+                         SET name = excluded.name, email = excluded.email,
+                             groups_read = excluded.groups_read,
+                             email_verified = excluded.email_verified, updated_at = now()",
+                    &[
+                        &claims.sub.as_str(),
+                        &claims.name,
+                        &claims.email,
+                        &state,
+                        &claims.verified,
+                    ],
+                )
+                .await?;
+            true
+        }
+        When::Renewal => {
+            let before = client
+                .query_opt(
+                    "SELECT groups_read FROM users WHERE id = $1 FOR UPDATE",
+                    &[&claims.sub.as_str()],
+                )
+                .await?;
+            let before: Option<GroupsRead> = match &before {
+                Some(row) => column(row, "groups_read")?,
+                None => None,
+            };
+            client
+                .execute(
+                    "UPDATE users SET name = $2, email = $3, groups_read = $4,
+                         email_verified = $5, updated_at = now()
+                     WHERE id = $1",
+                    &[
+                        &claims.sub.as_str(),
+                        &claims.name,
+                        &claims.email,
+                        &state,
+                        &claims.verified,
+                    ],
+                )
+                .await?;
+            before != Some(state)
+        }
+    };
+    if changed && state != GroupsRead::Read {
+        log::report(&GroupsNotRead {
+            user: claims.sub.as_str(),
+            state,
+            claim,
+        });
+    }
+    bind_at_sign_in(
+        client,
+        &SignedInPerson {
+            user: &claims.sub,
+            email: claims.email.as_deref(),
+            verified: claims.verified,
+        },
+        when,
+    )
+    .await
 }
 
 /// Ends a session, and every Application session made from it.
@@ -822,6 +967,17 @@ log::record_type! {
 log::record_type! {
     /// A tool credential was ended at its renewal.
     ToolCredentialEnded = "tool-credential-ended", Info { reason: &'static str }
+}
+
+log::record_type! {
+    /// A sign-in or a renewal read no Groups of the person, and why: at
+    /// each sign-in whose state is not `read`, at a renewal only when the
+    /// state changed.
+    GroupsNotRead<'a> = "groups-not-read", Warn {
+        user: &'a str,
+        state: GroupsRead,
+        claim: &'a str,
+    }
 }
 
 log::record_type! {

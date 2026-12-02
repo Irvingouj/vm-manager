@@ -272,6 +272,9 @@ pub(crate) enum Unavailable {
     GrantsUnknown(ResourceName),
     /// The Resource's logins changed while they were being checked.
     LoginsMovedWhileChecked,
+    /// The administrators' list is not known now (a change of it whose
+    /// answer was lost): who is a Platform administrator is not decided.
+    AdministratorsUnknown,
 }
 
 /// What is wrong with the Resource's kind for the path.
@@ -425,6 +428,17 @@ pub(crate) enum ApiError {
     /// `409`: the list would pass its bound.
     #[error("too many entries")]
     TooManyEntries { list: List, added: Vec<Entry> },
+    /// `409`: the change would leave the administrators' list empty: the
+    /// entries it would have removed.
+    #[error("the last administrator")]
+    LastAdministrator(Vec<Entry>),
+    /// `409`: the administrators' list would hold more than 100: the
+    /// entries the change would have added.
+    #[error("too many administrators")]
+    TooManyAdministrators(Vec<Entry>),
+    /// `409`: a connection that would leave the administrators' list empty.
+    #[error("no administrator")]
+    NoAdministrator,
     /// `409`: the serving Version is not the one the request saw.
     #[error("the serving Version changed")]
     ServingChanged {
@@ -564,6 +578,9 @@ impl ApiError {
             | Self::AmbiguousEmail(_)
             | Self::LastContributor(_)
             | Self::TooManyEntries { .. }
+            | Self::LastAdministrator(_)
+            | Self::TooManyAdministrators(_)
+            | Self::NoAdministrator
             | Self::ServingChanged { .. }
             | Self::NoPreviousVersion { .. }
             | Self::TooMany(_)
@@ -632,7 +649,11 @@ impl ApiError {
             Self::UnknownEmail(_) => RefusalReason::UnknownEmail,
             Self::AmbiguousEmail(_) => RefusalReason::AmbiguousEmail,
             Self::LastContributor(_) => RefusalReason::LastContributor,
-            Self::TooManyEntries { .. } | Self::TooMany(_) => RefusalReason::TooMany,
+            Self::TooManyEntries { .. } | Self::TooMany(_) | Self::TooManyAdministrators(_) => {
+                RefusalReason::TooMany
+            }
+            Self::LastAdministrator(_) => RefusalReason::LastAdministrator,
+            Self::NoAdministrator => RefusalReason::NoAdministrator,
             Self::ServingChanged { .. } => RefusalReason::ServingChanged,
             Self::NoPreviousVersion { .. } => RefusalReason::NoPreviousVersion,
             Self::ChecksBusy => RefusalReason::Busy,
@@ -654,7 +675,7 @@ impl ApiError {
     }
 
     /// The sentence for a person: what the answer's `message` carries.
-    fn message(&self) -> String {
+    pub(crate) fn message(&self) -> String {
         match self {
             Self::NotSignedIn => {
                 "not signed in: sign in with `vibe sign-in`, then ask again".to_owned()
@@ -677,7 +698,7 @@ impl ApiError {
             ),
             Self::NoToolCredential => "this request was not signed in with a tool credential, so there is none to end: send it with the credential in `Authorization: Bearer`".to_owned(),
             Self::OidcNotConnected => "OIDC is not connected: a Platform administrator connects it with `vibe admin connect-oidc`".to_owned(),
-            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/resources/<name>/location, /v1/outbound-hosts, /v1/outbound-hosts/<entry> and /v1/operation-log".to_owned(),
+            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/resources/<name>/location, /v1/outbound-hosts, /v1/outbound-hosts/<entry>, /v1/operation-log and /v1/administrators".to_owned(),
             Self::NoVersion => "no such Version: list the Application's Versions at /v1/applications/<name>/versions".to_owned(),
             Self::StandInSignIn => "this installation was started with --stand-in-sign-in, which cannot be on together with OIDC: start it without the stand-in to connect OIDC".to_owned(),
             Self::NoSecretKey(Sealing::Oidc) => "this installation was started without an installation's key (VIBE_SECRET_KEY), so it can keep no client secret: start it with one, then connect OIDC".to_owned(),
@@ -741,6 +762,16 @@ impl ApiError {
                     described(added)
                 )
             }
+            Self::LastAdministrator(removed) => format!(
+                "removing {} would leave the installation with no administrator: add another first (or in the same request); nothing was changed",
+                described(removed)
+            ),
+            Self::TooManyAdministrators(added) => format!(
+                "adding {} would give the installation more than {} administrators: remove some in the same request, or name a Group in place of many people; nothing was changed",
+                described(added),
+                crate::administrators::MAX_ADMINISTRATORS
+            ),
+            Self::NoAdministrator => "the list of administrators is empty and this connection names nobody: name a Platform administrator with --administrator-email, --administrator-user or --administrator-group (\"administrators\" in the body); nothing was changed".to_owned(),
             Self::ServingChanged { from, serving: Some(serving) } => format!(
                 "Version {from} is not the serving Version: Version {serving} serves now (someone deployed or went back meanwhile). Look at the Application's Versions, then go back from Version {serving} if that is still what you want; nothing was changed"
             ),
@@ -795,6 +826,7 @@ impl ApiError {
             Self::Unavailable(Unavailable::GrantsUnknown(name)) => format!(
                 "the platform is finding out the Grants on the Resource {name} after a change of them whose answer was lost: try again shortly"
             ),
+            Self::Unavailable(Unavailable::AdministratorsUnknown) => "the platform is finding out who its administrators are after a change of the list whose answer was lost: try again shortly".to_owned(),
             Self::Unavailable(Unavailable::LoginsMovedWhileChecked) => "the Resource's logins changed while they were being checked: nothing was changed; ask again".to_owned(),
             Self::TooLarge(Bound::Small) => {
                 "the body is larger than 64 KiB: send what this path takes".to_owned()
@@ -842,11 +874,12 @@ impl ApiError {
                     email: email.clone(),
                 },
             }),
-            Self::LastContributor(entries) | Self::TooManyEntries { added: entries, .. } => {
-                Extras::Entries(Listed {
-                    entries: entries.iter().map(EntryView::of).collect(),
-                })
-            }
+            Self::LastContributor(entries)
+            | Self::TooManyEntries { added: entries, .. }
+            | Self::LastAdministrator(entries)
+            | Self::TooManyAdministrators(entries) => Extras::Entries(Listed {
+                entries: entries.iter().map(EntryView::of).collect(),
+            }),
             Self::LoginFailed(failures) => Extras::LoginFailed(LoginFailed {
                 failed: failures
                     .iter()
@@ -924,6 +957,10 @@ fn described(entries: &[Entry]) -> String {
             Named::Everyone => text.push_str("everyone"),
             Named::OddUser(id) => text.push_str(&format!("the person {id:?}")),
             Named::OddGroup(group) => text.push_str(&format!("the Group {group:?}")),
+            Named::Pending(address) => {
+                text.push_str(&format!("the address {:?}", address.as_str()));
+            }
+            Named::OddPending(address) => text.push_str(&format!("the address {address:?}")),
         }
     }
     text

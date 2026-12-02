@@ -18,6 +18,7 @@ use base64::engine::general_purpose::STANDARD;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 
+use crate::administrators::Entry;
 use crate::http::{Request, Response};
 use crate::oidc::{CLIENT_ID, ClientSecret, Provider};
 use crate::postgres::Platform;
@@ -177,7 +178,10 @@ pub struct Connection {
     pub issuer: String,
     pub client_id: String,
     client_secret: ClientSecret,
-    pub administrators_group: String,
+    /// The entries `administrators` names (CONTRACT.md, "The
+    /// administrators' list: Connecting OIDC names the first"); none leaves
+    /// the member out.
+    pub administrators: Vec<Entry>,
     pub groups_claim: Option<String>,
     pub scopes: Option<String>,
 }
@@ -185,13 +189,14 @@ pub struct Connection {
 impl Connection {
     /// The connection to this provider as the harness registered the
     /// platform there: its issuer, [`CLIENT_ID`], its client secret, and
-    /// [`ADMINISTRATORS`] as the administrators' Group.
+    /// the Group [`ADMINISTRATORS`] as the one entry of `administrators`, so
+    /// that the members of that Group are the Platform administrators.
     pub fn to(provider: &Provider) -> Self {
         Self {
             issuer: provider.issuer().to_owned(),
             client_id: CLIENT_ID.to_owned(),
             client_secret: provider.client_secret(),
-            administrators_group: ADMINISTRATORS.to_owned(),
+            administrators: vec![Entry::group(ADMINISTRATORS)],
             groups_claim: None,
             scopes: None,
         }
@@ -215,9 +220,18 @@ impl Connection {
         self
     }
 
+    /// `administrators` names this Group alone: its members are the
+    /// Platform administrators the connection adds.
     #[must_use]
-    pub fn administrators_group(mut self, group: &str) -> Self {
-        group.clone_into(&mut self.administrators_group);
+    pub fn administrators_group(self, group: &str) -> Self {
+        self.administrators(&[Entry::group(group)])
+    }
+
+    /// `administrators` names these entries; none leaves the member (and
+    /// the tool's options) out.
+    #[must_use]
+    pub fn administrators(mut self, entries: &[Entry]) -> Self {
+        self.administrators = entries.to_vec();
         self
     }
 
@@ -239,17 +253,20 @@ impl Connection {
     }
 
     /// The options of `vibe admin connect-oidc` that say the connection
-    /// (`--issuer`, `--client-id`, `--administrators-group`, and
-    /// `--groups-claim` and `--scopes` when given).
+    /// (`--issuer`, `--client-id`, one `--administrator-user`,
+    /// `--administrator-group` or `--administrator-email` for each entry,
+    /// and `--groups-claim` and `--scopes` when given).
     pub fn tool_args(&self) -> Vec<String> {
         let mut args = vec![
             "--issuer".to_owned(),
             self.issuer.clone(),
             "--client-id".to_owned(),
             self.client_id.clone(),
-            "--administrators-group".to_owned(),
-            self.administrators_group.clone(),
         ];
+        for entry in &self.administrators {
+            args.push(entry.connect_option());
+            args.push(entry.value().to_owned());
+        }
         if let Some(claim) = &self.groups_claim {
             args.push("--groups-claim".to_owned());
             args.push(claim.clone());
@@ -261,19 +278,35 @@ impl Connection {
         args
     }
 
-    /// The body of `PUT /v1/oidc`.
+    /// The body of `PUT /v1/oidc`, with `administrators` when it names an
+    /// entry.
     pub fn body(&self) -> Value {
         let mut body = json!({
             "issuer": self.issuer,
             "client_id": self.client_id,
             "client_secret": self.client_secret.expose(),
-            "administrators_group": self.administrators_group,
         });
+        if !self.administrators.is_empty() {
+            body["administrators"] =
+                Value::Array(self.administrators.iter().map(Entry::json).collect());
+        }
         if let Some(claim) = &self.groups_claim {
             body["groups_claim"] = json!(claim);
         }
         if let Some(scopes) = &self.scopes {
             body["scopes"] = json!(scopes);
+        }
+        body
+    }
+
+    /// The body of `PUT /v1/oidc` as the program before the administrators'
+    /// list took it: `administrators_group` naming this Group, and no
+    /// `administrators` (for a platform database connected before it).
+    pub fn body_before_the_list(&self, group: &str) -> Value {
+        let mut body = self.body();
+        if let Some(object) = body.as_object_mut() {
+            object.remove("administrators");
+            object.insert("administrators_group".to_owned(), json!(group));
         }
         body
     }
@@ -335,6 +368,22 @@ pub fn connect_with_setup(
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let env: Vec<(&str, &str)> = env.iter().map(|(n, v)| (*n, v.as_str())).collect();
     machine.run_with_env(&refs, &env)
+}
+
+/// Runs `vibe admin connect-oidc --json` on `machine` with the tool's own
+/// credential (no `--domain`, no `--connect`, no setup credential), the
+/// client secret in `VIBE_OIDC_CLIENT_SECRET`. The run, with the secret
+/// hidden.
+pub fn connect_signed_in(machine: &Machine, connection: &Connection) -> Run {
+    let mut args = vec!["admin".to_owned(), "connect-oidc".to_owned()];
+    args.extend(connection.tool_args());
+    args.push("--json".to_owned());
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let run = machine.run_with_env(
+        &refs,
+        &[("VIBE_OIDC_CLIENT_SECRET", connection.secret().expose())],
+    );
+    hide(&run, &[connection.secret().expose()])
 }
 
 /// How long a request that connects OIDC is waited for: the platform gives

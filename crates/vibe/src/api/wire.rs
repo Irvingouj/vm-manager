@@ -25,13 +25,13 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::answer::{ErrorBody, NoExtras, RefusalReason};
 use crate::calendar::{Day, Timestamp};
 use crate::open::Open;
 pub(crate) use crate::own_db::Recorded;
-use crate::registry::{ApplicationName, DeclaredAccess, Entry, Named, VersionRecord};
+use crate::registry::{ApplicationName, DeclaredAccess, VersionRecord};
 use crate::resources::{Group, Logins, ResourceKind, ResourceName, Warning};
 use authz::AccessLevel;
 
@@ -182,78 +182,9 @@ pub(crate) struct Listed<'a> {
     pub entries: Vec<EntryView<'a>>,
 }
 
-/// What an entry names: `user`, `group` or `everyone: true`, one of them.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct NamedView<'a> {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<Cow<'a, str>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<Cow<'a, str>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub everyone: Option<bool>,
-}
-
-impl<'a> NamedView<'a> {
-    pub(super) fn of(named: &'a Named) -> Self {
-        let (user, group, everyone) = match named {
-            Named::User(id) => (Some(Cow::Borrowed(id.as_str())), None, None),
-            Named::Group(group) => (None, Some(Cow::Borrowed(group.as_str())), None),
-            Named::Everyone => (None, None, Some(true)),
-            Named::OddUser(id) => (Some(Cow::Borrowed(id.as_str())), None, None),
-            Named::OddGroup(group) => (None, Some(Cow::Borrowed(group.as_str())), None),
-        };
-        Self {
-            user,
-            group,
-            everyone,
-        }
-    }
-}
-
-/// A member that is absent, null or text, told apart: `None` when it is
-/// absent (it is not written), `Some(None)` when it is null.
-fn present<'de, 'a, D>(deserializer: D) -> Result<Option<Option<Cow<'a, str>>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer).map(|text| Some(text.map(Cow::Owned)))
-}
-
-/// An entry of a list as the API answers it: what it names; a person's
-/// `name` and `email` (each null when not known); who added it and when.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct EntryView<'a> {
-    #[serde(flatten)]
-    pub named: NamedView<'a>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
-    pub name: Option<Option<Cow<'a, str>>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
-    pub email: Option<Option<Cow<'a, str>>>,
-    pub added_by: Cow<'a, str>,
-    pub added_at: Timestamp,
-}
-
-impl<'a> EntryView<'a> {
-    pub(super) fn of(entry: &'a Entry) -> Self {
-        let person = matches!(entry.named, Named::User(_) | Named::OddUser(_));
-        let text = |text: &'a Option<String>| text.as_deref().map(Cow::Borrowed);
-        Self {
-            named: NamedView::of(&entry.named),
-            name: person.then(|| text(&entry.name)),
-            email: person.then(|| text(&entry.email)),
-            added_by: Cow::Borrowed(&entry.added_by),
-            added_at: entry.added_at,
-        }
-    }
-}
+/// An entry of a list as the API answers it, and what it names: the one
+/// writer of an entry is `who`'s.
+pub(crate) use crate::who::EntryView;
 
 /// A disable in force, as the API answers it.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -828,19 +759,12 @@ pub(crate) struct MigrationBody<'a> {
     pub sql: &'a str,
 }
 
-words! {
-    /// How a person names an entry of a list (a person by email or by user
-    /// id, a Group, everyone): the Dashboard's sharing form's `kind`, and
-    /// the tool's flags (`--email`, `--user`, `--group`, `--everyone`, each
-    /// the clap argument's id). The members of [`EntryBody`] are the same
-    /// words.
-    ShareKind {
-        Email => "email",
-        User => "user",
-        Group => "group",
-        Everyone => "everyone",
-    }
-}
+/// How a person names an entry of a list (a person by email or by user id,
+/// a Group, everyone): the Dashboard's sharing form's `kind`, and the tool's
+/// flags (`--email`, `--user`, `--group`, `--everyone`, each the clap
+/// argument's id). The members of [`EntryBody`] are the same words. It is
+/// the one set of a list's entries, `who::EntryKind`.
+pub(crate) use crate::who::EntryKind as ShareKind;
 
 /// An entry of a change of a list as the tool sends it: exactly one of a
 /// person by id, by email, a Group, or everyone.
@@ -1131,9 +1055,10 @@ mod entry_tests {
 
     use serde_json::json;
 
-    use super::{EntryView, NamedView, present};
+    use super::EntryView;
     use crate::answer::{ErrorBody, ErrorWords};
     use crate::api::wire::{Extras, Listed, Refusal};
+    use crate::who::{NamedView, present};
 
     fn entry(
         name: Option<Option<&'static str>>,
@@ -1144,6 +1069,7 @@ mod entry_tests {
                 user: Some(Cow::Owned("u1".into())),
                 group: None,
                 everyone: None,
+                pending: None,
             },
             name: name.map(|n| n.map(Cow::Borrowed)),
             email: email.map(|n| n.map(Cow::Borrowed)),
@@ -1242,7 +1168,8 @@ mod view_tests {
     use crate::api::forms::{
         ChangeIn, CreateIn, GoBackIn, NewApplication, OfContributors, OfSharing, read_version,
     };
-    use crate::registry::{Asked, List};
+    use crate::registry::{Asked, List, Named};
+    use crate::who::NamedView;
 
     fn entry() -> EntryView<'static> {
         EntryView {
@@ -1250,6 +1177,7 @@ mod view_tests {
                 user: Some(Cow::Owned("u1".into())),
                 group: None,
                 everyone: None,
+                pending: None,
             },
             name: Some(Some(Cow::Borrowed("Ada"))),
             email: Some(None),

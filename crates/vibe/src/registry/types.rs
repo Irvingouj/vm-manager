@@ -84,7 +84,7 @@ impl Lists {
                 self.groups.insert(group.clone());
             }
             Named::Everyone => self.everyone = true,
-            Named::OddUser(_) | Named::OddGroup(_) => {}
+            Named::Pending(_) | Named::OddUser(_) | Named::OddGroup(_) | Named::OddPending(_) => {}
         }
     }
 
@@ -243,99 +243,7 @@ impl List {
     }
 }
 
-words! {
-    /// What kind of name an entry holds, as `application_entries.kind`
-    /// stores it.
-    EntryKind {
-        User => "user",
-        Group => "group",
-        Everyone => "everyone",
-    }
-}
-
-sql_words!(EntryKind, "an entry of a list of an unknown kind");
-
-/// What an entry of a list names.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Named {
-    /// A person, by their user id.
-    User(UserId),
-    /// A Group.
-    Group(Group),
-    /// Every User who can sign in (shared with only).
-    Everyone,
-    /// A stored person's id that fails the rule of a `UserId`, as written.
-    /// No write of the program stores one; if a row has one (edited by
-    /// hand), it is listed as the text it is, as before the types, and
-    /// it names nobody.
-    OddUser(String),
-    /// A stored Group that fails the rule of a `Group`, as written; it
-    /// names no Group of anyone.
-    OddGroup(String),
-}
-
-impl Named {
-    /// The kind and the name as stored.
-    pub(super) fn stored_kind(&self) -> EntryKind {
-        match self {
-            Self::User(_) | Self::OddUser(_) => EntryKind::User,
-            Self::Group(_) | Self::OddGroup(_) => EntryKind::Group,
-            Self::Everyone => EntryKind::Everyone,
-        }
-    }
-
-    /// The name as stored: empty for everyone.
-    pub(super) fn stored_name(&self) -> &str {
-        match self {
-            Self::User(id) => id.as_str(),
-            Self::Group(group) => group.as_str(),
-            Self::OddUser(text) | Self::OddGroup(text) => text,
-            Self::Everyone => "",
-        }
-    }
-
-    /// The entry a row stores. A stored name that fails its type's rule is
-    /// carried as written (`OddUser`, `OddGroup`): the listing does not fail
-    /// whole, and it matches nobody.
-    pub(super) fn of_stored(kind: EntryKind, name: String) -> Self {
-        match kind {
-            // The rule is checked on the text first, so that a text that
-            // fails keeps its own buffer; the copy of a valid one is once
-            // per entry read (at most 1,100 a list read, never a request).
-            EntryKind::User => match UserId::new(&name) {
-                Ok(id) => Self::User(id),
-                Err(_) => Self::OddUser(name),
-            },
-            EntryKind::Group => match Group::new(&name) {
-                Ok(group) => Self::Group(group),
-                Err(_) => Self::OddGroup(name),
-            },
-            EntryKind::Everyone => Self::Everyone,
-        }
-    }
-
-    /// Whether it names `user` (them, one of their Groups, or everyone).
-    pub fn names(&self, user: &User) -> bool {
-        match self {
-            Self::User(id) => id.as_str() == user.id.as_str(),
-            Self::Group(group) => group.includes(user),
-            Self::Everyone => true,
-            Self::OddUser(_) | Self::OddGroup(_) => false,
-        }
-    }
-}
-
-/// An entry of one of an Application's lists, as kept.
-#[derive(Debug)]
-pub struct Entry {
-    pub named: Named,
-    /// A person's name and email as last read at their sign-in; `None` for
-    /// someone who never signed in here, and for a Group or everyone.
-    pub name: Option<String>,
-    pub email: Option<String>,
-    pub added_by: String,
-    pub added_at: Timestamp,
-}
+pub use crate::who::{Entry, EntryKind, Named};
 
 /// An Application as the registry reports it.
 #[derive(Debug)]
@@ -469,13 +377,7 @@ impl Standing {
     }
 }
 
-/// What is asked to be added or removed: an entry, or a person by the
-/// email the platform last read of them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Asked {
-    Entry(Named),
-    Email(String),
-}
+pub use crate::who::Asked;
 
 /// A change of one list: made whole or not at all.
 #[derive(Debug)]

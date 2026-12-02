@@ -418,7 +418,18 @@ fn connect_oidc_with_the_tools_own_credential_goes_over_https_from_the_credentia
     );
     let printed = hide(&ran, &[connection.secret().expose()]).ok_json();
     assert_eq!(printed["connected_by"], "00u-admin-1", "{printed}");
-    assert_eq!(printed["administrators_group"], "platform-admins-2");
+    assert!(
+        printed.get("administrators_group").is_none(),
+        "the connection has no `administrators_group` any more: {printed}"
+    );
+    assert_eq!(
+        blackbox::administrators::entry_named(
+            &printed["administrators"],
+            "group:platform-admins-2"
+        )["added_by"],
+        "00u-admin-1",
+        "{printed}"
+    );
     let seen = behind.front.settled();
     assert!(
         seen.len() > before

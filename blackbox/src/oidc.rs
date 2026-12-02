@@ -104,6 +104,13 @@ pub struct Person {
     /// The value of the Groups claim exactly as written into the ID token;
     /// `None` leaves the claim out.
     pub groups: Option<Value>,
+    /// `email_verified` as written into the ID token; `None` leaves the
+    /// claim out.
+    pub email_verified: Option<bool>,
+    /// More claims written into the ID token as they are, after every
+    /// other (so one of them may stand in place of a claim above):
+    /// `_claim_names`, `hasgroups`, say.
+    pub claims: Map<String, Value>,
     /// Refused at the token endpoint (`invalid_grant`) from now on.
     pub disabled: bool,
 }
@@ -117,6 +124,8 @@ impl Person {
             name: None,
             email: None,
             groups: Some(json!([])),
+            email_verified: None,
+            claims: Map::new(),
             disabled: false,
         }
     }
@@ -145,6 +154,21 @@ impl Person {
     #[must_use]
     pub fn groups_claim(mut self, value: Option<Value>) -> Self {
         self.groups = value;
+        self
+    }
+
+    /// `email_verified` written into the ID token with this value.
+    #[must_use]
+    pub fn email_verified(mut self, verified: bool) -> Self {
+        self.email_verified = Some(verified);
+        self
+    }
+
+    /// One more claim written into the ID token as it is (`_claim_names`,
+    /// `hasgroups`, ...).
+    #[must_use]
+    pub fn claim(mut self, name: &str, value: Value) -> Self {
+        self.claims.insert(name.to_owned(), value);
         self
     }
 }
@@ -553,6 +577,31 @@ impl Provider {
     /// issued from now on.
     pub fn set_groups(&self, sub: &str, groups: &[&str]) {
         self.with_person(sub, |p| p.groups = Some(json!(groups)));
+    }
+
+    /// Changes a person's Groups claim to this value, whatever its shape
+    /// (`None` leaves it out), for the tokens issued from now on.
+    pub fn set_groups_claim(&self, sub: &str, value: Option<Value>) {
+        self.with_person(sub, |p| p.groups = value);
+    }
+
+    /// Changes a person's `email_verified` (`None` leaves it out) for the
+    /// tokens issued from now on.
+    pub fn set_email_verified(&self, sub: &str, verified: Option<bool>) {
+        self.with_person(sub, |p| p.email_verified = verified);
+    }
+
+    /// Sets one more claim of a person's (`None` takes it away) for the
+    /// tokens issued from now on.
+    pub fn set_claim(&self, sub: &str, name: &str, value: Option<Value>) {
+        self.with_person(sub, |p| match value {
+            Some(value) => {
+                p.claims.insert(name.to_owned(), value);
+            }
+            None => {
+                p.claims.remove(name);
+            }
+        });
     }
 
     /// Changes a person's name for the tokens issued from now on.
@@ -1547,8 +1596,14 @@ fn id_token(
     if let Some(email) = &person.email {
         claims.insert("email".to_owned(), json!(email));
     }
+    if let Some(verified) = person.email_verified {
+        claims.insert("email_verified".to_owned(), json!(verified));
+    }
     if let Some(groups) = &person.groups {
         claims.insert(state.groups_claim.clone(), groups.clone());
+    }
+    for (name, value) in &person.claims {
+        claims.insert(name.clone(), value.clone());
     }
     let claims = Value::Object(claims);
     match fault {

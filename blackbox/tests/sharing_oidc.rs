@@ -1,7 +1,8 @@
 //! Contributors and sharing with OIDC (CONTRACT.md, "Contributors and
 //! sharing"), through the harness's identity provider: a person named by
 //! the email the platform last read of them (letter case ignored,
-//! `unknown-email`, `ambiguous-email`), `name` and `email` in the answers,
+//! `unknown-email`, `ambiguous-email`, and `unknown-email` for the address
+//! of someone whose provider said it did not check it), `name` and `email` in the answers,
 //! Groups as last read (taken out of a Group at the provider, a person
 //! stops opening, and stops being a Contributor, at the next renewal), the
 //! `403` page after a sign-in, sign-in first whatever the sharing, and
@@ -317,6 +318,40 @@ fn an_email_of_someone_who_never_signed_in_is_422_unknown_email() {
         read.json()["shared_with"],
         json!([]),
         "nothing was changed, not even the good entry beside the refused one"
+    );
+}
+
+#[test]
+fn an_email_of_someone_whose_provider_did_not_check_it_is_422_unknown_email() {
+    // Red now: the address names the person who signed in with it.
+    // (CONTRACT.md, "The administrators' list, and Group information that
+    // is missing: Someone whose provider said it did not check their
+    // address is known by no address".)
+    const UNCHECKED: &str = "00u-unchecked";
+    const ADDRESS: &str = "unchecked@example.test";
+    let at = Installation::start_with(
+        &[],
+        &[
+            ada(),
+            Person::new(UNCHECKED).email(ADDRESS).email_verified(false),
+        ],
+        &[],
+    );
+    let ada_credential = with_board(&at);
+    at.tool_credential_for(UNCHECKED);
+    let answer = share(&at, &ada_credential, &add(&[email(ADDRESS)]));
+    assert_api_error(&answer, 422, "unknown-email");
+    assert_error_email_entry(&answer, ADDRESS, "unknown-email, an address not checked");
+    let answer = contributors(&at, &ada_credential, &add(&[email(ADDRESS)]));
+    assert_api_error(&answer, 422, "unknown-email");
+    assert_error_email_entry(&answer, ADDRESS, "unknown-email, Contributors");
+    // Known by it again from a sign-in that no longer says `false`.
+    at.provider.set_email_verified(UNCHECKED, None);
+    at.tool_credential_for(UNCHECKED);
+    let after = share_ok(&at, &ada_credential, &add(&[email(ADDRESS)]));
+    assert_eq!(
+        keys(&after["shared_with"]),
+        expected(&[&format!("user:{UNCHECKED}")])
     );
 }
 

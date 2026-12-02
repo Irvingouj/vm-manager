@@ -801,6 +801,8 @@ pub struct NoticeAttrs<'a> {
     pub unusable: Option<&'a str>,
     /// `data-vm-disabled-notice`, a flag.
     pub disabled_notice: bool,
+    /// `data-vm-groups-notice`: the state the person's Groups were read in.
+    pub groups_notice: Option<&'a str>,
 }
 
 /// A notice: its mark and `words`, in a `<p>` with `attrs`.
@@ -813,6 +815,7 @@ pub fn notice(mark: Mark, attrs: NoticeAttrs<'_>, words: impl Render) -> Markup 
             data-vm-error=[attrs.error]
             data-vm-unusable=[attrs.unusable]
             data-vm-disabled-notice[attrs.disabled_notice]
+            data-vm-groups-notice=[attrs.groups_notice]
         {
             (mark.svg())
             span { (words) }

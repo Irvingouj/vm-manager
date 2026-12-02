@@ -22,6 +22,8 @@ words! {
         Enable => "/admin/applications/{name}/enable",
         Grants => "/admin/resources/{name}/grants",
         Revoke => "/admin/resources/{name}/revoke",
+        AdminAdministrators => "/admin/administrators",
+        RemoveAdministrator => "/admin/administrators/remove",
     }
 }
 

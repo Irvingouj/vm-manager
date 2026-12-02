@@ -34,7 +34,10 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use http_body_util::Full;
 
-use super::admin::{AfterParams, LogParams, ResourceParams, RevokeParams, is_admin_path};
+use super::admin::{
+    AfterParams, InstallationParams, LogParams, ResourceParams, RevokeParams, WhoParams,
+    is_admin_path,
+};
 use super::admin_pages;
 use super::pages::{self, Viewer};
 use super::path::DashboardPattern;
@@ -54,13 +57,14 @@ type Answer = hyper::Response<Full<Bytes>>;
 
 /// Whom a page is for, as the gate found them: the User, their name when the
 /// platform knows it, the sign-in address's sign-out with OIDC, and whether
-/// they are a Platform administrator.
+/// they are a Platform administrator, not one, or not known now (the one
+/// decision of crate::administrators, which the API's gate takes too).
 #[derive(Debug)]
 pub(crate) struct Standing {
     pub(crate) user: User,
     pub(crate) name: Option<String>,
     pub(crate) sign_out: Option<String>,
-    pub(crate) admin: bool,
+    pub(crate) admin: crate::administrators::Standing,
 }
 
 impl Standing {
@@ -72,7 +76,8 @@ impl Standing {
             // request, for the page.
             name: self.name.clone(),
             sign_out: self.sign_out.clone(),
-            admin: self.admin,
+            // Where being one only adds to a page, not known is not one.
+            admin: self.admin == crate::administrators::Standing::Administrator,
         }
     }
 }
@@ -157,7 +162,29 @@ pub(crate) trait PageHost: Send + Sync + 'static {
     /// `GET /admin/outbound`.
     fn outbound(&self, viewer: &Viewer<'_>) -> impl Future<Output = Answer> + Send;
     /// `GET /admin/installation`.
-    fn installation(&self, viewer: &Viewer<'_>) -> impl Future<Output = Answer> + Send;
+    fn installation(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<InstallationParams, FormError>,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `POST /admin/administrators`.
+    fn add_administrator(
+        &self,
+        viewer: &Viewer<'_>,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `GET /admin/administrators/remove`.
+    fn confirm_remove_administrator(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<WhoParams, FormError>,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `POST /admin/administrators/remove`.
+    fn remove_administrator(
+        &self,
+        viewer: &Viewer<'_>,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send;
     /// `GET /admin/applications/{name}/disable`.
     fn confirm_disable(
         &self,
@@ -283,8 +310,36 @@ impl PageHost for Ingress {
         Ingress::outbound_page(self, viewer)
     }
 
-    fn installation(&self, viewer: &Viewer<'_>) -> impl Future<Output = Answer> + Send {
-        Ingress::installation_page(self, viewer)
+    fn installation(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<InstallationParams, FormError>,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::installation_page(self, viewer, query)
+    }
+
+    fn add_administrator(
+        &self,
+        viewer: &Viewer<'_>,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::add_administrator(self, viewer, form)
+    }
+
+    fn confirm_remove_administrator(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<WhoParams, FormError>,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::confirm_remove_administrator(self, viewer, query)
+    }
+
+    fn remove_administrator(
+        &self,
+        viewer: &Viewer<'_>,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::remove_administrator(self, viewer, form)
     }
 
     fn confirm_disable(
@@ -344,6 +399,10 @@ pub(crate) enum PageError {
     /// `403`, the page: the person is not a Platform administrator.
     #[error("not a Platform administrator")]
     NotAnAdministrator(Arc<Standing>),
+    /// `503`, the page, with `retry-after`: the administrators' list is not
+    /// known now, so nobody is decided a Platform administrator or not.
+    #[error("the administrators' list is not known now")]
+    ListNotKnown(Arc<Standing>),
     /// `404`, the page.
     #[error("no such page")]
     NotFound(Arc<Standing>),
@@ -366,6 +425,7 @@ impl PageError {
             Self::AnotherOrigin | Self::NotAnAdministrator(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed { .. } => StatusCode::METHOD_NOT_ALLOWED,
+            Self::ListNotKnown(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::NoGate => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -382,6 +442,7 @@ impl IntoResponse for PageError {
             Self::NotAnAdministrator(standing) => {
                 admin_pages::not_an_administrator(&standing.viewer())
             }
+            Self::ListNotKnown(standing) => pages::unavailable(&standing.viewer()),
             Self::NotFound(standing) => pages::not_found(&standing.viewer()),
             Self::MethodNotAllowed { standing, allow } => {
                 pages::method_not_allowed(&standing.viewer(), allow)
@@ -460,8 +521,18 @@ impl<H: PageHost> Surface for Dashboard<H> {
             return Err(PageError::AnotherOrigin.into_response());
         }
         let standing = Arc::new(host.standing(user, port).await);
-        if is_admin_path(parts.uri.path()) && !standing.admin {
-            return Err(PageError::NotAnAdministrator(standing).into_response());
+        if is_admin_path(parts.uri.path()) {
+            match standing.admin {
+                crate::administrators::Standing::Administrator => {}
+                crate::administrators::Standing::NotAnAdministrator => {
+                    return Err(PageError::NotAnAdministrator(standing).into_response());
+                }
+                // The list is not known now (a change whose answer was
+                // lost): nobody is decided one, or not one, meanwhile.
+                crate::administrators::Standing::NotKnown => {
+                    return Err(PageError::ListNotKnown(standing).into_response());
+                }
+            }
         }
         parts.extensions.insert(standing);
         Ok(())
@@ -515,6 +586,17 @@ pub(crate) fn routes<H: PageHost>(host: Arc<H>) -> Router {
         .routed(
             DashboardPattern::Installation.word(),
             PageRoute::new().reading(installation::<H>).finish(),
+        )
+        .routed(
+            DashboardPattern::AdminAdministrators.word(),
+            PageRoute::new().posting(add_administrator::<H>).finish(),
+        )
+        .routed(
+            DashboardPattern::RemoveAdministrator.word(),
+            PageRoute::new()
+                .reading(confirm_remove_administrator::<H>)
+                .posting(remove_administrator::<H>)
+                .finish(),
         )
         .routed(
             DashboardPattern::Disable.word(),
@@ -645,9 +727,42 @@ async fn outbound<H: PageHost>(State(host): State<Arc<H>>, stand: Stand) -> Answ
     host.outbound(&viewer).await
 }
 
-async fn installation<H: PageHost>(State(host): State<Arc<H>>, stand: Stand) -> Answer {
+async fn installation<H: PageHost>(
+    State(host): State<Arc<H>>,
+    stand: Stand,
+    query: Result<PageQuery<InstallationParams>, FormError>,
+) -> Answer {
     let viewer = stand.0.viewer();
-    host.installation(&viewer).await
+    host.installation(&viewer, query.map(|PageQuery(q)| q))
+        .await
+}
+
+async fn add_administrator<H: PageHost>(
+    State(host): State<Arc<H>>,
+    stand: Stand,
+    form: PageForm,
+) -> Answer {
+    let viewer = stand.0.viewer();
+    host.add_administrator(&viewer, form).await
+}
+
+async fn confirm_remove_administrator<H: PageHost>(
+    State(host): State<Arc<H>>,
+    stand: Stand,
+    query: Result<PageQuery<WhoParams>, FormError>,
+) -> Answer {
+    let viewer = stand.0.viewer();
+    host.confirm_remove_administrator(&viewer, query.map(|PageQuery(q)| q))
+        .await
+}
+
+async fn remove_administrator<H: PageHost>(
+    State(host): State<Arc<H>>,
+    stand: Stand,
+    form: PageForm,
+) -> Answer {
+    let viewer = stand.0.viewer();
+    host.remove_administrator(&viewer, form).await
 }
 
 async fn confirm_disable<H: PageHost>(

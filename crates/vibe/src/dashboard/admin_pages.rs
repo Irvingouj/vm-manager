@@ -20,21 +20,24 @@ use hyper::StatusCode;
 use maud::{Markup, html};
 use url::form_urlencoded;
 
+use super::admin::{AdministratorForm, AdministratorsNotice};
 use super::pages::{
     self, Person, PersonKind, Records, Viewer, disabled_mark, not_deployed, thousands, when,
     when_second,
 };
 use super::path::{DashboardPath, DashboardPattern};
+use crate::administrators::AddedBy;
 use crate::api::CutDeclared;
 use crate::api::{AdminResourceView, LogFilter, LogQuery};
 use crate::credentials::NotServed;
-use crate::oidc::connection::Stored;
+use crate::oidc::connection::{GroupsCounts, Stored};
 use crate::oplog::{LoggedEntry, Outcome};
 use crate::registry::{AdminApplication, DeclaredAccess};
 use crate::resource_name::ResourceName;
 use crate::resources::{Group, ResourceKind};
 use crate::sign_in::SignInWay;
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Role};
+use crate::who::{Entry, EntryKind, Named};
 use authz::AccessLevel;
 
 type Answer = hyper::Response<http_body_util::Full<bytes::Bytes>>;
@@ -1028,25 +1031,48 @@ fn entry_html(
     }
 }
 
-/// `GET /admin/installation`: what `GET /v1/installation` answers, and
-/// with OIDC the connection as `GET /v1/oidc` answers it (never its
-/// secret).
+/// What the installation's page shows.
+pub(crate) struct InstallationShown<'a> {
+    pub(crate) domain: &'a str,
+    pub(crate) sign_in: SignInWay,
+    pub(crate) address: Option<&'a str>,
+    /// With OIDC: the connection, and how people's Groups were read.
+    pub(crate) connection: Option<ConnectionShown<'a>>,
+    pub(crate) administrators: &'a [Entry],
+    pub(crate) records: Records,
+    pub(crate) notice: Option<AdministratorsNotice>,
+    pub(crate) form: &'a AdministratorForm,
+}
+
+/// The OIDC connection as the installation's page shows it: the connection,
+/// and how people's Groups were read.
+pub(crate) struct ConnectionShown<'a> {
+    pub(crate) stored: &'a Stored,
+    pub(crate) counts: GroupsCounts,
+}
+
+/// `GET /admin/installation`: what `GET /v1/installation` answers, the
+/// administrators' list as `GET /v1/administrators` answers it and the form
+/// that adds to it, and with OIDC the connection as `GET /v1/oidc` answers
+/// it (never its secret).
 pub(crate) fn installation(
     viewer: &Viewer<'_>,
-    domain: &str,
-    sign_in: SignInWay,
-    address: Option<&str>,
-    connection: Option<&Stored>,
+    status: StatusCode,
+    shown: &InstallationShown<'_>,
 ) -> Answer {
+    let connection = shown.connection.as_ref().map(|shown| shown.stored);
     let main = html! {
         (page_title("Installation"))
+        @if let Some(notice) = shown.notice {
+            (administrators_notice(notice))
+        }
         dl.facts.big {
             dt { "Domain" }
-            dd data-vm-domain { code { (domain) } }
+            dd data-vm-domain { code { (shown.domain) } }
             dt { "Sign-in" }
-            dd data-vm-sign-in=(sign_in.word()) {
-                @match sign_in {
-                    SignInWay::Oidc => { "OIDC, at " code { (address.unwrap_or_default()) } }
+            dd data-vm-sign-in=(shown.sign_in.word()) {
+                @match shown.sign_in {
+                    SignInWay::Oidc => { "OIDC, at " code { (shown.address.unwrap_or_default()) } }
                     SignInWay::StandIn => { "The stand-in, for tests and the local run: OIDC is not connected." }
                     SignInWay::Nobody => { "Nobody can sign in: OIDC is not connected." }
                 }
@@ -1054,12 +1080,25 @@ pub(crate) fn installation(
             @if let Some(connection) = connection {
                 dt { "Issuer" }
                 dd data-vm-issuer { code { (connection.issuer) } }
-                dt { "Administrators' Group" }
-                dd data-vm-administrators-group {
-                    (Icon::Group.svg())
-                    code { (connection.administrators_group) }
+            }
+        }
+
+        // The administrators' list, then the form that adds to it.
+        section.section {
+            h2 id="administrators-heading" { "Platform administrators" }
+            @if shown.administrators.is_empty() {
+                p data-vm-empty { "The list is empty: nobody is a Platform administrator by it yet." }
+            }
+            ul.rows data-vm-administrators aria-labelledby="administrators-heading" {
+                @for entry in shown.administrators {
+                    (administrator_row(entry, shown.records))
                 }
             }
+        }
+        div.section { (administrator_form(shown.form)) }
+
+        @if let Some(ConnectionShown { counts, .. }) = &shown.connection {
+            (groups_read(*counts))
         }
         @if let Some(connection) = connection {
             details.more {
@@ -1079,7 +1118,7 @@ pub(crate) fn installation(
                     dt { "Connected" }
                     dd {
                         "on " time datetime=(connection.connected_at.text()) { (when(connection.connected_at)) } " by "
-                        @if connection.connected_by == "setup-credential" {
+                        @if connection.connected_by == AddedBy::SetupCredential.word() {
                             "the setup credential"
                         } @else {
                             code.id { (connection.connected_by) }
@@ -1093,13 +1132,211 @@ pub(crate) fn installation(
             span { "The connection is changed with the command-line tool: " code.cmd { "vibe admin connect-oidc" } "." }
         }
     };
-    section_page(
-        StatusCode::OK,
-        viewer,
-        Section::Installation,
-        "Installation",
-        &main,
+    section_page(status, viewer, Section::Installation, "Installation", &main)
+}
+
+/// Whom an entry of the administrators' list names, for a heading and a
+/// screen reader: the id, the Group, the address.
+fn administrator_who(named: &Named) -> &str {
+    named.stored_name()
+}
+
+/// Who added an entry, in words: a user id, or what each word means.
+fn added_by_words(added_by: &str) -> Markup {
+    match AddedBy::of(added_by) {
+        Some(AddedBy::SetupCredential) => html! { "the setup credential" },
+        Some(AddedBy::Host) => html! { "a command on the host" },
+        Some(AddedBy::Upgrade) => html! { "the upgrade" },
+        None => html! { code.id { (added_by) } },
+    }
+}
+
+/// One entry of the administrators' list: whom it names, who added it and
+/// when, and the link to the page that asks before it is removed.
+fn administrator_row(entry: &Entry, records: Records) -> Markup {
+    let person = Person::of(
+        &entry.named,
+        entry.name.as_deref(),
+        entry.email.as_deref(),
+        records,
+    );
+    let kind = entry.named.stored_kind().word();
+    let who = administrator_who(&entry.named);
+    html! {
+        li data-vm-administrator=(kind) data-vm-id=(who)
+            data-vm-added-by=(entry.added_by) data-vm-added-at=(entry.added_at.text())
+        {
+            span.who-is { (person.row()) }
+            span.grant-who {
+                "added by " (added_by_words(&entry.added_by)) " on "
+                time datetime=(entry.added_at.text()) { (when(entry.added_at)) }
+            }
+            a.btn.quiet.danger data-vm-remove
+                href={(DashboardPattern::RemoveAdministrator.word()) "?" (kind) "=" (theme::query_value(who))}
+                aria-label={"Remove " (who)}
+            {
+                (Icon::Cross.svg())
+                span { "Remove" }
+            }
+        }
+    }
+}
+
+/// The form that adds an entry to the administrators' list.
+fn administrator_form(form: &AdministratorForm) -> Markup {
+    let described = |help: &'static str, error: &'static str, words: Option<&str>| -> String {
+        if words.is_some() {
+            format!("{help} {error}")
+        } else {
+            help.to_owned()
+        }
+    };
+    let choices = [
+        (EntryKind::Email, "Email address"),
+        (EntryKind::User, "User id"),
+        (EntryKind::Group, "Group"),
+    ];
+    html! {
+        form.card data-vm-form="administrator" aria-label="Add a Platform administrator" method="post" action=(DashboardPattern::AdminAdministrators.word()) {
+            div.field {
+                label for="kind" { "Add" }
+                div.control {
+                    select id="kind" name="kind"
+                        aria-describedby=(described("who-help", "kind-error", form.kind_error))
+                        aria-invalid=[form.kind_error.is_some().then_some("true")]
+                    {
+                        @for (kind, words) in choices {
+                            option value=(kind.word()) selected[form.kind.as_deref() == Some(kind.word())] { (words) }
+                        }
+                    }
+                    (theme::chevron())
+                }
+                @if let Some(words) = form.kind_error { (field_error("kind", words)) }
+            }
+            div.field {
+                label for="who" { "Who" }
+                div.control {
+                    input id="who" type="text" name="who" value=(form.who) autocomplete="off" spellcheck="false"
+                        aria-describedby=(described("who-help", "who-error", form.who_error))
+                        aria-invalid=[form.who_error.is_some().then_some("true")];
+                }
+                @if let Some(words) = form.who_error { (field_error("who", words)) }
+            }
+            p.help id="who-help" { "An address of someone who has not signed in here yet is kept until they do, and is theirs from that sign-in on." }
+            div.form-actions { button type="submit" class="primary" { "Add administrator" } }
+        }
+    }
+}
+
+/// How people's Groups were read at their last sign-in or renewal, counted,
+/// and what that means when some were not read.
+fn groups_read(counts: GroupsCounts) -> Markup {
+    let missed = counts.elsewhere.saturating_add(counts.unreadable);
+    html! {
+        section.section {
+            h2 id="groups-read-heading" { "Groups at sign-in" }
+            dl.facts data-vm-groups-read
+                data-vm-count-read=(counts.read)
+                data-vm-count-elsewhere=(counts.elsewhere)
+                data-vm-count-unreadable=(counts.unreadable)
+                data-vm-count-absent=(counts.absent)
+            {
+                dt { "Read" } dd { (counts.read) }
+                dt { "Elsewhere" } dd { (counts.elsewhere) }
+                dt { "Unreadable" } dd { (counts.unreadable) }
+                dt { "Absent" } dd { (counts.absent) }
+            }
+            @if missed > 0 {
+                p.help { "The company's sign-in has Groups for " (missed) " of these people that were not read: a Grant or a sharing given to a Group does not reach them." }
+            } @else if counts.read == 0 && counts.absent > 0 {
+                p.help { "No sign-in has carried Groups: this identity provider may not send them. People can be named one by one." }
+            }
+        }
+    }
+}
+
+/// The notice of `?changed=` on the installation's page.
+fn administrators_notice(notice: AdministratorsNotice) -> Markup {
+    let words = match notice {
+        AdministratorsNotice::Added => "Added to the Platform administrators.",
+        AdministratorsNotice::Removed => "Removed from the Platform administrators.",
+        AdministratorsNotice::Nothing => "Nothing changed: the list was already so.",
+    };
+    theme::notice(
+        Mark::Info,
+        NoticeAttrs {
+            role: Some(Role::Status),
+            notice: Some(notice.word()),
+            ..NoticeAttrs::default()
+        },
+        words,
     )
+}
+
+/// `GET /admin/administrators/remove`: the page that asks before `named` is
+/// removed from the administrators' list; of an entry not on it, that, with
+/// no form.
+pub(crate) fn confirm_remove_administrator(
+    viewer: &Viewer<'_>,
+    named: &Named,
+    kept: Option<&Entry>,
+) -> Answer {
+    let who = administrator_who(named);
+    let kind = named.stored_kind().word();
+    let title = format!("Remove {who} from the administrators?");
+    let installation = DashboardPattern::Installation.word();
+    let main = match kept {
+        Some(_) => html! {
+            div.confirm {
+                (theme::state_title(Mark::Warn, Icon::Stop, &title))
+                p.lead {
+                    code { (who) } " stops being a Platform administrator at once, unless a Group on the list still makes them one."
+                }
+                div.actions {
+                    form data-vm-form="remove-administrator" method="post" action=(DashboardPattern::RemoveAdministrator.word()) {
+                        input type="hidden" name="kind" value=(kind);
+                        input type="hidden" name="who" value=(who);
+                        button type="submit" class="danger-fill" {
+                            (Icon::Stop.svg())
+                            "Remove"
+                        }
+                    }
+                    a.btn.quiet data-vm-back href=(installation) { "Keep it" }
+                }
+            }
+        },
+        None => html! {
+            div.confirm {
+                (theme::state_title(Mark::Info, Icon::Unknown, &title))
+                p.lead { code { (who) } " is not on the list of administrators, so there is nothing to remove." }
+                div.actions {
+                    a.btn.quiet data-vm-back href=(installation) { "Back to the installation" }
+                }
+            }
+        },
+    };
+    pages::page(StatusCode::OK, viewer, &title, Layout::Card, &main)
+}
+
+/// A change of the administrators' list that did not go through: the
+/// status, the refusal's `reason` and its words, the way back.
+pub(crate) fn administrators_not_changed(
+    viewer: &Viewer<'_>,
+    status: StatusCode,
+    reason: &str,
+    words: &str,
+) -> Answer {
+    let main = html! {
+        (theme::state_title(Mark::Error, Icon::Cross, "Not changed"))
+        p data-vm-error=(reason) role="alert" { (words) }
+        div.actions {
+            a.btn.primary data-vm-back href=(DashboardPattern::Installation.word()) {
+                (Icon::Back.svg())
+                "Back to the installation"
+            }
+        }
+    };
+    pages::page(status, viewer, "Not changed", Layout::Card, &main)
 }
 
 /// `GET /admin/outbound`: the outbound list, read only (blackbox/

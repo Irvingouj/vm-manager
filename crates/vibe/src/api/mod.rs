@@ -36,6 +36,7 @@ use std::time::Duration;
 use axum::Router;
 use hyper::HeaderMap;
 
+use crate::administrators::Standing;
 use crate::api_path::ApiPattern;
 use crate::app_logs::Logs;
 use crate::oidc::Oidc;
@@ -53,6 +54,7 @@ use crate::storage::Storage;
 use crate::tool_credentials::{self, Digest, Presented, ToolCredentials};
 use crate::user::{ProviderGroup, User};
 mod admin;
+mod administrators;
 mod applications;
 mod credentials;
 mod error;
@@ -69,8 +71,9 @@ pub(crate) use admin::{
     AdminRead, AdminResourcePage, AdminResourceRead, CutDeclared, EntriesView, MAX_ADMIN_PAGE,
     Which,
 };
+pub use administrators::made_on_host;
 pub(crate) use applications::ListChanged;
-pub(crate) use error::Unidentified;
+pub(crate) use error::{ApiError, Unidentified};
 use extract::{Administrators, Anyone, ApiRoute, Finished, SetupOrAdministrators, Then, Users};
 pub(crate) use extract::{Caller, Callers, RequestId};
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
@@ -81,9 +84,12 @@ pub(crate) use wire::{AdminResourceView, AdminResourcesView};
 pub struct Signing {
     /// The stand-in sign-in is on.
     pub stand_in: bool,
-    /// With the stand-in, the Group whose members are Platform
-    /// administrators (`--administrators-group`).
-    pub administrators: Option<Arc<str>>,
+    /// With the stand-in, a Group whose members are Platform
+    /// administrators besides the list (`--administrators-group`, the
+    /// stand-in's own way to state one).
+    pub stand_in_group: Option<Arc<str>>,
+    /// The administrators' list, followed from the platform database.
+    pub administrators: Arc<crate::administrators::Administrators>,
     /// OIDC, when the program has an installation's key and no stand-in.
     pub oidc: Option<Arc<Oidc>>,
     /// Where the setup credential and the connection are kept.
@@ -206,18 +212,36 @@ impl Api {
         }
     }
 
-    /// The Group whose members are Platform administrators now: the
-    /// connection's in use, else the stand-in's.
-    fn administrators(&self) -> Option<Arc<str>> {
-        match self.signing.oidc.as_ref().and_then(|o| o.connected()) {
-            Some(connected) => Some(Arc::clone(&connected.administrators)),
-            None => self.signing.administrators.as_ref().map(Arc::clone),
-        }
+    /// Whether `user` is a Platform administrator now: the one decision
+    /// (crate::administrators), of the list, the User and the stand-in's
+    /// Group.
+    pub(crate) fn administrator_standing(&self, user: &User) -> Standing {
+        let stand_in = self
+            .signing
+            .stand_in_group
+            .as_deref()
+            .map(ProviderGroup::borrowed);
+        self.signing
+            .administrators
+            .standing(user, stand_in.as_ref())
     }
 
+    /// The administrators' list.
+    pub(crate) fn administrators(&self) -> &crate::administrators::Administrators {
+        &self.signing.administrators
+    }
+
+    /// How many people's Groups were read in each state.
+    pub(crate) async fn groups_counts(
+        &self,
+    ) -> Result<crate::oidc::connection::GroupsCounts, DbError> {
+        crate::oidc::connection::groups_counts(&self.signing.database).await
+    }
+
+    /// Whether `user` is a Platform administrator now, known: a list that
+    /// is not known now makes nobody one.
     pub(crate) fn is_administrator(&self, user: &User) -> bool {
-        self.administrators()
-            .is_some_and(|group| user.is_in(&ProviderGroup::borrowed(&group)))
+        self.administrator_standing(user) == Standing::Administrator
     }
 
     /// Who a request is from: its `Authorization` header decides alone when
@@ -507,6 +531,14 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
         &route()
             .small()
             .put(Administrators, resources::location::<H>)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::Administrators,
+        &route()
+            .administrators()
+            .get(Administrators, administrators::list::<H>)
+            .post(Administrators, administrators::change::<H>)
             .finish(),
     );
     table.register(

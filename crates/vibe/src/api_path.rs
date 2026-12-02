@@ -56,6 +56,7 @@ words! {
         Location => "/v1/resources/{name}/location",
         OutboundHosts => "/v1/outbound-hosts",
         OutboundHost => "/v1/outbound-hosts/{entry}",
+        Administrators => "/v1/administrators",
     }
 }
 
@@ -98,6 +99,7 @@ pub(crate) enum ApiPath<'a> {
     Location(&'a str),
     OutboundHosts,
     OutboundHost(&'a str),
+    Administrators,
 }
 
 impl ApiPath<'_> {
@@ -134,6 +136,7 @@ impl ApiPath<'_> {
             Self::Location(_) => ApiPattern::Location,
             Self::OutboundHosts => ApiPattern::OutboundHosts,
             Self::OutboundHost(_) => ApiPattern::OutboundHost,
+            Self::Administrators => ApiPattern::Administrators,
         }
     }
 
@@ -217,7 +220,8 @@ impl fmt::Display for ApiPath<'_> {
             | Self::AdminGrants
             | Self::OperationLog
             | Self::Resources
-            | Self::OutboundHosts => (None, None),
+            | Self::OutboundHosts
+            | Self::Administrators => (None, None),
         };
         let mut parts = [first, second].into_iter().flatten();
         let mut rest = self.pattern().word();
@@ -337,6 +341,7 @@ mod tests {
             ApiPath::Location(name),
             ApiPath::OutboundHosts,
             ApiPath::OutboundHost(name),
+            ApiPath::Administrators,
         ]
     }
 
@@ -450,7 +455,8 @@ mod tests {
                     | ApiPath::AdminGrants
                     | ApiPath::OperationLog
                     | ApiPath::Resources
-                    | ApiPath::OutboundHosts => String::new(),
+                    | ApiPath::OutboundHosts
+                    | ApiPath::Administrators => String::new(),
                     _ => format!("name={}", encoded(name)),
                 };
                 assert_eq!(captures, expected, "{sent}");

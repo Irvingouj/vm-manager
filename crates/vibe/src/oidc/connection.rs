@@ -13,6 +13,11 @@
 //! older one, so two connections made at once end with the later one in
 //! use.
 //!
+//! **The administrators.** A connection names whom it adds to the
+//! administrators' list (crate::administrators), in the same transaction as
+//! it is stored; one that would leave the list empty is refused before the
+//! provider is asked. The list is no part of the connection.
+//!
 //! **Over an earlier one.** When the issuer or the client id differ, every
 //! session (with its Application sessions and codes), every tool
 //! credential that came from a sign-in and every sign-in of the tool
@@ -32,12 +37,17 @@ use sha2::{Digest, Sha256};
 use super::Oidc;
 use super::provider::Provider;
 use super::settings::{self, DEFAULT_GROUPS_CLAIM, Settings};
+use crate::administrators::{self, AddedBy, Applied, Change, Empty, Made};
 use crate::answer::{Answer, RefusalReason};
+use crate::bounded::AtMost;
 use crate::calendar::Timestamp;
 use crate::credentials::secret::ClientSecret;
 use crate::log;
+use crate::open::ObjectOnly;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
 use crate::trust::ConfigError;
+use crate::user::UserId;
+use crate::who::{Asked as WhoAsked, Entry, EntryIn, EntryView, Takes};
 
 /// The longest client id taken, in bytes.
 pub const MAX_CLIENT_ID: usize = 256;
@@ -68,7 +78,6 @@ pub struct Stored {
     pub client_secret: Vec<u8>,
     pub groups_claim: String,
     pub scopes: Vec<String>,
-    pub administrators_group: String,
     pub connected_at: Timestamp,
     pub connected_by: String,
     pub generation: i64,
@@ -78,7 +87,8 @@ impl Stored {
     /// What `GET /v1/oidc` and `PUT /v1/oidc` answer: never the secret.
     pub fn view(&self) -> ConnectionView<'_> {
         ConnectionView {
-            administrators_group: &self.administrators_group,
+            administrators: None,
+            groups_read: None,
             client_id: &self.client_id,
             connected_at: self.connected_at,
             connected_by: &self.connected_by,
@@ -90,23 +100,89 @@ impl Stored {
 }
 
 /// What `GET /v1/oidc` and `PUT /v1/oidc` answer (members in the order they
-/// are written, by name).
+/// are written, by name): `PUT`'s with the administrators' list as it is
+/// after, `GET`'s with how people's Groups were read.
 #[derive(Serialize)]
 pub struct ConnectionView<'a> {
-    administrators_group: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    administrators: Option<Vec<EntryView<'a>>>,
     client_id: &'a str,
     connected_at: Timestamp,
     connected_by: &'a str,
     groups_claim: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    groups_read: Option<GroupsCounts>,
     issuer: &'a str,
     scopes: &'a [String],
+}
+
+impl<'a> ConnectionView<'a> {
+    /// With how many people's Groups were read in each state (`GET`).
+    #[must_use]
+    pub fn with_counts(mut self, counts: GroupsCounts) -> Self {
+        self.groups_read = Some(counts);
+        self
+    }
+
+    /// With the administrators' list (`PUT`).
+    #[must_use]
+    pub fn with_administrators(mut self, list: &'a [Entry]) -> Self {
+        self.administrators = Some(list.iter().map(EntryView::of).collect());
+        self
+    }
+}
+
+/// The people who have signed in, counted by the state their Groups were
+/// read in at their last sign-in or renewal (blackbox/CONTRACT.md, "Group
+/// information that is missing is said"). Someone who has not signed in
+/// since the state was kept is in none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct GroupsCounts {
+    pub read: i64,
+    pub elsewhere: i64,
+    pub unreadable: i64,
+    pub absent: i64,
+}
+
+impl FromRow for GroupsCounts {
+    type Error = DbError;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        Ok(Self {
+            read: column(row, "read")?,
+            elsewhere: column(row, "elsewhere")?,
+            unreadable: column(row, "unreadable")?,
+            absent: column(row, "absent")?,
+        })
+    }
+}
+
+/// The counts of [`GroupsCounts`], read.
+pub async fn groups_counts(database: &PlatformDatabase) -> Result<GroupsCounts, DbError> {
+    let row = database
+        .pool()
+        .run(async |client: &mut Client| {
+            client
+                .query_one(
+                    "SELECT count(*) FILTER (WHERE groups_read = 'read') AS read,
+                            count(*) FILTER (WHERE groups_read = 'elsewhere') AS elsewhere,
+                            count(*) FILTER (WHERE groups_read = 'unreadable') AS unreadable,
+                            count(*) FILTER (WHERE groups_read = 'absent') AS absent
+                       FROM users",
+                    &[],
+                )
+                .await
+                .map_err(DbError::from)
+        })
+        .await?;
+    GroupsCounts::from_row(&row)
 }
 
 /// The columns [`Stored`] reads, each by its label.
 macro_rules! COLUMNS {
     () => {
         concat!(
-            "issuer, client_id, client_secret, groups_claim, scopes, administrators_group, connected_at, connected_by, generation"
+            "issuer, client_id, client_secret, groups_claim, scopes, connected_at, connected_by, generation"
         )
     };
 }
@@ -138,7 +214,6 @@ impl FromRow for Stored {
             client_secret: column(row, "client_secret")?,
             groups_claim: column(row, "groups_claim")?,
             scopes: column(row, "scopes")?,
-            administrators_group: column(row, "administrators_group")?,
             connected_at: column(row, "connected_at")?,
             connected_by: column(row, "connected_by")?,
             generation: column(row, "generation")?,
@@ -169,34 +244,39 @@ pub enum By<'a> {
     /// The setup credential whose SHA-256 this is.
     Setup(&'a [u8; 32]),
     /// A Platform administrator.
-    User(&'a str),
+    User(&'a UserId),
 }
 
 impl By<'_> {
     fn name(&self) -> &str {
         match self {
             Self::Setup(_) => BY_SETUP,
-            Self::User(id) => id,
+            Self::User(id) => id.as_str(),
+        }
+    }
+
+    /// Who adds the entries the connection names.
+    fn adding(&self) -> administrators::By<'_> {
+        match self {
+            Self::Setup(_) => administrators::By::Agent(AddedBy::SetupCredential),
+            Self::User(id) => administrators::By::User(id),
         }
     }
 }
 
-/// A connection in use: its settings, its provider, and the Group whose
-/// members are Platform administrators.
+/// A connection in use: its settings and its provider.
 pub struct Connected {
     pub settings: Arc<Settings>,
     pub provider: Arc<Provider>,
-    pub administrators: Arc<str>,
 }
 
 impl Connected {
     /// The error is a message for the operator.
-    pub fn new(settings: Settings, administrators: &str) -> Result<Self, ConfigError> {
+    pub fn new(settings: Settings) -> Result<Self, ConfigError> {
         let settings = Arc::new(settings);
         Ok(Self {
             provider: Arc::new(Provider::new(Arc::clone(&settings))?),
             settings,
-            administrators: Arc::from(administrators),
         })
     }
 }
@@ -225,8 +305,12 @@ impl Live {
 /// A connection asked for, checked.
 struct Asked {
     settings: Settings,
-    administrators_group: String,
+    /// Whom it adds to the administrators' list, in the body's order.
+    administrators: Vec<WhoAsked>,
 }
+
+/// The most entries `administrators` holds.
+const MAX_NAMED: usize = 100;
 
 /// The body of `PUT /v1/oidc`, read: an object with exactly these members.
 /// It holds the client secret, so it has no `Debug`, and no message about it
@@ -237,14 +321,15 @@ pub struct ConnectionBody {
     issuer: String,
     client_id: String,
     client_secret: crate::hidden::HiddenText,
-    administrators_group: String,
+    #[serde(default, deserialize_with = "crate::who::given")]
+    administrators: Option<AtMost<MAX_NAMED, ObjectOnly<EntryIn>>>,
     groups_claim: Option<String>,
     scopes: Option<String>,
 }
 
 /// What the body `PUT /v1/oidc` takes looks like, for the answer to one that
 /// does not.
-pub const FORM: &str = r#"{ "issuer": "<URL>", "client_id": "<id>", "client_secret": "<secret>", "administrators_group": "<Group>", "groups_claim": "<claim>" (optional), "scopes": "<scope> <scope> ..." (optional) }"#;
+pub const FORM: &str = r#"{ "issuer": "<URL>", "client_id": "<id>", "client_secret": "<secret>", "administrators": [ { "user": "<user id>" } | { "group": "<Group>" } | { "email": "<address>" }, ... ] (optional, 1 to 100), "groups_claim": "<claim>" (optional), "scopes": "<scope> <scope> ..." (optional) }"#;
 
 fn malformed(problem: &str) -> Answer {
     Answer::error(
@@ -256,11 +341,10 @@ fn malformed(problem: &str) -> Answer {
 
 /// The body of `PUT /v1/oidc`, checked; the refusal when it is not valid. No
 /// message repeats anything of the body: it holds the client secret.
-fn check_body(body: &ConnectionBody) -> Result<Asked, Answer> {
+fn check_body(body: ConnectionBody) -> Result<Asked, Answer> {
     let issuer = body.issuer.as_str();
     let client_id = body.client_id.as_str();
     let client_secret = body.client_secret.as_str();
-    let administrators_group = body.administrators_group.as_str();
     let groups_claim = body.groups_claim.as_deref();
     let scopes = body.scopes.as_deref();
     if !crate::resources::fits_text(client_id, MAX_CLIENT_ID) {
@@ -271,11 +355,6 @@ fn check_body(body: &ConnectionBody) -> Result<Asked, Answer> {
     if !crate::resources::fits_text(client_secret, MAX_CLIENT_SECRET) {
         return Err(malformed(
             "client_secret must be 1 to 1,024 bytes without control characters",
-        ));
-    }
-    if !crate::resources::fits_text(administrators_group, MAX_GROUP) {
-        return Err(malformed(
-            "administrators_group must be a Group: 1 to 256 bytes without control characters",
         ));
     }
     if groups_claim.is_some_and(|claim| !crate::resources::fits_text(claim, MAX_GROUP)) {
@@ -291,6 +370,19 @@ fn check_body(body: &ConnectionBody) -> Result<Asked, Answer> {
     if issuer.len() > MAX_TEXT {
         return Err(invalid_issuer("it is longer than 2,048 bytes"));
     }
+    let mut administrators = Vec::new();
+    if let Some(AtMost(entries)) = body.administrators {
+        if entries.is_empty() || entries.len() > MAX_NAMED {
+            return Err(malformed("administrators must be 1 to 100 entries"));
+        }
+        for (index, ObjectOnly(entry)) in entries.into_iter().enumerate() {
+            administrators.push(
+                entry
+                    .read(Takes::Administrators)
+                    .map_err(|problem| malformed(&format!("administrators[{index}]: {problem}")))?,
+            );
+        }
+    }
     settings::check_issuer(issuer).map_err(invalid_issuer)?;
     Ok(Asked {
         settings: Settings {
@@ -300,7 +392,7 @@ fn check_body(body: &ConnectionBody) -> Result<Asked, Answer> {
             groups_claim: groups_claim.unwrap_or(DEFAULT_GROUPS_CLAIM).to_owned(),
             scopes: settings::scopes(scopes),
         },
-        administrators_group: administrators_group.to_owned(),
+        administrators,
     })
 }
 
@@ -314,11 +406,27 @@ fn invalid_issuer(why: impl std::fmt::Display) -> Answer {
     )
 }
 
-/// The setup credential named was not the live one when the connection was
-/// stored (used up, replaced or expired in between): the caller answers `401`.
-#[derive(Debug, thiserror::Error)]
-#[error("the setup credential is not the live one")]
-pub struct SetupUsedUp;
+/// Why a connection asked for was not taken, when the API says it in its
+/// own words (crate::api); nothing was changed.
+#[derive(Debug)]
+pub enum NotConnected {
+    /// The setup credential named was not the live one when the connection
+    /// was stored (used up, replaced or expired in between): `401`.
+    SetupUsedUp,
+    /// The administrators' list would be empty: `409` `no-administrator`.
+    NoAdministrator,
+    /// More than one person has this address: `409` `ambiguous-email`.
+    AmbiguousEmail(String),
+    /// The list would hold more than 100: `409` `too-many`, with the
+    /// entries it would have added.
+    TooMany(Vec<Entry>),
+}
+
+/// What storing a connection came to.
+enum Storing {
+    Stored(Box<Stored>, Made),
+    NotConnected(NotConnected),
+}
 
 log::record_type! {
     /// The platform could not prepare its calls to the identity provider.
@@ -330,7 +438,6 @@ log::record_type! {
     OidcConnected<'a> = "oidc-connected", Info {
         issuer: &'a str,
         client_id: &'a str,
-        administrators_group: &'a str,
         by: &'a str,
     }
 }
@@ -347,16 +454,13 @@ impl Oidc {
         else {
             return Ok(false);
         };
-        let connected = Connected::new(
-            Settings {
-                issuer: stored.issuer.clone(),
-                client_id: stored.client_id.clone(),
-                client_secret: ClientSecret::new(secret),
-                groups_claim: stored.groups_claim.clone(),
-                scopes: stored.scopes.clone(),
-            },
-            &stored.administrators_group,
-        )?;
+        let connected = Connected::new(Settings {
+            issuer: stored.issuer.clone(),
+            client_id: stored.client_id.clone(),
+            client_secret: ClientSecret::new(secret),
+            groups_claim: stored.groups_claim.clone(),
+            scopes: stored.scopes.clone(),
+        })?;
         self.live.set(stored.generation, Arc::new(connected));
         Ok(true)
     }
@@ -364,12 +468,27 @@ impl Oidc {
     /// `PUT /v1/oidc`, once who asks has been let through and the program
     /// can take a connection: the body (`400`), the provider (`422`), then
     /// the connection stored and put in use. A refusal changes nothing.
-    pub async fn connect(&self, body: ConnectionBody, by: By<'_>) -> Result<Answer, SetupUsedUp> {
-        let asked = match check_body(&body) {
+    pub async fn connect(&self, body: ConnectionBody, by: By<'_>) -> Result<Answer, NotConnected> {
+        let asked = match check_body(body) {
             Ok(asked) => asked,
             Err(refused) => return Ok(refused),
         };
-        let connected = match Connected::new(asked.settings, &asked.administrators_group) {
+        // A connection that names nobody over an empty list is refused
+        // before the provider is asked (it is asked again, under the list's
+        // lock, when the connection is stored).
+        if asked.administrators.is_empty() {
+            let empty = self
+                .database
+                .pool()
+                .run(async |client: &mut Client| administrators::is_empty(client).await)
+                .await;
+            match empty {
+                Ok(true) => return Err(NotConnected::NoAdministrator),
+                Ok(false) => {}
+                Err(error) => return Ok(Answer::unavailable(&error)),
+            }
+        }
+        let connected = match Connected::new(asked.settings) {
             Ok(connected) => connected,
             Err(message) => {
                 log::report(&OidcConnectFailed {
@@ -413,35 +532,46 @@ impl Oidc {
                 "the platform could not seal the client secret: try again shortly",
             ));
         };
-        let stored = match store(&self.database, &connected, &sealed, by).await {
-            Ok(Some(stored)) => stored,
-            Ok(None) => return Err(SetupUsedUp),
+        let change = Change {
+            add: asked.administrators,
+            remove: Vec::new(),
+        };
+        // A lost answer of this write leaves the list's memory as it was:
+        // a connection only adds, so memory never grants what the platform
+        // database does not, and the follower reads the list within its
+        // second.
+        let (stored, made) = match store(&self.database, &connected, &sealed, by, change).await {
+            Ok(Storing::Stored(stored, made)) => (*stored, made),
+            Ok(Storing::NotConnected(why)) => return Err(why),
             Err(error) => return Ok(Answer::unavailable(&error)),
         };
+        self.administrators.made(&made);
         log::report(&OidcConnected {
             issuer: &stored.issuer,
             client_id: &stored.client_id,
-            administrators_group: &stored.administrators_group,
             by: &stored.connected_by,
         });
-        let view = stored.view();
+        made.report(by.name());
+        let view = stored.view().with_administrators(&made.list);
         self.live.set(stored.generation, Arc::new(connected));
         Ok(Answer::json(StatusCode::OK, &view))
     }
 }
 
 /// Stores the connection in one transaction: the setup credential used up
-/// (`None` when it is not live any more), the connection written, and when
-/// the issuer or the client id changed, what came from the earlier one
-/// deleted.
+/// (refused when it is not live any more), the entries it names added to
+/// the administrators' list (refused when the list would be empty or past
+/// its bound, or an address is two people's), the connection written, and
+/// when the issuer or the client id changed, what came from the earlier
+/// one deleted (the list stays).
 async fn store(
     database: &PlatformDatabase,
     connected: &Connected,
     sealed: &[u8],
     by: By<'_>,
-) -> Result<Option<Stored>, DbError> {
+    change: Change,
+) -> Result<Storing, DbError> {
     let settings = &connected.settings;
-    let administrators: &str = &connected.administrators;
     let by_name = by.name();
     database
         .pool()
@@ -455,9 +585,33 @@ async fn store(
                     )
                     .await?;
                 if used != 1 {
-                    return Ok(None);
+                    return Ok(Storing::NotConnected(NotConnected::SetupUsedUp));
                 }
             }
+            let made = match administrators::apply(
+                &transaction,
+                by.adding(),
+                change,
+                Empty::NoAdministrator,
+            )
+            .await?
+            {
+                Applied::Made(made) => made,
+                Applied::NoAdministrator | Applied::LastAdministrator(_) => {
+                    return Ok(Storing::NotConnected(NotConnected::NoAdministrator));
+                }
+                Applied::AmbiguousEmail(email) => {
+                    return Ok(Storing::NotConnected(NotConnected::AmbiguousEmail(email)));
+                }
+                Applied::TooMany(added) => {
+                    return Ok(Storing::NotConnected(NotConnected::TooMany(added)));
+                }
+                // The body's reader refuses both before (an address that is
+                // none; the same entry twice is one).
+                Applied::NotAnAddress | Applied::SameInBoth(_) => {
+                    return Err(DbError::unexpected("an entry the body's reader took"));
+                }
+            };
             let earlier = transaction
                 .query_opt(
                     "SELECT issuer, client_id FROM oidc_connection WHERE id = 1 FOR UPDATE",
@@ -468,13 +622,12 @@ async fn store(
                 .query_one(
                     concat!(
                         "INSERT INTO oidc_connection (id, issuer, client_id, client_secret,
-                             groups_claim, scopes, administrators_group, connected_by)
-                         VALUES (1, $1, $2, $3, $4, $5, $6, $7)
+                             groups_claim, scopes, connected_by)
+                         VALUES (1, $1, $2, $3, $4, $5, $6)
                          ON CONFLICT (id) DO UPDATE SET
                              issuer = excluded.issuer, client_id = excluded.client_id,
                              client_secret = excluded.client_secret,
                              groups_claim = excluded.groups_claim, scopes = excluded.scopes,
-                             administrators_group = excluded.administrators_group,
                              connected_by = excluded.connected_by, connected_at = now(),
                              generation = oidc_connection.generation + 1
                          RETURNING ",
@@ -486,7 +639,6 @@ async fn store(
                         &sealed,
                         &settings.groups_claim,
                         &settings.scopes,
-                        &administrators,
                         &by_name,
                     ],
                 )
@@ -507,8 +659,9 @@ async fn store(
                     transaction.execute(statement, &[]).await?;
                 }
             }
+            let stored = Stored::from_row(&row)?;
             transaction.commit().await?;
-            Stored::from_row(&row).map(Some)
+            Ok(Storing::Stored(Box::new(stored), made))
         })
         .await
 }
@@ -529,11 +682,10 @@ mod record_tests {
             &OidcConnected {
                 issuer: "https://i",
                 client_id: "c",
-                administrators_group: "g",
                 by: "u",
             },
             Severity::Info,
-            r#"{"administrators_group":"g","by":"u","client_id":"c","event":"oidc-connected","issuer":"https://i","time_ms":0}"#,
+            r#"{"by":"u","client_id":"c","event":"oidc-connected","issuer":"https://i","time_ms":0}"#,
         );
     }
 }

@@ -4083,3 +4083,114 @@ Measured on the development machine and written into ADR 0024, "Measured": the t
 - **Code that breaks out of the engine itself** (a fault of V8 that lets an Application's code run as the engine process, outside everything the platform gives it). The program trusts what its engine process says (the size of a call, the time a request has left, which request a call is for): the part of that process that speaks to the program is the platform's own code, and an Application's code can make it say only what it lets it. Code that has taken the process over can say anything, and what the program does then (a message past its bound, a call given a false size, a request named that is not its own) is not held in this version; nor is that process denied the rest of the system, as the bullet above says. The product owner's decision of 2026-11-29: both come together, with the confinement of the engine process, when the platform is to run code of people it does not trust (ADR 0024, "What the program trusts").
 - Windows: the ticket "The tool on Linux, macOS and Windows, installed as an npm package".
 - Setting the limits (the 2 GiB, the 2 minutes, the 64 processes): the ticket "Limits per request".
+
+## The administrators' list, and Group information that is missing (ticket: The administrators are a list of people and Groups, and missing Group information is said)
+
+The first ticket of ADR 0025 (the product owner's decisions of 2026-11-29). Until it, the Platform administrators were the members of one Group the identity provider reported, and a token that brought no Groups was read as "no Groups" without a word. What is marked "chosen by the agent" is technical and stands until somebody finds a reason against it.
+
+### The list
+
+- **The platform keeps one list of administrators**, in the platform database. An entry names a person or a Group: `{ "user": "<user id>" }`, `{ "group": "<Group>" }`, or **`{ "email": "<address>" }`: a person who has not signed in here yet** (below). A user id, a Group and an address are each 1 to 256 bytes with no control character; an address has exactly one `@`, with something on each side of it. At most 100 entries. There is no `{ "everyone": true }`.
+- **A User is a Platform administrator** when their id is on the list or one of their Groups, as last read, is. It is decided at each request; nothing else makes one. Being on the list by name needs no Group at all.
+- **The list is empty until its first entry, and never again after**: a change that would leave it empty is refused (`last-administrator`).
+- **An entry, wherever it is answered** (the API, the tool, the page): `{ "user", "name", "email", "added_by", "added_at" }` (`name` and `email` as the platform last read them at a sign-in, null when never or with the stand-in), `{ "group", "added_by", "added_at" }`, or `{ "email", "pending": true, "added_by", "added_at" }`. `added_by` is a user id, or one of three words: `setup-credential` (added while OIDC was connected with it), `host` (added with the command on the installation's host) or `upgrade` (the Group of an installation connected before this ticket). The list is in the order the entries were added.
+- **Naming a person by their email address.** `{ "email": "<address>" }` in a change (letter case ignored, as in sharing):
+  - exactly one person who signed in here has that address: the entry kept is that person's `{ "user": ... }`, as sharing keeps it;
+  - more than one has it: `409` `ambiguous-email`, with `error.entry`, as sharing;
+  - nobody has it: **the entry is kept as it is, pending**. (Sharing and the Contributors' list still answer `unknown-email` there until the next ticket.)
+  - **Someone whose provider said it did not check their address is known by no address.** A person whose last sign-in or renewal had `email_verified` `false` is not the "one person" above and is not counted among the "more than one": their address named in `add` is kept pending, as nobody's (and their own sign-in does not bind it, below), and named in `remove` it takes away the pending entry only, never their own. Otherwise the rule below could be walked round: a person who signs in first with an address they only claim would be given the entry an administrator later means for its owner. It holds wherever a person is named by an address: sharing and the Contributors' list answer `unknown-email` for such an address. From the sign-in or renewal at which the provider no longer says `false`, they are known by their address again.
+- **A pending entry becomes a person at the sign-in that first brings its address.** When someone signs in (or their session is renewed) with an ID token whose `email` is the address, letter case ignored, the entry becomes that person's `{ "user": ... }` in the same place, with the same `added_by` and `added_at`, in the same act as their record is written: **the session that sign-in makes is a Platform administrator's from its first request.** When that person is on the list already, the pending entry goes. The program's log has `{"event":"pending-email-bound","list":"administrators","user","email"}`.
+  - **Not when the provider says it did not check the address**: a token with `email_verified` `false` binds nothing; the entry stays pending and the log has `{"event":"pending-email-not-bound","list":"administrators","user","email","reason":"not-verified"}`, once a sign-in. A token without `email_verified` binds (some providers never send it; chosen by the agent, and whether such an address may be named at all is the next ticket's question for the product owner).
+  - The address decides once. Afterwards the entry is the person's id: a changed address at the provider changes nothing, and somebody else who later signs in with the old address gets nothing.
+  - Two people with one address: the first to sign in with it is the one. With the stand-in, which keeps no record of people, a pending entry stays pending.
+- **With the stand-in** a User is also a Platform administrator when one of their stated Groups is the one `--administrators-group` names, as before: that option is the stand-in's own way to state one, for tests and the local run. The list works with the stand-in as with OIDC (stated ids and Groups are compared with its entries).
+
+### On the platform's API
+
+- `GET /v1/administrators`, by a Platform administrator: `200`, `{ "administrators": [ <entry>, ... ] }`.
+- `POST /v1/administrators`, by a Platform administrator, with `{ "add": [ <entry>, ... ], "remove": [ <entry>, ... ] }` (each optional, together 1 to 100 entries; an entry is one of the three forms): the change is made whole or not at all. `200`, `{ "administrators": [...], "added": [...], "removed": [...] }`: the list as it is after, the entries this request added and those it removed, as kept, as "Contributors and sharing: On the platform's API" says of its `added` and `removed`.
+  - Adding an entry that is there and removing one that is not change nothing and are not refused. `{ "email": ... }` in `remove` takes away the one person's entry whom the platform knows by that address, or else the pending entry of that address.
+  - `400` `malformed`: as for the Contributors (the same entry in `add` and `remove`, an entry that names two things or none, `everyone`, no entry in all, more than 100, a value that is no user id, Group or address).
+  - After those: `409` `ambiguous-email`; `409` `last-administrator` (the list would be empty; `error.entries` has the entries the request would have removed); `409` `too-many` (more than 100 after the whole change; `error.entries` has those it would have added). Each changes nothing.
+  - **An administrator may take themselves off** when an entry is left. Nothing checks that what is left can sign in: the way back is the command on the host (below).
+  - The log gets `{"event":"administrators-changed","by","added":[...],"removed":[...]}` with the entries as kept, when something changed.
+  - It holds from the next request on, for every session and tool credential, with no new sign-in.
+- Everyone else: `401` without a sign-in, `403` `not-an-administrator`, in the order every administrators' request has.
+- `vibe whoami`'s and `GET /v1/me`'s `platform_administrator` say what this section decides.
+- **A change of the list whose answer is lost.** The list is among what the program holds in memory ("A write whose answer is lost"). A change answered `503` `unavailable` may or may not have been made, and may still be made after that answer. From that answer on, until the program has read the list back in a way that cannot be earlier than the write, **nobody is decided a Platform administrator, or not one, by what it held**: every administrators' request of the API is `503` `unavailable` with `retry-after`, and every administrators' page of the Dashboard (`/admin/...`) is the Dashboard's `503` page with `retry-after`; never `403` `not-an-administrator` to someone the list may still name, and never an administrators' answer to someone it may no longer name. Once it is settled, the list the program decides by is the database's: the change made whole or not at all. Where being a Platform administrator only adds to what a person is told or may open (`platform_administrator` of `GET /v1/me` and `vibe whoami`, an Application not shared with them, the Dashboard's list), they are taken as not one meanwhile (chosen by the agent). With the stand-in, the Group `--administrators-group` names decides throughout: it is no part of the list.
+
+### Connecting OIDC names the first
+
+- `PUT /v1/oidc` has no member `administrators_group` any more (it is `400` `malformed`, as any member the request does not have). It takes **`"administrators": [ <entry>, ... ]`** (optional; 1 to 100 entries of the three forms): they are added to the list, in the order the body gives them, in the same act as the connection is taken, by the asker (`added_by` the User's id, or `setup-credential`); one that is there stays as it was. Connecting never removes an entry.
+- **A connection that would leave the list empty is refused**: `409` `no-administrator`, after the body's `400` and before the provider is asked; the message says to name one with `--administrator-email`, `--administrator-user` or `--administrator-group`. Nothing is changed and the setup credential stays good.
+- The connection, wherever it is answered (`PUT` and `GET /v1/oidc`, the tool), has no `administrators_group`; `PUT`'s answer has `"administrators"`, the list as it is after. The `oidc-connected` record has no `administrators_group`; `administrators-changed` is written beside it when entries were added.
+- A connection to another issuer or client id ends the sessions as before and **leaves the list as it is**: its people's ids were the earlier provider's ("What this does not close").
+- The tool:
+
+  ```
+  vibe admin connect-oidc ... --issuer <URL> --client-id <id> \
+      (--administrator-email <address> | --administrator-user <id> | --administrator-group <Group>)... \
+      [--groups-claim <name>] [--scopes "..."] [--json]
+  ```
+
+  Each of the three may be given several times, and none at all when the list has an entry already. `--administrators-group` is no option of it any more (exit code `2`). `no-administrator` ends with exit code `3`. What it prints is the connection with `administrators`. It sends the addresses, then the ids, then the Groups, each in the order of the command line (chosen by the agent).
+- **An installation connected before this ticket keeps its administrators**: at the first start of this program its connection's Group is the list's first entry, `{ "group": ... }`, with `added_by` `upgrade` and `added_at` the time of the connection.
+
+### The tool
+
+```
+vibe admin administrators [--json]
+vibe admin administrators add (--user <id> | --email <address> | --group <Group>)... [--json]
+vibe admin administrators remove (--user <id> | --email <address> | --group <Group>)... [--json]
+```
+
+- All need a sign-in (`4`) and keep "The tool: Every command". The first prints `{ "administrators": [...] }`; the two that change print what `POST /v1/administrators` answers. In words: each entry on a line (a person by name, address and id; a Group; a pending address with the words "has not signed in yet"), who added it and when; after a change, what was added and what was removed, or that nothing changed.
+- None of the three options given, for `add` and `remove`: exit code `2`. A value that could be no user id, Group or address: exit code `2`, nothing asked.
+- The API's refusals keep their reasons: exit code `3` for `not-an-administrator`, `ambiguous-email` and `last-administrator`, `1` for the rest.
+
+### On the installation's host
+
+```
+VIBE_DATABASE_URL=postgres://... vibe setup administrator (--user <id> | --email <address> | --group <Group>)... [--json]
+```
+
+- Run beside the platform database by whoever has a shell on the installation's host, as `vibe setup` is: it needs no sign-in, no setup credential and no identity provider, and works whether the program runs or not (it brings the platform database's structure up to date first). It is the way back when nobody on the list can sign in. (Who can run it can already read the installation's key and the platform database.)
+- **It adds, and never removes.** Each entry as `POST /v1/administrators` would add it (an address one person is known by is that person's entry; an unknown one is pending), with `added_by` `host`. It prints `{ "administrators": [...], "added": [...] }`; in words, the entries added, or that each was there already.
+- `ambiguous-email` and `too-many` end it with exit code `1` and nothing added, the reason in `error.reason` with `--json`. None of the three options, or a value that is none of its kind (empty, over 256 bytes, a control character, an address without exactly one `@`): exit code `2`, nothing added, and the platform database is not opened. Its other failures are `vibe setup`'s.
+- **A running program follows within 5 seconds**, with no restart (chosen by the agent): the person or Group added is a Platform administrator from then on.
+- `vibe setup` with no more words is what it was.
+
+### The Dashboard
+
+- **The installation's page (`GET /admin/installation`) shows the list**, with OIDC and with the stand-in: an element `data-vm-administrators` holding one element for each entry, `data-vm-administrator="user" | "group" | "email"`, in the list's order. Each has `data-vm-id="<the user id, the Group or the address>"` (as a Contributor's element has; `data-vm-user` stays the header's alone, "Said once"). A person: their name, their address and their id. A Group: its name with the mark of a Group. A pending address: the address and the words "has not signed in yet". Each with who added it (`data-vm-added-by`) and when (`data-vm-added-at`, shown in UTC to the minute); for the three words, "the setup credential", "a command on the host", "the upgrade". The element `data-vm-administrators-group` is gone.
+- **One form adds an entry**: `form[data-vm-form="administrator"]`, `method="post"`, `action="/admin/administrators"`, with a `select name="kind"` (label "Add"; `Email address`, `User id`, `Group` with values `email`, `user`, `group`), a text input `name="who"` (label "Who") and one button, "Add administrator". Words under it say that an address of someone who has not signed in yet is kept until they do.
+- **Each entry has a link `a[data-vm-remove]`** to `/admin/administrators/remove?<kind>=<value, percent-encoded>`, destructive in looks, named "Remove <who>" for a screen reader. That page asks, naming the entry: its `<h1>` is "Remove <who> from the administrators?"; words say that they stop being a Platform administrator at once unless a Group on the list still makes them one; one `form[data-vm-form="remove-administrator"]`, `method="post"`, the same action path, hidden `kind` and `who`, one button "Remove", and a quiet link `a[data-vm-back]` to `/admin/installation`. An entry that is not on the list: `200`, the page says so and has no form.
+- `POST /admin/administrators` makes the change `POST /v1/administrators` makes with one entry in `add`; `POST /admin/administrators/remove` with one in `remove`. **Made**: `303` to `/admin/installation?changed=added | removed | nothing`, where an element `data-vm-notice="<value>"` says so. **Not taken** (a `kind` that is none, a `who` that is no id, Group or address, a field missing or given twice): `400`, the installation's page with nothing changed, `data-vm-field-error="kind" | "who"` beside the field and what was typed kept. `ambiguous-email`, `last-administrator` and `too-many`: `409`, a page with `data-vm-error="<reason>"` in words and `a[data-vm-back]` to the installation's page.
+- **An administrator who removed themselves** is answered the `303`, and the page it leads to is the refusal every other person gets there.
+- Another method is `405` with `allow`: `POST` for `/admin/administrators`, `GET, HEAD, POST` for `/admin/administrators/remove`.
+- Sign-in, the origin rule, who is refused, the bounds of a form's body, headers, escaping, the `503` while the platform database cannot be reached and "How the pages look" are those of "The Dashboard for Platform administrators" and of "The Dashboard: a Resource's page and its Grants". The pages are made with the repository's `ui-ux` skill.
+
+### Group information that is missing is said
+
+- **Each sign-in and each renewal reads the person's Groups to one of four states** (chosen by the agent):
+  - `read`: the Groups claim is there and is an array of strings or one string (an empty array is `read`, with no Groups);
+  - `elsewhere`: the token says its Groups are not in it: it has `_claim_names` with a member of the claim's name, or `hasgroups` `true` (what Microsoft Entra ID sends past its limit), and no claim that can be read;
+  - `unreadable`: the claim is there in another shape (an array with a member that is no string, a number, an object, `true`);
+  - `absent`: none of these. A claim whose value is `null` is as no claim.
+- **In every state but `read` the person signs in, with no Groups.** Nobody is refused for it. (More than 1,000 Groups, or one longer than 256 bytes, fails the sign-in as before.)
+- **The person is told.** `GET <sign-in address>/me`, `GET /v1/me` and `vibe whoami` have `"groups_read": "read" | "elsewhere" | "unreadable" | "absent"` (with the stand-in: `read`). `vibe whoami` in words says, for `elsewhere` and `unreadable`, that the company's sign-in has Groups for them that the platform could not read, and that what a Group would give them is not theirs here. On the Dashboard's list (`GET /`) a person whose state is `elsewhere` or `unreadable` has an element `data-vm-groups-notice="<state>"` saying the same and to ask a Platform administrator; with `read` and `absent` there is none.
+- **The Platform administrators are told.** `GET /v1/oidc` (and not `PUT`'s answer) has `"groups_read": { "read": <n>, "elsewhere": <n>, "unreadable": <n>, "absent": <n> }`: the people who have signed in, counted by the state of their last sign-in or renewal. The installation's page shows the four in an element `data-vm-groups-read` (`data-vm-count-read`, `-elsewhere`, `-unreadable`, `-absent` on it), and under it, in words: when any is `elsewhere` or `unreadable`, that the provider has Groups for those people that were not read, and that a Grant or a sharing given to a Group does not reach them; when nobody is `read` and somebody is `absent`, that no sign-in has carried Groups, that this provider may not send them, and that people can be named one by one.
+- **The log is told.** `{"event":"groups-not-read","user","state":"elsewhere"|"unreadable"|"absent","claim":"<the claim's name>"}`, level `warn`: at each sign-in whose state is not `read`, and at a renewal only when the state differs from the person's last.
+
+### What changes in earlier sections
+
+- "The tool signs in through the browser, and OIDC is connected from the tool: Connecting OIDC" and "Who is a Platform administrator"; "What Platform administrators see and stop: Who may"; "The Dashboard for Platform administrators: Who may", "The way in" and "The installation": who is a Platform administrator is this chapter's, wherever those say "the administrators' Group".
+- "Sign-in and sessions: Starting with OIDC": "Absent, or of another shape: no Groups" is "no Groups, and said" (above).
+- "Serving": `--administrators-group` stays the stand-in's.
+
+### What this does not close
+
+- Whether an address the identity provider does not vouch for may be named before a first sign-in (the next ticket; the default here binds unless the token says `email_verified` `false`).
+- User ids on the list across a connection to another provider: they stay as written and match whoever that provider gives the same id.
+- Sharing and the Contributors' list do not keep a pending address yet, and a Grant names a Group only (the next ticket). Groups of the platform, and asking a directory for a person's Groups, are the two after.
+- The command on the host is not in the program's log (the entry's `added_by` `host` and its time are the record).

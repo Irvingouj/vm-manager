@@ -38,6 +38,7 @@ macro_rules! put {
 }
 
 mod admin;
+mod administrators;
 mod argument;
 mod browser;
 mod check;
@@ -62,6 +63,7 @@ mod versions;
 mod wire;
 
 pub use admin::{AdminArgs, usage_problem as admin_usage_problem};
+pub use administrators::WhoArgs;
 pub use check::CheckArgs;
 pub use deploy::DeployArgs;
 pub use generate::GenerateArgs;
@@ -1093,6 +1095,8 @@ struct SignedOut {
 struct WhoAmI<'a> {
     domain: &'a str,
     groups: &'a [Theirs],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    groups_read: Option<crate::user::GroupsRead>,
     platform_administrator: bool,
     user: &'a Theirs,
 }
@@ -1102,6 +1106,10 @@ struct WhoAmI<'a> {
 struct Me {
     user: Theirs,
     groups: Vec<Theirs>,
+    /// How the person's Groups were read at their last sign-in; none from
+    /// an installation that does not say it.
+    #[serde(default)]
+    groups_read: Option<crate::user::GroupsRead>,
     platform_administrator: bool,
 }
 
@@ -1358,23 +1366,32 @@ async fn whoami() -> Result<Done, Ending> {
         kept.at(),
         get_signed_in(&kept, &ApiPath::Me.target()).await?,
     )?;
+    let mut text = who_in_words(
+        &kept.domain,
+        &me.user,
+        &me.groups,
+        if me.platform_administrator {
+            Standing::PlatformAdministrator
+        } else {
+            Standing::Member
+        },
+    );
+    if me.groups_read.is_some_and(crate::user::GroupsRead::missed) {
+        say!(
+            text,
+            "The company's sign-in has Groups for you that {} could not read: what a Group would give you is not yours here. Ask a Platform administrator.",
+            kept.domain
+        );
+    }
     Ok(Done::of(
         &WhoAmI {
             domain: &kept.domain,
             groups: &me.groups,
+            groups_read: me.groups_read,
             platform_administrator: me.platform_administrator,
             user: &me.user,
         },
-        who_in_words(
-            &kept.domain,
-            &me.user,
-            &me.groups,
-            if me.platform_administrator {
-                Standing::PlatformAdministrator
-            } else {
-                Standing::Member
-            },
-        ),
+        text,
     )?)
 }
 

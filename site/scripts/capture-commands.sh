@@ -31,7 +31,8 @@ cmd() {
   for c in applications show share unshare contributors; do cmd "$c"; done
   cmd contributors add; cmd contributors remove
   sec "For Platform administrators" '`vibe serve` is the program the image runs; `vibe setup` is run inside the installation'"'"'s container: `docker compose exec vibe vibe setup`.'
-  cmd serve; cmd setup; cmd admin; cmd admin connect-oidc
+  cmd serve; cmd setup; cmd setup administrator; cmd admin; cmd admin connect-oidc
+  cmd admin administrators; cmd admin administrators add; cmd admin administrators remove
   for c in applications disable enable operation-log; do cmd admin "$c"; done
   cmd admin outbound; cmd admin outbound add; cmd admin outbound remove
   cmd admin resources; cmd admin resource

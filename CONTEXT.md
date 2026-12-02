@@ -85,7 +85,7 @@ _Avoid_: Audit log, versioning, revision table
 ### People
 
 **Platform administrator**:
-A person on the administrators' list, by name or through a Group on it. The first is named when the identity provider is connected; someone with a shell on the installation's host can add one (ADR 0025). They register Resources, write Grants, keep the platform's Groups, see every Application and can disable any of them. The platform keeps no passwords of its own: an administrator signs in through the identity provider like anyone. Until the tickets of ADR 0025 are built, the administrators are the members of one Group from the directory.
+A person on the administrators' list, by name or through a Group on it. The first is named when the identity provider is connected; someone with a shell on the installation's host can add one (ADR 0025). They register Resources, write Grants, keep the platform's Groups, see every Application and can disable any of them. The platform keeps no passwords of its own: an administrator signs in through the identity provider like anyone. The administrators' list is built: it names people by user id or by an email address kept until its person signs in, and Groups from the directory; the platform's own Groups are not built yet.
 _Avoid_: Superuser, root, IT (when this specific role is meant)
 
 **Builder**:

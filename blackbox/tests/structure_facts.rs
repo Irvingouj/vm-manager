@@ -756,6 +756,27 @@ fn type_name(ty: &syn::Type) -> Option<String> {
     }
 }
 
+/// The Subcommand enum a `#[command(subcommand)]` field holds: the field's
+/// type, or what its `Option` holds (a command that also works with no more
+/// words, as `vibe setup` and `vibe admin administrators` do, is an
+/// `Option<..>` to clap's derive, which knows it by that same word).
+fn subcommand_type(ty: &syn::Type) -> Option<String> {
+    let syn::Type::Path(path) = ty else {
+        return None;
+    };
+    let last = path.path.segments.last()?;
+    if last.ident != "Option" {
+        return Some(last.ident.to_string());
+    }
+    let syn::PathArguments::AngleBracketed(inside) = &last.arguments else {
+        return None;
+    };
+    inside.args.iter().find_map(|argument| match argument {
+        syn::GenericArgument::Type(held) => type_name(held),
+        _ => None,
+    })
+}
+
 /// A variant's name as clap writes a command by default: kebab case
 /// (`ConnectOidc` is `connect-oidc`).
 fn kebab(name: &str) -> String {
@@ -858,7 +879,7 @@ fn declared_commands() -> BTreeSet<String> {
                                 })
                         });
                         if holds {
-                            let inner = type_name(&field.ty).unwrap();
+                            let inner = subcommand_type(&field.ty).unwrap();
                             let before = holders.insert(item.ident.to_string(), inner);
                             assert!(
                                 before.is_none(),

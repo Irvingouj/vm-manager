@@ -13,7 +13,9 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
-use super::admin::{AfterParams, LogParams, ResourceParams, RevokeParams};
+use super::admin::{
+    AfterParams, InstallationParams, LogParams, ResourceParams, RevokeParams, WhoParams,
+};
 use super::pages::Viewer;
 use super::routes::{PageHost, Standing, routes};
 use super::{ListParams, NoticeParams};
@@ -68,7 +70,11 @@ impl PageHost for Fake {
     }
 
     async fn standing(&self, user: User, _: Option<u16>) -> Standing {
-        let admin = user.id == "root";
+        let admin = if user.id == "root" {
+            crate::administrators::Standing::Administrator
+        } else {
+            crate::administrators::Standing::NotAnAdministrator
+        };
         Standing {
             user,
             name: None,
@@ -137,7 +143,33 @@ impl PageHost for Fake {
         said_by("outbound", "")
     }
 
-    async fn installation(&self, _: &Viewer<'_>) -> Answer {
+    async fn add_administrator(&self, _: &Viewer<'_>, form: PageForm) -> Answer {
+        said_by(
+            "add_administrator",
+            &format!("{:?}", form.fields::<Probe>().await),
+        )
+    }
+
+    async fn confirm_remove_administrator(
+        &self,
+        _: &Viewer<'_>,
+        query: Result<WhoParams, FormError>,
+    ) -> Answer {
+        said_by("confirm_remove_administrator", &format!("{query:?}"))
+    }
+
+    async fn remove_administrator(&self, _: &Viewer<'_>, form: PageForm) -> Answer {
+        said_by(
+            "remove_administrator",
+            &format!("{:?}", form.fields::<Probe>().await),
+        )
+    }
+
+    async fn installation(
+        &self,
+        _: &Viewer<'_>,
+        _: Result<InstallationParams, FormError>,
+    ) -> Answer {
         said_by("installation", "")
     }
 

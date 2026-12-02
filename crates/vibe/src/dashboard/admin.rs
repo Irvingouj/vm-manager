@@ -17,8 +17,11 @@ use hyper::{Response, StatusCode};
 use super::Ingress;
 use super::admin_pages::GrantNotice;
 use super::admin_pages::{self, LogShown, Section, Typed};
+use super::pages::Records;
 use super::pages::{self, Notice, Refusal, Viewer};
 use super::path::{DashboardPath, DashboardPattern};
+use crate::administrators::Change;
+use crate::api::ApiError;
 pub(crate) use crate::api::LogParams;
 use crate::api::{
     AdminRead, AdminResourceRead, LogFilter, LogProblem, LogQuery, MAX_ADMIN_PAGE, Which,
@@ -28,8 +31,10 @@ use crate::page_input::{
     FormError, FormProblem as Unread, PageForm, fields_of, read_pairs_leaving_repeats,
 };
 use crate::registry::{ApplicationName, Switch, SwitchChange};
-use crate::resource_name::ResourceName;
+use crate::resource_name::{Group, ResourceName};
 use crate::resources::GrantWritten;
+use crate::user::UserId;
+use crate::who::{Address, Asked, EntryKind, Named};
 
 type Answer = Response<Full<Bytes>>;
 
@@ -622,26 +627,330 @@ impl Ingress {
 
     /// `GET /admin/installation`: what `GET /v1/installation` answers, and
     /// with OIDC the connection as `GET /v1/oidc` reads it.
-    pub(super) async fn installation_page(&self, viewer: &Viewer<'_>) -> Answer {
+    pub(super) async fn installation_page(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<InstallationParams, FormError>,
+    ) -> Answer {
+        // A notice the page does not know is no notice.
+        let notice = query
+            .ok()
+            .and_then(|q| q.changed)
+            .and_then(|word| AdministratorsNotice::of(&word));
+        self.installation_with(
+            viewer,
+            StatusCode::OK,
+            notice,
+            &AdministratorForm::default(),
+        )
+        .await
+    }
+
+    /// The installation's page: the facts of `GET /v1/installation`, the
+    /// administrators' list, the form that adds to it (as `form` holds it),
+    /// and with OIDC the connection and how people's Groups were read.
+    async fn installation_with(
+        &self,
+        viewer: &Viewer<'_>,
+        status: StatusCode,
+        notice: Option<AdministratorsNotice>,
+        form: &AdministratorForm,
+    ) -> Answer {
         let facts = self.api.installation_facts();
         let connection = if facts.sign_in == crate::sign_in::SignInWay::Oidc {
-            match self.api.oidc_connection().await {
+            let connection = match self.api.oidc_connection().await {
                 Ok(connection) => connection,
                 Err(error) => return self.unavailable(viewer, &error),
-            }
+            };
+            let counts = match self.api.groups_counts().await {
+                Ok(counts) => counts,
+                Err(error) => return self.unavailable(viewer, &error),
+            };
+            connection.map(|stored| (stored, counts))
         } else {
-            if let Err(error) = self.registry.probe().await {
-                return self.unavailable(viewer, &error);
-            }
             None
+        };
+        let list = match self.api.administrators().list().await {
+            Ok(list) => list,
+            Err(error) => return self.unavailable(viewer, &error),
+        };
+        let records = if connection.is_some() {
+            Records::Kept
+        } else {
+            Records::NotKept
         };
         admin_pages::installation(
             viewer,
-            facts.domain,
-            facts.sign_in,
-            facts.sign_in_address.as_deref(),
-            connection.as_ref(),
+            status,
+            &admin_pages::InstallationShown {
+                domain: facts.domain,
+                sign_in: facts.sign_in,
+                address: facts.sign_in_address.as_deref(),
+                connection: connection.as_ref().map(|(stored, counts)| {
+                    admin_pages::ConnectionShown {
+                        stored,
+                        counts: *counts,
+                    }
+                }),
+                administrators: &list,
+                records,
+                notice,
+                form,
+            },
         )
+    }
+
+    /// `POST /admin/administrators`: the change `POST /v1/administrators`
+    /// makes with the one entry in `add`.
+    pub(super) async fn add_administrator(&self, viewer: &Viewer<'_>, body: PageForm) -> Answer {
+        self.change_administrators(viewer, body, Side::Add).await
+    }
+
+    /// `POST /admin/administrators/remove`: the change `POST
+    /// /v1/administrators` makes with the one entry in `remove`.
+    pub(super) async fn remove_administrator(&self, viewer: &Viewer<'_>, body: PageForm) -> Answer {
+        self.change_administrators(viewer, body, Side::Remove).await
+    }
+
+    async fn change_administrators(
+        &self,
+        viewer: &Viewer<'_>,
+        body: PageForm,
+        side: Side,
+    ) -> Answer {
+        let bytes = match body.bytes().await {
+            Ok(bytes) => bytes,
+            Err(Unread::TimedOut) => {
+                return admin_pages::administrators_not_changed(
+                    viewer,
+                    StatusCode::REQUEST_TIMEOUT,
+                    "timed-out",
+                    "The form did not arrive in time: send it again.",
+                );
+            }
+            Err(_) => {
+                return admin_pages::administrators_not_changed(
+                    viewer,
+                    StatusCode::BAD_REQUEST,
+                    "malformed",
+                    "The form could not be read: send it again, with less.",
+                );
+            }
+        };
+        let form = administrator_form(&bytes);
+        let asked = match form.asked() {
+            Ok(asked) => asked,
+            Err(refused) => {
+                return self
+                    .installation_with(viewer, StatusCode::BAD_REQUEST, None, &refused)
+                    .await;
+            }
+        };
+        let change = match side {
+            Side::Add => Change {
+                add: vec![asked],
+                remove: Vec::new(),
+            },
+            Side::Remove => Change {
+                add: Vec::new(),
+                remove: vec![asked],
+            },
+        };
+        match self.api.change_administrators(viewer.user, change).await {
+            Ok(made) => {
+                let notice = match (side, made.changed()) {
+                    (_, false) => AdministratorsNotice::Nothing,
+                    (Side::Add, true) => AdministratorsNotice::Added,
+                    (Side::Remove, true) => AdministratorsNotice::Removed,
+                };
+                pages::see_other(&format!(
+                    "{}?changed={}",
+                    DashboardPattern::Installation.word(),
+                    notice.word()
+                ))
+            }
+            Err(ApiError::Database(error)) => {
+                self.database_failed(&error);
+                admin_pages::administrators_not_changed(
+                    viewer,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                    "The platform could not reach its database, so it cannot tell whether the list was changed: look at the installation's page again shortly.",
+                )
+            }
+            Err(refused) => admin_pages::administrators_not_changed(
+                viewer,
+                refused.status(),
+                refused.reason().word(),
+                &refused.message(),
+            ),
+        }
+    }
+
+    /// `GET /admin/administrators/remove?<kind>=<value>`: the page that
+    /// asks before an entry is removed; of an entry not on the list, that,
+    /// with no form.
+    pub(super) async fn confirm_remove_administrator(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<WhoParams, FormError>,
+    ) -> Answer {
+        let asked = query.ok().and_then(|query| query.named());
+        let Some(named) = asked else {
+            return admin_pages::administrators_not_changed(
+                viewer,
+                StatusCode::BAD_REQUEST,
+                "malformed",
+                "This address does not name an entry of the administrators' list: give one of user, group or email, once.",
+            );
+        };
+        let list = match self.api.administrators().list().await {
+            Ok(list) => list,
+            Err(error) => return self.unavailable(viewer, &error),
+        };
+        let found = list.iter().find(|entry| same_entry(&entry.named, &named));
+        admin_pages::confirm_remove_administrator(viewer, &named, found)
+    }
+}
+
+/// Which side of a change a form of the administrators' list is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Add,
+    Remove,
+}
+
+/// Whether `kept` is the entry `asked` names: an address compared letter
+/// case ignored.
+fn same_entry(kept: &Named, asked: &Named) -> bool {
+    match (kept, asked) {
+        (Named::Pending(kept), Named::Pending(asked)) => kept.is(asked.as_str()),
+        _ => kept == asked,
+    }
+}
+
+words! {
+    /// What `?changed=` on the installation's page says of a change of the
+    /// administrators' list.
+    AdministratorsNotice {
+        Added => "added",
+        Removed => "removed",
+        Nothing => "nothing",
+    }
+}
+
+/// The query of the installation's page.
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct InstallationParams {
+    changed: Option<String>,
+}
+
+/// The query of the page that asks before an entry of the administrators'
+/// list is removed: exactly one of the three.
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct WhoParams {
+    user: Option<UserId>,
+    group: Option<Group>,
+    email: Option<String>,
+}
+
+impl WhoParams {
+    /// The entry it names, when it names exactly one that is one.
+    fn named(self) -> Option<Named> {
+        match (self.user, self.group, self.email) {
+            (Some(id), None, None) => Some(Named::User(id)),
+            (None, Some(group), None) => Some(Named::Group(group)),
+            (None, None, Some(email)) => Address::from_owned(email).ok().map(Named::Pending),
+            _ => None,
+        }
+    }
+}
+
+/// The kind of a form of the administrators' list, read alone.
+#[derive(serde::Deserialize)]
+struct KindField {
+    kind: Option<String>,
+}
+
+/// The `who` of a form of the administrators' list, read alone.
+#[derive(serde::Deserialize)]
+struct WhoField {
+    who: Option<String>,
+}
+
+/// A form of the administrators' list as it was sent: each field read on
+/// its own from the same bytes (one given twice is as if it were not
+/// given, and the other keeps its value), and the errors beside them.
+#[derive(Debug, Default)]
+pub(crate) struct AdministratorForm {
+    pub(crate) kind: Option<String>,
+    pub(crate) who: String,
+    pub(crate) kind_error: Option<&'static str>,
+    pub(crate) who_error: Option<&'static str>,
+}
+
+/// The fields of a form of the administrators' list.
+fn administrator_form(bytes: &[u8]) -> AdministratorForm {
+    let (kind, kind_twice) = match fields_of::<KindField>(bytes) {
+        Ok(found) => (found.kind, false),
+        Err(_) => (None, true),
+    };
+    let (who, who_twice) = match fields_of::<WhoField>(bytes) {
+        Ok(found) => (found.who, false),
+        Err(_) => (None, true),
+    };
+    let mut form = AdministratorForm {
+        kind_error: None,
+        who_error: None,
+        // Copied once, into the page that shows it again.
+        who: who.clone().unwrap_or_default(),
+        kind: kind.clone(),
+    };
+    let kind = kind.as_deref().and_then(EntryKind::of);
+    form.kind_error = match kind {
+        Some(EntryKind::User | EntryKind::Group | EntryKind::Email) => None,
+        _ if kind_twice => Some("The form gives what to add twice: give it once."),
+        _ => Some("Choose what to add: an email address, a user id or a Group."),
+    };
+    if form.kind_error.is_none() {
+        form.who_error = match (kind, who.as_deref()) {
+            _ if who_twice => Some("The form gives who twice: give it once."),
+            (_, None) => Some("Give who: an email address, a user id or a Group."),
+            (Some(EntryKind::User), Some(id)) if UserId::new(id).is_err() => Some(
+                "A user id is 1 to 256 bytes without a control character, as `vibe whoami` shows it.",
+            ),
+            (Some(EntryKind::Group), Some(group)) if Group::new(group).is_err() => Some(
+                "A Group is 1 to 256 bytes without a control character, written exactly as the company's directory names it.",
+            ),
+            (Some(EntryKind::Email), Some(email)) if Address::check(email).is_err() => Some(
+                "An email address has exactly one @, with something on each side of it, and at most 256 bytes.",
+            ),
+            _ => None,
+        };
+    } else if who_twice {
+        form.who_error = Some("The form gives who twice: give it once.");
+    }
+    form
+}
+
+impl AdministratorForm {
+    /// What the form asks, or the form with its errors.
+    fn asked(self) -> Result<Asked, Self> {
+        if self.kind_error.is_some() || self.who_error.is_some() {
+            return Err(self);
+        }
+        let asked = match self.kind.as_deref().and_then(EntryKind::of) {
+            Some(EntryKind::User) => UserId::new(&self.who)
+                .ok()
+                .map(|id| Asked::Entry(Named::User(id))),
+            Some(EntryKind::Group) => Group::new(&self.who)
+                .ok()
+                .map(|g| Asked::Entry(Named::Group(g))),
+            // Copied once, into the change.
+            Some(EntryKind::Email) => Some(Asked::Email(self.who.clone())),
+            Some(EntryKind::Everyone) | None => None,
+        };
+        asked.ok_or(self)
     }
 }
 

@@ -468,7 +468,7 @@ Options:
           Development only: the caller states the User in x-vm-stand-in-* headers
 
       --administrators-group <ADMINISTRATORS_GROUP>
-          With the stand-in only: the Group whose members are Platform administrators. With OIDC the connection names it (vibe admin connect-oidc)
+          With the stand-in only: the Group whose members are Platform administrators, besides the administrators' list. With OIDC the list alone decides (vibe admin administrators)
 
       --tool-credential-lifetime <TOOL_CREDENTIAL_LIFETIME>
           How long a tool credential lives from its sign-in, in seconds
@@ -510,10 +510,30 @@ Options:
 Print the setup credential, good for 24 hours for connecting OIDC once (vibe admin connect-oidc). The platform database is named by VIBE_DATABASE_URL
 
 Usage: vibe setup [OPTIONS]
+       vibe setup <COMMAND>
+
+Commands:
+  administrator  Add people, addresses and Groups to the administrators' list, on the installation's host, with no sign-in: the way back in when nobody on the list can sign in. It never removes. A running program follows within 5 seconds. The platform database is named by VIBE_DATABASE_URL
+  help           Print this message or the help of the given subcommand(s)
 
 Options:
       --json  Print exactly one JSON object on standard output
   -h, --help  Print help
+```
+
+### `vibe setup administrator`
+
+```text
+Add people, addresses and Groups to the administrators' list, on the installation's host, with no sign-in: the way back in when nobody on the list can sign in. It never removes. A running program follows within 5 seconds. The platform database is named by VIBE_DATABASE_URL
+
+Usage: vibe setup administrator [OPTIONS] <--user <ID>|--email <ADDRESS>|--group <GROUP>>
+
+Options:
+      --user <ID>        A person, by their user id (vibe whoami shows it)
+      --email <ADDRESS>  A person, by their email address: someone who has not signed in yet is kept by the address until they do
+      --group <GROUP>    A Group of the company's sign-in: its members are Platform administrators
+      --json             Print exactly one JSON object on standard output
+  -h, --help             Print help
 ```
 
 ### `vibe admin`
@@ -524,18 +544,19 @@ Commands for Platform administrators: connect OIDC, see and disable Applications
 Usage: vibe admin <COMMAND>
 
 Commands:
-  connect-oidc   Connect OIDC, with the setup credential or as a Platform administrator signed in
-  applications   List every Application of the installation, a page at a time: its Declared access, Contributors, sharing, whether it is disabled, and its usage over the last 30 days
-  disable        Disable an Application: its address answers that it is disabled, requests in flight included, and none of its code runs, until it is enabled
-  enable         Enable a disabled Application: it is served again by the Version that serves now
-  operation-log  Read the Operation log, newest page first, filtered
-  outbound       Allow Applications to call a host, or stop allowing it: add, remove
-  resources      Every Resource of the installation, a page at a time, or one by name: its logins (never their values), whether it is served, its Grants and its place
-  resource       Register a Resource, replace its logins, or change its description, owner and contact
-  grant          Give a Group access to a Resource, or change its level
-  revoke         Take a Group's access to a Resource away
-  grants         The Grants of a Resource, or the Resources a Group can reach
-  help           Print this message or the help of the given subcommand(s)
+  connect-oidc    Connect OIDC, with the setup credential or as a Platform administrator signed in
+  applications    List every Application of the installation, a page at a time: its Declared access, Contributors, sharing, whether it is disabled, and its usage over the last 30 days
+  disable         Disable an Application: its address answers that it is disabled, requests in flight included, and none of its code runs, until it is enabled
+  enable          Enable a disabled Application: it is served again by the Version that serves now
+  operation-log   Read the Operation log, newest page first, filtered
+  outbound        Allow Applications to call a host, or stop allowing it: add, remove
+  resources       Every Resource of the installation, a page at a time, or one by name: its logins (never their values), whether it is served, its Grants and its place
+  resource        Register a Resource, replace its logins, or change its description, owner and contact
+  grant           Give a Group access to a Resource, or change its level
+  revoke          Take a Group's access to a Resource away
+  grants          The Grants of a Resource, or the Resources a Group can reach
+  administrators  The administrators' list: the people, addresses and Groups who are Platform administrators; add and remove change it
+  help            Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
@@ -548,7 +569,7 @@ Connect OIDC, with the setup credential or as a Platform administrator signed in
 
 With the setup credential in VIBE_SETUP_CREDENTIAL, --domain says where the installation is: over HTTPS, with --port and --resolve as for vibe sign-in, or over plain HTTP on this machine with --connect. Without it, the command goes to the installation the tool is signed in to. The client secret is read from VIBE_OIDC_CLIENT_SECRET.
 
-Usage: vibe admin connect-oidc [OPTIONS] --issuer <ISSUER> --client-id <CLIENT_ID> --administrators-group <ADMINISTRATORS_GROUP>
+Usage: vibe admin connect-oidc [OPTIONS] --issuer <ISSUER> --client-id <CLIENT_ID>
 
 Options:
       --domain <DOMAIN>
@@ -569,8 +590,14 @@ Options:
       --client-id <CLIENT_ID>
           The platform's client id at the identity provider
 
-      --administrators-group <ADMINISTRATORS_GROUP>
-          The Group whose members are Platform administrators
+      --administrator-email <ADDRESS>
+          A person to put on the administrators' list, by their email address (kept until they sign in when nobody has it yet); may be given several times
+
+      --administrator-user <ID>
+          A person to put on the administrators' list, by their user id; may be given several times
+
+      --administrator-group <GROUP>
+          A Group to put on the administrators' list: its members are Platform administrators; may be given several times. None of the three is needed when the list has an entry already
 
       --groups-claim <GROUPS_CLAIM>
           The ID token's claim that holds the person's Groups (groups without it)
@@ -583,6 +610,54 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+```
+
+### `vibe admin administrators`
+
+```text
+The administrators' list: the people, addresses and Groups who are Platform administrators; add and remove change it
+
+Usage: vibe admin administrators [OPTIONS]
+       vibe admin administrators <COMMAND>
+
+Commands:
+  add     Add people, addresses and Groups to the administrators' list: from the next request on, they are Platform administrators
+  remove  Take entries off the list: from the next request on, they are no longer Platform administrators (unless a Group on the list still makes them one)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+### `vibe admin administrators add`
+
+```text
+Add people, addresses and Groups to the administrators' list: from the next request on, they are Platform administrators
+
+Usage: vibe admin administrators add [OPTIONS] <--user <ID>|--email <ADDRESS>|--group <GROUP>>
+
+Options:
+      --user <ID>        A person, by their user id (vibe whoami shows it)
+      --email <ADDRESS>  A person, by their email address: someone who has not signed in yet is kept by the address until they do
+      --group <GROUP>    A Group of the company's sign-in: its members are Platform administrators
+      --json             Print exactly one JSON object on standard output
+  -h, --help             Print help
+```
+
+### `vibe admin administrators remove`
+
+```text
+Take entries off the list: from the next request on, they are no longer Platform administrators (unless a Group on the list still makes them one)
+
+Usage: vibe admin administrators remove [OPTIONS] <--user <ID>|--email <ADDRESS>|--group <GROUP>>
+
+Options:
+      --user <ID>        A person, by their user id (vibe whoami shows it)
+      --email <ADDRESS>  A person, by their email address: someone who has not signed in yet is kept by the address until they do
+      --group <GROUP>    A Group of the company's sign-in: its members are Platform administrators
+      --json             Print exactly one JSON object on standard output
+  -h, --help             Print help
 ```
 
 ### `vibe admin applications`

@@ -19,7 +19,8 @@ use std::collections::BTreeMap;
 use crate::credentials::secret::{Secret, same};
 use crate::hidden::HiddenText;
 use crate::open::{Member, ObjectOnly, read};
-use crate::user::UserId;
+use crate::user::{GroupsRead, UserId};
+use crate::who::Verified;
 
 /// The clock difference allowed on `exp`, `nbf` and `iat`, in seconds.
 pub const CLOCK_SKEW: i64 = 30;
@@ -169,6 +170,10 @@ pub struct Claims {
     pub name: Option<String>,
     pub email: Option<String>,
     pub groups: Vec<String>,
+    /// How the Groups were read ([`groups_read`]).
+    pub groups_read: GroupsRead,
+    /// What the token says of the address: `email_verified`.
+    pub verified: Verified,
 }
 
 /// Why a token is not taken.
@@ -262,13 +267,26 @@ struct Registered {
     name: Member<String>,
     #[serde(default)]
     email: Member<String>,
+    /// Whether the provider checked `email`: `false` binds no pending
+    /// address (crate::who).
+    #[serde(default)]
+    email_verified: Member<bool>,
+    /// The claims a provider says are elsewhere (OpenID Connect Core,
+    /// section 5.6.2, distributed claims): only which names it has.
+    #[serde(default, rename = "_claim_names")]
+    claim_names: Member<BTreeMap<String, IgnoredAny>>,
+    /// Microsoft Entra ID's word that the Groups are past its limit and
+    /// not in the token.
+    #[serde(default)]
+    hasgroups: Member<bool>,
 }
 
 /// Every claim of a token as a possible Groups claim: the claim's name is
-/// the connection's, so any member may be it.
+/// the connection's, so any member may be it. A `null` is `Is(None)`: as no
+/// claim.
 #[derive(Deserialize)]
 #[serde(transparent)]
-struct GroupsOf(BTreeMap<String, Member<OneOrMany>>);
+struct GroupsOf(BTreeMap<String, Member<Option<OneOrMany>>>);
 
 /// A time claim in whole seconds; `None` when absent, `Err` when it is not
 /// a number. A time with a fraction of a second is read as its whole
@@ -375,7 +393,11 @@ pub fn verify(
     // it.
     let every: GroupsOf =
         read(&payload).map_err(|_| Refused::Invalid("its claims cannot be read"))?;
-    read_claims(claims, every.0.get(expected.groups_claim))
+    read_claims(
+        claims,
+        every.0.get(expected.groups_claim),
+        expected.groups_claim,
+    )
 }
 
 fn check_claims(claims: &Registered, expected: &Expected<'_>, now: i64) -> Result<(), Refused> {
@@ -424,19 +446,74 @@ fn check_claims(claims: &Registered, expected: &Expected<'_>, now: i64) -> Resul
 
 fn read_claims(
     claims: Registered,
-    groups_claim: Option<&Member<OneOrMany>>,
+    groups_claim: Option<&Member<Option<OneOrMany>>>,
+    claim_name: &str,
 ) -> Result<Claims, Refused> {
     let sub = claims
         .sub
         .is()
         .and_then(|s| UserId::new(s).ok())
         .ok_or(Refused::Invalid("its sub is missing, empty or too long"))?;
+    // A `null` claim is as no claim.
+    let claim = match groups_claim {
+        Some(Member::Is(Some(read))) => Some(read),
+        Some(Member::Is(None) | Member::Absent | Member::Other(_)) | None => None,
+    };
+    let state = groups_read(&claims, groups_claim, claim_name);
+    let verified = match claims.email_verified {
+        Member::Absent => Verified::Unsaid,
+        Member::Is(true) => Verified::Yes,
+        // `false`, and anything that is not `true` (a text, a number): not
+        // checked (chosen by the agent: only a plain `true` or no member at
+        // all binds).
+        Member::Is(false) | Member::Other(_) => Verified::No,
+    };
     Ok(Claims {
         sub,
         name: short_text(claims.name),
         email: short_text(claims.email),
-        groups: groups(groups_claim)?,
+        groups: match state {
+            GroupsRead::Read => groups(claim)?,
+            GroupsRead::Elsewhere | GroupsRead::Unreadable | GroupsRead::Absent => Vec::new(),
+        },
+        groups_read: state,
+        verified,
     })
+}
+
+/// How the Groups claim reads (blackbox/CONTRACT.md, "Group information
+/// that is missing is said"): `read` when it is one string or an array of
+/// strings; else `elsewhere` when the token says they are not in it
+/// (`_claim_names` has the claim's name, or `hasgroups` is `true`); else
+/// `unreadable` when the claim is there in another shape; else `absent` (a
+/// `null` claim is as none).
+fn groups_read(
+    claims: &Registered,
+    groups_claim: Option<&Member<Option<OneOrMany>>>,
+    claim_name: &str,
+) -> GroupsRead {
+    let there = match groups_claim {
+        Some(Member::Is(Some(OneOrMany::One(_)))) => return GroupsRead::Read,
+        Some(Member::Is(Some(OneOrMany::Many(all)))) => {
+            if all.iter().all(|entry| entry.is().is_some()) {
+                return GroupsRead::Read;
+            }
+            true
+        }
+        Some(Member::Other(_)) => true,
+        Some(Member::Is(None) | Member::Absent) | None => false,
+    };
+    let named_elsewhere = claims
+        .claim_names
+        .is()
+        .is_some_and(|names| names.contains_key(claim_name));
+    if named_elsewhere || claims.hasgroups.is() == Some(&true) {
+        GroupsRead::Elsewhere
+    } else if there {
+        GroupsRead::Unreadable
+    } else {
+        GroupsRead::Absent
+    }
 }
 
 /// The Groups claim read: an array of strings, or one string (one Group);
@@ -444,17 +521,17 @@ fn read_claims(
 /// dropped, repeats kept once, in order; more than [`MAX_GROUPS`] once
 /// repeats are dropped, or one longer than [`MAX_CLAIM_BYTES`], and the
 /// token is not taken.
-fn groups(claim: Option<&Member<OneOrMany>>) -> Result<Vec<String>, Refused> {
+fn groups(claim: Option<&OneOrMany>) -> Result<Vec<String>, Refused> {
     let entries: Vec<&str> = match claim {
-        Some(Member::Is(OneOrMany::One(one))) => vec![one.as_str()],
-        Some(Member::Is(OneOrMany::Many(all))) => {
+        Some(OneOrMany::One(one)) => vec![one.as_str()],
+        Some(OneOrMany::Many(all)) => {
             let strings: Option<Vec<&str>> = all
                 .iter()
                 .map(|entry| entry.is().map(String::as_str))
                 .collect();
             strings.unwrap_or_default()
         }
-        Some(Member::Other(_) | Member::Absent) | None => Vec::new(),
+        None => Vec::new(),
     };
     let mut kept: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();

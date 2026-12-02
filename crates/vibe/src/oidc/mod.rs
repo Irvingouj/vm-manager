@@ -54,6 +54,8 @@ pub mod tool;
 pub mod under_way;
 
 use std::sync::Arc;
+
+use crate::administrators::Administrators;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -97,6 +99,8 @@ pub struct Oidc {
     /// Where a sign-in of the tool makes its credential.
     credentials: Arc<ToolCredentials>,
     registry: Arc<Registry>,
+    /// The administrators' list: a connection adds to it.
+    administrators: Arc<Administrators>,
     domain: Arc<str>,
     public: Public,
     /// How long a session lives from its sign-in.
@@ -108,6 +112,8 @@ pub struct OidcParts {
     pub database: Arc<PlatformDatabase>,
     pub credentials: Arc<ToolCredentials>,
     pub registry: Arc<Registry>,
+    /// The administrators' list.
+    pub administrators: Arc<Administrators>,
     pub domain: Arc<str>,
     pub public: Public,
     /// How long the Groups read are used before the provider is asked
@@ -278,6 +284,7 @@ impl Oidc {
         let sessions = Sessions::new(
             Arc::clone(&with.database),
             Arc::clone(&live),
+            Arc::clone(&with.administrators),
             Sealer::new(key, Use::RefreshTokens)?,
             with.renewal,
             with.lifetime,
@@ -290,6 +297,7 @@ impl Oidc {
             database: with.database,
             credentials: with.credentials,
             registry: with.registry,
+            administrators: with.administrators,
             domain: with.domain,
             public: with.public,
             lifetime: with.lifetime,

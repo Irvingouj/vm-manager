@@ -153,6 +153,11 @@ impl<'a> Person<'a> {
                 kind: "group",
                 id: Some(group.as_str()),
             },
+            // No Application's list keeps an address yet.
+            Named::Pending(_) | Named::OddPending(_) => PersonKind {
+                kind: crate::who::EntryKind::Email.word(),
+                id: Some(self.named.stored_name()),
+            },
         }
     }
 
@@ -212,6 +217,13 @@ impl<'a> Person<'a> {
                 (Icon::Everyone.svg())
                 span.lines { span.name { "Everyone who can sign in here" } }
             },
+            Named::Pending(_) | Named::OddPending(_) => html! {
+                (theme::icon(Icon::Person, "A person:"))
+                span.lines {
+                    span.name { (self.named.stored_name()) }
+                    span.unseen { (Icon::Warn.svg()) "has not signed in yet" }
+                }
+            },
         }
     }
 
@@ -224,6 +236,7 @@ impl<'a> Person<'a> {
             Named::Everyone => "everyone".to_owned(),
             Named::OddUser(id) => id.clone(),
             Named::OddGroup(group) => format!("the Group {group}"),
+            Named::Pending(_) | Named::OddPending(_) => self.named.stored_name().to_owned(),
         }
     }
 }
@@ -365,6 +378,16 @@ pub(crate) fn list(
         .partition(|b| b.relation == Relation::Contributor);
     let main = html! {
         h1.page-title { "Your Applications" }
+        @if viewer.user.groups_read.missed() {
+            (theme::notice(
+                Mark::Warn,
+                NoticeAttrs {
+                    groups_notice: Some(viewer.user.groups_read.word()),
+                    ..NoticeAttrs::default()
+                },
+                "Your company's sign-in has Groups for you that the platform could not read, so what a Group would give you is not yours here. Ask a Platform administrator.",
+            ))
+        }
         @for (heading, group) in [("You contribute to", mine), ("Shared with you", shared)] {
             @if !group.is_empty() {
                 section.group {

@@ -476,6 +476,45 @@ fn a_platform_administrator_walks_every_page_of_theirs() {
         "the installation holds no byte of the client secret (its value not shown)"
     );
 
+    // 5b. The administrators' list (CONTRACT.md, "The administrators' list,
+    // and Group information that is missing"): an address nobody has signed
+    // in with added by the form, shown pending; removed by its link and the
+    // page that asks. Red now: no such form.
+    const PENDING: &str = "not.yet@example.test";
+    let option = browser
+        .the("form[data-vm-form=\"administrator\"] select[name=\"kind\"] option[value=\"email\"]");
+    browser.click(&option);
+    let who = browser.the("form[data-vm-form=\"administrator\"] input[name=\"who\"]");
+    browser.type_into(&who, PENDING);
+    let button = submit_button_of(&mut browser, "form[data-vm-form=\"administrator\"]");
+    click_to_another_page(&mut browser, &button);
+    wait_for_element(&mut browser, "[data-vm-notice=\"added\"]");
+    let pending = browser.the(&format!(
+        "[data-vm-administrators] [data-vm-administrator=\"email\"][data-vm-id=\"{PENDING}\"]"
+    ));
+    assert!(
+        browser.text_of(&pending).contains("has not signed in yet"),
+        "a pending address says so\n{}",
+        browser.describe()
+    );
+    let remove = browser.find_within(&pending, "a[data-vm-remove]");
+    let [remove] = remove.as_slice() else {
+        panic!("one remove link on the entry\n{}", browser.describe());
+    };
+    click_to_another_page(&mut browser, remove);
+    let button = submit_button_of(&mut browser, "form[data-vm-form=\"remove-administrator\"]");
+    click_to_another_page(&mut browser, &button);
+    wait_for_element(&mut browser, "[data-vm-notice=\"removed\"]");
+    assert!(
+        browser
+            .find(&format!(
+                "[data-vm-administrators] [data-vm-id=\"{PENDING}\"]"
+            ))
+            .is_none(),
+        "the address is off the list\n{}",
+        browser.describe()
+    );
+
     // 6. The Resources.
     browser.navigate(&site.dashboard(RESOURCES));
     let resource = wait_for_element(

@@ -27,9 +27,10 @@ use crate::open::{Open, lenient};
 use crate::answer::RefusalReason;
 use crate::api::wire::{
     AdminApplicationView, AdminApplicationsView, AdminChangedView, AdminResourceView,
-    AdminResourcesView, Backend, ConnectionBody, EntryView, Extras, GrantBody, GrantRevoked,
-    GrantSet, GrantsView, GroupGrantsView, LocationBody, LocationChangedView, LoginBody,
-    LoginFailed, LoginsBody, PatchBody, RegisterBody, RegisteredView, RemoveView, SwitchedView,
+    AdminResourcesView, Backend, ConnectionBody, EntryBody, EntryView, Extras, GrantBody,
+    GrantRevoked, GrantSet, GrantsView, GroupGrantsView, LocationBody, LocationChangedView,
+    LoginBody, LoginFailed, LoginsBody, PatchBody, RegisterBody, RegisteredView, RemoveView,
+    SwitchedView,
 };
 
 use super::argument::{NOT_AN_APPLICATION_NAME, Rejected};
@@ -53,6 +54,7 @@ use crate::oplog::LoggedEntry;
 use crate::registry::{ApplicationName, Switch};
 use crate::resources::{Group, ResourceKind, ResourceName, Warning, WarningReason};
 use crate::user::UserId;
+use crate::who::Address;
 
 /// The variable that holds the client secret.
 const CLIENT_SECRET_VARIABLE: &str = crate::config::Variable::OidcClientSecret.name();
@@ -121,6 +123,9 @@ pub enum AdminCommand {
     Revoke(RevokeArgs),
     /// The Grants of a Resource, or the Resources a Group can reach.
     Grants(GrantsArgs),
+    /// The administrators' list: the people, addresses and Groups who are
+    /// Platform administrators; add and remove change it.
+    Administrators(super::administrators::AdministratorsArgs),
 }
 
 /// `vibe admin grant <resource> --group <group> --access <level>`.
@@ -440,9 +445,20 @@ pub struct ConnectOidcArgs {
     /// The platform's client id at the identity provider.
     #[arg(long)]
     pub client_id: String,
-    /// The Group whose members are Platform administrators.
-    #[arg(long)]
-    pub administrators_group: String,
+    /// A person to put on the administrators' list, by their email
+    /// address (kept until they sign in when nobody has it yet); may be
+    /// given several times.
+    #[arg(long, value_name = "ADDRESS", value_parser = super::administrators::address)]
+    pub administrator_email: Vec<Address>,
+    /// A person to put on the administrators' list, by their user id; may
+    /// be given several times.
+    #[arg(long, value_name = "ID", value_parser = super::administrators::user_id)]
+    pub administrator_user: Vec<UserId>,
+    /// A Group to put on the administrators' list: its members are Platform
+    /// administrators; may be given several times. None of the three is
+    /// needed when the list has an entry already.
+    #[arg(long, value_name = "GROUP", value_parser = super::administrators::group)]
+    pub administrator_group: Vec<Group>,
     /// The ID token's claim that holds the person's Groups (groups without
     /// it).
     #[arg(long)]
@@ -476,6 +492,7 @@ impl AdminArgs {
             AdminCommand::Grant(args) => args.output.json,
             AdminCommand::Revoke(args) => args.output.json,
             AdminCommand::Grants(args) => args.output.json,
+            AdminCommand::Administrators(args) => args.json(),
         }
     }
 }
@@ -506,6 +523,7 @@ pub async fn admin(args: &AdminArgs) -> Result<Done, Ending> {
         AdminCommand::Grant(args) => grant(args).await,
         AdminCommand::Revoke(args) => revoke(args).await,
         AdminCommand::Grants(args) => grants(args).await,
+        AdminCommand::Administrators(args) => super::administrators::administrators(args).await,
     }
 }
 
@@ -855,7 +873,8 @@ fn entry_line(words: &mut String, entry: &LoggedEntry) {
 /// in these bytes once, in the one request, and is never printed or kept.
 #[derive(Serialize)]
 struct OidcBody<'a> {
-    administrators_group: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    administrators: Vec<EntryBody>,
     client_id: &'a str,
     #[serde(serialize_with = "crate::hidden::store")]
     client_secret: &'a HiddenText,
@@ -870,8 +889,6 @@ struct OidcBody<'a> {
 /// each member as text, empty when it is anything else.
 #[derive(Default, Deserialize)]
 struct Connected {
-    #[serde(default, deserialize_with = "lenient")]
-    administrators_group: String,
     #[serde(default, deserialize_with = "lenient")]
     client_id: String,
     #[serde(default, deserialize_with = "lenient")]
@@ -911,7 +928,21 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
     // The body that carries the client secret is bytes sent once, in the
     // one request below; it is never printed or kept.
     let body = OidcBody {
-        administrators_group: &args.administrators_group,
+        administrators: args
+            .administrator_email
+            .iter()
+            .map(|address| EntryBody::Email(address.as_str().to_owned()))
+            .chain(
+                args.administrator_user
+                    .iter()
+                    .map(|id| EntryBody::User(id.as_str().to_owned())),
+            )
+            .chain(
+                args.administrator_group
+                    .iter()
+                    .map(|group| EntryBody::Group(group.as_str().to_owned())),
+            )
+            .collect(),
         client_id: &args.client_id,
         client_secret: &client_secret,
         groups_claim: args.groups_claim.as_deref(),
@@ -1033,11 +1064,18 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
     );
     say!(
         text,
-        "Platform administrators are the members of {}. Connected at {} by {}.",
-        text_of(&read.administrators_group),
+        "Connected at {} by {}.",
         text_of(&read.connected_at),
         text_of(&read.connected_by)
     );
+    // The list as it is after, read as far as the words need.
+    let listed = connection
+        .to_object::<super::administrators::Listed>()
+        .unwrap_or_default();
+    say!(text, "The administrators' list:");
+    for entry in &listed.administrators {
+        say!(text, "  {}", super::administrators::entry_line(entry));
+    }
     Ok(Done::passing(connection, text))
 }
 

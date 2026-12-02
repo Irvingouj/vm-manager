@@ -75,6 +75,10 @@ impl<'a> KeptView<'a> {
             crate::registry::Named::Everyone => (None, None, Some(true)),
             crate::registry::Named::OddUser(id) => (Some(id.as_str()), None, None),
             crate::registry::Named::OddGroup(group) => (None, Some(group.as_str()), None),
+            // No Application's list keeps an address yet.
+            crate::registry::Named::Pending(_) | crate::registry::Named::OddPending(_) => {
+                (None, None, None)
+            }
         };
         Self {
             added_at: entry.added_at,

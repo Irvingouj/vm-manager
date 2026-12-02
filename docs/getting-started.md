@@ -152,8 +152,10 @@ read -rs VIBE_OIDC_CLIENT_SECRET && export VIBE_OIDC_CLIENT_SECRET
 vibe admin connect-oidc --domain vibe.example.com \
     --issuer https://idp.example.com \
     --client-id vibe \
-    --administrators-group vibe-administrators
+    --administrator-email you@example.com
 ```
+
+`--administrator-email` names you as the first Platform administrator (`--administrator-user <id>` and `--administrator-group <Group>` name a person by id or a Group of the identity provider; each may be given several times). `vibe admin administrators` shows and changes the list later.
 
 Now `curl https://api.vibe.example.com/v1/installation` says `"sign_in":"oidc"`.
 

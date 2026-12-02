@@ -163,8 +163,8 @@ struct Serve {
     #[arg(long)]
     stand_in_sign_in: bool,
     /// With the stand-in only: the Group whose members are Platform
-    /// administrators. With OIDC the connection names it (vibe admin
-    /// connect-oidc).
+    /// administrators, besides the administrators' list. With OIDC the list
+    /// alone decides (vibe admin administrators).
     #[arg(long)]
     administrators_group: Option<String>,
     /// How long a tool credential lives from its sign-in, in seconds.
@@ -206,10 +206,24 @@ struct Serve {
 
 /// `vibe setup`.
 #[derive(clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
 struct SetupArgs {
+    #[command(subcommand)]
+    command: Option<SetupCommand>,
     /// Print exactly one JSON object on standard output.
     #[arg(long)]
     json: bool,
+}
+
+/// What `vibe setup` does besides printing the setup credential.
+#[derive(clap::Subcommand)]
+enum SetupCommand {
+    /// Add people, addresses and Groups to the administrators' list, on the
+    /// installation's host, with no sign-in: the way back in when nobody on
+    /// the list can sign in. It never removes. A running program follows
+    /// within 5 seconds. The platform database is named by
+    /// VIBE_DATABASE_URL.
+    Administrator(tool::WhoArgs),
 }
 
 /// The longest lifetime `--tool-credential-lifetime` takes: ten years.
@@ -225,7 +239,7 @@ enum StartFailed {
     #[error("the domain {0:?} is not a domain name: use DNS labels joined by dots")]
     NotADomain(String),
     #[error(
-        "--administrators-group belongs to the stand-in (--stand-in-sign-in): with OIDC, the Group whose members are Platform administrators is named when OIDC is connected, with `vibe admin connect-oidc --administrators-group <Group>`"
+        "--administrators-group belongs to the stand-in (--stand-in-sign-in): with OIDC, the Platform administrators are the administrators' list, named when OIDC is connected (`vibe admin connect-oidc --administrator-email <address>`, `--administrator-user <id>` or `--administrator-group <Group>`) and changed with `vibe admin administrators` or, on the host, `vibe setup administrator`"
     )]
     AdministratorsGroupWithoutStandIn,
     #[error(
@@ -271,6 +285,8 @@ enum StartFailed {
     ListeningAddress(std::io::Error),
     #[error("the setup credential cannot be kept: {0}")]
     SetupNotKept(platform_db::DbError),
+    #[error("the administrators' list cannot be changed: {0}")]
+    AdministratorsNotKept(platform_db::DbError),
     #[error(
         "the platform database did not answer within {} seconds: check {} and that Postgres is running",
         DATABASE_START_TIMEOUT.as_secs(),
@@ -413,7 +429,10 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some(Command::Setup(args)) => run_setup(&args),
+        Some(Command::Setup(args)) => match &args.command {
+            Some(SetupCommand::Administrator(who)) => run_setup_administrator(who),
+            None => run_setup(&args),
+        },
         Some(Command::Admin(args)) => {
             // What the command line cannot check alone is a usage error
             // too, told the same way.
@@ -539,7 +558,7 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
     } else {
         Box::new(NoSignIn)
     };
-    let administrators: Option<Arc<str>> = serve.administrators_group.as_deref().map(Arc::from);
+    let stand_in_group: Option<Arc<str>> = serve.administrators_group.as_deref().map(Arc::from);
     // The open files its bounds need, before anything is opened for them.
     vibe::open_files::raise_and_log();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -569,6 +588,8 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
             usage,
             usage_writer,
             storage,
+            administrators,
+            administrators_follower,
             ..
         } = Platform::open(
             &address,
@@ -652,6 +673,7 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
                     database: Arc::clone(&database),
                     credentials: Arc::clone(&credentials),
                     registry: Arc::clone(&registry),
+                    administrators: Arc::clone(&administrators),
                     domain: Arc::clone(&domain),
                     public,
                     renewal,
@@ -702,7 +724,8 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
                 Arc::clone(&domain),
                 Signing {
                     stand_in: serve.stand_in_sign_in,
-                    administrators,
+                    stand_in_group,
+                    administrators: Arc::clone(&administrators),
                     oidc: oidc.as_ref().map(Arc::clone),
                     database: Arc::clone(&database),
                     public,
@@ -740,6 +763,7 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
         storage.files.stop(vibe::storage::files::STOP_WAIT).await;
         drop(writer);
         drop(usage_writer);
+        drop(administrators_follower);
         Ok(())
     })
 }
@@ -762,7 +786,7 @@ fn run_setup(args: &SetupArgs) -> ExitCode {
                 say_on_stderr(&format!(
                     "The setup credential, good until {} for connecting OIDC once:\n\
                      put it in VIBE_SETUP_CREDENTIAL and the client secret in VIBE_OIDC_CLIENT_SECRET, then run\n\
-                     vibe admin connect-oidc --domain <domain> --issuer <URL> --client-id <id> --administrators-group <Group>\n\
+                     vibe admin connect-oidc --domain <domain> --issuer <URL> --client-id <id> --administrator-email <your address>\n\
                      (with --port <n> for HTTPS on another port than 443, or --connect <ip:port> on this machine)\n\
                      A second vibe setup ends this credential.",
                     made.expires_at
@@ -783,6 +807,97 @@ fn run_setup(args: &SetupArgs) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `vibe setup administrator`: the platform database brought up to date,
+/// then the entries added by `host` in one transaction, or nothing. What
+/// was added and the list after are printed; `ambiguous-email` and
+/// `too-many` end it with exit code 1 (the reason in `error.reason` with
+/// `--json`); its other failures are `vibe setup`'s. It writes no log
+/// record: it is not the program.
+fn run_setup_administrator(who: &tool::WhoArgs) -> ExitCode {
+    let applied = match administrators_added(who) {
+        Ok(applied) => applied,
+        Err(message) => {
+            say_on_stderr(&format!("vibe setup administrator: {message}"));
+            return ExitCode::FAILURE;
+        }
+    };
+    match vibe::api::made_on_host(applied) {
+        Ok(made) => {
+            let view = vibe::administrators::AddedView::of(&made);
+            let written = if who.json() {
+                serde_json::to_string(&view)
+                    .map_err(std::io::Error::other)
+                    .and_then(|line| write_out(&format!("{line}\n")))
+            } else {
+                write_out(&added_words(&view))
+            };
+            if written.is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(refused) => {
+            if who.json() {
+                serde_json::to_string(&refused)
+                    .map_err(std::io::Error::other)
+                    .and_then(|line| write_out(&format!("{line}\n")))
+                    .ok();
+            }
+            say_on_stderr(&format!(
+                "vibe setup administrator: {}",
+                refused.error.message
+            ));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// What `vibe setup administrator` added, in words: each entry, or that
+/// each was there already.
+fn added_words(view: &vibe::administrators::AddedView<'_>) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    if view.added.is_empty() {
+        text.push_str("Nothing added: each was on the administrators' list already.\n");
+    } else {
+        text.push_str("Added to the administrators:\n");
+        for entry in &view.added {
+            let who = entry.who();
+            if entry.named.group.is_some() {
+                writeln!(text, "  the Group {who}").ok();
+            } else if entry.named.pending == Some(true) {
+                writeln!(text, "  {who} (has not signed in yet)").ok();
+            } else {
+                writeln!(text, "  {who}").ok();
+            }
+        }
+    }
+    text
+}
+
+/// The platform database opened (and brought up to date) and the entries
+/// added, within [`DATABASE_START_TIMEOUT`].
+fn administrators_added(who: &tool::WhoArgs) -> Result<vibe::administrators::Applied, StartFailed> {
+    vibe::trust::client_config()?;
+    let address = database_address()?;
+    let asked = who.asked();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(StartFailed::Runtime)?;
+    runtime.block_on(async move {
+        tokio::time::timeout(DATABASE_START_TIMEOUT, async {
+            let database = PlatformDatabase::open(&address, &PoolLimits::default()).await?;
+            vibe::administrators::add_on_host(&database, asked)
+                .await
+                .map_err(StartFailed::AdministratorsNotKept)
+        })
+        .await
+        .map_err(|_| StartFailed::SetupLate)?
+    })
 }
 
 /// `vibe setup --json`'s line. The members are in the order the line has

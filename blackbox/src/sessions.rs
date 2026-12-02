@@ -43,6 +43,13 @@ pub fn post_as_tool(at: &Installation, credential: &str, target: &str, body: &Va
         .send()
 }
 
+/// `GET /v1/me` of `at` with this tool credential, which must be `200`.
+pub fn me_as_tool(at: &Installation, credential: &str) -> Value {
+    let answer = bearer(&at.vm, "/v1/me", credential).send();
+    assert_eq!(answer.status, 200, "{}", shown(&answer, &[]));
+    answer.json()
+}
+
 /// The platform's session cookie with `--public-scheme http`.
 pub const SESSION_COOKIE: &str = "vm-session";
 /// The cookie of step 1 with `--public-scheme http`.

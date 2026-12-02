@@ -37,10 +37,11 @@ use axum::routing::{MethodFilter, MethodRouter};
 use bytes::Bytes;
 use serde::de::DeserializeOwned;
 
-use super::error::{ApiError, BodyProblem, Bound, Unidentified};
+use super::error::{ApiError, BodyProblem, Bound, Unavailable, Unidentified};
 use super::{
     ApiHost, BODY_READ_TIMEOUT, MAX_BODY_BYTES, MAX_BODY_BYTES_NOT_SIGNED_IN, SignedInWith,
 };
+use crate::administrators::Standing;
 use crate::body::{self, ReadFailure};
 use crate::log::RequestFacts;
 use crate::open::TracedError;
@@ -74,8 +75,18 @@ pub(crate) trait Callers: Send + Sync + 'static {
         stated: SignedIn,
     ) -> impl Future<Output = Result<Caller, Unidentified>> + Send;
 
-    /// Whether `user` is a Platform administrator now.
+    /// Whether `user` is a Platform administrator now, known.
     fn is_administrator(&self, user: &User) -> bool;
+
+    /// Whether `user` is a Platform administrator now, or whether that is
+    /// not known (the list's memory after a write whose answer was lost).
+    fn standing(&self, user: &User) -> Standing {
+        if self.is_administrator(user) {
+            Standing::Administrator
+        } else {
+            Standing::NotAnAdministrator
+        }
+    }
 }
 
 /// The id of the request, which its record and the entries of the Operation
@@ -333,9 +344,14 @@ pub(crate) async fn gate<H: Callers>(
     // Who may, before anything of the path, the body or the method.
     if level.needs_administrator()
         && let Identity::User(user) = &identity
-        && !gate.host.is_administrator(&user.user)
     {
-        return ApiError::NotAnAdministrator.into_response();
+        match gate.host.standing(&user.user) {
+            Standing::Administrator => {}
+            Standing::NotAnAdministrator => return ApiError::NotAnAdministrator.into_response(),
+            Standing::NotKnown => {
+                return ApiError::Unavailable(Unavailable::AdministratorsUnknown).into_response();
+            }
+        }
     }
     parts.extensions.insert(identity);
     parts.extensions.insert(ReadBody(bytes));
