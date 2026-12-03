@@ -11,7 +11,8 @@ use super::error::{ApiError, Unavailable};
 use super::extract::Administrator;
 use super::inputs::{ApiQuery, Named, ResourcePath};
 use super::queries::{
-    ApplicationsPageQuery, HolderQuery, LogParams, LogQuery, OperationLogLimit, ResourcesPageQuery,
+    ApplicationsPageQuery, DirectoryGroupsQuery, HolderQuery, LogParams, LogQuery,
+    OperationLogLimit, ResourcesPageQuery,
 };
 use super::wire::{
     AdminApplicationView, AdminApplicationsView, AdminGrant, AdminLocation, AdminResourceView,
@@ -223,6 +224,23 @@ pub(super) async fn grants<H: ApiHost>(
     query: Result<ApiQuery<HolderQuery>, ApiError>,
 ) -> Result<Answer, ApiError> {
     host.api().admin_grants(query.map(|query| query.0)).await
+}
+
+/// `GET /v1/directory-groups`, by a Platform administrator: the directory
+/// Groups the platform has been told of, so that an administrator finds a
+/// Group's id by its name.
+pub(super) async fn directory_groups<H: ApiHost>(
+    _administrator: Administrator,
+    State(host): State<Arc<H>>,
+    query: Result<ApiQuery<DirectoryGroupsQuery>, ApiError>,
+) -> Result<Answer, ApiError> {
+    let query = query?.0;
+    let asked = query.q.as_deref().filter(|q| !q.is_empty());
+    if asked.is_some_and(|q| q.len() > crate::oidc::directory::MAX_QUERY_BYTES) {
+        return Err(ApiError::BadQuery("q is too long".to_owned()));
+    }
+    let seen = host.api().directory_groups(asked).await?;
+    Ok(Answer::json(StatusCode::OK, &seen))
 }
 
 /// `GET /v1/operation-log`, by a Platform administrator.

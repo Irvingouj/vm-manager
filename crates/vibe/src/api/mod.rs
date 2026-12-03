@@ -260,6 +260,22 @@ impl Api {
         crate::oidc::connection::groups_counts(&self.signing.database).await
     }
 
+    /// The directory Groups seen whose name, address or id holds `query`:
+    /// what `GET /v1/directory-groups` and the Groups section list.
+    pub(crate) async fn directory_groups(
+        &self,
+        query: Option<&str>,
+    ) -> Result<crate::oidc::directory::SeenList, DbError> {
+        crate::oidc::directory::seen(&self.signing.database, query).await
+    }
+
+    /// What the installation's page says beside the directory.
+    pub(crate) async fn directory_notes(
+        &self,
+    ) -> Result<crate::oidc::connection::DirectoryNotes, DbError> {
+        crate::oidc::connection::directory_notes(&self.signing.database).await
+    }
+
     /// Whether `user` is a Platform administrator now, known: a list that
     /// is not known now makes nobody one.
     pub(crate) fn is_administrator(&self, user: &User) -> bool {
@@ -489,6 +505,13 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
         &route()
             .small()
             .get(Administrators, admin::grants::<H>)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::DirectoryGroups,
+        &route()
+            .small()
+            .get(Administrators, admin::directory_groups::<H>)
             .finish(),
     );
     table.register(

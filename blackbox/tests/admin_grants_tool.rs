@@ -274,7 +274,7 @@ fn grant_prints_the_apis_answer_with_json() {
     .ok_json();
     assert_eq!(
         new,
-        json!({ "resource": RESOURCE, "group": "ops", "source": "directory", "access": "read", "changed": true, "was": null })
+        json!({ "resource": RESOURCE, "group": "ops", "source": "directory", "display_name": null, "access": "read", "changed": true, "was": null })
     );
     let changed = admin_run(
         &machine,
@@ -284,7 +284,7 @@ fn grant_prints_the_apis_answer_with_json() {
     .ok_json();
     assert_eq!(
         changed,
-        json!({ "resource": RESOURCE, "group": "ops", "source": "directory", "access": "write", "changed": true, "was": "read" })
+        json!({ "resource": RESOURCE, "group": "ops", "source": "directory", "display_name": null, "access": "write", "changed": true, "was": "read" })
     );
     let same = admin_run(
         &machine,
@@ -294,7 +294,7 @@ fn grant_prints_the_apis_answer_with_json() {
     .ok_json();
     assert_eq!(
         same,
-        json!({ "resource": RESOURCE, "group": "ops", "source": "directory", "access": "write", "changed": false, "was": "write" })
+        json!({ "resource": RESOURCE, "group": "ops", "source": "directory", "display_name": null, "access": "write", "changed": false, "was": "write" })
     );
     // The Group is the Group the API holds.
     assert_eq!(
@@ -378,7 +378,7 @@ fn revoke_prints_the_apis_answer_and_in_words_what_it_held() {
     let json_run = admin_run(&machine, &["revoke", RESOURCE, "--group", "dev"], Json).ok_json();
     assert_eq!(
         json_run,
-        json!({ "resource": RESOURCE, "group": "dev", "source": "directory", "changed": true, "was": "read" })
+        json!({ "resource": RESOURCE, "group": "dev", "source": "directory", "display_name": null, "changed": true, "was": "read" })
     );
     let words = admin_run(&machine, &["revoke", RESOURCE, "--group", "ops"], Words).ok_text();
     let lower = flat(&words);
@@ -403,7 +403,7 @@ fn revoke_prints_the_apis_answer_and_in_words_what_it_held() {
     let none_json = admin_run(&machine, &["revoke", RESOURCE, "--group", "ops"], Json).ok_json();
     assert_eq!(
         none_json,
-        json!({ "resource": RESOURCE, "group": "ops", "source": "directory", "changed": false, "was": null })
+        json!({ "resource": RESOURCE, "group": "ops", "source": "directory", "display_name": null, "changed": false, "was": null })
     );
 }
 
@@ -426,7 +426,7 @@ fn a_group_with_a_slash_and_a_space_is_revoked_through_the_tool_and_no_other() {
         let answer = admin_run(&machine, &["revoke", RESOURCE, "--group", group], Json).ok_json();
         assert_eq!(
             answer,
-            json!({ "resource": RESOURCE, "group": group, "source": "directory", "changed": true, "was": "read" }),
+            json!({ "resource": RESOURCE, "group": group, "source": "directory", "display_name": null, "changed": true, "was": "read" }),
             "revoking {group:?}"
         );
     }
@@ -570,11 +570,11 @@ fn the_empty_lists_say_so_and_name_the_command_that_gives_one() {
     let json_run = admin_run(&machine, &["grants", "--group", "nobody"], Json).ok_json();
     assert_eq!(
         json_run,
-        json!({ "group": "nobody", "source": "directory", "grants": [] })
+        json!({ "group": "nobody", "source": "directory", "display_name": null, "grants": [] })
     );
     assert_eq!(
         grants_of_group(&s.admin(), "nobody").json(),
-        json!({ "group": "nobody", "source": "directory", "grants": [] })
+        json!({ "group": "nobody", "source": "directory", "display_name": null, "grants": [] })
     );
 }
 

@@ -184,6 +184,131 @@ pub struct Connection {
     pub administrators: Vec<Entry>,
     pub groups_claim: Option<String>,
     pub scopes: Option<String>,
+    /// Where a person's Groups come from (CONTRACT.md, "Asking the
+    /// directory for a person's Groups"); none: the claim alone.
+    pub directory: Option<Directory>,
+}
+
+/// A connection's `directory`.
+#[derive(Clone, Debug)]
+pub enum Directory {
+    /// Microsoft Entra ID: `ask` (none: left out), Graph's root.
+    Entra {
+        ask: Option<String>,
+        endpoint: Option<String>,
+    },
+    /// Google Workspace: the key file, where the tool reads it (when it is
+    /// written), `subject`, the Directory API's root.
+    Google {
+        key: KeyFile,
+        key_path: Option<std::path::PathBuf>,
+        subject: Option<String>,
+        endpoint: Option<String>,
+    },
+}
+
+/// The JSON of a service account's key file, which never prints.
+#[derive(Clone)]
+pub struct KeyFile(pub Value);
+
+impl fmt::Debug for KeyFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("KeyFile(<hidden>)")
+    }
+}
+
+impl Directory {
+    /// Entra with this `ask` (none: left out), asking the stand-in at
+    /// `endpoint`.
+    pub fn entra(ask: Option<&str>, endpoint: &str) -> Self {
+        Self::Entra {
+            ask: ask.map(str::to_owned),
+            endpoint: Some(endpoint.to_owned()),
+        }
+    }
+
+    /// Google with this key file's JSON, written at `key_path` for the
+    /// tool (when it is), `subject`, the Directory API at `endpoint`.
+    pub fn google(
+        key: Value,
+        key_path: Option<&std::path::Path>,
+        subject: Option<&str>,
+        endpoint: &str,
+    ) -> Self {
+        Self::Google {
+            key: KeyFile(key),
+            key_path: key_path.map(std::path::Path::to_path_buf),
+            subject: subject.map(str::to_owned),
+            endpoint: Some(endpoint.to_owned()),
+        }
+    }
+
+    /// The member `directory` of `PUT /v1/oidc`.
+    pub fn json(&self) -> Value {
+        match self {
+            Self::Entra { ask, endpoint } => {
+                let mut body = json!({ "kind": "entra" });
+                if let Some(ask) = ask {
+                    body["ask"] = json!(ask);
+                }
+                if let Some(endpoint) = endpoint {
+                    body["endpoint"] = json!(endpoint);
+                }
+                body
+            }
+            Self::Google {
+                key,
+                subject,
+                endpoint,
+                ..
+            } => {
+                let mut body = json!({ "kind": "google", "key": key.0 });
+                if let Some(subject) = subject {
+                    body["subject"] = json!(subject);
+                }
+                if let Some(endpoint) = endpoint {
+                    body["endpoint"] = json!(endpoint);
+                }
+                body
+            }
+        }
+    }
+
+    /// The options of `vibe admin connect-oidc` that say it.
+    pub fn tool_args(&self) -> Vec<String> {
+        let mut args = vec!["--directory".to_owned()];
+        let endpoint = match self {
+            Self::Entra { ask, endpoint } => {
+                args.push("entra".to_owned());
+                if let Some(ask) = ask {
+                    args.extend(["--directory-ask".to_owned(), ask.clone()]);
+                }
+                endpoint
+            }
+            Self::Google {
+                key_path,
+                subject,
+                endpoint,
+                ..
+            } => {
+                args.push("google".to_owned());
+                if let Some(path) = key_path {
+                    args.extend([
+                        "--google-key-file".to_owned(),
+                        path.to_string_lossy().into_owned(),
+                    ]);
+                }
+                if let Some(subject) = subject {
+                    args.extend(["--google-subject".to_owned(), subject.clone()]);
+                }
+                endpoint
+            }
+        };
+        if let Some(endpoint) = endpoint {
+            args.extend(["--directory-endpoint".to_owned(), endpoint.clone()]);
+        }
+        args
+    }
 }
 
 impl Connection {
@@ -199,7 +324,15 @@ impl Connection {
             administrators: vec![Entry::group(ADMINISTRATORS)],
             groups_claim: None,
             scopes: None,
+            directory: None,
         }
+    }
+
+    /// The connection with this `directory`.
+    #[must_use]
+    pub fn directory(mut self, directory: Directory) -> Self {
+        self.directory = Some(directory);
+        self
     }
 
     #[must_use]
@@ -275,6 +408,9 @@ impl Connection {
             args.push("--scopes".to_owned());
             args.push(scopes.clone());
         }
+        if let Some(directory) = &self.directory {
+            args.extend(directory.tool_args());
+        }
         args
     }
 
@@ -295,6 +431,9 @@ impl Connection {
         }
         if let Some(scopes) = &self.scopes {
             body["scopes"] = json!(scopes);
+        }
+        if let Some(directory) = &self.directory {
+            body["directory"] = directory.json();
         }
         body
     }

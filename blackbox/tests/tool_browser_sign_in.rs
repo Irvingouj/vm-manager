@@ -34,7 +34,8 @@ use blackbox::http::mask_values;
 use blackbox::oidc::Outage;
 use blackbox::project::new_project;
 use blackbox::sessions::{
-    ADA, GRACE, Installation, ada, grace, masked_steps, oidc_options, wait_past,
+    ADA, GRACE, Installation, ada, grace, masked_steps, oidc_options, wait_out_retry_after,
+    wait_past,
 };
 use blackbox::tool::{Machine, Run, Running, bearer, windows_in};
 use blackbox::tool_sign_ins::{
@@ -1278,11 +1279,15 @@ fn a_provider_that_does_not_answer_at_a_renewal_is_503_and_the_credential_stays(
     at.provider.set_outage(Outage::Close);
     wait_past(signed_in, Duration::from_secs(3));
     let answer = bearer(&at.vm, "/v1/me", &credential).send();
+    let answered = Instant::now();
     assert_api_error(&answer, 503, "unavailable");
     machine
         .run(&["whoami", "--json"])
         .json_error(1, "unavailable");
     at.provider.set_outage(Outage::None);
+    // Not tried again before its Retry-After (CONTRACT.md, "A renewal that
+    // was not answered is not tried again at once").
+    wait_out_retry_after(&answer, answered);
     let after = bearer(&at.vm, "/v1/me", &credential).send();
     assert_eq!(after.status, 200, "{}", shown(&after, &[]));
     assert_eq!(after.json()["groups"], json!(["devops"]));

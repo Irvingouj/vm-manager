@@ -203,6 +203,7 @@ pub mod connection;
 pub mod dashboard;
 pub mod deploy;
 pub mod dev;
+pub mod directory;
 pub mod engine_process;
 pub mod expect;
 pub mod firefox;

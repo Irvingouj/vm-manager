@@ -382,7 +382,11 @@ impl Oidc {
                 let transaction = client.transaction().await?;
                 // A pending address of any list is bound here, as at a
                 // sign-in of the browser.
-                binding = Some(self.sessions.person_signed_in(&transaction, claims).await?);
+                binding = Some(
+                    self.sessions
+                        .person_signed_in(&transaction, claims, &tokens.told)
+                        .await?,
+                );
                 transaction
                     .execute(
                         "DELETE FROM tool_sign_ins
@@ -424,7 +428,7 @@ impl Oidc {
             .await;
         self.sessions.settle(binding, stored.as_ref().map(|_| ()));
         match stored {
-            Ok(()) => {}
+            Ok(()) => self.sessions.keep_seen(&tokens.told).await,
             Err(error) => {
                 log_database(&error);
                 return pages::unavailable(&self.domain, None);

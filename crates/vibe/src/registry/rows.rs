@@ -57,8 +57,9 @@ pub(super) async fn record_of<C: Prepared>(
     let rows = client
         .query(
             "SELECT e.list, e.kind, e.name AS entry_name, u.name AS person_name,
-                        u.email AS person_email, e.added_by, e.added_at FROM application_entries e
+                        u.email AS person_email, dg.display_name AS group_name, e.added_by, e.added_at FROM application_entries e
                   LEFT JOIN users u ON e.kind = 'user' AND u.id = e.name
+                  LEFT JOIN directory_groups dg ON e.kind = 'group' AND dg.group_id = e.name
                   WHERE e.application_id = $1 ORDER BY e.id",
             &[&id],
         )
@@ -161,7 +162,8 @@ pub(super) async fn removed_from<C: Prepared>(
                     RETURNING e.id, e.kind, e.name, e.added_by, e.added_at
                  )
                  SELECT g.kind, g.name AS entry_name, u.name AS person_name,
-                        u.email AS person_email, g.added_by, g.added_at FROM gone g LEFT JOIN users u ON g.kind = 'user' AND u.id = g.name
+                        u.email AS person_email, dg.display_name AS group_name, g.added_by, g.added_at FROM gone g LEFT JOIN users u ON g.kind = 'user' AND u.id = g.name
+                  LEFT JOIN directory_groups dg ON g.kind = 'group' AND dg.group_id = g.name
                   ORDER BY g.id",
             &[&id, &list, &kinds, &names],
         )
@@ -197,7 +199,8 @@ pub(super) async fn added_to<C: Prepared>(
                     RETURNING id, kind, name, added_by, added_at
                  )
                  SELECT a.kind, a.name AS entry_name, u.name AS person_name,
-                        u.email AS person_email, a.added_by, a.added_at FROM added a LEFT JOIN users u ON a.kind = 'user' AND u.id = a.name
+                        u.email AS person_email, dg.display_name AS group_name, a.added_by, a.added_at FROM added a LEFT JOIN users u ON a.kind = 'user' AND u.id = a.name
+                  LEFT JOIN directory_groups dg ON a.kind = 'group' AND dg.group_id = a.name
                   ORDER BY a.id",
             &[&id, &list, &kinds, &names, &by],
         )

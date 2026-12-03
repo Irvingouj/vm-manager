@@ -164,6 +164,7 @@ impl Registry {
                             SELECT coalesce(jsonb_agg(jsonb_build_object(
                                        'kind', f.kind, 'name', f.name,
                                        'person', w.name, 'email', w.email,
+                                       'group_name', dg.display_name,
                                        'added_by', f.added_by, 'added_at', f.added_at)
                                      ORDER BY f.id), '[]'::jsonb) AS contributors
                             FROM (SELECT e.id, e.kind, e.name, e.added_by, e.added_at
@@ -171,6 +172,8 @@ impl Registry {
                                   WHERE e.application_id = a.id AND e.list = 'contributors'
                                   ORDER BY e.id LIMIT $3) f
                             LEFT JOIN users w ON f.kind = 'user' AND w.id = f.name
+                            LEFT JOIN directory_groups dg
+                                   ON f.kind = 'group' AND dg.group_id = f.name
                          ) c
                          CROSS JOIN LATERAL (
                             SELECT coalesce(bool_or(e.kind = 'everyone'), false) AS everyone,
@@ -243,6 +246,8 @@ struct ContributorRow {
     name: String,
     person: Option<String>,
     email: Option<String>,
+    #[serde(default)]
+    group_name: Option<String>,
     added_by: String,
     added_at: Timestamp,
 }
@@ -258,6 +263,7 @@ impl FromRow for AdminApplication {
                 named: Named::of_stored(one.kind, one.name),
                 name: one.person,
                 email: one.email,
+                group_name: one.group_name,
                 added_by: one.added_by,
                 added_at: one.added_at,
             })

@@ -561,20 +561,21 @@ Commands for Platform administrators: connect OIDC, see and disable Applications
 Usage: vibe admin <COMMAND>
 
 Commands:
-  connect-oidc    Connect OIDC, with the setup credential or as a Platform administrator signed in
-  applications    List every Application of the installation, a page at a time: its Declared access, Contributors, sharing, whether it is disabled, and its usage over the last 30 days
-  disable         Disable an Application: its address answers that it is disabled, requests in flight included, and none of its code runs, until it is enabled
-  enable          Enable a disabled Application: it is served again by the Version that serves now
-  operation-log   Read the Operation log, newest page first, filtered
-  outbound        Allow Applications to call a host, or stop allowing it: add, remove
-  resources       Every Resource of the installation, a page at a time, or one by name: its logins (never their values), whether it is served, its Grants and its place
-  resource        Register a Resource, replace its logins, or change its description, owner and contact
-  grant           Give a person, a Group or everyone signed in access to a Resource, or change its level
-  revoke          Take a person's, a Group's or everyone's access to a Resource away
-  grants          The Grants of a Resource, or the Grants a person, an address, a Group or everyone holds
-  administrators  The administrators' list: the people, addresses and Groups who are Platform administrators; add and remove change it
-  group           The Groups of the platform: create, show, describe, members add and remove, remove
-  help            Print this message or the help of the given subcommand(s)
+  connect-oidc      Connect OIDC, with the setup credential or as a Platform administrator signed in
+  applications      List every Application of the installation, a page at a time: its Declared access, Contributors, sharing, whether it is disabled, and its usage over the last 30 days
+  disable           Disable an Application: its address answers that it is disabled, requests in flight included, and none of its code runs, until it is enabled
+  enable            Enable a disabled Application: it is served again by the Version that serves now
+  operation-log     Read the Operation log, newest page first, filtered
+  outbound          Allow Applications to call a host, or stop allowing it: add, remove
+  resources         Every Resource of the installation, a page at a time, or one by name: its logins (never their values), whether it is served, its Grants and its place
+  resource          Register a Resource, replace its logins, or change its description, owner and contact
+  grant             Give a person, a Group or everyone signed in access to a Resource, or change its level
+  revoke            Take a person's, a Group's or everyone's access to a Resource away
+  grants            The Grants of a Resource, or the Grants a person, an address, a Group or everyone holds
+  administrators    The administrators' list: the people, addresses and Groups who are Platform administrators; add and remove change it
+  group             The Groups of the platform: create, show, describe, members add and remove, remove
+  directory-groups  The directory's Groups the platform has been told of, by name then id, each with the id a Grant or a list names it by
+  help              Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
@@ -624,7 +625,22 @@ Options:
           The ID token's claim that holds the person's Groups (groups without it)
 
       --scopes <SCOPES>
-          The scopes asked for, separated by spaces; openid is always asked
+          The scopes asked for, separated by spaces; openid is always asked. With --directory entra, User.Read is added when it is not there
+
+      --directory <DIRECTORY>
+          Ask the company's directory for a person's Groups: entra (Microsoft Entra ID, with the person's own access token) or google (Google Workspace, with a service account's key)
+
+      --directory-ask <WHEN>
+          With --directory entra: when-elsewhere (only for a person whose token says their Groups are elsewhere; without it) or always
+
+      --google-key-file <PATH>
+          With --directory google: the service account's key file, read by the tool and sent in the request (never printed); at most 16 KiB
+
+      --google-subject <ADDRESS>
+          With --directory google: the address of an administrator the service account acts as (domain-wide delegation)
+
+      --directory-endpoint <URL>
+          Where the directory is asked instead of the vendor's own address (https://..., http:// only on a loopback host)
 
       --json
           Print exactly one JSON object on standard output
@@ -1122,6 +1138,19 @@ Options:
       --email <ADDRESS>  A person, by their email address: someone who has not signed in yet is kept by the address until they do
       --json             Print exactly one JSON object on standard output
   -h, --help             Print help
+```
+
+### `vibe admin directory-groups`
+
+```text
+The directory's Groups the platform has been told of, by name then id, each with the id a Grant or a list names it by
+
+Usage: vibe admin directory-groups [OPTIONS]
+
+Options:
+      --query <TEXT>  Only the Groups whose name, address or id holds this text, letter case ignored
+      --json          Print exactly one JSON object on standard output
+  -h, --help          Print help
 ```
 
 

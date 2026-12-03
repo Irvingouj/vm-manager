@@ -300,9 +300,7 @@ impl Ingress {
             contributors: record
                 .contributors
                 .iter()
-                .map(|e| {
-                    pages::Person::of(&e.named, e.name.as_deref(), e.email.as_deref(), records)
-                })
+                .map(|e| pages::Person::of(&e.named, e.shown_name(), e.email.as_deref(), records))
                 .collect(),
             declared,
             seen: &seen,
@@ -317,9 +315,7 @@ impl Ingress {
             record
                 .shared_with
                 .iter()
-                .map(|e| {
-                    pages::Person::of(&e.named, e.name.as_deref(), e.email.as_deref(), records)
-                })
+                .map(|e| pages::Person::of(&e.named, e.shown_name(), e.email.as_deref(), records))
                 .collect()
         });
         pages::application(

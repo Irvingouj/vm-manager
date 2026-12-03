@@ -15,6 +15,7 @@ use crate::log;
 use crate::oidc::connection::{
     self as oidc_connection, By, ConnectionBody, FORM as CONNECTION_FORM, NotConnected,
 };
+use crate::oidc::directory::NamedGroup;
 use crate::oidc::tool::TakeBody;
 use crate::platform_db::DbError;
 use crate::setup;
@@ -29,6 +30,8 @@ struct MeView<'a> {
     groups_read: crate::user::GroupsRead,
     /// The Groups of the platform the User is a member of now, by name.
     platform_groups: Vec<String>,
+    /// `groups` with their names, in their order.
+    directory_groups: Vec<NamedGroup>,
     platform_administrator: bool,
 }
 
@@ -65,6 +68,8 @@ pub(super) async fn me<H: ApiHost>(
         .membership()
         .groups_of(signed.user.id.as_str())
         .ok_or(ApiError::Unavailable(Unavailable::GroupsUnknown))?;
+    let directory_groups =
+        crate::oidc::directory::named(&host.api().signing.database, &signed.user.groups).await?;
     Ok(Answer::json(
         StatusCode::OK,
         &MeView {
@@ -72,6 +77,7 @@ pub(super) async fn me<H: ApiHost>(
             groups: &signed.user.groups,
             groups_read: signed.user.groups_read,
             platform_groups,
+            directory_groups,
             platform_administrator: host.is_administrator(&signed.user),
         },
     ))

@@ -140,7 +140,7 @@ fn no_body_is_looked_at_under_64_kib_and_past_it_is_413_for_everyone() {
     answer.expect_status(200);
     assert_eq!(
         answer.json(),
-        json!({ "resource": RESOURCE, "group": "ops", "source": "directory", "changed": true, "was": "read" })
+        json!({ "resource": RESOURCE, "group": "ops", "source": "directory", "display_name": null, "changed": true, "was": "read" })
     );
     let answer = send(
         &s.vm,

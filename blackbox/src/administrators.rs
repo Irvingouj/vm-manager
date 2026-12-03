@@ -185,6 +185,10 @@ pub fn assert_entry_members(entry: &Value, context: &str) {
     members.sort_unstable();
     let want: &[&str] = if key.starts_with("user:") {
         &["added_at", "added_by", "email", "name", "user"]
+    } else if entry["source"] == "directory" {
+        // CONTRACT.md, "Groups from the directory": an entry naming a
+        // directory Group has `display_name` beside `group` and `source`.
+        &["added_at", "added_by", "display_name", "group", "source"]
     } else if key.starts_with("group:") || key.starts_with("platform-group:") {
         &["added_at", "added_by", "group", "source"]
     } else {
@@ -201,6 +205,12 @@ pub fn assert_entry_members(entry: &Value, context: &str) {
                 "{context}: expected `{member}` text or null in {entry}"
             );
         }
+    }
+    if let Some(name) = entry.get("display_name") {
+        assert!(
+            name.is_null() || name.is_string(),
+            "{context}: expected `display_name` text or null in {entry}"
+        );
     }
     assert!(
         entry["added_by"].as_str().is_some_and(|b| !b.is_empty()),

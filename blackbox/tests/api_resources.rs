@@ -277,7 +277,7 @@ fn grants_are_set_replaced_and_listed_by_group() {
     assert_json_content_type(&set);
     assert_eq!(
         set.json(),
-        json!({ "resource": "devops", "group": "readers", "source": "directory", "access": "read", "changed": true, "was": null }),
+        json!({ "resource": "devops", "group": "readers", "source": "directory", "display_name": null, "access": "read", "changed": true, "was": null }),
         "expected the Grant answered as {{ resource, group, access, changed, was }}"
     );
     admin.grant("devops", "writers", "write").expect_status(200);
@@ -305,7 +305,7 @@ fn grants_are_set_replaced_and_listed_by_group() {
     replaced.expect_status(200);
     assert_eq!(
         replaced.json(),
-        json!({ "resource": "devops", "group": "readers", "source": "directory", "access": "structure", "changed": true, "was": "read" })
+        json!({ "resource": "devops", "group": "readers", "source": "directory", "display_name": null, "access": "structure", "changed": true, "was": "read" })
     );
     admin.grant("devops", "writers", "read").expect_status(200);
     assert_eq!(

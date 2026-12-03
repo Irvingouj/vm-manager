@@ -60,6 +60,7 @@ words! {
         Groups => "/v1/groups",
         Group => "/v1/groups/{name}",
         GroupMembers => "/v1/groups/{name}/members",
+        DirectoryGroups => "/v1/directory-groups",
     }
 }
 
@@ -109,6 +110,8 @@ pub(crate) enum ApiPath<'a> {
     Group(&'a str),
     /// Its members, changed.
     GroupMembers(&'a str),
+    /// The directory Groups the platform was told of.
+    DirectoryGroups,
 }
 
 impl ApiPath<'_> {
@@ -149,6 +152,7 @@ impl ApiPath<'_> {
             Self::Groups => ApiPattern::Groups,
             Self::Group(_) => ApiPattern::Group,
             Self::GroupMembers(_) => ApiPattern::GroupMembers,
+            Self::DirectoryGroups => ApiPattern::DirectoryGroups,
         }
     }
 
@@ -236,7 +240,8 @@ impl fmt::Display for ApiPath<'_> {
             | Self::Resources
             | Self::OutboundHosts
             | Self::Administrators
-            | Self::Groups => (None, None),
+            | Self::Groups
+            | Self::DirectoryGroups => (None, None),
         };
         let mut parts = [first, second].into_iter().flatten();
         let mut rest = self.pattern().word();
@@ -303,6 +308,14 @@ pub(crate) mod shape {
         /// Beside `group`: `directory` (as when absent) or `platform`.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub(crate) source: Option<T>,
+    }
+
+    /// `GET /v1/directory-groups`: `?q`, the text a Group's name, address or
+    /// id holds.
+    #[derive(Debug, Deserialize, Serialize)]
+    pub(crate) struct DirectoryGroupsQuery<Q> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) q: Option<Q>,
     }
 
     /// Two queries written as one, for what the server reads as two types
@@ -373,6 +386,7 @@ mod tests {
             ApiPath::Groups,
             ApiPath::Group(name),
             ApiPath::GroupMembers(name),
+            ApiPath::DirectoryGroups,
         ]
     }
 
@@ -488,7 +502,8 @@ mod tests {
                     | ApiPath::Resources
                     | ApiPath::OutboundHosts
                     | ApiPath::Administrators
-                    | ApiPath::Groups => String::new(),
+                    | ApiPath::Groups
+                    | ApiPath::DirectoryGroups => String::new(),
                     _ => format!("name={}", encoded(name)),
                 };
                 assert_eq!(captures, expected, "{sent}");

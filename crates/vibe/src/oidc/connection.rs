@@ -35,19 +35,25 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::Oidc;
-use super::provider::Provider;
+use super::directory::Kind as DirectoryKind;
+use super::directory::{
+    Ask, Columns, Directory, Endpoint, KeyProblem, Kid, Kind, Setting, StoredKey,
+};
+use super::provider::{Claim, Provider};
 use super::settings::{self, DEFAULT_GROUPS_CLAIM, Settings};
 use crate::administrators::{self, AddedBy, Applied, Change, Empty, Made};
 use crate::answer::{Answer, RefusalReason};
 use crate::bounded::AtMost;
 use crate::calendar::Timestamp;
 use crate::credentials::secret::ClientSecret;
+use crate::hidden::HiddenText;
 use crate::log;
 use crate::open::ObjectOnly;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
 use crate::trust::ConfigError;
 use crate::user::UserId;
-use crate::who::{Asked as WhoAsked, Entry, EntryIn, EntryView, Takes};
+use crate::who::{Address, Asked as WhoAsked, Entry, EntryIn, EntryView, Takes};
+use url::Url;
 
 /// The longest client id taken, in bytes.
 pub const MAX_CLIENT_ID: usize = 256;
@@ -70,6 +76,11 @@ fn binding() -> [u8; 32] {
     Sha256::digest(b"vm: the OIDC connection's client secret at rest").into()
 }
 
+/// The associated data of the sealed key of a Google directory.
+fn key_binding() -> [u8; 32] {
+    Sha256::digest(b"vm: the OIDC connection's directory key at rest").into()
+}
+
 /// A connection as the platform database holds it.
 pub struct Stored {
     pub issuer: String,
@@ -81,6 +92,54 @@ pub struct Stored {
     pub connected_at: Timestamp,
     pub connected_by: String,
     pub generation: i64,
+    /// Where a person's Groups come from; none: the claim alone.
+    pub directory: Option<StoredDirectory>,
+}
+
+/// A connection's directory as the platform database holds it.
+pub struct StoredDirectory {
+    pub kind: Kind,
+    pub ask: Option<Ask>,
+    pub endpoint: Option<String>,
+    /// The key's private half, sealed (Google).
+    pub sealed: Option<Vec<u8>>,
+    pub client_email: Option<String>,
+    pub key_id: Option<Kid>,
+    pub token_uri: Option<Url>,
+    pub subject: Option<String>,
+}
+
+/// A connection's directory as `GET /v1/oidc` and `PUT`'s answer say it:
+/// what an administrator needs to tell which key is in use, and nothing
+/// that signs.
+#[derive(Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum DirectoryView {
+    Entra {
+        ask: Ask,
+    },
+    Google {
+        client_email: String,
+        key_id: Kid,
+        subject: Option<String>,
+    },
+}
+
+impl StoredDirectory {
+    /// What is answered of it. Copied once a read of the connection, a
+    /// few short texts.
+    pub fn view(&self) -> DirectoryView {
+        match self.kind {
+            Kind::Entra => DirectoryView::Entra {
+                ask: self.ask.unwrap_or(Ask::WhenElsewhere),
+            },
+            Kind::Google => DirectoryView::Google {
+                client_email: self.client_email.clone().unwrap_or_default(),
+                key_id: self.key_id.clone().unwrap_or_default(),
+                subject: self.subject.clone(),
+            },
+        }
+    }
 }
 
 impl Stored {
@@ -95,6 +154,7 @@ impl Stored {
             groups_claim: &self.groups_claim,
             issuer: &self.issuer,
             scopes: &self.scopes,
+            directory: self.directory.as_ref().map(StoredDirectory::view),
         }
     }
 }
@@ -114,6 +174,7 @@ pub struct ConnectionView<'a> {
     groups_read: Option<GroupsCounts>,
     issuer: &'a str,
     scopes: &'a [String],
+    directory: Option<DirectoryView>,
 }
 
 impl<'a> ConnectionView<'a> {
@@ -142,6 +203,8 @@ pub struct GroupsCounts {
     pub elsewhere: i64,
     pub unreadable: i64,
     pub absent: i64,
+    pub asked: i64,
+    pub refused: i64,
 }
 
 impl FromRow for GroupsCounts {
@@ -153,6 +216,8 @@ impl FromRow for GroupsCounts {
             elsewhere: column(row, "elsewhere")?,
             unreadable: column(row, "unreadable")?,
             absent: column(row, "absent")?,
+            asked: column(row, "asked")?,
+            refused: column(row, "refused")?,
         })
     }
 }
@@ -167,7 +232,9 @@ pub async fn groups_counts(database: &PlatformDatabase) -> Result<GroupsCounts, 
                     "SELECT count(*) FILTER (WHERE groups_read = 'read') AS read,
                             count(*) FILTER (WHERE groups_read = 'elsewhere') AS elsewhere,
                             count(*) FILTER (WHERE groups_read = 'unreadable') AS unreadable,
-                            count(*) FILTER (WHERE groups_read = 'absent') AS absent
+                            count(*) FILTER (WHERE groups_read = 'absent') AS absent,
+                            count(*) FILTER (WHERE groups_read = 'asked') AS asked,
+                            count(*) FILTER (WHERE groups_read = 'refused') AS refused
                        FROM users",
                     &[],
                 )
@@ -178,19 +245,99 @@ pub async fn groups_counts(database: &PlatformDatabase) -> Result<GroupsCounts, 
     GroupsCounts::from_row(&row)
 }
 
+/// What the directory answered last to a person it refused: the status and
+/// its code (empty when the answer had none).
+#[derive(Debug, PartialEq, Eq)]
+pub struct LastRefusal {
+    pub status: i32,
+    pub code: String,
+}
+
+/// Whether an entry (a Grant, a sharing, a Contributor, an administrator)
+/// names a Group of the source `directory`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectoryEntries {
+    None,
+    Some,
+}
+
+/// What the installation's page says beside the directory.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DirectoryNotes {
+    /// What the directory answered last to somebody now `refused`.
+    pub refused: Option<LastRefusal>,
+    pub entries: DirectoryEntries,
+}
+
+impl FromRow for DirectoryNotes {
+    type Error = DbError;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        let status: Option<i32> = column(row, "status")?;
+        let code: Option<String> = column(row, "code")?;
+        let entries: bool = column(row, "entries")?;
+        Ok(Self {
+            refused: status.map(|status| LastRefusal {
+                status,
+                code: code.unwrap_or_default(),
+            }),
+            entries: if entries {
+                DirectoryEntries::Some
+            } else {
+                DirectoryEntries::None
+            },
+        })
+    }
+}
+
+/// [`DirectoryNotes`], read in one statement.
+pub async fn directory_notes(database: &PlatformDatabase) -> Result<DirectoryNotes, DbError> {
+    let row = database
+        .pool()
+        .run(async |client: &mut Client| {
+            client
+                .query_one(
+                    "SELECT last.status, last.code,
+                            (EXISTS (SELECT 1 FROM grants WHERE grants.kind = 'group')
+                             OR EXISTS (SELECT 1 FROM application_entries
+                                         WHERE application_entries.kind = 'group')
+                             OR EXISTS (SELECT 1 FROM administrators
+                                         WHERE administrators.kind = 'group')) AS entries
+                       FROM (VALUES (1)) AS one (n)
+                       LEFT JOIN LATERAL (
+                            SELECT directory_refused_status AS status,
+                                   directory_refused_code AS code
+                              FROM users
+                             WHERE groups_read = 'refused'
+                               AND directory_refused_status IS NOT NULL
+                             ORDER BY users.updated_at DESC
+                             LIMIT 1) AS last ON true",
+                    &[],
+                )
+                .await
+                .map_err(DbError::from)
+        })
+        .await?;
+    DirectoryNotes::from_row(&row)
+}
+
 /// The columns [`Stored`] reads, each by its label.
 macro_rules! COLUMNS {
     () => {
         concat!(
-            "issuer, client_id, client_secret, groups_claim, scopes, connected_at, connected_by, generation"
+            "issuer, client_id, client_secret, groups_claim, scopes, connected_at, connected_by, generation,
+             directory_kind, directory_ask, directory_endpoint, google_key, google_client_email,
+             google_key_id, google_token_uri, google_subject"
         )
     };
 }
 
-/// The connection before a replacement: `issuer` and `client_id`.
+/// The connection before a replacement: `issuer`, `client_id` and the
+/// kind of its directory.
 struct Earlier {
     issuer: String,
     client_id: String,
+    directory: Option<Kind>,
 }
 
 impl FromRow for Earlier {
@@ -200,6 +347,7 @@ impl FromRow for Earlier {
         Ok(Self {
             issuer: column(row, "issuer")?,
             client_id: column(row, "client_id")?,
+            directory: column(row, "directory_kind")?,
         })
     }
 }
@@ -217,6 +365,20 @@ impl FromRow for Stored {
             connected_at: column(row, "connected_at")?,
             connected_by: column(row, "connected_by")?,
             generation: column(row, "generation")?,
+            directory: match column::<Option<Kind>>(row, "directory_kind")? {
+                None => None,
+                Some(kind) => Some(StoredDirectory {
+                    kind,
+                    ask: column(row, "directory_ask")?,
+                    endpoint: column(row, "directory_endpoint")?,
+                    sealed: column(row, "google_key")?,
+                    client_email: column(row, "google_client_email")?,
+                    key_id: column::<Option<String>>(row, "google_key_id")?.map(Kid::new),
+                    token_uri: column::<Option<String>>(row, "google_token_uri")?
+                        .and_then(|text| Url::parse(&text).ok()),
+                    subject: column(row, "google_subject")?,
+                }),
+            },
         })
     }
 }
@@ -264,19 +426,36 @@ impl By<'_> {
     }
 }
 
-/// A connection in use: its settings and its provider.
+/// A connection in use: its settings, its provider and its directory.
 pub struct Connected {
     pub settings: Arc<Settings>,
     pub provider: Arc<Provider>,
+    /// None: the claim alone.
+    pub directory: Option<Directory>,
 }
 
 impl Connected {
     /// The error is a message for the operator.
-    pub fn new(settings: Settings) -> Result<Self, ConfigError> {
+    pub fn new(settings: Settings, directory: Option<Setting>) -> Result<Self, ConfigError> {
         let settings = Arc::new(settings);
+        // Entra asked for every person: the claim is not read at all.
+        let claim = match &directory {
+            Some(Setting::Entra {
+                ask: Ask::Always, ..
+            }) => Claim::NotRead,
+            Some(
+                Setting::Entra {
+                    ask: Ask::WhenElsewhere,
+                    ..
+                }
+                | Setting::Google { .. },
+            )
+            | None => Claim::Read,
+        };
         Ok(Self {
-            provider: Arc::new(Provider::new(Arc::clone(&settings))?),
+            provider: Arc::new(Provider::new(Arc::clone(&settings), claim)?),
             settings,
+            directory: directory.map(Directory::new).transpose()?,
         })
     }
 }
@@ -305,6 +484,7 @@ impl Live {
 /// A connection asked for, checked.
 struct Asked {
     settings: Settings,
+    directory: Option<Setting>,
     /// Whom it adds to the administrators' list, in the body's order.
     administrators: Vec<WhoAsked>,
 }
@@ -325,11 +505,40 @@ pub struct ConnectionBody {
     administrators: Option<AtMost<MAX_NAMED, ObjectOnly<EntryIn>>>,
     groups_claim: Option<String>,
     scopes: Option<String>,
+    #[serde(default)]
+    directory: Option<ObjectOnly<DirectoryBody>>,
+}
+
+/// `directory` of `PUT /v1/oidc`: the members of every kind, each checked
+/// against the kind ([`check_directory`]). The key is held hidden from the
+/// moment it is read, as its file's JSON text.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryBody {
+    kind: DirectoryKind,
+    #[serde(default)]
+    ask: Option<Ask>,
+    #[serde(default, deserialize_with = "key_text")]
+    key: Option<HiddenText>,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    endpoint: Option<String>,
+}
+
+/// The key file's JSON as it was sent, hidden (its size is checked on
+/// this text).
+fn key_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<HiddenText>, D::Error> {
+    let raw: Option<Box<serde_json::value::RawValue>> =
+        serde::Deserialize::deserialize(deserializer)?;
+    Ok(raw.map(|raw| HiddenText::new(String::from(Box::<str>::from(raw)))))
 }
 
 /// What the body `PUT /v1/oidc` takes looks like, for the answer to one that
 /// does not.
-pub const FORM: &str = r#"{ "issuer": "<URL>", "client_id": "<id>", "client_secret": "<secret>", "administrators": [ { "user": "<user id>" } | { "group": "<Group>" } | { "email": "<address>" }, ... ] (optional, 1 to 100), "groups_claim": "<claim>" (optional), "scopes": "<scope> <scope> ..." (optional) }"#;
+pub const FORM: &str = r#"{ "issuer": "<URL>", "client_id": "<id>", "client_secret": "<secret>", "administrators": [ { "user": "<user id>" } | { "group": "<Group>" } | { "email": "<address>" }, ... ] (optional, 1 to 100), "groups_claim": "<claim>" (optional), "scopes": "<scope> <scope> ..." (optional), "directory": { "kind": "entra", "ask": "when-elsewhere" | "always" } | { "kind": "google", "key": { <the service account's key file> }, "subject": "<address>" (optional) } (optional; each may have "endpoint": "<URL>") }"#;
 
 fn malformed(problem: &str) -> Answer {
     Answer::error(
@@ -384,7 +593,12 @@ fn check_body(body: ConnectionBody) -> Result<Asked, Answer> {
         }
     }
     settings::check_issuer(issuer).map_err(invalid_issuer)?;
+    let directory = body
+        .directory
+        .map(|ObjectOnly(directory)| check_directory(directory))
+        .transpose()?;
     Ok(Asked {
+        directory,
         settings: Settings {
             issuer: issuer.to_owned(),
             client_id: client_id.to_owned(),
@@ -394,6 +608,68 @@ fn check_body(body: ConnectionBody) -> Result<Asked, Answer> {
         },
         administrators,
     })
+}
+
+/// `directory` of the body, checked: `400` `malformed` for a member its
+/// kind does not have, a key that is no service account's or a subject
+/// that is no address; `400` `invalid-endpoint` for an address that is not
+/// `https`, nor `http` on a loopback address.
+fn check_directory(body: DirectoryBody) -> Result<Setting, Answer> {
+    match body.kind {
+        Kind::Entra => {
+            if body.key.is_some() || body.subject.is_some() {
+                return Err(malformed(
+                    "directory: entra has kind, ask and endpoint, not key or subject",
+                ));
+            }
+            let endpoint = Endpoint::of(body.endpoint, Kind::Entra).ok_or_else(invalid_endpoint)?;
+            Ok(Setting::Entra {
+                ask: body.ask.unwrap_or(Ask::WhenElsewhere),
+                endpoint,
+            })
+        }
+        Kind::Google => {
+            if body.ask.is_some() {
+                return Err(malformed(
+                    "directory: google has kind, key, subject and endpoint, not ask",
+                ));
+            }
+            let Some(text) = body.key else {
+                return Err(malformed(
+                    "directory: google needs the service account's key",
+                ));
+            };
+            let key = match StoredKey::from_file(&text) {
+                Ok(key) => key,
+                Err(KeyProblem::TokenUri) => return Err(invalid_endpoint()),
+                Err(problem) => {
+                    return Err(malformed(&format!(
+                        "directory.key is not a service account's key: {problem}"
+                    )));
+                }
+            };
+            if let Some(subject) = &body.subject
+                && Address::check(subject).is_err()
+            {
+                return Err(malformed("directory.subject is not an address"));
+            }
+            let endpoint =
+                Endpoint::of(body.endpoint, Kind::Google).ok_or_else(invalid_endpoint)?;
+            Ok(Setting::Google {
+                key: Box::new(key),
+                subject: body.subject,
+                endpoint,
+            })
+        }
+    }
+}
+
+fn invalid_endpoint() -> Answer {
+    Answer::error(
+        StatusCode::BAD_REQUEST,
+        RefusalReason::InvalidEndpoint,
+        "a directory's endpoint or its key's token_uri cannot be used: give an https address, or an http one on a loopback host (127.0.0.1, [::1], localhost), with no user, query or fragment",
+    )
 }
 
 fn invalid_issuer(why: impl std::fmt::Display) -> Answer {
@@ -447,8 +723,8 @@ log::record_type! {
 
 impl Oidc {
     /// Takes the connection the platform database holds into use, at
-    /// start; `false` when its client secret does not open with this
-    /// installation's key (it was made under another).
+    /// start; `false` when its client secret or its directory's key does
+    /// not open with this installation's key (it was made under another).
     pub fn take_stored(&self, stored: &Stored) -> Result<bool, ConfigError> {
         let Some(secret) = self
             .client_secrets
@@ -457,15 +733,57 @@ impl Oidc {
         else {
             return Ok(false);
         };
-        let connected = Connected::new(Settings {
-            issuer: stored.issuer.clone(),
-            client_id: stored.client_id.clone(),
-            client_secret: ClientSecret::new(secret),
-            groups_claim: stored.groups_claim.clone(),
-            scopes: stored.scopes.clone(),
-        })?;
+        let directory = match &stored.directory {
+            None => None,
+            Some(directory) => match self.stored_directory(directory) {
+                Some(setting) => Some(setting),
+                None => return Ok(false),
+            },
+        };
+        let connected = Connected::new(
+            Settings {
+                issuer: stored.issuer.clone(),
+                client_id: stored.client_id.clone(),
+                client_secret: ClientSecret::new(secret),
+                groups_claim: stored.groups_claim.clone(),
+                scopes: stored.scopes.clone(),
+            },
+            directory,
+        )?;
         self.live.set(stored.generation, Arc::new(connected));
         Ok(true)
+    }
+
+    /// The directory of a stored connection, its key opened; none when it
+    /// does not open or read.
+    fn stored_directory(&self, stored: &StoredDirectory) -> Option<Setting> {
+        let endpoint = Endpoint::of(stored.endpoint.clone(), stored.kind)?;
+        match stored.kind {
+            Kind::Entra => Some(Setting::Entra {
+                ask: stored.ask.unwrap_or(Ask::WhenElsewhere),
+                endpoint,
+            }),
+            Kind::Google => {
+                // The PEM's bytes, as the client secret's are sealed.
+                let private_key = self
+                    .client_secrets
+                    .open_bytes(stored.sealed.as_deref()?, &key_binding())
+                    .and_then(|plain| String::from_utf8(plain).ok())
+                    .map(HiddenText::new)?;
+                let key = StoredKey::from_parts(
+                    stored.client_email.clone()?,
+                    stored.key_id.clone()?,
+                    stored.token_uri.as_ref()?.as_str(),
+                    private_key,
+                )
+                .ok()?;
+                Some(Setting::Google {
+                    key: Box::new(key),
+                    subject: stored.subject.clone(),
+                    endpoint,
+                })
+            }
+        }
     }
 
     /// `PUT /v1/oidc`, once who asks has been let through and the program
@@ -491,7 +809,35 @@ impl Oidc {
                 Err(error) => return Ok(Answer::unavailable(&error)),
             }
         }
-        let connected = match Connected::new(asked.settings) {
+        // The key is sealed before it goes into the connection's
+        // directory: the columns and the sealed key are what is stored.
+        let sealed_key = match asked.directory.as_ref().and_then(Setting::private_key) {
+            None => None,
+            Some(private_key) => {
+                // The PEM's bytes, as the client secret's are sealed.
+                match self
+                    .client_secrets
+                    .seal_bytes(private_key.as_str().as_bytes().to_vec(), &key_binding())
+                {
+                    Some(sealed) => Some(sealed),
+                    None => {
+                        log::report(&crate::random::RandomnessFailed {
+                            wanted: crate::random::Wanted::OidcConnection,
+                        });
+                        return Ok(Answer::error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            RefusalReason::Unavailable,
+                            "the platform could not seal the directory's key: try again shortly",
+                        ));
+                    }
+                }
+            }
+        };
+        let columns = asked
+            .directory
+            .as_ref()
+            .map(|setting| Owned::of(&setting.columns()));
+        let connected = match Connected::new(asked.settings, asked.directory) {
             Ok(connected) => connected,
             Err(message) => {
                 log::report(&OidcConnectFailed {
@@ -543,11 +889,16 @@ impl Oidc {
         // a connection only adds, so memory never grants what the platform
         // database does not, and the follower reads the list within its
         // second.
-        let (stored, made) = match store(&self.database, &connected, &sealed, by, change).await {
-            Ok(Storing::Stored(stored, made)) => (*stored, made),
-            Ok(Storing::NotConnected(why)) => return Err(why),
-            Err(error) => return Ok(Answer::unavailable(&error)),
+        let directory = DirectoryRow {
+            columns: columns.as_ref(),
+            sealed: sealed_key.as_deref(),
         };
+        let (stored, made) =
+            match store(&self.database, &connected, &sealed, &directory, by, change).await {
+                Ok(Storing::Stored(stored, made)) => (*stored, made),
+                Ok(Storing::NotConnected(why)) => return Err(why),
+                Err(error) => return Ok(Answer::unavailable(&error)),
+            };
         self.administrators.made(&made);
         log::report(&OidcConnected {
             issuer: &stored.issuer,
@@ -567,13 +918,55 @@ impl Oidc {
 /// its bound, or an address is two people's), the connection written, and
 /// when the issuer or the client id changed, what came from the earlier
 /// one deleted (the list stays).
+/// The directory's columns, owned: taken before the setting goes into the
+/// connection in use. Copied once a connection, a few short texts.
+struct Owned {
+    kind: Kind,
+    ask: Option<Ask>,
+    endpoint: Option<String>,
+    client_email: Option<String>,
+    key_id: Option<Kid>,
+    token_uri: Option<Url>,
+    subject: Option<String>,
+}
+
+impl Owned {
+    fn of(columns: &Columns<'_>) -> Self {
+        Self {
+            kind: columns.kind,
+            ask: columns.ask,
+            endpoint: columns.endpoint.map(str::to_owned),
+            client_email: columns.client_email.map(str::to_owned),
+            key_id: columns.key_id.cloned(),
+            token_uri: columns.token_uri.cloned(),
+            subject: columns.subject.map(str::to_owned),
+        }
+    }
+}
+
+/// What is stored of a connection's directory: its columns and its sealed
+/// key; none of either for the claim alone.
+struct DirectoryRow<'a> {
+    columns: Option<&'a Owned>,
+    sealed: Option<&'a [u8]>,
+}
+
 async fn store(
     database: &PlatformDatabase,
     connected: &Connected,
     sealed: &[u8],
+    directory: &DirectoryRow<'_>,
     by: By<'_>,
     change: Change,
 ) -> Result<Storing, DbError> {
+    let columns = directory.columns;
+    let kind = columns.map(|c| c.kind);
+    let ask = columns.and_then(|c| c.ask);
+    let endpoint = columns.and_then(|c| c.endpoint.as_deref());
+    let client_email = columns.and_then(|c| c.client_email.as_deref());
+    let key_id = columns.and_then(|c| c.key_id.as_ref()).map(Kid::as_str);
+    let token_uri = columns.and_then(|c| c.token_uri.as_ref()).map(Url::as_str);
+    let subject = columns.and_then(|c| c.subject.as_deref());
     let settings = &connected.settings;
     let by_name = by.name();
     database
@@ -620,7 +1013,8 @@ async fn store(
             };
             let earlier = transaction
                 .query_opt(
-                    "SELECT issuer, client_id FROM oidc_connection WHERE id = 1 FOR UPDATE",
+                    "SELECT issuer, client_id, directory_kind FROM oidc_connection
+                     WHERE id = 1 FOR UPDATE",
                     &[],
                 )
                 .await?;
@@ -628,13 +1022,23 @@ async fn store(
                 .query_one(
                     concat!(
                         "INSERT INTO oidc_connection (id, issuer, client_id, client_secret,
-                             groups_claim, scopes, connected_by)
-                         VALUES (1, $1, $2, $3, $4, $5, $6)
+                             groups_claim, scopes, connected_by, directory_kind, directory_ask,
+                             directory_endpoint, google_key, google_client_email, google_key_id,
+                             google_token_uri, google_subject)
+                         VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
                          ON CONFLICT (id) DO UPDATE SET
                              issuer = excluded.issuer, client_id = excluded.client_id,
                              client_secret = excluded.client_secret,
                              groups_claim = excluded.groups_claim, scopes = excluded.scopes,
                              connected_by = excluded.connected_by, connected_at = now(),
+                             directory_kind = excluded.directory_kind,
+                             directory_ask = excluded.directory_ask,
+                             directory_endpoint = excluded.directory_endpoint,
+                             google_key = excluded.google_key,
+                             google_client_email = excluded.google_client_email,
+                             google_key_id = excluded.google_key_id,
+                             google_token_uri = excluded.google_token_uri,
+                             google_subject = excluded.google_subject,
                              generation = oidc_connection.generation + 1
                          RETURNING ",
                         COLUMNS!()
@@ -646,16 +1050,36 @@ async fn store(
                         &settings.groups_claim,
                         &settings.scopes,
                         &by_name,
+                        &kind,
+                        &ask,
+                        &endpoint,
+                        &directory.sealed,
+                        &client_email,
+                        &key_id,
+                        &token_uri,
+                        &subject,
                     ],
                 )
                 .await?;
-            let changed = earlier.is_some_and(|row| match Earlier::from_row(&row) {
+            let earlier = earlier.as_ref().map(Earlier::from_row);
+            let changed = earlier.as_ref().is_some_and(|earlier| match earlier {
                 Ok(earlier) => {
                     earlier.issuer != settings.issuer || earlier.client_id != settings.client_id
                 }
                 // What cannot be read is not the same.
                 Err(_) => true,
             });
+            // The names a directory told are of its own Groups: another
+            // kind of directory (or the claim alone) starts with none.
+            let other_directory = match &earlier {
+                Some(Ok(earlier)) => earlier.directory != kind,
+                Some(Err(_)) | None => true,
+            };
+            if other_directory {
+                transaction
+                    .execute("DELETE FROM directory_groups", &[])
+                    .await?;
+            }
             if changed {
                 for statement in [
                     "DELETE FROM sessions",

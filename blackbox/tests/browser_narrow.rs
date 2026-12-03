@@ -19,15 +19,18 @@ use blackbox::admin_pages::{
     remove_group_target, resource_target, revoke_page_target, start_aged,
 };
 use blackbox::dev::Dev;
+use blackbox::directory::{DirGroup, Reply};
 use blackbox::firefox::{self, Firefox, Options, no_wider_than};
 use blackbox::local::{Local, local_project};
+use blackbox::oidc::Person;
+use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sessions::{ADA, GRACE, ada, ada_administrator, grace};
 use blackbox::tool::Machine;
 use blackbox::tool_sign_ins::{OPEN_TIMEOUT, tool_address_in};
 use blackbox::wait::poll_until;
 use blackbox::walks::{
-    Site, choose_at_provider, click_to_another_page, on_site, share_by_form, sign_in_to_dashboard,
-    submit_button_of,
+    DirectoryKind, Site, choose_at_provider, click_to_another_page, on_site, share_by_form,
+    sign_in_to_dashboard, submit_button_of,
 };
 
 /// The width of a phone's window, in CSS pixels.
@@ -647,4 +650,102 @@ fn the_local_runs_test_user_page_is_no_wider_than_a_window_320_css_pixels_wide()
     assert_narrow(&mut browser, "the local run's test-User page");
     drop(browser);
     dev.stop("INT").expect_code(0);
+}
+
+#[test]
+fn the_installation_and_the_groups_with_a_directory_are_no_wider_than_a_window_320_css_pixels_wide()
+{
+    // Red now: the pages say nothing of a directory (CONTRACT.md, "Asking
+    // the directory for a person's Groups"): no `data-vm-directory-refused`,
+    // no `data-vm-group-id`.
+    firefox::required();
+    let long_id = format!("{}-{}", "f".repeat(36), "0".repeat(36));
+    let long_name = "Incident responders of the platform team ".repeat(4);
+    for kind in [DirectoryKind::Entra, DirectoryKind::Google] {
+        let site = Site::start_with_directory(
+            &[
+                ada_administrator(),
+                Person::new("narrow-refused")
+                    .email("narrow-refused@example.test")
+                    .groups_claim(None)
+                    .claim("hasgroups", serde_json::json!(true)),
+                Person::new("narrow-member")
+                    .email("narrow-member@example.test")
+                    .groups_claim(None)
+                    .claim("hasgroups", serde_json::json!(true)),
+            ],
+            &[],
+            kind,
+        );
+        let directory = site.directory.as_ref().expect("the site's directory");
+        match kind {
+            DirectoryKind::Entra => {
+                directory
+                    .graph()
+                    .reply("narrow-refused", Reply::Status(403));
+                directory.graph().reply(
+                    "narrow-member",
+                    Reply::objects(&[DirGroup::group(&long_id, &long_name)]),
+                );
+            }
+            DirectoryKind::Google => {
+                let (google, _) = directory.google();
+                // Google is asked at every sign-in (CONTRACT.md, "How each
+                // directory is asked"): Ada's Groups, the administrators'
+                // among them, come from it and not from her token's claim.
+                google.reply(
+                    "ada@example.test",
+                    Reply::objects(&[DirGroup::google(
+                        ADMINISTRATORS,
+                        "Platform administrators",
+                        "platform-admins@example.test",
+                    )]),
+                );
+                google.reply("narrow-refused@example.test", Reply::Status(403));
+                google.reply(
+                    "narrow-member@example.test",
+                    Reply::objects(&[DirGroup::google(
+                        &long_id,
+                        &long_name,
+                        "incident-responders@example.test",
+                    )]),
+                );
+            }
+        }
+        site.credential_for("narrow-refused");
+        site.credential_for("narrow-member");
+        let mut browser = site.browser(&[]);
+        browser.narrow(NARROW);
+        sign_in_to_dashboard(&mut browser, &site, ADA);
+        browser.navigate(&site.dashboard(INSTALLATION));
+        assert!(
+            browser.find("[data-vm-directory-refused]").is_some(),
+            "{kind:?}: the installation says the refusal\n{}",
+            browser.describe()
+        );
+        if kind == DirectoryKind::Google {
+            let (_, key) = directory.google();
+            let text = browser.source();
+            assert!(
+                text.contains(key.client_email()) && text.contains(key.key_id()),
+                "the key's address and id on the installation's page"
+            );
+        }
+        assert_narrow(
+            &mut browser,
+            &format!("the installation with {kind:?} connected and somebody refused"),
+        );
+        browser.navigate(&site.dashboard(GROUPS));
+        assert!(
+            browser
+                .find(&format!("[data-vm-group-id=\"{long_id}\"]"))
+                .is_some(),
+            "{kind:?}: the directory's Group listed\n{}",
+            browser.describe()
+        );
+        assert_narrow(
+            &mut browser,
+            &format!("the Groups with a long directory Group of {kind:?}"),
+        );
+    }
 }

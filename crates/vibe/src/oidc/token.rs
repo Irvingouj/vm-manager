@@ -154,11 +154,21 @@ fn key_of(jwk: Jwk) -> Option<Key> {
     })
 }
 
+/// Whether a token's Groups claim is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupsClaim<'a> {
+    /// The claim of this name (`groups` without one).
+    Read(&'a str),
+    /// Not at all: a directory asked for every person (Entra's `always`)
+    /// says the Groups, so no bound or state of the claim applies.
+    NotRead,
+}
+
 /// What a token must hold besides its signature.
 pub struct Expected<'a> {
     pub issuer: &'a str,
     pub client_id: &'a str,
-    pub groups_claim: &'a str,
+    pub groups_claim: GroupsClaim<'a>,
     /// The `nonce` of the authorization request; `None` at a renewal, which
     /// asks none.
     pub nonce: Option<&'a Secret>,
@@ -388,16 +398,23 @@ pub fn verify(
     let claims: Registered =
         read(&payload).map_err(|_| Refused::Invalid("its claims cannot be read"))?;
     check_claims(&claims, expected, now)?;
-    // The configured Groups claim is any member of the same payload, whatever
-    // its name (even a registered one), so the payload is read once more for
-    // it.
-    let every: GroupsOf =
-        read(&payload).map_err(|_| Refused::Invalid("its claims cannot be read"))?;
-    read_claims(
-        claims,
-        every.0.get(expected.groups_claim),
-        expected.groups_claim,
-    )
+    match expected.groups_claim {
+        GroupsClaim::Read(name) => {
+            // The configured Groups claim is any member of the same payload,
+            // whatever its name (even a registered one), so the payload is
+            // read once more for it.
+            let every: GroupsOf =
+                read(&payload).map_err(|_| Refused::Invalid("its claims cannot be read"))?;
+            read_claims(
+                claims,
+                Some(ClaimFound {
+                    member: every.0.get(name),
+                    name,
+                }),
+            )
+        }
+        GroupsClaim::NotRead => read_claims(claims, None),
+    }
 }
 
 fn check_claims(claims: &Registered, expected: &Expected<'_>, now: i64) -> Result<(), Refused> {
@@ -444,22 +461,34 @@ fn check_claims(claims: &Registered, expected: &Expected<'_>, now: i64) -> Resul
     Ok(())
 }
 
-fn read_claims(
-    claims: Registered,
-    groups_claim: Option<&Member<Option<OneOrMany>>>,
-    claim_name: &str,
-) -> Result<Claims, Refused> {
+/// The Groups claim as the payload has it: its member (none when the
+/// payload has no member of that name) and its name.
+#[derive(Clone, Copy)]
+struct ClaimFound<'a> {
+    member: Option<&'a Member<Option<OneOrMany>>>,
+    name: &'a str,
+}
+
+/// The claims of a token that holds; `found` is the Groups claim, none
+/// when it is not read ([`GroupsClaim::NotRead`]).
+fn read_claims(claims: Registered, found: Option<ClaimFound<'_>>) -> Result<Claims, Refused> {
     let sub = claims
         .sub
         .is()
         .and_then(|s| UserId::new(s).ok())
         .ok_or(Refused::Invalid("its sub is missing, empty or too long"))?;
     // A `null` claim is as no claim.
+    let groups_claim = found.as_ref().and_then(|found| found.member);
     let claim = match groups_claim {
         Some(Member::Is(Some(read))) => Some(read),
         Some(Member::Is(None) | Member::Absent | Member::Other(_)) | None => None,
     };
-    let state = groups_read(&claims, groups_claim, claim_name);
+    // A claim not read has no state of its own: the directory's answer
+    // gives it (crate::oidc::directory::Told).
+    let state = match &found {
+        Some(found) => groups_read(&claims, groups_claim, found.name),
+        None => GroupsRead::Absent,
+    };
     let verified = match claims.email_verified {
         Member::Absent => Verified::Unsaid,
         Member::Is(true) => Verified::Yes,
@@ -474,7 +503,12 @@ fn read_claims(
         email: short_text(claims.email),
         groups: match state {
             GroupsRead::Read => groups(claim)?,
-            GroupsRead::Elsewhere | GroupsRead::Unreadable | GroupsRead::Absent => Vec::new(),
+            // `asked` and `refused` are the directory's, never a claim's.
+            GroupsRead::Elsewhere
+            | GroupsRead::Unreadable
+            | GroupsRead::Absent
+            | GroupsRead::Asked
+            | GroupsRead::Refused => Vec::new(),
         },
         groups_read: state,
         verified,
@@ -556,9 +590,13 @@ fn groups(claim: Option<&OneOrMany>) -> Result<Vec<String>, Refused> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CLOCK_SKEW, Claims, Expected, Keys, Refused, Registered, check_claims, verify};
+    use super::{
+        CLOCK_SKEW, Claims, Expected, GroupsClaim, Keys, MAX_CLAIM_BYTES, MAX_GROUPS, Refused,
+        Registered, check_claims, verify,
+    };
     use crate::credentials::secret::Secret;
     use crate::open::read;
+    use crate::user::GroupsRead;
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use ring::rand::SystemRandom;
@@ -595,7 +633,7 @@ mod tests {
         let expected = Expected {
             issuer: "https://issuer",
             client_id: "client",
-            groups_claim: "groups",
+            groups_claim: GroupsClaim::Read("groups"),
             nonce: None,
         };
         check_claims(claims, &expected, now)
@@ -715,7 +753,7 @@ mod tests {
         let expected = Expected {
             issuer: "https://issuer",
             client_id: "client",
-            groups_claim: "groups",
+            groups_claim: GroupsClaim::Read("groups"),
             nonce: Some(&sent),
         };
         let why = "its nonce is not the one sent";
@@ -762,7 +800,7 @@ mod tests {
         let expected = Expected {
             issuer: "https://issuer",
             client_id: "client",
-            groups_claim,
+            groups_claim: GroupsClaim::Read(groups_claim),
             nonce: None,
         };
         let (keys, token) = signed(&payload);
@@ -771,6 +809,34 @@ mod tests {
 
     fn payload(extra: Value) -> Value {
         Value::Object(claims_map(extra))
+    }
+
+    #[test]
+    fn a_claim_that_is_not_read_has_no_bound_and_no_state() {
+        let expected = Expected {
+            issuer: "https://issuer",
+            client_id: "client",
+            groups_claim: GroupsClaim::NotRead,
+            nonce: None,
+        };
+        // Past every bound of a claim that is read: too many Groups, one too
+        // long, and the overage marker; none of it counts when it is not read.
+        let many: Vec<String> = (0..=MAX_GROUPS).map(|n| format!("g{n}")).collect();
+        for claim in [
+            json!(many),
+            json!(["x".repeat(MAX_CLAIM_BYTES + 1)]),
+            json!(5),
+            json!(null),
+        ] {
+            let (keys, token) = signed(&payload(
+                json!({ "sub": "u1", "groups": claim, "hasgroups": true }),
+            ));
+            let got = verify(&token, &keys, &expected, NOW).expect("taken");
+            assert_eq!(got.groups, Vec::<String>::new());
+            assert_eq!(got.groups_read, GroupsRead::Absent);
+        }
+        // Read, the same claim of too many Groups fails the sign-in.
+        assert!(read_of(payload(json!({ "sub": "u1", "groups": many })), "groups").is_err());
     }
 
     #[test]
@@ -855,7 +921,7 @@ mod tests {
             let expected = Expected {
                 issuer: "https://issuer",
                 client_id: "client",
-                groups_claim: "groups",
+                groups_claim: GroupsClaim::Read("groups"),
                 nonce: None,
             };
             assert_eq!(
@@ -870,7 +936,7 @@ mod tests {
         Expected {
             issuer: "https://issuer",
             client_id: "client",
-            groups_claim: "groups",
+            groups_claim: GroupsClaim::Read("groups"),
             nonce: None,
         }
     }
@@ -1081,7 +1147,7 @@ mod tests {
         let expected = Expected {
             issuer: "https://issuer",
             client_id: "client",
-            groups_claim: "groups",
+            groups_claim: GroupsClaim::Read("groups"),
             nonce: None,
         };
         assert!(verify(&token, &keys, &expected, NOW).is_ok());

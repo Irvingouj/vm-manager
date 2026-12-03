@@ -57,6 +57,14 @@ pub fn hex<const N: usize>() -> Result<String, NoRandomness> {
     Ok(crate::hex::encode(&bytes::<N>()?))
 }
 
+/// The source `ring` asks for where its own API takes one (an RSA
+/// signature's blinding: crate::oidc::directory's JWT), which is this
+/// module's source underneath. `ring`'s trait is sealed, so the source is
+/// `ring`'s own type, made here and nowhere else.
+pub fn for_ring() -> ring::rand::SystemRandom {
+    ring::rand::SystemRandom::new()
+}
+
 /// A version 4 UUID.
 pub fn uuid() -> Result<uuid::Uuid, NoRandomness> {
     Ok(uuid::Builder::from_random_bytes(bytes::<16>()?).into_uuid())

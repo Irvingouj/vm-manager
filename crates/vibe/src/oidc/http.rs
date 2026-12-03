@@ -86,6 +86,19 @@ impl Client {
         self.call(Method::GET, url, None, None, deadline).await
     }
 
+    /// `GET url` with `authorization` (a directory asked with a bearer
+    /// token, crate::oidc::directory), asking for JSON; ended by
+    /// `deadline` too.
+    pub async fn get_authorized(
+        &self,
+        url: &Url,
+        authorization: HeaderValue,
+        deadline: Instant,
+    ) -> Result<Answer, Failure> {
+        self.call(Method::GET, url, None, Some(authorization), Some(deadline))
+            .await
+    }
+
     /// `POST url` with a form body, and `authorization` when given; ended
     /// by `deadline` too when given.
     pub async fn post_form(

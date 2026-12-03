@@ -35,6 +35,29 @@ pub fn wait_past(since: Instant, period: Duration) {
     thread::sleep(until.saturating_duration_since(Instant::now()));
 }
 
+/// The `Retry-After` of `answer`, in whole seconds; fails unless `answer`
+/// is `503` with one.
+pub fn retry_after(answer: &Response, context: &str) -> Duration {
+    assert_eq!(answer.status, 503, "{context}\n{}", answer.describe());
+    let seconds = answer
+        .header("retry-after")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "{context}: expected Retry-After in seconds\n{}",
+                answer.describe()
+            )
+        });
+    Duration::from_secs(seconds)
+}
+
+/// Sleeps until the `Retry-After` of `answer` (a `503`, answered at or after
+/// `asked`) has passed: a renewal that was not answered is not tried again
+/// before (CONTRACT.md, "A directory that refuses or does not answer").
+pub fn wait_out_retry_after(answer: &Response, asked: Instant) {
+    wait_past(asked, retry_after(answer, "waiting out Retry-After"));
+}
+
 /// A `POST` of JSON to the API of `at` with this tool credential.
 pub fn post_as_tool(at: &Installation, credential: &str, target: &str, body: &Value) -> Response {
     bearer(&at.vm, target, credential)

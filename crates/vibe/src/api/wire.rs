@@ -1142,6 +1142,7 @@ mod entry_tests {
                 },
                 name: name.map(|n| n.map(Cow::Borrowed)),
                 email: email.map(|n| n.map(Cow::Borrowed)),
+                display_name: None,
             },
             added_by: Cow::Borrowed("u0"),
             added_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
@@ -1253,6 +1254,7 @@ mod view_tests {
                 },
                 name: Some(Some(Cow::Borrowed("Ada"))),
                 email: Some(None),
+                display_name: None,
             },
             added_by: Cow::Borrowed("u0"),
             added_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
@@ -2063,6 +2065,7 @@ mod view_tests {
             },
             name: None,
             email: None,
+            display_name: None,
         }
     }
 

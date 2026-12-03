@@ -19,6 +19,7 @@ use super::path::{DashboardPath, DashboardPattern};
 use crate::administrators::Change;
 use crate::api::ApiError;
 use crate::groups::{Described, DescriptionChange, GroupRead, NamedBy, Summary};
+use crate::oidc::directory::SeenList;
 use crate::page_input::{FormError, FormProblem as Unread, PageForm, fields_of};
 use crate::platform_groups::Description;
 use crate::resource_name::Group;
@@ -163,8 +164,21 @@ impl Ingress {
         removed: Option<&str>,
         form: &MakeForm,
     ) -> Answer {
-        match self.api.groups().list().await {
-            Ok(groups) => groups_list(viewer, status, &groups, removed, form),
+        let groups = match self.api.groups().list().await {
+            Ok(groups) => groups,
+            Err(error) => return self.unavailable(viewer, &error),
+        };
+        match self.api.directory_groups(None).await {
+            Ok(seen) => groups_list(
+                viewer,
+                status,
+                &Listed {
+                    groups: &groups,
+                    seen: &seen,
+                },
+                removed,
+                form,
+            ),
             Err(error) => self.unavailable(viewer, &error),
         }
     }
@@ -659,15 +673,62 @@ fn no_group(viewer: &Viewer<'_>, name: &str) -> Answer {
     )
 }
 
+/// What the Groups section lists: the platform's own, and under them the
+/// directory's Groups seen so far.
+struct Listed<'a> {
+    groups: &'a [Summary],
+    seen: &'a SeenList,
+}
+
+/// The directory's Groups the platform has been told of so far, each with
+/// its name and the id to copy (the id alone when there is no name).
+fn directory_list(seen: &SeenList) -> Markup {
+    html! {
+        section.section {
+            h2 id="directory-groups-heading" { "Groups from the company's directory" }
+            @if seen.groups.is_empty() {
+                p.help { "The directory has told the platform of no Group yet: a Group shows here once a person in it signs in." }
+            } @else {
+                p.help { "The Groups the directory has told the platform of so far, as people in them signed in. A Grant or a list names one by its id." }
+                ul.rows aria-labelledby="directory-groups-heading" {
+                    @for group in &seen.groups {
+                        li {
+                            span.who-is {
+                                (theme::icon(Icon::Group, "A Group from the directory:"))
+                                span.lines data-vm-group-id=(group.group) {
+                                    @if let Some(name) = &group.display_name {
+                                        span.name { (name) }
+                                        span.more { code.id { (group.group) } }
+                                    } @else {
+                                        code.id { (group.group) }
+                                    }
+                                }
+                            }
+                            @if let Some(email) = &group.email {
+                                span.grant-who { code.id { (email) } }
+                            }
+                        }
+                    }
+                }
+                @if seen.more {
+                    p.help { "There are more: find one by its name with " code.cmd { "vibe admin directory-groups --query <text>" } "." }
+                }
+            }
+        }
+    }
+}
+
 /// The list: each Group with its description and its members' count, the
-/// words that say what these are, and the form that makes one.
+/// words that say what these are, the form that makes one, and the
+/// directory's Groups seen.
 fn groups_list(
     viewer: &Viewer<'_>,
     status: StatusCode,
-    groups: &[Summary],
+    listed: &Listed<'_>,
     removed: Option<&str>,
     form: &MakeForm,
 ) -> Answer {
+    let groups = listed.groups;
     let main = html! {
         (page_title("Groups of the platform"))
         @if let Some(removed) = removed {
@@ -687,7 +748,7 @@ fn groups_list(
                 p { "A Group of the platform gathers people by hand, for when the company's directory has no Group that fits: give it access to a Resource, share an Application with it, or make its members Platform administrators." }
             }
         } @else {
-            p.lead { "The platform's own Groups, kept here by hand. Groups from the company's directory are named where access is given and are not listed here." }
+            p.lead { "The platform's own Groups, kept here by hand." }
             ul.rows {
                 @for group in groups {
                     li data-vm-group=(group.name.as_str()) data-vm-members=(group.members) {
@@ -710,6 +771,7 @@ fn groups_list(
             }
         }
         div.section { (make_form(form)) }
+        (directory_list(listed.seen))
     };
     section_page(
         status,

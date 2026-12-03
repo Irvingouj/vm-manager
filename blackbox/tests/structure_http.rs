@@ -127,7 +127,7 @@ const BUILT: [(&str, &str, usize); 14] = [
     ("crates/vibe/src/api/extract.rs", "MethodRouter", 3),
     ("crates/vibe/src/api/extract.rs", "Taking::new(", 1),
     ("crates/vibe/src/api/extract.rs", "axum::routing", 1),
-    ("crates/vibe/src/api/mod.rs", "table.register(", 34),
+    ("crates/vibe/src/api/mod.rs", "table.register(", 35),
     ("crates/vibe/src/api/mod.rs", "Router::new(", 1),
     ("crates/vibe/src/api/mod.rs", ".fallback_service(", 1),
     ("crates/vibe/src/hosts.rs", "Router::new(", 1),

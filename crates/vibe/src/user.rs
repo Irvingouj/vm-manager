@@ -64,6 +64,11 @@ words! {
         Unreadable => "unreadable",
         /// None of these: no claim, or a `null` one.
         Absent => "absent",
+        /// The directory was asked and answered (crate::oidc::directory):
+        /// the Groups are its answer, none when it answered none.
+        Asked => "asked",
+        /// The directory was asked and said no: no Groups from it.
+        Refused => "refused",
     }
 }
 
@@ -72,12 +77,27 @@ sql_words!(
     "a state of a person's Groups the program does not know"
 );
 
+/// What a person is told of their Groups from the directory: nothing, or
+/// why some that a Group would give them are not theirs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupsNotice {
+    /// Their Groups were read (or there are none to read): nothing.
+    None,
+    /// The provider has Groups for them that were not read.
+    NotRead,
+    /// The company's directory would not tell the platform their Groups.
+    Refused,
+}
+
 impl GroupsRead {
-    /// Whether the provider has Groups for the person that were not read:
-    /// what the person and the Platform administrators are told of.
+    /// What the person and the Platform administrators are told of.
     #[must_use]
-    pub fn missed(self) -> bool {
-        matches!(self, Self::Elsewhere | Self::Unreadable)
+    pub fn notice(self) -> GroupsNotice {
+        match self {
+            Self::Elsewhere | Self::Unreadable => GroupsNotice::NotRead,
+            Self::Refused => GroupsNotice::Refused,
+            Self::Read | Self::Absent | Self::Asked => GroupsNotice::None,
+        }
     }
 }
 

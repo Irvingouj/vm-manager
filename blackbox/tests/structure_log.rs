@@ -70,7 +70,7 @@ const BY_NAME: [(&str, usize); 0] = [];
 /// ordinary course is `info`), which no test can apply to a name; this table
 /// is the record of what was chosen, and it is read both ways against the
 /// source (ADR 0028). Adding an event, or changing a level, is a line here.
-const EVENTS: [(&str, &str); 97] = [
+const EVENTS: [(&str, &str); 99] = [
     ("accept-failed", "Warn"),
     ("administrators-changed", "Info"),
     ("answer-not-written", "Error"),
@@ -85,6 +85,8 @@ const EVENTS: [(&str, &str); 97] = [
     ("credentials-sealed", "Info"),
     ("credentials-sealed-old-copies", "Info"),
     ("credentials-sealing-incomplete", "Error"),
+    ("directory-not-answered", "Error"),
+    ("directory-refused", "Warn"),
     ("engine-failed", "Error"),
     ("engine-fault", "Info"),
     ("grant-revoked", "Info"),

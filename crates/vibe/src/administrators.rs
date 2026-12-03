@@ -281,8 +281,9 @@ pub async fn entries_of<C: Prepared>(client: &C) -> Result<Vec<Entry>, DbError> 
     let rows = client
         .query(
             "SELECT a.kind, a.name AS entry_name, u.name AS person_name,
-                    u.email AS person_email, a.added_by, a.added_at
+                    u.email AS person_email, dg.display_name AS group_name, a.added_by, a.added_at
                FROM administrators a LEFT JOIN users u ON a.kind = 'user' AND u.id = a.name
+                  LEFT JOIN directory_groups dg ON a.kind = 'group' AND dg.group_id = a.name
               ORDER BY a.id",
             &[],
         )
@@ -374,8 +375,9 @@ pub async fn apply<C: Prepared>(
                         RETURNING a.id, a.kind, a.name, a.added_by, a.added_at
                      )
                  SELECT g.kind, g.name AS entry_name, u.name AS person_name,
-                        u.email AS person_email, g.added_by, g.added_at
+                        u.email AS person_email, dg.display_name AS group_name, g.added_by, g.added_at
                    FROM gone g LEFT JOIN users u ON g.kind = 'user' AND u.id = g.name
+                  LEFT JOIN directory_groups dg ON g.kind = 'group' AND dg.group_id = g.name
                   ORDER BY g.id",
                 &[&kinds, &names],
             )
@@ -398,8 +400,9 @@ pub async fn apply<C: Prepared>(
                     RETURNING id, kind, name, added_by, added_at
                  )
                  SELECT a.kind, a.name AS entry_name, u.name AS person_name,
-                        u.email AS person_email, a.added_by, a.added_at
+                        u.email AS person_email, dg.display_name AS group_name, a.added_by, a.added_at
                    FROM added a LEFT JOIN users u ON a.kind = 'user' AND u.id = a.name
+                  LEFT JOIN directory_groups dg ON a.kind = 'group' AND dg.group_id = a.name
                   ORDER BY a.id",
                 &[&kinds, &names, &by_text],
             )

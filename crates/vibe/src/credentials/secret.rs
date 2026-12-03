@@ -36,6 +36,11 @@ impl Secret {
         Self(HiddenText::new(text))
     }
 
+    /// A value received already hidden (a token read from an answer).
+    pub fn from_hidden(text: HiddenText) -> Self {
+        Self(text)
+    }
+
     /// The text, where it is sent or hashed.
     pub fn expose(&self) -> &str {
         self.0.as_str()
@@ -44,6 +49,16 @@ impl Secret {
     /// Its SHA-256.
     pub fn digest(&self) -> [u8; 32] {
         digest(self.0.as_str())
+    }
+
+    /// A bearer token as the `Authorization` header that carries it,
+    /// marked sensitive (a directory asked for a person's Groups); none
+    /// when the token is no header's text.
+    pub fn bearer(&self) -> Option<hyper::header::HeaderValue> {
+        let text = zeroize::Zeroizing::new(format!("Bearer {}", self.0.as_str()));
+        let mut value = hyper::header::HeaderValue::from_str(&text).ok()?;
+        value.set_sensitive(true);
+        Some(value)
     }
 
     /// The secret itself, for a body that sends it (written through

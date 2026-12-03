@@ -765,6 +765,64 @@ pub const STEPS: &[Step] = &[
             CHECK (through_kind IN ('user', 'group', 'platform-group', 'everyone'));
     ",
     },
+    Step {
+        number: 23,
+        name: "Asking the directory for a person's Groups",
+        sql: "
+        -- (blackbox/CONTRACT.md, \"Asking the directory for a person's
+        -- Groups\"; ADR 0025, decision 6.) Two more states a person's
+        -- Groups are read in: `asked` (the directory answered) and
+        -- `refused` (it said no). Every row written before holds one of
+        -- the four earlier words, which the new checks still take.
+        ALTER TABLE users DROP CONSTRAINT users_groups_read_check;
+        ALTER TABLE users ADD CONSTRAINT users_groups_read_check
+            CHECK (groups_read IN ('read', 'elsewhere', 'unreadable', 'absent', 'asked', 'refused'));
+        ALTER TABLE sessions DROP CONSTRAINT sessions_groups_read_check;
+        ALTER TABLE sessions ADD CONSTRAINT sessions_groups_read_check
+            CHECK (groups_read IN ('read', 'elsewhere', 'unreadable', 'absent', 'asked', 'refused'));
+        ALTER TABLE tool_sign_ins DROP CONSTRAINT tool_sign_ins_groups_read_check;
+        ALTER TABLE tool_sign_ins ADD CONSTRAINT tool_sign_ins_groups_read_check
+            CHECK (groups_read IN ('read', 'elsewhere', 'unreadable', 'absent', 'asked', 'refused'));
+        ALTER TABLE tool_credentials DROP CONSTRAINT tool_credentials_groups_read_check;
+        ALTER TABLE tool_credentials ADD CONSTRAINT tool_credentials_groups_read_check
+            CHECK (groups_read IN ('read', 'elsewhere', 'unreadable', 'absent', 'asked', 'refused'));
+        -- What the directory answered a person it refused, at their last
+        -- sign-in or renewal: its status and its code (at most 256 bytes,
+        -- empty when it gave none); both null unless `groups_read` is
+        -- `refused`. The installation's page says the newest.
+        ALTER TABLE users ADD COLUMN directory_refused_status integer;
+        ALTER TABLE users ADD COLUMN directory_refused_code text;
+        -- Where a person's Groups come from (crate::oidc::directory): null
+        -- for the claim alone, else `entra` (with `directory_ask`) or
+        -- `google` (with the key's private half sealed as the client secret
+        -- is, its address, its id, its `token_uri` and the `subject`);
+        -- `directory_endpoint` the
+        -- directory's root when it is not the vendor's.
+        ALTER TABLE oidc_connection ADD COLUMN directory_kind text
+            CHECK (directory_kind IN ('entra', 'google'));
+        ALTER TABLE oidc_connection ADD COLUMN directory_ask text
+            CHECK (directory_ask IN ('when-elsewhere', 'always'));
+        ALTER TABLE oidc_connection ADD COLUMN directory_endpoint text;
+        ALTER TABLE oidc_connection ADD COLUMN google_key bytea;
+        ALTER TABLE oidc_connection ADD COLUMN google_client_email text;
+        ALTER TABLE oidc_connection ADD COLUMN google_key_id text;
+        ALTER TABLE oidc_connection ADD COLUMN google_token_uri text;
+        ALTER TABLE oidc_connection ADD COLUMN google_subject text;
+        -- What the platform was told of each directory Group a sign-in or
+        -- a renewal brought: its id, its name (null when the directory gave
+        -- none), its address (Google), when it was last seen. At most
+        -- 50,000: the writer drops the longest unseen past it. Emptied when
+        -- a connection changes the kind of its directory.
+        CREATE TABLE directory_groups (
+            group_id text PRIMARY KEY,
+            display_name text,
+            address text,
+            seen_at timestamptz NOT NULL DEFAULT now()
+        );
+        CREATE INDEX directory_groups_seen ON directory_groups (seen_at, group_id);
+        CREATE INDEX directory_groups_by_name ON directory_groups (lower(display_name), group_id);
+    ",
+    },
 ];
 
 /// The advisory lock every step's transaction takes first: "vm steps".

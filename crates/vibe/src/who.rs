@@ -260,13 +260,26 @@ pub struct Entry {
     /// address.
     pub name: Option<String>,
     pub email: Option<String>,
+    /// A directory Group's name as the platform was told it at a sign-in
+    /// (crate::oidc::directory), when the entry is read; `None` for
+    /// anything else, and for a Group never named.
+    pub group_name: Option<String>,
     /// A user id, or a word ([`crate::administrators::AddedBy`]).
     pub added_by: String,
     pub added_at: Timestamp,
 }
 
+impl Entry {
+    /// The name a page shows of what it names: a person's, or a directory
+    /// Group's.
+    pub fn shown_name(&self) -> Option<&str> {
+        self.name.as_deref().or(self.group_name.as_deref())
+    }
+}
+
 /// An entry from the columns `kind`, `entry_name`, `person_name` (the
-/// person's name), `person_email`, `added_by` and `added_at`.
+/// person's name), `person_email`, `group_name` (a directory Group's name,
+/// joined from `directory_groups`), `added_by` and `added_at`.
 impl FromRow for Entry {
     type Error = DbError;
 
@@ -276,6 +289,7 @@ impl FromRow for Entry {
             named: Named::of_stored(kind, column(row, "entry_name")?),
             name: column(row, "person_name")?,
             email: column(row, "person_email")?,
+            group_name: column(row, "group_name")?,
             added_by: column(row, "added_by")?,
             added_at: column(row, "added_at")?,
         })
@@ -440,47 +454,100 @@ impl FromRow for PersonShown {
 /// The people some holders name, by id: what a person's holder is answered
 /// with beside their id. Someone who never signed in here is not in it.
 #[derive(Debug, Default)]
-pub struct People(std::collections::HashMap<String, PersonShown>);
+pub struct People {
+    people: std::collections::HashMap<String, PersonShown>,
+    /// The names of the directory Groups among the holders, by id; a Group
+    /// the platform was never told a name of is not in it.
+    groups: std::collections::HashMap<String, String>,
+}
 
 impl People {
     /// The name and email of the person `named` names, if it names one the
     /// platform knows.
     pub fn shown(&self, named: &Named) -> Shown<'_> {
+        if named.stored_kind() == EntryKind::Group {
+            return Shown {
+                group_name: self.groups.get(named.stored_name()).map(String::as_str),
+                ..Shown::default()
+            };
+        }
         if !named.is_person() {
             return Shown::default();
         }
-        self.0
+        self.people
             .get(named.stored_name())
             .map_or_else(Shown::default, |person| Shown {
                 name: person.name.as_deref(),
                 email: person.email.as_deref(),
+                group_name: None,
             })
     }
 
-    /// The people of `holders`, read on `client`: one query by the users'
-    /// primary key, none when no holder is a person.
+    /// The people of `holders` and the names of the directory Groups
+    /// among them, read on `client`: one query by the users' primary key
+    /// and one by `directory_groups`', each only when a holder is one.
     pub async fn of<'a, C: Prepared>(
         client: &C,
         holders: impl Iterator<Item = &'a Named>,
     ) -> Result<Self, DbError> {
-        let ids: Vec<&str> = holders
-            .filter(|named| named.is_person())
-            .map(Named::stored_name)
-            .collect();
-        if ids.is_empty() {
-            return Ok(Self::default());
+        let mut ids: Vec<&str> = Vec::new();
+        let mut groups: Vec<&str> = Vec::new();
+        for named in holders {
+            if named.is_person() {
+                ids.push(named.stored_name());
+            } else if named.stored_kind() == EntryKind::Group {
+                groups.push(named.stored_name());
+            }
         }
-        let rows = client
-            .query(
-                "SELECT id, name, email FROM users WHERE id = ANY ($1)",
-                &[&ids],
-            )
-            .await?;
-        let mut people = std::collections::HashMap::with_capacity(rows.len());
-        for row in &rows {
-            people.insert(column::<String>(row, "id")?, PersonShown::from_row(row)?);
+        let mut people = std::collections::HashMap::new();
+        if !ids.is_empty() {
+            let rows = client
+                .query(
+                    "SELECT id, name, email FROM users WHERE id = ANY ($1)",
+                    &[&ids],
+                )
+                .await?;
+            people.reserve(rows.len());
+            for row in &rows {
+                people.insert(column::<String>(row, "id")?, PersonShown::from_row(row)?);
+            }
         }
-        Ok(Self(people))
+        let mut names = std::collections::HashMap::new();
+        if !groups.is_empty() {
+            let rows = client
+                .query(
+                    "SELECT group_id, display_name FROM directory_groups
+                     WHERE group_id = ANY ($1) AND display_name IS NOT NULL",
+                    &[&groups],
+                )
+                .await?;
+            names.reserve(rows.len());
+            for row in &rows {
+                let GroupNamed { id, name } = GroupNamed::from_row(row)?;
+                names.insert(id, name);
+            }
+        }
+        Ok(Self {
+            people,
+            groups: names,
+        })
+    }
+}
+
+/// A directory Group's id and its name, as [`People::of`] reads them.
+struct GroupNamed {
+    id: String,
+    name: String,
+}
+
+impl FromRow for GroupNamed {
+    type Error = DbError;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        Ok(Self {
+            id: column(row, "group_id")?,
+            name: column(row, "display_name")?,
+        })
     }
 }
 
@@ -714,6 +781,15 @@ pub struct HolderView<'a> {
         deserialize_with = "present"
     )]
     pub email: Option<Option<Cow<'a, str>>>,
+    /// Beside a directory Group, its name as the platform was told it
+    /// (null when it was never told one) where the answer has it: never
+    /// in what Application code is handed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub display_name: Option<Option<Cow<'a, str>>>,
 }
 
 /// A person's name and email as the platform last read them at a sign-in,
@@ -722,6 +798,8 @@ pub struct HolderView<'a> {
 pub struct Shown<'a> {
     pub name: Option<&'a str>,
     pub email: Option<&'a str>,
+    /// A directory Group's name, for a holder that names one.
+    pub group_name: Option<&'a str>,
 }
 
 impl<'a> HolderView<'a> {
@@ -733,6 +811,20 @@ impl<'a> HolderView<'a> {
             view.name = Some(shown.name.map(Cow::Borrowed));
             view.email = Some(shown.email.map(Cow::Borrowed));
         }
+        if named.stored_kind() == EntryKind::Group {
+            view.display_name = Some(shown.group_name.map(Cow::Borrowed));
+        }
+        view
+    }
+
+    /// What `named` names, nothing of a person but their id, and beside a
+    /// directory Group its name from `shown` (an answer that names no
+    /// person's name, such as a revoke's).
+    pub fn bare_named(named: &'a Named, shown: Shown<'a>) -> Self {
+        let mut view = Self::bare(named);
+        if named.stored_kind() == EntryKind::Group {
+            view.display_name = Some(shown.group_name.map(Cow::Borrowed));
+        }
         view
     }
 
@@ -742,6 +834,7 @@ impl<'a> HolderView<'a> {
         Self {
             named: NamedView::of(named),
             name: None,
+            display_name: None,
             email: named
                 .is_pending()
                 .then(|| Some(Cow::Borrowed(named.stored_name()))),
@@ -778,6 +871,7 @@ impl<'a> HolderView<'a> {
         HolderView {
             named: self.named.into_owned(),
             name: owned(self.name),
+            display_name: owned(self.display_name),
             email: owned(self.email),
         }
     }
@@ -876,6 +970,7 @@ impl<'a> EntryView<'a> {
                 Shown {
                     name: entry.name.as_deref(),
                     email: entry.email.as_deref(),
+                    group_name: entry.group_name.as_deref(),
                 },
             ),
             added_by: Cow::Borrowed(&entry.added_by),
@@ -1753,6 +1848,7 @@ mod tests {
             named: Named::Pending(Address::new("p@x.test").unwrap()),
             name: None,
             email: None,
+            group_name: None,
             added_by: "u".to_owned(),
             added_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
         };

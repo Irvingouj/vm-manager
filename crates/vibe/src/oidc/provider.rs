@@ -38,9 +38,10 @@ use serde::Deserialize;
 use url::Url;
 use url::form_urlencoded::{Serializer, byte_serialize};
 
+use super::directory::Told;
 use super::http::{Client, Failure};
 use super::settings::Settings;
-use super::token::{self, Claims, Expected, Keys, Refused};
+use super::token::{self, Claims, Expected, GroupsClaim, Keys, Refused};
 use crate::calendar::Timestamp;
 use crate::clock::ClockError;
 use crate::credentials::secret::Secret;
@@ -135,6 +136,10 @@ struct TokenAnswer {
     id_token: Member<HiddenText>,
     #[serde(default)]
     refresh_token: Member<HiddenText>,
+    /// What a directory asked with the person's own token takes
+    /// (crate::oidc::directory: Microsoft Entra ID).
+    #[serde(default)]
+    access_token: Member<HiddenText>,
 }
 
 /// The token endpoint's refusal (RFC 6749, section 5.2): its `error` code.
@@ -145,10 +150,13 @@ struct TokenRefusal {
     error: Member<String>,
 }
 
-/// What a token endpoint answered that holds.
+/// What a token endpoint answered that holds, and what the directory told
+/// of the person (crate::oidc::directory; nothing until it is asked).
 pub struct Tokens {
     pub claims: Claims,
     pub refresh_token: Option<Secret>,
+    pub access_token: Option<Secret>,
+    pub told: Told,
 }
 
 /// One field of a call to the token endpoint's form: its name and value.
@@ -180,15 +188,26 @@ struct KeyState {
 /// The identity provider.
 pub struct Provider {
     settings: Arc<Settings>,
+    /// Whether the ID token's Groups claim is read: not with a directory
+    /// asked for every person (crate::oidc::directory, Entra's `always`).
+    claim: Claim,
     http: Client,
     configuration: Mutex<Option<Kept<Configuration>>>,
     keys: Mutex<KeyState>,
 }
 
+/// Whether a connection reads the ID token's Groups claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    Read,
+    NotRead,
+}
+
 impl Provider {
-    pub fn new(settings: Arc<Settings>) -> Result<Self, ConfigError> {
+    pub fn new(settings: Arc<Settings>, claim: Claim) -> Result<Self, ConfigError> {
         Ok(Self {
             settings,
+            claim,
             http: Client::new()?,
             configuration: Mutex::new(None),
             keys: Mutex::new(KeyState::default()),
@@ -345,7 +364,10 @@ impl Provider {
         let expected = Expected {
             issuer: &self.settings.issuer,
             client_id: &self.settings.client_id,
-            groups_claim: &self.settings.groups_claim,
+            groups_claim: match self.claim {
+                Claim::Read => GroupsClaim::Read(&self.settings.groups_claim),
+                Claim::NotRead => GroupsClaim::NotRead,
+            },
             nonce,
         };
         let keys = self.keys(configuration, Fetch::IfStale, deadline).await?;
@@ -454,6 +476,7 @@ impl Provider {
         let Answered {
             id_token,
             refresh_token,
+            access_token,
         } = answered(&answer.body)?;
         let claims = self
             .verified(configuration, &id_token, nonce, deadline)
@@ -461,6 +484,8 @@ impl Provider {
         Ok(Tokens {
             claims,
             refresh_token,
+            access_token,
+            told: Told::Nothing,
         })
     }
 }
@@ -487,6 +512,7 @@ fn refusal_code(body: &[u8]) -> Option<String> {
 struct Answered {
     id_token: Secret,
     refresh_token: Option<Secret>,
+    access_token: Option<Secret>,
 }
 
 /// The token endpoint's answer read: JSON, whole, else `not-json`; any JSON
@@ -497,6 +523,7 @@ fn answered(body: &[u8]) -> Result<Answered, Problem> {
     let Some(TokenAnswer {
         id_token: Member::Is(id_token),
         refresh_token,
+        access_token,
     }) = read::<TokenAnswer>(body).ok()
     else {
         log_problem("token", "no-id-token", None);
@@ -508,9 +535,14 @@ fn answered(body: &[u8]) -> Result<Answered, Problem> {
         .map(HiddenText::as_str)
         .filter(|t| !t.is_empty() && t.len() <= MAX_REFRESH_TOKEN_BYTES)
         .map(|t| Secret::from_text(t.to_owned()));
+    let access_token = access_token
+        .into_is()
+        .filter(|t| !t.as_str().is_empty())
+        .map(Secret::from_hidden);
     Ok(Answered {
         id_token: Secret::from_text(id_token.as_str().to_owned()),
         refresh_token,
+        access_token,
     })
 }
 
@@ -657,8 +689,8 @@ mod tests {
     }
 
     use super::{
-        ClockError, Discovery, Expected, Keys, Problem, Provider, Refused, Secret, answered,
-        ensure_json, judged, read, refusal_code,
+        Claim, ClockError, Discovery, Expected, GroupsClaim, Keys, Problem, Provider, Refused,
+        Secret, answered, ensure_json, judged, read, refusal_code,
     };
     use crate::credentials::secret::ClientSecret;
     use crate::oidc::settings::Settings;
@@ -791,13 +823,16 @@ mod tests {
     }
 
     fn provider() -> Provider {
-        Provider::new(Arc::new(Settings {
-            issuer: "https://issuer".to_owned(),
-            client_id: "client".to_owned(),
-            client_secret: ClientSecret::new(String::new()),
-            groups_claim: "groups".to_owned(),
-            scopes: Vec::new(),
-        }))
+        Provider::new(
+            Arc::new(Settings {
+                issuer: "https://issuer".to_owned(),
+                client_id: "client".to_owned(),
+                client_secret: ClientSecret::new(String::new()),
+                groups_claim: "groups".to_owned(),
+                scopes: Vec::new(),
+            }),
+            Claim::Read,
+        )
         .expect("a provider")
     }
 
@@ -861,7 +896,7 @@ mod tests {
         Expected {
             issuer: "https://issuer",
             client_id: "client",
-            groups_claim: "groups",
+            groups_claim: GroupsClaim::Read("groups"),
             nonce: None,
         }
     }

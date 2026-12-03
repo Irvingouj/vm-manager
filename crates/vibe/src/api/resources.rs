@@ -1475,15 +1475,24 @@ impl Api {
         match revoked {
             // The holder as it was named: no person's `name` or `email`
             // (contract: `{ "resource", <holder>, "changed", "was" }`).
-            GrantWritten::Written(change) => Ok(Answer::json(
-                StatusCode::OK,
-                &GrantRevoked {
-                    resource: Cow::Borrowed(&resource.name),
-                    holder: HolderView::bare(&change.holder),
-                    changed: change.changed,
-                    was: change.was,
-                },
-            )),
+            GrantWritten::Written(change) => {
+                let people = self
+                    .resources
+                    .people(std::iter::once(&change.holder))
+                    .await?;
+                Ok(Answer::json(
+                    StatusCode::OK,
+                    &GrantRevoked {
+                        resource: Cow::Borrowed(&resource.name),
+                        holder: HolderView::bare_named(
+                            &change.holder,
+                            people.shown(&change.holder),
+                        ),
+                        changed: change.changed,
+                        was: change.was,
+                    },
+                ))
+            }
             GrantWritten::TooMany => Err(ApiError::TooMany(Full::Grants)),
             GrantWritten::AmbiguousEmail(email) => Err(ApiError::AmbiguousEmail(email)),
             GrantWritten::UnknownGroup(named) => Err(ApiError::UnknownGroup(named)),

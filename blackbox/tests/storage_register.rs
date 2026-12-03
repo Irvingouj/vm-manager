@@ -142,7 +142,7 @@ fn a_grant_on_storage_is_read_or_write_and_structure_is_malformed() {
         answer.expect_status(200);
         assert_eq!(
             answer.json(),
-            json!({ "resource": MARKETING, "group": "team", "source": "directory", "access": access, "changed": true, "was": if access == "write" { json!("read") } else { Value::Null } })
+            json!({ "resource": MARKETING, "group": "team", "source": "directory", "display_name": null, "access": access, "changed": true, "was": if access == "write" { json!("read") } else { Value::Null } })
         );
     }
     let refused = s.admin().grant(MARKETING, "others", "structure");

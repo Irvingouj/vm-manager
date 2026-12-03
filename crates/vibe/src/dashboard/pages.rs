@@ -43,7 +43,7 @@ use super::path::{DashboardPath, DashboardPattern};
 use crate::calendar::{Civil, Timestamp};
 use crate::registry::{Declaration, Declared, MAX_SHARED_WITH, Named};
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Place, Role, own_headers, retry_after};
-use crate::user::User;
+use crate::user::{GroupsNotice, User};
 
 type Answer = Response<Full<Bytes>>;
 
@@ -97,6 +97,7 @@ pub(crate) struct PersonKind<'a> {
 /// A person, a Group or everyone, as a page shows them.
 pub(crate) struct Person<'a> {
     named: &'a Named,
+    /// A person's name, or a directory Group's.
     name: Option<&'a str>,
     email: Option<&'a str>,
     /// A person the platform has never seen: it keeps a record of people
@@ -209,9 +210,19 @@ impl<'a> Person<'a> {
                     }
                 }
             },
+            // A directory Group: its name when the platform was told one,
+            // its id beneath it (or the id alone), in the element that
+            // carries the id.
             Named::Group(group) => html! {
                 (theme::icon(Icon::Group, "The Group"))
-                span.lines { span.name { (group) } }
+                span.lines data-vm-group-id=(group) {
+                    @if let Some(name) = self.name {
+                        span.name { (name) }
+                        span.more { code.id { (group) } }
+                    } @else {
+                        span.name { (group) }
+                    }
+                }
             },
             Named::OddUser(id) => html! {
                 (theme::icon(Icon::Person, "A person:"))
@@ -418,15 +429,28 @@ pub(crate) fn list(
         .partition(|b| b.relation == Relation::Contributor);
     let main = html! {
         h1.page-title { "Your Applications" }
-        @if viewer.user.groups_read.missed() {
-            (theme::notice(
-                Mark::Warn,
-                NoticeAttrs {
-                    groups_notice: Some(viewer.user.groups_read.word()),
-                    ..NoticeAttrs::default()
-                },
-                "Your company's sign-in has Groups for you that the platform could not read, so what a Group would give you is not yours here. Ask a Platform administrator.",
-            ))
+        @match viewer.user.groups_read.notice() {
+            GroupsNotice::None => {}
+            GroupsNotice::NotRead => {
+                (theme::notice(
+                    Mark::Warn,
+                    NoticeAttrs {
+                        groups_notice: Some(viewer.user.groups_read.word()),
+                        ..NoticeAttrs::default()
+                    },
+                    "Your company's sign-in has Groups for you that the platform could not read, so what a Group would give you is not yours here. Ask a Platform administrator.",
+                ))
+            }
+            GroupsNotice::Refused => {
+                (theme::notice(
+                    Mark::Warn,
+                    NoticeAttrs {
+                        groups_notice: Some(viewer.user.groups_read.word()),
+                        ..NoticeAttrs::default()
+                    },
+                    "Your company's directory would not tell the platform your Groups, so what a Group from it would give you is not yours here. Ask a Platform administrator.",
+                ))
+            }
         }
         @for (heading, group) in [("You contribute to", mine), ("Shared with you", shared)] {
             @if !group.is_empty() {

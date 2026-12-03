@@ -33,8 +33,10 @@ use maud::{DOCTYPE, Markup, PreEscaped, Render, html};
 /// The policy every answer of the platform's own carries.
 pub const OWN_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
-/// How long a `503` asks to wait (`Retry-After` is its whole seconds).
-const RETRY_AFTER_WAIT: Duration = Duration::from_secs(10);
+/// How long a `503` asks to wait (`Retry-After` is its whole seconds),
+/// and so how long a renewal that was not answered is not tried again
+/// (crate::oidc::sessions).
+pub const RETRY_AFTER_WAIT: Duration = Duration::from_secs(10);
 
 /// `segment` as one path segment of a link: percent-encoded. A name of
 /// `[a-z0-9-]` is unchanged. The attribute that holds it is escaped by
@@ -145,6 +147,8 @@ code.id.as-name{font-size:1em;line-height:inherit;font-weight:600;color:var(--in
 .state.plain>.i{color:var(--ink-2)}
 .section{margin-top:2.5rem}
 .section>h2+*{margin-top:.75rem}
+.section>.help+.rows,.section>.facts+.notice{margin-top:1rem}
+.column>.section+details{margin-top:1.5rem}
 .lead{color:var(--ink-2);max-width:65ch}
 .said code{font-size:1em}
 .actions{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .75rem}

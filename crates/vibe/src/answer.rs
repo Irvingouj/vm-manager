@@ -72,6 +72,9 @@ words! {
     DirectoryUnusable => "directory-unusable",
     DirectoryInUse => "directory-in-use",
     InvalidIssuer => "invalid-issuer",
+    /// A directory's address (or a Google key's `token_uri`) that is not
+    /// `https`, nor `http` on a loopback address.
+    InvalidEndpoint => "invalid-endpoint",
     /// A Group of the platform named that is not there.
     UnknownGroup => "unknown-group",
     IdentityProviderUnusable => "identity-provider-unusable",
@@ -234,6 +237,7 @@ mod tests {
                 "directory-unusable",
                 "directory-in-use",
                 "invalid-issuer",
+                "invalid-endpoint",
                 "unknown-group",
                 "identity-provider-unusable",
             ]

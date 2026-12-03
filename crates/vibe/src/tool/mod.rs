@@ -93,9 +93,11 @@ use crate::answer::{ErrorBody, ErrorWords, NoExtras};
 use crate::api::wire::{ListedApplicationsView, Refusal, ResourcesView};
 use crate::api_path::{ApiPath, ApiTarget};
 use crate::hidden::HiddenText;
+use crate::oidc::directory::NamedGroup;
 use crate::open::{Open, OpenError};
 use crate::origin::HTTPS_PORT;
 use crate::resources::ResourceKind;
+use crate::user::GroupsNotice;
 use argument::Rejected;
 use authz::AccessLevel;
 use client::{Failure, Installation, Reply, Route, Sign};
@@ -1103,6 +1105,7 @@ struct WhoAmI<'a> {
     groups_read: Option<crate::user::GroupsRead>,
     platform_administrator: bool,
     platform_groups: &'a [Theirs],
+    directory_groups: &'a [NamedGroup],
     user: &'a Theirs,
 }
 
@@ -1120,15 +1123,30 @@ struct Me {
     /// an installation that does not say it.
     #[serde(default)]
     platform_groups: Vec<Theirs>,
+    /// `groups` with their names; none from an installation that does not
+    /// say them.
+    #[serde(default)]
+    directory_groups: Vec<NamedGroup>,
 }
 
 /// A Group's name in words with its source, as every listing of entries
 /// says it (`sre (directory)`, `sre (platform)`). A Group of an
 /// installation that does not say its source is the directory's.
-pub(crate) fn group_words(name: &str, source: Option<crate::who::Source>) -> String {
-    match source {
-        Some(crate::who::Source::Platform) => format!("{} (platform)", Theirs::from(name)),
-        Some(crate::who::Source::Directory) | None => {
+pub(crate) fn group_words(
+    name: &str,
+    source: Option<crate::who::Source>,
+    display_name: Option<&str>,
+) -> String {
+    match (source, display_name) {
+        (Some(crate::who::Source::Platform), _) => format!("{} (platform)", Theirs::from(name)),
+        // A directory Group whose name the platform was told: `<name>
+        // (<id>)`, then its source.
+        (Some(crate::who::Source::Directory) | None, Some(shown)) => format!(
+            "{} ({}) (directory)",
+            Theirs::from(shown),
+            Theirs::from(name)
+        ),
+        (Some(crate::who::Source::Directory) | None, None) => {
             format!("{} (directory)", Theirs::from(name))
         }
     }
@@ -1387,10 +1405,27 @@ async fn whoami() -> Result<Done, Ending> {
         kept.at(),
         get_signed_in(&kept, &ApiPath::Me.target()).await?,
     )?;
+    // A Group from the directory is said `<name> (<id>)` when its name is
+    // known.
+    let shown: Vec<Theirs> = me
+        .groups
+        .iter()
+        .map(|group| {
+            let name = me
+                .directory_groups
+                .iter()
+                .find(|named| named.group.as_str() == group.for_json())
+                .and_then(|named| named.display_name.as_deref());
+            match name {
+                Some(name) => Theirs::from(format!("{name} ({})", group.for_json()).as_str()),
+                None => Theirs::from(group.for_json()),
+            }
+        })
+        .collect();
     let mut text = who_in_words(
         &kept.domain,
         &me.user,
-        &me.groups,
+        &shown,
         if me.platform_administrator {
             Standing::PlatformAdministrator
         } else {
@@ -1404,12 +1439,18 @@ async fn whoami() -> Result<Done, Ending> {
             listed(&me.platform_groups, ", ")
         );
     }
-    if me.groups_read.is_some_and(crate::user::GroupsRead::missed) {
-        say!(
+    match me.groups_read.map(crate::user::GroupsRead::notice) {
+        None | Some(GroupsNotice::None) => {}
+        Some(GroupsNotice::NotRead) => say!(
             text,
             "The company's sign-in has Groups for you that {} could not read: what a Group would give you is not yours here. Ask a Platform administrator.",
             kept.domain
-        );
+        ),
+        Some(GroupsNotice::Refused) => say!(
+            text,
+            "The company's directory would not tell {} your Groups: what a Group from it would give you is not yours here. Ask a Platform administrator.",
+            kept.domain
+        ),
     }
     Ok(Done::of(
         &WhoAmI {
@@ -1418,6 +1459,7 @@ async fn whoami() -> Result<Done, Ending> {
             groups_read: me.groups_read,
             platform_administrator: me.platform_administrator,
             platform_groups: &me.platform_groups,
+            directory_groups: &me.directory_groups,
             user: &me.user,
         },
         text,

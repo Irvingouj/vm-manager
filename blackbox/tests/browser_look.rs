@@ -56,11 +56,12 @@ use blackbox::admin_pages::{
     OLD_RESOURCE, OPERATION_LOG, PLATFORM_GROUP, PreparedSite, RESOURCES, SITE_DISABLED,
     SITE_RESOURCE, changed_target, disable_target, everyone_write_target, four_kinds_of_grant,
     grant_form, group_target, platform_group_named, prepare_site, remove_group_target,
-    resource_target, revoke_page_target, start_aged,
+    resource_target, revoke_page_target, start_aged_with,
 };
 use blackbox::browser::url;
 use blackbox::dashboard::{Page, oidc_post};
 use blackbox::dev::Dev;
+use blackbox::directory::{DirGroup, Reply, elsewhere};
 use blackbox::firefox::{self, Firefox, Options, Scheme};
 use blackbox::local::{Local, local_project};
 use blackbox::look::{
@@ -71,6 +72,7 @@ use blackbox::page::Document;
 use blackbox::sessions::{ADA, GRACE, ada_administrator, grace};
 use blackbox::tool::Machine;
 use blackbox::tool_sign_ins::{BrowserCommand, Challenge, Decision, OPEN_TIMEOUT};
+use blackbox::walks::DirectoryKind;
 use blackbox::walks::{
     Site, choose_at_provider, click_to_another_page, names_of, on_site, share_by_form,
     sign_in_to_dashboard, submit_button_of,
@@ -79,6 +81,12 @@ use serde_json::{Value, json};
 
 /// The width of a phone's window, in CSS pixels.
 const NARROW: u32 = 320;
+
+/// A person the directory refuses, one it answers, and the directory Group
+/// it answers with.
+const LOOK_REFUSED: &str = "look-refused";
+const LOOK_MEMBER: &str = "look-member";
+const LOOK_GROUP_ID: &str = "8f1e2d3c-0000-4000-8000-000000000001";
 
 /// The window every other measure is taken in.
 const WIDE: (u32, u32) = (1280, 900);
@@ -112,7 +120,8 @@ const ADMIN_DETAILS: &str =
 const CONFIRM: &str = "the page that confirms a disable";
 const LOG: &str = "the Operation log with entries of each outcome, a <details> opened";
 const LOG_MALFORMED: &str = "the Operation log with a malformed filter";
-const INSTALLATION_PAGE: &str = "the installation with OIDC connected";
+const INSTALLATION_PAGE: &str =
+    "the installation with OIDC connected, Entra its directory and somebody refused by it";
 const RESOURCES_PAGE: &str = "the Resources with Grants, one of them not usable";
 const RESOURCE_PAGE: &str = "a Resource's page with Grants, one not recorded, and its form";
 const RESOURCE_ERROR: &str = "a Resource's page with a field error";
@@ -125,7 +134,7 @@ const ASK_NAME_ERROR: &str = "the page that asks for the Resource's name, with i
 /// A wrong name typed on the page that asks for it.
 const WRONG_NAME: &str = "not-the-name";
 const NOT_ADMIN: &str = "the refusal page of someone who is not a Platform administrator";
-const GROUPS_PAGE: &str = "the Groups of the platform";
+const GROUPS_PAGE: &str = "the Groups of the platform and the directory's Groups seen";
 const GROUP_PAGE: &str = "a Group of the platform's page with members and what names it";
 const REMOVE_GROUP: &str = "the page that asks before a Group of the platform is removed";
 
@@ -235,7 +244,32 @@ fn run_walk() -> Walk {
         tool_page: Err("not read".to_owned()),
     };
     let (site, _prepared, _aged) = match caught(|| {
-        let (site, aged): (Site, Aged) = start_aged(&[ada_administrator(), grace()], ADA);
+        // CONTRACT.md, "Asking the directory for a person's Groups": the
+        // site asks Entra's stand-in; one person is refused by it and one
+        // is answered with a directory Group, so that the installation's
+        // page says the refusal and the Groups section lists that Group.
+        let (site, aged): (Site, Aged) = start_aged_with(
+            &[
+                ada_administrator(),
+                grace(),
+                elsewhere(LOOK_REFUSED),
+                elsewhere(LOOK_MEMBER),
+            ],
+            ADA,
+            Some(DirectoryKind::Entra),
+        );
+        let graph = site
+            .directory
+            .as_ref()
+            .map(|d| d.graph())
+            .expect("the site's directory");
+        graph.reply(LOOK_REFUSED, Reply::Status(403));
+        graph.reply(
+            LOOK_MEMBER,
+            Reply::objects(&[DirGroup::group(LOOK_GROUP_ID, "Incident responders")]),
+        );
+        site.credential_for(LOOK_REFUSED);
+        site.credential_for(LOOK_MEMBER);
         site.application_of(ADA, APPLICATIONS[0], Some("The incident board"));
         site.application_of(ADA, APPLICATIONS[1], None);
         // Grace signs in once, so that Ada can share with her by email.
@@ -427,6 +461,7 @@ fn walk_admin_pages(browser: &mut Firefox, scheme: Scheme, site: &Site, looks: &
 
     browser.navigate(&site.dashboard(INSTALLATION));
     expect_on_page(browser, "[data-vm-issuer]", INSTALLATION_PAGE);
+    expect_on_page(browser, "[data-vm-directory-refused]", INSTALLATION_PAGE);
     looks.push(look(browser, scheme, INSTALLATION_PAGE));
 
     browser.navigate(&site.dashboard(RESOURCES));
@@ -517,6 +552,11 @@ fn walk_admin_pages(browser: &mut Firefox, scheme: Scheme, site: &Site, looks: &
         GROUPS_PAGE,
     );
     expect_on_page(browser, "form[data-vm-form=\"group\"]", GROUPS_PAGE);
+    expect_on_page(
+        browser,
+        &format!("[data-vm-group-id=\"{LOOK_GROUP_ID}\"]"),
+        GROUPS_PAGE,
+    );
     looks.push(look(browser, scheme, GROUPS_PAGE));
 
     browser.navigate(&site.dashboard(&group_target(PLATFORM_GROUP)));

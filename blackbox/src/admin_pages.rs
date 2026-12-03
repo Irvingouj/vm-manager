@@ -1227,11 +1227,25 @@ pub struct Aged {
 /// `write` on [`OLD_RESOURCE`] (a Grant that has both). The harness's own
 /// check fails unless [`LOST_RESOURCE`] is then not usable.
 pub fn start_aged(people: &[crate::oidc::Person], admin: &str) -> (Site, Aged) {
+    start_aged_with(people, admin, None)
+}
+
+/// As [`start_aged`], OIDC connected with this directory and its stand-in
+/// (`Site::directory`).
+pub fn start_aged_with(
+    people: &[crate::oidc::Person],
+    admin: &str,
+    kind: Option<crate::walks::DirectoryKind>,
+) -> (Site, Aged) {
     use crate::tool::bearer;
     use serde_json::json;
     let place = crate::storage::Place::new("aged");
     let root = place.root();
-    let site = Site::start_restartable(people, &["--storage-root", &root.to_string_lossy()]);
+    let site = Site::start_restartable_with_directory(
+        people,
+        &["--storage-root", &root.to_string_lossy()],
+        kind,
+    );
     let credential = site.credential_for(admin);
     let post = |site: &Site, credential: &str, target: &str, body: &serde_json::Value| {
         bearer(&site.at.vm, target, credential)

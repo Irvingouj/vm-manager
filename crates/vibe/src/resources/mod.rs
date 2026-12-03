@@ -309,7 +309,7 @@ enum WrittenGrant {
 
 pub use crate::resource_name::{Group, NotAGroup, NotAResourceName, ResourceName};
 pub use crate::user::fits_text;
-use crate::who::{Asked, Named, People, Resolved, resolved_to_add};
+use crate::who::{Asked, EntryKind, Named, People, Resolved, resolved_to_add};
 pub use grants::{Confirmation, Confirmed, GrantGone, GrantWrite, confirmation};
 use holders::Holders;
 
@@ -603,22 +603,35 @@ impl Resources {
     }
 
     /// The name and email of each person among `holders`, as the platform
-    /// last read them: one query, none when no holder is a person.
+    /// last read them, and the name of each directory Group among them
+    /// (crate::who::People::of): a query each, none when no holder is one.
     pub async fn people<'a>(
         &self,
         holders: impl Iterator<Item = &'a Named> + Send,
     ) -> Result<People, DbError> {
-        // No person among them: no connection is taken, so a Resource whose
-        // Grants name only Groups, addresses or everyone is answered from
-        // memory while the platform database cannot be reached.
-        let people: Vec<&Named> = holders.filter(|named| named.is_person()).collect();
-        if people.is_empty() {
+        // No person or directory Group among them: no connection is taken,
+        // so a Resource whose Grants name only Groups of the platform,
+        // addresses or everyone is answered from memory while the platform
+        // database cannot be reached.
+        let named: Vec<&Named> = holders
+            .filter(|named| named.is_person() || named.stored_kind() == EntryKind::Group)
+            .collect();
+        if named.is_empty() {
             return Ok(People::default());
         }
-        self.database
+        let any_person = named.iter().any(|named| named.is_person());
+        let read = self
+            .database
             .pool()
-            .run(async |client: &mut Client| People::of(&*client, people.into_iter()).await)
-            .await
+            .run(async |client: &mut Client| People::of(&*client, named.into_iter()).await)
+            .await;
+        match read {
+            Ok(people) => Ok(people),
+            // Only directory Groups: their names are not known now, and the
+            // Grants are answered from memory all the same (each name null).
+            Err(_) if !any_person => Ok(People::default()),
+            Err(error) => Err(error),
+        }
     }
 
     /// What `asked` names, an address resolved to the one person known by

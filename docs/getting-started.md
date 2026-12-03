@@ -159,6 +159,15 @@ vibe admin connect-oidc --domain vibe.example.com \
 
 Now `curl https://api.vibe.example.com/v1/installation` says `"sign_in":"oidc"`.
 
+### When the ID token does not carry a person's Groups
+
+Microsoft Entra ID leaves the Groups out of the token of a person in more than 200 of them, and Google never puts them in. The platform can then ask the company's directory for them, at each sign-in and renewal. Add one of these to the `connect-oidc` command above:
+
+- **Microsoft Entra ID**: `--directory entra`. The platform asks Microsoft Graph with the person's own access token (`/me/transitiveMemberOf`), so it holds no key of its own; the tool adds the scope `User.Read` to the connection. Without `--directory-ask always`, only the people whose token says their Groups are elsewhere are asked. A Group is named by its object id; its name shows when Graph gives it, which may need a permission your Entra administrator consents to (which one was not checked).
+- **Google Workspace**: `--directory google --google-key-file key.json`, with the JSON key of a service account that may read Groups through the Admin SDK's Directory API (scope `https://www.googleapis.com/auth/admin.directory.group.readonly`). With domain-wide delegation, `--google-subject admin@example.com` names the administrator the key acts as. The tool reads the file and sends it once; the platform keeps it sealed and never shows it. A Group is named by its id; memberships through nested Groups are not counted, and Google says a change can take up to 24 hours to show.
+
+These steps follow the vendors' documentation; they were not run against a real tenant. Once people have signed in, `vibe admin directory-groups --query <name>` (or the Dashboard's Groups page) finds a Group's id by its name, to name it in a Grant. The installation's page on the Dashboard counts how each person's Groups were read, and says what the directory answered when it refused.
+
 ## 5. Sign in
 
 The Builder signs the tool in. It opens the browser at the company's sign-in, and comes back signed in:

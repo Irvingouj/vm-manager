@@ -271,7 +271,7 @@ fn a_revoke_held_and_landing(label: &str, grants: &[(&str, &str)]) {
     again.expect_status(200);
     assert_eq!(
         again.json(),
-        json!({ "resource": RESOURCE, "group": CREW, "source": "directory", "changed": false, "was": null })
+        json!({ "resource": RESOURCE, "group": CREW, "source": "directory", "display_name": null, "changed": false, "was": null })
     );
 }
 
@@ -422,7 +422,7 @@ fn a_setting_that_lands_after_its_503_leaves_one_unsettled_record_and_the_asker_
     again.expect_status(200);
     assert_eq!(
         again.json(),
-        json!({ "resource": RESOURCE, "group": new_group, "source": "directory", "access": "write", "changed": false, "was": "write" })
+        json!({ "resource": RESOURCE, "group": new_group, "source": "directory", "display_name": null, "access": "write", "changed": false, "was": "write" })
     );
 }
 

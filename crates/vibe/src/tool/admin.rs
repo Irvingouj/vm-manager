@@ -44,12 +44,14 @@ use super::{
     unwritten,
 };
 use crate::api::{EntriesView, LogFilter, LogParams};
-use crate::api_path::shape::{HolderQuery, Joined, LimitQuery, PageQuery};
+use crate::api_path::shape::{DirectoryGroupsQuery, HolderQuery, Joined, LimitQuery, PageQuery};
 use crate::api_path::{ApiPath, ApiTarget};
 use crate::calendar::Timestamp;
 use crate::config::Login;
 use crate::credentials::NotServed;
 use crate::hidden::HiddenText;
+use crate::oidc::connection::DirectoryView;
+use crate::oidc::directory::{Ask as DirectoryAsk, Kind as DirectoryKind, MAX_KEY_BYTES, SeenList};
 use crate::oplog::LoggedEntry;
 use crate::registry::{ApplicationName, Switch};
 use crate::resources::{Group, ResourceKind, ResourceName, Warning, WarningReason};
@@ -131,6 +133,20 @@ pub enum AdminCommand {
     /// The Groups of the platform: create, show, describe, members add and
     /// remove, remove.
     Group(super::groups::GroupArgs),
+    /// The directory's Groups the platform has been told of, by name then
+    /// id, each with the id a Grant or a list names it by.
+    DirectoryGroups(DirectoryGroupsArgs),
+}
+
+/// `vibe admin directory-groups [--query <text>]`.
+#[derive(clap::Args)]
+pub struct DirectoryGroupsArgs {
+    /// Only the Groups whose name, address or id holds this text, letter
+    /// case ignored.
+    #[arg(long, value_name = "TEXT")]
+    pub query: Option<String>,
+    #[command(flatten)]
+    pub output: Output,
 }
 
 /// Who holds a Grant, on the command line: exactly one of the four.
@@ -594,10 +610,51 @@ pub struct ConnectOidcArgs {
     #[arg(long)]
     pub groups_claim: Option<String>,
     /// The scopes asked for, separated by spaces; openid is always asked.
+    /// With --directory entra, User.Read is added when it is not there.
     #[arg(long)]
     pub scopes: Option<String>,
+    /// Ask the company's directory for a person's Groups: entra (Microsoft
+    /// Entra ID, with the person's own access token) or google (Google
+    /// Workspace, with a service account's key).
+    #[arg(long, value_name = "DIRECTORY", value_parser = directory_kind)]
+    pub directory: Option<DirectoryKind>,
+    /// With --directory entra: when-elsewhere (only for a person whose
+    /// token says their Groups are elsewhere; without it) or always.
+    #[arg(long, value_name = "WHEN", value_parser = directory_ask, requires = "directory")]
+    pub directory_ask: Option<DirectoryAsk>,
+    /// With --directory google: the service account's key file, read by
+    /// the tool and sent in the request (never printed); at most 16 KiB.
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "directory",
+        required_if_eq("directory", "google")
+    )]
+    pub google_key_file: Option<std::path::PathBuf>,
+    /// With --directory google: the address of an administrator the
+    /// service account acts as (domain-wide delegation).
+    #[arg(long, value_name = "ADDRESS", requires = "google_key_file")]
+    pub google_subject: Option<String>,
+    /// Where the directory is asked instead of the vendor's own address
+    /// (https://..., http:// only on a loopback host).
+    #[arg(long, value_name = "URL", requires = "directory")]
+    pub directory_endpoint: Option<String>,
     #[command(flatten)]
     pub output: Output,
+}
+
+/// `--directory`: one of the directories the platform asks.
+fn directory_kind(text: &str) -> Result<DirectoryKind, Rejected> {
+    DirectoryKind::of(text).ok_or(Rejected::Fixed(
+        "the directory is entra or google: give one of those",
+    ))
+}
+
+/// `--directory-ask`: when Microsoft Entra ID is asked.
+fn directory_ask(text: &str) -> Result<DirectoryAsk, Rejected> {
+    DirectoryAsk::of(text).ok_or(Rejected::Fixed(
+        "--directory-ask is when-elsewhere or always: give one of those",
+    ))
 }
 
 impl AdminArgs {
@@ -624,6 +681,7 @@ impl AdminArgs {
             AdminCommand::Grants(args) => args.output.json,
             AdminCommand::Administrators(args) => args.json(),
             AdminCommand::Group(args) => args.json(),
+            AdminCommand::DirectoryGroups(args) => args.output.json,
         }
     }
 }
@@ -656,7 +714,55 @@ pub async fn admin(args: &AdminArgs) -> Result<Done, Ending> {
         AdminCommand::Grants(args) => grants(args).await,
         AdminCommand::Administrators(args) => super::administrators::administrators(args).await,
         AdminCommand::Group(args) => super::groups::group_command(args).await,
+        AdminCommand::DirectoryGroups(args) => directory_groups(args).await,
     }
+}
+
+/// `vibe admin directory-groups`: `GET /v1/directory-groups`, each Group a
+/// line of its name and its id (the id alone when the directory gave no
+/// name); with `--json` the API's answer as it is.
+async fn directory_groups(args: &DirectoryGroupsArgs) -> Result<Done, Ending> {
+    let kept = signed_in()?;
+    let target = ApiPath::DirectoryGroups
+        .with_query(&DirectoryGroupsQuery {
+            q: args.query.as_deref(),
+        })
+        .map_err(unwritten)?;
+    let answer = get_signed_in(&kept, &target).await?;
+    let answer: SeenList = shaped(kept.at(), answer)?;
+    let mut words = String::new();
+    if answer.groups.is_empty() {
+        say!(
+            words,
+            "The directory has told the platform of no Group{} so far: a Group is seen when a person in it signs in.",
+            if args.query.is_some() {
+                " that holds this text"
+            } else {
+                ""
+            }
+        );
+    }
+    for group in &answer.groups {
+        let mut line = match &group.display_name {
+            Some(name) => format!(
+                "{}  {}",
+                Theirs::from(name.as_str()),
+                Theirs::from(group.group.as_str())
+            ),
+            None => Theirs::from(group.group.as_str()).to_string(),
+        };
+        if let Some(email) = &group.email {
+            put!(line, "  {}", Theirs::from(email.as_str()));
+        }
+        say!(words, "{line}");
+    }
+    if answer.more {
+        say!(
+            words,
+            "and more: give --query with part of a Group's name, address or id to find it."
+        );
+    }
+    Ok(Done::of(&answer, words)?)
 }
 
 /// The options of `pairs` given, as a command line takes them: ` --a b`.
@@ -796,7 +902,14 @@ fn entry_words(entry: &EntryView<'_>) -> String {
         };
     }
     if let Some(group) = entry.named.group.as_ref() {
-        return format!("group {}", super::group_words(group, entry.named.source));
+        return format!(
+            "group {}",
+            super::group_words(
+                group,
+                entry.named.source,
+                entry.display_name.as_ref().and_then(Option::as_deref)
+            )
+        );
     }
     "everyone".to_owned()
 }
@@ -1011,6 +1124,79 @@ struct OidcBody<'a> {
     issuer: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     scopes: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    directory: Option<DirectoryOut<'a>>,
+}
+
+/// `directory` of `PUT /v1/oidc` as the tool sends it: the key's file as
+/// its JSON, in these bytes once.
+#[derive(Serialize)]
+struct DirectoryOut<'a> {
+    kind: DirectoryKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ask: Option<DirectoryAsk>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::hidden::store_json"
+    )]
+    key: Option<&'a HiddenText>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    endpoint: Option<&'a str>,
+}
+
+/// The scopes `PUT /v1/oidc` is sent: as given (none: the platform's own),
+/// with `User.Read` added once for Microsoft Entra ID.
+fn scopes_with_directory(args: &ConnectOidcArgs) -> Option<Cow<'_, str>> {
+    let given = args.scopes.as_deref();
+    if args.directory != Some(DirectoryKind::Entra) {
+        return given.map(Cow::Borrowed);
+    }
+    let scopes = given.unwrap_or(crate::oidc::settings::DEFAULT_SCOPES);
+    if scopes
+        .split_ascii_whitespace()
+        .any(|scope| scope == USER_READ)
+    {
+        Some(Cow::Borrowed(scopes))
+    } else {
+        Some(Cow::Owned(format!("{} {USER_READ}", scopes.trim_end())))
+    }
+}
+
+/// The scope Microsoft Graph's `/me` needs.
+const USER_READ: &str = "User.Read";
+
+/// The service account's key file, read whole and held hidden: the file
+/// missing, unreadable, over [`MAX_KEY_BYTES`] or no UTF-8 text is exit
+/// code 1, before anything is sent.
+fn read_key_file(path: &std::path::Path) -> Result<HiddenText, Ending> {
+    use std::io::Read;
+    let cannot = |why: &str| {
+        Ending::new(
+            Exit::Failed,
+            "key-file",
+            format!(
+                "the key file {} {why}: give the service account's JSON key file Google made, then run the command again",
+                Theirs::from(path.to_string_lossy().as_ref())
+            ),
+        )
+    };
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    let limit = u64::try_from(MAX_KEY_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    std::fs::File::open(path)
+        .and_then(|file| file.take(limit).read_to_end(&mut bytes))
+        .map_err(|_| cannot("cannot be read"))?;
+    if bytes.len() > MAX_KEY_BYTES {
+        return Err(cannot("is larger than 16 KiB"));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| cannot("is not text"))?;
+    if crate::open::read_str::<serde::de::IgnoredAny>(text).is_err() {
+        return Err(cannot("is not JSON"));
+    }
+    Ok(HiddenText::new(text.to_owned()))
 }
 
 /// What the words of `connect-oidc` take of the connection the API answers:
@@ -1029,6 +1215,13 @@ struct Connected {
     issuer: String,
     #[serde(default, deserialize_with = "lenient_texts")]
     scopes: Vec<String>,
+}
+
+/// What the words of `connect-oidc` take of the connection's `directory`.
+#[derive(Deserialize)]
+struct ConnectedDirectory {
+    #[serde(default)]
+    directory: Option<DirectoryView>,
 }
 
 /// A list of texts: the texts of a list, whatever else it holds.
@@ -1053,6 +1246,11 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
             ),
         ));
     };
+    let key = match &args.google_key_file {
+        Some(path) => Some(read_key_file(path)?),
+        None => None,
+    };
+    let scopes = scopes_with_directory(args);
     // The body that carries the client secret is bytes sent once, in the
     // one request below; it is never printed or kept.
     let body = OidcBody {
@@ -1080,7 +1278,14 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
         client_secret: &client_secret,
         groups_claim: args.groups_claim.as_deref(),
         issuer: &args.issuer,
-        scopes: args.scopes.as_deref(),
+        scopes: scopes.as_deref(),
+        directory: args.directory.map(|kind| DirectoryOut {
+            kind,
+            ask: args.directory_ask,
+            key: key.as_ref(),
+            subject: args.google_subject.as_deref(),
+            endpoint: args.directory_endpoint.as_deref(),
+        }),
     };
     let body = Bytes::from(serde_json::to_vec(&body).map_err(|_| {
         Ending::new(
@@ -1090,6 +1295,7 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
         )
     })?);
     drop(client_secret);
+    drop(key);
     // The setup credential is a Secret from the moment it is read; a value
     // that cannot be one is said so, never shown.
     // What is kept, when the command goes with the tool's own credential:
@@ -1201,6 +1407,37 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
         text_of(&read.connected_at),
         text_of(&read.connected_by)
     );
+    // Where Groups are also asked, read as far as the words need.
+    let asked = connection
+        .to_object::<ConnectedDirectory>()
+        .ok()
+        .and_then(|read| read.directory);
+    match asked {
+        Some(DirectoryView::Entra { ask }) => say!(
+            text,
+            "Microsoft Entra ID is asked for a person's Groups ({}), with the person's own access token.",
+            match ask {
+                DirectoryAsk::WhenElsewhere => "when their token says they are elsewhere",
+                DirectoryAsk::Always => "at every sign-in and renewal",
+            }
+        ),
+        Some(DirectoryView::Google {
+            client_email,
+            key_id,
+            subject,
+        }) => {
+            say!(
+                text,
+                "Google Workspace is asked for a person's Groups with the key {} of {}.",
+                Theirs::from(key_id.as_str()),
+                Theirs::from(client_email.as_str())
+            );
+            if let Some(subject) = subject {
+                say!(text, "It acts as {}.", Theirs::from(subject.as_str()));
+            }
+        }
+        None => {}
+    }
     // The list as it is after, read as far as the words need.
     let listed = connection
         .to_object::<super::administrators::Listed>()
@@ -2029,7 +2266,11 @@ fn holder_words(holder: &HolderView<'_>) -> String {
     if let Some(group) = &holder.named.group {
         return format!(
             "The Group {}",
-            super::group_words(group, holder.named.source)
+            super::group_words(
+                group,
+                holder.named.source,
+                holder.display_name.as_ref().and_then(Option::as_deref)
+            )
         );
     }
     if let Some(id) = &holder.named.user {
@@ -2075,7 +2316,14 @@ fn holder_option(holder: &HolderView<'_>) -> String {
 fn holder_marked(holder: &HolderView<'_>) -> String {
     let text = |text: Option<&Cow<'_, str>>| text.map(|text| Theirs::from(&**text));
     if let Some(group) = &holder.named.group {
-        return format!("group {}", super::group_words(group, holder.named.source));
+        return format!(
+            "group {}",
+            super::group_words(
+                group,
+                holder.named.source,
+                holder.display_name.as_ref().and_then(Option::as_deref)
+            )
+        );
     }
     if let Some(id) = &holder.named.user {
         let id = Theirs::from(&**id);

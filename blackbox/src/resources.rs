@@ -657,9 +657,9 @@ pub fn member_names(value: &Value) -> Vec<String> {
 }
 
 /// A list of Grants as `GET /v1/resources/<name>/grants` answers them
-/// (`{ group, source, access, granted_by, granted_at }`), as the earlier
+/// (`{ group, display_name, source, access, granted_by, granted_at }`), as the earlier
 /// stage's `{ group, access }`: fails unless each entry has exactly those
-/// five members and its Group is one from the directory (CONTRACT.md,
+/// six members and its Group is one from the directory (CONTRACT.md,
 /// "Groups of the platform: A Group has a source": every answered entry
 /// that names a Group has `source`; every Group of the earlier stages is
 /// the directory's).
@@ -673,8 +673,12 @@ pub fn without_who_and_when(grants: &Value) -> Value {
             .map(|entry| {
                 assert_eq!(
                     member_names(entry),
-                    ["access", "granted_at", "granted_by", "group", "source"],
-                    "expected each Grant to say who set it and when, beside its Group, the Group's source and level, got {entry}"
+                    ["access", "display_name", "granted_at", "granted_by", "group", "source"],
+                    "expected each Grant to say who set it and when, beside its Group, the Group's name, source and level, got {entry}"
+                );
+                assert!(
+                    entry["display_name"].is_null() || entry["display_name"].is_string(),
+                    "a directory Group's `display_name` is text or null: {entry}"
                 );
                 assert_eq!(entry["source"], "directory", "a Group from the directory: {entry}");
                 json!({ "group": entry["group"], "access": entry["access"] })

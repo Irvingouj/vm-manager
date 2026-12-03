@@ -901,7 +901,15 @@ impl Ingress {
                 Ok(counts) => counts,
                 Err(error) => return self.unavailable(viewer, &error),
             };
-            connection.map(|stored| (stored, counts))
+            let notes = match self.api.directory_notes().await {
+                Ok(notes) => notes,
+                Err(error) => return self.unavailable(viewer, &error),
+            };
+            connection.map(|stored| admin_pages::ConnectionShown {
+                stored,
+                counts,
+                notes,
+            })
         } else {
             None
         };
@@ -921,12 +929,7 @@ impl Ingress {
                 domain: facts.domain,
                 sign_in: facts.sign_in,
                 address: facts.sign_in_address.as_deref(),
-                connection: connection.as_ref().map(|(stored, counts)| {
-                    admin_pages::ConnectionShown {
-                        stored,
-                        counts: *counts,
-                    }
-                }),
+                connection: connection.as_ref(),
                 administrators: &list,
                 records,
                 notice,

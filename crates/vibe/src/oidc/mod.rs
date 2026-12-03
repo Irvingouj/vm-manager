@@ -40,6 +40,7 @@
 //! and in `state`), [`under_way`], [`sessions`], [`tool`], [`pages`].
 
 pub mod connection;
+pub mod directory;
 pub mod http;
 pub mod pages;
 pub mod path;
@@ -76,6 +77,7 @@ use crate::platform_db::PlatformDatabase;
 use crate::registry::{ApplicationName, Registry};
 use crate::tool_credentials::ToolCredentials;
 use connection::{Connected, Live};
+use directory::{Asked, Stopped, Told};
 use provider::{Configuration, Problem, Tokens};
 use sessions::{Current, Outcome, Sessions, log_database};
 use under_way::{Begun, MAX_NEXT, MAX_STEP_ONE_STATE, NotTaken, Opened, States};
@@ -683,6 +685,7 @@ impl Oidc {
             .begin(
                 &value.digest(),
                 &tokens.claims,
+                &tokens.told,
                 tokens.refresh_token.as_ref(),
             )
             .await
@@ -722,13 +725,37 @@ impl Oidc {
             .provider
             .exchange(&code, verifier, &self.callback(port), nonce)
             .await;
-        match exchanged {
-            Ok(tokens) => Ok(tokens),
-            Err(Problem::Unanswered(why)) => Err(ExchangeProblem::Unanswered { why }),
-            Err(Problem::NoIdToken) => Err(ExchangeProblem::NoIdToken),
-            Err(Problem::Refused) => Err(ExchangeProblem::CodeRefused),
-            Err(Problem::Invalid(why)) => Err(ExchangeProblem::Invalid { why }),
-        }
+        let mut tokens = match exchanged {
+            Ok(tokens) => tokens,
+            Err(Problem::Unanswered(why)) => return Err(ExchangeProblem::Unanswered { why }),
+            Err(Problem::NoIdToken) => return Err(ExchangeProblem::NoIdToken),
+            Err(Problem::Refused) => return Err(ExchangeProblem::CodeRefused),
+            Err(Problem::Invalid(why)) => return Err(ExchangeProblem::Invalid { why }),
+        };
+        // Where the person's Groups were read from the token until now:
+        // the directory, when the connection asks one.
+        let asked = match &connected.directory {
+            Some(directory) => {
+                directory
+                    .ask(
+                        &tokens.claims,
+                        tokens.access_token.as_ref(),
+                        directory::deadline(),
+                    )
+                    .await
+            }
+            None => Asked::NotAsked,
+        };
+        tokens.told = match Told::of(asked, &mut tokens.claims) {
+            Ok(told) => told,
+            Err(Stopped::NotAnswered(why)) => {
+                return Err(ExchangeProblem::DirectoryUnanswered { why });
+            }
+            Err(Stopped::Invalid(why)) => {
+                return Err(ExchangeProblem::DirectoryInvalid { why });
+            }
+        };
+        Ok(tokens)
     }
 
     /// `GET /me`.
@@ -876,18 +903,25 @@ enum ExchangeProblem {
     CodeRefused,
     #[error("The ID token does not hold: {why}.")]
     Invalid { why: &'static str },
+    #[error("The company's directory did not answer when asked for your Groups: {why}.")]
+    DirectoryUnanswered { why: directory::NotAnswered },
+    #[error("The company's directory answered Groups the platform cannot take: {why}.")]
+    DirectoryInvalid { why: directory::Invalid },
 }
 
 impl ExchangeProblem {
     /// The status of the page that says it.
     fn status(&self) -> StatusCode {
         match self {
-            Self::Unanswered { .. } | Self::NoIdToken => StatusCode::BAD_GATEWAY,
+            Self::Unanswered { .. } | Self::NoIdToken | Self::DirectoryUnanswered { .. } => {
+                StatusCode::BAD_GATEWAY
+            }
             Self::OtherProvider
             | Self::NotSignedIn { .. }
             | Self::NoCode
             | Self::CodeRefused
-            | Self::Invalid { .. } => StatusCode::BAD_REQUEST,
+            | Self::Invalid { .. }
+            | Self::DirectoryInvalid { .. } => StatusCode::BAD_REQUEST,
         }
     }
 }

@@ -161,6 +161,10 @@ impl ApplicationsPageQuery {
 /// ([`crate::who::EntryIn`]).
 pub(crate) type HolderQuery = shape::HolderQuery<String>;
 
+/// `GET /v1/directory-groups`: `?q`, at most
+/// [`crate::oidc::directory::MAX_QUERY_BYTES`] bytes.
+pub(crate) type DirectoryGroupsQuery = shape::DirectoryGroupsQuery<String>;
+
 impl HolderQuery {
     /// Who it names; the refusal's words when it names none, more than one,
     /// or a value that is none of its kind.

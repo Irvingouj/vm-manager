@@ -412,9 +412,10 @@ async fn members_of<C: Prepared>(client: &C, id: i64) -> Result<Vec<Entry>, DbEr
     let rows = client
         .query(
             "SELECT m.kind, m.name AS entry_name, u.name AS person_name,
-                    u.email AS person_email, m.added_by, m.added_at
+                    u.email AS person_email, dg.display_name AS group_name, m.added_by, m.added_at
                FROM platform_group_members m
                LEFT JOIN users u ON m.kind = 'user' AND u.id = m.name
+                  LEFT JOIN directory_groups dg ON m.kind = 'group' AND dg.group_id = m.name
               WHERE m.group_id = $1
               ORDER BY m.id",
             &[&id],
@@ -572,8 +573,9 @@ async fn administrators_entry_of<C: Prepared>(
     let rows = client
         .query(
             "SELECT a.kind, a.name AS entry_name, u.name AS person_name,
-                    u.email AS person_email, a.added_by, a.added_at
+                    u.email AS person_email, dg.display_name AS group_name, a.added_by, a.added_at
                FROM administrators a LEFT JOIN users u ON a.kind = 'user' AND u.id = a.name
+                  LEFT JOIN directory_groups dg ON a.kind = 'group' AND dg.group_id = a.name
               WHERE a.kind = $1 AND a.name = $2
               ORDER BY a.id",
             &[&EntryKind::PlatformGroup, &group.as_str()],
@@ -899,8 +901,9 @@ impl Groups {
                                     RETURNING m.id, m.kind, m.name, m.added_by, m.added_at
                                  )
                              SELECT g.kind, g.name AS entry_name, u.name AS person_name,
-                                    u.email AS person_email, g.added_by, g.added_at
+                                    u.email AS person_email, dg.display_name AS group_name, g.added_by, g.added_at
                                FROM gone g LEFT JOIN users u ON g.kind = 'user' AND u.id = g.name
+                  LEFT JOIN directory_groups dg ON g.kind = 'group' AND dg.group_id = g.name
                               ORDER BY g.id",
                             &[&row.id, &kinds, &names],
                         )
@@ -923,8 +926,9 @@ impl Groups {
                                 RETURNING id, kind, name, added_by, added_at
                              )
                              SELECT a.kind, a.name AS entry_name, u.name AS person_name,
-                                    u.email AS person_email, a.added_by, a.added_at
+                                    u.email AS person_email, dg.display_name AS group_name, a.added_by, a.added_at
                                FROM added a LEFT JOIN users u ON a.kind = 'user' AND u.id = a.name
+                  LEFT JOIN directory_groups dg ON a.kind = 'group' AND dg.group_id = a.name
                               ORDER BY a.id",
                             &[&row.id, &kinds, &names, &by],
                         )

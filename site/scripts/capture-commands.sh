@@ -42,6 +42,7 @@ cmd() {
   cmd admin group
   for c in create show describe members remove; do cmd admin group "$c"; done
   cmd admin group members add; cmd admin group members remove
+  cmd admin directory-groups
   sec "Every command and the exit codes"
   printf '```text\n'
   "$B" --help

@@ -68,10 +68,11 @@ fn strings(value: &Value) -> BTreeSet<String> {
 /// The members of the connection wherever it is answered (CONTRACT.md,
 /// "The administrators' list: Connecting OIDC names the first": no
 /// `administrators_group` any more).
-const CONNECTION_KEYS: [&str; 6] = [
+const CONNECTION_KEYS: [&str; 7] = [
     "client_id",
     "connected_at",
     "connected_by",
+    "directory",
     "groups_claim",
     "issuer",
     "scopes",

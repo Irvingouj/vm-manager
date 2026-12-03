@@ -30,7 +30,11 @@ use crate::administrators::AddedBy;
 use crate::api::CutDeclared;
 use crate::api::{AdminResourceView, LogFilter, LogQuery};
 use crate::credentials::NotServed;
-use crate::oidc::connection::{GroupsCounts, Stored};
+use crate::oidc::connection::{
+    DirectoryEntries, DirectoryNotes, DirectoryView, GroupsCounts, LastRefusal, Stored,
+    StoredDirectory,
+};
+use crate::oidc::directory::Ask as DirectoryAsk;
 use crate::oplog::{LoggedEntry, Outcome};
 use crate::registry::{AdminApplication, DeclaredAccess};
 use crate::resource_name::ResourceName;
@@ -580,7 +584,7 @@ fn admin_card(
                     @for entry in &application.contributors {
                         @let person = Person::of(
                             &entry.named,
-                            entry.name.as_deref(),
+                            entry.shown_name(),
                             entry.email.as_deref(),
                             records,
                         );
@@ -1036,7 +1040,13 @@ fn entry_html(
                         dt { "Through" }
                         dd data-vm-through-holder {
                             @match through.kind() {
-                                EntryKind::Group => { "the Group " code { (through.name()) } }
+                                EntryKind::Group => {
+                                    "the Group "
+                                    @if let Some(Some(name)) = &through.display_name {
+                                        (name) " "
+                                    }
+                                    code { (through.named.name()) }
+                                }
                                 EntryKind::User => { "their own Grant" }
                                 _ => { "everyone's Grant" }
                             }
@@ -1056,7 +1066,7 @@ pub(crate) struct InstallationShown<'a> {
     pub(crate) sign_in: SignInWay,
     pub(crate) address: Option<&'a str>,
     /// With OIDC: the connection, and how people's Groups were read.
-    pub(crate) connection: Option<ConnectionShown<'a>>,
+    pub(crate) connection: Option<&'a ConnectionShown>,
     pub(crate) administrators: &'a [Entry],
     pub(crate) records: Records,
     pub(crate) notice: Option<AdministratorsNotice>,
@@ -1065,9 +1075,10 @@ pub(crate) struct InstallationShown<'a> {
 
 /// The OIDC connection as the installation's page shows it: the connection,
 /// and how people's Groups were read.
-pub(crate) struct ConnectionShown<'a> {
-    pub(crate) stored: &'a Stored,
+pub(crate) struct ConnectionShown {
+    pub(crate) stored: Stored,
     pub(crate) counts: GroupsCounts,
+    pub(crate) notes: DirectoryNotes,
 }
 
 /// `GET /admin/installation`: what `GET /v1/installation` answers, the
@@ -1079,7 +1090,7 @@ pub(crate) fn installation(
     status: StatusCode,
     shown: &InstallationShown<'_>,
 ) -> Answer {
-    let connection = shown.connection.as_ref().map(|shown| shown.stored);
+    let connection = shown.connection.map(|shown| &shown.stored);
     let main = html! {
         (page_title("Installation"))
         @if let Some(notice) = shown.notice {
@@ -1100,6 +1111,10 @@ pub(crate) fn installation(
                 dt { "Issuer" }
                 dd data-vm-issuer { code { (connection.issuer) } }
             }
+            @if let Some(shown) = shown.connection {
+                dt { "Groups from" }
+                (directory_facts(shown))
+            }
         }
 
         // The administrators' list, then the form that adds to it.
@@ -1116,8 +1131,8 @@ pub(crate) fn installation(
         }
         div.section { (administrator_form(shown.form)) }
 
-        @if let Some(ConnectionShown { counts, .. }) = &shown.connection {
-            (groups_read(*counts))
+        @if let Some(shown) = shown.connection {
+            (groups_read(shown.counts, shown.notes.refused.as_ref()))
         }
         @if let Some(connection) = connection {
             details.more {
@@ -1175,7 +1190,7 @@ pub(super) fn added_by_words(added_by: &str) -> Markup {
 fn administrator_row(entry: &Entry, records: Records) -> Markup {
     let person = Person::of(
         &entry.named,
-        entry.name.as_deref(),
+        entry.shown_name(),
         entry.email.as_deref(),
         records,
     );
@@ -1248,9 +1263,44 @@ fn administrator_form(form: &AdministratorForm) -> Markup {
     }
 }
 
+/// Where people's Groups come from: the token's claim alone, or the
+/// directory that is asked (its kind, and `ask` or the key's address and
+/// id, never the key); and, beside it, that entries name directory Groups.
+fn directory_facts(shown: &ConnectionShown) -> Markup {
+    let view = shown.stored.directory.as_ref().map(StoredDirectory::view);
+    let kind = shown.stored.directory.as_ref().map(|d| d.kind.word());
+    html! {
+        dd data-vm-directory=[kind] {
+            @match &view {
+                None => { "The token's claim " code { (shown.stored.groups_claim) } }
+                Some(DirectoryView::Entra { ask }) => {
+                    "Microsoft Entra ID, asked "
+                    @match ask {
+                        DirectoryAsk::WhenElsewhere => { "when the token says the Groups are elsewhere " }
+                        DirectoryAsk::Always => { "at every sign-in and renewal " }
+                    }
+                    "(" code { (ask.word()) } ")"
+                }
+                Some(DirectoryView::Google { client_email, key_id, subject }) => {
+                    "Google Workspace, with the key " code.id { (key_id.as_str()) } " of " code.id { (client_email) }
+                    @if let Some(subject) = subject {
+                        ", acting as " code.id { (subject) }
+                    }
+                }
+            }
+            @if shown.notes.entries == DirectoryEntries::Some {
+                p.help data-vm-directory-entries {
+                    "Grants and lists name Groups by what the directory gives (the claim's text, or the directory's id). Changing where Groups come from leaves them as they are: an entry that names a Group the new way does not give reaches nobody until it is changed."
+                }
+            }
+        }
+    }
+}
+
 /// How people's Groups were read at their last sign-in or renewal, counted,
-/// and what that means when some were not read.
-fn groups_read(counts: GroupsCounts) -> Markup {
+/// what that means when some were not read, and what the directory answered
+/// last to somebody it refused.
+fn groups_read(counts: GroupsCounts, refused: Option<&LastRefusal>) -> Markup {
     let missed = counts.elsewhere.saturating_add(counts.unreadable);
     html! {
         section.section {
@@ -1260,11 +1310,25 @@ fn groups_read(counts: GroupsCounts) -> Markup {
                 data-vm-count-elsewhere=(counts.elsewhere)
                 data-vm-count-unreadable=(counts.unreadable)
                 data-vm-count-absent=(counts.absent)
+                data-vm-count-asked=(counts.asked)
+                data-vm-count-refused=(counts.refused)
             {
                 dt { "Read" } dd { (counts.read) }
+                dt { "Asked of the directory" } dd { (counts.asked) }
+                dt { "Refused by the directory" } dd { (counts.refused) }
                 dt { "Elsewhere" } dd { (counts.elsewhere) }
                 dt { "Unreadable" } dd { (counts.unreadable) }
                 dt { "Absent" } dd { (counts.absent) }
+            }
+            @if let Some(refused) = refused {
+                p class={"notice " (Mark::Warn.word())} data-vm-directory-refused=(refused.status) {
+                    (Mark::Warn.svg())
+                    span {
+                        "The directory refused to tell the platform people's Groups: it answered " (refused.status)
+                        @if !refused.code.is_empty() { ", " code { (refused.code) } }
+                        ". Check the connection's directory settings and the consent the company's directory gave the platform."
+                    }
+                }
             }
             @if missed > 0 {
                 p.help { "The company's sign-in has Groups for " (missed) " of these people that were not read: a Grant or a sharing given to a Group does not reach them." }
@@ -1693,7 +1757,12 @@ fn grant_row(
     let kind = grant.holder.stored_kind();
     let who = holder_name(&grant.holder);
     let shown = people.shown(&grant.holder);
-    let person = Person::of(&grant.holder, shown.name, shown.email, records);
+    let person = Person::of(
+        &grant.holder,
+        shown.name.or(shown.group_name),
+        shown.email,
+        records,
+    );
     html! {
         li.grant-row data-vm-holder=(kind.word()) data-vm-grant=(who) data-vm-access=(access)
             data-vm-granted-by=[recorded.map(|(by, _)| by)]

@@ -759,6 +759,7 @@ mod record_tests {
             named,
             name: name.map(str::to_owned),
             email: Some("e@x".into()),
+            group_name: None,
             added_by: "u1".into(),
             added_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
         }

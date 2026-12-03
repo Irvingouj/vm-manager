@@ -302,7 +302,14 @@ pub(super) fn entry_words(entry: &EntryView<'_>) -> String {
         };
     }
     if let Some(group) = entry.named.group.as_ref() {
-        return format!("group {}", super::group_words(group, entry.named.source));
+        return format!(
+            "group {}",
+            super::group_words(
+                group,
+                entry.named.source,
+                entry.display_name.as_ref().and_then(Option::as_deref)
+            )
+        );
     }
     if entry.named.pending == Some(true)
         && let Some(address) = text(entry.email.as_ref().and_then(Option::as_ref))

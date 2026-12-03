@@ -34,7 +34,8 @@ macro_rules! ENTRY_COLUMNS {
         concat!(
             "id, time, request, user_id, application, version, resource, operation,
                statement, outcome, reason, error, rows, duration_ms,
-               actor, own_database, transaction_id, host, through_kind, through_name"
+               actor, own_database, transaction_id, host, through_kind, through_name,
+               dg.display_name AS through_display_name"
         )
     };
 }
@@ -421,7 +422,10 @@ impl OperationLog {
                             "SELECT ",
                             ENTRY_COLUMNS!(),
                             " FROM (SELECT * FROM operation_log ORDER BY id DESC LIMIT $1) newest
-                             ORDER BY id"
+                             LEFT JOIN directory_groups dg
+                                    ON newest.through_kind = 'group'
+                                   AND dg.group_id = newest.through_name
+                             ORDER BY newest.id"
                         ),
                         &[&limit],
                     )
@@ -504,8 +508,10 @@ impl OperationLog {
                     FROM (SELECT * FROM operation_log {matching} ORDER BY id DESC LIMIT ${limit_at}) o
                     WINDOW w AS (ORDER BY o.id DESC ROWS UNBOUNDED PRECEDING)
                  ) t
+                 LEFT JOIN directory_groups dg
+                        ON t.through_kind = 'group' AND dg.group_id = t.through_name
                  WHERE rn = 1 OR upto <= ${budget_at}
-                 ORDER BY id DESC"
+                 ORDER BY t.id DESC"
             ),
             matching = matching,
             limit_at = limit_at,
@@ -564,7 +570,10 @@ impl OperationLog {
                         concat!(
                             "SELECT ",
                             ENTRY_COLUMNS!(),
-                            " FROM operation_log WHERE request = $1 ORDER BY id LIMIT $2"
+                            " FROM operation_log o
+                              LEFT JOIN directory_groups dg
+                                     ON o.through_kind = 'group' AND dg.group_id = o.through_name
+                              WHERE o.request = $1 ORDER BY o.id LIMIT $2"
                         ),
                         &[&request, &limit],
                     )
@@ -624,9 +633,12 @@ impl FromRow for LoggedEntry {
             duration_ms: column(row, "duration_ms")?,
             transaction: column(row, "transaction_id")?,
             host: column(row, "host")?,
-            through: NamedView::stored(
-                column(row, "through_kind")?,
-                column::<Option<String>>(row, "through_name")?,
+            through: Through::of(
+                NamedView::stored(
+                    column(row, "through_kind")?,
+                    column::<Option<String>>(row, "through_name")?,
+                ),
+                column(row, "through_display_name")?,
             ),
         })
     }
@@ -756,8 +768,43 @@ pub struct LoggedEntry {
     /// The Grant that decided: `{ "user" }`, `{ "group" }` or `{
     /// "everyone": true }`; `null` for an operation that did not come to the
     /// check of a Grant or that no Grant reached, and for every entry
-    /// written before Grants named a holder.
-    pub through: Option<NamedView<'static>>,
+    /// written before Grants named a holder. A directory Group has
+    /// `display_name` beside it, its name as the platform knows it when the
+    /// entry is read.
+    pub through: Option<Through>,
+}
+
+/// `through` of an entry as the API answers it: who the Grant that decided
+/// names, and beside a directory Group its name (null when the platform was
+/// never told one). What Application code is handed has no name
+/// ([`NamedView`] alone).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Through {
+    #[serde(flatten)]
+    pub named: NamedView<'static>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::who::present"
+    )]
+    pub display_name: Option<Option<std::borrow::Cow<'static, str>>>,
+}
+
+impl Through {
+    /// `named` with `name` beside it when it is a directory Group.
+    fn of(named: Option<NamedView<'static>>, name: Option<String>) -> Option<Self> {
+        let named = named?;
+        let directory =
+            named.group.is_some() && named.source == Some(crate::who::Source::Directory);
+        Some(Self {
+            display_name: directory.then(|| name.map(std::borrow::Cow::Owned)),
+            named,
+        })
+    }
+
+    pub fn kind(&self) -> EntryKind {
+        self.named.kind()
+    }
 }
 
 fn version_of(version: Option<VersionNumber>) -> Result<i32, DbError> {

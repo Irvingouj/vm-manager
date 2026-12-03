@@ -268,6 +268,10 @@ fn get_oidc_counts_the_people_by_the_state_of_their_last_sign_in() {
         let n = cases().iter().filter(|c| c.state == state).count() + usize::from(state == "read");
         want.insert(state.to_owned(), json!(n));
     }
+    // "the counts of `GET /v1/oidc` ... gain `asked` and `refused`" (CONTRACT.md,
+    // "Asking the directory for a person's Groups"): none here.
+    want.insert("asked".to_owned(), json!(0));
+    want.insert("refused".to_owned(), json!(0));
     assert_eq!(*counts, Value::Object(want), "Ada is read too");
 }
 

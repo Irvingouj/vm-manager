@@ -103,6 +103,7 @@ fn signing_in_prints_the_user_their_groups_and_the_installation() {
     assert_eq!(
         keys_of(&who),
         [
+            "directory_groups",
             "domain",
             "groups",
             "groups_read",
@@ -110,7 +111,7 @@ fn signing_in_prints_the_user_their_groups_and_the_installation() {
             "platform_groups",
             "user"
         ],
-        "expected {{ user, groups, groups_read, platform_groups, platform_administrator, domain }} (CONTRACT.md, \"The administrators' list, and Group information that is missing\" and \"Groups of the platform: What a User is told\"), got {who}"
+        "expected {{ user, groups, groups_read, platform_groups, directory_groups, platform_administrator, domain }} (CONTRACT.md, \"The administrators' list, and Group information that is missing\" and \"Groups of the platform: What a User is told\"), got {who}"
     );
     assert_eq!(who["user"], "alice");
     assert_eq!(
