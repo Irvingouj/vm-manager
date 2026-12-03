@@ -288,6 +288,50 @@ await import("./runtime.js");
 await import("./tooling/manifest.js");
 const { bundleProject } = await import("./tooling/bundle.js");
 
+// 4b. Leaving out members (tooling/globals-edits.js), on a small library of
+// its own: a base of `extends` goes only when every member it brings,
+// through its own bases too, is left out. `Shown` extends `Middle`, which
+// extends `Root`; leaving out `middle` alone keeps `Middle` (its base
+// `Root` brings `root`, which is kept), so `middle` cannot be left out and
+// the script refuses; leaving out `middle` and `root` drops `Middle`.
+// Counting a base's direct members only dropped `Middle` in the first case
+// and took `root` with it, without a word.
+{
+  const { omitMembers } = await import("./tooling/globals-edits.js");
+  const library = [
+    "interface Root { root(): void }",
+    "interface Middle extends Root { middle(): void }",
+    "interface Shown extends Middle { own(): void }",
+    "declare var shown: Shown;",
+  ].join("\n");
+  const kept = (omitted) => {
+    const source = ts.createSourceFile("lib.check.d.ts", library, ts.ScriptTarget.ES2022, true);
+    const byName = new Map();
+    source.statements.forEach((statement, order) => {
+      const named = ts.isVariableStatement(statement) ? statement.declarationList.declarations[0]?.name : statement.name;
+      if (named === undefined || !ts.isIdentifier(named)) return;
+      const entry = byName.get(named.text) ?? { types: [], values: [] };
+      (ts.isVariableStatement(statement) ? entry.values : entry.types).push({ statement, source, order });
+      byName.set(named.text, entry);
+    });
+    const file = path.join(os.tmpdir(), `vm-check-omitted-${process.pid}.json`);
+    fs.writeFileSync(file, JSON.stringify(omitted.map((member) => ({ of: "shown", member, reason: "a check" }))));
+    try {
+      omitMembers(byName, file);
+    } catch {
+      return "refused";
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
+    const shown = byName.get("Shown").types[0].statement;
+    return (shown.heritageClauses ?? []).flatMap((clause) => clause.types.map((base) => base.expression.getText(source)));
+  };
+  const one = kept(["middle"]);
+  if (one !== "refused") problems.push(`globals-edits, a base whose own base keeps members: leaving out middle alone is not refused (Shown extends [${one}])`);
+  const both = kept(["middle", "root"]);
+  if (both.length !== 0) problems.push(`globals-edits, a base all of whose members (its base's too) are left out: Shown extends [${both}], not nothing`);
+}
+
 // 5. A bundle, evaluated: the platform's own words are what a deployed
 // Application sees. A throwaway project beside this file (so that it finds
 // the workspace's node_modules) holds an Application that makes the SDK's

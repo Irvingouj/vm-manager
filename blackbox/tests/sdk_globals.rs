@@ -386,9 +386,8 @@ fn members_disagree(
 
 #[test]
 fn the_declarations_hold_nothing_of_a_canvas_webgl_a_service_worker_or_a_window() {
-    // Red now: the declarations taken from lib.webworker bring in WebGL,
-    // OffscreenCanvas, ImageBitmap, VideoFrame and ServiceWorker through
-    // unions such as `Transferable` (CONTRACT.md, "Members": "The
+    // Passes now; pins an explicit list (it was a few prefixes)
+    // (CONTRACT.md, "Members": "The
     // declarations hold no interface of WebGL, of a canvas, of a service
     // worker or of a window"). The names are read with TypeScript's parser:
     // every name declared, and every name used as a type, in
@@ -399,21 +398,92 @@ fn the_declarations_hold_nothing_of_a_canvas_webgl_a_service_worker_or_a_window(
         names.contains("Request") && names.contains("Console"),
         "the names of the declarations were not read: {declarations}"
     );
+    // Held by an explicit list (CONTRACT.md, "Members"): every name
+    // sdk/tooling/globals-narrowed.json leaves out of a union, every name
+    // in sdk/globals-kept-out.json, and these families of lib.webworker by
+    // prefix.
+    let mut refused: BTreeSet<String> = kept_out().into_iter().map(|(name, _)| name).collect();
+    let narrowed_path = repository_root().join("sdk/tooling/globals-narrowed.json");
+    let narrowed: Value = serde_json::from_str(
+        &fs::read_to_string(&narrowed_path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", narrowed_path.display())),
+    )
+    .unwrap_or_else(|e| panic!("{} is not JSON: {e}", narrowed_path.display()));
+    for row in narrowed.as_array().into_iter().flatten() {
+        refused.extend(strings(&row["members"]));
+    }
+    assert!(
+        refused.contains("MessagePort") && refused.contains("RTCDataChannel"),
+        "the harness's own check: the narrowed unions were read: {refused:?}"
+    );
+    // A name left out of a union, or kept out, is forbidden only when it is
+    // not a served global (`sdk/tooling/globals-served.json`'s `served`) nor
+    // a name of the language's library (`ArrayBuffer`).
+    let served_path = repository_root().join("sdk/tooling/globals-served.json");
+    let served_file: Value = serde_json::from_str(
+        &fs::read_to_string(&served_path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", served_path.display())),
+    )
+    .unwrap_or_else(|e| panic!("{} is not JSON: {e}", served_path.display()));
+    let served = strings(&served_file["served"]);
+    assert!(
+        served.contains("ReadableStream"),
+        "the harness's own check: the served globals were read: {served:?}"
+    );
+    let language = names_printed(&["blackbox/fixtures/globals/es2022-names.mjs"]);
+    refused.retain(|n| !served.contains(n) && !language.contains(n));
+    let families = [
+        "WebGL",
+        "WEBGL_",
+        "OES_",
+        "EXT_",
+        "KHR_",
+        "OVR_",
+        "ANGLE_",
+        "Canvas",
+        "OffscreenCanvas",
+        "ImageBitmap",
+        "ImageData",
+        "Path2D",
+        "TextMetrics",
+        "DOMMatrix",
+        "DOMPoint",
+        "DOMRect",
+        "Video",
+        "Audio",
+        "Media",
+        "RTC",
+        "ServiceWorker",
+        "Window",
+        "Worker",
+        "MessagePort",
+        "MessageChannel",
+        "MessageEvent",
+        "BroadcastChannel",
+        "WebSocket",
+        "EventSource",
+        "XMLHttpRequest",
+        "IDB",
+        "Cache",
+        "Notification",
+        "Push",
+        "Storage",
+        "Navigator",
+        "Lock",
+        "Permission",
+        "FontFace",
+        "FileSystem",
+        "WebTransport",
+        "GPU",
+    ];
     let browser: Vec<&String> = names
         .iter()
-        .filter(|n| {
-            [
-                "WebGL",
-                "OffscreenCanvas",
-                "ImageBitmap",
-                "VideoFrame",
-                "ServiceWorker",
-                "Window",
-            ]
-            .iter()
-            .any(|p| n.starts_with(p))
-                || n.contains("Canvas")
-        })
+        // `XMLHttpRequestBodyInit` is the standard's own name for the type of
+        // a request's or a response's body (`BodyInit` is `ReadableStream |
+        // XMLHttpRequestBodyInit` in TypeScript's library), no interface of
+        // `XMLHttpRequest`; the declarations keep the library's names.
+        .filter(|n| n.as_str() != "XMLHttpRequestBodyInit")
+        .filter(|n| refused.contains(*n) || families.iter().any(|p| n.starts_with(p)))
         .collect();
     assert!(
         browser.is_empty(),
@@ -437,5 +507,59 @@ fn the_declarations_do_not_cut_the_languages_types() {
     assert!(
         cut.is_empty(),
         "sdk/globals.d.ts builds a type by cutting another: {cut:?}"
+    );
+}
+
+#[test]
+fn every_transferable_the_declarations_name_is_transferred_by_structured_clone() {
+    // Red now: an ArrayBuffer is transferred; a ReadableStream and a
+    // WritableStream are cloned as no stream and left unlocked; a
+    // TransformStream throws "function could not be cloned". CONTRACT.md,
+    // "Members": what the
+    // declarations name is there and does what the standard says. For each
+    // member of the declared union `Transferable` (read with TypeScript's
+    // parser), the running Application makes one, calls
+    // `structuredClone(x, { transfer: [x] })`, and says whether the clone is
+    // of the same class and what became of the original: an ArrayBuffer is
+    // detached (`byteLength` 0), a stream is locked.
+    let members = names_printed(&[
+        "blackbox/fixtures/globals/union-members.mjs",
+        "Transferable",
+    ]);
+    assert!(
+        members.contains("ArrayBuffer"),
+        "the harness's own check: the union was read: {members:?}"
+    );
+    let vm = Vm::with_stand_in(&[("globals", "globals-walk.js")]);
+    let response = vm
+        .request("globals", "/transfer")
+        .method("POST")
+        .as_user(&alice())
+        .json(&json!({ "names": members }))
+        .send();
+    if response.status != 200 {
+        vm.fail(&format!(
+            "expected 200 from the fixture's transfer, got\n{}",
+            response.describe()
+        ));
+    }
+    let answer = response.json();
+    let mut failed = Vec::new();
+    for name in &members {
+        let got = &answer[name.as_str()];
+        let original = &got["original"];
+        let as_standard = match name.as_str() {
+            "ArrayBuffer" => original["byteLength"] == 0,
+            "ReadableStream" | "WritableStream" => original["locked"] == true,
+            "TransformStream" => original["readable"] == true && original["writable"] == true,
+            _ => false,
+        };
+        if got["sameClass"] != true || !as_standard {
+            failed.push(format!("{name}: {got}"));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "these members of `Transferable` are not transferred as the standard says (or the walk cannot make them): {failed:?}\nall: {answer}"
     );
 }

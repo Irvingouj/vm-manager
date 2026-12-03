@@ -148,11 +148,16 @@ fn tsconfig_types_the_project_against_what_the_platform_serves_not_a_browser() {
             panic!("expected `types` as an array, the SDK's declarations, got {config}")
         })
         .iter()
-        .filter_map(Value::as_str)
+        .map(|t| {
+            t.as_str().unwrap_or_else(|| {
+                panic!("expected every entry of `types` a string, got {t} in {config}")
+            })
+        })
         .collect();
-    assert!(
-        types.len() == 1 && types.iter().all(|t| t.starts_with("@vm/sdk")),
-        "expected the SDK's declarations of the globals to be the only ambient ones, got `types` {types:?}"
+    assert_eq!(
+        types,
+        ["@vm/sdk/globals"],
+        "expected the SDK's declarations of the globals to be the only ambient ones, got {config}"
     );
 }
 
@@ -391,9 +396,37 @@ fn agents_md_says_the_code_runs_in_no_browser_and_what_does_not_type_check_is_no
     // project is type-checked against what the platform serves: The
     // template's instructions": one sentence).
     let text = agents_md();
+    // The two statements, as loosely as still tells them from a mere
+    // mention: "browser" with a negation ("not", "no", "never", "n't")
+    // among the 30 characters before it; and "type-check" (or "type check")
+    // with a saying that something is absent ("not there", "isn't there",
+    // "does not exist", "doesn't exist", "not available", "isn't
+    // available") in the same paragraph.
+    let negated_browser = |lower: &str| {
+        let pieces: Vec<&str> = lower.split("browser").collect();
+        let before_each = pieces.len().saturating_sub(1);
+        pieces.iter().take(before_each).any(|piece| {
+            let mut tail: Vec<char> = piece.chars().rev().take(30).collect();
+            tail.reverse();
+            let before: String = tail.into_iter().collect();
+            [" not ", " no ", "never ", "n't "]
+                .iter()
+                .any(|n| before.contains(n))
+        })
+    };
+    let absent = [
+        "not there",
+        "isn't there",
+        "does not exist",
+        "doesn't exist",
+        "not available",
+        "isn't available",
+    ];
     let said = paragraphs(&text).into_iter().any(|p| {
-        let lower = squashed(&p).to_lowercase();
-        lower.contains("browser") && (lower.contains("type-check") || lower.contains("type check"))
+        let lower = format!(" {}", squashed(&p).to_lowercase());
+        negated_browser(&lower)
+            && (lower.contains("type-check") || lower.contains("type check"))
+            && absent.iter().any(|a| lower.contains(a))
     });
     assert!(
         said,

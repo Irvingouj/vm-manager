@@ -434,6 +434,39 @@ fn the_note_is_given_whatever_brings_a_browsers_library_into_the_type_check() {
 }
 
 #[test]
+fn a_project_with_no_lib_at_all_gets_no_note() {
+    // Not run before this round. CONTRACT.md: a project with `noLib` loads
+    // no library, a browser's neither, so it gets no note. The check may
+    // fail on types; only the notes are asserted.
+    let (_vm, machine) = signed_in();
+    let project = new_project_in_repository(&machine, NAME);
+    let config = OLD_TSCONFIG.replacen(
+        "    \"lib\": [\"ES2022\", \"DOM\", \"DOM.Iterable\"],\n",
+        "    \"lib\": [\"ES2022\", \"DOM\", \"DOM.Iterable\"],\n    \"noLib\": true,\n",
+        1,
+    );
+    assert!(
+        config.contains("\"noLib\": true"),
+        "the harness's own check"
+    );
+    project.write("tsconfig.json", &config);
+    project.write("src/served.ts", SERVED_TS);
+    let run = check(&machine, &project.dir);
+    let notes: Vec<serde_json::Value> = run.json()["notes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|n| n["reason"] == "browser-types")
+        .collect();
+    assert!(
+        notes.is_empty(),
+        "expected no note `browser-types` with `noLib`\n{}",
+        run.describe()
+    );
+}
+
+#[test]
 fn a_project_checked_as_a_browser_with_a_type_error_gets_the_problem_and_the_note_once() {
     // Red now: the note has no `declarations` (CONTRACT.md: "It is given
     // whether the code type-checks or not, once").

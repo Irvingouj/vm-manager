@@ -148,12 +148,59 @@ const lookMembers = async (rows) => {
   return { members: out, made };
 };
 
+// POST /transfer   body: { names: [the members of `Transferable`] }
+//   JSON { <name>: { sameClass, original } | "cannot make" |
+//   "threw: ..." }: for each name the walk can make one of, one is made and
+//   `structuredClone(x, { transfer: [x] })` is called; `sameClass` says
+//   whether the clone is an instance of the same class; `original` says
+//   what became of the one transferred: for an ArrayBuffer its
+//   `byteLength`, for a ReadableStream or WritableStream its `locked`, for
+//   a TransformStream `locked` of its readable and its writable.
+const TRANSFERABLE = {
+  ArrayBuffer: () => new ArrayBuffer(8),
+  ReadableStream: () => new ReadableStream(),
+  WritableStream: () => new WritableStream(),
+  TransformStream: () => new TransformStream(),
+};
+const afterTransfer = (name, x) => {
+  if (name === "ArrayBuffer") return { byteLength: x.byteLength };
+  if (name === "TransformStream") return { readable: x.readable.locked, writable: x.writable.locked };
+  return { locked: x.locked };
+};
+const transfer = (names) => {
+  const out = {};
+  for (const name of names) {
+    const make = TRANSFERABLE[name];
+    if (!make) {
+      out[name] = "cannot make";
+      continue;
+    }
+    try {
+      const x = make();
+      const clone = structuredClone(x, { transfer: [x] });
+      out[name] = {
+        sameClass: clone instanceof globalThis[name],
+        original: afterTransfer(name, x),
+      };
+    } catch (e) {
+      out[name] = "threw: " + String((e && e.message) || e);
+    }
+  }
+  return out;
+};
+
 const atLoadOwn = Object.getOwnPropertyNames(globalThis);
 const atLoadTypes = everyName(globalThis);
 
 globalThis.default = {
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname === "/transfer" && request.method === "POST") {
+      const asked = await request.json();
+      return new Response(JSON.stringify(transfer(asked.names ?? [])), {
+        headers: { "content-type": "application/json" },
+      });
+    }
     if (url.pathname !== "/report" || request.method !== "POST") return new Response("globals-walk");
     const asked = await request.json();
     const names = asked.names ?? [];

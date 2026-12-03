@@ -131,6 +131,27 @@ function ownMembers(byName: ByName, name: string): Set<string> {
   return names;
 }
 
+/**
+ * The members the interface `name` brings, its own and, through its own
+ * `extends`, every base's, over the library's interfaces (each once: a base
+ * met twice, or a cycle, is not read again).
+ */
+function allMembers(byName: ByName, name: string, seen: Set<string> = new Set()): Set<string> {
+  const names = ownMembers(byName, name);
+  if (seen.has(name)) return names;
+  seen.add(name);
+  for (const held of interfaces(byName, name)) {
+    if (!ts.isInterfaceDeclaration(held.statement)) continue;
+    for (const clause of held.statement.heritageClauses ?? []) {
+      for (const base of clause.types) {
+        if (!ts.isIdentifier(base.expression)) continue;
+        for (const m of allMembers(byName, base.expression.text, seen)) names.add(m);
+      }
+    }
+  }
+  return names;
+}
+
 /** Leaves out the members of `globals-members-omitted.json` (the file `file`). */
 export function omitMembers(byName: ByName, file: string): void {
   const byOf = new Map<string, Set<string>>();
@@ -160,10 +181,12 @@ export function omitMembers(byName: ByName, file: string): void {
       });
       // A base all of whose members are left out goes from `extends`; one
       // that keeps others stays whole, and what it brings cannot be left out.
+      // Its members are counted through its own bases too: a base that
+      // extends another whose members are kept is not dropped with them.
       const clauses = (node.heritageClauses ?? []).map((clause) => {
         const types = clause.types.filter((base) => {
           if (!ts.isIdentifier(base.expression)) return true;
-          const inherited = ownMembers(byName, base.expression.text);
+          const inherited = allMembers(byName, base.expression.text);
           if (inherited.size === 0 || ![...inherited].every((m) => members.has(m))) return true;
           for (const m of inherited) matched.add(m);
           return false;
