@@ -169,7 +169,7 @@ const NAME_PARAMETERS: &[(&str, usize)] = &[];
 
 /// Functions with ONE text parameter named `application`, `resource`,
 /// `group`, `access`, `kind` or `level`, in non-test code, that remain (10
-/// files, 19). Every parameter that names the Application of a request in
+/// files, 18). Every parameter that names the Application of a request in
 /// flight is an `ApplicationName` since the closing pass of 2026-11-30
 /// (`InFlight.application` and `Serving.application` are one, shared by an
 /// `Arc`): the shares, the outbound limits, Storage's directory, bodies and
@@ -179,10 +179,9 @@ const NAME_PARAMETERS: &[(&str, usize)] = &[];
 /// - `check.rs` 1: `kind_not_allowed(kind)` is the SQL parser's statement
 ///   kind (`SelectInto`, `InsertStmt`, ...), not a Resource's kind: a
 ///   coincidence of the parameter's name;
-/// - `dashboard/admin_pages.rs` 2: `notice_html(.., group)` shows the Group as
-///   the redirect's query carried it, which may not be a `Group` (the page
-///   says what it was asked); `no_effect(group)` says whether a listed Group
-///   (the wire view's text) breaks the rule of a `Group`, which is its job;
+/// - `dashboard/admin_pages.rs` 1: `no_effect(group)` says whether a listed
+///   Group (the wire view's text) breaks the rule of a `Group`, which is its
+///   job (`notice_html` takes the holder as a `who::Named` since #111);
 /// - `dashboard/pages.rs` 2: `refused` and `no_application` show the
 ///   Application name of the address as the request spelled it, before the
 ///   rule is applied: `switch` and `sharing` refuse on a timed-out or oversize
@@ -210,7 +209,7 @@ const NAME_PARAMETERS: &[(&str, usize)] = &[];
 /// None can be transposed with a second name (that is `NAME_PARAMETERS`).
 const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
     ("crates/vibe/src/check.rs", 1),
-    ("crates/vibe/src/dashboard/admin_pages.rs", 2),
+    ("crates/vibe/src/dashboard/admin_pages.rs", 1),
     ("crates/vibe/src/dashboard/pages.rs", 2),
     ("crates/vibe/src/gateway/args.rs", 1),
     ("crates/vibe/src/gateway/mod.rs", 1),
@@ -247,10 +246,10 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
 ///   `resources/read_back.rs` for every Grant; `registry::Named::OddUser` and
 ///   `OddGroup` for a list's entries): `who.rs` 2 (`NamedView.user`,
 ///   `NamedView.group`, the one writer of every list's entry, moved there
-///   from `api/wire.rs` with ticket #110), `api/wire.rs` 3
-///   (`AdminGrant.group`, `GrantView.group`, `GroupGrantView.resource`), `api/applications.rs` 2 (`KeptView.user`
-///   and `.group`, the same entries in the program's log). A typed view would
-///   make the tool refuse an answer that lists such a row;
+///   from `api/wire.rs` with ticket #110; since #111 also the holder of a
+///   Grant and of the program's log's entries), `api/wire.rs` 1
+///   (`GroupGrantView.resource`). A typed view would make the tool refuse an
+///   answer that lists such a row;
 /// - request bodies the route refuses with its own reason after the body's
 ///   other refusals (`api/forms.rs` 1: `GrantIn.group`; `who.rs` 2:
 ///   `EntryIn.user`, `EntryIn.group`, moved from `api/forms.rs` with ticket
@@ -307,13 +306,12 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
 /// `groups`, which this table does not scan for.
 const NAMED_FIELDS_AS_TEXT: &[(&str, usize)] = &[
     ("crates/authz/src/lib.rs", 1),
-    ("crates/vibe/src/api/applications.rs", 2),
     ("crates/vibe/src/api/forms.rs", 1),
     ("crates/vibe/src/api/queries.rs", 6),
-    ("crates/vibe/src/api/wire.rs", 3),
+    ("crates/vibe/src/api/wire.rs", 1),
     ("crates/vibe/src/app_logs.rs", 1),
-    ("crates/vibe/src/dashboard/admin.rs", 5),
-    ("crates/vibe/src/dashboard/admin_pages.rs", 4),
+    ("crates/vibe/src/dashboard/admin.rs", 2),
+    ("crates/vibe/src/dashboard/admin_pages.rs", 3),
     ("crates/vibe/src/gateway/args.rs", 1),
     ("crates/vibe/src/gateway/transaction.rs", 2),
     ("crates/vibe/src/gateway/wire.rs", 1),

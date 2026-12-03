@@ -399,8 +399,6 @@ pub enum Changed {
     },
     NoSuchApplication,
     NotAContributor,
-    /// Nobody who signed in here has this email.
-    UnknownEmail(String),
     /// More than one person has it.
     AmbiguousEmail(String),
     /// The same person in `add` and in `remove`, once the emails are

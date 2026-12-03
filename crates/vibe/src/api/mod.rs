@@ -77,7 +77,7 @@ pub(crate) use error::{ApiError, Unidentified};
 use extract::{Administrators, Anyone, ApiRoute, Finished, SetupOrAdministrators, Then, Users};
 pub(crate) use extract::{Caller, Callers, RequestId};
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
-pub(crate) use queries::{Given, LogFilter, LogParams, LogProblem, LogQuery};
+pub(crate) use queries::{Given, HolderQuery, LogFilter, LogParams, LogProblem, LogQuery};
 pub(crate) use wire::{AdminResourceView, AdminResourcesView};
 
 /// How the installation signs people in, as the API needs it.
@@ -96,6 +96,9 @@ pub struct Signing {
     pub database: Arc<PlatformDatabase>,
     /// How a browser reaches the installation.
     pub public: Public,
+    /// The path of the Dashboard's page that asks before everyone is given
+    /// `write` on a Resource (`dashboard::path::everyone_write`).
+    pub everyone_write_page: fn(&str) -> String,
 }
 
 /// How the request's User was signed in.
@@ -501,6 +504,7 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
             .administrators()
             .get(Administrators, resources::grants_list::<H>)
             .post(Administrators, resources::grants_give::<H>)
+            .delete(Administrators, resources::grants_revoke_holder::<H>)
             .refusing(Then::ResourceGrants)
             .finish(),
     );

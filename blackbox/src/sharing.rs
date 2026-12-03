@@ -66,10 +66,18 @@ pub fn entry_key(entry: &Value) -> Option<String> {
     let user = entry.get("user").and_then(Value::as_str);
     let group = entry.get("group").and_then(Value::as_str);
     let everyone = entry.get("everyone").and_then(Value::as_bool) == Some(true);
+    // A pending entry (CONTRACT.md, "A Grant is given to a person, a Group
+    // or everyone: Naming a person by their address, in every list"):
+    // `{ "email", "pending": true }`, read as `email:<address>`.
+    let pending = entry.get("pending").and_then(Value::as_bool) == Some(true);
     match (user, group, everyone) {
         (Some(id), None, false) => Some(format!("user:{id}")),
         (None, Some(name), false) => Some(format!("group:{name}")),
         (None, None, true) => Some("everyone".to_owned()),
+        (None, None, false) if pending => entry
+            .get("email")
+            .and_then(Value::as_str)
+            .map(|address| format!("email:{address}")),
         _ => None,
     }
 }
@@ -151,6 +159,8 @@ pub fn assert_entry_members(entry: &Value, context: &str) {
         &["added_at", "added_by", "email", "name", "user"]
     } else if key.starts_with("group:") {
         &["added_at", "added_by", "group"]
+    } else if key.starts_with("email:") {
+        &["added_at", "added_by", "email", "pending"]
     } else {
         &["added_at", "added_by", "everyone"]
     };

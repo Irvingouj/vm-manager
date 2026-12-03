@@ -387,9 +387,14 @@ fn the_form_sets_a_grant_with_a_visible_label_for_each_field_and_three_levels_fo
     let form = grant_form(&page);
     assert_eq!(form.method.as_deref(), Some("post"));
     assert_eq!(form.action.as_deref(), Some(grants_target(NAME).as_str()));
-    assert!(
-        form.has_text_input("group"),
-        "a text input `group`: {form:?}"
+    // CONTRACT.md, "A Grant is given to a person, a Group or everyone: The
+    // Dashboard": the form has `kind`, `who` and `access`; `group` is no
+    // longer its field.
+    assert!(form.has_text_input("who"), "a text input `who`: {form:?}");
+    assert_eq!(
+        form.choices("kind"),
+        ["group", "email", "user", "everyone"],
+        "a `select` `kind`: {form:?}"
     );
     assert_eq!(
         form.choices("access"),
@@ -412,20 +417,26 @@ fn the_form_sets_a_grant_with_a_visible_label_for_each_field_and_three_levels_fo
         .map(blackbox::page::Element::text)
         .collect();
     assert!(
-        labels.iter().any(|l| l.trim() == "Group") && labels.iter().any(|l| l.trim() == "Access"),
-        "a visible label \"Group\" and one \"Access\", got {labels:?}"
+        labels.iter().any(|l| l.trim() == "Give access to")
+            && labels.iter().any(|l| l.trim() == "Group, address or id")
+            && labels.iter().any(|l| l.trim() == "Access"),
+        "visible labels \"Give access to\", \"Group, address or id\" and \"Access\", got {labels:?}"
     );
     let input = form_element
         .named("input")
         .into_iter()
-        .find(|i| i.attr("name") == Some("group"))
+        .find(|i| i.attr("name") == Some("who"))
         .unwrap();
     assert!(
         !input.has("maxlength"),
         "`maxlength` is not set: the bound is in bytes and the server says it"
     );
     let options: Vec<String> = form_element
-        .named("option")
+        .named("select")
+        .into_iter()
+        .filter(|select| select.attr("name") == Some("access"))
+        .flat_map(|select| select.named("option"))
+        .collect::<Vec<_>>()
         .iter()
         .map(blackbox::page::Element::text)
         .collect();

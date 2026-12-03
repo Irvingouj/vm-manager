@@ -43,6 +43,31 @@ pub fn post_as_tool(at: &Installation, credential: &str, target: &str, body: &Va
         .send()
 }
 
+/// Creates the Application `name` as the holder of `credential` and sends
+/// `fixtures/honest.js` as its first Version, shared with nobody; fails
+/// unless each is `201`.
+pub fn application_of_tool(at: &Installation, credential: &str, name: &str) {
+    let made = post_as_tool(
+        at,
+        credential,
+        "/v1/applications",
+        &serde_json::json!({ "name": name }),
+    );
+    assert_eq!(made.status, 201, "creating {name:?}\n{}", made.describe());
+    let sent = post_as_tool(
+        at,
+        credential,
+        &format!("/v1/applications/{name}/versions"),
+        &crate::api::version_body(&crate::vm::fixture_bundle(crate::sharing::TRACED)),
+    );
+    assert_eq!(
+        sent.status,
+        201,
+        "sending {name:?}'s Version\n{}",
+        sent.describe()
+    );
+}
+
 /// `GET /v1/me` of `at` with this tool credential, which must be `200`.
 pub fn me_as_tool(at: &Installation, credential: &str) -> Value {
     let answer = bearer(&at.vm, "/v1/me", credential).send();

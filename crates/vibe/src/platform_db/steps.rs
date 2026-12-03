@@ -666,6 +666,49 @@ pub const STEPS: &[Step] = &[
             CHECK (email_verified IN ('checked', 'not-checked', 'unsaid'));
     ",
     },
+    Step {
+        number: 21,
+        name: "a Grant held by a person, a Group, everyone or a pending address; through",
+        sql: "
+        -- Who holds a Grant (crate::resources; blackbox/CONTRACT.md, \"A
+        -- Grant is given to a person, a Group or everyone\"; ADR 0025): a
+        -- person by id (`user`), a Group (`group`), everyone signed in
+        -- (`everyone`, with an empty `name`), or an address nobody has
+        -- signed in with yet (`email`, pending; bound to the person at the
+        -- sign-in that brings it, crate::who). The Grants written before
+        -- this step are Groups'. One holder holds one Grant on a Resource,
+        -- an address whatever its letter case.
+        ALTER TABLE grants RENAME COLUMN group_name TO name;
+        ALTER TABLE grants ADD COLUMN kind text NOT NULL DEFAULT 'group'
+            CHECK (kind IN ('user', 'group', 'everyone', 'email'));
+        ALTER TABLE grants ALTER COLUMN kind DROP DEFAULT;
+        ALTER TABLE grants ADD CHECK ((kind = 'everyone') = (name = ''));
+        ALTER TABLE grants DROP CONSTRAINT grants_pkey;
+        ALTER TABLE grants ADD PRIMARY KEY (resource_id, kind, name);
+        CREATE UNIQUE INDEX grants_pending ON grants (resource_id, lower(name))
+            WHERE kind = 'email';
+        -- A sign-in asks whether its address is pending anywhere: one probe
+        -- of each list's index of pending addresses.
+        CREATE INDEX grants_pending_address ON grants (lower(name)) WHERE kind = 'email';
+        -- An Application's Contributors and whom it is shared with keep a
+        -- pending address too, as the administrators' list does.
+        ALTER TABLE application_entries DROP CONSTRAINT application_entries_kind_check;
+        ALTER TABLE application_entries ADD CONSTRAINT application_entries_kind_check
+            CHECK (kind IN ('user', 'group', 'everyone', 'email'));
+        CREATE UNIQUE INDEX application_entries_pending
+            ON application_entries (application_id, list, lower(name)) WHERE kind = 'email';
+        CREATE INDEX application_entries_pending_address
+            ON application_entries (lower(name)) WHERE kind = 'email';
+        -- The Grant that decided an operation (blackbox/CONTRACT.md, \"Who
+        -- is allowed\"): its holder's kind and name (empty for everyone);
+        -- both null for an operation that did not come to the check of a
+        -- Grant, or that no Grant reached, and for every entry written
+        -- before this step.
+        ALTER TABLE operation_log ADD COLUMN through_kind text
+            CHECK (through_kind IN ('user', 'group', 'everyone'));
+        ALTER TABLE operation_log ADD COLUMN through_name text;
+    ",
+    },
 ];
 
 /// The advisory lock every step's transaction takes first: "vm steps".

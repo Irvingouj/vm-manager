@@ -52,9 +52,10 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use blackbox::admin_pages::{
-    APPLICATIONS as ADMIN_APPLICATIONS, Aged, INSTALLATION, OLD_GROUP, OLD_RESOURCE, OPERATION_LOG,
-    PreparedSite, RESOURCES, SITE_DISABLED, SITE_RESOURCE, changed_target, disable_target,
-    grant_form, prepare_site, resource_target, revoke_page_target, start_aged,
+    APPLICATIONS as ADMIN_APPLICATIONS, Aged, FOUR_KINDS_RESOURCE, INSTALLATION, OLD_GROUP,
+    OLD_RESOURCE, OPERATION_LOG, PreparedSite, RESOURCES, SITE_DISABLED, SITE_RESOURCE,
+    changed_target, disable_target, everyone_write_target, four_kinds_of_grant, grant_form,
+    prepare_site, resource_target, revoke_page_target, start_aged,
 };
 use blackbox::browser::url;
 use blackbox::dashboard::{Page, oidc_post};
@@ -87,11 +88,19 @@ const APPLICATIONS: [&str; 2] = ["board", "notes"];
 /// The Application of the local run.
 const LOCAL_APPLICATION: &str = "lookboard";
 
-/// An address the platform does not know: sharing with it is refused.
+/// An address nobody signed in with: sharing with it keeps it pending
+/// (CONTRACT.md, "A Grant is given to a person, a Group or everyone:
+/// Naming a person by their address, in every list").
 const NOBODY: &str = "nobody-the-platform-knows@example.test";
+
+/// A value no address could be: sharing with it is refused `malformed`
+/// (CONTRACT.md, "Contributors and sharing: The Dashboard's forms": "a
+/// `value` the API would not take").
+const NOT_AN_ADDRESS: &str = "not-an-address";
 
 const LIST: &str = "the Dashboard's list with Applications in it";
 const DETAILS: &str = "one Application's page as a Contributor sees it";
+const PENDING: &str = "one Application's page with an address shared with pending";
 const REFUSAL: &str = "a page of refusal";
 const SIGN_OUT: &str = "the sign-out page";
 const TOOL_SIGN_IN: &str = "the tool's sign-in page";
@@ -108,12 +117,19 @@ const RESOURCE_PAGE: &str = "a Resource's page with Grants, one not recorded, an
 const RESOURCE_ERROR: &str = "a Resource's page with a field error";
 const RESOURCE_NOTICE: &str = "a Resource's page with a notice";
 const REVOKE_CONFIRM: &str = "the page that confirms a revoke";
+const FOUR_KINDS: &str =
+    "a Resource's page with the four kinds of Grant, everyone's at write and a pending address";
+const ASK_NAME: &str = "the page that asks for the Resource's name before write to everyone";
+const ASK_NAME_ERROR: &str = "the page that asks for the Resource's name, with its field error";
+/// A wrong name typed on the page that asks for it.
+const WRONG_NAME: &str = "not-the-name";
 const NOT_ADMIN: &str = "the refusal page of someone who is not a Platform administrator";
 
 /// The pages, in the order each browser visits them.
-const PAGES: [&str; 18] = [
+const PAGES: [&str; 22] = [
     LIST,
     DETAILS,
+    PENDING,
     REFUSAL,
     ADMIN_LIST,
     ADMIN_DETAILS,
@@ -126,6 +142,9 @@ const PAGES: [&str; 18] = [
     RESOURCE_ERROR,
     RESOURCE_NOTICE,
     REVOKE_CONFIRM,
+    FOUR_KINDS,
+    ASK_NAME,
+    ASK_NAME_ERROR,
     SIGN_OUT,
     TOOL_SIGN_IN,
     TEST_USER,
@@ -221,6 +240,14 @@ fn run_walk() -> Walk {
             "expected Grace on the Dashboard"
         );
         let prepared: PreparedSite = prepare_site(&site, ADA, GRACE);
+        four_kinds_of_grant(
+            &site,
+            &prepared.credential,
+            &prepared.db,
+            "sre",
+            GRACE,
+            "pending-person@example.test",
+        );
         (site, prepared, aged)
     }) {
         Ok(site) => site,
@@ -295,6 +322,14 @@ fn walk_in(scheme: Scheme, site: &Site, dev: &Dev<'_>, looks: &mut Vec<Look>) {
     looks.push(look(&mut browser, scheme, DETAILS));
 
     share_by_form(&mut browser, "email", NOBODY);
+    expect_on_page(
+        &mut browser,
+        "[data-vm-shared=\"email\"][data-vm-pending]",
+        PENDING,
+    );
+    looks.push(look(&mut browser, scheme, PENDING));
+
+    share_by_form(&mut browser, "email", NOT_AN_ADDRESS);
     expect_on_page(&mut browser, "[data-vm-error]", REFUSAL);
     looks.push(look(&mut browser, scheme, REFUSAL));
 
@@ -407,7 +442,7 @@ fn walk_admin_pages(browser: &mut Firefox, scheme: Scheme, site: &Site, looks: &
 
     // A field error: a Group of 257 bytes typed (the script sets the field's
     // value at once), the form sent by its button.
-    let group_field = "form[data-vm-form=\"grant\"] input[name=\"group\"]";
+    let group_field = "form[data-vm-form=\"grant\"] input[name=\"who\"]";
     let set = browser.script(
         "const f = document.querySelector(arguments[0]); f.value = arguments[1]; return f.value.length;",
         &[json!(group_field), json!("g".repeat(257))],
@@ -419,7 +454,7 @@ fn walk_admin_pages(browser: &mut Firefox, scheme: Scheme, site: &Site, looks: &
     );
     let button = submit_button_of(browser, "form[data-vm-form=\"grant\"]");
     click_to_another_page(browser, &button);
-    expect_on_page(browser, "[data-vm-field-error=\"group\"]", RESOURCE_ERROR);
+    expect_on_page(browser, "[data-vm-field-error=\"who\"]", RESOURCE_ERROR);
     looks.push(look(browser, scheme, RESOURCE_ERROR));
 
     browser.navigate(&site.dashboard(&changed_target(OLD_RESOURCE, "granted", OLD_GROUP)));
@@ -429,6 +464,32 @@ fn walk_admin_pages(browser: &mut Firefox, scheme: Scheme, site: &Site, looks: &
     browser.navigate(&site.dashboard(&revoke_page_target(OLD_RESOURCE, OLD_GROUP)));
     expect_on_page(browser, "form[data-vm-form=\"revoke\"]", REVOKE_CONFIRM);
     looks.push(look(browser, scheme, REVOKE_CONFIRM));
+
+    // CONTRACT.md, "A Grant is given to a person, a Group or everyone: The
+    // Dashboard": the Resource's page with the four kinds of Grant and the
+    // page that asks for the name, with and without its field error.
+    browser.navigate(&site.dashboard(&resource_target(FOUR_KINDS_RESOURCE)));
+    for css in [
+        "[data-vm-holder=\"everyone\"][data-vm-grant]",
+        "[data-vm-holder=\"group\"][data-vm-grant]",
+        "[data-vm-holder=\"user\"][data-vm-grant]",
+        "[data-vm-holder=\"email\"][data-vm-grant]",
+        "[data-vm-pending]",
+    ] {
+        expect_on_page(browser, css, FOUR_KINDS);
+    }
+    looks.push(look(browser, scheme, FOUR_KINDS));
+
+    browser.navigate(&site.dashboard(&everyone_write_target(FOUR_KINDS_RESOURCE)));
+    expect_on_page(browser, "form[data-vm-form=\"everyone-write\"]", ASK_NAME);
+    looks.push(look(browser, scheme, ASK_NAME));
+
+    let field = browser.the("form[data-vm-form=\"everyone-write\"] input[name=\"confirm\"]");
+    browser.type_into(&field, WRONG_NAME);
+    let button = submit_button_of(browser, "form[data-vm-form=\"everyone-write\"]");
+    click_to_another_page(browser, &button);
+    expect_on_page(browser, "[data-vm-field-error=\"confirm\"]", ASK_NAME_ERROR);
+    looks.push(look(browser, scheme, ASK_NAME_ERROR));
 }
 
 /// The tool's sign-in page without a port (it asks for the check code), as
@@ -525,10 +586,24 @@ fn policies(site: &Site, dev: &Dev<'_>) -> Vec<(&'static str, Option<String>)> {
         "expected the Application shared with Grace\n{}",
         shared.describe()
     );
-    let details = Page::read(browser.open(&details_url).response, details_url, DETAILS);
+    let details = Page::read(
+        browser.open(&details_url).response,
+        details_url.clone(),
+        DETAILS,
+    );
     found.push((DETAILS, policy_of(&details.response)));
 
     let (action, body) = details.share_submission("email", NOBODY);
+    let pending = oidc_post(&mut browser, &details, &action, &body);
+    assert!(
+        pending.status == 303,
+        "expected the address kept pending\n{}",
+        pending.describe()
+    );
+    let details = Page::read(browser.open(&details_url).response, details_url, PENDING);
+    found.push((PENDING, policy_of(&details.response)));
+
+    let (action, body) = details.share_submission("email", NOT_AN_ADDRESS);
     let refused = oidc_post(&mut browser, &details, &action, &body);
     assert!(
         refused.text().contains("data-vm-error"),
@@ -551,6 +626,8 @@ fn policies(site: &Site, dev: &Dev<'_>) -> Vec<(&'static str, Option<String>)> {
             changed_target(OLD_RESOURCE, "granted", OLD_GROUP),
         ),
         (REVOKE_CONFIRM, revoke_page_target(OLD_RESOURCE, OLD_GROUP)),
+        (FOUR_KINDS, resource_target(FOUR_KINDS_RESOURCE)),
+        (ASK_NAME, everyone_write_target(FOUR_KINDS_RESOURCE)),
     ] {
         let answer = browser.open(&url(&site.dashboard(&target))).response;
         found.push((page, policy_of(&answer)));
@@ -567,7 +644,11 @@ fn policies(site: &Site, dev: &Dev<'_>) -> Vec<(&'static str, Option<String>)> {
         &mut browser,
         &resource,
         &action,
-        &form.body(&[("group", &"g".repeat(257)), ("access", "read")]),
+        &form.body(&[
+            ("kind", "group"),
+            ("who", &"g".repeat(257)),
+            ("access", "read"),
+        ]),
     );
     assert_eq!(
         not_taken.status,
@@ -576,6 +657,26 @@ fn policies(site: &Site, dev: &Dev<'_>) -> Vec<(&'static str, Option<String>)> {
         not_taken.describe()
     );
     found.push((RESOURCE_ERROR, policy_of(&not_taken)));
+    let ask_url = url(&site.dashboard(&everyone_write_target(FOUR_KINDS_RESOURCE)));
+    let ask = Page::read(browser.open(&ask_url).response, ask_url, ASK_NAME);
+    let forms = ask.forms_of("everyone-write");
+    let form = forms
+        .first()
+        .unwrap_or_else(|| panic!("expected {ASK_NAME}\n{}", ask.describe()));
+    let action = ask.action_of(form);
+    let wrong = oidc_post(
+        &mut browser,
+        &ask,
+        &action,
+        &form.body(&[("confirm", WRONG_NAME)]),
+    );
+    assert_eq!(
+        wrong.status,
+        400,
+        "expected a field error\n{}",
+        wrong.describe()
+    );
+    found.push((ASK_NAME_ERROR, policy_of(&wrong)));
     let mut grace_browser = site.at.browser_as(GRACE);
     let steps = grace_browser.navigate(&url(&site.dashboard(ADMIN_APPLICATIONS)));
     found.push((NOT_ADMIN, policy_of(&steps.last().unwrap().response)));

@@ -129,6 +129,10 @@
 //! - [`administrators`] is what the tests of the administrators' list
 //!   share: an entry as a test names it and as the platform answers it,
 //!   `GET` and `POST /v1/administrators`, and `vibe setup administrator`;
+//! - [`holders`] is what the tests of a Grant to a person, a Group, everyone
+//!   or a pending address share: the holder as a body, a query and a key;
+//! - [`terminal`] runs the tool with its standard input and error on a
+//!   terminal of the harness's own, a line typed ahead;
 //! - [`release`] is what the tests of the first release share: the
 //!   package's version, the scripts of `scripts/` run by their interface
 //!   with a time limit, a throwaway clone of the repository for a tag or a
@@ -207,6 +211,7 @@ pub mod history_reading;
 pub mod history_rewrite;
 pub mod history_shipping;
 pub mod history_structure;
+pub mod holders;
 pub mod host_call;
 pub mod http;
 pub mod install;
@@ -246,6 +251,7 @@ pub mod sql;
 pub mod storage;
 pub mod storage_tool;
 pub mod structure;
+pub mod terminal;
 pub mod tls;
 pub mod tool;
 pub mod tool_sign_ins;

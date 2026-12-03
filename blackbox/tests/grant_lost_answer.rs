@@ -222,7 +222,7 @@ fn a_revoke_held_and_landing(label: &str, grants: &[(&str, &str)]) {
     assert_refusal(
         &after,
         "no-grant",
-        &json!({ "resource": RESOURCE, "user": after["refused"]["refusal"]["user"], "needed": "read", "held": null, "contact": CONTACT }),
+        &json!({ "resource": RESOURCE, "user": after["refused"]["refusal"]["user"], "needed": "read", "held": null, "through": null, "contact": CONTACT }),
         "a read once the revoke landed",
     );
     let groups = groups_listed(vm);

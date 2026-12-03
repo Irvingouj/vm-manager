@@ -271,10 +271,19 @@ pub(crate) mod shape {
         pub(crate) after: Option<A>,
     }
 
-    /// `GET /v1/admin/grants`: `?group`.
+    /// Who holds a Grant, as a query names them: exactly one of `?group`,
+    /// `?user`, `?email` and `?everyone=true`. `GET /v1/admin/grants` and
+    /// `DELETE /v1/resources/<name>/grants`.
     #[derive(Debug, Deserialize, Serialize)]
-    pub(crate) struct GroupQuery<G> {
-        pub(crate) group: G,
+    pub(crate) struct HolderQuery<T> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) group: Option<T>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) user: Option<T>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) email: Option<T>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) everyone: Option<T>,
     }
 
     /// Two queries written as one, for what the server reads as two types
@@ -298,7 +307,7 @@ mod tests {
     use axum::routing::get;
     use tower::ServiceExt;
 
-    use super::shape::{GroupQuery, Joined, LimitQuery, LogsQuery, PageQuery};
+    use super::shape::{HolderQuery, Joined, LimitQuery, LogsQuery, PageQuery};
     use super::{ApiPath, ApiPattern, ApiTarget};
     use crate::route_table;
 
@@ -516,7 +525,12 @@ mod tests {
                 .map(ApiTarget::as_str),
             Some("/v1/applications/shop/versions?limit=3")
         );
-        let group = GroupQuery { group: "a b/c" };
+        let group = HolderQuery {
+            group: Some("a b/c"),
+            user: None,
+            email: None,
+            everyone: None,
+        };
         assert_eq!(
             ApiPath::AdminGrants
                 .with_query(&group)
@@ -526,7 +540,12 @@ mod tests {
             Some("/v1/admin/grants?group=a+b%2Fc")
         );
         let joined = Joined {
-            first: GroupQuery { group: "g" },
+            first: HolderQuery {
+                group: Some("g"),
+                user: None,
+                email: None,
+                everyone: None,
+            },
             second: LimitQuery { limit: Some(2u8) },
         };
         assert_eq!(

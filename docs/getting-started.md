@@ -212,7 +212,7 @@ The Application now answers at `https://hello.vibe.example.com/`. Open it in you
 
 ## 9. Share it
 
-Let others open it. Share it with a person by their email address (they must have signed in to the installation once), with a Group, or with everyone who can sign in:
+Let others open it. Share it with a person by their email address (someone who has not signed in to the installation yet can open it from their first sign-in with that address), with a Group, or with everyone who can sign in:
 
 ```sh
 vibe share hello --email colleague@example.com

@@ -128,8 +128,6 @@ pub(super) fn disabled_of(since: Option<Timestamp>, by: Option<String>) -> Optio
     })
 }
 
-pub(super) use crate::who::{Person, person_of};
-
 /// The kinds and the names of `entries`, as two arrays for `unnest`.
 fn arrays(entries: &[Named]) -> (Vec<EntryKind>, Vec<&str>) {
     (
@@ -157,7 +155,9 @@ pub(super) async fn removed_from<C: Prepared>(
                  gone AS (
                     DELETE FROM application_entries e USING asked
                     WHERE e.application_id = $1 AND e.list = $2
-                      AND e.kind = asked.kind AND e.name = asked.name
+                      AND e.kind = asked.kind
+                      AND (e.name = asked.name
+                           OR (e.kind = 'email' AND lower(e.name) = lower(asked.name)))
                     RETURNING e.id, e.kind, e.name, e.added_by, e.added_at
                  )
                  SELECT g.kind, g.name AS entry_name, u.name AS person_name,
@@ -191,7 +191,9 @@ pub(super) async fn added_to<C: Prepared>(
                     SELECT $1, $2, t.kind, t.name, $5
                     FROM unnest($3::text[], $4::text[]) WITH ORDINALITY AS t (kind, name, n)
                     ORDER BY t.n
-                    ON CONFLICT (application_id, kind, name, list) DO NOTHING
+                    -- An entry there already keeps its row: the same
+                    -- entry, or an address there in another letter case.
+                    ON CONFLICT DO NOTHING
                     RETURNING id, kind, name, added_by, added_at
                  )
                  SELECT a.kind, a.name AS entry_name, u.name AS person_name,

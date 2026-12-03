@@ -32,7 +32,10 @@ use crate::calendar::{Day, Timestamp};
 use crate::open::Open;
 pub(crate) use crate::own_db::Recorded;
 use crate::registry::{ApplicationName, DeclaredAccess, VersionRecord};
-use crate::resources::{Group, Logins, ResourceKind, ResourceName, Warning};
+use crate::resource_name::Group;
+use crate::resources::{Logins, ResourceKind, ResourceName, Warning};
+use crate::user::UserId;
+use crate::who::HolderView;
 use authz::AccessLevel;
 
 /// The members a refusal has beside `reason` and `message`, by what it is
@@ -49,8 +52,10 @@ pub(crate) enum Extras<'a> {
     LoginFailed(LoginFailed),
     /// `no-grant`.
     NoGrant(NoGrant),
-    /// `unknown-email` and `ambiguous-email`.
+    /// `ambiguous-email`.
     Email(EmailEntry),
+    /// `confirmation-needed`.
+    Confirmation(ConfirmationAsked),
     /// `last-contributor` and `too-many`.
     Entries(Listed<'a>),
     /// No members beside `reason` and `message`.
@@ -68,9 +73,8 @@ impl Extras<'static> {
             Some(RefusalReason::MigrationRefused) => rest.to().map(Self::MigrationRefused),
             Some(RefusalReason::LoginFailed) => rest.to().map(Self::LoginFailed),
             Some(RefusalReason::NoGrant) => rest.to().map(Self::NoGrant),
-            Some(RefusalReason::UnknownEmail | RefusalReason::AmbiguousEmail) => {
-                rest.to().map(Self::Email)
-            }
+            Some(RefusalReason::AmbiguousEmail) => rest.to().map(Self::Email),
+            Some(RefusalReason::ConfirmationNeeded) => rest.to().map(Self::Confirmation),
             Some(RefusalReason::LastContributor | RefusalReason::TooMany) => {
                 rest.to().map(Self::Entries)
             }
@@ -162,7 +166,18 @@ pub(crate) struct NoGrant {
     pub contact: String,
 }
 
-/// `unknown-email` and `ambiguous-email`: the entry the change named.
+/// `confirmation-needed`: the Resource, the text a person types to confirm
+/// (its name), and the whole address of the Dashboard's page that asks.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ConfirmationAsked {
+    /// Always written; `None` only where a reader found none.
+    pub resource: Option<ResourceName>,
+    pub confirm: String,
+    pub page: String,
+}
+
+/// `ambiguous-email`: the entry the change named.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct EmailEntry {
@@ -462,7 +477,8 @@ pub(crate) struct AdminLocation {
 /// One Grant as a Platform administrator's answer lists it.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AdminGrant {
-    pub group: String,
+    #[serde(flatten)]
+    pub holder: HolderView<'static>,
     pub access: AccessLevel,
     pub granted_by: Option<String>,
     pub granted_at: Option<Timestamp>,
@@ -541,10 +557,12 @@ pub(crate) struct LocationChangedView<'a> {
     pub message: Cow<'a, str>,
 }
 
-/// One Grant in `GET /v1/resources/<name>/grants`.
+/// One Grant in `GET /v1/resources/<name>/grants`: who holds it (a person
+/// with their `name` and `email`), its level, who set it last and when.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GrantView<'a> {
-    pub group: Cow<'a, str>,
+    #[serde(flatten)]
+    pub holder: HolderView<'a>,
     pub access: AccessLevel,
     pub granted_by: Option<Cow<'a, str>>,
     pub granted_at: Option<Timestamp>,
@@ -557,22 +575,24 @@ pub(crate) struct GrantsView<'a> {
     pub grants_more: usize,
 }
 
-/// The answer of giving a Group a Grant.
+/// The answer of giving a holder a Grant.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GrantSet<'a> {
     pub resource: Cow<'a, ResourceName>,
-    pub group: Cow<'a, Group>,
+    #[serde(flatten)]
+    pub holder: HolderView<'a>,
     pub access: AccessLevel,
     pub changed: bool,
-    /// What the Group held before; null for nothing.
+    /// What the holder held before; null for nothing.
     pub was: Option<AccessLevel>,
 }
 
-/// The answer of revoking a Group's Grant.
+/// The answer of revoking a holder's Grant.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GrantRevoked<'a> {
     pub resource: Cow<'a, ResourceName>,
-    pub group: Cow<'a, Group>,
+    #[serde(flatten)]
+    pub holder: HolderView<'a>,
     pub changed: bool,
     pub was: Option<AccessLevel>,
 }
@@ -587,10 +607,11 @@ pub(crate) struct GroupGrantView {
     pub granted_at: Option<Timestamp>,
 }
 
-/// `GET /v1/admin/grants?group=<group>`.
+/// `GET /v1/admin/grants?<who>`: the holder, and its Grants.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct GroupGrantsView<'a> {
-    pub group: Cow<'a, Group>,
+pub(crate) struct HolderGrantsView<'a> {
+    #[serde(flatten)]
+    pub holder: HolderView<'a>,
     pub grants: Vec<GroupGrantView>,
 }
 
@@ -728,8 +749,18 @@ pub(crate) struct LoginsBody {
 /// The body of `POST /v1/resources/<name>/grants`.
 #[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct GrantBody<'a> {
-    pub group: &'a Group,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<&'a Group>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<&'a UserId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub everyone: Option<bool>,
     pub access: AccessLevel,
+    /// The Resource's name typed again, for `write` to everyone only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<&'a str>,
 }
 
 /// The body of `POST /v1/applications`.
@@ -1008,21 +1039,20 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_or_ambiguous_email_names_the_entry() {
-        for reason in ["unknown-email", "ambiguous-email"] {
-            let wire = round_trip(reason, || {
-                Extras::Email(EmailEntry {
-                    entry: EmailOnly {
-                        email: "a@b.test".into(),
-                    },
-                })
-            });
-            assert_eq!(
-                wire,
-                json!({"error": {"reason": reason, "message": "a sentence",
-                    "entry": {"email": "a@b.test"}}})
-            );
-        }
+    fn an_ambiguous_email_names_the_entry() {
+        let reason = "ambiguous-email";
+        let wire = round_trip(reason, || {
+            Extras::Email(EmailEntry {
+                entry: EmailOnly {
+                    email: "a@b.test".into(),
+                },
+            })
+        });
+        assert_eq!(
+            wire,
+            json!({"error": {"reason": reason, "message": "a sentence",
+                "entry": {"email": "a@b.test"}}})
+        );
     }
 
     #[test]
@@ -1065,14 +1095,16 @@ mod entry_tests {
         email: Option<Option<&'static str>>,
     ) -> EntryView<'static> {
         EntryView {
-            named: NamedView {
-                user: Some(Cow::Owned("u1".into())),
-                group: None,
-                everyone: None,
-                pending: None,
+            holder: crate::who::HolderView {
+                named: NamedView {
+                    user: Some(Cow::Owned("u1".into())),
+                    group: None,
+                    everyone: None,
+                    pending: None,
+                },
+                name: name.map(|n| n.map(Cow::Borrowed)),
+                email: email.map(|n| n.map(Cow::Borrowed)),
             },
-            name: name.map(|n| n.map(Cow::Borrowed)),
-            email: email.map(|n| n.map(Cow::Borrowed)),
             added_by: Cow::Borrowed("u0"),
             added_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
         }
@@ -1173,14 +1205,16 @@ mod view_tests {
 
     fn entry() -> EntryView<'static> {
         EntryView {
-            named: NamedView {
-                user: Some(Cow::Owned("u1".into())),
-                group: None,
-                everyone: None,
-                pending: None,
+            holder: crate::who::HolderView {
+                named: NamedView {
+                    user: Some(Cow::Owned("u1".into())),
+                    group: None,
+                    everyone: None,
+                    pending: None,
+                },
+                name: Some(Some(Cow::Borrowed("Ada"))),
+                email: Some(None),
             },
-            name: Some(Some(Cow::Borrowed("Ada"))),
-            email: Some(None),
             added_by: Cow::Borrowed("u0"),
             added_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
         }
@@ -1780,21 +1814,35 @@ mod view_tests {
             AccessLevel::Read,
             AccessLevel::Write,
         ] {
-            let devs = Group::from("devs");
+            let devs = Group::new("devs").expect("a Group");
             let body = GrantBody {
-                group: &devs,
+                group: Some(&devs),
+                user: None,
+                email: None,
+                everyone: None,
                 access,
+                confirm: None,
             };
             assert_eq!(
                 serde_json::to_value(&body).expect("written"),
                 json!({"group": "devs", "access": access.word()})
             );
-            let GrantAsked { group, level } = ApiJson::<GrantIn>::parse(&text_of(&body))
+            let GrantAsked {
+                holder,
+                level,
+                confirm,
+            } = ApiJson::<GrantIn>::parse(&text_of(&body))
                 .expect("taken")
                 .into_grant()
                 .expect("taken");
-            assert_eq!(group.as_str(), "devs");
+            assert_eq!(
+                holder,
+                crate::who::Asked::Entry(crate::who::Named::Group(crate::resources::Group::from(
+                    "devs"
+                )))
+            );
             assert_eq!(level, access);
+            assert_eq!(confirm, None);
         }
     }
 
@@ -1902,7 +1950,7 @@ mod view_tests {
                 directory: "/srv".into(),
             }),
             grants: vec![AdminGrant {
-                group: "devs".into(),
+                holder: group_holder("devs"),
                 access: AccessLevel::Write,
                 granted_by: None,
                 granted_at: None,
@@ -1963,12 +2011,26 @@ mod view_tests {
         assert!(serde_json::from_value::<AdminResourceView>(missing).is_err());
     }
 
+    /// The Group `group` as a holder.
+    fn group_holder(group: &str) -> HolderView<'static> {
+        HolderView {
+            named: crate::who::NamedView {
+                user: None,
+                group: Some(Cow::Owned(group.to_owned())),
+                everyone: None,
+                pending: None,
+            },
+            name: None,
+            email: None,
+        }
+    }
+
     #[test]
     fn the_grant_remove_location_and_structure_views_name_their_members() {
         round_trip(
             &GrantsView {
                 grants: vec![GrantView {
-                    group: Cow::Owned("devs".into()),
+                    holder: group_holder("devs"),
                     access: AccessLevel::Read,
                     granted_by: Some(Cow::Borrowed("u0")),
                     granted_at: None,
@@ -1981,7 +2043,7 @@ mod view_tests {
         round_trip(
             &GrantSet {
                 resource: Cow::Owned("orders".into()),
-                group: Cow::Owned("devs".into()),
+                holder: group_holder("devs"),
                 access: AccessLevel::Write,
                 changed: true,
                 was: None,
@@ -1992,7 +2054,7 @@ mod view_tests {
         round_trip(
             &GrantRevoked {
                 resource: Cow::Owned("orders".into()),
-                group: Cow::Owned("devs".into()),
+                holder: group_holder("devs"),
                 changed: true,
                 was: Some(AccessLevel::Structure),
             },
@@ -2000,8 +2062,8 @@ mod view_tests {
                 "was": "structure"}),
         );
         round_trip(
-            &GroupGrantsView {
-                group: Cow::Owned("devs".into()),
+            &HolderGrantsView {
+                holder: group_holder("devs"),
                 grants: vec![GroupGrantView {
                     resource: "orders".into(),
                     kind: ResourceKind::Storage,

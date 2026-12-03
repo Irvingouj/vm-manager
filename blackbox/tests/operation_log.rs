@@ -444,7 +444,7 @@ fn a_refused_query_whose_entry_cannot_be_written_keeps_its_reason() {
     assert_refusal(
         &answer,
         "no-grant",
-        &json!({ "resource": RESOURCE, "user": "nina", "needed": "read", "held": null, "contact": CONTACT }),
+        &json!({ "resource": RESOURCE, "user": "nina", "needed": "read", "held": null, "through": null, "contact": CONTACT }),
         "the harness's own check: nina holds no Grant",
     );
 
@@ -466,7 +466,7 @@ fn a_refused_query_whose_entry_cannot_be_written_keeps_its_reason() {
     assert_refusal(
         &response.json()["answers"][0],
         "no-grant",
-        &json!({ "resource": RESOURCE, "user": "nina", "needed": "read", "held": null, "contact": CONTACT }),
+        &json!({ "resource": RESOURCE, "user": "nina", "needed": "read", "held": null, "through": null, "contact": CONTACT }),
         "a query refused `no-grant` whose Operation log entry cannot be written keeps its reason",
     );
     s.vm.wait_for_record("an `operation-log-failed` record", |r| {

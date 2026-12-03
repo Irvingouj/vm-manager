@@ -192,6 +192,10 @@ impl PageHost for Fake {
         )
     }
 
+    async fn everyone_write(&self, _: &Viewer<'_>, name: &str) -> Answer {
+        said_by("everyone_write", name)
+    }
+
     async fn confirm_revoke(
         &self,
         _: &Viewer<'_>,

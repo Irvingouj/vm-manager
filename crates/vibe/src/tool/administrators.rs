@@ -276,6 +276,7 @@ async fn change(side: Side, who: &WhoArgs) -> Result<Done, Ending> {
 /// Whom an entry names, in words: a person by their name, address and id;
 /// a Group as a Group; a pending address with "has not signed in yet".
 fn entry_words(entry: &EntryView<'_>) -> String {
+    let entry = &entry.holder;
     let text = |text: Option<&std::borrow::Cow<'_, str>>| text.map(|text| Theirs::from(&**text));
     if let Some(id) = entry.named.user.as_ref().map(|id| Theirs::from(&**id)) {
         let name = text(entry.name.as_ref().and_then(Option::as_ref));

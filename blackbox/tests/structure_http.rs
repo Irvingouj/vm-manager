@@ -146,7 +146,7 @@ const BUILT: [(&str, &str, usize); 14] = [
 /// the API's `ApiRoute`.
 const PAGES_BUILT: [(&str, &str, usize); 12] = [
     ("crates/vibe/src/dashboard/routes.rs", ".fallback(", 1),
-    ("crates/vibe/src/dashboard/routes.rs", ".routed(", 16),
+    ("crates/vibe/src/dashboard/routes.rs", ".routed(", 17),
     ("crates/vibe/src/dashboard/routes.rs", "Router::new(", 1),
     ("crates/vibe/src/oidc/routes.rs", ".fallback(", 1),
     ("crates/vibe/src/oidc/routes.rs", ".routed(", 6),
@@ -995,7 +995,7 @@ fn every_route_of_the_pages_is_built_by_a_page_route() {
         seen += code.matches(".routed(").count();
     }
     assert_eq!(
-        seen, 22,
+        seen, 23,
         "the routes of the pages were counted where they are written"
     );
 }

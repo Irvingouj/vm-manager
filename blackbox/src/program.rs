@@ -163,7 +163,7 @@ pub fn run_to_exit(mut command: Command, timeout: Duration) -> Result<Finished, 
 }
 
 /// Waits for `child` to exit, at most `timeout`; kills it after that.
-fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
+pub(crate) fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
     let ended = crate::wait::within(timeout, Duration::from_millis(10), || {
         child.try_wait().ok().flatten().ok_or(())
     });
@@ -176,7 +176,7 @@ fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus>
 
 /// Reads a stream to its end on a thread, keeping at most
 /// [`MAX_OUTPUT_BYTES`] and discarding the rest so the writer never blocks.
-fn drain(mut stream: impl Read + Send + 'static) -> thread::JoinHandle<String> {
+pub(crate) fn drain(mut stream: impl Read + Send + 'static) -> thread::JoinHandle<String> {
     thread::spawn(move || {
         let mut kept = Vec::new();
         let mut chunk = [0_u8; 8192];

@@ -13,9 +13,9 @@
 //! (`browser_harness.rs`).
 
 use blackbox::admin_pages::{
-    APPLICATIONS, INSTALLATION, OLD_GROUP, OLD_RESOURCE, OPERATION_LOG, RESOURCES, SECTIONS,
-    SITE_RESOURCE, changed_target, disable_target, prepare_site, resource_target,
-    revoke_page_target, start_aged,
+    APPLICATIONS, FOUR_KINDS_RESOURCE, INSTALLATION, OLD_GROUP, OLD_RESOURCE, OPERATION_LOG,
+    RESOURCES, SECTIONS, SITE_RESOURCE, changed_target, disable_target, everyone_write_target,
+    four_kinds_of_grant, prepare_site, resource_target, revoke_page_target, start_aged,
 };
 use blackbox::dev::Dev;
 use blackbox::firefox::{self, Firefox, Options, no_wider_than};
@@ -90,10 +90,31 @@ fn the_platforms_pages_are_no_wider_than_a_window_320_css_pixels_wide() {
         "one Application's page as a Contributor sees it",
     );
 
+    // An address nobody signed in with is kept pending (CONTRACT.md, "A
+    // Grant is given to a person, a Group or everyone: The Dashboard"):
+    // a long one on the page at 320 pixels.
     share_by_form(
         &mut browser,
         "email",
         "nobody-with-a-rather-long-address-here@example.test",
+    );
+    assert!(
+        browser
+            .find("[data-vm-shared=\"email\"][data-vm-pending]")
+            .is_some(),
+        "expected the pending address on the Application's page\n{}",
+        browser.describe()
+    );
+    assert_narrow(
+        &mut browser,
+        "one Application's page with a long address shared with pending",
+    );
+
+    // A value no address could be: the refusal's page (`malformed`).
+    share_by_form(
+        &mut browser,
+        "email",
+        "not-an-address-but-a-rather-long-value-typed-here",
     );
     assert!(
         browser.find("[data-vm-error]").is_some(),
@@ -288,7 +309,7 @@ fn the_pages_of_platform_administrators_are_no_wider_than_a_window_320_css_pixel
     // value at once), the form sent by its button.
     browser.navigate(&site.dashboard(&resource_target(SITE_RESOURCE)));
     let set = browser.script(
-        "const f = document.querySelector('form[data-vm-form=\"grant\"] input[name=\"group\"]'); f.value = arguments[0]; return f.value.length;",
+        "const f = document.querySelector('form[data-vm-form=\"grant\"] input[name=\"who\"]'); f.value = arguments[0]; return f.value.length;",
         &[serde_json::json!("g".repeat(257))],
     );
     assert_eq!(
@@ -299,11 +320,65 @@ fn the_pages_of_platform_administrators_are_no_wider_than_a_window_320_css_pixel
     let button = submit_button_of(&mut browser, "form[data-vm-form=\"grant\"]");
     click_to_another_page(&mut browser, &button);
     assert!(
-        browser.find("[data-vm-field-error=\"group\"]").is_some(),
+        browser.find("[data-vm-field-error=\"who\"]").is_some(),
         "expected the Resource's page with a field error\n{}",
         browser.describe()
     );
     assert_narrow(&mut browser, "a Resource's page with a field error");
+
+    // CONTRACT.md, "A Grant is given to a person, a Group or everyone: The
+    // Dashboard": the Resource's page with the four kinds of Grant (a long
+    // user id and a long pending address, neither with a place to break)
+    // and the page that asks for the name, with and without its field
+    // error.
+    let long_user = format!("00u-{}", "longuserid".repeat(20));
+    let long_address = format!("{}@example.test", "pendingperson".repeat(12));
+    four_kinds_of_grant(
+        &site,
+        &credential,
+        &prepared.db,
+        &long_group(),
+        &long_user,
+        &long_address,
+    );
+    browser.navigate(&site.dashboard(&resource_target(FOUR_KINDS_RESOURCE)));
+    for css in [
+        "[data-vm-holder=\"everyone\"][data-vm-grant]".to_owned(),
+        format!("[data-vm-holder=\"user\"][data-vm-grant=\"{long_user}\"]"),
+        format!("[data-vm-holder=\"email\"][data-vm-grant=\"{long_address}\"]"),
+    ] {
+        assert!(
+            browser.find(&css).is_some(),
+            "the four kinds of Grant: expected `{css}`\n{}",
+            browser.describe()
+        );
+    }
+    assert_narrow(
+        &mut browser,
+        "a Resource's page with the four kinds of Grant, a long user id and a long pending address",
+    );
+    browser.navigate(&site.dashboard(&everyone_write_target(FOUR_KINDS_RESOURCE)));
+    assert!(
+        browser
+            .find("form[data-vm-form=\"everyone-write\"]")
+            .is_some(),
+        "expected the page that asks for the name\n{}",
+        browser.describe()
+    );
+    assert_narrow(&mut browser, "the page that asks for the Resource's name");
+    let field = browser.the("form[data-vm-form=\"everyone-write\"] input[name=\"confirm\"]");
+    browser.type_into(&field, &"not-the-name".repeat(10));
+    let button = submit_button_of(&mut browser, "form[data-vm-form=\"everyone-write\"]");
+    click_to_another_page(&mut browser, &button);
+    assert!(
+        browser.find("[data-vm-field-error=\"confirm\"]").is_some(),
+        "expected the page that asks for the name with its field error\n{}",
+        browser.describe()
+    );
+    assert_narrow(
+        &mut browser,
+        "the page that asks for the Resource's name, with its field error",
+    );
 
     browser.navigate(&site.dashboard(OPERATION_LOG));
     let summaries = browser.find_all("[data-vm-entry] details summary");

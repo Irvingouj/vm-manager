@@ -19,9 +19,9 @@ use blackbox::people::{administrator, alice, bob, carol, never_signed_in, oscar,
 use blackbox::scenario::vm;
 use blackbox::sharing::{
     BOARD, MAX_ENTRIES_A_REQUEST, MAX_SHARED_WITH, TRACED, add, add_remove, as_read,
-    assert_application_members, assert_cannot_open, assert_entry, assert_error_email_entry,
-    assert_error_entries, assert_opens, contributors_ok, create_unshared, email, entry_named,
-    everyone, expected, group, keys, remove, share_ok, sharing_records, user, with_board,
+    assert_application_members, assert_cannot_open, assert_entry, assert_error_entries,
+    assert_opens, contributors_ok, create_unshared, email, entry_named, everyone, expected, group,
+    keys, remove, share_ok, sharing_records, user, with_board,
 };
 use blackbox::{Response, User, Vm, assert_api_error};
 use serde_json::{Value, json};
@@ -595,38 +595,54 @@ fn a_platform_administrator_who_is_not_a_contributor_cannot_change_either_list()
 }
 
 #[test]
-fn an_email_nobody_signed_in_with_is_422_unknown_email_and_changes_nothing() {
-    // With the stand-in the platform knows nobody's email.
+fn an_email_nobody_is_known_by_is_kept_pending_and_opens_nothing() {
+    // Red now: `422` `unknown-email` (CONTRACT.md, "A Grant is given to a
+    // person, a Group or everyone: Naming a person by their address, in
+    // every list"). With the stand-in the platform knows nobody's email and
+    // a pending entry is never bound.
     let vm = with_board();
-    let api = vm.api_as(&alice().in_groups(&["staff"]));
-    let before = read(&vm, &alice().in_groups(&["staff"]));
-    for body in [
-        add(&[email("bob@example.test")]),
-        add(&[user("bob"), email("bob@example.test")]),
-        add_remove(&[group("finance")], &[email("bob@example.test")]),
-    ] {
-        let answer = api.change_sharing(APP, &body);
-        assert_api_error(&answer, 422, "unknown-email");
-        assert_error_email_entry(&answer, "bob@example.test", &format!("{body}"));
-        let message = answer.json()["error"]["message"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        assert!(
-            message.contains("bob@example.test"),
-            "expected the refusal to name the entry it is about, got {message:?}"
-        );
-        assert!(
-            message.contains("vibe whoami") && message.to_ascii_lowercase().contains("sign in"),
-            "expected the message to say to use their user id, which `vibe whoami` shows, or to ask them to sign in once, got {message:?}"
-        );
-    }
+    let staff = alice().in_groups(&["staff"]);
+    let api = vm.api_as(&staff);
+    let after = share_ok(&api, &vm, APP, &add(&[email("bob@example.test")]));
     assert_eq!(
-        read(&vm, &alice().in_groups(&["staff"])),
-        before,
-        "a change with one refused entry changes nothing, not even its good entries"
+        keys(&after["added"]),
+        expected(&["email:bob@example.test"]),
+        "{after}"
     );
-    assert_cannot_open(&vm, &bob(), APP, "bob, whose entry came with a refused one");
+    assert_eq!(
+        entry_named(&after["shared_with"], "email:bob@example.test")["pending"],
+        true,
+        "{after}"
+    );
+    assert_cannot_open(&vm, &bob(), APP, "bob, whose address is pending");
+    // The same address in other letters is the same entry.
+    let again = share_ok(&api, &vm, APP, &add(&[email("BOB@example.test")]));
+    assert_eq!(keys(&again["added"]), Vec::<String>::new(), "{again}");
+    // By id beside it: the person is added, the pending entry stays.
+    let by_id = share_ok(
+        &api,
+        &vm,
+        APP,
+        &add(&[user("bob"), email("bob@example.test")]),
+    );
+    assert_eq!(keys(&by_id["added"]), expected(&["user:bob"]), "{by_id}");
+    assert_opens(&vm, &bob(), APP, "bob, by id");
+    // Removing by the address takes the pending entry away.
+    let removed = share_ok(
+        &api,
+        &vm,
+        APP,
+        &add_remove(&[group("finance")], &[email("bob@example.test")]),
+    );
+    assert_eq!(
+        keys(&removed["removed"]),
+        expected(&["email:bob@example.test"]),
+        "{removed}"
+    );
+    assert_eq!(
+        keys(&read(&vm, &staff)["shared_with"]),
+        expected(&["user:bob", "group:finance"]),
+    );
 }
 
 #[test]

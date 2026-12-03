@@ -105,7 +105,7 @@ fn survives(stop: fn(Vm) -> Stopped, what: &str) {
         )
         .1,
         "no-grant",
-        &json!({ "resource": MARKETING, "user": "rita", "needed": "write", "held": "read", "contact": FILES_CONTACT }),
+        &json!({ "resource": MARKETING, "user": "rita", "needed": "write", "held": "read", "through": { "group": FILE_READERS }, "contact": FILES_CONTACT }),
         what,
     );
     assert_refusal(
@@ -116,7 +116,7 @@ fn survives(stop: fn(Vm) -> Stopped, what: &str) {
         )
         .1,
         "no-grant",
-        &json!({ "resource": MARKETING, "user": "nobody", "needed": "read", "held": null, "contact": FILES_CONTACT }),
+        &json!({ "resource": MARKETING, "user": "nobody", "needed": "read", "held": null, "through": null, "contact": FILES_CONTACT }),
         what,
     );
     assert!(

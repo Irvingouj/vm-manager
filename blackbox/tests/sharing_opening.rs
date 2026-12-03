@@ -566,7 +566,7 @@ fn being_able_to_open_gives_nothing_on_a_resource_held_by_no_grant() {
             &answer,
             "no-grant",
             &json!({
-                "resource": RESOURCE, "user": opener.id, "needed": "read", "held": null,
+                "resource": RESOURCE, "user": opener.id, "needed": "read", "held": null, "through": null,
                 "contact": CONTACT,
             }),
             &format!("{} opens {APP} and holds no Grant", opener.id),

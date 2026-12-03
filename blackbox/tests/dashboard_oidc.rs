@@ -585,36 +585,59 @@ fn shared_by_email_from_the_dashboard_the_person_finds_it_and_opens_it_and_after
 }
 
 #[test]
-fn an_email_nobody_signed_in_with_is_422_and_one_two_people_signed_in_with_is_409() {
+fn an_email_nobody_signed_in_with_is_kept_pending_and_one_two_people_signed_in_with_is_409() {
+    // Red now: `422` `unknown-email` for the first two (CONTRACT.md, "A
+    // Grant is given to a person, a Group or everyone: Naming a person by
+    // their address, in every list").
     let at = installation();
     let credential = with_board(&at);
     signed_in(&at, "00u-twin-a");
     signed_in(&at, "00u-twin-b");
     let (mut browser, _) = signed_in(&at, ADA);
-    for (address, status, reason) in [
-        ("hedy@example.test", 422, "unknown-email"),
-        ("nobody@example.test", 422, "unknown-email"),
-        ("TWIN@example.test", 409, "ambiguous-email"),
-    ] {
+    let share_by_address = |browser: &mut Browser, address: &str| {
         let page = oidc_page(
             &at,
-            &mut browser,
+            browser,
             &format!("/applications/{APP}"),
             200,
             "Ada at board",
         );
         let (action, body) = page.share_submission("email", address);
-        let answer = oidc_post(&mut browser, &page, &action, &body);
-        let refused = assert_refused(answer, &oidc_url(&at, "/"), status, reason, APP, address);
-        assert_refusal_words(
-            &refused,
-            &[&[address], &["user id", "user ID"]],
-            &format!("{address}: {reason} names the address as given and says to use the user id"),
+        (oidc_post(browser, &page, &action, &body), page)
+    };
+    for address in ["hedy@example.test", "nobody@example.test"] {
+        let (answer, _) = share_by_address(&mut browser, address);
+        assert_eq!(
+            answer.status,
+            303,
+            "{address}: kept pending, `303` as any added entry\n{}",
+            answer.describe()
         );
     }
-    assert!(
-        shared_with(&at, &credential).is_empty(),
-        "nothing is changed"
+    assert_eq!(
+        shared_with(&at, &credential),
+        ["email:hedy@example.test", "email:nobody@example.test"],
+        "both pending"
+    );
+    let address = "TWIN@example.test";
+    let (answer, _) = share_by_address(&mut browser, address);
+    let refused = assert_refused(
+        answer,
+        &oidc_url(&at, "/"),
+        409,
+        "ambiguous-email",
+        APP,
+        address,
+    );
+    assert_refusal_words(
+        &refused,
+        &[&[address], &["user id", "user ID"]],
+        "ambiguous-email names the address as given and says to use the user id",
+    );
+    assert_eq!(
+        shared_with(&at, &credential).len(),
+        2,
+        "nothing more is changed"
     );
 }
 

@@ -53,7 +53,7 @@ _Avoid_: Session, token, credentials
 ### Authorization
 
 **Grant**:
-A Platform administrator's statement of who may reach a Resource and at what access level. It is given to a person, to a Group, or to everyone signed in, and covers the whole Resource. It holds in every Application, and it also decides who may build against the Resource. A Grant of write to everyone needs a person's confirmation (ADR 0025). Until the tickets of ADR 0025 are built, the program gives a Grant to a Group only.
+A Platform administrator's statement of who may reach a Resource and at what access level. It is given to a person, to a Group, or to everyone signed in, and covers the whole Resource. It holds in every Application, and it also decides who may build against the Resource. A Grant of write to everyone needs a person's confirmation (ADR 0025). The program gives a Grant to a person (by user id, or by an address that stays pending until that person's first sign-in), to a Group, or to everyone signed in.
 _Avoid_: Permission, ACL, role
 
 **Access level**:

@@ -7,11 +7,9 @@
 //                           awaited (a refusal or a failure is swallowed), then
 //                           200 { started: count } in the same turn
 
-const json = (value, status = 200) =>
-  new Response(JSON.stringify(value), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
+// Two answers, each written whole: a raw fixture's own copy of a `json`
+// helper is counted and only shrinks (sdk/boundaries.json, `rawFixtures`).
+const JSON_TYPE = { "content-type": "application/json" };
 
 globalThis.default = {
   async fetch(request) {
@@ -22,8 +20,11 @@ globalThis.default = {
       for (let i = 0; i < count; i++) {
         env.VM.invoke("whoami", {}).catch(() => {});
       }
-      return json({ started: count });
+      return new Response(JSON.stringify({ started: count }), { headers: JSON_TYPE });
     }
-    return json({ error: "no such route" }, 404);
+    return new Response(JSON.stringify({ error: "no such route" }), {
+      status: 404,
+      headers: JSON_TYPE,
+    });
   },
 };

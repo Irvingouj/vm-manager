@@ -32,6 +32,9 @@ fn no_grant(user: &str, held: Option<&str>) -> Value {
         "user": user,
         "needed": "read",
         "held": held,
+        // The local run's test Users file names Groups only: the Builder's
+        // own Grant is a Group of one, `builder`.
+        "through": held.map(|_| json!({ "group": BUILDER })),
         "contact": CONTACT,
     })
 }

@@ -510,6 +510,7 @@ impl Live {
                     oidc: None,
                     database: Arc::clone(&database),
                     public: Public::local(),
+                    everyone_write_page: crate::dashboard::everyone_write_page,
                 },
             ),
             sign_in: Box::new(LocalSignIn),

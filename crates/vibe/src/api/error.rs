@@ -26,8 +26,8 @@ use http_body_util::Full as Whole;
 
 use super::forms::{FormProblem, list_form};
 use super::wire::{
-    EmailEntry, EmailOnly, EntryView, Extras, Listed, LoginFailed, LoginFailure, MigrationFailed,
-    MigrationRefused, NoGrant,
+    ConfirmationAsked, EmailEntry, EmailOnly, EntryView, Extras, Listed, LoginFailed, LoginFailure,
+    MigrationFailed, MigrationRefused, NoGrant,
 };
 use crate::answer::{Answer, NoExtras, RefusalReason};
 use crate::platform_db::DbError;
@@ -416,12 +416,16 @@ pub(crate) enum ApiError {
         message: String,
         serving: Option<u64>,
     },
-    /// `422`: nobody who signed in here has the email.
-    #[error("unknown email")]
-    UnknownEmail(String),
     /// `409`: more than one person has the email.
     #[error("ambiguous email")]
     AmbiguousEmail(String),
+    /// `409`: `write` to everyone, without the Resource's name typed again:
+    /// the Resource, and the whole address of the page that asks for it.
+    #[error("confirmation needed")]
+    ConfirmationNeeded {
+        resource: ResourceName,
+        page: String,
+    },
     /// `409`: the change would leave no Contributor.
     #[error("the last Contributor")]
     LastContributor(Vec<Entry>),
@@ -503,7 +507,6 @@ impl ApiError {
             Changed::Changed { .. } => Self::Internal,
             Changed::NoSuchApplication => Self::NoApplication,
             Changed::NotAContributor => Self::NotAContributor(Contributing::Lists),
-            Changed::UnknownEmail(email) => Self::UnknownEmail(email),
             Changed::AmbiguousEmail(email) => Self::AmbiguousEmail(email),
             Changed::SameInBoth(person) => Self::Invalid {
                 problem: FormProblem::SameInBoth { person },
@@ -576,6 +579,7 @@ impl ApiError {
             | Self::NameTaken(_)
             | Self::Diverged
             | Self::AmbiguousEmail(_)
+            | Self::ConfirmationNeeded { .. }
             | Self::LastContributor(_)
             | Self::TooManyEntries { .. }
             | Self::LastAdministrator(_)
@@ -597,7 +601,6 @@ impl ApiError {
             | Self::ReservedName => StatusCode::BAD_REQUEST,
             Self::MigrationFailed { .. }
             | Self::MigrationRefused { .. }
-            | Self::UnknownEmail(_)
             | Self::LoginFailed(_)
             | Self::PullFailed(PullFailed::TooLarge(_)) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::StorageRefused(refused) => match refused {
@@ -646,8 +649,8 @@ impl ApiError {
             Self::Diverged => RefusalReason::MigrationsDiverged,
             Self::MigrationFailed { .. } => RefusalReason::MigrationFailed,
             Self::MigrationRefused { .. } => RefusalReason::MigrationRefused,
-            Self::UnknownEmail(_) => RefusalReason::UnknownEmail,
             Self::AmbiguousEmail(_) => RefusalReason::AmbiguousEmail,
+            Self::ConfirmationNeeded { .. } => RefusalReason::ConfirmationNeeded,
             Self::LastContributor(_) => RefusalReason::LastContributor,
             Self::TooManyEntries { .. } | Self::TooMany(_) | Self::TooManyAdministrators(_) => {
                 RefusalReason::TooMany
@@ -742,11 +745,11 @@ impl ApiError {
                 "the migration {migration:?} breaks the platform's rule {rule}: {message}. Nothing was applied{}",
                 still_serves(*serving)
             ),
-            Self::UnknownEmail(email) => format!(
-                "nobody who signed in here has the email {email:?}: name the person by their user id instead (`vibe whoami` shows it to them), or ask them to sign in once; nothing was changed"
-            ),
             Self::AmbiguousEmail(email) => format!(
                 "more than one person who signed in here has the email {email:?}: name the one you mean by their user id (`vibe whoami` shows it to them); nothing was changed"
+            ),
+            Self::ConfirmationNeeded { resource, page } => format!(
+                "write to everyone means every person who can sign in to this installation could change what is in the Resource {resource} through any Application that declares it for writing: nothing was changed. A person confirms it at a terminal with `vibe admin grant {resource} --everyone --access write`, or on the Dashboard's page {page}"
             ),
             Self::LastContributor(removed) => format!(
                 "removing {} would leave the Application with no Contributor: add another Contributor first (or in the same request); nothing was changed",
@@ -869,11 +872,19 @@ impl ApiError {
                 migration: migration.clone(),
                 rule: (*rule).to_owned(),
             }),
-            Self::UnknownEmail(email) | Self::AmbiguousEmail(email) => Extras::Email(EmailEntry {
+            Self::AmbiguousEmail(email) => Extras::Email(EmailEntry {
                 entry: EmailOnly {
                     email: email.clone(),
                 },
             }),
+            Self::ConfirmationNeeded { resource, page } => {
+                Extras::Confirmation(ConfirmationAsked {
+                    // Copied once each, into the refusal's body.
+                    resource: Some(resource.clone()),
+                    confirm: resource.as_str().to_owned(),
+                    page: page.clone(),
+                })
+            }
             Self::LastContributor(entries)
             | Self::TooManyEntries { added: entries, .. }
             | Self::LastAdministrator(entries)

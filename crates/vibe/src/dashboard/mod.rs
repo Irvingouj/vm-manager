@@ -40,6 +40,8 @@ mod admin;
 mod admin_pages;
 mod pages;
 mod path;
+
+pub use path::everyone_write as everyone_write_page;
 pub(crate) mod routes;
 #[cfg(test)]
 pub(crate) mod routes_tests;
@@ -386,7 +388,6 @@ impl Ingress {
                     changed.word()
                 ));
             }
-            ListChanged::Made(Changed::UnknownEmail(email)) => Refusal::UnknownEmail(email),
             ListChanged::Made(Changed::AmbiguousEmail(email)) => Refusal::AmbiguousEmail(email),
             ListChanged::Made(Changed::TooMany(_)) => Refusal::TooMany,
             // Neither can come of one entry of whom it is shared with;
@@ -429,7 +430,9 @@ impl Ingress {
             if !resource.grants_known() {
                 self.resources.read_back(&resource, deadline).await;
             }
-            let held = resource.with_grants(|grants| authz::held(&groups, grants));
+            let held = resource.with_grants(user.id.as_str(), &groups, |grants| {
+                authz::held(user.id.as_str(), &groups, grants).map(|held| held.level)
+            });
             seen.insert(
                 name,
                 Seen {

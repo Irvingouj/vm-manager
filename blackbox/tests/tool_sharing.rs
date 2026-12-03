@@ -319,8 +319,22 @@ fn refusals_keep_the_apis_reasons_and_end_with_their_exit_codes() {
         .json_error(3, "not-a-contributor");
     tool_json(&machine, &["show", "nothing-here"]).json_error(3, "not-found");
     tool_json(&machine, &["share", "nothing-here", "--user", "bob"]).json_error(3, "not-found");
-    tool_json(&machine, &["share", APP, "--email", "bob@example.test"])
-        .json_error(3, "unknown-email");
+    // An address nobody is known by is no refusal any more: it is kept
+    // pending (CONTRACT.md, "A Grant is given to a person, a Group or
+    // everyone: Naming a person by their address, in every list"), and
+    // taken away again so that the bound below is reached as before.
+    let pending = tool_json(&machine, &["share", APP, "--email", "bob@example.test"]).ok_json();
+    assert_eq!(
+        keys(&pending["added"]),
+        expected(&["email:bob@example.test"]),
+        "{pending}"
+    );
+    let gone = tool_json(&machine, &["unshare", APP, "--email", "bob@example.test"]).ok_json();
+    assert_eq!(
+        keys(&gone["removed"]),
+        expected(&["email:bob@example.test"]),
+        "{gone}"
+    );
     tool_json(
         &machine,
         &["contributors", "remove", APP, "--user", "alice"],

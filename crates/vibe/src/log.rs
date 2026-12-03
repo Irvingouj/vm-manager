@@ -144,6 +144,13 @@ pub trait Record: Serialize {
     const EVENT: &'static str;
     /// The level the record is written at.
     const LEVEL: Severity;
+
+    /// The level this one record is written at: [`Record::LEVEL`], unless
+    /// the type says that one of its records is raised (`grant-set` for
+    /// `write` to everyone, confirmed).
+    fn level(&self) -> Severity {
+        Self::LEVEL
+    }
 }
 
 /// Declares a kind of record and gives it the [`Record`] trait: the type is
@@ -210,7 +217,7 @@ fn fields_of(fields: &impl Serialize) -> Fields {
 /// returns. If another global subscriber was installed first, the line is
 /// written directly, the same bytes.
 pub fn report<T: Record>(made: &T) {
-    record_with(T::EVENT, T::LEVEL.tracing(), fields_of(made), now());
+    record_with(T::EVENT, made.level().tracing(), fields_of(made), now());
 }
 
 /// For the tests of a record's type: the line `made` is written as, with

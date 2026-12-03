@@ -103,6 +103,13 @@ pub struct User {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MadeByNew;
 
+/// A User as [`authz::Question`] takes them: their id (its `user`) and
+/// their Groups.
+pub struct Deciding<'a> {
+    pub id: &'a str,
+    pub groups: Vec<&'a str>,
+}
+
 impl User {
     /// A User of the proven `id` and `groups`.
     #[must_use]
@@ -126,6 +133,15 @@ impl User {
     /// borrowed, not copied.
     pub fn group_names(&self) -> Vec<&str> {
         self.groups.iter().map(String::as_str).collect()
+    }
+
+    /// The User as the Authorization decision takes them: their id and
+    /// their Groups, borrowed, not copied.
+    pub fn deciding(&self) -> Deciding<'_> {
+        Deciding {
+            id: self.id.as_str(),
+            groups: self.group_names(),
+        }
     }
 
     /// Whether the provider put the User in `group`.

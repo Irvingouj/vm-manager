@@ -206,6 +206,27 @@ function optionalText(record, name) {
     const value = record[name];
     return value === undefined ? undefined : text(value, `the refusal member ${name}`);
 }
+/**
+ * The member `through` of a `no-grant`: null, or an object with exactly one
+ * member, `user` or `group` (a text) or `everyone` (`true`); anything else is
+ * `unreadable()`.
+ */
+function holder(value) {
+    if (value === null)
+        return null;
+    if (typeof value !== "object" || Array.isArray(value))
+        throw unreadable("the refusal member through is not an object or null");
+    const members = Object.keys(value);
+    if (members.length !== 1)
+        throw unreadable("the refusal member through has not exactly one member");
+    if (hasOwn(value, "user"))
+        return Object.freeze({ user: text(memberOf(value, "user"), "the member user of through") });
+    if (hasOwn(value, "group"))
+        return Object.freeze({ group: text(memberOf(value, "group"), "the member group of through") });
+    if (hasOwn(value, "everyone") && memberOf(value, "everyone") === true)
+        return Object.freeze({ everyone: true });
+    throw unreadable("the refusal member through names no user, group or everyone");
+}
 /** An Access level member. */
 function level(record, name) {
     const found = accessLevelOf(record[name]);
@@ -278,6 +299,7 @@ function refusalDetailOf(reason, refusal) {
                 user: text(refusal["user"], "the refusal member user"),
                 needed: level(refusal, "needed"),
                 held: refusal["held"] === null ? null : level(refusal, "held"),
+                through: holder(refusal["through"]),
                 contact: text(refusal["contact"], "the refusal member contact"),
             };
         case "log-unavailable": {

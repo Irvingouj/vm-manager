@@ -135,6 +135,7 @@ use rows::{Loaded, LoadedEntry};
 use types::Lists;
 
 pub use admin::{AdminApplication, SwitchChange, Switched};
+pub use applications::BoundLists;
 pub use memory::ForRequest;
 pub use types::{
     ApplicationName, ApplicationRecord, Asked, Change, Changed, Created, Declaration, Declared,

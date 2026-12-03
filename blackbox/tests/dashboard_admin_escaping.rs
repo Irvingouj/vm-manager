@@ -181,7 +181,11 @@ fn every_text_of_an_application_an_entry_and_a_resource_is_escaped_on_every_page
     // plain text.
     let answer = dashboard.post_form(
         &grants_target("hostile_res"),
-        &form_body(&[("group", GROUP), ("access", STATEMENT_MARK)]),
+        &form_body(&[
+            ("kind", "group"),
+            ("who", GROUP),
+            ("access", STATEMENT_MARK),
+        ]),
     );
     assert_eq!(answer.status, 400, "{}", answer.describe());
     let refused = Page::read(

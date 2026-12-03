@@ -27,9 +27,14 @@ use tokio_postgres::Row;
 
 use crate::calendar::Timestamp;
 use crate::log;
+use authz::AccessLevel;
+
+use crate::application_name::ApplicationName;
+use crate::calendar::Finite;
 use crate::platform_db::{DbError, FromRow, Prepared, all, column};
-use crate::resource_name::Group;
+use crate::resource_name::{Group, ResourceName};
 use crate::user::{User, UserId, fits_text};
+use crate::words::Stored;
 
 /// The longest a user id, a Group or an email may be, in bytes.
 pub const MAX_ENTRY_BYTES: usize = 256;
@@ -242,6 +247,16 @@ pub enum Asked {
 }
 
 impl Asked {
+    /// What it names before its address is resolved: an address as a
+    /// pending one (for a record of a write whose answer was lost). Copied
+    /// once a write.
+    pub fn named(&self) -> Named {
+        match self {
+            Self::Entry(named) => named.clone(),
+            Self::Email(email) => Named::of_stored(EntryKind::Email, email.clone()),
+        }
+    }
+
     /// Whether two asked entries are the same: an address compared letter
     /// case ignored.
     pub fn same(&self, other: &Self) -> bool {
@@ -286,15 +301,122 @@ pub async fn person_of<C: Prepared>(client: &C, email: &str) -> Result<Person, D
     })
 }
 
-/// Which entries a list takes, for the reader of an entry.
+/// What an entry asked to be added names, once its address is resolved.
+pub enum Resolved {
+    /// A person, a Group, everyone, or an address nobody is known by, kept
+    /// pending.
+    Named(Named),
+    /// More than one person is known by the address.
+    Ambiguous(String),
+    /// The text is not an address (no reader lets one through).
+    NotAnAddress,
+}
+
+/// `asked` as an entry to add, by [`person_of`]: the person known by its
+/// address; nobody, the address kept pending; more than one, ambiguous.
+pub async fn resolved_to_add<C: Prepared>(client: &C, asked: Asked) -> Result<Resolved, DbError> {
+    let email = match asked {
+        Asked::Entry(named) => return Ok(Resolved::Named(named)),
+        Asked::Email(email) => email,
+    };
+    Ok(match person_of(client, &email).await? {
+        Person::One(named) => Resolved::Named(named),
+        Person::Several => Resolved::Ambiguous(email),
+        Person::Nobody => match Address::from_owned(email) {
+            Ok(address) => Resolved::Named(Named::Pending(address)),
+            Err(_) => Resolved::NotAnAddress,
+        },
+    })
+}
+
+/// `asked` as an entry to remove: the person known by its address, else
+/// the pending entry of the address (blackbox/CONTRACT.md, "Naming a person
+/// by their address, in every list": removing by address). The same as
+/// [`resolved_to_add`]: one resolution.
+pub async fn resolved_to_remove<C: Prepared>(
+    client: &C,
+    asked: Asked,
+) -> Result<Resolved, DbError> {
+    resolved_to_add(client, asked).await
+}
+
+/// A person's name and email as the platform last read them at a sign-in.
+#[derive(Clone, Debug, Default)]
+pub struct PersonShown {
+    pub name: Option<String>,
+    pub email: Option<String>,
+}
+
+impl FromRow for PersonShown {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            name: column(row, "name")?,
+            email: column(row, "email")?,
+        })
+    }
+}
+
+/// The people some holders name, by id: what a person's holder is answered
+/// with beside their id. Someone who never signed in here is not in it.
+#[derive(Debug, Default)]
+pub struct People(std::collections::HashMap<String, PersonShown>);
+
+impl People {
+    /// The name and email of the person `named` names, if it names one the
+    /// platform knows.
+    pub fn shown(&self, named: &Named) -> Shown<'_> {
+        if !named.is_person() {
+            return Shown::default();
+        }
+        self.0
+            .get(named.stored_name())
+            .map_or_else(Shown::default, |person| Shown {
+                name: person.name.as_deref(),
+                email: person.email.as_deref(),
+            })
+    }
+
+    /// The people of `holders`, read on `client`: one query by the users'
+    /// primary key, none when no holder is a person.
+    pub async fn of<'a, C: Prepared>(
+        client: &C,
+        holders: impl Iterator<Item = &'a Named>,
+    ) -> Result<Self, DbError> {
+        let ids: Vec<&str> = holders
+            .filter(|named| named.is_person())
+            .map(Named::stored_name)
+            .collect();
+        if ids.is_empty() {
+            return Ok(Self::default());
+        }
+        let rows = client
+            .query(
+                "SELECT id, name, email FROM users WHERE id = ANY ($1)",
+                &[&ids],
+            )
+            .await?;
+        let mut people = std::collections::HashMap::with_capacity(rows.len());
+        for row in &rows {
+            people.insert(column::<String>(row, "id")?, PersonShown::from_row(row)?);
+        }
+        Ok(Self(people))
+    }
+}
+
+/// Which entries a list takes, for the reader of an entry. In every list
+/// an address must be one ([`Address`]), since it may be kept as it is,
+/// pending.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Takes {
-    /// A person by id or by email, a Group (an Application's Contributors).
+    /// A person by id or by address, a Group (an Application's
+    /// Contributors).
     People,
-    /// And everyone (whom an Application is shared with).
+    /// And everyone (whom an Application is shared with, and who holds a
+    /// Grant).
     PeopleAndEveryone,
-    /// A person by id or by address, a Group; an address must be one
-    /// ([`Address`]), since it may be kept as it is (the administrators).
+    /// A person by id or by address, a Group (the administrators).
     Administrators,
 }
 
@@ -310,18 +432,20 @@ where
 
 /// One entry of a change or of a connection, as a body holds it: exactly
 /// one of `user`, `group`, `email` and `everyone` (for whom an Application
-/// is shared with only, and only `true`). The one reader of an entry.
-#[derive(Deserialize)]
+/// is shared with only, and only `true`). The one reader of an entry, and
+/// of whom a Grant's body, a query and the Dashboard's form name: they
+/// build one of the members they read ([`EntryIn::read`]).
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntryIn {
     #[serde(default, deserialize_with = "given")]
-    user: Option<String>,
+    pub(crate) user: Option<String>,
     #[serde(default, deserialize_with = "given")]
-    group: Option<String>,
+    pub(crate) group: Option<String>,
     #[serde(default, deserialize_with = "given")]
-    email: Option<String>,
+    pub(crate) email: Option<String>,
     #[serde(default, deserialize_with = "given")]
-    everyone: Option<bool>,
+    pub(crate) everyone: Option<bool>,
 }
 
 /// Why an entry of a body is not taken: the sentence, never a value.
@@ -374,7 +498,7 @@ impl EntryIn {
                 .map(|group| Asked::Entry(Named::Group(group)))
                 .map_err(|_| EntryProblem::Bounds { member: "group" }),
             (None, None, Some(email), false) => {
-                if takes == Takes::Administrators && Address::check(&email).is_err() {
+                if Address::check(&email).is_err() {
                     return Err(EntryProblem::NotAnAddress);
                 }
                 Ok(Asked::Email(email))
@@ -393,7 +517,7 @@ impl EntryIn {
 /// What an entry names: `user`, `group`, `everyone: true`, or a pending
 /// address (`email` beside it in [`EntryView`], and `pending: true`), one
 /// of them.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NamedView<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<Cow<'a, str>>,
@@ -434,13 +558,15 @@ where
     Option::<String>::deserialize(deserializer).map(|text| Some(text.map(Cow::Owned)))
 }
 
-/// An entry of a list as the API answers it, wherever it is answered (the
-/// API, the tool, the log): what it names; a person's `name` and `email`
-/// (each null when not known), or a pending entry's address in `email`;
-/// who added it and when. The one writer of an entry, which the tool reads
-/// back.
+/// Who an entry or a Grant names, as it is answered wherever it is (the
+/// API, the tool's `--json`, a log record, the `through` of a refusal and
+/// of the Operation log): what it names; a person's `name` and `email`
+/// where the answer has them (each null when not known), or a pending
+/// entry's address in `email`. Exactly one of `user`, `group`, `email`
+/// (with `pending`) and `everyone` is there, the others left out. The one
+/// writer of a holder's JSON, which the tool reads back.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub struct EntryView<'a> {
+pub struct HolderView<'a> {
     #[serde(flatten)]
     pub named: NamedView<'a>,
     #[serde(
@@ -455,25 +581,37 @@ pub struct EntryView<'a> {
         deserialize_with = "present"
     )]
     pub email: Option<Option<Cow<'a, str>>>,
-    pub added_by: Cow<'a, str>,
-    pub added_at: Timestamp,
 }
 
-impl<'a> EntryView<'a> {
-    pub fn of(entry: &'a Entry) -> Self {
-        let person = entry.named.is_person();
-        let text = |text: &'a Option<String>| text.as_deref().map(Cow::Borrowed);
-        let email = if entry.named.is_pending() {
-            Some(Some(Cow::Borrowed(entry.named.stored_name())))
-        } else {
-            person.then(|| text(&entry.email))
-        };
+/// A person's name and email as the platform last read them at a sign-in,
+/// for the members a person's holder is answered with.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Shown<'a> {
+    pub name: Option<&'a str>,
+    pub email: Option<&'a str>,
+}
+
+impl<'a> HolderView<'a> {
+    /// What `named` names, with a person's `name` and `email` from `shown`
+    /// (null when not known); a pending address in `email`.
+    pub fn of(named: &'a Named, shown: Shown<'a>) -> Self {
+        let mut view = Self::bare(named);
+        if named.is_person() {
+            view.name = Some(shown.name.map(Cow::Borrowed));
+            view.email = Some(shown.email.map(Cow::Borrowed));
+        }
+        view
+    }
+
+    /// What `named` names, and nothing of a person but their id (a log
+    /// record); a pending address in `email`.
+    pub fn bare(named: &'a Named) -> Self {
         Self {
-            named: NamedView::of(&entry.named),
-            name: person.then(|| text(&entry.name)),
-            email,
-            added_by: Cow::Borrowed(&entry.added_by),
-            added_at: entry.added_at,
+            named: NamedView::of(named),
+            name: None,
+            email: named
+                .is_pending()
+                .then(|| Some(Cow::Borrowed(named.stored_name()))),
         }
     }
 
@@ -493,14 +631,142 @@ impl<'a> EntryView<'a> {
         }
         Cow::Borrowed("everyone")
     }
+
+    /// The kind of what it names.
+    pub fn kind(&self) -> EntryKind {
+        self.named.kind()
+    }
+
+    /// The same, owning its text: for a view an answer owns.
+    pub fn into_owned(self) -> HolderView<'static> {
+        let owned = |text: Option<Option<Cow<'a, str>>>| {
+            text.map(|text| text.map(|t| Cow::Owned(t.into_owned())))
+        };
+        HolderView {
+            named: self.named.into_owned(),
+            name: owned(self.name),
+            email: owned(self.email),
+        }
+    }
+}
+
+impl<'a> NamedView<'a> {
+    /// The Grant that decided, as the Authorization decision names it: a
+    /// person, a Group or everyone (`through`).
+    pub fn of_holder(holder: authz::Holder<'a>) -> Self {
+        let mut view = Self {
+            user: None,
+            group: None,
+            everyone: None,
+            pending: None,
+        };
+        match holder {
+            authz::Holder::User(id) => view.user = Some(Cow::Borrowed(id)),
+            authz::Holder::Group(group) => view.group = Some(Cow::Borrowed(group)),
+            authz::Holder::Everyone => view.everyone = Some(true),
+        }
+        view
+    }
+
+    /// The kind of what it names.
+    pub fn kind(&self) -> EntryKind {
+        if self.user.is_some() {
+            EntryKind::User
+        } else if self.group.is_some() {
+            EntryKind::Group
+        } else if self.pending == Some(true) {
+            EntryKind::Email
+        } else {
+            EntryKind::Everyone
+        }
+    }
+
+    /// The id or the Group it names; empty for everyone (and a pending
+    /// address, whose text is beside it in [`HolderView`]).
+    pub fn name(&self) -> &str {
+        self.user.as_deref().or(self.group.as_deref()).unwrap_or("")
+    }
+
+    /// The Grant that decided as two columns store it (`through_kind`,
+    /// `through_name`): `None` when the kind is null.
+    pub fn stored(kind: Option<EntryKind>, name: Option<String>) -> Option<NamedView<'static>> {
+        let text = Some(Cow::Owned(name.unwrap_or_default()));
+        let mut view = NamedView {
+            user: None,
+            group: None,
+            everyone: None,
+            pending: None,
+        };
+        match kind? {
+            EntryKind::User => view.user = text,
+            EntryKind::Group => view.group = text,
+            EntryKind::Everyone => view.everyone = Some(true),
+            // No decision is made through an address: not stored.
+            EntryKind::Email => return None,
+        }
+        Some(view)
+    }
+
+    /// The same, owning its text: for what outlives the decision (a
+    /// refusal sent to Application code, an Operation log entry).
+    pub fn into_owned(self) -> NamedView<'static> {
+        let owned = |text: Option<Cow<'a, str>>| text.map(|t| Cow::Owned(t.into_owned()));
+        NamedView {
+            user: owned(self.user),
+            group: owned(self.group),
+            everyone: self.everyone,
+            pending: self.pending,
+        }
+    }
+}
+
+/// An entry of a list as the API answers it, wherever it is answered (the
+/// API, the tool, the log): who it names ([`HolderView`]), who added it and
+/// when. The one writer of an entry, which the tool reads back.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct EntryView<'a> {
+    #[serde(flatten)]
+    pub holder: HolderView<'a>,
+    pub added_by: Cow<'a, str>,
+    pub added_at: Timestamp,
+}
+
+impl<'a> EntryView<'a> {
+    pub fn of(entry: &'a Entry) -> Self {
+        Self {
+            holder: HolderView::of(
+                &entry.named,
+                Shown {
+                    name: entry.name.as_deref(),
+                    email: entry.email.as_deref(),
+                },
+            ),
+            added_by: Cow::Borrowed(&entry.added_by),
+            added_at: entry.added_at,
+        }
+    }
+
+    /// What it names, as one text: the id, the Group, the address;
+    /// `everyone` for everyone.
+    pub fn who(&self) -> Cow<'_, str> {
+        self.holder.who()
+    }
 }
 
 words! {
     /// The lists that keep a pending address, as the log names them.
     PendingList {
         Administrators => "administrators",
+        /// A Resource's Grants.
+        Grants => "grants",
+        /// Whom an Application is shared with.
+        Sharing => "sharing",
+        /// An Application's Contributors.
+        Contributors => "contributors",
     }
 }
+
+sql_words!(PendingList, "a list the program does not know");
 
 words! {
     /// Why a pending address was not bound at a sign-in.
@@ -552,13 +818,74 @@ pub enum When {
 /// its generation and what each entry names, in order, for memory
 /// (crate::administrators).
 #[derive(Debug)]
-pub struct Bound {
+pub struct AdministratorsBound {
     pub generation: i64,
     pub named: Vec<Named>,
 }
 
-/// One pending entry of the administrators' list that a sign-in's address
-/// names: its row.
+/// A pending Grant made a person's by a binding: the person's Grant on the
+/// Resource as the binding left it, its revision and the Resource's counter
+/// (crate::resources installs it over what memory holds).
+#[derive(Debug)]
+pub struct GrantBound {
+    pub resource_id: i64,
+    /// The pending address the Grant was held by, as kept.
+    pub address: String,
+    pub level: AccessLevel,
+    pub granted_by: Option<String>,
+    pub granted_at: Option<Timestamp>,
+    /// The revision the person's Grant has now, which is the Resource's
+    /// counter after the binding.
+    pub revision: i64,
+}
+
+/// What one binding made, in the transaction that writes the person's
+/// record, for each list's memory once it is committed.
+#[derive(Debug, Default)]
+pub struct Bound {
+    pub administrators: Option<AdministratorsBound>,
+    pub grants: Vec<GrantBound>,
+    /// The Applications whose lists changed, by id: their lists are read
+    /// again in the same transaction (crate::registry).
+    pub applications: Vec<i64>,
+    /// One for each entry bound, in every list: what `pending-email-bound`
+    /// says once the transaction is committed ([`Bound::report`]).
+    pub records: Vec<BoundRecord>,
+}
+
+/// One pending entry a binding made the person's, as its record names it.
+#[derive(Debug)]
+pub struct BoundRecord {
+    list: PendingList,
+    resource: Option<ResourceName>,
+    application: Option<ApplicationName>,
+    /// The address as it was kept.
+    email: String,
+}
+
+impl Bound {
+    /// Whether nothing was bound.
+    pub fn is_empty(&self) -> bool {
+        self.administrators.is_none() && self.grants.is_empty() && self.applications.is_empty()
+    }
+
+    /// Says `pending-email-bound` for each entry bound to `person`: called
+    /// once the transaction is known to be committed, never before, so the
+    /// log never says a binding was made that the database does not hold.
+    pub fn report(&self, person: &UserId) {
+        for record in &self.records {
+            log::report(&PendingEmailBound {
+                list: record.list,
+                resource: record.resource.as_ref(),
+                application: record.application.as_ref(),
+                user: person.as_str(),
+                email: &record.email,
+            });
+        }
+    }
+}
+
+/// One pending entry that a sign-in's address names: its row.
 struct PendingRow {
     id: i64,
     name: String,
@@ -587,48 +914,171 @@ impl FromRow for NamedRow {
     }
 }
 
-/// Binds the pending entries the sign-in's address names, in `client`'s
-/// transaction (the one that writes the person's record, after it is
-/// written): a pending entry of the address, letter case ignored, becomes
-/// the person's entry in the same place, with the same `added_by` and
-/// `added_at`; when the person is on the list already, the pending entry
-/// goes. Nothing when the token brought no address, nor when the provider
-/// says it did not check it (said in the log at a sign-in). The
-/// administrators' list as it is after, when an entry was bound.
+/// A list the sign-in's address is pending in (the column `list`).
+struct PendingIn(PendingList);
+
+impl FromRow for PendingIn {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        column(row, "list").map(Self)
+    }
+}
+
+/// A pending Grant of the address: its Resource, the address as kept, its
+/// level, who set it and when.
+struct PendingGrant {
+    resource_id: i64,
+    resource: ResourceName,
+    name: String,
+    level: AccessLevel,
+    granted_by: Option<String>,
+    granted_at: Option<Timestamp>,
+}
+
+impl FromRow for PendingGrant {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            resource_id: column(row, "resource_id")?,
+            resource: ResourceName::from_stored(column(row, "resource")?),
+            name: column(row, "name")?,
+            level: column::<Stored<AccessLevel>>(row, "access")?.0,
+            granted_by: column(row, "granted_by")?,
+            granted_at: column::<Finite>(row, "granted_at")?.0,
+        })
+    }
+}
+
+/// The person's own Grant on a Resource, as a binding finds it.
+struct OwnGrant {
+    level: AccessLevel,
+}
+
+impl FromRow for OwnGrant {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        column::<Stored<AccessLevel>>(row, "access").map(|stored| Self { level: stored.0 })
+    }
+}
+
+/// A pending entry of an Application's list that the address names: its
+/// row, its Application (id and name), its list as the log names it, and
+/// the address as kept.
+struct PendingEntry {
+    id: i64,
+    application_id: i64,
+    /// `None` for a stored name that breaks the rule (edited by hand): the
+    /// log record then names no Application.
+    application: Option<ApplicationName>,
+    list: PendingList,
+    name: String,
+}
+
+impl FromRow for PendingEntry {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            id: column(row, "id")?,
+            application_id: column(row, "application_id")?,
+            application: ApplicationName::shaped(&column::<String>(row, "application")?).ok(),
+            list: column(row, "pending_list")?,
+            name: column(row, "name")?,
+        })
+    }
+}
+
+/// Binds the pending entries the sign-in's address names, in every list
+/// that keeps one, in `client`'s transaction (the one that writes the
+/// person's record, after it is written): a pending entry of the address,
+/// letter case ignored, becomes the person's entry in the same place, with
+/// the same `added_by` and `added_at` (a Grant its level, `granted_by` and
+/// `granted_at`); when the person is in the list already, the pending entry
+/// goes and theirs stays (a Grant: the higher of the two levels, with the
+/// `granted_by` and `granted_at` of the one that gave it). Nothing when the
+/// token brought no address, nor when the provider says it did not check
+/// it (said in the log once at a sign-in). What it made, for each list's
+/// memory once the transaction is committed.
 ///
-/// What it costs a sign-in that binds nothing: one indexed read
-/// (`administrators_pending`). One that binds takes the list's lock row,
-/// so bindings and changes of the list take turns.
+/// What it costs a sign-in that binds nothing: one statement, one round
+/// trip, of four index probes, each of a partial index of the pending
+/// addresses by `lower(name)`: `administrators_pending`,
+/// `grants_pending_address`, and `application_entries_pending_address`
+/// twice (sharing and the Contributors). One that binds takes, in each
+/// list it binds in, the locks a change of that list takes (the
+/// administrators' generation row; the Resource's row `FOR NO KEY UPDATE`;
+/// the Application's row `FOR UPDATE`), in the order of their ids, so
+/// bindings and changes take turns.
 pub async fn bind_at_sign_in<C: Prepared>(
     client: &C,
     person: &SignedInPerson<'_>,
     when: When,
-) -> Result<Option<Bound>, DbError> {
+) -> Result<Bound, DbError> {
     let Some(email) = person.email else {
-        return Ok(None);
+        return Ok(Bound::default());
     };
-    let pending = client
-        .query_opt(
-            "SELECT id, name FROM administrators WHERE kind = 'email' AND lower(name) = lower($1)",
+    let rows = client
+        .query(
+            "SELECT 'administrators' AS list WHERE EXISTS (
+                 SELECT 1 FROM administrators WHERE kind = 'email' AND lower(name) = lower($1))
+             UNION ALL
+             SELECT 'grants' WHERE EXISTS (
+                 SELECT 1 FROM grants WHERE kind = 'email' AND lower(name) = lower($1))
+             UNION ALL
+             SELECT 'sharing' WHERE EXISTS (
+                 SELECT 1 FROM application_entries
+                  WHERE kind = 'email' AND lower(name) = lower($1) AND list = 'shared_with')
+             UNION ALL
+             SELECT 'contributors' WHERE EXISTS (
+                 SELECT 1 FROM application_entries
+                  WHERE kind = 'email' AND lower(name) = lower($1) AND list = 'contributors')",
             &[&email],
         )
         .await?;
-    if pending.is_none() {
-        return Ok(None);
+    let lists: Vec<PendingList> = all::<PendingIn>(&rows)?.into_iter().map(|l| l.0).collect();
+    if lists.is_empty() {
+        return Ok(Bound::default());
     }
     if person.verified == Verified::No {
         if when == When::SignIn {
             log::report(&PendingEmailNotBound {
-                list: PendingList::Administrators,
+                list: match lists.as_slice() {
+                    [one] => Some(*one),
+                    _ => None,
+                },
                 user: person.user.as_str(),
                 email,
                 reason: NotBound::NotVerified,
             });
         }
-        return Ok(None);
+        return Ok(Bound::default());
     }
-    // The list's lock, then the pending entry read again under it: a change
-    // or another binding of the same address may have come first.
+    let mut bound = Bound::default();
+    if lists.contains(&PendingList::Administrators) {
+        bound.administrators =
+            bind_administrators(client, person, email, &mut bound.records).await?;
+    }
+    if lists.contains(&PendingList::Grants) {
+        bound.grants = bind_grants(client, person, email, &mut bound.records).await?;
+    }
+    if lists.contains(&PendingList::Sharing) || lists.contains(&PendingList::Contributors) {
+        bound.applications = bind_entries(client, person, email, &mut bound.records).await?;
+    }
+    Ok(bound)
+}
+
+/// The administrators' list's part of [`bind_at_sign_in`].
+async fn bind_administrators<C: Prepared>(
+    client: &C,
+    person: &SignedInPerson<'_>,
+    email: &str,
+    records: &mut Vec<BoundRecord>,
+) -> Result<Option<AdministratorsBound>, DbError> {
+    // The list's lock, then the pending entry read under it: a change or
+    // another binding of the same address may have come first.
     let generation: i64 = column(
         &client
             .query_one(
@@ -674,12 +1124,252 @@ pub async fn bind_at_sign_in<C: Prepared>(
         )
         .await?;
     let named = administrators_named(client).await?;
-    log::report(&PendingEmailBound {
+    records.push(BoundRecord {
         list: PendingList::Administrators,
-        user: person.user.as_str(),
-        email: &pending.name,
+        resource: None,
+        application: None,
+        email: pending.name,
     });
-    Ok(Some(Bound { generation, named }))
+    Ok(Some(AdministratorsBound { generation, named }))
+}
+
+/// The Grants' part of [`bind_at_sign_in`]: under each Resource's row lock
+/// (as a write of its Grants takes it), each pending Grant of the address
+/// becomes the person's, or goes when the person holds one there already,
+/// which then has the higher of the two levels; the Resource's counter is
+/// raised from the Grants' sequence, as by any write of its Grants.
+async fn bind_grants<C: Prepared>(
+    client: &C,
+    person: &SignedInPerson<'_>,
+    email: &str,
+    records: &mut Vec<BoundRecord>,
+) -> Result<Vec<GrantBound>, DbError> {
+    client
+        .query(
+            "SELECT r.id FROM resources r
+              WHERE r.id IN (SELECT g.resource_id FROM grants g
+                              WHERE g.kind = 'email' AND lower(g.name) = lower($1))
+              ORDER BY r.id FOR NO KEY UPDATE OF r",
+            &[&email],
+        )
+        .await?;
+    let rows = client
+        .query(
+            "SELECT g.resource_id, r.name AS resource, g.name, g.access, g.granted_by,
+                    g.granted_at
+               FROM grants g JOIN resources r ON r.id = g.resource_id
+              WHERE g.kind = 'email' AND lower(g.name) = lower($1)
+              ORDER BY g.resource_id",
+            &[&email],
+        )
+        .await?;
+    let pending = all::<PendingGrant>(&rows)?;
+    let user = person.user.as_str();
+    let mut bound = Vec::with_capacity(pending.len());
+    for grant in pending {
+        let revision: i64 = column(
+            &client
+                .query_one("SELECT nextval('grant_revisions') AS revision", &[])
+                .await?,
+            "revision",
+        )?;
+        let own = client
+            .query_opt(
+                "SELECT access FROM grants
+                  WHERE resource_id = $1 AND kind = 'user' AND name = $2",
+                &[&grant.resource_id, &user],
+            )
+            .await?
+            .map(|row| OwnGrant::from_row(&row))
+            .transpose()?;
+        let kept = match own {
+            None => {
+                client
+                    .execute(
+                        "UPDATE grants SET kind = 'user', name = $3, revision = $4
+                          WHERE resource_id = $1 AND kind = 'email' AND name = $2",
+                        &[&grant.resource_id, &grant.name, &user, &revision],
+                    )
+                    .await?;
+                GrantKept::Pending
+            }
+            Some(own) => {
+                client
+                    .execute(
+                        "DELETE FROM grants WHERE resource_id = $1 AND kind = 'email' AND name = $2",
+                        &[&grant.resource_id, &grant.name],
+                    )
+                    .await?;
+                if grant.level > own.level {
+                    client
+                        .execute(
+                            "UPDATE grants SET access = $3, revision = $4, granted_by = $5,
+                                    granted_at = $6
+                              WHERE resource_id = $1 AND kind = 'user' AND name = $2",
+                            &[
+                                &grant.resource_id,
+                                &user,
+                                &grant.level.word(),
+                                &revision,
+                                &grant.granted_by,
+                                &grant.granted_at,
+                            ],
+                        )
+                        .await?;
+                    GrantKept::Pending
+                } else {
+                    client
+                        .execute(
+                            "UPDATE grants SET revision = $3
+                              WHERE resource_id = $1 AND kind = 'user' AND name = $2",
+                            &[&grant.resource_id, &user, &revision],
+                        )
+                        .await?;
+                    GrantKept::Own
+                }
+            }
+        };
+        client
+            .execute(
+                "UPDATE resources SET grants_revision = $2 WHERE id = $1",
+                &[&grant.resource_id, &revision],
+            )
+            .await?;
+        records.push(BoundRecord {
+            list: PendingList::Grants,
+            resource: Some(grant.resource),
+            application: None,
+            // Copied once an entry bound: the record and memory each keep
+            // the address.
+            email: grant.name.clone(),
+        });
+        let whole = match kept {
+            GrantKept::Pending => OwnGrantWhole {
+                level: grant.level,
+                granted_by: grant.granted_by,
+                granted_at: grant.granted_at,
+            },
+            GrantKept::Own => {
+                let row = client
+                    .query_one(
+                        "SELECT access, granted_by, granted_at FROM grants
+                          WHERE resource_id = $1 AND kind = 'user' AND name = $2",
+                        &[&grant.resource_id, &user],
+                    )
+                    .await?;
+                OwnGrantWhole::from_row(&row)?
+            }
+        };
+        bound.push(GrantBound {
+            resource_id: grant.resource_id,
+            address: grant.name,
+            level: whole.level,
+            granted_by: whole.granted_by,
+            granted_at: whole.granted_at,
+            revision,
+        });
+    }
+    Ok(bound)
+}
+
+/// Which Grant a binding kept on a Resource where the person held one.
+enum GrantKept {
+    /// The pending Grant's level, who set it and when.
+    Pending,
+    /// The person's own.
+    Own,
+}
+
+/// The person's own Grant whole: its level, who set it and when.
+struct OwnGrantWhole {
+    level: AccessLevel,
+    granted_by: Option<String>,
+    granted_at: Option<Timestamp>,
+}
+
+impl FromRow for OwnGrantWhole {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            level: column::<Stored<AccessLevel>>(row, "access")?.0,
+            granted_by: column(row, "granted_by")?,
+            granted_at: column::<Finite>(row, "granted_at")?.0,
+        })
+    }
+}
+
+/// The two lists of an Application's part of [`bind_at_sign_in`]: under
+/// each Application's row lock (as a change of its lists takes it), each
+/// pending entry of the address becomes the person's, in its place, or
+/// goes when the person is in that list already; the lists' generation is
+/// raised. The ids of the Applications changed.
+async fn bind_entries<C: Prepared>(
+    client: &C,
+    person: &SignedInPerson<'_>,
+    email: &str,
+    records: &mut Vec<BoundRecord>,
+) -> Result<Vec<i64>, DbError> {
+    client
+        .query(
+            "SELECT a.id FROM applications a
+              WHERE a.id IN (SELECT e.application_id FROM application_entries e
+                              WHERE e.kind = 'email' AND lower(e.name) = lower($1))
+              ORDER BY a.id FOR UPDATE OF a",
+            &[&email],
+        )
+        .await?;
+    let rows = client
+        .query(
+            "SELECT e.id, e.application_id, a.name AS application, e.name,
+                    CASE e.list WHEN 'contributors' THEN 'contributors' ELSE 'sharing' END
+                        AS pending_list
+               FROM application_entries e JOIN applications a ON a.id = e.application_id
+              WHERE e.kind = 'email' AND lower(e.name) = lower($1)
+              ORDER BY e.application_id, e.id",
+            &[&email],
+        )
+        .await?;
+    let user = person.user.as_str();
+    let mut changed: Vec<i64> = Vec::new();
+    for entry in all::<PendingEntry>(&rows)? {
+        // The person in that list already: the pending entry goes, and
+        // theirs stays; else it becomes theirs, in its place.
+        client
+            .execute(
+                "DELETE FROM application_entries p
+                  WHERE p.id = $1 AND EXISTS (
+                      SELECT 1 FROM application_entries o
+                       WHERE o.application_id = p.application_id AND o.list = p.list
+                         AND o.kind = 'user' AND o.name = $2)",
+                &[&entry.id, &user],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE application_entries SET kind = 'user', name = $2 WHERE id = $1",
+                &[&entry.id, &user],
+            )
+            .await?;
+        records.push(BoundRecord {
+            list: entry.list,
+            resource: None,
+            application: entry.application,
+            email: entry.name,
+        });
+        if changed.last() != Some(&entry.application_id) {
+            changed.push(entry.application_id);
+        }
+    }
+    for application in &changed {
+        client
+            .execute(
+                "UPDATE applications SET lists_generation = lists_generation + 1 WHERE id = $1",
+                &[application],
+            )
+            .await?;
+    }
+    Ok(changed)
 }
 
 /// What each entry of the administrators' list names, in order, read on
@@ -696,6 +1386,10 @@ log::record_type! {
     /// sign-in.
     PendingEmailBound<'a> = "pending-email-bound", Info {
         list: PendingList,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resource: Option<&'a ResourceName>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        application: Option<&'a ApplicationName>,
         user: &'a str,
         email: &'a str,
     }
@@ -705,7 +1399,9 @@ log::record_type! {
     /// A pending address of a list was not bound at a sign-in that brought
     /// it, and why.
     PendingEmailNotBound<'a> = "pending-email-not-bound", Warn {
-        list: PendingList,
+        /// Left out when the address is pending in more than one list.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        list: Option<PendingList>,
         user: &'a str,
         email: &'a str,
         reason: NotBound,
@@ -762,6 +1458,8 @@ mod tests {
         pin(
             &PendingEmailBound {
                 list: PendingList::Administrators,
+                resource: None,
+                application: None,
                 user: "u",
                 email: "a@x",
             },
@@ -770,7 +1468,7 @@ mod tests {
         );
         pin(
             &PendingEmailNotBound {
-                list: PendingList::Administrators,
+                list: Some(PendingList::Administrators),
                 user: "u",
                 email: "a@x",
                 reason: NotBound::NotVerified,

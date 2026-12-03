@@ -237,7 +237,7 @@ fn writing_through_a_read_declaration_or_a_read_grant_is_refused_as_deployed() {
         refusal_of(&refused),
         json!({
             "reason": "no-grant", "resource": DEVOPS, "user": BUILDER,
-            "needed": "write", "held": "read", "contact": CONTACT
+            "needed": "write", "held": "read", "through": { "group": "builder" }, "contact": CONTACT
         }),
         "{}",
         refused.describe()

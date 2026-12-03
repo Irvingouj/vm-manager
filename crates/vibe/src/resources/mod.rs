@@ -94,7 +94,7 @@ use crate::storage::{Directory, Files, Location};
 
 use self::connection::sealed;
 use self::read_back::GrantOfResource;
-use self::resource::{Database, Granted, Grants, Reach, ReportedOnce, Texts, unserved};
+use self::resource::{Database, Grants, Reach, ReportedOnce, Texts, unserved};
 
 words! {
     /// The kinds of Resource there are, as the manifest, the API, the
@@ -164,6 +164,7 @@ pub(crate) type StoredLevel = crate::words::Stored<AccessLevel>;
 mod check;
 mod connection;
 mod grants;
+mod holders;
 mod read_back;
 mod register;
 mod resource;
@@ -252,12 +253,14 @@ const WRITE_TURN_WAIT: Duration = Duration::from_secs(10);
 /// Platform administrators see and stop: Bounds and costs".
 pub const WRITE_ROW_WAIT: Duration = Duration::from_secs(10);
 
-/// What setting or revoking a Grant changed: `was` is the level the Group
-/// held just before, `None` for none.
+/// What setting or revoking a Grant changed: `was` is the level the
+/// holder held just before, `None` for none; `holder` is who holds it (an
+/// address the platform knows one person by is that person).
 #[derive(Debug, PartialEq, Eq)]
 pub struct GrantChange {
     pub changed: bool,
     pub was: Option<AccessLevel>,
+    pub holder: Named,
 }
 
 /// What writing a Grant came to.
@@ -265,9 +268,11 @@ pub struct GrantChange {
 pub enum GrantWritten {
     /// The write is certainly made (or certainly changed nothing).
     Written(GrantChange),
-    /// A Grant for a Group that held none, on a Resource that holds
+    /// A Grant for a holder that held none, on a Resource that holds
     /// [`MAX_GRANTS`]: nothing was written.
     TooMany,
+    /// More than one person is known by the address: nothing was written.
+    AmbiguousEmail(String),
     NoSuchResource,
     /// The program is still finding the Resource out: nothing was sent.
     Unknown,
@@ -282,20 +287,27 @@ enum WrittenGrant {
         was: Option<AccessLevel>,
         revision: i64,
         granted_at: Timestamp,
+        holder: Named,
     },
     Unchanged {
         was: Option<AccessLevel>,
+        holder: Named,
     },
     Revoked {
         was: Option<AccessLevel>,
         revision: i64,
+        holder: Named,
     },
     TooMany,
+    AmbiguousEmail(String),
     NoSuchResource,
 }
 
 pub use crate::resource_name::{Group, NotAGroup, NotAResourceName, ResourceName};
 pub use crate::user::fits_text;
+use crate::who::{Asked, Named, People, Resolved, resolved_to_add};
+pub use grants::{Confirmation, Confirmed, GrantWrite, confirmation};
+use holders::Holders;
 
 /// Whether a Resource of `kind` takes `level`: a Storage Resource has
 /// read and write only (blackbox/CONTRACT.md, "Storage: Grants on it").
@@ -409,7 +421,7 @@ impl Resources {
                     .await?;
                 let grants = transaction
                     .query(
-                        "SELECT g.resource_id, g.group_name, g.access, g.revision,
+                        "SELECT g.resource_id, g.kind, g.name, g.access, g.revision,
                                     g.granted_by, g.granted_at
                                FROM grants g",
                         &[],
@@ -434,12 +446,12 @@ impl Resources {
             unknown: AtomicUsize::new(0),
             reading_back,
         };
-        let mut read: BTreeMap<i64, BTreeMap<Group, Granted>> = BTreeMap::new();
+        let mut read: BTreeMap<i64, Holders> = BTreeMap::new();
         for row in &grants {
             let GrantOfResource { resource, grant } = GrantOfResource::from_row(row)?;
             read.entry(resource)
                 .or_default()
-                .insert(grant.group, grant.granted);
+                .insert(grant.holder, grant.granted);
         }
         let mut unknown = Vec::new();
         let mut all = BTreeMap::new();
@@ -557,7 +569,7 @@ impl Resources {
             created_by,
             created_at,
             grants: RwLock::new(Grants::Known {
-                grants: BTreeMap::new(),
+                grants: Holders::default(),
                 revision: grants_revision,
             }),
             writes: tokio::sync::Mutex::new(()),
@@ -571,6 +583,51 @@ impl Resources {
     /// The Resource `name`, if one is registered. From memory.
     pub fn get(&self, name: &str) -> Option<Arc<Resource>> {
         self.all.read().get(name).map(Arc::clone)
+    }
+
+    /// The name and email of each person among `holders`, as the platform
+    /// last read them: one query, none when no holder is a person.
+    pub async fn people<'a>(
+        &self,
+        holders: impl Iterator<Item = &'a Named> + Send,
+    ) -> Result<People, DbError> {
+        // No person among them: no connection is taken, so a Resource whose
+        // Grants name only Groups, addresses or everyone is answered from
+        // memory while the platform database cannot be reached.
+        let people: Vec<&Named> = holders.filter(|named| named.is_person()).collect();
+        if people.is_empty() {
+            return Ok(People::default());
+        }
+        self.database
+            .pool()
+            .run(async |client: &mut Client| People::of(&*client, people.into_iter()).await)
+            .await
+    }
+
+    /// What `asked` names, an address resolved to the one person known by
+    /// it, else kept pending (`who::resolved_to_add`): one indexed read.
+    pub async fn resolved(&self, asked: Asked) -> Result<Resolved, DbError> {
+        // Only an address is looked up: a holder named outright needs no
+        // connection (and is answered while the database cannot be reached).
+        let asked = match asked {
+            Asked::Entry(named) => return Ok(Resolved::Named(named)),
+            email @ Asked::Email(_) => email,
+        };
+        self.database
+            .pool()
+            .run(async |client: &mut Client| resolved_to_add(&*client, asked).await)
+            .await
+    }
+
+    /// The Resource whose row's id is `id`, from memory: a pass over the
+    /// Resources (at most [`MAX_RESOURCES`]), for a binding at a sign-in
+    /// only, never a request.
+    fn by_id(&self, id: i64) -> Option<Arc<Resource>> {
+        self.all
+            .read()
+            .values()
+            .find(|resource| resource.id == id)
+            .map(Arc::clone)
     }
 
     /// The directories of the Storage Resources registered, for the check
@@ -722,7 +779,7 @@ mod tests {
         assert!(!reading_wins(&unknown, 7, 2));
         assert!(!reading_wins(&unknown, 8, 4));
         let known = Grants::Known {
-            grants: BTreeMap::new(),
+            grants: Holders::default(),
             revision: 9,
         };
         assert!(!reading_wins(&known, 7, 4));

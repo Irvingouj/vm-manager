@@ -42,8 +42,8 @@ use crate::platform_db::{Client, DbError, PlatformDatabase, Prepared, all, colum
 use crate::task::OwnedTask;
 use crate::user::{ProviderGroup, User, UserId};
 use crate::who::{
-    Address, Asked, Bound, Entry, EntryKind, EntryView, Named, Person, administrators_named,
-    person_of,
+    Address, AdministratorsBound, Asked, Entry, EntryKind, EntryView, Named, Person,
+    administrators_named, person_of,
 };
 
 /// The most entries the list holds.
@@ -580,7 +580,7 @@ impl Administrators {
     }
 
     /// A binding at a sign-in, committed: put in memory.
-    pub fn bound(&self, bound: Bound) {
+    pub fn bound(&self, bound: AdministratorsBound) {
         self.install(bound.generation, bound.named.into());
     }
 

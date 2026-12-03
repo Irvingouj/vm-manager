@@ -116,6 +116,7 @@ use crate::resources::{Resource, Resources, read_back_deadline};
 use crate::runner::InFlight;
 use crate::statement;
 use crate::version_number::VersionNumber;
+use crate::who::NamedView;
 
 /// What an `operations-busy` record says: the one operation that was not run
 /// (its Application and Resource), or the problem in words.
@@ -221,7 +222,7 @@ impl Refusal {
     /// operation needing `needed` on the Resource `name` by `user`. On the
     /// own database only `no-request` refuses, and it names no Resource.
     fn of(
-        reason: authz::Reason,
+        reason: authz::Reason<'_>,
         needed: AccessLevel,
         name: &str,
         user: &crate::user::UserId,
@@ -293,7 +294,11 @@ impl Refusal {
                     needed.word()
                 ),
             ),
-            authz::Reason::NoGrant { held, needed } => {
+            authz::Reason::NoGrant {
+                held,
+                through,
+                needed,
+            } => {
                 let contact = resource.map(|r| r.contact());
                 let contact = contact.as_deref().unwrap_or("");
                 let holds = held.map_or_else(
@@ -308,8 +313,9 @@ impl Refusal {
                     },
                     needed,
                     held,
+                    through,
                     format!(
-                        "the User {:?} holds {holds} on {name:?} through their Groups and this operation needs {:?}: ask {contact} for access",
+                        "the User {:?} holds {holds} on {name:?} and this operation needs {:?}: ask {contact} for access; a Platform administrator can give it to the person, to a Group they are in, or to everyone",
                         user.as_str(),
                         needed.word()
                     ),
@@ -957,12 +963,15 @@ impl PlatformGateway {
         in_flight: &InFlight,
         activity: Activity,
     ) -> (On, Option<Refusal>) {
-        let groups = in_flight.user.group_names();
+        let deciding = in_flight.user.deciding();
+        let user = deciding.id;
+        let groups = deciding.groups;
         match target {
             Target::Own | Target::Tx(_) => {
                 let decision = authz::decide(&Question {
                     request_in_flight: activity.is_in_flight(),
                     actor,
+                    user,
                     own_database: true,
                     groups: &groups,
                     declared: None,
@@ -971,7 +980,7 @@ impl PlatformGateway {
                     needed,
                 });
                 let refusal = match decision {
-                    authz::Decision::Allow => None,
+                    authz::Decision::Allow { .. } => None,
                     // Only `no-request` refuses on the own database.
                     authz::Decision::Refuse(_) => Some(Refusal::no_request()),
                 };
@@ -990,52 +999,77 @@ impl PlatformGateway {
                 };
                 let declared = declaration.filter(|d| d.kind == kind).map(|d| d.level);
                 let resource = found.filter(|r| r.kind == kind);
+                // What is decided, and the Grant that decided, owned: the
+                // operation runs on another thread, beyond the lock on the
+                // Grants that lent the holder's name (one copy of an id or a
+                // Group, for an operation that came to the check of a
+                // Grant).
                 let decide = |grants: &[authz::Grant<'_>]| {
-                    authz::decide(&Question {
+                    let decision = authz::decide(&Question {
                         request_in_flight: activity.is_in_flight(),
                         actor,
+                        user,
                         own_database: false,
                         groups: &groups,
                         declared,
                         registered: resource.is_some(),
                         grants,
                         needed,
-                    })
+                    });
+                    let (through, came) = match decision {
+                        authz::Decision::Allow { through }
+                        | authz::Decision::Refuse(authz::Reason::NoGrant { through, .. }) => (
+                            through.map(|holder| NamedView::of_holder(holder).into_owned()),
+                            Came::ToTheGrant,
+                        ),
+                        authz::Decision::Refuse(_) => (None, Came::NotToTheGrant),
+                    };
+                    let refusal = match decision {
+                        authz::Decision::Allow { .. } => None,
+                        authz::Decision::Refuse(reason) => Some(Refusal::of(
+                            reason,
+                            needed,
+                            name,
+                            &in_flight.user.id,
+                            resource.as_deref(),
+                            kinds,
+                        )),
+                    };
+                    Decided {
+                        refusal,
+                        through,
+                        came,
+                    }
                 };
                 // Grants memory does not know now: asked with none, so that
                 // the refusals checked before the Grant are given as ever,
                 // and `grants-unknown` in place of the Grant's.
-                let (decision, known) = match &resource {
-                    Some(resource) => match resource.with_grants(decide) {
-                        Some(decision) => (decision, true),
-                        None => (decide(&[]), false),
+                let decided = match &resource {
+                    Some(resource) => match resource.with_grants(user, &groups, decide) {
+                        Some(decided) => decided,
+                        None => {
+                            let decided = decide(&[]);
+                            match decided.came {
+                                // Allowed or `no-grant` with no Grant known.
+                                Came::ToTheGrant => Decided {
+                                    refusal: Some(Refusal::grants_unknown(name)),
+                                    through: None,
+                                    came: Came::ToTheGrant,
+                                },
+                                Came::NotToTheGrant => decided,
+                            }
+                        }
                     },
-                    None => (decide(&[]), true),
-                };
-                let refusal = match decision {
-                    authz::Decision::Allow
-                    | authz::Decision::Refuse(authz::Reason::NoGrant { .. })
-                        if !known =>
-                    {
-                        Some(Refusal::grants_unknown(name))
-                    }
-                    authz::Decision::Allow => None,
-                    authz::Decision::Refuse(reason) => Some(Refusal::of(
-                        reason,
-                        needed,
-                        name,
-                        &in_flight.user.id,
-                        resource.as_deref(),
-                        kinds,
-                    )),
+                    None => decide(&[]),
                 };
                 // Copied: the operation runs on another thread, beyond the
                 // Application's call that lent the name.
                 let on = On::Resource {
                     name: name.to_owned(),
                     resource,
+                    through: decided.through,
                 };
-                (on, refusal)
+                (on, decided.refusal)
             }
         }
     }
@@ -1349,7 +1383,26 @@ enum On {
         name: String,
         /// `None` when not registered (then it was refused).
         resource: Option<Arc<Resource>>,
+        /// The Grant that decided, for its Operation log entry.
+        through: Option<NamedView<'static>>,
     },
+}
+
+/// What the Authorization decision of an operation on a Resource came to:
+/// its refusal, if refused, the Grant that decided, and whether it came to
+/// the check of a Grant.
+struct Decided {
+    refusal: Option<Refusal>,
+    through: Option<NamedView<'static>>,
+    came: Came,
+}
+
+/// Whether a decision came to the check of a Grant (allowed, or refused
+/// `no-grant`) or was refused before it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Came {
+    ToTheGrant,
+    NotToTheGrant,
 }
 
 impl On {
@@ -1358,6 +1411,15 @@ impl On {
         match self {
             On::Own => None,
             On::Resource { name, .. } => Some(name),
+        }
+    }
+
+    /// The Grant that decided; `None` on the own database, and for an
+    /// operation that did not come to the check of a Grant.
+    fn through(&self) -> Option<&NamedView<'static>> {
+        match self {
+            On::Own => None,
+            On::Resource { through, .. } => through.as_ref(),
         }
     }
 
@@ -1432,6 +1494,7 @@ impl Work {
             statement: Some(&self.statement),
             transaction: self.transaction.as_deref(),
             host: None,
+            through: self.target.through(),
         }
     }
 

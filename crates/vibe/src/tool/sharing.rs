@@ -306,11 +306,10 @@ impl Change {
 
 /// The reasons a refusal ends with exit code `3`; any other refusal is a
 /// failure (`1`).
-const REFUSED: [RefusalReason; 6] = [
+const REFUSED: [RefusalReason; 5] = [
     RefusalReason::NotAContributor,
     RefusalReason::NotShared,
     RefusalReason::NotFound,
-    RefusalReason::UnknownEmail,
     RefusalReason::AmbiguousEmail,
     RefusalReason::LastContributor,
 ];
@@ -485,10 +484,12 @@ pub(super) async fn change(change: Change, args: &Changed) -> Result<Done, Endin
 
 /// One entry in words: a person by their name and email when known, and
 /// their id; a Group as a Group; everyone as everyone who can sign in to
-/// the installation. With OIDC a person the platform never saw sign in is
+/// the installation; a pending address as pending until the person's first
+/// sign-in with it. With OIDC a person the platform never saw sign in is
 /// said so beside their id (a mistyped id shows there); the stand-in keeps
 /// no record of people, so nothing is said there.
 pub(super) fn entry_words(kept: &Kept, entry: &EntryView<'_>) -> String {
+    let entry = &entry.holder;
     let text = |text: Option<&Cow<'_, str>>| text.map(|text| Theirs::from(&**text));
     if let Some(id) = entry.named.user.as_ref().map(|id| Theirs::from(&**id)) {
         let (name, email) = (
@@ -517,6 +518,13 @@ pub(super) fn entry_words(kept: &Kept, entry: &EntryView<'_>) -> String {
         return format!(
             "everyone who can sign in to {}",
             Theirs::from(kept.domain.as_str())
+        );
+    }
+    if entry.named.pending == Some(true)
+        && let Some(address) = text(entry.email.as_ref().and_then(Option::as_ref))
+    {
+        return format!(
+            "{address} (pending: nobody has signed in here with it yet; it is the person's from their first sign-in with that address)"
         );
     }
     "an entry this tool does not know".to_owned()

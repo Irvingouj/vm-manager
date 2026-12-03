@@ -72,6 +72,7 @@ mod tests {
             of(
                 Why::NoGrant {
                     held: None,
+                    through: None,
                     needed: AccessLevel::Read,
                 },
                 plain,
@@ -79,6 +80,7 @@ mod tests {
             of(
                 Why::NoGrant {
                     held: Some(AccessLevel::Structure),
+                    through: Some(authz::Holder::Group("analysts")),
                     needed: AccessLevel::Read,
                 },
                 plain,

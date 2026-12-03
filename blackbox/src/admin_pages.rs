@@ -721,9 +721,66 @@ pub fn while_two_readings_run<T>(vm: &Vm, during: impl FnOnce() -> T) -> T {
 // full: The Dashboard: a Resource's page and its Grants")
 // ---------------------------------------------------------------------------
 
+/// An installation with the stand-in sign-in and the Resource `name`
+/// registered.
+pub fn stand_in_world(name: &str) -> crate::scenario::Scenario {
+    let s = crate::scenario::Scenario::start_with(&crate::dashboard::stand_in_options());
+    s.register(name);
+    s
+}
+
 /// A Resource's page.
 pub fn resource_target(name: &str) -> String {
     format!("{RESOURCES}/{name}")
+}
+
+/// The page that asks for the Resource's name before `write` to everyone
+/// (CONTRACT.md, "A Grant is given to a person, a Group or everyone: The
+/// Dashboard").
+pub fn everyone_write_target(name: &str) -> String {
+    format!("{RESOURCES}/{name}/everyone-write")
+}
+
+/// The Resource the looks of the four kinds of Grant are taken on.
+pub const FOUR_KINDS_RESOURCE: &str = "holders";
+
+/// Registers [`FOUR_KINDS_RESOURCE`] over `db` with its read and write
+/// logins, with a Platform administrator's tool `credential`, and gives it
+/// one Grant of each kind: everyone `write` (confirmed with the name),
+/// `group` `read`, the person `user` `structure`, and `address` (which
+/// nobody signed in with: pending) `read`.
+pub fn four_kinds_of_grant(
+    site: &Site,
+    credential: &str,
+    db: &crate::shared_database::SharedDatabase,
+    group: &str,
+    user: &str,
+    address: &str,
+) {
+    use serde_json::json;
+    let post = |target: &str, body: &serde_json::Value| {
+        let answer = crate::tool::bearer(&site.at.vm, target, credential)
+            .method("POST")
+            .json(body)
+            .send();
+        assert!(
+            matches!(answer.status, 200 | 201),
+            "the harness's own setup: {target}\n{}",
+            answer.describe()
+        );
+    };
+    post(
+        "/v1/resources",
+        &crate::scenario::resource_body_with_write(FOUR_KINDS_RESOURCE, db, &db.reader, &db.writer),
+    );
+    let grants = format!("/v1/resources/{FOUR_KINDS_RESOURCE}/grants");
+    post(
+        &grants,
+        &json!({ "everyone": true, "access": "write", "confirm": FOUR_KINDS_RESOURCE }),
+    );
+    post(&grants, &json!({ "group": group, "access": "read" }));
+    post(&grants, &json!({ "user": user, "access": "structure" }));
+    post(&grants, &json!({ "email": address, "access": "read" }));
 }
 
 /// Where the form that sets a Grant posts.
@@ -840,7 +897,12 @@ pub fn error_words(page: &Page) -> String {
 /// One Grant as a Resource's page shows it.
 #[derive(Clone, Debug)]
 pub struct Granted {
+    /// `data-vm-grant`: the Group, the user id, the address, or `everyone`.
     pub group: String,
+    /// `data-vm-holder`: `group`, `user`, `email` or `everyone`.
+    pub holder: Option<String>,
+    /// Whether it has an element `data-vm-pending`.
+    pub pending: bool,
     pub access: Option<String>,
     pub by: Option<String>,
     pub at: Option<String>,
@@ -858,6 +920,8 @@ pub fn grants_shown(page: &Page) -> Vec<Granted> {
         .iter()
         .map(|e| Granted {
             group: e.attr("data-vm-grant").unwrap_or_default().to_owned(),
+            holder: e.attr("data-vm-holder").map(str::to_owned),
+            pending: e.has("data-vm-pending") || !e.with_attr("data-vm-pending").is_empty(),
             access: e.attr("data-vm-access").map(str::to_owned),
             by: e.attr("data-vm-granted-by").map(str::to_owned),
             at: e.attr("data-vm-granted-at").map(str::to_owned),
@@ -885,26 +949,38 @@ pub fn grant_form(page: &Page) -> crate::dashboard::Form {
     }
 }
 
-/// The value the Group field of the page's grant form holds.
+/// The value the field `who` (the Group, address or id) of the page's
+/// grant form holds.
 pub fn group_typed(page: &Page) -> Option<String> {
     let root = page.root();
     let forms = root.with_attr_value("data-vm-form", "grant");
     let form = forms.first()?;
     form.named("input")
         .into_iter()
-        .find(|i| i.attr("name") == Some("group"))
+        .find(|i| i.attr("name") == Some("who"))
         .map(|i| i.attr("value").unwrap_or_default().to_owned())
+}
+
+/// The value of the option of the grant form's `kind` that is `selected`.
+pub fn kind_chosen(page: &Page) -> Option<String> {
+    chosen_in(page, "grant", "kind")
 }
 
 /// The value of the option of the grant form's `access` that is `selected`.
 pub fn access_chosen(page: &Page) -> Option<String> {
+    chosen_in(page, "grant", "access")
+}
+
+/// The value of the `selected` option of the `select` named `name` in the
+/// first `form[data-vm-form=<form>]` of the page.
+fn chosen_in(page: &Page, form: &str, name: &str) -> Option<String> {
     let root = page.root();
-    let forms = root.with_attr_value("data-vm-form", "grant");
+    let forms = root.with_attr_value("data-vm-form", form);
     let form = forms.first()?;
     let select = form
         .named("select")
         .into_iter()
-        .find(|s| s.attr("name") == Some("access"))?;
+        .find(|s| s.attr("name") == Some(name))?;
     select
         .named("option")
         .iter()
@@ -912,18 +988,32 @@ pub fn access_chosen(page: &Page) -> Option<String> {
         .map(|o| o.attr("value").map_or_else(|| o.text(), str::to_owned))
 }
 
-/// The grant form of the Resource's page, filled as a person fills it and
-/// sent as a browser sends it from that page. The answer.
+/// The grant form of the Resource's page, filled as a person fills it to
+/// give a Group `access`, and sent as a browser sends it from that page.
+/// The answer.
 pub fn set_access(
     dashboard: &Dashboard<'_>,
     resource: &str,
     group: &str,
     access: &str,
 ) -> Response {
+    set_grant(dashboard, resource, "group", group, access)
+}
+
+/// The grant form of the Resource's page with `kind`, `who` and `access`
+/// chosen and typed as a person does, sent as a browser sends it from that
+/// page. The answer.
+pub fn set_grant(
+    dashboard: &Dashboard<'_>,
+    resource: &str,
+    kind: &str,
+    who: &str,
+    access: &str,
+) -> Response {
     let page = dashboard.page(
         &resource_target(resource),
         200,
-        &format!("the page of {resource:?}, to give {group:?} {access:?}"),
+        &format!("the page of {resource:?}, to give {kind} {who:?} {access:?}"),
     );
     let form = grant_form(&page);
     let action = page.action_of(&form);
@@ -931,7 +1021,7 @@ pub fn set_access(
         .form_request_from(
             &page.response,
             &crate::browser::target_of(&action),
-            &form.body(&[("group", group), ("access", access)]),
+            &form.body(&[("kind", kind), ("who", who), ("access", access)]),
         )
         .send()
 }

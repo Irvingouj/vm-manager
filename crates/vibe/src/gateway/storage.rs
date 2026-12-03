@@ -389,6 +389,7 @@ impl StorageWork {
             statement: Some(&self.statement),
             transaction: None,
             host: None,
+            through: self.target.through(),
         }
     }
 

@@ -34,7 +34,7 @@ use crate::oidc::connection::{GroupsCounts, Stored};
 use crate::oplog::{LoggedEntry, Outcome};
 use crate::registry::{AdminApplication, DeclaredAccess};
 use crate::resource_name::ResourceName;
-use crate::resources::{Group, ResourceKind};
+use crate::resources::ResourceKind;
 use crate::sign_in::SignInWay;
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Role};
 use crate::who::{Entry, EntryKind, Named};
@@ -935,7 +935,9 @@ fn entry_html(
     let shown_time = when_second(entry.time);
     let dash = "\u{2014}";
     html! {
-        li.entry data-vm-entry=(id) data-vm-outcome=(outcome.word()) data-vm-time=(time) {
+        li.entry data-vm-entry=(id) data-vm-outcome=(outcome.word()) data-vm-time=(time)
+            data-vm-through=[entry.through.as_ref().map(|through| through.kind().word())]
+        {
             div.entry-line {
                 (outcome_mark(outcome))
                 time datetime=(time) { (shown_time) }
@@ -1020,6 +1022,16 @@ fn entry_html(
                             @match value {
                                 Some(value) => { code { (value) } }
                                 None => { (dash) }
+                            }
+                        }
+                    }
+                    @if let Some(through) = &entry.through {
+                        dt { "Through" }
+                        dd data-vm-through-holder {
+                            @match through.kind() {
+                                EntryKind::Group => { "the Group " code { (through.name()) } }
+                                EntryKind::User => { "their own Grant" }
+                                _ => { "everyone's Grant" }
                             }
                         }
                     }
@@ -1461,16 +1473,32 @@ fn resource_card(view: &AdminResourceView) -> Markup {
                     p.desc { (view.description) }
                 }
                 @if view.grants.is_empty() {
-                    p.soft { "No Group holds a Grant on it, so nobody's request reaches it." }
+                    p.soft { "No Group, person or address holds a Grant on it, nor everyone, so nobody's request reaches it." }
                 } @else {
                     ul.grants aria-label="Grants" {
                         @for grant in &view.grants {
-                            li data-vm-grant=(grant.group) data-vm-access=(grant.access.word()) {
-                                (theme::icon(Icon::Group, "The Group"))
-                                span.g { (grant.group) }
-                                (no_effect(&grant.group))
+                            @let kind = grant.holder.kind();
+                            @let who = grant.holder.who();
+                            li data-vm-holder=(kind.word()) data-vm-grant=(who) data-vm-access=(grant.access.word())
+                                data-vm-granted-by=[grant.granted_by.as_deref()]
+                                data-vm-granted-at=[grant.granted_at.map(|at| at.text())]
+                            {
+                                (holder_mark(kind))
+                                span.g {
+                                    @match kind {
+                                        EntryKind::Everyone => "Everyone who can sign in",
+                                        _ => (who),
+                                    }
+                                }
+                                @if kind == EntryKind::Group { (no_effect(&who)) }
+                                @if kind == EntryKind::Email {
+                                    span.unseen data-vm-pending { (Icon::Pending.svg()) "pending" }
+                                }
                                 " "
                                 span.lv-pill { (grant.access.word()) }
+                                @if kind == EntryKind::Everyone && grant.access == AccessLevel::Write {
+                                    (everyone_writes())
+                                }
                             }
                         }
                     }
@@ -1508,10 +1536,34 @@ fn resource_card(view: &AdminResourceView) -> Markup {
 /// fields.
 #[derive(Default)]
 pub(crate) struct GrantForm {
-    pub(crate) group: String,
+    /// The kind chosen, when it is one of the four.
+    pub(crate) kind: Option<EntryKind>,
+    pub(crate) who: String,
     pub(crate) access: Option<String>,
-    pub(crate) group_error: Option<String>,
+    pub(crate) kind_error: Option<String>,
+    pub(crate) who_error: Option<String>,
     pub(crate) access_error: Option<String>,
+}
+
+/// The mark of the kind of a Grant's holder, named for a screen reader.
+fn holder_mark(kind: EntryKind) -> Markup {
+    match kind {
+        EntryKind::Group => theme::icon(Icon::Group, "The Group"),
+        EntryKind::User => theme::icon(Icon::Person, "A person:"),
+        EntryKind::Email => theme::icon(Icon::Person, "A person by email address:"),
+        EntryKind::Everyone => theme::icon(Icon::Everyone, "Everyone:"),
+    }
+}
+
+/// The mark of a danger beside everyone's `write`: every person who can
+/// sign in can change what is in the Resource.
+fn everyone_writes() -> Markup {
+    html! {
+        span.mark--danger data-vm-danger {
+            (Icon::Warn.svg())
+            "Every person who can sign in can change what is in this Resource."
+        }
+    }
 }
 
 /// `GET /admin/resources/<name>`: the Resource, every Grant of it and the
@@ -1528,7 +1580,7 @@ pub(crate) fn resource_page(
     let main = html! {
         (page_title(name))
         @if let Some(noticed) = notice {
-            (notice_html(noticed.changed, noticed.group.as_str()))
+            (notice_html(noticed.changed, &noticed.holder))
         }
         article.card.res-card data-vm-resource=(name) data-vm-kind=(kind.word()) {
             p.over { (kind_words(Some(kind))) }
@@ -1551,17 +1603,17 @@ pub(crate) fn resource_page(
         section.section {
             h2 id="grants-heading" { "Grants" }
             @if read.grants.is_empty() {
-                p data-vm-empty { "No Group holds a Grant on this Resource, so nobody's request reaches it." }
+                p data-vm-empty { "No Group, person or address holds a Grant on this Resource, nor everyone, so nobody's request reaches it." }
             } @else {
                 ul.rows.grants-list aria-labelledby="grants-heading" {
                     @for grant in &read.grants {
-                        (grant_row(name, grant))
+                        (grant_row(name, grant, &read.people, viewer.records_people()))
                     }
                 }
             }
             @if read.grants_more > 0 {
                 p.soft data-vm-grants-more=(read.grants_more) {
-                    "And " (read.grants_more) " more: " code { "vibe admin revoke" } " takes one by its Group's name."
+                    "And " (read.grants_more) " more: " code { "vibe admin revoke" } " takes one by its holder."
                 }
             }
         }
@@ -1582,23 +1634,54 @@ pub(crate) fn resource_page(
     section_page(status, viewer, Section::Resources, name, &main)
 }
 
-/// One Grant of a Resource's page: the Group, its level, who set it and
-/// when (or "not recorded"), and the link that confirms its revoke.
-fn grant_row(resource_name: &str, grant: &crate::resources::GrantEntry) -> Markup {
+/// One Grant of a Resource's page: its holder (a Group, a person by name,
+/// address and id, a pending address, or everyone), its level, who set it
+/// and when (or "not recorded"), and the link that confirms its revoke.
+fn grant_row(
+    resource_name: &str,
+    grant: &crate::resources::GrantEntry,
+    people: &crate::who::People,
+    records: Records,
+) -> Markup {
     let access = grant.level.word();
     let recorded = match (grant.granted_by.as_deref(), grant.granted_at) {
         (Some(by), Some(at)) => Some((by, at)),
         _ => None,
     };
+    let kind = grant.holder.stored_kind();
+    let who = holder_name(&grant.holder);
+    let shown = people.shown(&grant.holder);
+    let person = Person::of(&grant.holder, shown.name, shown.email, records);
     html! {
-        li.grant-row data-vm-grant=(grant.group) data-vm-access=(access)
+        li.grant-row data-vm-holder=(kind.word()) data-vm-grant=(who) data-vm-access=(access)
             data-vm-granted-by=[recorded.map(|(by, _)| by)]
             data-vm-granted-at=[recorded.map(|(_, at)| at.text())]
         {
-            span.grant-name {
-                (theme::icon(Icon::Group, "The Group"))
-                span.g { (grant.group) }
-                (no_effect(grant.group.as_str()))
+            span.grant-name.who-is {
+                @match kind {
+                    EntryKind::Email => {
+                        (holder_mark(kind))
+                        span.lines {
+                            span.name { (who) }
+                            span.unseen data-vm-pending {
+                                (Icon::Pending.svg())
+                                "Nobody holds this until the person signs in with this address."
+                            }
+                        }
+                    }
+                    EntryKind::Everyone => {
+                        (holder_mark(kind))
+                        span.lines {
+                            span.name { "Everyone who can sign in" }
+                            @if grant.level == AccessLevel::Write { (everyone_writes()) }
+                        }
+                    }
+                    EntryKind::Group => {
+                        (person.row())
+                        (no_effect(who))
+                    }
+                    EntryKind::User => { (person.row()) }
+                }
             }
             span.lv-pill { (access) }
             span.grant-who {
@@ -1609,8 +1692,8 @@ fn grant_row(resource_name: &str, grant: &crate::resources::GrantEntry) -> Marku
                 }
             }
             a.btn.quiet.danger data-vm-revoke
-                href={(DashboardPath::Revoke(resource_name)) "?group=" (theme::path_segment(grant.group.as_str()))}
-                aria-label={"Revoke " (grant.group)}
+                href={(DashboardPath::Revoke(resource_name)) "?" (super::admin::holder_query(&grant.holder))}
+                aria-label={"Revoke " (revoked_words(&grant.holder))}
             {
                 (Icon::Cross.svg())
                 span { "Revoke" }
@@ -1618,6 +1701,43 @@ fn grant_row(resource_name: &str, grant: &crate::resources::GrantEntry) -> Marku
         }
     }
 }
+
+/// What `data-vm-grant` holds of a holder: the Group, the user id, the
+/// address, or `everyone`.
+fn holder_name(holder: &Named) -> &str {
+    match holder {
+        Named::Everyone => EntryKind::Everyone.word(),
+        other => other.stored_name(),
+    }
+}
+
+/// A holder in a few words, for a sentence and a screen reader.
+fn holder_words(holder: &Named) -> String {
+    match holder.stored_kind() {
+        EntryKind::Group => format!("the Group {}", holder.stored_name()),
+        EntryKind::User => format!("the person {}", holder.stored_name()),
+        EntryKind::Email => format!("the address {}", holder.stored_name()),
+        EntryKind::Everyone => "everyone who can sign in".to_owned(),
+    }
+}
+
+/// Whom a revoke link names for a screen reader: a Group by its name, as
+/// before there were other holders ("Revoke sre"); any other in words.
+fn revoked_words(holder: &Named) -> String {
+    match holder.stored_kind() {
+        EntryKind::Group => holder.stored_name().to_owned(),
+        _ => holder_words(holder),
+    }
+}
+
+/// The kinds of holder the form offers, in its order: its value and its
+/// words.
+const KINDS: [(EntryKind, &str); 4] = [
+    (EntryKind::Group, "A Group"),
+    (EntryKind::Email, "A person, by email address"),
+    (EntryKind::User, "A person, by user id"),
+    (EntryKind::Everyone, "Everyone who can sign in"),
+];
 
 /// The form that sets a Grant on a Resource.
 fn grant_form(resource_name: &str, kind: ResourceKind, form: &GrantForm) -> Markup {
@@ -1633,17 +1753,33 @@ fn grant_form(resource_name: &str, kind: ResourceKind, form: &GrantForm) -> Mark
             help.to_owned()
         }
     };
+    let chosen = form.kind.unwrap_or(EntryKind::Group);
     html! {
-        form.card data-vm-form="grant" aria-label="Access for a Group" method="post" action=(DashboardPath::Access(resource_name)) {
+        form.card data-vm-form="grant" aria-label="Give access" method="post" action=(DashboardPath::Access(resource_name)) {
             div.field {
-                label for="group" { "Group" }
-                p.help id="group-help" { "Written exactly as the company's directory names it." }
+                label for="kind" { "Give access to" }
                 div.control {
-                    input id="group" type="text" name="group" value=(form.group) autocomplete="off" spellcheck="false"
-                        aria-describedby=(described("group-help", "group-error", form.group_error.as_deref()))
-                        aria-invalid=[form.group_error.is_some().then_some("true")];
+                    select id="kind" name="kind"
+                        aria-describedby=[form.kind_error.as_ref().map(|_| "kind-error")]
+                        aria-invalid=[form.kind_error.is_some().then_some("true")]
+                    {
+                        @for (value, words) in KINDS {
+                            option value=(value.word()) selected[value == chosen] { (words) }
+                        }
+                    }
+                    (theme::chevron())
                 }
-                @if let Some(words) = &form.group_error { (field_error("group", words)) }
+                @if let Some(words) = &form.kind_error { (field_error("kind", words)) }
+            }
+            div.field {
+                label for="who" { "Group, address or id" }
+                p.help id="who-help" { "Written exactly as the company's directory names it. Left empty for everyone." }
+                div.control {
+                    input id="who" type="text" name="who" value=(form.who) autocomplete="off" spellcheck="false"
+                        aria-describedby=(described("who-help", "who-error", form.who_error.as_deref()))
+                        aria-invalid=[form.who_error.is_some().then_some("true")];
+                }
+                @if let Some(words) = &form.who_error { (field_error("who", words)) }
             }
             div.field {
                 label for="access" { "Access" }
@@ -1662,10 +1798,79 @@ fn grant_form(resource_name: &str, kind: ResourceKind, form: &GrantForm) -> Mark
                 }
                 @if let Some(words) = &form.access_error { (field_error("access", words)) }
             }
-            p.help id="access-help" { "Giving a Group that holds a Grant another level changes it. A Grant holds at once in every Application." }
+            p.help id="access-help" { "Giving a holder that has a Grant another level changes it. A Grant holds at once in every Application." }
             div.form-actions { button type="submit" class="primary" { "Set access" } }
         }
     }
+}
+
+/// What was typed on the page that asks before everyone is given `write`,
+/// and the error beside the field.
+#[derive(Default)]
+pub(crate) struct ConfirmForm {
+    pub(crate) typed: String,
+    pub(crate) error: Option<&'static str>,
+}
+
+/// `GET /admin/resources/<name>/everyone-write`: what `write` to everyone
+/// means, and the form that makes it with the Resource's name typed.
+pub(crate) fn everyone_write(
+    viewer: &Viewer<'_>,
+    name: &str,
+    status: StatusCode,
+    form: &ConfirmForm,
+) -> Answer {
+    let title = format!("Give everyone write access to {name}?");
+    let main = html! {
+        div.confirm data-vm-confirm=(name) data-vm-holder=(EntryKind::Everyone.word()) {
+            (theme::state_title(Mark::Warn, Icon::Everyone, &title))
+            p.lead {
+                "Every person who can sign in to this installation will be able to change what is in "
+                code { (name) } ", through any Application that declares it for writing. It holds at once; revoking it takes it back."
+            }
+            form data-vm-form="everyone-write" method="post" action=(DashboardPath::Access(name)) {
+                input type="hidden" name="kind" value=(EntryKind::Everyone.word());
+                input type="hidden" name="access" value=(AccessLevel::Write.word());
+                div.field {
+                    label for="confirm" { "Type the Resource's name to confirm" }
+                    div.control {
+                        input id="confirm" type="text" name="confirm" value=(form.typed) autocomplete="off" spellcheck="false"
+                            aria-describedby=[form.error.map(|_| "confirm-error")]
+                            aria-invalid=[form.error.is_some().then_some("true")];
+                    }
+                    @if let Some(words) = form.error { (field_error("confirm", words)) }
+                }
+                div.actions {
+                    button type="submit" class="danger-fill btn--danger" {
+                        (Icon::Everyone.svg())
+                        "Give everyone write access"
+                    }
+                    a.btn.quiet data-vm-back href=(DashboardPath::AdminResource(name)) { "Do not give it" }
+                }
+            }
+        }
+    };
+    pages::page(status, viewer, &title, Layout::Card, &main)
+}
+
+/// `409` of a setting or a revoke whose address more than one person has
+/// signed in with.
+pub(crate) fn ambiguous_email(viewer: &Viewer<'_>, name: &str, email: &str) -> Answer {
+    write_card(
+        viewer,
+        StatusCode::CONFLICT,
+        StateTitle {
+            mark: Mark::Error,
+            icon: Icon::Cross,
+            text: "Not changed",
+        },
+        "ambiguous-email",
+        &html! {
+            "More than one person who signed in here has the email address " code { (email) }
+            ": give the user id of the one you mean instead. Nothing was changed."
+        },
+        name,
+    )
 }
 
 fn field_error(field: &str, words: &str) -> Markup {
@@ -1753,21 +1958,25 @@ words! {
 }
 
 /// What a Resource's page says about the change it was redirected from:
-/// the kind of change and the Group it was made to.
+/// the kind of change and the holder it was made to.
 pub(crate) struct Noticed {
     pub changed: GrantNotice,
-    pub group: Group,
+    pub holder: Named,
 }
 
 /// The notice of `?changed=` on a Resource's page.
-fn notice_html(changed: GrantNotice, group: &str) -> Markup {
+fn notice_html(changed: GrantNotice, holder: &Named) -> Markup {
+    let who = match holder.stored_kind() {
+        EntryKind::Group => html! { "The Group " code { (holder.stored_name()) } },
+        EntryKind::User => html! { "The person " code { (holder.stored_name()) } },
+        EntryKind::Email => html! { "The address " code { (holder.stored_name()) } },
+        EntryKind::Everyone => html! { "Everyone who can sign in" },
+    };
     let words = match changed {
-        GrantNotice::Granted => html! { "The Group " code { (group) } " was given access." },
-        GrantNotice::Changed => html! { "The Group " code { (group) } "'s access was changed." },
-        GrantNotice::Revoked => html! { "The Group " code { (group) } "'s access was revoked." },
-        GrantNotice::Nothing => {
-            html! { "The Group " code { (group) } " already held it: nothing changed." }
-        }
+        GrantNotice::Granted => html! { (who) " was given access." },
+        GrantNotice::Changed => html! { (who) ": access was changed." },
+        GrantNotice::Revoked => html! { (who) ": access was revoked." },
+        GrantNotice::Nothing => html! { (who) " already held it: nothing changed." },
     };
     theme::notice(
         Mark::Info,
@@ -1780,33 +1989,55 @@ fn notice_html(changed: GrantNotice, group: &str) -> Markup {
     )
 }
 
-/// The page that confirms revoking `group`'s Grant: its level and what a
-/// revoke does; of a Group that holds none, that, with no form.
+/// The page that confirms revoking `holder`'s Grant: its level and what a
+/// revoke does; of a holder that holds none, that, with no form.
 pub(crate) fn confirm_revoke(
     viewer: &Viewer<'_>,
     read: &crate::api::AdminResourcePage,
-    group: &crate::resources::Group,
+    holder: &Named,
     held: Option<&crate::resources::GrantEntry>,
 ) -> Answer {
-    let group = group.as_str();
+    let kind = holder.stored_kind();
+    let who = holder_name(holder);
+    let words = holder_words(holder);
+    let group = (kind == EntryKind::Group).then_some(who);
     let name = read.name.as_str();
-    let title = format!("Revoke {group} on {name}");
+    let title = format!("Revoke {who} on {name}");
+    // The one field the revoke's form holds: the query's member.
+    let field_value = match kind {
+        EntryKind::Everyone => "true",
+        _ => who,
+    };
     let main = match held {
         Some(grant) => {
             let level = grant.level.word();
+            let after = match kind {
+                EntryKind::Group => {
+                    "every Application stops reaching the Resource for the Group's members, unless another Grant reaches them."
+                }
+                EntryKind::User => {
+                    "every Application stops reaching the Resource for this person, unless another Grant reaches them."
+                }
+                EntryKind::Email => {
+                    "the person this address names will hold nothing by it when they sign in."
+                }
+                EntryKind::Everyone => {
+                    "every Application stops reaching the Resource for each person, unless their own Grant or a Group's reaches them."
+                }
+            };
             html! {
-                div.confirm data-vm-confirm=(name) data-vm-group=(group) {
-                    (theme::state_title(Mark::Warn, Icon::Stop, format!("Revoke {group} on {name}?")))
+                div.confirm data-vm-confirm=(name) data-vm-holder=(kind.word()) data-vm-grant=(who) data-vm-group=[group] {
+                    (theme::state_title(Mark::Warn, Icon::Stop, format!("Revoke {who} on {name}?")))
                     p.lead {
-                        "The Group " code { (group) } " holds " b { (level) } " on " code { (name) }
-                        ". From the moment you confirm, every Application stops reaching the Resource for the Group's members, unless another of their Groups holds a Grant. A statement or a file being sent then finishes. Nothing of the Resource is deleted; giving the Grant again restores it."
+                        (capitalised(&words)) " holds " b { (level) } " on " code { (name) }
+                        ". From the moment you confirm, " (after) " A statement or a file being sent then finishes. Nothing of the Resource is deleted; giving the Grant again restores it."
                     }
                     div.actions {
                         form data-vm-form="revoke" method="post" action=(DashboardPath::Revoke(name)) {
-                            input type="hidden" name="group" value=(group);
+                            input type="hidden" name=(kind.word()) value=(field_value);
                             button type="submit" class="danger-fill" {
                                 (Icon::Stop.svg())
-                                "Revoke " (group)
+                                "Revoke " (who)
                             }
                         }
                         a.btn.quiet data-vm-back href=(DashboardPath::AdminResource(name)) { "Keep the Grant" }
@@ -1815,9 +2046,9 @@ pub(crate) fn confirm_revoke(
             }
         }
         None => html! {
-            div.confirm data-vm-confirm=(name) data-vm-group=(group) {
-                (theme::state_title(Mark::Info, Icon::Unknown, format!("Revoke {group} on {name}?")))
-                p.lead { "The Group " code { (group) } " holds no Grant on " code { (name) }  ", so there is nothing to revoke." }
+            div.confirm data-vm-confirm=(name) data-vm-holder=(kind.word()) data-vm-grant=(who) data-vm-group=[group] {
+                (theme::state_title(Mark::Info, Icon::Unknown, format!("Revoke {who} on {name}?")))
+                p.lead { (capitalised(&words)) " holds no Grant on " code { (name) }  ", so there is nothing to revoke." }
                 div.actions {
                     a.btn.quiet data-vm-back href=(DashboardPath::AdminResource(name)) { "Back to " (name) }
                 }
@@ -1825,6 +2056,14 @@ pub(crate) fn confirm_revoke(
         },
     };
     pages::page(StatusCode::OK, viewer, &title, Layout::Card, &main)
+}
+
+/// `words` with its first letter a capital.
+fn capitalised(words: &str) -> String {
+    let mut letters = words.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
 }
 
 /// The title of a state card: its mark, its icon and its words.
@@ -1949,7 +2188,7 @@ pub(crate) fn revoke_malformed(viewer: &Viewer<'_>, name: &str) -> Answer {
             text: "Not changed",
         },
         "malformed",
-        &html! { "This address does not name the Group whose Grant is revoked: give one Group, 1 to 256 bytes of UTF-8 without a control character." },
+        &html! { "This address does not name whose Grant is revoked: give exactly one of a Group, a user id, an email address or everyone." },
         name,
     )
 }
@@ -2068,12 +2307,7 @@ mod tests {
 
     #[test]
     fn grant_form_encodes_the_name_in_its_action() {
-        let form = GrantForm {
-            group: String::new(),
-            access: None,
-            group_error: None,
-            access_error: None,
-        };
+        let form = GrantForm::default();
         let html = grant_form(ODD, ResourceKind::Postgres, &form).into_string();
         assert!(
             html.contains("/admin/resources/a%20b%2F%22%3Cc/grants"),
@@ -2106,22 +2340,18 @@ mod tests {
             logins: None,
             location: None,
             grants: Vec::new(),
+            people: crate::who::People::default(),
             grants_more: 0,
         };
+        let staff = Named::Group(crate::resources::Group::new("staff").expect("a group"));
         let held = crate::resources::GrantEntry {
-            group: "staff".into(),
+            holder: staff.clone(),
             level: authz::AccessLevel::Read,
             granted_by: None,
             granted_at: None,
         };
         for held in [Some(&held), None] {
-            let (_, html) = html_of(confirm_revoke(
-                &odd_viewer(&user),
-                &page,
-                &crate::resources::Group::new("staff").expect("a group"),
-                held,
-            ))
-            .await;
+            let (_, html) = html_of(confirm_revoke(&odd_viewer(&user), &page, &staff, held)).await;
             assert!(html.contains("/admin/resources/orders\""), "{html}");
             assert!(!html.contains(ODD), "{html}");
         }

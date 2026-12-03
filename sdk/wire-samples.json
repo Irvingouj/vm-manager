@@ -808,24 +808,28 @@
       }
     },
     {
-      "fix": "the User \"u-1\" holds no Grant on \"devops\" through their Groups and this operation needs \"read\": ask  for access",
+      "fix": "the User \"u-1\" holds no Grant on \"devops\" and this operation needs \"read\": ask  for access; a Platform administrator can give it to the person, to a Group they are in, or to everyone",
       "refusal": {
         "contact": "",
         "held": null,
         "needed": "read",
         "reason": "no-grant",
         "resource": "devops",
+        "through": null,
         "user": "u-1"
       }
     },
     {
-      "fix": "the User \"u-1\" holds only \"structure\" on \"devops\" through their Groups and this operation needs \"read\": ask  for access",
+      "fix": "the User \"u-1\" holds only \"structure\" on \"devops\" and this operation needs \"read\": ask  for access; a Platform administrator can give it to the person, to a Group they are in, or to everyone",
       "refusal": {
         "contact": "",
         "held": "structure",
         "needed": "read",
         "reason": "no-grant",
         "resource": "devops",
+        "through": {
+          "group": "analysts"
+        },
         "user": "u-1"
       }
     },

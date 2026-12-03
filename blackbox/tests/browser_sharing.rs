@@ -144,7 +144,9 @@ fn a_contributor_shares_by_the_form_the_other_person_opens_it_and_after_unsharin
 }
 
 #[test]
-fn sharing_with_an_unknown_email_is_refused_on_the_page_in_words_and_nothing_is_shared() {
+fn sharing_with_an_email_nobody_signed_in_with_shows_it_pending_on_the_page() {
+    // Red now: `422` `unknown-email` (CONTRACT.md, "A Grant is given to a
+    // person, a Group or everyone: The Dashboard: An Application's page").
     firefox::required();
     let site = site();
     let credential = site.application_of(ADA, APP, None);
@@ -155,34 +157,23 @@ fn sharing_with_an_unknown_email_is_refused_on_the_page_in_words_and_nothing_is_
     share_by_form(&mut browser, "email", unknown);
     assert_eq!(
         browser.status(),
-        Some(422),
-        "expected the refusal's status\n{}",
+        Some(200),
+        "expected the Application's page after the `303`\n{}",
         browser.describe()
     );
-    let error = browser.the("[data-vm-error]");
-    assert_eq!(
-        browser.attribute(&error, "data-vm-error").as_deref(),
-        Some("unknown-email"),
-        "{}",
-        browser.describe()
-    );
-    let words = browser.text_of(&error);
+    let pending = browser.the(&format!(
+        "[data-vm-shared=\"email\"][data-vm-id=\"{unknown}\"]"
+    ));
     assert!(
-        words.contains(unknown),
-        "expected the refusal's words to name the address as given, got {words:?}"
-    );
-    let lower = words.to_lowercase();
-    assert!(
-        lower.contains("user id") && lower.contains("sign in"),
-        "expected the words to say to use the person's user id or ask them to sign in once, got {words:?}"
-    );
-    let back = browser.the("a[data-vm-back]");
-    click_to_another_page(&mut browser, &back);
-    assert_eq!(
-        shown_shared(&mut browser),
-        Vec::<String>::new(),
-        "expected nothing shared\n{}",
+        browser.attribute(&pending, "data-vm-pending").is_some()
+            || !browser
+                .find_within(&pending, "[data-vm-pending]")
+                .is_empty(),
+        "the entry is marked pending\n{}",
         browser.describe()
     );
-    assert_eq!(site.shared_with(&credential, APP), Vec::<String>::new());
+    assert_eq!(
+        site.shared_with(&credential, APP),
+        vec![format!("email:{unknown}")]
+    );
 }

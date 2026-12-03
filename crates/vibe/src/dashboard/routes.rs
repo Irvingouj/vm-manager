@@ -206,6 +206,12 @@ pub(crate) trait PageHost: Send + Sync + 'static {
         name: &str,
         form: PageForm,
     ) -> impl Future<Output = Answer> + Send;
+    /// `GET /admin/resources/{name}/everyone-write`.
+    fn everyone_write(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+    ) -> impl Future<Output = Answer> + Send;
     /// `GET /admin/resources/{name}/revoke`.
     fn confirm_revoke(
         &self,
@@ -367,6 +373,14 @@ impl PageHost for Ingress {
         form: PageForm,
     ) -> impl Future<Output = Answer> + Send {
         Ingress::set_grant(self, viewer, name, form)
+    }
+
+    fn everyone_write(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::everyone_write_page(self, viewer, name)
     }
 
     fn confirm_revoke(
@@ -614,6 +628,10 @@ pub(crate) fn routes<H: PageHost>(host: Arc<H>) -> Router {
             PageRoute::new().posting(set_grant::<H>).finish(),
         )
         .routed(
+            DashboardPattern::EveryoneWrite.word(),
+            PageRoute::new().reading(everyone_write::<H>).finish(),
+        )
+        .routed(
             DashboardPattern::Revoke.word(),
             PageRoute::new()
                 .reading(confirm_revoke::<H>)
@@ -806,6 +824,16 @@ async fn set_grant<H: PageHost>(
     let name = named(name, &stand)?;
     let viewer = stand.0.viewer();
     Ok(host.set_grant(&viewer, &name, form).await)
+}
+
+async fn everyone_write<H: PageHost>(
+    State(host): State<Arc<H>>,
+    stand: Stand,
+    name: Result<Name, FormError>,
+) -> Result<Answer, PageError> {
+    let name = named(name, &stand)?;
+    let viewer = stand.0.viewer();
+    Ok(host.everyone_write(&viewer, &name).await)
 }
 
 async fn confirm_revoke<H: PageHost>(

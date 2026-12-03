@@ -21,6 +21,12 @@
 //!   refused;
 //! - the Platform administrator taken out of the Group: the confirmation
 //!   held across the renewal is refused;
+//! - (CONTRACT.md, "A Grant is given to a person, a Group or everyone: A
+//!   browser walk") an address nobody signed in with given `read`, pending
+//!   on the page, then the person's own at their first sign-in; everyone
+//!   given `write` through the page that asks for the name (a wrong name
+//!   first); a person in no Group writes through the Application until
+//!   everyone's Grant is revoked through its confirmation;
 //! - from another origin: a page of an Application posting a form to the
 //!   disable, to the setting of a Grant and to a revoke is refused `403`.
 
@@ -35,6 +41,8 @@ use blackbox::api::version_body_declaring;
 use blackbox::browser::url;
 use blackbox::firefox::{self, Firefox};
 use blackbox::fixture_bundle;
+use blackbox::oidc::Person;
+use blackbox::scenario::resource_body_with_write;
 use blackbox::sessions::{ADA, GRACE, ada_administrator, grace};
 use blackbox::tool::bearer;
 use blackbox::walks::{
@@ -46,9 +54,9 @@ use serde_json::{Value, json};
 const APP: &str = "board";
 const FIXTURE: &str = "admin-walk.js";
 
-/// `board`, Grace's, [`FIXTURE`] declaring [`SITE_RESOURCE`] at `read`,
-/// shared with everyone. Grace's tool credential.
-fn graces_board(site: &Site) -> String {
+/// `board`, Grace's, [`FIXTURE`] declaring `resource` at `access`, shared
+/// with everyone. Grace's tool credential.
+fn graces_board(site: &Site, resource: &str, access: &str) -> String {
     let credential = site.credential_for(GRACE);
     let post = |target: &str, body: &Value| {
         bearer(&site.at.vm, target, &credential)
@@ -59,7 +67,7 @@ fn graces_board(site: &Site) -> String {
     post("/v1/applications", &json!({ "name": APP })).expect_status(201);
     post(
         &format!("/v1/applications/{APP}/versions"),
-        &version_body_declaring(&fixture_bundle(FIXTURE), &[(SITE_RESOURCE, "read")]),
+        &version_body_declaring(&fixture_bundle(FIXTURE), &[(resource, access)]),
     )
     .expect_status(201);
     post(
@@ -123,7 +131,7 @@ fn api_grants(site: &Site, credential: &str, resource: &str) -> Vec<(String, Str
 fn give(browser: &mut Firefox, group: &str, access: &str) {
     const FORM: &str = "form[data-vm-form=\"grant\"]";
     if !group.is_empty() {
-        let field = browser.the(&format!("{FORM} input[name=\"group\"]"));
+        let field = browser.the(&format!("{FORM} input[name=\"who\"]"));
         browser.type_into(&field, group);
     }
     let option = browser.the(&format!(
@@ -137,7 +145,13 @@ fn give(browser: &mut Firefox, group: &str, access: &str) {
 /// What Grace's browser is told by `board`'s `/query` of the Resource: the
 /// host's answer.
 fn queried(browser: &mut Firefox, site: &Site) -> Value {
-    browser.navigate(&site.application(APP, &format!("/query?resource={SITE_RESOURCE}")));
+    queried_of(browser, site, SITE_RESOURCE)
+}
+
+/// What `browser` is told by `board`'s `/query` of `resource`: the host's
+/// answer.
+fn queried_of(browser: &mut Firefox, site: &Site, resource: &str) -> Value {
+    browser.navigate(&site.application(APP, &format!("/query?resource={resource}")));
     assert_eq!(browser.status(), Some(200), "{}", browser.describe());
     page_json(browser)["answer"].clone()
 }
@@ -159,7 +173,7 @@ fn a_platform_administrator_walks_every_page_of_theirs() {
     );
     let prepared = prepare_site(&site, ADA, GRACE);
     let admin = prepared.credential.as_str();
-    let grace_credential = graces_board(&site);
+    let grace_credential = graces_board(&site, SITE_RESOURCE, "read");
     // More than 100 Applications: a second page of every Application.
     for i in 0..100 {
         bearer(&site.at.vm, "/v1/applications", admin)
@@ -416,10 +430,11 @@ fn a_platform_administrator_walks_every_page_of_theirs() {
         "const f = document.querySelector(arguments[0]); f.value = arguments[1]; return f.value;",
         &[json!(since_field), json!(typed)],
     );
-    assert_eq!(
-        set.as_str(),
-        Some(typed.as_str()),
-        "the harness's own check: the field holds the time set"
+    // A time at a whole minute is held without its seconds (Firefox's
+    // `datetime-local` drops `:00`): the same time.
+    assert!(
+        set.as_str() == Some(typed.as_str()) || set.as_str() == typed.strip_suffix(":00"),
+        "the harness's own check: the field holds the time set, {typed:?}, got {set}"
     );
     let show = submit_button_of(&mut browser, form);
     click_to_another_page(&mut browser, &show);
@@ -655,7 +670,7 @@ fn a_platform_administrator_walks_every_page_of_theirs() {
     browser.navigate(&site.dashboard(&resource_target(SITE_RESOURCE)));
     give(&mut browser, "", "structure");
     assert_eq!(browser.status(), Some(400), "{}", browser.describe());
-    wait_for_element(&mut browser, "[data-vm-field-error=\"group\"]");
+    wait_for_element(&mut browser, "[data-vm-field-error=\"who\"]");
     let chosen = browser.script(
         "return document.querySelector('form[data-vm-form=\"grant\"] select[name=\"access\"]').value;",
         &[],
@@ -680,7 +695,7 @@ fn someone_not_a_platform_administrator_is_refused_every_page_and_the_disable() 
     let site = Site::start(&[ada_administrator(), grace()]);
     let prepared = prepare_site(&site, ADA, GRACE);
     let grants_before = api_grants(&site, &prepared.credential, SITE_RESOURCE);
-    let grace_credential = graces_board(&site);
+    let grace_credential = graces_board(&site, SITE_RESOURCE, "read");
     let mut browser = site.browser(&[APP]);
     sign_in_to_dashboard(&mut browser, &site, GRACE);
     assert!(
@@ -755,7 +770,7 @@ fn someone_not_a_platform_administrator_is_refused_every_page_and_the_disable() 
     for (target, body) in [
         (
             grants_target(SITE_RESOURCE),
-            "group=grace-group&access=write",
+            "kind=group&who=grace-group&access=write",
         ),
         (revoke_target(SITE_RESOURCE), "group=finance"),
     ] {
@@ -783,7 +798,7 @@ fn a_platform_administrator_taken_out_of_the_group_is_refused_the_confirmation_h
     firefox::required();
     let renewal = Duration::from_secs(3);
     let site = Site::start_with(&[ada_administrator(), grace()], &["--session-renewal", "3"]);
-    let grace_credential = graces_board(&site);
+    let grace_credential = graces_board(&site, SITE_RESOURCE, "read");
     let mut browser = site.browser(&[APP]);
     sign_in_to_dashboard(&mut browser, &site, ADA);
     browser.navigate(&site.dashboard(&disable_target(APP)));
@@ -830,7 +845,7 @@ fn a_page_of_an_application_posting_to_the_disable_is_refused_403() {
     let site = Site::start(&[ada_administrator(), grace()]);
     let prepared = prepare_site(&site, ADA, GRACE);
     let grants_before = api_grants(&site, &prepared.credential, SITE_RESOURCE);
-    let grace_credential = graces_board(&site);
+    let grace_credential = graces_board(&site, SITE_RESOURCE, "read");
     let mut browser = site.browser(&[APP]);
     sign_in_to_dashboard(&mut browser, &site, ADA);
     for target in [
@@ -871,5 +886,175 @@ fn a_page_of_an_application_posting_to_the_disable_is_refused_403() {
         Some(200),
         "board still serves\n{}",
         browser.describe()
+    );
+}
+
+/// Hedy: at the provider with an address, in no Group, and not signed in
+/// before the walk gives her address a Grant.
+const HEDY: &str = "00u-hedy-1914";
+const HEDY_EMAIL: &str = "hedy@example.test";
+/// Alan: in no Group.
+const ALAN: &str = "00u-alan-1912";
+/// The Resource of this walk, with a write login.
+const WALK_RESOURCE: &str = "ledger";
+
+/// Fills the grant form of the Resource's page shown with `kind` chosen,
+/// `who` typed (unless empty) and `access` chosen, and sends it; waits for
+/// the page that comes back.
+fn give_to(browser: &mut Firefox, kind: &str, who: &str, access: &str) {
+    const FORM: &str = "form[data-vm-form=\"grant\"]";
+    let kind = browser.the(&format!(
+        "{FORM} select[name=\"kind\"] option[value=\"{kind}\"]"
+    ));
+    browser.click(&kind);
+    give(browser, who, access);
+}
+
+/// What `browser` is told by `board`'s `/write` of the Resource (the
+/// host's `execute`): the host's answer.
+fn written(browser: &mut Firefox, site: &Site) -> Value {
+    browser.navigate(&site.application(APP, &format!("/write?resource={WALK_RESOURCE}")));
+    assert_eq!(browser.status(), Some(200), "{}", browser.describe());
+    page_json(browser)["answer"].clone()
+}
+
+/// Types `typed` into the field `confirm` of the page that asks for the
+/// Resource's name and clicks its button; waits for the page that comes
+/// back.
+fn confirm_with(browser: &mut Firefox, typed: &str) {
+    const FORM: &str = "form[data-vm-form=\"everyone-write\"]";
+    let field = browser.the(&format!("{FORM} input[name=\"confirm\"]"));
+    browser.type_into(&field, typed);
+    let button = submit_button_of(browser, FORM);
+    click_to_another_page(browser, &button);
+}
+
+#[test]
+fn a_platform_administrator_gives_a_pending_address_and_everyone_write_and_takes_it_back() {
+    firefox::required();
+    let site = Site::start_with(
+        &[
+            ada_administrator(),
+            grace(),
+            Person::new(HEDY).named("Hedy Lamarr").email(HEDY_EMAIL),
+            Person::new(ALAN)
+                .named("Alan Turing")
+                .email("alan@example.test"),
+        ],
+        &["--session-renewal", "86400"],
+    );
+    let prepared = prepare_site(&site, ADA, GRACE);
+    let admin = prepared.credential.as_str();
+    // A Resource the walk writes to: registered with a write login over the
+    // shared database of the site.
+    let body = resource_body_with_write(
+        WALK_RESOURCE,
+        &prepared.db,
+        &prepared.db.reader,
+        &prepared.db.writer,
+    );
+    bearer(&site.at.vm, "/v1/resources", admin)
+        .method("POST")
+        .json(&body)
+        .send()
+        .expect_status(201);
+    graces_board(&site, WALK_RESOURCE, "write");
+    let mut browser = site.browser(&[]);
+    sign_in_to_dashboard(&mut browser, &site, ADA);
+    // Hedy's address, `read`: pending on the page.
+    browser.navigate(&site.dashboard(&resource_target(WALK_RESOURCE)));
+    give_to(&mut browser, "email", HEDY_EMAIL, "read");
+    wait_for_element(&mut browser, "[data-vm-notice=\"granted\"]");
+    let pending = format!("[data-vm-holder=\"email\"][data-vm-grant=\"{HEDY_EMAIL}\"]");
+    browser.the(&pending);
+    assert!(
+        browser
+            .find(&format!(
+                "{pending}[data-vm-pending], {pending} [data-vm-pending]"
+            ))
+            .is_some(),
+        "the Grant is pending\n{}",
+        browser.describe()
+    );
+    // Hedy signs in in a browser of her own; her first request through
+    // `board` reads the Resource.
+    let mut hedy = site.browser(&[APP]);
+    sign_in_to_dashboard(&mut hedy, &site, HEDY);
+    let read = queried_of(&mut hedy, &site, WALK_RESOURCE);
+    assert!(
+        read["ok"].is_object(),
+        "Hedy reads from her first request: {read}"
+    );
+    browser.navigate(&site.dashboard(&resource_target(WALK_RESOURCE)));
+    browser.the(&format!(
+        "[data-vm-holder=\"user\"][data-vm-grant=\"{HEDY}\"]"
+    ));
+    assert!(
+        browser.find(&pending).is_none(),
+        "no longer pending\n{}",
+        browser.describe()
+    );
+    // Everyone, `write`: the page that asks; a wrong name, then the name.
+    give_to(&mut browser, "everyone", "", "write");
+    assert_eq!(
+        url(&browser.url()).path(),
+        format!("{}/everyone-write", resource_target(WALK_RESOURCE)),
+        "{}",
+        browser.describe()
+    );
+    confirm_with(&mut browser, "not-the-name");
+    assert_eq!(browser.status(), Some(400), "{}", browser.describe());
+    wait_for_element(&mut browser, "[data-vm-field-error=\"confirm\"]");
+    let everyone_given = |site: &Site| {
+        let answer = bearer(
+            &site.at.vm,
+            &format!("/v1/resources/{WALK_RESOURCE}/grants"),
+            admin,
+        )
+        .send();
+        answer.expect_status(200);
+        answer.json()["grants"]
+            .as_array()
+            .is_some_and(|g| g.iter().any(|g| g["everyone"] == true))
+    };
+    assert!(!everyone_given(&site), "nothing given");
+    // What was typed is kept on the page: a person clears it first.
+    browser.script(
+        "document.querySelector('form[data-vm-form=\"everyone-write\"] input[name=\"confirm\"]').value = '';",
+        &[],
+    );
+    confirm_with(&mut browser, WALK_RESOURCE);
+    wait_for_element(&mut browser, "[data-vm-notice=\"granted\"]");
+    let everyone = "[data-vm-holder=\"everyone\"][data-vm-grant]";
+    assert!(
+        browser
+            .find(&format!(
+                "{everyone}[class*=\"--danger\"], {everyone} [class*=\"--danger\"]"
+            ))
+            .is_some(),
+        "everyone's `write` has the mark of a danger\n{}",
+        browser.describe()
+    );
+    assert!(everyone_given(&site));
+    // Alan, in no Group, writes through `board`.
+    let mut alan = site.browser(&[APP]);
+    sign_in_to_dashboard(&mut alan, &site, ALAN);
+    let wrote = written(&mut alan, &site);
+    assert!(
+        wrote["ok"].is_object(),
+        "Alan writes through everyone's Grant: {wrote}"
+    );
+    // Everyone's Grant revoked through its confirmation.
+    let revoke = browser.the(&format!("{everyone} a[data-vm-revoke]"));
+    click_to_another_page(&mut browser, &revoke);
+    assert_eq!(url(&browser.url()).path(), revoke_target(WALK_RESOURCE));
+    let button = submit_button_of(&mut browser, "form[data-vm-form=\"revoke\"]");
+    click_to_another_page(&mut browser, &button);
+    wait_for_element(&mut browser, "[data-vm-notice=\"revoked\"]");
+    assert!(!everyone_given(&site), "revoked at the API");
+    let refused = written(&mut alan, &site);
+    assert_eq!(
+        refused["refused"]["refusal"]["reason"], "no-grant",
+        "Alan's next write: {refused}"
     );
 }

@@ -10,13 +10,14 @@ use crate::platform_db::{DbError, FromRow, all, column};
 use crate::user::User;
 
 use super::Registry;
-use super::rows::{Key, Person, added_to, number_of, person_of, record_of, removed_from};
+use super::rows::{Key, added_to, number_of, record_of, removed_from};
 use super::types::ApplicationName;
 use super::types::{
-    ApplicationRecord, Asked, Change, Changed, Created, EntryKind, List, ListedApplication,
-    Listing, Lists, ListsWrittenBy, LostWrite, Named, ShownApplication, ShownPerson, Standing,
+    ApplicationRecord, Change, Changed, Created, EntryKind, List, ListedApplication, Listing,
+    Lists, ListsWrittenBy, LostWrite, Named, ShownApplication, ShownPerson, Standing,
     StoredDeclaration,
 };
+use crate::who::{Resolved, resolved_to_add};
 
 impl FromRow for ListedApplication {
     type Error = DbError;
@@ -361,17 +362,22 @@ impl Registry {
                 if !contributor {
                     return Ok(Changed::NotAContributor);
                 }
+                // An address is the person known by it; nobody, it is kept
+                // pending (added) or names the pending entry (removed).
                 let mut resolved: [Vec<Named>; 2] = [Vec::new(), Vec::new()];
                 for (asked, into) in [change.add, change.remove].into_iter().zip(&mut resolved) {
                     into.reserve(asked.len());
                     for one in asked {
-                        match one {
-                            Asked::Entry(named) => into.push(named),
-                            Asked::Email(email) => match person_of(&transaction, &email).await? {
-                                Person::One(named) => into.push(named),
-                                Person::Nobody => return Ok(Changed::UnknownEmail(email)),
-                                Person::Several => return Ok(Changed::AmbiguousEmail(email)),
-                            },
+                        match resolved_to_add(&transaction, one).await? {
+                            Resolved::Named(named) => into.push(named),
+                            Resolved::Ambiguous(email) => {
+                                return Ok(Changed::AmbiguousEmail(email));
+                            }
+                            Resolved::NotAnAddress => {
+                                return Err(DbError::unexpected(
+                                    "an address no reader lets through",
+                                ));
+                            }
                         }
                     }
                 }
@@ -447,6 +453,62 @@ impl Registry {
                 self.after_lost(name, LostWrite::OfExisting);
                 Err(error)
             }
+        }
+    }
+}
+
+/// The lists of the Applications a binding at a sign-in changed
+/// (crate::who), as its transaction left them: put into memory once it is
+/// committed ([`Registry::bound`]), or the Applications forgotten when its
+/// commit's answer is lost ([`Registry::binding_lost`]).
+#[derive(Debug, Default)]
+pub struct BoundLists(Vec<ListsOf>);
+
+/// One Application's lists, by its name.
+#[derive(Debug)]
+struct ListsOf {
+    name: ApplicationName,
+    lists: Lists,
+}
+
+impl Registry {
+    /// The lists of the Applications whose ids are `ids`, read on `client`
+    /// (the binding's transaction, to see what it changed): two queries
+    /// each, for each Application a binding changed.
+    pub async fn lists_bound<C: crate::platform_db::Prepared>(
+        client: &C,
+        ids: &[i64],
+    ) -> Result<BoundLists, DbError> {
+        let mut read = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(record) = record_of(client, Key::Id(*id)).await? else {
+                continue;
+            };
+            let Ok(name) = ApplicationName::shaped(&record.name) else {
+                continue;
+            };
+            read.push(ListsOf {
+                lists: Lists::of(&record),
+                name,
+            });
+        }
+        Ok(BoundLists(read))
+    }
+
+    /// Puts into memory what a committed binding left the lists, over a
+    /// lower generation, as a change of them does.
+    pub fn bound(&self, lists: BoundLists) {
+        for ListsOf { name, lists } in lists.0 {
+            self.install_lists(&name, lists, ListsWrittenBy::Change);
+        }
+    }
+
+    /// A binding whose commit's answer was lost: each Application it
+    /// changed is forgotten at once and read back at its next request, as
+    /// after any change whose answer is lost.
+    pub fn binding_lost(&self, lists: &BoundLists) {
+        for ListsOf { name, .. } in &lists.0 {
+            self.after_lost(name, LostWrite::OfExisting);
         }
     }
 }

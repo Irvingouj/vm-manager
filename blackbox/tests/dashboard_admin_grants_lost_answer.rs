@@ -128,7 +128,7 @@ fn a_setting_whose_answer_is_lost_is_503_saying_it_cannot_be_told_and_the_page_s
         &postgres,
         &dashboard,
         &grants_target(NAME),
-        "group=crew2&access=write",
+        "kind=group&who=crew2&access=write",
     );
     let page = assert_error_page(
         answer,
@@ -271,7 +271,8 @@ fn while_the_resource_is_not_known_a_setting_and_a_revoke_are_503_saying_nothing
     let postgres = HeldPostgres::start();
     let s = world(&postgres, "vm_platform_dashboard_lost_second");
     let dashboard = Dashboard::new(&s.vm, &administrator());
-    let second_setting = dashboard.form_request(&grants_target(NAME), "group=crew3&access=read");
+    let second_setting =
+        dashboard.form_request(&grants_target(NAME), "kind=group&who=crew3&access=read");
     let revoke = dashboard.form_request(&revoke_target(NAME), "group=crew");
     postgres.hold();
     let first = s

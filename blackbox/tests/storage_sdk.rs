@@ -383,12 +383,12 @@ fn refusals_reject_with_a_platform_error_and_a_mismatch_carries_the_kinds() {
     );
     assert_refused(
         &caught(&s, &nobody().in_groups(&["no-access"]), "get"),
-        &json!({ "reason": "no-grant", "resource": MARKETING, "user": "nobody", "needed": "read", "held": null, "contact": FILES_CONTACT }),
+        &json!({ "reason": "no-grant", "resource": MARKETING, "user": "nobody", "needed": "read", "held": null, "through": null, "contact": FILES_CONTACT }),
         "a get by a User with nothing",
     );
     assert_refused(
         &caught(&s, &rita().in_groups(&[FILE_READERS]), "put"),
-        &json!({ "reason": "no-grant", "resource": MARKETING, "user": "rita", "needed": "write", "held": "read", "contact": FILES_CONTACT }),
+        &json!({ "reason": "no-grant", "resource": MARKETING, "user": "rita", "needed": "write", "held": "read", "through": { "group": FILE_READERS }, "contact": FILES_CONTACT }),
         "a put by a reader",
     );
     assert_eq!(

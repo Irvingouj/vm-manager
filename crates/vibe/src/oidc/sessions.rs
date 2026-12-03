@@ -82,6 +82,8 @@ use crate::log;
 use crate::platform_db::Prepared;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
 use crate::registry::ApplicationName;
+use crate::registry::{BoundLists, Registry};
+use crate::resources::Resources;
 use crate::tool_credentials::end_by_digest;
 use crate::user::{GroupsRead, ProviderGroup, User, UserId};
 use crate::who::{Bound, SignedInPerson, When, bind_at_sign_in};
@@ -160,9 +162,8 @@ pub enum Subject {
 struct Renewal {
     database: Arc<PlatformDatabase>,
     live: Arc<Live>,
-    /// The administrators' list, which a sign-in or a renewal may bind a
-    /// pending address of.
-    administrators: Arc<Administrators>,
+    /// The lists a sign-in or a renewal may bind a pending address in.
+    lists: Arc<PendingLists>,
     sealer: Sealer,
     renewal: Duration,
     /// The renewals under way, by what is renewed: where each one's
@@ -284,7 +285,7 @@ impl Sessions {
     pub fn new(
         database: Arc<PlatformDatabase>,
         live: Arc<Live>,
-        administrators: Arc<Administrators>,
+        lists: Arc<PendingLists>,
         sealer: Sealer,
         renewal: Duration,
         lifetime: Duration,
@@ -293,7 +294,7 @@ impl Sessions {
             renewal: Arc::new(Renewal {
                 database: Arc::clone(&database),
                 live,
-                administrators,
+                lists,
                 sealer,
                 renewal: whole_seconds(renewal),
                 under_way: Mutex::new(HashMap::new()),
@@ -337,17 +338,18 @@ impl Sessions {
         };
         let lifetime = Interval(self.lifetime);
         let claim = self.renewal.claim_name();
-        let (id, bound) = self
+        let mut binding: Option<Binding> = None;
+        let made = self
             .database
             .pool()
             .run(async |client: &mut Client| {
                 // The User's row, made or updated first, is locked to the
                 // end: two sign-ins of one User take turns. A pending
-                // address of the administrators' list is bound in the same
-                // transaction, so the session is an administrator's from
-                // its first request.
+                // address of any list is bound in the same transaction, so
+                // the session holds what it was given from its first
+                // request.
                 let transaction = client.transaction().await?;
-                let bound = person_signed_in(&transaction, claims, When::SignIn, &claim).await?;
+                binding = Some(person_signed_in(&transaction, claims, When::SignIn, &claim).await?);
                 transaction
                     .execute("DELETE FROM sessions WHERE ends_at <= now()", &[])
                     .await?;
@@ -376,34 +378,32 @@ impl Sessions {
                     )
                     .await?;
                 transaction.commit().await?;
-                let id: i64 = row
-                    .try_get("id")
-                    .map_err(|_| DbError::unexpected("a session's id"))?;
-                Ok((id, bound))
+                row.try_get::<_, i64>("id")
+                    .map_err(|_| DbError::unexpected("a session's id"))
             })
-            .await?;
-        if let Some(bound) = bound {
-            self.renewal.administrators.bound(bound);
-        }
-        Ok(id)
+            .await;
+        self.renewal
+            .lists
+            .settle(binding, made.as_ref().map(|_| ()));
+        made
     }
 
     /// The person's record written at a sign-in in `client`'s transaction,
     /// for a sign-in of the tool (crate::oidc::tool), as [`Self::begin`]
-    /// writes it.
+    /// writes it, with what it bound.
     pub(super) async fn person_signed_in<C: Prepared>(
         &self,
         client: &C,
         claims: &Claims,
-    ) -> Result<Option<Bound>, DbError> {
+    ) -> Result<Binding, DbError> {
         person_signed_in(client, claims, When::SignIn, &self.renewal.claim_name()).await
     }
 
-    /// A binding committed: put in the administrators' memory.
-    pub(super) fn bound(&self, bound: Option<Bound>) {
-        if let Some(bound) = bound {
-            self.renewal.administrators.bound(bound);
-        }
+    /// The transaction of a binding came to `outcome`: what it bound is put
+    /// in each list's memory, or forgotten there when the outcome is not
+    /// known ([`PendingLists::settle`]).
+    pub(super) fn settle(&self, binding: Option<Binding>, outcome: Result<(), &DbError>) {
+        self.renewal.lists.settle(binding, outcome);
     }
 
     /// The platform session of a cookie, if it has not ended.
@@ -706,17 +706,14 @@ impl Renewal {
             None => None,
         };
         match self.renewed(session, &tokens.claims, sealed).await {
-            Ok((true, bound)) => {
-                if let Some(bound) = bound {
-                    self.administrators.bound(bound);
-                }
+            Ok(true) => {
                 let state = tokens.claims.groups_read;
                 Outcome::User(
                     User::new(tokens.claims.sub, ProviderGroup::all(tokens.claims.groups))
                         .read_as(state),
                 )
             }
-            Ok((false, _)) => Outcome::None,
+            Ok(false) => Outcome::None,
             Err(error) => {
                 log_database(&error);
                 Outcome::Unavailable
@@ -781,15 +778,18 @@ impl Renewal {
     }
 
     /// Records a renewal; `false` when the session or the tool credential
-    /// ended meanwhile.
+    /// ended meanwhile. A pending address the renewal brings is bound in
+    /// the same transaction, and each list's memory settled.
     async fn renewed(
         &self,
         subject: Subject,
         claims: &Claims,
         refresh_token: Option<Vec<u8>>,
-    ) -> Result<(bool, Option<Bound>), DbError> {
+    ) -> Result<bool, DbError> {
         let claim = self.claim_name();
-        self.database
+        let mut binding: Option<Binding> = None;
+        let renewed = self
+            .database
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
@@ -827,15 +827,16 @@ impl Renewal {
                             .await?
                     }
                 };
-                let bound = if updated == 1 {
-                    person_signed_in(&transaction, claims, When::Renewal, &claim).await?
-                } else {
-                    None
-                };
+                if updated == 1 {
+                    binding =
+                        Some(person_signed_in(&transaction, claims, When::Renewal, &claim).await?);
+                }
                 transaction.commit().await?;
-                Ok((updated == 1, bound))
+                Ok(updated == 1)
             })
-            .await
+            .await;
+        self.lists.settle(binding, renewed.as_ref().map(|_| ()));
+        renewed
     }
 
     /// The name of the Groups claim of the connection in use, for the
@@ -852,15 +853,17 @@ impl Renewal {
 /// The person's record at a sign-in or a renewal, in `client`'s
 /// transaction: made or brought up to date (name, address, the state of
 /// their Groups), `groups-not-read` written when the Groups were not read
-/// (at a renewal only when the state changed), and a pending address of
-/// the administrators' list bound to them (crate::who). What the binding
-/// made, for the list's memory once the transaction is committed.
+/// (at a renewal only when the state changed), and every pending entry of
+/// their address bound to them, in every list (crate::who), with the
+/// lists of the Applications it changed read again in the same
+/// transaction. What the binding made, for each list's memory once the
+/// transaction's outcome is known.
 async fn person_signed_in<C: Prepared>(
     client: &C,
     claims: &Claims,
     when: When,
     claim: &str,
-) -> Result<Option<Bound>, DbError> {
+) -> Result<Binding, DbError> {
     let state = claims.groups_read;
     let changed = match when {
         When::SignIn => {
@@ -918,7 +921,7 @@ async fn person_signed_in<C: Prepared>(
             claim,
         });
     }
-    bind_at_sign_in(
+    let bound = bind_at_sign_in(
         client,
         &SignedInPerson {
             user: &claims.sub,
@@ -927,7 +930,72 @@ async fn person_signed_in<C: Prepared>(
         },
         when,
     )
-    .await
+    .await?;
+    let lists = Registry::lists_bound(client, &bound.applications).await?;
+    Ok(Binding {
+        // Copied once a sign-in that binds.
+        person: claims.sub.clone(),
+        bound,
+        lists,
+    })
+}
+
+/// The lists a sign-in binds a pending address in, each with the memory
+/// that holds it (blackbox/CONTRACT.md, "Naming a person by their address,
+/// in every list": binding).
+pub struct PendingLists {
+    pub administrators: Arc<Administrators>,
+    pub resources: Arc<Resources>,
+    pub registry: Arc<Registry>,
+}
+
+/// What a binding wrote in its transaction, kept until its commit's answer:
+/// whom it bound to, what it bound, and the lists of the Applications it
+/// changed as the transaction left them.
+pub(super) struct Binding {
+    person: UserId,
+    bound: Bound,
+    lists: BoundLists,
+}
+
+impl PendingLists {
+    /// Settles each list's memory after the transaction of `binding` came
+    /// to `outcome`. Committed: what it bound is put in memory before the
+    /// sign-in is answered, so the session it makes is served by it from
+    /// its first request. Not known (an error after the binding was
+    /// written: the commit may have landed): memory never holds what it
+    /// bound; the Resources and the Applications it bound on are forgotten
+    /// at once and read back at their next request, and the administrators'
+    /// list is read again by its follower within a second, so that memory
+    /// is never behind the database for longer than that. Nothing to do
+    /// when nothing was bound.
+    pub(super) fn settle(&self, binding: Option<Binding>, outcome: Result<(), &DbError>) {
+        let Some(binding) = binding else {
+            return;
+        };
+        if binding.bound.is_empty() {
+            return;
+        }
+        match outcome {
+            Ok(()) => {
+                // Committed: the bindings are said now, and only now.
+                binding.bound.report(&binding.person);
+                if let Some(administrators) = binding.bound.administrators {
+                    self.administrators.bound(administrators);
+                }
+                self.resources.bound(&binding.person, &binding.bound.grants);
+                self.registry.bound(binding.lists);
+            }
+            // Not known whether the commit landed: no `pending-email-bound`
+            // is said. The sign-in's own failure record says what failed; a
+            // binding that did land is then not recorded in the log (the
+            // lists, read back, show it).
+            Err(_) => {
+                self.resources.binding_lost(&binding.bound.grants);
+                self.registry.binding_lost(&binding.lists);
+            }
+        }
+    }
 }
 
 /// Ends a session, and every Application session made from it.

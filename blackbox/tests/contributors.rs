@@ -445,17 +445,37 @@ fn at_most_a_hundred_contributors() {
 }
 
 #[test]
-fn an_email_nobody_signed_in_with_is_422_unknown_email_for_the_contributors_too() {
+fn an_email_nobody_is_known_by_is_a_pending_contributor_who_can_do_nothing() {
+    // Red now: `422` `unknown-email` (CONTRACT.md, "A Grant is given to a
+    // person, a Group or everyone: Naming a person by their address, in
+    // every list"). With the stand-in a pending entry is never bound.
     let vm = with_board();
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     let answer = api.change_contributors(
         APP,
-        &add(&[user("bob"), blackbox::sharing::email("bob@example.test")]),
+        &add(&[user("bob"), blackbox::sharing::email("carol@example.test")]),
     );
-    assert_api_error(&answer, 422, "unknown-email");
+    assert_eq!(answer.status, 200, "{}", answer.describe());
+    let after = answer.json();
+    assert_eq!(
+        keys(&after["added"]),
+        expected(&["user:bob", "email:carol@example.test"]),
+        "{after}"
+    );
     assert_eq!(
         keys(&read(&vm, &alice().in_groups(&["staff"]))["contributors"]),
-        expected(&["user:alice"])
+        expected(&["user:alice", "user:bob", "email:carol@example.test"])
+    );
+    // The pending entry gives nothing: carol, with that address or not,
+    // changes nothing as a Contributor would.
+    let carol = vm
+        .api_as(&blackbox::people::carol())
+        .change_contributors(APP, &add(&[user("zed")]));
+    assert_ne!(
+        carol.status,
+        200,
+        "carol is no Contributor by a pending entry\n{}",
+        carol.describe()
     );
 }
 

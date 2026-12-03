@@ -17,7 +17,8 @@ use crate::app_logs;
 use crate::calendar::Timestamp;
 use crate::oplog;
 use crate::registry::ApplicationName;
-use crate::resources::{self, Group, ResourceName};
+use crate::resources::{self, ResourceName};
+use crate::who::{Asked, EntryIn, EntryProblem, Takes};
 
 const _: () = assert!(super::MAX_ADMIN_PAGE == 100 && oplog::MAX_READ == 1000);
 
@@ -154,20 +155,46 @@ impl ApplicationsPageQuery {
     }
 }
 
-/// A Group, as `?group` takes it: 1 to 256 bytes without a control
-/// character.
-#[derive(Deserialize)]
-#[serde(transparent)]
-pub(super) struct GroupParam(Group);
+/// `GET /v1/admin/grants` and `DELETE /v1/resources/<name>/grants`: who
+/// holds a Grant, exactly one of `?group`, `?user`, `?email` and
+/// `?everyone=true`, each read as an entry of a list is
+/// ([`crate::who::EntryIn`]).
+pub(crate) type HolderQuery = shape::HolderQuery<String>;
 
-/// `GET /v1/admin/grants`: `?group`, one Group.
-pub(super) type GroupQuery = shape::GroupQuery<GroupParam>;
-
-impl GroupQuery {
-    pub(super) fn group(self) -> Group {
-        self.group.0
+impl HolderQuery {
+    /// Who it names; the refusal's words when it names none, more than one,
+    /// or a value that is none of its kind.
+    pub(crate) fn holder(self) -> Result<Asked, HolderProblem> {
+        let everyone = match self.everyone.as_deref() {
+            None => None,
+            Some("true") => Some(true),
+            Some(_) => return Err(HolderProblem("everyone is not true")),
+        };
+        EntryIn {
+            user: self.user,
+            group: self.group,
+            email: self.email,
+            everyone,
+        }
+        .read(Takes::PeopleAndEveryone)
+        .map_err(|problem| {
+            HolderProblem(match problem {
+                EntryProblem::Fixed(text) => text,
+                EntryProblem::Bounds { .. } => {
+                    "a user id or a Group is 1 to 256 bytes without control characters"
+                }
+                EntryProblem::NotAnAddress => {
+                    "email is not an address: exactly one @, with something on each side of it"
+                }
+            })
+        })
     }
 }
+
+/// Why a query does not name one holder: the sentence, never a value.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct HolderProblem(pub(crate) &'static str);
 
 /// The filters of the Operation log's reading, each as the query or the form
 /// holds it: [`LogFilter`] by name, all but `limit`. **The one struct of

@@ -674,6 +674,7 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
                     credentials: Arc::clone(&credentials),
                     registry: Arc::clone(&registry),
                     administrators: Arc::clone(&administrators),
+                    resources: Arc::clone(&resources),
                     domain: Arc::clone(&domain),
                     public,
                     renewal,
@@ -729,6 +730,7 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
                     oidc: oidc.as_ref().map(Arc::clone),
                     database: Arc::clone(&database),
                     public,
+                    everyone_write_page: vibe::dashboard::everyone_write_page,
                 },
             ),
             domain,
@@ -866,9 +868,9 @@ fn added_words(view: &vibe::administrators::AddedView<'_>) -> String {
         text.push_str("Added to the administrators:\n");
         for entry in &view.added {
             let who = entry.who();
-            if entry.named.group.is_some() {
+            if entry.holder.named.group.is_some() {
                 writeln!(text, "  the Group {who}").ok();
-            } else if entry.named.pending == Some(true) {
+            } else if entry.holder.named.pending == Some(true) {
                 writeln!(text, "  {who} (has not signed in yet)").ok();
             } else {
                 writeln!(text, "  {who}").ok();

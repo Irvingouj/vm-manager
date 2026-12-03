@@ -83,7 +83,7 @@ fn refused_gets() -> Vec<String> {
 
 /// The `POST`s of the refusal: (target, body).
 fn refused_posts() -> Vec<(String, String)> {
-    let valid = form_body(&[("group", "sre"), ("access", "read")]);
+    let valid = form_body(&[("kind", "group"), ("who", "sre"), ("access", "read")]);
     let revoke = form_body(&[("group", "sre")]);
     vec![
         (grants_target(NAME), valid.clone()),
@@ -91,7 +91,7 @@ fn refused_posts() -> Vec<(String, String)> {
         (grants_target(NAME), "%%%".to_owned()),
         (
             grants_target(NAME),
-            "group=a&group=b&access=read".to_owned(),
+            "kind=group&who=a&who=b&access=read".to_owned(),
         ),
         (
             grants_target(NAME),
@@ -197,7 +197,7 @@ fn the_refusal_comes_before_a_body_is_waited_for_or_its_length_looked_at() {
                 ),
             ] {
                 let request = dashboard
-                    .form_request(&target, "group=sre&access=read")
+                    .form_request(&target, "kind=group&who=sre&access=read")
                     .declare_length(declared)
                     .timeout(Duration::from_secs(30));
                 let started = Instant::now();
@@ -232,7 +232,7 @@ fn a_contributor_and_the_resources_owner_cannot_give_or_revoke_a_grant() {
             "the Resource's page",
         );
         assert_not_an_administrator(
-            dashboard.post_form(&grants_target(NAME), "group=mine&access=write"),
+            dashboard.post_form(&grants_target(NAME), "kind=group&who=mine&access=write"),
             &base,
             "giving a Group access",
         );
@@ -302,7 +302,7 @@ fn a_form_or_a_fetch_from_another_origin_or_an_iframe_is_refused_also_for_an_adm
         let who = person.id.clone();
         let dashboard = Dashboard::new(&s.vm, &person);
         for (target, body) in [
-            (grants_target(NAME), "group=elsewhere&access=write"),
+            (grants_target(NAME), "kind=group&who=elsewhere&access=write"),
             (revoke_target(NAME), "group=sre"),
         ] {
             for (site, origin) in [

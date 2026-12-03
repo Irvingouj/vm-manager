@@ -294,7 +294,7 @@ fn a_storage_resources_grant_is_revoked_the_same() {
     assert_refusal(
         &after,
         "no-grant",
-        &json!({ "resource": MARKETING, "user": "rena", "needed": "read", "held": null, "contact": FILES_CONTACT }),
+        &json!({ "resource": MARKETING, "user": "rena", "needed": "read", "held": null, "through": null, "contact": FILES_CONTACT }),
         "a get after its Group's Grant was revoked",
     );
     let again = revoke(&s.admin(), MARKETING, FILE_READERS);

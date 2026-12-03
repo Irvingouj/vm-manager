@@ -552,9 +552,9 @@ Commands:
   outbound        Allow Applications to call a host, or stop allowing it: add, remove
   resources       Every Resource of the installation, a page at a time, or one by name: its logins (never their values), whether it is served, its Grants and its place
   resource        Register a Resource, replace its logins, or change its description, owner and contact
-  grant           Give a Group access to a Resource, or change its level
-  revoke          Take a Group's access to a Resource away
-  grants          The Grants of a Resource, or the Resources a Group can reach
+  grant           Give a person, a Group or everyone signed in access to a Resource, or change its level
+  revoke          Take a person's, a Group's or everyone's access to a Resource away
+  grants          The Grants of a Resource, or the Grants a person, an address, a Group or everyone holds
   administrators  The administrators' list: the people, addresses and Groups who are Platform administrators; add and remove change it
   help            Print this message or the help of the given subcommand(s)
 
@@ -913,15 +913,18 @@ Options:
 ### `vibe admin grant`
 
 ```text
-Give a Group access to a Resource, or change its level
+Give a person, a Group or everyone signed in access to a Resource, or change its level
 
-Usage: vibe admin grant [OPTIONS] --group <GROUP> --access <ACCESS> <RESOURCE>
+Usage: vibe admin grant [OPTIONS] --access <ACCESS> <--group <GROUP>|--user <ID>|--email <ADDRESS>|--everyone> <RESOURCE>
 
 Arguments:
   <RESOURCE>  
 
 Options:
-      --group <GROUP>    The Group, exactly as the company's directory names it
+      --group <GROUP>    A Group, exactly as the company's directory names it
+      --user <ID>        A person, by their user id (vibe whoami shows it)
+      --email <ADDRESS>  A person, by their email address: someone who has not signed in yet holds it from their first sign-in with it
+      --everyone         Everyone who can sign in to the installation
       --access <ACCESS>  `structure`, `read` or `write`
       --json             Print exactly one JSON object on standard output
   -h, --help             Print help
@@ -930,29 +933,35 @@ Options:
 ### `vibe admin revoke`
 
 ```text
-Take a Group's access to a Resource away
+Take a person's, a Group's or everyone's access to a Resource away
 
-Usage: vibe admin revoke [OPTIONS] --group <GROUP> <RESOURCE>
+Usage: vibe admin revoke [OPTIONS] <--group <GROUP>|--user <ID>|--email <ADDRESS>|--everyone> <RESOURCE>
 
 Arguments:
   <RESOURCE>  
 
 Options:
-      --group <GROUP>  The Group whose Grant is revoked, exactly as it was given
-      --json           Print exactly one JSON object on standard output
-  -h, --help           Print help
+      --group <GROUP>    A Group, exactly as the company's directory names it
+      --user <ID>        A person, by their user id (vibe whoami shows it)
+      --email <ADDRESS>  A person, by their email address: someone who has not signed in yet holds it from their first sign-in with it
+      --everyone         Everyone who can sign in to the installation
+      --json             Print exactly one JSON object on standard output
+  -h, --help             Print help
 ```
 
 ### `vibe admin grants`
 
 ```text
-The Grants of a Resource, or the Resources a Group can reach
+The Grants of a Resource, or the Grants a person, an address, a Group or everyone holds
 
-Usage: vibe admin grants [OPTIONS]
+Usage: vibe admin grants [OPTIONS] <--resource <RESOURCE>|--group <GROUP>|--user <ID>|--email <ADDRESS>|--everyone>
 
 Options:
       --resource <RESOURCE>  The Resource whose Grants are listed
-      --group <GROUP>        The Group whose Grants are listed
+      --group <GROUP>        A Group whose Grants are listed
+      --user <ID>            A person whose own Grants are listed, by user id
+      --email <ADDRESS>      A person's Grants by email address, or the pending ones of it
+      --everyone             Everyone's Grants
       --json                 Print exactly one JSON object on standard output
   -h, --help                 Print help
 ```

@@ -372,6 +372,7 @@ impl Oidc {
         };
         let claims = &tokens.claims;
         let port = under_way.port.map(i32::from);
+        let mut binding = None;
         let stored = self
             .database
             .pool()
@@ -379,9 +380,9 @@ impl Oidc {
                 // The User's row, made or updated first, is locked to the
                 // end: two sign-ins of one User take turns.
                 let transaction = client.transaction().await?;
-                // A pending address of the administrators' list is bound
-                // here, as at a sign-in of the browser.
-                let bound = self.sessions.person_signed_in(&transaction, claims).await?;
+                // A pending address of any list is bound here, as at a
+                // sign-in of the browser.
+                binding = Some(self.sessions.person_signed_in(&transaction, claims).await?);
                 transaction
                     .execute(
                         "DELETE FROM tool_sign_ins
@@ -418,11 +419,12 @@ impl Oidc {
                     )
                     .await?;
                 transaction.commit().await?;
-                Ok(bound)
+                Ok(())
             })
             .await;
+        self.sessions.settle(binding, stored.as_ref().map(|_| ()));
         match stored {
-            Ok(bound) => self.sessions.bound(bound),
+            Ok(()) => {}
             Err(error) => {
                 log_database(&error);
                 return pages::unavailable(&self.domain, None);

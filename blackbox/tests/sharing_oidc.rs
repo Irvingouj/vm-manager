@@ -1,8 +1,8 @@
 //! Contributors and sharing with OIDC (CONTRACT.md, "Contributors and
 //! sharing"), through the harness's identity provider: a person named by
 //! the email the platform last read of them (letter case ignored,
-//! `unknown-email`, `ambiguous-email`, and `unknown-email` for the address
-//! of someone whose provider said it did not check it), `name` and `email` in the answers,
+//! an address nobody is known by kept pending, the address of someone whose
+//! provider said it did not check it among them, `ambiguous-email`), `name` and `email` in the answers,
 //! Groups as last read (taken out of a Group at the provider, a person
 //! stops opening, and stops being a Contributor, at the next renewal), the
 //! `403` page after a sign-in, sign-in first whatever the sharing, and
@@ -294,41 +294,57 @@ fn name_and_email_are_those_last_read_and_null_for_someone_who_never_signed_in()
 }
 
 #[test]
-fn an_email_of_someone_who_never_signed_in_is_422_unknown_email() {
+fn an_email_of_someone_who_never_signed_in_is_kept_pending_and_opens_nothing() {
+    // Red now: `422` `unknown-email` (CONTRACT.md, "A Grant is given to a
+    // person, a Group or everyone: Naming a person by their address, in
+    // every list": nobody known by it, it is kept pending).
     let at = installation(&[]);
     let ada_credential = with_board(&at);
     for address in ["hedy@example.test", "nobody@example.test"] {
-        let answer = share(&at, &ada_credential, &add(&[user(GRACE), email(address)]));
-        assert_api_error(&answer, 422, "unknown-email");
-        assert_error_email_entry(&answer, address, "unknown-email");
-        let message = answer.json()["error"]["message"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        let key = format!("email:{address}");
+        let after = share_ok(&at, &ada_credential, &add(&[user(GRACE), email(address)]));
         assert!(
-            message.contains(address) && message.contains("vibe whoami"),
-            "expected the message to name the entry and say that `vibe whoami` shows the user id, got {message:?}"
+            keys(&after["added"]).contains(&key),
+            "the pending entry in `added`: {after}"
+        );
+        assert_eq!(
+            entry_named(&after["shared_with"], &key)["pending"],
+            true,
+            "{after}"
         );
         let answer = contributors(&at, &ada_credential, &add(&[email(address)]));
-        assert_api_error(&answer, 422, "unknown-email");
-        assert_error_email_entry(&answer, address, "unknown-email, Contributors");
+        assert_eq!(answer.status, 200, "{}", answer.describe());
+        assert!(
+            keys(&answer.json()["contributors"]).contains(&key),
+            "pending among the Contributors: {}",
+            answer.describe()
+        );
     }
+    // Hedy has never signed in: the pending entry opens nothing for anyone
+    // until she does.
     let read = get(&at, &ada_credential, &format!("/v1/applications/{APP}"));
     assert_eq!(
-        read.json()["shared_with"],
-        json!([]),
-        "nothing was changed, not even the good entry beside the refused one"
+        keys(&read.json()["shared_with"]),
+        expected(&[
+            &format!("user:{GRACE}"),
+            "email:hedy@example.test",
+            "email:nobody@example.test"
+        ]),
+        "in the order added"
     );
 }
 
 #[test]
-fn an_email_of_someone_whose_provider_did_not_check_it_is_422_unknown_email() {
-    // Red now: the address names the person who signed in with it.
-    // (CONTRACT.md, "The administrators' list, and Group information that
-    // is missing: Someone whose provider said it did not check their
-    // address is known by no address".)
+fn an_email_of_someone_whose_provider_did_not_check_it_is_kept_pending_until_a_sign_in_vouches_for_it()
+ {
+    // Red now: `422` `unknown-email` (CONTRACT.md, "A Grant is given to a
+    // person, a Group or everyone: Naming a person by their address, in
+    // every list": an address the provider says it did not check is not
+    // one the platform knows a person by; naming it keeps a pending entry,
+    // which a later sign-in with the address vouched for binds).
     const UNCHECKED: &str = "00u-unchecked";
     const ADDRESS: &str = "unchecked@example.test";
+    let key = format!("email:{ADDRESS}");
     let at = Installation::start_with(
         &[],
         &[
@@ -339,19 +355,32 @@ fn an_email_of_someone_whose_provider_did_not_check_it_is_422_unknown_email() {
     );
     let ada_credential = with_board(&at);
     at.tool_credential_for(UNCHECKED);
-    let answer = share(&at, &ada_credential, &add(&[email(ADDRESS)]));
-    assert_api_error(&answer, 422, "unknown-email");
-    assert_error_email_entry(&answer, ADDRESS, "unknown-email, an address not checked");
-    let answer = contributors(&at, &ada_credential, &add(&[email(ADDRESS)]));
-    assert_api_error(&answer, 422, "unknown-email");
-    assert_error_email_entry(&answer, ADDRESS, "unknown-email, Contributors");
-    // Known by it again from a sign-in that no longer says `false`.
-    at.provider.set_email_verified(UNCHECKED, None);
-    at.tool_credential_for(UNCHECKED);
     let after = share_ok(&at, &ada_credential, &add(&[email(ADDRESS)]));
     assert_eq!(
-        keys(&after["shared_with"]),
-        expected(&[&format!("user:{UNCHECKED}")])
+        keys(&after["added"]),
+        expected(&[&key]),
+        "pending, not the person: {after}"
+    );
+    let answer = contributors(&at, &ada_credential, &add(&[email(ADDRESS)]));
+    assert_eq!(answer.status, 200, "{}", answer.describe());
+    assert!(
+        keys(&answer.json()["contributors"]).contains(&key),
+        "pending among the Contributors: {}",
+        answer.describe()
+    );
+    // A sign-in that no longer says `false` binds both.
+    at.provider.set_email_verified(UNCHECKED, None);
+    at.tool_credential_for(UNCHECKED);
+    let read = get(&at, &ada_credential, &format!("/v1/applications/{APP}")).json();
+    assert_eq!(
+        keys(&read["shared_with"]),
+        expected(&[&format!("user:{UNCHECKED}")]),
+        "bound at the sign-in: {read}"
+    );
+    assert!(
+        keys(&read["contributors"]).contains(&format!("user:{UNCHECKED}"))
+            && !keys(&read["contributors"]).contains(&key),
+        "bound among the Contributors: {read}"
     );
 }
 
@@ -456,7 +485,7 @@ fn a_person_taken_out_of_a_group_at_the_provider_stops_being_a_contributor_at_th
 }
 
 #[test]
-fn the_same_person_by_id_and_by_email_in_add_and_remove_is_400_malformed_after_unknown_email() {
+fn the_same_person_by_id_and_by_email_in_add_and_remove_is_400_malformed() {
     let at = installation(&[]);
     let ada_credential = with_board(&at);
     sign_in_refused(&at, GRACE);
@@ -486,17 +515,15 @@ fn the_same_person_by_id_and_by_email_in_add_and_remove_is_400_malformed_after_u
             400,
             "malformed",
         );
-        // With an address nobody signed in with beside it, `unknown-email`
-        // comes first: the emails are resolved before the same person is
-        // found on both sides.
+        // With an address nobody signed in with beside it, kept pending
+        // now, the change is still `400` `malformed`.
         let mut with_unknown = body.clone();
         with_unknown["add"]
             .as_array_mut()
             .unwrap()
             .push(email("nobody@example.test"));
         let answer = post_as_tool(&at, &ada_credential, &target, &with_unknown);
-        assert_api_error(&answer, 422, "unknown-email");
-        assert_error_email_entry(&answer, "nobody@example.test", &format!("{with_unknown}"));
+        assert_api_error(&answer, 400, "malformed");
     }
     assert_eq!(
         get(&at, &ada_credential, &format!("/v1/applications/{APP}")).json(),

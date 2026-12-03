@@ -130,6 +130,12 @@ impl<'a> Person<'a> {
         self.unseen
     }
 
+    /// Whether the person's element carries `data-vm-pending`: an address
+    /// nobody has signed in with yet.
+    pub(super) fn is_pending(&self) -> bool {
+        self.named.is_pending()
+    }
+
     /// `user`, `group` or `everyone`, and the id or the Group.
     pub(super) fn kind(&self) -> PersonKind<'a> {
         match self.named {
@@ -153,7 +159,7 @@ impl<'a> Person<'a> {
                 kind: "group",
                 id: Some(group.as_str()),
             },
-            // No Application's list keeps an address yet.
+            // An address nobody has signed in with, kept pending.
             Named::Pending(_) | Named::OddPending(_) => PersonKind {
                 kind: crate::who::EntryKind::Email.word(),
                 id: Some(self.named.stored_name()),
@@ -221,7 +227,7 @@ impl<'a> Person<'a> {
                 (theme::icon(Icon::Person, "A person:"))
                 span.lines {
                     span.name { (self.named.stored_name()) }
-                    span.unseen { (Icon::Warn.svg()) "has not signed in yet" }
+                    span.unseen { (Icon::Pending.svg()) "has not signed in yet" }
                 }
             },
         }
@@ -297,7 +303,6 @@ pub(crate) enum Refusal {
     NotFound,
     NotAContributor,
     Malformed(String),
-    UnknownEmail(String),
     AmbiguousEmail(String),
     TooMany,
     LastContributor,
@@ -888,7 +893,7 @@ pub(crate) fn application(
             ul.rows {
                 @for person in &block.contributors {
                     @let PersonKind { kind, id } = person.kind();
-                    li data-vm-contributor=(kind) data-vm-id=(id.unwrap_or_default()) data-vm-unseen[person.is_unseen()] {
+                    li data-vm-contributor=(kind) data-vm-id=(id.unwrap_or_default()) data-vm-unseen[person.is_unseen()] data-vm-pending[person.is_pending()] {
                         span.who-is { (person.row()) }
                     }
                 }
@@ -908,7 +913,7 @@ pub(crate) fn application(
                     ul.rows {
                         @for person in entries {
                             @let PersonKind { kind, id } = person.kind();
-                            li data-vm-shared=(kind) data-vm-id=[id] data-vm-unseen[person.is_unseen()] {
+                            li data-vm-shared=(kind) data-vm-id=[id] data-vm-unseen[person.is_unseen()] data-vm-pending[person.is_pending()] {
                                 span.who-is { (person.row()) }
                                 @if contributor {
                                     form data-vm-form="unshare" method="post" action=(action) {
@@ -1042,14 +1047,6 @@ pub(crate) fn refused(viewer: &Viewer<'_>, application: &str, refusal: &Refusal)
             StatusCode::BAD_REQUEST,
             "malformed",
             html! { (problem) " Fill in the form again." },
-        ),
-        Refusal::UnknownEmail(email) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "unknown-email",
-            html! {
-                "Nobody who signed in here has the email address " code { (email) }
-                ". Share with the person's user id instead (they see it when they sign in to the Dashboard), or ask them to sign in here once."
-            },
         ),
         Refusal::AmbiguousEmail(email) => (
             StatusCode::CONFLICT,

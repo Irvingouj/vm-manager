@@ -4194,3 +4194,165 @@ VIBE_DATABASE_URL=postgres://... vibe setup administrator (--user <id> | --email
 - User ids on the list across a connection to another provider: they stay as written and match whoever that provider gives the same id.
 - Sharing and the Contributors' list do not keep a pending address yet, and a Grant names a Group only (the next ticket). Groups of the platform, and asking a directory for a person's Groups, are the two after.
 - The command on the host is not in the program's log (the entry's `added_by` `host` and its time are the record).
+
+## A Grant is given to a person, a Group or everyone (ticket: A Grant is given to a person, a Group or everyone signed in)
+
+The second ticket of ADR 0025 (decisions 2 and 5). Until it, a Grant named a Group and nothing else, and sharing and the Contributors' list refused an address nobody had signed in with. It builds on "Resources and Grants", "Who is allowed", "The Operation log", "Lower seam: the Authorization decision", "Grants in full", "The Dashboard: a Resource's page and its Grants", "Contributors and sharing" and "The administrators' list, and Group information that is missing". What is marked "chosen by the agent" is technical and stands until somebody finds a reason against it.
+
+### Who holds a Grant
+
+- **A Grant on a Resource is held by one of four**: a Group, `{ "group": "<Group>" }`; a person, `{ "user": "<user id>" }`; **everyone signed in**, `{ "everyone": true }`; or an address nobody has signed in with yet, `{ "email": "<address>" }`, **pending** until that person's first sign-in ("Naming a person by their address, in every list", below). A user id, a Group and an address are read as the administrators' list reads them (1 to 256 bytes, no control character, an address with exactly one `@` and something on each side).
+- One holder holds at most one Grant on one Resource. A Group and a person of the same text are two holders, and so are a Group named `everyone` and everyone.
+- **A User holds on a Resource the highest level of the Grants that reach them**: the Grant held by them, the Grants held by their Groups as last read, and the Grant held by everyone. Everyone is every User who can sign in to the installation, as in sharing. A pending address reaches nobody.
+- **The Grant that decides** for a User, wherever this contract names one (`through`, below), is the one that gives them their highest level; when several give it, the person's own before a Group's, the Group first in byte order before another, a Group's before everyone's.
+- **At most 1,000 Grants on a Resource**, of the four kinds together ("Grants in full": `too-many`).
+- **A holder, wherever a Grant is answered** (the API, the tool's `--json`, a log record): `"group": "<Group>"`; or `"user": "<user id>"` (in an answer of the API also `"name"` and `"email"`, as the platform last read them at a sign-in, null when never or with the stand-in); or `"email": "<address>", "pending": true`; or `"everyone": true`. Exactly one of the four is there, and the other three members are left out, not null.
+- A Grant holds in every Application, covers the whole Resource, and is written by Platform administrators only, as before. Being a Platform administrator is still no Grant.
+
+### Naming a person by their address, in every list
+
+What "The administrators' list" says of `{ "email": "<address>" }` holds from this ticket on for **a Resource's Grants, whom an Application is shared with, and its Contributors**:
+
+- exactly one person the platform knows by that address: the entry (the Grant) kept is that person's, by their user id;
+- more than one: `409` `ambiguous-email`, with `error.entry`, nothing changed;
+- nobody: **it is kept pending**. `422` `unknown-email` is answered by nothing any more: "Contributors and sharing: On the platform's API" loses it, and `vibe share`, `vibe contributors add` and the Dashboard's sharing forms take such an address.
+- **A pending entry is answered** `{ "email": "<address>", "pending": true, "added_by", "added_at" }` in the two lists of an Application, and as a holder (above) in a Grant. The address is kept as it was first given; two addresses that differ only in letter case are one entry.
+- **A pending entry gives nothing until it is bound.** The Application is not opened by it, nobody is a Contributor by it, no operation is allowed by it. It counts like any entry: towards the 100 Contributors, the 1,000 entries of whom an Application is shared with and the 1,000 Grants of a Resource, and as an entry that is left (`last-contributor` is answered when no entry at all would be left, as before).
+- **Removing by address**: `{ "email": "<address>" }` in a `remove`, or in a revoke, names the person the platform knows by it (their entry goes), and when nobody is known by it, the pending entry of that address. More than one person: `ambiguous-email`.
+- **Binding.** At the sign-in or renewal whose ID token first brings the address (letter case ignored; not with `email_verified` `false`; with the stand-in never: all as "The administrators' list" says), **every pending entry of that address, in every list, becomes that person's in the same act as their record is written**: the session that sign-in makes opens what was shared with the address, changes what the address was a Contributor of, and holds its Grants, from its first request, with no restart and no second sign-in. Each entry keeps its place, its `added_by` and `added_at` (a Grant its level, `granted_by` and `granted_at`).
+  - When the person is in that list already, the pending entry goes and theirs stays. For a Grant: afterwards they hold **the higher of the two levels**, with the `granted_by` and `granted_at` of the Grant that gave it (nothing an administrator gave is lost, and nothing is given that none gave).
+  - The program's log has one record for each entry bound: `{"event":"pending-email-bound","list":"grants","resource":"<name>","user","email"}`, `{"event":"pending-email-bound","list":"sharing","application":"<name>","user","email"}`, `{"event":"pending-email-bound","list":"contributors","application":"<name>","user","email"}`, beside the administrators' one. `pending-email-not-bound` (reason `not-verified`) is written once a sign-in, whatever the number of entries, with `"list"` left out when the address is pending in more than one list.
+  - **Never on a guess.** When the platform database does not answer the binding, the sign-in fails as a sign-in fails when the person's record cannot be written, nothing is bound, and the next sign-in binds. The program never serves by a binding the database does not have.
+- **An address the provider says it did not check is not an address the platform knows a person by.** A person whose last sign-in or renewal brought `email_verified` `false` is not found by their address, in any list: naming it keeps a pending entry, which a later sign-in of theirs with the address vouched for binds. Their `email` is still shown where a person's entry is answered. (Chosen by the agent, so that naming an address before and after a person's first sign-in give the same; "The administrators' list" says it first, and it holds here for every list. Whether an unvouched address may be named at all is the product owner's: the issue "May a person be named by an email address the identity provider does not vouch for?".)
+
+### On the platform's API
+
+**Setting.** `POST /v1/resources/<name>/grants`, by a Platform administrator, with one holder and a level:
+
+```json
+{ "group": "sre", "access": "read" }
+{ "user": "<user id>", "access": "write" }
+{ "email": "ana@example.com", "access": "read" }
+{ "everyone": true, "access": "read" }
+```
+
+- Exactly one of `group`, `user`, `email`, `everyone` (`true` and nothing else); none, two, or another member: `400` `malformed`. `{ "group", "access" }` is what it was.
+- The answer is what it was, with the holder as answered in place of `group`: `{ "resource", "user", "name", "email", "access", "changed", "was" }`, `{ "resource", "email", "pending": true, "access", "changed", "was" }`, `{ "resource", "everyone": true, "access", "changed", "was" }`. An `email` the platform knows one person by is answered as that person's `user`. `was`, `changed`, the same level again, who set it and when, `too-many` and the order of refusals are those of "Grants in full"; `409` `ambiguous-email` comes after `malformed` and before `too-many`.
+- **`write` to everyone needs a person's confirmation.** `{ "everyone": true, "access": "write" }` changes nothing: `409` `confirmation-needed`, with `error.resource`, `error.confirm` (the text to type: the Resource's name) and `error.page` (the whole address of the Dashboard's page that asks for it, `https://dashboard.<domain>[:port]/admin/resources/<name>/everyone-write`), the message saying that every person who can sign in would be able to change what is in the Resource through any Application that declares it for writing, and that a person confirms it at a terminal (`vibe admin grant <name> --everyone --access write`) or on that page. It is made only by `{ "everyone": true, "access": "write", "confirm": "<the Resource's name>" }`; a `confirm` that is not the name exactly is the same `409`. This is asked every time, also when everyone holds `write` already. `confirmation-needed` comes after `not-found` and `malformed` and before anything is read or written.
+  - `confirm` with any other holder or level is `400` `malformed`, so that no caller sends it by habit.
+  - **What this holds**: no request, command or form makes this Grant without the Resource's name being said a second time on purpose; the tool has no option that supplies it and reads it from a terminal only, and the Dashboard reads it from a field a person types in. The API cannot tell who typed: a program that holds a Platform administrator's credential and writes `confirm` itself is not stopped by this, and is on record (`grant-set`, with who).
+  - `read` and `structure` to everyone are ordinary Grants and need none. A revoke needs none.
+- The program's log: `grant-set`, `grant-revoked` and `grant-unsettled` are what they were with the holder in place of `group`: `"group": "<Group>"`, `"user": "<user id>"`, `"email": "<address>"` (a pending one) or `"everyone": true`. `grant-set` for `write` to everyone has `"confirmed": true` and level `warn`.
+
+**Reading.** `GET /v1/resources/<name>/grants`: each entry is `{ <holder>, "access", "granted_by", "granted_at" }`. Order: everyone's Grant first, then Groups by Group in byte order, then people by user id in byte order, then pending addresses by address in byte order. `grants_more` and the 1,000 are what they were. The `grants` of `GET /v1/admin/resources` and `GET /v1/admin/resources/<name>` have the same entries in the same order (the first 200).
+
+**Revoking.** `DELETE /v1/resources/<name>/grants/<group>` is what it was (a Group). **`DELETE /v1/resources/<name>/grants?<who>`** revokes any holder's: exactly one of `group=<Group>`, `user=<user id>`, `email=<address>`, `everyone=true`, given once, percent-decoded as the `group` of `GET /v1/admin/grants` is. None, two, one given twice, a value that is none of its kind, or `everyone` with another value than `true`: `400` `malformed`. Another parameter is ignored. Answers `200` with `{ "resource", <holder>, "changed", "was" }`, with everything "Grants in full: Revoking a Grant" says (at once, under way, a revoke asked again, `not-found` first). `email=` names the person known by the address, else the pending Grant of that address; `409` `ambiguous-email` for more than one. The collection's path takes `GET`, `POST` and `DELETE` from this ticket on (`allow` of its `405` says the three).
+
+- **Revoking one holder's Grant leaves the others**: a person whose own Grant is revoked keeps what their Groups and everyone hold; when everyone's is revoked, each person keeps their own and their Groups'. The next operation is decided by what is left, with no renewal.
+
+**The Grants of one holder.** `GET /v1/admin/grants?<who>`, with exactly one of `group=`, `user=`, `email=`, `everyone=true` (read as the revoke reads them; `400` `malformed` otherwise). `?group=` is what it was. The others answer the holder in place of `"group"`:
+
+```json
+{ "user": "<user id>", "name": "...", "email": "...", "grants": [ { "resource", "kind", "access", "granted_by", "granted_at" } ] }
+{ "email": "ana@example.com", "pending": true, "grants": [ ... ] }
+{ "everyone": true, "grants": [ ... ] }
+```
+
+- `?user=` answers the Grants that person holds themselves: not those of their Groups (asked for by Group) nor everyone's (asked for with `everyone=true`). A user id nobody signed in with: `200`, `name` and `email` null, as a Group the directory may not have. `?email=` answers as the person's `?user=` when one person is known by the address, `409` `ambiguous-email` for more than one, else the pending Grants of the address (none: `"grants": []`).
+- Bounds, order (by Resource's name), "never guessed" and "from what the program holds in memory" are those of "Grants in full: The Grants of a Group".
+
+**What a User is told.** `your_access` in `GET /v1/resources` and `GET /v1/resources/<name>` is the highest level of the Grants that reach the asker (their own, their Groups', everyone's). `GET /v1/resources/<name>/structure` and `vibe pull` are decided by it.
+
+### Who is allowed
+
+"Operations on a shared database: Who is allowed" and its like for Storage keep their order and their reasons. What changes:
+
+- `no-grant` is answered when **no Grant that reaches the User is at the level needed**. `held` is the highest level the Grants that reach them give, or null. **The refusal gains `through`**: the Grant that decides (`{ "user": "<user id>" }`, `{ "group": "<Group>" }` or `{ "everyone": true }`) when `held` is not null, else null. Its `fix` names the Resource's contact, as before, and says that a Platform administrator can give access to the person, to a Group they are in, or to everyone.
+- **An Operation log entry gains `"through"`**: for an operation that came to the check of a Grant, the Grant that decided: the one that let it through, or for `no-grant` the one that gives `held` (null when `held` is null). Null for an operation refused before that check, for an operation on the Application's own database, and for every entry written before this ticket. `GET /v1/operation-log`, the Operation log's entries wherever else the API answers them, `vibe admin operation-log --json` and the Dashboard's page have it; the page's entry element has `data-vm-through="user" | "group" | "everyone"` when it is not null, and names the Group in its text, one step away.
+- **At once**, as "Who is allowed" says of any Grant written: a Grant given to a person or to everyone, and its revoke, hold for every operation decided after the `200`, also in a request already in flight.
+- The SDK: the `no-grant` refusal's type gains `readonly through: { readonly user: string } | { readonly group: string } | { readonly everyone: true } | null`, read from the wire as strictly as its other members (a type test and `sdk_*` hold it). The template's words for `no-grant` are unchanged.
+
+### Lower seam: the Authorization decision
+
+The crate `authz` keeps its interface with these changes; its tests in `crates/authz/tests/` are the test agent's.
+
+```rust
+/// Who holds a Grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Holder<'a> { User(&'a str), Group(&'a str), Everyone }
+
+#[derive(Clone, Copy, Debug)]
+pub struct Grant<'a> { pub holder: Holder<'a>, pub level: AccessLevel }
+
+pub struct Question<'a> {
+    // as before, and:
+    /// The id of the User whose request it is. Looked at only where `groups` is.
+    pub user: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision<'a> {
+    /// `through` is the Grant that decided; `None` on the Application's own database.
+    Allow { through: Option<Holder<'a>> },
+    Refuse(Reason<'a>),
+}
+
+// Reason<'a> as before, with:
+//   NoGrant { held: Option<AccessLevel>, through: Option<Holder<'a>>, needed: AccessLevel }
+
+pub fn decide<'a>(question: &Question<'a>) -> Decision<'a>;
+```
+
+- A Grant reaches the User when its holder is `User` of exactly `question.user`, `Group` of exactly one of `question.groups`, or `Everyone`. The order of the checks is unchanged. `through` is the Grant that decides, by the order of "Who holds a Grant" (the person's own, the Group first in byte order, everyone); it is `Some` exactly when a Grant reaches the User on a path that came to that check.
+- Its tests are a table over: each kind alone at each level against each level needed; two and three kinds together with each being the highest; equal levels (which is named); a `User` Grant of another id and a `Group` Grant of no Group of theirs reach nothing; a Group whose text is the User's id is not their own Grant; an empty `user`; the own database (`through` `None`).
+
+### The tool
+
+```
+vibe admin grant <resource> (--group <Group> | --user <id> | --email <address> | --everyone) --access <structure|read|write> [--json]
+vibe admin revoke <resource> (--group <Group> | --user <id> | --email <address> | --everyone) [--json]
+vibe admin grants (--resource <name> | --group <Group> | --user <id> | --email <address> | --everyone) [--json]
+```
+
+- Exactly one of the four says who (for `grants`, one of the five); none or two is exit code `2`, as is a value none of its kind could be. `--group` alone is what it was. The API's `ambiguous-email` and `confirmation-needed` end with `3`.
+- With `--json` each prints the API's answer. In words, `grant` and `revoke` say what they said, of the person (by name when the platform knows it, and by id), of the address (that the person will hold it from their first sign-in with that address, and that nobody holds it until then), or of everyone (that every person who can sign in holds it). `grants` prints one line a Grant, the holder marked with its kind (`group sre`, `user <id> (<name>)`, `pending ana@example.com`, `everyone`).
+- **`vibe admin grant <resource> --everyone --access write` asks a person.** The tool sends the Grant without `confirm` and is answered `confirmation-needed`. Then:
+  - **when its standard input and its standard error are both a terminal**, it writes to standard error what the Grant means (the API's message) and a line asking for the Resource's name to be typed, and reads one line from standard input. The name exactly (the line end and nothing else dropped): it sends the Grant with `confirm` and prints the answer as any `grant`, exit code `0`. Anything else, or the input's end: nothing is sent, the message says that nothing was changed, exit code `3`;
+  - **otherwise** it asks nothing and reads nothing: exit code `3`, the message (and, with `--json`, the API's refusal as it is, `error.reason` `confirmation-needed`) saying that this Grant is confirmed by a person, at a terminal with the same command or on the Dashboard's page, whose address it prints (`error.page`).
+  - The tool has no option, variable or file that supplies the name: `--yes`, `--confirm` and the like are exit code `2`, like any option it does not have.
+- `vibe share`, `vibe unshare`, `vibe contributors add` and `remove` take an address nobody signed in with: their answers show the pending entry, and in words say that the person will open (or be a Contributor of) the Application from their first sign-in with that address. `vibe show` marks a pending entry as one.
+
+### The Dashboard
+
+**A Resource's page (`GET /admin/resources/<name>`)** and the list (`GET /admin/resources`) show every kind of Grant. Each Grant's element has **`data-vm-holder="group" | "user" | "email" | "everyone"`** and `data-vm-grant="<the Group, the user id, the address, or everyone>"`, with `data-vm-access`, `data-vm-granted-by` and `data-vm-granted-at` as before, in the API's order. A Group has the mark of a Group; a person is shown by name when the platform knows it, with their address and their id; a pending address has an element `data-vm-pending` saying that nobody holds this until the person signs in with that address; everyone's says "Everyone who can sign in", and at `write` has the mark of a danger (`--danger`) and the words that every person who can sign in can change what is in the Resource. The empty state says that nobody holds a Grant.
+
+- **The form that sets a Grant** (`form[data-vm-form="grant"]`, `action="/admin/resources/<name>/grants"`) has: a `select name="kind"` (label "Give access to"; `A Group`, `A person, by email address`, `A person, by user id`, `Everyone who can sign in`, with values `group`, `email`, `user`, `everyone`; `group` chosen first), a text input `name="who"` (label "Group, address or id"; words under it say that it is left empty for everyone), the `select name="access"` and the button, as before. The field `group` is no longer the form's.
+- **Setting (`POST /admin/resources/<name>/grants`)**, fields `kind`, `who`, `access`: the change the API makes. Made: `303` to `/admin/resources/<name>?changed=granted | changed | nothing&<kind>=<who>` (`&everyone=true` for everyone; an address the platform knew a person by is answered as `user=<their id>`). A field that is not taken is `400` with `data-vm-field-error="kind" | "who" | "access"` beside it and what was typed and chosen kept: a `kind` that is none of the four, missing or given twice; a `who` that is none of its kind, missing for the three that need one, **not empty for `everyone`**, or given twice; `access` as before. `409` pages for `too-many` and `ambiguous-email` (`data-vm-error`, a link back).
+- **`write` to everyone is asked for on a page of its own.** The form sent with `kind=everyone` and `access=write` and no field `confirm` changes nothing and is answered `303` to **`GET /admin/resources/<name>/everyone-write`**: a page with no `nav[data-vm-admin-sections]`, its `<h1>` "Give everyone write access to <name>?", an element `data-vm-confirm="<name>"` and `data-vm-holder="everyone"`, saying in a few words that every person who can sign in to the installation will be able to change what is in the Resource, through any Application that declares it for writing; that this holds at once; and that revoking it takes it back. One `form[data-vm-form="everyone-write"]`, `method="post"`, `action="/admin/resources/<name>/grants"`, with hidden `kind=everyone` and `access=write`, **a text input `name="confirm"`** (label: "Type the Resource's name to confirm"; never filled in by the page; `autocomplete="off"`), and one button, "Give everyone write access" (a `--danger` fill), and a quiet link `a[data-vm-back]` to the Resource's page, "Do not give it".
+  - `POST` with `confirm` equal to the name: made, `303` to the Resource's page with `changed=granted | changed | nothing&everyone=true`, the `grant-set` record with `"confirmed": true` and the administrator's id.
+  - `POST` with a `confirm` that is not the name (empty too), or given twice: `400`, the same page with `data-vm-field-error="confirm"`, what was typed kept, nothing changed.
+  - `confirm` sent with another kind or level is not looked at (a field that form does not have).
+  - No such Resource: `404`. Another method on the page's path: `405`, `allow: GET, HEAD`. From another origin, or by someone who is not a Platform administrator: refused as every form of these pages, nothing changed.
+- **Revoking**: each Grant's `a[data-vm-revoke]` goes to `/admin/resources/<name>/revoke?<kind>=<value>` (`group=`, `user=`, `email=`, `everyone=true`: exactly one, else the page's `400`); the confirming page names the holder in its words (`data-vm-holder` and `data-vm-grant` on its element beside `data-vm-confirm`; `data-vm-group` stays for a Group), its form has the same one hidden field, and the `POST` answers `303` with `changed=revoked | nothing&<kind>=<value>`. `?group=` is what it was.
+- The notice (`data-vm-notice`) is shown for `changed` with exactly one of `group`, `user`, `email`, `everyone=true`, and names the holder.
+- **An Application's page**: a pending address among its Contributors or whom it is shared with is an element `data-vm-contributor="email"` or `data-vm-shared="email"` with `data-vm-id="<address>"` and `data-vm-pending`, saying that the person is not signed in here yet. The sharing and Contributors forms take such an address (`303`, as any added entry); no page says `unknown-email`.
+- **How the pages look**: all of "How the pages look" holds; the new page and the form are made with the repository's `ui-ux` skill; `browser_look` and the 320-pixel walk gain the Resource's page with the four kinds of Grant and the page that asks for the name, with and without its field error.
+
+**A browser walk** (`browser_admin.rs`, one more step, over HTTPS with OIDC): the administrator gives a person who has never signed in `read` by their address (the Grant is on the page, pending); that person signs in in a browser of their own and their first request through a fixture Application reads the Resource; the page then shows the Grant as theirs. The administrator chooses everyone and `write`, is shown the page that asks, types a wrong name (the field error, nothing given), types the name (the Grant is on the page with its danger mark); a third person in no Group writes through the Application; the administrator revokes everyone's Grant through its confirmation and that person's next write is `no-grant`.
+
+### What changes in earlier sections
+
+- "Resources and Grants": "`POST /v1/resources/<name>/grants` ... with `{ "group": "<Group>", "access" }`" takes one of four holders; "A User holds the highest level any of their Groups is granted" becomes the highest of the Grants that reach them. "Who is allowed": "`no-grant`: No Group of the User holds a Grant at the level needed" becomes "no Grant that reaches the User"; the refusal gains `through`. "The Operation log": the entry gains `through`. "Lower seam: the Authorization decision": the interface above.
+- "Storage: Grants on it" and "Storage: Who is allowed": the same four holders, the same decision; `structure` to anyone on a Storage Resource is still `malformed`; `write` to everyone on a Storage Resource needs the same confirmation.
+- "Grants in full": the answers and records name a holder; `DELETE` on the collection; `GET /v1/admin/grants` takes one of four; "at most 1,000 Grants" counts all kinds; "The tool" and "The Dashboard: a Resource's page and its Grants" as above (the form's field `group` becomes `kind` and `who`; the notice's and the revoke's `group=` stays for a Group).
+- "Contributors and sharing": `unknown-email` is gone; an entry may be pending; "Nothing checks that such a person or Group exists" stays true of a user id and a Group.
+- "The administrators' list": "(Sharing and the Contributors' list still answer `unknown-email` there until the next ticket.)" is done, and "sharing and the Contributors' list answer `unknown-email` for such an address" becomes: they keep it pending, as the administrators' list does.
+- "What else the log records": the records above.
+
+### What this does not close
+
+- **Groups of the platform** and what they change in every list: the next ticket. **Asking the directory**: the one after.
+- **What a person reaches, in one answer** (their own Grants, their Groups' and everyone's together): the platform holds a person's Groups in their sessions, as last read, and has no one list of them; `?user=`, `?group=` and `?everyone=true` are asked for separately until the ticket on asking the directory says what the platform knows of a person's Groups.
+- **The local run's test Users file** (`vibe.dev.json`) names Groups only: a Grant to one test User is written there as a Group of one, as `vibe pull` writes the Builder's own.
+- **A Grant that ends by itself, a reason for a Grant, the Resource's owner writing Grants**: as ADR 0023 and ADR 0025 leave them.
+- **Whether an address the identity provider does not vouch for may be named**: the product owner's issue; the default here is above.

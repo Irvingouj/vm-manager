@@ -17,16 +17,13 @@ use blackbox::resources::{fill_grants, forget_who_and_when, grants_of_group, rev
 use blackbox::scenario::{RESOURCE, Scenario};
 use blackbox::sql::Sql;
 use blackbox::storage::{MARKETING, Storage};
-use blackbox::tool::{Machine, Run, signed_in_as};
+use blackbox::tool::{Machine, Run, administrator_beside_resource, signed_in_as};
 use blackbox::wait;
 use blackbox::{Vm, VmOptions};
 use serde_json::{Value, json};
 
 fn world() -> (Scenario, Machine) {
-    let s = Scenario::start();
-    s.register(RESOURCE);
-    let machine = signed_in_as(&s.vm, &administrator());
-    (s, machine)
+    administrator_beside_resource()
 }
 
 fn flat(words: &str) -> String {
@@ -457,17 +454,17 @@ fn grants_of_a_resource_prints_the_apis_answer_and_a_line_for_each_grant() {
     let line_of = |group: &str| -> &String {
         lines
             .iter()
-            .find(|l| l.starts_with(&format!("{group} ")))
+            .find(|l| l.starts_with(&format!("group {group} ")))
             .unwrap_or_else(|| panic!("expected a line for {group:?}\n{words}"))
     };
     assert_eq!(
         *line_of("auditors"),
-        format!("auditors read set by other-admin on {today}"),
+        format!("group auditors read set by other-admin on {today}"),
         "{words}"
     );
     assert_eq!(
         *line_of("ops"),
-        format!("ops write set by {} on {today}", administrator().id),
+        format!("group ops write set by {} on {today}", administrator().id),
         "{words}"
     );
     // One line for each Grant, none for anything else that holds a Group's
@@ -499,9 +496,9 @@ fn an_old_grant_is_not_recorded_in_words() {
     let old = words
         .lines()
         .map(flat_line)
-        .find(|l| l.starts_with("old "))
+        .find(|l| l.starts_with("group old "))
         .unwrap_or_else(|| panic!("expected a line for `old`\n{words}"));
-    assert_eq!(old, "old read not recorded", "{words}");
+    assert_eq!(old, "group old read not recorded", "{words}");
     let by_group = admin_run(&machine, &["grants", "--group", "alsoold"], Words).ok_text();
     let line = by_group
         .lines()

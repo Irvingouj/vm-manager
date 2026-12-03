@@ -14,7 +14,7 @@
 // still refused or failed as the host said.
 
 import { MINT, PlatformError } from "./errors.js";
-import type { FailureDetail, RefusalDetail, StructureChange } from "./types.js";
+import type { FailureDetail, GrantHolder, RefusalDetail, StructureChange } from "./types.js";
 import { hasOwn, isList, memberOf } from "./values.js";
 import {
   accessLevelOf,
@@ -291,6 +291,22 @@ function optionalText(record: Readonly<Record<string, unknown>>, name: string): 
   return value === undefined ? undefined : text(value, `the refusal member ${name}`);
 }
 
+/**
+ * The member `through` of a `no-grant`: null, or an object with exactly one
+ * member, `user` or `group` (a text) or `everyone` (`true`); anything else is
+ * `unreadable()`.
+ */
+function holder(value: unknown): GrantHolder | null {
+  if (value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) throw unreadable("the refusal member through is not an object or null");
+  const members = Object.keys(value);
+  if (members.length !== 1) throw unreadable("the refusal member through has not exactly one member");
+  if (hasOwn(value, "user")) return Object.freeze({ user: text(memberOf(value, "user"), "the member user of through") });
+  if (hasOwn(value, "group")) return Object.freeze({ group: text(memberOf(value, "group"), "the member group of through") });
+  if (hasOwn(value, "everyone") && memberOf(value, "everyone") === true) return Object.freeze({ everyone: true as const });
+  throw unreadable("the refusal member through names no user, group or everyone");
+}
+
 /** An Access level member. */
 function level(record: Readonly<Record<string, unknown>>, name: string): AccessLevel {
   const found = accessLevelOf(record[name]);
@@ -363,6 +379,7 @@ function refusalDetailOf(reason: ReturnType<typeof refusalReasonOf>, refusal: Re
         user: text(refusal["user"], "the refusal member user"),
         needed: level(refusal, "needed"),
         held: refusal["held"] === null ? null : level(refusal, "held"),
+        through: holder(refusal["through"]),
         contact: text(refusal["contact"], "the refusal member contact"),
       };
     case "log-unavailable": {

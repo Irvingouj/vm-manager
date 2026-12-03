@@ -100,7 +100,7 @@ Each login's password is given in the environment: `VIBE_RESOURCE_READ_PASSWORD`
 
 A pull lists the tables the Resource's read login or write login holds a privilege on; a table neither reaches is not in the definition the Builder builds against. `vibe pull` says how many are hidden, and `vibe check` and `vibe deploy` fail to type-check code that uses one.
 
-A Group is given access with `vibe admin grant <resource> --group <group> --access <level>`, or on the Dashboard's page of the Resource. `vibe admin revoke` takes a Grant away at once in every Application. `vibe admin grants` lists who can reach what.
+A Group, a person or everyone is given access with `vibe admin grant <resource> --group <group> --access <level>` (or `--user <id>`, `--email <address>`, `--everyone`), or on the Dashboard's page of the Resource; `write` to everyone is confirmed by a person, who types the Resource's name. `vibe admin revoke` takes a Grant away at once in every Application. `vibe admin grants` lists who can reach what.
 
 ## 5. The setup credential
 
@@ -150,7 +150,7 @@ vibe sign-in --domain vibe.example.com
 vibe whoami
 ```
 
-An Application can be shared with someone by their email address once that person has signed in here once; before that the platform refuses (`unknown-email`, and the Dashboard says nobody who signed in here has that email address).
+An Application can be shared with someone by their email address, and a Grant given to it, before that person has signed in here: the entry is kept pending, and becomes theirs at their first sign-in with that address (when the identity provider vouches for it).
 
 ### When a sign-in fails
 

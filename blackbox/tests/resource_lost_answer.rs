@@ -97,7 +97,7 @@ fn no_grant(user: &User, needed: &str, contact: &str) -> Value {
         "resource": RESOURCE,
         "user": user.id,
         "needed": needed,
-        "held": null,
+        "held": null, "through": null,
         "contact": contact,
     })
 }

@@ -157,7 +157,7 @@ fn the_grants_of_vibe_dev_json_decide_each_run() {
             "resource": MARKETING,
             "user": OUTSIDER,
             "needed": "read",
-            "held": null,
+            "held": null, "through": null,
             "contact": FILES_CONTACT,
         }),
         "expected the refusal an installation gives, the Resource registered with the contact of storage.json"
@@ -218,6 +218,7 @@ fn the_grants_of_vibe_dev_json_decide_each_run() {
             "user": "rita",
             "needed": "write",
             "held": "read",
+            "through": { "group": "file-readers" },
             "contact": FILES_CONTACT,
         }),
         "expected a Grant below what the operation needs to hold exactly what it holds"

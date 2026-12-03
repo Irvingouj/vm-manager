@@ -26,6 +26,7 @@ use crate::registry::{
 };
 use crate::resources::{self, Connection, DatabaseHost, Login, ResourceKind};
 use crate::structure;
+use crate::user::UserId;
 use crate::version_number::{GoBack, VersionNumber};
 pub(crate) use crate::who::{EntryIn, EntryProblem, Takes, given};
 use authz::AccessLevel;
@@ -506,14 +507,27 @@ impl RegisterIn {
 }
 
 /// `POST /v1/resources/<name>/grants`
-pub(super) const GRANT_FORM: &str = r#"{ "group": "<Group: 1 to 256 bytes, no control characters>", "access": "structure|read|write" }"#;
+pub(super) const GRANT_FORM: &str = r#"{ "group": "<Group>" | "user": "<user id>" | "email": "<address>" | "everyone": true, "access": "structure|read|write", "confirm"?: "<the Resource's name, for write to everyone only>" }"#;
 
-/// The body of a Grant.
+/// The body of a Grant: one holder, as an entry of a list is read
+/// ([`crate::who::EntryIn`]), a level, and the confirmation of `write` to
+/// everyone.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct GrantIn {
-    group: String,
+    #[serde(default, deserialize_with = "crate::who::given")]
+    user: Option<UserId>,
+    /// Text until [`GrantIn::into_grant`]: a Group that breaks the rule is
+    /// refused there, in the words of an entry of a list.
+    #[serde(default, deserialize_with = "crate::who::given")]
+    group: Option<String>,
+    #[serde(default, deserialize_with = "crate::who::given")]
+    email: Option<String>,
+    #[serde(default, deserialize_with = "crate::who::given")]
+    everyone: Option<bool>,
     access: String,
+    #[serde(default, deserialize_with = "crate::who::given")]
+    confirm: Option<String>,
 }
 
 impl Sends for GrantIn {
@@ -521,25 +535,42 @@ impl Sends for GrantIn {
 }
 
 impl GrantIn {
-    /// The Group, and the level the Grant gives.
+    /// The holder, the level the Grant gives, and the confirmation (only
+    /// with `write` to everyone).
     pub(super) fn into_grant(self) -> Result<GrantAsked, FormProblem> {
-        let Ok(group) = crate::resources::Group::from_owned(self.group) else {
-            return Err(FormProblem::Fixed(
-                "group is not 1 to 256 bytes without control characters",
-            ));
-        };
+        // Read as an entry of a list is: the id, taken by its type's rule
+        // already, is handed back as its text (moved, not copied).
+        let holder = EntryIn {
+            user: self.user.map(UserId::into_string),
+            group: self.group,
+            email: self.email,
+            everyone: self.everyone,
+        }
+        .read(Takes::PeopleAndEveryone)?;
         let level = AccessLevel::of(&self.access).ok_or(FormProblem::Fixed(
             "access is not one of structure, read, write",
         ))?;
-        Ok(GrantAsked { group, level })
+        let to_everyone = holder == Asked::Entry(crate::who::Named::Everyone);
+        if self.confirm.is_some() && !(to_everyone && level == AccessLevel::Write) {
+            return Err(FormProblem::Fixed(
+                "confirm is given only with everyone and access write",
+            ));
+        }
+        Ok(GrantAsked {
+            holder,
+            level,
+            confirm: self.confirm,
+        })
     }
 }
 
-/// A Grant a body asks for: the Group, and the level it gives.
+/// A Grant a body asks for: who holds it, the level it gives, and the
+/// name typed to confirm `write` to everyone.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct GrantAsked {
-    pub group: crate::resources::Group,
+    pub holder: Asked,
     pub level: authz::AccessLevel,
+    pub confirm: Option<String>,
 }
 
 /// `POST /v1/applications/<name>/go-back`

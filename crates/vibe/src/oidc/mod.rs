@@ -56,6 +56,8 @@ pub mod under_way;
 use std::sync::Arc;
 
 use crate::administrators::Administrators;
+use crate::resources::Resources;
+use sessions::PendingLists;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -114,6 +116,8 @@ pub struct OidcParts {
     pub registry: Arc<Registry>,
     /// The administrators' list.
     pub administrators: Arc<Administrators>,
+    /// The Resources, whose Grants a sign-in may bind a pending address of.
+    pub resources: Arc<Resources>,
     pub domain: Arc<str>,
     pub public: Public,
     /// How long the Groups read are used before the provider is asked
@@ -284,7 +288,11 @@ impl Oidc {
         let sessions = Sessions::new(
             Arc::clone(&with.database),
             Arc::clone(&live),
-            Arc::clone(&with.administrators),
+            Arc::new(PendingLists {
+                administrators: Arc::clone(&with.administrators),
+                resources: Arc::clone(&with.resources),
+                registry: Arc::clone(&with.registry),
+            }),
             Sealer::new(key, Use::RefreshTokens)?,
             with.renewal,
             with.lifetime,

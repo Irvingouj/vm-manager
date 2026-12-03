@@ -38,6 +38,7 @@ use crate::registry::{
 };
 use crate::user::User;
 use crate::version_number::{GoBack, VersionNumber};
+use crate::who::HolderView;
 
 /// What a change of a list came to, for the API and the Dashboard alike.
 pub(crate) enum ListChanged {
@@ -59,33 +60,18 @@ pub(crate) enum ListChanged {
 struct KeptView<'a> {
     added_at: Timestamp,
     added_by: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    everyone: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    group: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    user: Option<&'a str>,
+    /// Who it names, by the one writer of a holder; a pending address as
+    /// `email` with `pending`.
+    #[serde(flatten)]
+    holder: HolderView<'a>,
 }
 
 impl<'a> KeptView<'a> {
     fn of(entry: &'a Entry) -> Self {
-        let (user, group, everyone) = match &entry.named {
-            crate::registry::Named::User(id) => (Some(id.as_str()), None, None),
-            crate::registry::Named::Group(group) => (None, Some(group.as_str()), None),
-            crate::registry::Named::Everyone => (None, None, Some(true)),
-            crate::registry::Named::OddUser(id) => (Some(id.as_str()), None, None),
-            crate::registry::Named::OddGroup(group) => (None, Some(group.as_str()), None),
-            // No Application's list keeps an address yet.
-            crate::registry::Named::Pending(_) | crate::registry::Named::OddPending(_) => {
-                (None, None, None)
-            }
-        };
         Self {
             added_at: entry.added_at,
             added_by: &entry.added_by,
-            everyone,
-            group,
-            user,
+            holder: HolderView::bare(&entry.named),
         }
     }
 }

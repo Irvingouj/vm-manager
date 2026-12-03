@@ -323,7 +323,7 @@ fn begin_is_refused_as_an_operation_needing_its_access_in_the_contract_order() {
     assert_refusal(
         &answers[0],
         "no-grant",
-        &json!({ "resource": RESOURCE, "user": "nobody", "needed": "read", "held": null, "contact": CONTACT }),
+        &json!({ "resource": RESOURCE, "user": "nobody", "needed": "read", "held": null, "through": null, "contact": CONTACT }),
         "tx.begin at read by a User with no Grant",
     );
     refused_begin(
@@ -344,7 +344,7 @@ fn begin_is_refused_as_an_operation_needing_its_access_in_the_contract_order() {
     assert_refusal(
         &answers[0],
         "no-grant",
-        &json!({ "resource": RESOURCE, "user": "rita", "needed": "write", "held": "read", "contact": CONTACT }),
+        &json!({ "resource": RESOURCE, "user": "rita", "needed": "write", "held": "read", "through": { "group": READERS }, "contact": CONTACT }),
         "tx.begin at write by a User holding read",
     );
     refused_begin(

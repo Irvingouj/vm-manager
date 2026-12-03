@@ -24,6 +24,7 @@ use crate::platform_db::Client;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, Statement, all, column, sql};
 use crate::resource_name::ResourceName;
 use crate::version_number::VersionNumber;
+use crate::who::{EntryKind, NamedView};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -33,7 +34,7 @@ macro_rules! ENTRY_COLUMNS {
         concat!(
             "id, time, request, user_id, application, version, resource, operation,
                statement, outcome, reason, error, rows, duration_ms,
-               actor, own_database, transaction_id, host"
+               actor, own_database, transaction_id, host, through_kind, through_name"
         )
     };
 }
@@ -68,6 +69,32 @@ pub struct Entry<'a> {
     /// The host an outbound call went to, as the list writes it (the next
     /// stage: a `fetch`'s entry); `None` for every other operation.
     pub host: Option<&'a str>,
+    /// The Grant that decided an operation that came to the check of a
+    /// Grant (the one that let it through, or for `no-grant` the one that
+    /// gives `held`); `None` otherwise.
+    pub through: Option<&'a NamedView<'static>>,
+}
+
+/// The holder of the Grant that decided, as the columns `through_kind` and
+/// `through_name` store it: both null for none.
+struct ThroughColumns<'a> {
+    kind: Option<EntryKind>,
+    name: Option<&'a str>,
+}
+
+impl<'a> ThroughColumns<'a> {
+    fn of(through: Option<&'a NamedView<'static>>) -> Self {
+        match through {
+            None => Self {
+                kind: None,
+                name: None,
+            },
+            Some(view) => Self {
+                kind: Some(view.kind()),
+                name: Some(view.name()),
+            },
+        }
+    }
 }
 
 /// A pull of a Resource's structure, by name: who asked, in which request,
@@ -77,6 +104,8 @@ pub struct Entry<'a> {
 pub struct Pull<'a> {
     pub request: &'a str,
     pub user: &'a crate::user::UserId,
+    /// The Grant that decided (`through`), as [`Entry::through`].
+    pub through: Option<&'a NamedView<'static>>,
     pub resource: &'a ResourceName,
 }
 
@@ -130,13 +159,16 @@ impl OperationLog {
     /// Writes the whole entry of a refused operation.
     pub async fn refused(&self, entry: &Entry<'_>, reason: &str) -> Result<(), DbError> {
         let version = version_of(entry.version)?;
+        let through = ThroughColumns::of(entry.through);
         self.write(async |client: &mut Client| {
             client
                 .execute(
                     "INSERT INTO operation_log (request, user_id, application, version, resource,
                                                 actor, own_database, operation, statement,
-                                                transaction_id, outcome, reason, host)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'refused', $11, $12)",
+                                                transaction_id, outcome, reason, host,
+                                                through_kind, through_name)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'refused', $11, $12, $13,
+                             $14)",
                     &[
                         &entry.request,
                         &entry.user.map(crate::user::UserId::as_str),
@@ -150,6 +182,8 @@ impl OperationLog {
                         &entry.transaction,
                         &reason,
                         &entry.host,
+                        &through.kind,
+                        &through.name,
                     ],
                 )
                 .await?;
@@ -175,13 +209,15 @@ impl OperationLog {
         error: Option<&str>,
     ) -> Result<(), DbError> {
         let version = version_of(entry.version)?;
+        let through = ThroughColumns::of(entry.through);
         self.write(async |client: &mut Client| {
             client
                 .execute(
                     "INSERT INTO operation_log (request, user_id, application, version, resource,
                                                 actor, own_database, operation, statement,
-                                                transaction_id, outcome, error, host)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                                                transaction_id, outcome, error, host,
+                                                through_kind, through_name)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
                     &[
                         &entry.request,
                         &entry.user.map(crate::user::UserId::as_str),
@@ -196,6 +232,8 @@ impl OperationLog {
                         &outcome,
                         &error,
                         &entry.host,
+                        &through.kind,
+                        &through.name,
                     ],
                 )
                 .await?;
@@ -208,13 +246,15 @@ impl OperationLog {
     /// its id.
     pub async fn begin(&self, entry: &Entry<'_>) -> Result<i64, DbError> {
         let version = version_of(entry.version)?;
+        let through = ThroughColumns::of(entry.through);
         self.write(async |client: &mut Client| {
             let row = client
                 .query_one(
                     "INSERT INTO operation_log (request, user_id, application, version, resource,
                                                 actor, own_database, operation, statement,
-                                                transaction_id, outcome, host)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'unfinished', $11)
+                                                transaction_id, outcome, host, through_kind,
+                                                through_name)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'unfinished', $11, $12, $13)
                      RETURNING id",
                     &[
                         &entry.request,
@@ -228,6 +268,8 @@ impl OperationLog {
                         &entry.statement,
                         &entry.transaction,
                         &entry.host,
+                        &through.kind,
+                        &through.name,
                     ],
                 )
                 .await?;
@@ -299,16 +341,25 @@ impl OperationLog {
             request,
             user,
             resource,
+            through,
         } = *pull;
+        let through = ThroughColumns::of(through);
         self.write(async |client: &mut Client| {
             let row = client
                 .query_one(
                     "INSERT INTO operation_log (request, user_id, application, version, resource,
-                                                actor, own_database, operation, statement, outcome)
+                                                actor, own_database, operation, statement, outcome,
+                                                through_kind, through_name)
                      VALUES ($1, $2, NULL, NULL, $3, 'user', false, 'structure', NULL,
-                             'unfinished')
+                             'unfinished', $4, $5)
                      RETURNING id",
-                    &[&request, &user.as_str(), &resource.as_str()],
+                    &[
+                        &request,
+                        &user.as_str(),
+                        &resource.as_str(),
+                        &through.kind,
+                        &through.name,
+                    ],
                 )
                 .await?;
             column(&row, "id")
@@ -322,17 +373,25 @@ impl OperationLog {
             request,
             user,
             resource,
+            through,
         } = *pull;
+        let through = ThroughColumns::of(through);
         // The one refusal of a pull, which the asker has no Grant for.
         self.write(async |client: &mut Client| {
             client
                 .execute(
                     "INSERT INTO operation_log (request, user_id, application, version, resource,
                                                 actor, own_database, operation, statement, outcome,
-                                                reason)
+                                                reason, through_kind, through_name)
                      VALUES ($1, $2, NULL, NULL, $3, 'user', false, 'structure', NULL,
-                             'refused', 'no-grant')",
-                    &[&request, &user.as_str(), &resource.as_str()],
+                             'refused', 'no-grant', $4, $5)",
+                    &[
+                        &request,
+                        &user.as_str(),
+                        &resource.as_str(),
+                        &through.kind,
+                        &through.name,
+                    ],
                 )
                 .await?;
             Ok(())
@@ -565,6 +624,10 @@ impl FromRow for LoggedEntry {
             duration_ms: column(row, "duration_ms")?,
             transaction: column(row, "transaction_id")?,
             host: column(row, "host")?,
+            through: NamedView::stored(
+                column(row, "through_kind")?,
+                column::<Option<String>>(row, "through_name")?,
+            ),
         })
     }
 }
@@ -654,7 +717,7 @@ sql_words!(Outcome, "an outcome the Operation log does not know");
 /// (`GET /v1/operation-log`, `GET /v1/applications/<name>/..`), what the
 /// Dashboard's page and the tool's lines show, and what `vibe request`
 /// and `vibe local` print. One type for the writer and every reader
-/// (ADR 0029). All eighteen members are always written: a member that has
+/// (ADR 0029). All nineteen members are always written: a member that has
 /// no value is `null`, never absent. The members are in this order on the
 /// wire.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -690,6 +753,11 @@ pub struct LoggedEntry {
     pub transaction: Option<String>,
     /// The host an outbound call went to; `null` for any other operation.
     pub host: Option<String>,
+    /// The Grant that decided: `{ "user" }`, `{ "group" }` or `{
+    /// "everyone": true }`; `null` for an operation that did not come to the
+    /// check of a Grant or that no Grant reached, and for every entry
+    /// written before Grants named a holder.
+    pub through: Option<NamedView<'static>>,
 }
 
 fn version_of(version: Option<VersionNumber>) -> Result<i32, DbError> {
@@ -734,6 +802,7 @@ pub(crate) mod testing {
             duration_ms: None,
             transaction: None,
             host: None,
+            through: None,
         }
     }
 
@@ -846,7 +915,7 @@ mod tests {
     }
 
     /// The eighteen members of an entry, as the API has always named them.
-    const MEMBERS: [&str; 18] = [
+    const MEMBERS: [&str; 19] = [
         "id",
         "time",
         "request",
@@ -865,6 +934,7 @@ mod tests {
         "duration_ms",
         "transaction",
         "host",
+        "through",
     ];
 
     fn written(entry: &LoggedEntry) -> Value {
@@ -872,10 +942,10 @@ mod tests {
             .unwrap_or(Value::Null)
     }
 
-    /// An entry is written with all eighteen members, in the order the type
+    /// An entry is written with all nineteen members, in the order the type
     /// declares them, a member that has no value as `null`, never absent.
     #[test]
-    fn an_entry_has_eighteen_members_and_null_is_written() {
+    fn an_entry_has_nineteen_members_and_null_is_written() {
         let text = serde_json::to_string(&refused()).unwrap_or_default();
         let mut at = 0;
         for name in MEMBERS {
@@ -887,9 +957,16 @@ mod tests {
         }
         let object = written(&refused());
         let object = object.as_object().map(|o| o.len());
-        assert_eq!(object, Some(18));
+        assert_eq!(object, Some(19));
         let value = written(&refused());
-        for name in ["error", "rows", "duration_ms", "transaction", "host"] {
+        for name in [
+            "error",
+            "rows",
+            "duration_ms",
+            "transaction",
+            "host",
+            "through",
+        ] {
             assert_eq!(value.get(name), Some(&Value::Null), "{name}");
         }
         assert_eq!(value.get("reason"), Some(&Value::from("no-grant")));

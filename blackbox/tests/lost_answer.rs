@@ -88,6 +88,7 @@ fn no_grant(resource: &str, user: &User, needed: &str, held: Option<&str>) -> Va
         "user": user.id,
         "needed": needed,
         "held": held,
+        "through": held.map(|_| json!({ "group": CREW })),
         "contact": CONTACT,
     })
 }

@@ -69,7 +69,7 @@ fn after_the_200_an_operation_is_no_grant_with_held_null_in_two_applications() {
         assert_refusal(
             &answer,
             "no-grant",
-            &json!({ "resource": RESOURCE, "user": "carl", "needed": needed, "held": null, "contact": CONTACT }),
+            &json!({ "resource": RESOURCE, "user": "carl", "needed": needed, "held": null, "through": null, "contact": CONTACT }),
             &format!(
                 "an operation of {application} right after the revoke, with no renewal of the session"
             ),
@@ -99,7 +99,7 @@ fn a_user_with_another_groups_lower_grant_keeps_it() {
     assert_refusal(
         &refused,
         "no-grant",
-        &json!({ "resource": RESOURCE, "user": "both", "needed": "write", "held": "read", "contact": CONTACT }),
+        &json!({ "resource": RESOURCE, "user": "both", "needed": "write", "held": "read", "through": { "group": LOW }, "contact": CONTACT }),
         "a write by a User whose other Group holds `read`",
     );
     let (_, allowed) = s.one(&both, "viewer", &op("query", &who()));
@@ -145,7 +145,7 @@ fn a_later_operation_of_a_request_in_flight_is_refused() {
     assert_refusal(
         &answers[1],
         "no-grant",
-        &json!({ "resource": RESOURCE, "user": "flyer", "needed": "read", "held": null, "contact": CONTACT }),
+        &json!({ "resource": RESOURCE, "user": "flyer", "needed": "read", "held": null, "through": null, "contact": CONTACT }),
         "the later operation of the same request",
     );
 }
