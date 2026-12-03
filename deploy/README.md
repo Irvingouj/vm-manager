@@ -137,7 +137,7 @@ vibe admin connect-oidc --domain vibe.example.com \
 
 The two `read` lines ask for the setup credential and the client secret without showing them or keeping them in the shell's history. With `VIBE_HTTPS_PORT` other than 443, add `--port <the port>`; while the domain is not in DNS yet, `--resolve <the machine's address>` connects there in its place.
 
-Those named are the administrators' list. An address nobody has signed in with yet is kept until its person signs in; the tool's `vibe admin administrators` shows the list and changes it, and when nobody on it can sign in any more, `vibe setup administrator --email <address>` beside the platform database (as `vibe setup`) adds one back.
+Those named are the administrators' list. An address nobody has signed in with yet is kept until its person signs in with it (when the identity provider vouches for it); the tool's `vibe admin administrators` shows the list and changes it, and when nobody on it can sign in any more, `docker compose exec vibe vibe setup administrator --email <address>` adds one back (with your own Postgres it also runs anywhere `VIBE_DATABASE_URL` reaches the platform database, as `vibe setup` does).
 
 The platform asks the identity provider for its configuration before it takes the connection; when it cannot use it, the command says why and nothing is changed. When it is taken, `curl https://api.vibe.example.com/v1/installation` says `"sign_in":"oidc"`.
 
@@ -150,7 +150,7 @@ vibe sign-in --domain vibe.example.com
 vibe whoami
 ```
 
-An Application can be shared with someone by their email address, and a Grant given to it, before that person has signed in here: the entry is kept pending, and becomes theirs at their first sign-in with that address (when the identity provider vouches for it).
+An Application can be shared with someone by their email address, and a Grant given to that person by their address, before they have signed in here: the entry is kept pending, and becomes theirs at their first sign-in with that address (when the identity provider vouches for it).
 
 ### When a sign-in fails
 

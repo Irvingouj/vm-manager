@@ -529,11 +529,15 @@ pub fn not_served(problem: &str) -> crate::sealed::Sealed {
 /// fails. With `expected` 0 it waits half a second and then reads, so that
 /// a record that is late is still seen.
 pub fn records_waited(vm: &crate::vm::Vm, event: &str, expected: usize) -> Vec<Value> {
-    if expected == 0 {
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    // With 0 expected, half a second of looks, ended early by a record that
+    // should not be there (the caller then fails on it).
+    let within = if expected == 0 {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(5)
+    };
     poll_until(
-        Duration::from_secs(5),
+        within,
         Duration::from_millis(50),
         || {
             vm.records()
@@ -541,7 +545,7 @@ pub fn records_waited(vm: &crate::vm::Vm, event: &str, expected: usize) -> Vec<V
                 .filter(|r| r["event"] == event)
                 .collect::<Vec<Value>>()
         },
-        |found| found.len() >= expected,
+        |found| found.len() >= expected.max(1),
     )
 }
 

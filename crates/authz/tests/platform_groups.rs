@@ -5,9 +5,6 @@
 //! also when the two have one name; among Grants that give the same level,
 //! the person's own, then Groups by name with the directory's first of two
 //! of one name, then everyone.
-//!
-//! Red now: `Holder` has no `PlatformGroup` and `Question` no
-//! `platform_groups`.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

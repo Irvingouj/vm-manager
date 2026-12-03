@@ -17,8 +17,8 @@
 
 use blackbox::admin_pages::{
     GROUPS, INSTALLATION, assert_error_page, assert_not_an_administrator, assert_plain_403,
-    assert_same_body, field_errors, grants_shown, group_target, page_of, query_pairs,
-    remove_group_target, resource_target, set_grant, stand_in_world,
+    assert_same_body, field_errors, grants_shown, group_target, group_typed, page_of, query_pairs,
+    remove_group_target, resource_target, revoke_target, set_grant, stand_in_world,
 };
 use blackbox::administrators::{Entry, add_with_form, change_body, change_ok, shown_on};
 use blackbox::browser::{NAVIGATION_ACCEPT, submitted, target_of};
@@ -613,6 +613,11 @@ fn last_administrator_and_last_contributor_are_409_pages_naming_what_would_be_le
 fn every_form_that_takes_a_group_takes_a_group_of_the_platform_and_says_an_unknown_one() {
     let s = world();
     let dashboard = Dashboard::new(&s.vm, &administrator());
+    // Red now: `400`. CONTRACT.md, "Groups of the platform: The
+    // Dashboard": the API's status, `422`, and `unknown-group`, in each
+    // page's own form of a refusal.
+    // The Grant form and the administrators' form: the form's page again,
+    // `data-vm-field-error="who"`, what was typed kept.
     for (what, answer) in [
         (
             "the Grant form",
@@ -622,28 +627,43 @@ fn every_form_that_takes_a_group_takes_a_group_of_the_platform_and_says_an_unkno
             "the administrators' form",
             add_with_form(&dashboard, "platform-group", "nowhere"),
         ),
-        (
-            "the sharing form",
-            Dashboard::new(&s.vm, &alice().in_groups(&["staff"])).share(
-                APP,
-                "platform-group",
-                "nowhere",
-            ),
-        ),
     ] {
-        let page = page_of(answer, &dashboard, 400, what);
+        let page = page_of(answer, &dashboard, 422, what);
         let errors = field_errors(&page);
         assert!(
             matches!(errors.as_slice(), [(f, words)] if f == "who" && !words.trim().is_empty()),
-            "{what}: the field error on `who`: {errors:?}"
+            "{what}: one `data-vm-field-error=\"who\"` with words: {errors:?}\n{}",
+            page.describe()
+        );
+        let typed = if what == "the Grant form" {
+            group_typed(&page)
+        } else {
+            blackbox::administrators::typed_on(&page).1
+        };
+        assert_eq!(
+            typed.as_deref(),
+            Some("nowhere"),
+            "{what}: what was typed is kept"
         );
     }
+    // An Application's page: the refusal page of "Sharing from the
+    // Dashboard", `data-vm-error="unknown-group"`, with the way back.
+    let alice = Dashboard::new(&s.vm, &alice().in_groups(&["staff"]));
+    let back = format!("/applications/{APP}");
+    assert_error_page(
+        alice.share(APP, "platform-group", "nowhere"),
+        &alice.url("/"),
+        422,
+        "unknown-group",
+        &back,
+        "the sharing form",
+    );
     // For a Platform administrator, the field error links to where Groups
     // of the platform are made.
     let page = page_of(
         set_grant(&dashboard, RESOURCE, "platform-group", "nowhere", "read"),
         &dashboard,
-        400,
+        422,
         "the Grant form",
     );
     assert!(
@@ -657,6 +677,39 @@ fn every_form_that_takes_a_group_takes_a_group_of_the_platform_and_says_an_unkno
     assert_eq!(given.status, 303, "{}", given.describe());
     let added = add_with_form(&dashboard, "platform-group", "ops");
     assert_eq!(added.status, 303, "{}", added.describe());
+}
+
+#[test]
+fn a_revoke_that_names_a_group_of_the_platform_that_does_not_exist_is_422_unknown_group() {
+    // Red now: the revoke answers `303` with `changed=nothing`. No page
+    // offers such a revoke: the request is written by hand, with the one
+    // field a revoke's form holds, `<kind>=<value>`.
+    let s = world();
+    let dashboard = Dashboard::new(&s.vm, &administrator());
+    let before = grants_shown(&dashboard.page(
+        &resource_target(RESOURCE),
+        200,
+        "the Resource's page before",
+    ))
+    .len();
+    let answer = dashboard.post_form(&revoke_target(RESOURCE), "platform-group=nowhere");
+    let page = assert_error_page(
+        answer,
+        &dashboard.url("/"),
+        422,
+        "unknown-group",
+        &resource_target(RESOURCE),
+        "a revoke naming a Group of the platform that does not exist",
+    );
+    assert!(
+        page.hrefs().iter().any(|h| h.ends_with(GROUPS)),
+        "for a Platform administrator, a link to {GROUPS}\n{}",
+        page.describe()
+    );
+    let after =
+        grants_shown(&dashboard.page(&resource_target(RESOURCE), 200, "the Resource's page after"))
+            .len();
+    assert_eq!(after, before, "nothing changed");
 }
 
 #[test]

@@ -961,7 +961,7 @@ mod tests {
         assert!(Outcome::accepts(&Type::TEXT));
     }
 
-    /// The eighteen members of an entry, as the API has always named them.
+    /// The nineteen members of an entry, as the API has always named them.
     const MEMBERS: [&str; 19] = [
         "id",
         "time",

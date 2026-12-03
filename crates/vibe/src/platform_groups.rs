@@ -45,6 +45,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::RwLock;
 use tokio_postgres::Row;
@@ -347,6 +348,16 @@ pub enum Installed {
     Unknown,
 }
 
+/// What a look's [`GroupsMemory::take`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Taken {
+    /// Taken, unless memory held it or a later one.
+    Taken,
+    /// Memory was made unknown after the look began: nothing taken.
+    LostMeanwhile,
+}
+
 /// What memory held when a change came to it.
 enum Found {
     Base(Arc<Members>),
@@ -357,18 +368,91 @@ enum Found {
 /// The Groups of the platform in memory: what each decision takes a
 /// [`Membership`] of, kept by crate::administrators's follower.
 pub struct GroupsMemory {
-    held: RwLock<Held<Members>>,
+    held: Followed<Members>,
+}
+
+/// What memory holds of what a follower reads by a generation (the
+/// administrators' list, the Groups of the platform), and how many times it
+/// was made unknown, counted under the write lock: a look begun before a
+/// loss does not put back what it read ([`Followed::take`]), since what it
+/// read may be earlier than the write whose answer was lost.
+pub struct Followed<T: ?Sized> {
+    held: RwLock<Held<T>>,
+    losses: AtomicU64,
+}
+
+/// How many times memory was made unknown, read before a look began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Losses(u64);
+
+impl<T: ?Sized> Followed<T> {
+    /// Memory holding `value` at `generation`.
+    pub fn new(generation: i64, value: Arc<T>) -> Self {
+        Self {
+            held: RwLock::new(Held::Known { generation, value }),
+            losses: AtomicU64::new(0),
+        }
+    }
+
+    /// What memory holds, for one decision.
+    pub fn read(&self) -> parking_lot::RwLockReadGuard<'_, Held<T>> {
+        self.held.read()
+    }
+
+    /// What memory holds, to change it ([`Followed::forget`] to make it
+    /// unknown).
+    pub fn write(&self) -> parking_lot::RwLockWriteGuard<'_, Held<T>> {
+        self.held.write()
+    }
+
+    /// The generation memory holds, `None` when it is unknown.
+    pub fn generation(&self) -> Option<i64> {
+        self.held.read().generation()
+    }
+
+    /// How many times memory was made unknown so far: read before a look's
+    /// transaction, and given to [`Followed::take`] after it.
+    pub fn losses(&self) -> Losses {
+        Losses(self.losses.load(Ordering::SeqCst))
+    }
+
+    /// Memory made unknown, `held` being its write lock: the loss counted.
+    pub fn forget(&self, held: &mut Held<T>) {
+        self.losses.fetch_add(1, Ordering::SeqCst);
+        *held = Held::Unknown;
+    }
+
+    /// A write whose answer was lost: memory is unknown until a look begun
+    /// after it is taken.
+    pub fn lost(&self) {
+        let mut held = self.held.write();
+        self.forget(&mut held);
+    }
+
+    /// `value` at `generation`, read by a look begun when the losses were
+    /// `before`: taken by [`Held::take`] unless memory was made unknown
+    /// meanwhile.
+    pub fn take(&self, generation: i64, value: Arc<T>, before: Losses) -> Taken {
+        let mut held = self.held.write();
+        if self.losses() != before {
+            return Taken::LostMeanwhile;
+        }
+        held.take(generation, value);
+        Taken::Taken
+    }
 }
 
 impl GroupsMemory {
     /// Memory holding `members` at `generation`.
     pub fn new(generation: i64, members: Members) -> Self {
         Self {
-            held: RwLock::new(Held::Known {
-                generation,
-                value: Arc::new(members),
-            }),
+            held: Followed::new(generation, Arc::new(members)),
         }
+    }
+
+    /// How many times memory was made unknown so far ([`Followed::losses`]).
+    pub fn losses(&self) -> Losses {
+        self.held.losses()
     }
 
     /// Memory of no Group, known (the local run, tests).
@@ -386,13 +470,13 @@ impl GroupsMemory {
 
     /// The generation memory holds, `None` when it is unknown.
     pub fn generation(&self) -> Option<i64> {
-        self.held.read().generation()
+        self.held.generation()
     }
 
-    /// Takes `members` at `generation` by [`Held::take`]: a look of the
-    /// follower.
-    pub fn take(&self, generation: i64, members: Members) {
-        self.held.write().take(generation, Arc::new(members));
+    /// Takes `members` at `generation`: a look of the follower, which read
+    /// `before` before its transaction ([`Followed::take`]).
+    pub fn take(&self, generation: i64, members: Members, before: Losses) -> Taken {
+        self.held.take(generation, Arc::new(members), before)
     }
 
     /// A change this program committed, from generation `from` to `to`:
@@ -425,10 +509,7 @@ impl GroupsMemory {
         let next = match found {
             Found::Base(base) => Arc::new(change(&base).kept_within(PEOPLE_KEPT_AT_MOST)),
             Found::Already => return Installed::Holds,
-            Found::Other => {
-                *self.held.write() = Held::Unknown;
-                return Installed::Unknown;
-            }
+            Found::Other => return self.behind(to),
         };
         let mut held = self.held.write();
         match &*held {
@@ -441,17 +522,32 @@ impl GroupsMemory {
             }
             Held::Known { generation, .. } if *generation >= to => Installed::Holds,
             Held::Known { .. } | Held::Unknown => {
-                *held = Held::Unknown;
+                self.held.forget(&mut held);
                 Installed::Unknown
             }
         }
+    }
+
+    /// A change to `to` that memory was found behind of under the read lock:
+    /// looked at again under the write lock, since the follower may have put
+    /// it in meanwhile (memory at `to` or later holds it); else memory is
+    /// made unknown.
+    fn behind(&self, to: i64) -> Installed {
+        let mut held = self.held.write();
+        if let Held::Known { generation, .. } = &*held
+            && *generation >= to
+        {
+            return Installed::Holds;
+        }
+        self.held.forget(&mut held);
+        Installed::Unknown
     }
 
     /// A write of the Groups whose answer was lost: memory is unknown until
     /// the follower has read them in a way that cannot be earlier than the
     /// write.
     pub fn lost(&self) {
-        *self.held.write() = Held::Unknown;
+        self.held.lost();
     }
 }
 
@@ -599,11 +695,79 @@ mod tests {
         assert_eq!(reversed.now().person("ada").reach(&g("g")), Reach::Unknown);
         assert_eq!(reversed.now().groups_of("ada"), None);
         // The follower's read puts it right.
-        reversed.take(
-            3,
-            Members::default().with_group("g", ["ada", "bob"].into_iter()),
+        let before = reversed.losses();
+        assert_eq!(
+            reversed.take(
+                3,
+                Members::default().with_group("g", ["ada", "bob"].into_iter()),
+                before,
+            ),
+            Taken::Taken
         );
         assert_eq!(reversed.now().person("bob").reach(&g("g")), Reach::In);
+    }
+
+    #[test]
+    fn a_look_that_began_before_a_loss_does_not_put_back_what_it_read() {
+        let memory = GroupsMemory::new(4, Members::default());
+        // The follower's look begins and reads generation 4.
+        let before = memory.losses();
+        // A write commits 5 and its answer is lost.
+        memory.lost();
+        // The look ends: what it read is not taken over the loss.
+        assert_eq!(
+            memory.take(
+                4,
+                Members::default().with_group("g", ["ada"].into_iter()),
+                before
+            ),
+            Taken::LostMeanwhile
+        );
+        assert_eq!(memory.generation(), None);
+        assert_eq!(memory.now().groups_of("ada"), None);
+        // The next look, begun after the loss, is taken.
+        let after = memory.losses();
+        assert_eq!(
+            memory.take(
+                5,
+                Members::default().with_group("g", ["ada"].into_iter()),
+                after
+            ),
+            Taken::Taken
+        );
+        assert_eq!(memory.generation(), Some(5));
+        // A change out of order makes memory unknown, and counts as a loss.
+        let before = memory.losses();
+        assert_eq!(memory.changed(7, 8, |m| m.clone()), Installed::Unknown);
+        assert_eq!(
+            memory.take(5, Members::default(), before),
+            Taken::LostMeanwhile
+        );
+    }
+
+    #[test]
+    fn a_change_found_behind_is_looked_at_again_under_the_write_lock() {
+        // A change 5 to 6 finds memory at 4 under the read lock (the change
+        // 4 to 5 has not reached memory). Before it takes the write lock,
+        // the follower reads 6, the change included: memory keeps 6.
+        let memory = GroupsMemory::new(4, Members::default());
+        let looked = memory.losses();
+        assert_eq!(
+            memory.take(
+                6,
+                Members::default().with_group("g", ["ada"].into_iter()),
+                looked
+            ),
+            Taken::Taken
+        );
+        assert_eq!(memory.behind(6), Installed::Holds);
+        assert_eq!(memory.generation(), Some(6));
+        assert_eq!(memory.now().person("ada").reach(&g("g")), Reach::In);
+        // Still behind under the write lock: unknown, counted as a loss.
+        let before = memory.losses();
+        assert_eq!(memory.behind(7), Installed::Unknown);
+        assert_eq!(memory.generation(), None);
+        assert_ne!(memory.losses(), before);
     }
 
     #[test]

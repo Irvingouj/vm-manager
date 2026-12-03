@@ -413,3 +413,127 @@ fn the_sign_in_address_s_me_is_a_plain_503_until_a_lost_change_is_settled() {
         "once settled: the database's Groups of the platform"
     );
 }
+
+/// Fails unless `answer` is `503` `unavailable` with `retry-after`.
+fn assert_unavailable(answer: &Response, what: &str) {
+    assert!(
+        answer.status == 503
+            && answer.header("retry-after").is_some()
+            && answer.json()["error"]["reason"] == "unavailable",
+        "{what}: expected `503` `unavailable` with `retry-after`, never `403` and never done, got\n{}",
+        answer.describe()
+    );
+}
+
+#[test]
+fn a_contributor_only_through_a_group_of_the_platform_is_answered_503_while_its_members_are_unknown()
+ {
+    // Red now: carol's `GET /v1/applications` is `200`. Worst case while red: a
+    // request meanwhile is answered on a guess (`200` or `403`), or a
+    // change waits on the held commit and `quickly` fails after its bound.
+    let postgres = HeldPostgres::start();
+    let (s, _) = world(
+        &postgres.platform("vm_platform_groups_lost_contributor"),
+        &["carol"],
+    );
+    let alice = alice().in_groups(&["staff"]);
+    let made = s.vm.api_as(&alice).post(
+        &format!("/v1/applications/{APP}/contributors"),
+        &json!({ "add": [platform_group(CREW)] }),
+    );
+    assert_eq!(
+        made.status,
+        200,
+        "{CREW} a Contributor\n{}",
+        made.describe()
+    );
+    lose_held(
+        &postgres,
+        lost_members(&s.vm, &json!({ "add": [{ "user": "bob" }] })),
+        "bob added while commits are held",
+    );
+    let carol = carol();
+    let api = s.vm.api_as(&carol);
+    let listing = quickly(
+        &s.vm,
+        &api.request("/v1/applications"),
+        "carol's GET /v1/applications meanwhile",
+    );
+    assert_unavailable(&listing, "carol's GET /v1/applications meanwhile");
+    let page = quickly(
+        &s.vm,
+        &Dashboard::new(&s.vm, &carol).navigation("GET", "/"),
+        "carol's list of Applications on the Dashboard meanwhile",
+    );
+    assert_503_retry(
+        &page,
+        "carol's list of Applications on the Dashboard meanwhile",
+    );
+    for list in ["sharing", "contributors"] {
+        let what = format!("carol's change of {list} meanwhile");
+        let changed = quickly(
+            &s.vm,
+            &api.request(&format!("/v1/applications/{APP}/{list}"))
+                .method("POST")
+                .json(&json!({ "add": [{ "user": "eve" }] })),
+            &what,
+        );
+        assert_unavailable(&changed, &what);
+    }
+    for target in [
+        format!("/v1/applications/{APP}/versions"),
+        format!("/v1/applications/{APP}/logs"),
+    ] {
+        let what = format!("carol's GET {target} meanwhile");
+        assert_unavailable(&quickly(&s.vm, &api.request(&target), &what), &what);
+    }
+    // A listing of Applications is decided by every Application's entries:
+    // `503` for everyone who asks, alice (a Contributor by her own entry)
+    // included ("What a decision costs").
+    let hers = quickly(
+        &s.vm,
+        &s.vm.api_as(&alice).request("/v1/applications"),
+        "alice's GET /v1/applications meanwhile",
+    );
+    assert_unavailable(&hers, "alice's GET /v1/applications meanwhile");
+    let page = quickly(
+        &s.vm,
+        &Dashboard::new(&s.vm, &alice).navigation("GET", "/"),
+        "alice's list of Applications on the Dashboard meanwhile",
+    );
+    assert_503_retry(
+        &page,
+        "alice's list of Applications on the Dashboard meanwhile",
+    );
+    // Her decision about one Application, by her own entry, is not held
+    // back. A read, since a write would wait on the held commit.
+    let hers = quickly(
+        &s.vm,
+        &s.vm
+            .api_as(&alice)
+            .request(&format!("/v1/applications/{APP}/versions")),
+        "alice's GET versions meanwhile",
+    );
+    assert_eq!(
+        hers.status,
+        200,
+        "alice, a Contributor by her own entry, is answered meanwhile\n{}",
+        hers.describe()
+    );
+    postgres.let_through();
+    postgres.wait_until_none_waiting("once commits go through");
+    let after = wait::poll_until(
+        SETTLE,
+        Duration::from_millis(300),
+        || s.vm.api_as(&alice).get_application(APP),
+        |r| r.status != 503,
+    );
+    assert_eq!(after.status, 200, "{}", after.describe());
+    let body = after.json();
+    for member in ["contributors", "shared_with"] {
+        assert!(
+            !blackbox::sharing::keys(&body[member]).contains(&"user:eve".to_owned()),
+            "{member}: carol's change meanwhile was not done: {body}"
+        );
+    }
+}

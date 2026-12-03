@@ -446,9 +446,9 @@ fn at_most_a_hundred_contributors() {
 
 #[test]
 fn an_email_nobody_is_known_by_is_a_pending_contributor_who_can_do_nothing() {
-    // Red now: `422` `unknown-email` (CONTRACT.md, "A Grant is given to a
-    // person, a Group or everyone: Naming a person by their address, in
-    // every list"). With the stand-in a pending entry is never bound.
+    // CONTRACT.md, "A Grant is given to a person, a Group or everyone:
+    // Naming a person by their address, in every list". With the stand-in
+    // a pending entry is never bound.
     let vm = with_board();
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     let answer = api.change_contributors(
@@ -471,12 +471,30 @@ fn an_email_nobody_is_known_by_is_a_pending_contributor_who_can_do_nothing() {
     let carol = vm
         .api_as(&blackbox::people::carol())
         .change_contributors(APP, &add(&[user("zed")]));
-    assert_ne!(
-        carol.status,
-        200,
-        "carol is no Contributor by a pending entry\n{}",
-        carol.describe()
+    assert_api_error(&carol, 403, "not-a-contributor");
+}
+
+#[test]
+fn the_last_person_may_leave_while_a_pending_address_stays_and_then_nobody_can_change_it() {
+    // Passes now; pins the default until the product owner answers "May
+    // the last person leave an Application's Contributors while only an
+    // address nobody has signed in with is left?" (CONTRACT.md, "A pending
+    // entry gives nothing until it is bound").
+    let vm = with_board();
+    let alice = alice().in_groups(&["staff"]);
+    let api = vm.api_as(&alice);
+    contributors_ok(
+        &api,
+        &vm,
+        APP,
+        &add(&[blackbox::sharing::email("later@example.test")]),
     );
+    let left = api.change_contributors(APP, &remove(&[user("alice")]));
+    assert_eq!(left.status, 200, "taken: {}", left.describe());
+    let next = api.change_contributors(APP, &add(&[user("alice")]));
+    assert_api_error(&next, 403, "not-a-contributor");
+    let shared = api.change_sharing(APP, &add(&[user("bob")]));
+    assert_api_error(&shared, 403, "not-a-contributor");
 }
 
 #[test]

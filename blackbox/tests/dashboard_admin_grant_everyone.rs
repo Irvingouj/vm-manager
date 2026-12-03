@@ -295,6 +295,33 @@ fn each_kind_is_set_from_the_form_and_the_303_and_the_notice_name_it() {
 }
 
 #[test]
+fn a_repeat_of_an_address_in_another_letter_case_lands_with_the_address_as_kept() {
+    // Red now (not run before this round): the redirect and its notice name
+    // the address as it was typed.
+    let s = world();
+    let dashboard = Dashboard::new(&s.vm, &administrator());
+    let base = dashboard.url("/");
+    let kept = Holder::email("Kept@example.test");
+    let answer = set_grant(&dashboard, NAME, "email", kept.who(), "read");
+    assert_landed(&answer, &base, "granted", &kept, "the first");
+    let again = set_grant(&dashboard, NAME, "email", "kept@example.test", "read");
+    assert_landed(&again, &base, "nothing", &kept, "the repeat in lower case");
+    let at = base
+        .join(again.header("location").unwrap_or_default())
+        .unwrap();
+    let page = dashboard.page(&target_of(&at), 200, "after the repeat");
+    let notice = page.root().with_attr("data-vm-notice")[0].text();
+    assert!(
+        notice.contains(kept.who()),
+        "the notice names the address as kept: {notice:?}"
+    );
+    assert_eq!(
+        grants_on(&s.admin(), NAME),
+        [(format!("email:{}", kept.who()), "read".to_owned())]
+    );
+}
+
+#[test]
 fn the_notice_is_shown_only_with_exactly_one_holder() {
     let s = world();
     let dashboard = Dashboard::new(&s.vm, &administrator());

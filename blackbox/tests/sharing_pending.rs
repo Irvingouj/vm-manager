@@ -112,10 +112,8 @@ fn a_pending_contributor_sends_a_version_once_they_sign_in() {
     let answer = change(&at, &credential, "contributors", &add(&[email(HEDY_EMAIL)]));
     assert_eq!(answer.status, 200, "{}", answer.describe());
     let body = answer.json();
-    assert!(
-        keys(&body["contributors"]).contains(&format!("email:{HEDY_EMAIL}")),
-        "{body}"
-    );
+    let pending = keys(&body["contributors"]);
+    assert!(pending.contains(&format!("email:{HEDY_EMAIL}")), "{body}");
     let hedy = at.tool_credential_for(HEDY);
     let sent = post_as_tool(
         &at,
@@ -135,7 +133,26 @@ fn a_pending_contributor_sends_a_version_once_they_sign_in() {
             ("list", json!("contributors")),
             ("application", json!(APP)),
             ("user", json!(HEDY)),
+            ("email", json!(HEDY_EMAIL)),
         ],
+    );
+    // The entry became Hedy's, in the address's place, and no `email:`
+    // entry is left.
+    let bound: Vec<String> = pending
+        .iter()
+        .map(|k| {
+            if *k == format!("email:{HEDY_EMAIL}") {
+                format!("user:{HEDY}")
+            } else {
+                k.clone()
+            }
+        })
+        .collect();
+    let after = read(&at, &credential);
+    assert_eq!(
+        keys(&after["contributors"]),
+        bound,
+        "bound, in its place: {after}"
     );
 }
 
@@ -164,7 +181,7 @@ fn a_pending_entry_gives_nothing_until_it_is_bound() {
         &format!("/v1/applications/{APP}/versions"),
         &version_body(&fixture_bundle(TRACED)),
     );
-    assert_ne!(sent.status, 201, "{}", sent.describe());
+    blackbox::assert_api_error(&sent, 403, "not-a-contributor");
     let read = read(&at, &credential);
     assert!(
         keys(&read["shared_with"]).contains(&"email:nobody@example.test".to_owned()),
@@ -215,4 +232,31 @@ fn a_pending_entry_counts_towards_the_contributors_bound() {
     .expect_status(200);
     let over = change(&at, &credential, "contributors", &add(&[user("one-more")]));
     blackbox::assert_api_error(&over, 409, "too-many");
+}
+
+#[test]
+fn a_repeat_of_a_pending_address_in_another_letter_case_keeps_it_as_it_was_kept() {
+    // Passes now; pins that a repeat in another letter case is neither a
+    // second entry nor kept as typed. `added` of a repeat is empty
+    // ("Adding an entry that is there ... change nothing"), so the address
+    // as kept is read from the lists.
+    let (at, credential) = world();
+    let kept = "Kept@example.test";
+    for (list, member) in [("sharing", "shared_with"), ("contributors", "contributors")] {
+        let first = change(&at, &credential, list, &add(&[email(kept)]));
+        assert_eq!(first.status, 200, "{list}: {}", first.describe());
+        let again = change(&at, &credential, list, &add(&[email("kept@example.test")]));
+        assert_eq!(again.status, 200, "{list}: {}", again.describe());
+        let body = again.json();
+        assert_eq!(body["added"], json!([]), "{list}: nothing added: {body}");
+        let pending: Vec<String> = keys(&body[member])
+            .into_iter()
+            .filter(|k| k.starts_with("email:"))
+            .collect();
+        assert_eq!(
+            pending,
+            [format!("email:{kept}")],
+            "{list}: once, as kept: {body}"
+        );
+    }
 }

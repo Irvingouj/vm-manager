@@ -1229,6 +1229,7 @@ async fn local_version(
         Sent::Busy
         | Sent::NoSuchApplication
         | Sent::NotAContributor
+        | Sent::GroupsUnknown
         | Sent::OwnDatabaseNotServed
         | Sent::NoSecretKey => Err(tool_failed(name, "could not make the local Version", who)),
     }

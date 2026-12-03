@@ -17,7 +17,9 @@
 #     release's file and every archive's name in docs/getting-started.md,
 #     and the version site/content/commands.md was captured from
 #     (site/scripts/capture-commands.sh writes it);
-#   - docs/releases/v<version>.md, the release's notes, exists;
+#   - docs/releases/v<version>.md, the release's notes, exists (they begin
+#     from docs/releases/next.md, which the release leaves empty:
+#     docs/releasing.md, step 3; that is not checked here);
 #   - with a tag: the tag is v<version>, its commit is on main (origin/main
 #     or an ancestor of it), and LICENSE exists. Without a tag a missing
 #     LICENSE is said and does not fail the check.

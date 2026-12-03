@@ -276,6 +276,55 @@ fn a_field_not_taken_is_400_with_its_error_and_what_was_typed_kept() {
 }
 
 #[test]
+fn a_body_that_cannot_be_read_as_a_form_is_the_dashboard_s_400_not_a_field_error() {
+    // Red now (not run before this round): a broken escape in `who` is a
+    // field error on `who`.
+    let vm = start();
+    let dashboard = Dashboard::new(&vm, &administrator());
+    for (what, target, body) in [
+        ("a broken escape in who", ADD_ON_PAGE, "kind=user&who=%zz"),
+        (
+            "a broken escape in a field the page does not name",
+            ADD_ON_PAGE,
+            "kind=user&who=carol&x=%zz",
+        ),
+        (
+            "a broken escape in who, at the removal",
+            REMOVE_ON_PAGE,
+            "kind=user&who=%4",
+        ),
+    ] {
+        let page = assert_error_page(
+            dashboard.post_form(target, body),
+            &dashboard.url("/"),
+            400,
+            "malformed",
+            INSTALLATION,
+            what,
+        );
+        assert_eq!(
+            field_errors(&page),
+            Vec::new(),
+            "{what}: no `data-vm-field-error`\n{}",
+            page.describe()
+        );
+    }
+    // A field given twice is read, and is still the field's error.
+    let page = page_of(
+        dashboard.post_form(ADD_ON_PAGE, "kind=user&who=a&who=b"),
+        &dashboard,
+        400,
+        "two who",
+    );
+    assert!(
+        field_errors(&page).iter().any(|(field, _)| field == "who"),
+        "two who: the field error on who\n{}",
+        page.describe()
+    );
+    assert_eq!(list_of(&vm, &administrator()), json!([]), "nothing changed");
+}
+
+#[test]
 fn the_remove_link_leads_to_a_page_that_asks_and_its_form_removes() {
     // Red now: no list, no page.
     let vm = with_entries();

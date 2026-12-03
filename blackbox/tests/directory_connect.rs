@@ -352,6 +352,14 @@ fn a_key_file_missing_or_over_16_kib_is_exit_code_1_and_nothing_is_sent() {
     oversized["padding"] = json!("x".repeat(17 * 1024));
     std::fs::write(&big, oversized.to_string()).unwrap();
     let missing = machine.root().join("no-such-key.json");
+    let requests = |at: &Installation| -> Vec<Value> {
+        at.vm
+            .records()
+            .into_iter()
+            .filter(|r| r["event"] == "request")
+            .collect()
+    };
+    let before = requests(&at).len();
     for path in [&missing, &big] {
         let connection = connection_with(
             &at.provider,
@@ -366,13 +374,8 @@ fn a_key_file_missing_or_over_16_kib_is_exit_code_1_and_nothing_is_sent() {
         assert_eq!(run.code, Some(1), "{}: {}", path.display(), run.describe());
         assert_no_key(&run.stdout, &key.secret_lines(), "what the tool printed");
     }
-    let puts: Vec<Value> = at
-        .vm
-        .records()
-        .into_iter()
-        .filter(|r| r["event"] == "request" && r["path"] == "/v1/oidc")
-        .collect();
-    assert!(puts.is_empty(), "nothing was sent: {puts:?}");
+    let sent: Vec<Value> = requests(&at).into_iter().skip(before).collect();
+    assert!(sent.is_empty(), "nothing was sent, to any path: {sent:?}");
     assert!(google.asked().is_empty(), "the directory saw nothing");
     let at_provider: Vec<_> = at.provider.requests().into_iter().map(|r| r.path).collect();
     assert!(

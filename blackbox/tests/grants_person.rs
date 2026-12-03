@@ -360,3 +360,42 @@ fn a_grant_to_a_person_that_is_not_well_formed_is_malformed() {
     }
     assert!(grants_on(&s.admin(), RESOURCE).is_empty(), "nothing given");
 }
+
+#[test]
+fn a_stored_user_id_that_breaks_the_rule_is_listed_in_its_place_in_byte_order() {
+    // Red now (not run before this round): the odd id is listed after the
+    // valid ones, not in its place.
+    let s = world();
+    set_ok(&s.admin(), RESOURCE, &Holder::user("bbb-person"), "read");
+    set_ok(&s.admin(), RESOURCE, &Holder::user("zzz-later"), "read");
+    // A control character breaks the rule of a user id (the test above): no
+    // write of the program can store it, so it is written by hand, and the
+    // program started again on the same platform database.
+    let odd = "a\u{7}odd";
+    assert!(
+        blackbox::admin::rewrite_stored_text(&s.vm, "zzz-later", odd) >= 1,
+        "the harness's own check: the Grant's user id is stored as written"
+    );
+    let Scenario { vm, db } = s;
+    let s = Scenario {
+        vm: blackbox::storage::terminate(vm).start(),
+        db,
+    };
+    let want = vec![
+        (format!("user:{odd}"), "read".to_owned()),
+        ("user:bbb-person".to_owned(), "read".to_owned()),
+    ];
+    assert_eq!(
+        grants_on(&s.admin(), RESOURCE),
+        want,
+        "people by user id in byte order, the odd one in its place"
+    );
+    let answer = s.admin().get(&format!("/v1/admin/resources/{RESOURCE}"));
+    assert_eq!(answer.status, 200, "{}", answer.describe());
+    let body = answer.json();
+    assert_eq!(
+        blackbox::holders::listed(&body["grants"]),
+        want,
+        "the administrators' reading in the same order: {body}"
+    );
+}

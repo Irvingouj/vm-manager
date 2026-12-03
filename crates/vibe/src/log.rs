@@ -225,7 +225,9 @@ pub fn report<T: Record>(made: &T) {
 /// by-name code wrote before the type was made (keys in byte order).
 #[cfg(test)]
 pub(crate) fn pin<T: Record>(made: &T, level: Severity, line: &str) {
-    assert_eq!(T::LEVEL, level, "the level of {}", T::EVENT);
+    // The level `report` writes at: the record's own, which may differ
+    // from its type's (a confirmed `grant-set` is a warning).
+    assert_eq!(made.level(), level, "the level of {}", T::EVENT);
     assert_eq!(
         assemble(T::EVENT, 0, &fields_of(made)).as_deref(),
         Some(line),

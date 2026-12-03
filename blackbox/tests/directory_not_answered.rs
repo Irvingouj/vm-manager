@@ -47,6 +47,28 @@ fn assert_sign_in_fails(at: &Installation, sub: &str, what: &str) {
         "{what}: the sign-in does not complete\n{}",
         last.response.describe()
     );
+    // "the platform's own page, `502`, saying that the company's directory
+    // did not answer and which of these it was, with the link to try again"
+    // (CONTRACT.md, "A directory that refuses or does not answer"): a page,
+    // the directory named, a link. Which of the ways it was is said in the
+    // program's own words, which no test holds but the status's number
+    // ([`at_a_sign_in_a_directory_that_does_not_answer_fails_it_and_writes_the_reason`]).
+    let page = &last.response;
+    assert!(
+        page.header("content-type")
+            .is_some_and(|c| c.to_ascii_lowercase().starts_with("text/html")),
+        "{what}: the platform's own page\n{}",
+        page.describe()
+    );
+    let text = page.text();
+    assert!(
+        text.to_lowercase().contains("directory"),
+        "{what}: the page says that the company's directory did not answer\n{text}"
+    );
+    assert!(
+        text.contains("href="),
+        "{what}: the page has the link to try again\n{text}"
+    );
     let me = at.me(&mut browser);
     assert_eq!(me.status, 401, "{what}: no session\n{}", me.describe());
 }
@@ -73,6 +95,9 @@ fn at_a_sign_in_a_directory_that_does_not_answer_fails_it_and_writes_the_reason(
     let (at, graph) = entra_world(&people, None, &[]);
     for (sub, reply, _) in &cases {
         graph.reply(sub, reply.clone());
+        // Which of them it was is said in words ("Signing in with OIDC",
+        // step 3), not by the status's number: `assert_sign_in_fails`
+        // reads that the page names the directory.
         assert_sign_in_fails(&at, sub, sub);
     }
     let records = not_answered(&at);
@@ -92,11 +117,13 @@ fn at_a_sign_in_a_directory_that_does_not_answer_fails_it_and_writes_the_reason(
         .cloned()
         .unwrap_or_default();
     assert_eq!(status["status"], 408, "the first of its reason: {status}");
-    assert_eq!(
-        records.iter().filter(|r| r["reason"] == "status").count(),
-        1,
-        "at most once in 60 seconds for each reason: {records:?}"
-    );
+    for reason in ["status", "too-large"] {
+        assert_eq!(
+            records.iter().filter(|r| r["reason"] == reason).count(),
+            1,
+            "{reason}: at most once in 60 seconds for each reason: {records:?}"
+        );
+    }
 }
 
 #[test]

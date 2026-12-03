@@ -103,6 +103,7 @@ fn the_help_names_the_commands_and_their_options() {
         );
     }
     let help = Machine::new().run(&["admin", "connect-oidc", "--help"]);
+    help.expect_code(0);
     assert!(
         help.stdout.contains("--administrator-platform-group"),
         "{}",
@@ -442,6 +443,15 @@ fn connect_oidc_takes_administrator_platform_group() {
             .administrators(&[Entry::user(ADA), Entry::platform_group(CREW)]),
     );
     run.expect_code(0);
+    assert!(
+        administrators::keys(
+            &blackbox::tool::bearer(&at.vm, administrators::PATH, &admin)
+                .send()
+                .json()["administrators"]
+        )
+        .contains(&"platform-group:crew".to_owned()),
+        "the administrators' list holds the Group of the platform"
+    );
     let unknown = connect_signed_in(
         &machine,
         &Connection::to(&at.provider)
@@ -509,4 +519,35 @@ fn every_listing_of_entries_in_words_says_each_groups_source() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[test]
+fn taking_away_a_group_of_the_platform_that_does_not_exist_ends_with_3_unknown_group() {
+    // CONTRACT.md, "Groups of the platform": `unknown-group` "where one is
+    // added and where one is taken away alike". Not run before this round.
+    let (s, machine) = world();
+    json_run(
+        &machine,
+        &["revoke", RESOURCE, "--platform-group", "nowhere"],
+    )
+    .json_error(3, "unknown-group");
+    json_run(
+        &machine,
+        &["administrators", "remove", "--platform-group", "nowhere"],
+    )
+    .json_error(3, "unknown-group");
+    let alice = signed_in_as(&s.vm, &alice().in_groups(&["staff"]));
+    alice
+        .run(&["unshare", APP, "--platform-group", "nowhere", "--json"])
+        .json_error(3, "unknown-group");
+    alice
+        .run(&[
+            "contributors",
+            "remove",
+            APP,
+            "--platform-group",
+            "nowhere",
+            "--json",
+        ])
+        .json_error(3, "unknown-group");
 }

@@ -64,7 +64,7 @@ fn kind_icon(kind: Option<ResourceKind>) -> Icon {
 fn no_effect(group: &str) -> Markup {
     html! {
         @if crate::resources::Group::check(group).is_err() {
-            " " span.unseen { (Icon::Warn.svg()) "has no effect: not a Group's name" }
+            " " span.unseen data-vm-no-effect { (Icon::Warn.svg()) "has no effect: not a Group's name" }
         }
     }
 }
@@ -1042,10 +1042,18 @@ fn entry_html(
                             @match through.kind() {
                                 EntryKind::Group => {
                                     "the Group "
-                                    @if let Some(Some(name)) = &through.display_name {
-                                        (name) " "
+                                    // The name with the id under it, or
+                                    // the id alone, in the element that
+                                    // carries the id (as every other place).
+                                    span.lines data-vm-group-id=(through.named.name()) {
+                                        @if let Some(Some(name)) = &through.display_name {
+                                            span.name { (name) }
+                                            " "
+                                            span.more { code.id { (through.named.name()) } }
+                                        } @else {
+                                            code { (through.named.name()) }
+                                        }
                                     }
-                                    code { (through.named.name()) }
                                 }
                                 EntryKind::User => { "their own Grant" }
                                 _ => { "everyone's Grant" }
@@ -1564,7 +1572,11 @@ fn resource_card(view: &AdminResourceView) -> Markup {
                                 }
                                 @if kind == EntryKind::Group { (no_effect(&who)) }
                                 @if kind == EntryKind::Email {
-                                    span.unseen data-vm-pending { (Icon::Pending.svg()) "pending" }
+                                    @if crate::who::Address::check(&who).is_ok() {
+                                        span.unseen data-vm-pending { (Icon::Pending.svg()) "pending" }
+                                    } @else {
+                                        " " span.unseen data-vm-no-effect { (Icon::Warn.svg()) "has no effect: not an email address" }
+                                    }
                                 }
                                 " "
                                 span.lv-pill { (grant.access.word()) }
@@ -1770,7 +1782,7 @@ fn grant_row(
         {
             span.grant-name.who-is {
                 @match kind {
-                    EntryKind::Email => {
+                    EntryKind::Email if crate::who::Address::check(who).is_ok() => {
                         (holder_mark(kind))
                         span.lines {
                             span.name { (who) }
@@ -1780,6 +1792,8 @@ fn grant_row(
                             }
                         }
                     }
+                    // Stored by hand, no address: it names nobody.
+                    EntryKind::Email => { (person.row()) }
                     EntryKind::Everyone => {
                         (holder_mark(kind))
                         span.lines {
@@ -1787,11 +1801,11 @@ fn grant_row(
                             @if grant.level == AccessLevel::Write { (everyone_writes()) }
                         }
                     }
-                    EntryKind::Group => {
+                    // A Group that breaks the rule is said so by the row
+                    // itself (`Named::OddGroup`), once.
+                    EntryKind::Group | EntryKind::PlatformGroup | EntryKind::User => {
                         (person.row())
-                        (no_effect(who))
                     }
-                    EntryKind::PlatformGroup | EntryKind::User => { (person.row()) }
                 }
             }
             span.lv-pill { (access) }
@@ -2236,6 +2250,29 @@ pub(crate) fn resource_not_taken(
         },
         reason,
         &html! { (words) },
+        name,
+    )
+}
+
+/// A revoke that names a Group of the platform that does not exist: the
+/// API's `422` `unknown-group`, nothing changed, the way to the Groups of
+/// the platform (only a Platform administrator reaches this page). `holder`
+/// is the entry the revoke named, the Group as typed.
+pub(crate) fn unknown_group(viewer: &Viewer<'_>, name: &str, holder: &Named) -> Answer {
+    write_card(
+        viewer,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        StateTitle {
+            mark: Mark::Error,
+            icon: Icon::Cross,
+            text: "Not changed",
+        },
+        "unknown-group",
+        &html! {
+            "No Group of the platform is named " code { (holder.stored_name()) }
+            ": nothing was changed. Platform administrators make them on "
+            a href=(DashboardPattern::AdminGroups.word()) { "the Groups page" } "."
+        },
         name,
     )
 }

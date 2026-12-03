@@ -446,8 +446,15 @@ impl<'a> Element<'a> {
             }
         }
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        // Only a line end that is the very first thing after the opening
+        // tag: the first child is text that begins with it.
+        let first_is_line_end = self.child_nodes().first().is_some_and(|at| {
+            matches!(&self.document.nodes[*at], Node::Text(t) if t.starts_with('\n') || t.starts_with('\r'))
+        });
         match text.strip_prefix('\n') {
-            Some(after) if matches!(self.name(), "textarea" | "pre") => after.to_owned(),
+            Some(after) if first_is_line_end && matches!(self.name(), "textarea" | "pre") => {
+                after.to_owned()
+            }
             _ => text,
         }
     }
@@ -575,7 +582,7 @@ mod tests {
     #[test]
     fn text_as_written_keeps_white_space_and_a_textarea_drops_its_first_line_end() {
         let doc = Document::parse(
-            "<textarea a>\nOn call\r\nevery  week &amp; more</textarea><textarea b>\n\nkept</textarea><textarea c></textarea><p d> x <b>y</b>\n</p>",
+            "<textarea a>\nOn call\r\nevery  week &amp; more</textarea><textarea b>\n\nkept</textarea><textarea c></textarea><p d> x <b>y</b>\n</p><pre e><b>\nx</b></pre><pre f>\nx</pre>",
         );
         let root = doc.root();
         assert_eq!(
@@ -585,6 +592,8 @@ mod tests {
         assert_eq!(root.with_attr("b")[0].text_as_written(), "\nkept");
         assert_eq!(root.with_attr("c")[0].text_as_written(), "");
         assert_eq!(root.with_attr("d")[0].text_as_written(), " x y\n");
+        assert_eq!(root.with_attr("e")[0].text_as_written(), "\nx");
+        assert_eq!(root.with_attr("f")[0].text_as_written(), "x");
     }
 
     #[test]

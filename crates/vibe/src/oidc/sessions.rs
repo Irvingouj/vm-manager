@@ -872,7 +872,13 @@ impl Renewal {
                     .await;
             }
         };
-        match self.renewed(session, &tokens.claims, &told, sealed).await {
+        // The claim's name of the connection that was asked, not of one
+        // put in use meanwhile.
+        let claim = &connected.settings.groups_claim;
+        match self
+            .renewed(session, claim, &tokens.claims, &told, sealed)
+            .await
+        {
             Ok(true) => {
                 let state = tokens.claims.groups_read;
                 Outcome::User(
@@ -986,11 +992,11 @@ impl Renewal {
     async fn renewed(
         &self,
         subject: Subject,
+        claim: &str,
         claims: &Claims,
         told: &Told,
         refresh_token: Option<Vec<u8>>,
     ) -> Result<bool, DbError> {
-        let claim = self.claim_name();
         let mut binding: Option<Binding> = None;
         let renewed = self
             .database
@@ -1032,9 +1038,14 @@ impl Renewal {
                     }
                 };
                 if updated == 1 {
-                    binding = Some(
-                        person_signed_in(&transaction, claims, told, When::Renewal, &claim).await?,
-                    );
+                    let bound =
+                        person_signed_in(&transaction, claims, told, When::Renewal, claim).await?;
+                    // A request waits for a renewal only so long
+                    // (`RENEWAL_WAIT`) and may be answered before this
+                    // commit's outcome: from here the lists it bound are
+                    // not decided by what memory held.
+                    self.lists.on_its_way(&bound);
+                    binding = Some(bound);
                 }
                 transaction.commit().await?;
                 Ok(updated == 1)
@@ -1195,6 +1206,20 @@ pub(super) struct Binding {
 }
 
 impl PendingLists {
+    /// A binding written and not yet committed, whose request may be
+    /// answered before its commit's outcome (a renewal): the administrators'
+    /// list and the Groups of the platform it bound are unknown from now
+    /// until [`Self::settle`] installs what it bound or the follower reads
+    /// them again, so that nobody is decided by what memory held meanwhile.
+    pub(super) fn on_its_way(&self, binding: &Binding) {
+        if binding.bound.groups.is_some() {
+            self.administrators.groups_lost();
+        }
+        if binding.bound.administrators.is_some() {
+            self.administrators.lost();
+        }
+    }
+
     /// Settles each list's memory after the transaction of `binding` came
     /// to `outcome`. Committed: what it bound is put in memory before the
     /// sign-in is answered, so the session it makes is served by it from
@@ -1202,9 +1227,8 @@ impl PendingLists {
     /// written: the commit may have landed): memory never holds what it
     /// bound; the Resources and the Applications it bound on are forgotten
     /// at once and read back at their next request, and the administrators'
-    /// list is read again by its follower within a second, so that memory
-    /// is never behind the database for longer than that. Nothing to do
-    /// when nothing was bound.
+    /// list and the Groups of the platform it bound are unknown until the
+    /// follower has read them again. Nothing to do when nothing was bound.
     pub(super) fn settle(&self, binding: Option<Binding>, outcome: Result<(), &DbError>) {
         let Some(binding) = binding else {
             return;
@@ -1232,6 +1256,11 @@ impl PendingLists {
             Err(_) => {
                 if binding.bound.groups.is_some() {
                     self.administrators.groups_lost();
+                }
+                // The list may name the person now: unknown, not `403` on
+                // a guess, until the follower has read it again.
+                if binding.bound.administrators.is_some() {
+                    self.administrators.lost();
                 }
                 self.resources.binding_lost(&binding.bound.grants);
                 self.registry.binding_lost(&binding.lists);

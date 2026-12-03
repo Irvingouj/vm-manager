@@ -824,12 +824,17 @@ impl AccessTokens {
     /// Makes an access token for `sub` as the token endpoint would, without
     /// a sign-in: for the stand-ins' own tests, which ask a directory
     /// directly.
+    /// Kept to [`MAX_ISSUED`] as the token endpoint keeps them: past it the
+    /// test fails, since a token the provider does not know would be no
+    /// token of this provider's.
     pub fn give(&self, sub: &str) -> String {
         let token = self.shared.random();
-        self.shared
-            .lock()
-            .access_tokens
-            .insert(token.clone(), sub.to_owned());
+        let mut state = self.shared.lock();
+        assert!(
+            state.access_tokens.len() < MAX_ISSUED,
+            "the identity provider keeps at most {MAX_ISSUED} access tokens"
+        );
+        state.access_tokens.insert(token.clone(), sub.to_owned());
         token
     }
 }

@@ -298,17 +298,24 @@ function refusalDetailOf(reason, refusal) {
         }
         case "declared-lower":
             return { ...refusal, reason, resource: resource(), declared: level(refusal, "declared"), needed: level(refusal, "needed") };
-        case "no-grant":
+        case "no-grant": {
+            const held = refusal["held"] === null ? null : level(refusal, "held");
+            const through = holder(refusal["through"]);
+            // A Grant held is held through someone, and none is held through
+            // nobody: the two are null together or there together.
+            if ((held === null) !== (through === null))
+                throw unreadable("the refusal members held and through are not both null or both there");
             return {
                 ...refusal,
                 reason,
                 resource: resource(),
                 user: text(refusal["user"], "the refusal member user"),
                 needed: level(refusal, "needed"),
-                held: refusal["held"] === null ? null : level(refusal, "held"),
-                through: holder(refusal["through"]),
+                held,
+                through,
                 contact: text(refusal["contact"], "the refusal member contact"),
             };
+        }
         case "log-unavailable": {
             const named = optionalText(refusal, "resource");
             return { ...refusal, reason, ...(named === undefined ? {} : { resource: named }), ...maybeOutbound(refusal) };

@@ -231,6 +231,60 @@ fn naming_a_group_of_the_platform_that_is_not_there_is_unknown_group_wherever_an
     grant_ok(vm, RESOURCE, "nowhere", "read");
 }
 
+// CONTRACT.md, "Groups of the platform": `unknown-group` "wherever an
+// entry is taken: where one is added and where one is taken away alike".
+// Each list its own test, so that each is reached. Not run before this
+// round.
+
+#[test]
+fn revoking_a_grant_of_a_group_of_the_platform_that_is_not_there_is_unknown_group() {
+    let s = two_applications_world();
+    let admin = s.admin();
+    let before = grants_on(&admin, RESOURCE);
+    let answer = revoke_query(&admin, RESOURCE, "group=nowhere&source=platform");
+    assert_unknown_group(&answer, "nowhere", "a revoke");
+    assert_eq!(grants_on(&admin, RESOURCE), before, "nothing changed");
+}
+
+#[test]
+fn removing_a_group_of_the_platform_that_is_not_there_from_the_administrators_is_unknown_group() {
+    let s = two_applications_world();
+    let vm = &s.vm;
+    blackbox::administrators::change_ok(
+        vm,
+        &administrator(),
+        &change_body(&[Entry::user(&administrator().id)], &[]),
+    );
+    let before = list_of(vm, &administrator());
+    let answer = s.admin().post(
+        "/v1/administrators",
+        &change_body(&[], &[Entry::platform_group("nowhere")]),
+    );
+    assert_unknown_group(&answer, "nowhere", "the administrators' list");
+    assert_eq!(list_of(vm, &administrator()), before, "nothing changed");
+}
+
+#[test]
+fn removing_a_group_of_the_platform_that_is_not_there_from_sharing_or_contributors_is_unknown_group()
+ {
+    let s = two_applications_world();
+    let contributor = Api::new(&s.vm, &installer());
+    let before = contributor.get_application("board").json();
+    let answer = contributor.change_sharing(
+        "board",
+        &sharing::remove(&[sharing::platform_group("nowhere")]),
+    );
+    assert_unknown_group(&answer, "nowhere", "sharing");
+    let answer = contributor.change_contributors(
+        "board",
+        &sharing::remove(&[sharing::platform_group("nowhere")]),
+    );
+    assert_unknown_group(&answer, "nowhere", "Contributors");
+    let after = contributor.get_application("board").json();
+    assert_eq!(keys(&after["shared_with"]), keys(&before["shared_with"]));
+    assert_eq!(keys(&after["contributors"]), keys(&before["contributors"]));
+}
+
 #[test]
 fn the_query_names_a_group_of_the_platform_with_source_platform() {
     // Red now: no Groups of the platform.

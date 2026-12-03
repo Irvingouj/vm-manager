@@ -745,7 +745,7 @@ impl Api {
         // transaction to memory; a future given up here forgets what memory
         // knows (H1's guard). The check that the program knows it is made
         // under this turn.
-        let Some(_turn) = resource.writing(WRITE_TURN_WAIT).await else {
+        let Some(turn) = resource.writing(WRITE_TURN_WAIT).await else {
             return Err(ApiError::Unavailable(Unavailable::ResourceBusy(
                 Stopped::Changing,
             )));
@@ -814,7 +814,7 @@ impl Api {
             resources::ReadBack::Removed => return Err(ApiError::NoResource),
             resources::ReadBack::Unknown => return Err(ApiError::grants_unknown(&resource.name)),
         }
-        match self.admin_resource_view(resource).await? {
+        match self.admin_resource_view_after_commit(resource, turn).await {
             Some(view) => Ok(Answer::json(StatusCode::OK, &view)),
             None => Err(ApiError::grants_unknown(&resource.name)),
         }
@@ -959,7 +959,7 @@ impl Api {
         // The check holds no lock; the turn is taken after it, before the
         // row's transaction, and held until memory is what was written. The
         // check that the program knows the Resource is repeated under it.
-        let Some(_turn) = resource.writing(WRITE_TURN_WAIT).await else {
+        let Some(turn) = resource.writing(WRITE_TURN_WAIT).await else {
             return Err(ApiError::Unavailable(Unavailable::ResourceBusy(
                 Stopped::Changing,
             )));
@@ -1035,7 +1035,7 @@ impl Api {
             resources::ReadBack::Removed => return Err(ApiError::NoResource),
             resources::ReadBack::Unknown => return Err(ApiError::grants_unknown(&resource.name)),
         }
-        match self.admin_resource_view(resource).await? {
+        match self.admin_resource_view_after_commit(resource, turn).await {
             Some(view) => Ok(Answer::json(
                 StatusCode::OK,
                 &AdminChangedView {
@@ -1393,10 +1393,12 @@ impl Api {
             .await?;
         match granted {
             GrantWritten::Written(change) => {
+                // The Grant has committed: a failed read of the holder's
+                // name answers it null, not a `503` for a change made.
                 let people = self
                     .resources
-                    .people(std::iter::once(&change.holder))
-                    .await?;
+                    .people_after_commit(std::iter::once(&change.holder))
+                    .await;
                 Ok(Answer::json(
                     StatusCode::OK,
                     &GrantSet {
@@ -1476,10 +1478,16 @@ impl Api {
             // The holder as it was named: no person's `name` or `email`
             // (contract: `{ "resource", <holder>, "changed", "was" }`).
             GrantWritten::Written(change) => {
-                let people = self
-                    .resources
-                    .people(std::iter::once(&change.holder))
-                    .await?;
+                // The revoke has committed. A person's details are not in
+                // this answer, so none is read; a directory Group's name is,
+                // and a failed read answers it null, not a `503`.
+                let people = if change.holder.is_person() {
+                    crate::who::People::default()
+                } else {
+                    self.resources
+                        .people_after_commit(std::iter::once(&change.holder))
+                        .await
+                };
                 Ok(Answer::json(
                     StatusCode::OK,
                     &GrantRevoked {

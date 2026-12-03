@@ -607,11 +607,12 @@ fn an_email_nobody_signed_in_with_is_kept_pending_and_one_two_people_signed_in_w
     };
     for address in ["hedy@example.test", "nobody@example.test"] {
         let (answer, _) = share_by_address(&mut browser, address);
-        assert_eq!(
-            answer.status,
-            303,
-            "{address}: kept pending, `303` as any added entry\n{}",
-            answer.describe()
+        assert_changed(
+            &answer,
+            &oidc_url(&at, "/"),
+            APP,
+            "shared",
+            &format!("{address}: kept pending, as any added entry"),
         );
     }
     assert_eq!(
@@ -635,8 +636,8 @@ fn an_email_nobody_signed_in_with_is_kept_pending_and_one_two_people_signed_in_w
         "ambiguous-email names the address as given and says to use the user id",
     );
     assert_eq!(
-        shared_with(&at, &credential).len(),
-        2,
+        shared_with(&at, &credential),
+        ["email:hedy@example.test", "email:nobody@example.test"],
         "nothing more is changed"
     );
 }

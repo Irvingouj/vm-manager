@@ -44,13 +44,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use crate::log;
 use crate::platform_db::{Client, DbError, FromRow, PlatformDatabase, Prepared, all, column};
-use crate::platform_groups::{GroupsMemory, Held, Reach, members_of_all};
+use crate::platform_groups::{Followed, GroupsMemory, Held, Reach, members_of_all};
 use crate::task::OwnedTask;
 use crate::user::{ProviderGroup, User, UserId};
 use crate::who::{
@@ -116,7 +115,7 @@ pub enum Standing {
 /// The list in memory, followed from the platform database.
 pub struct Administrators {
     database: Arc<PlatformDatabase>,
-    held: RwLock<Held<[Named]>>,
+    held: Followed<[Named]>,
     /// The Groups of the platform and their members, followed by the same
     /// row and the same follower.
     groups: Arc<GroupsMemory>,
@@ -313,12 +312,18 @@ pub async fn apply<C: Prepared>(
     empty: Empty,
 ) -> Result<Applied, DbError> {
     let generation = locked_generation(client).await?;
+    // A Group of the platform that does not exist is refused where it is
+    // added and where it is taken away alike.
     if let Some(unknown) = unknown_group(
         client,
-        change.add.iter().filter_map(|asked| match asked {
-            Asked::Entry(named) => Some(named),
-            Asked::Email(_) => None,
-        }),
+        change
+            .add
+            .iter()
+            .chain(&change.remove)
+            .filter_map(|asked| match asked {
+                Asked::Entry(named) => Some(named),
+                Asked::Email(_) => None,
+            }),
     )
     .await?
     {
@@ -543,10 +548,7 @@ impl Administrators {
             .await?;
         let administrators = Arc::new(Self {
             database,
-            held: RwLock::new(Held::Known {
-                generation: generations.list,
-                value: named,
-            }),
+            held: Followed::new(generations.list, named),
             groups: Arc::new(GroupsMemory::new(generations.groups, members)),
             wake: Notify::new(),
         });
@@ -686,7 +688,7 @@ impl Administrators {
     /// the follower has read the list in a way that cannot be earlier than
     /// the write.
     pub fn lost(&self) {
-        *self.held.write() = Held::Unknown;
+        self.held.lost();
         self.wake.notify_one();
     }
 
@@ -704,6 +706,10 @@ impl Administrators {
     /// way is waited out), and each list when its generation moved or
     /// memory does not know it.
     async fn look(&self) -> Result<(), DbError> {
+        // The losses first: a loss after this, during the look, keeps what
+        // the look reads out of memory.
+        let losses = self.held.losses();
+        let group_losses = self.groups.losses();
         let held = self.generation();
         let held_groups = self.groups.generation();
         let read = self
@@ -744,11 +750,13 @@ impl Administrators {
             Ok((generations, named, members)) => {
                 // A change made meanwhile may have put a later list in
                 // memory: memory never goes back (`Held::take`).
+                // Lost meanwhile: nothing is taken, and the loss woke the
+                // follower, which looks again.
                 if let Some(named) = named {
-                    self.held.write().take(generations.list, named);
+                    let _taken = self.held.take(generations.list, named, losses);
                 }
                 if let Some(members) = members {
-                    self.groups.take(generations.groups, members);
+                    let _taken = self.groups.take(generations.groups, members, group_losses);
                 }
                 Ok(())
             }
@@ -831,6 +839,29 @@ mod tests {
         assert_eq!(generation_of(&held), Some(6));
         held.take(7, Arc::clone(&none));
         assert_eq!(generation_of(&held), Some(7));
+    }
+
+    #[test]
+    fn a_look_begun_before_a_loss_does_not_put_back_the_list_it_read() {
+        let none: Arc<[Named]> = Arc::from(Vec::new());
+        let held: Followed<[Named]> = Followed::new(4, Arc::clone(&none));
+        // The follower's look begins, and reads generation 4.
+        let before = held.losses();
+        // A change commits 5 and its answer is lost (`Administrators::lost`).
+        held.lost();
+        // The look ends: 4 is not taken over the loss.
+        assert_eq!(
+            held.take(4, Arc::clone(&none), before),
+            crate::platform_groups::Taken::LostMeanwhile
+        );
+        assert_eq!(held.generation(), None);
+        // The look the loss woke, begun after it, is taken.
+        let after = held.losses();
+        assert_eq!(
+            held.take(5, Arc::clone(&none), after),
+            crate::platform_groups::Taken::Taken
+        );
+        assert_eq!(held.generation(), Some(5));
     }
 
     #[test]

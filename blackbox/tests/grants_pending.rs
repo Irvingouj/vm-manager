@@ -339,3 +339,22 @@ fn two_people_with_one_address_are_ambiguous_email_everywhere_it_names_one() {
     );
     assert_api_error(&answer, 400, "malformed");
 }
+
+#[test]
+fn a_repeat_in_another_letter_case_answers_the_address_as_it_is_kept() {
+    // Red now (not run before this round): the answer names the address as
+    // it was typed.
+    let (at, admin, _db) = world(&[]);
+    let kept = "Kept@example.test";
+    give(&at, &admin, &Holder::email(kept), "read").expect_status(200);
+    let answer = give(&at, &admin, &Holder::email("kept@example.test"), "read");
+    assert_eq!(answer.status, 200, "{}", answer.describe());
+    let body = answer.json();
+    assert_eq!(body["email"], kept, "the address as kept: {body}");
+    assert_eq!(body["changed"], false, "{body}");
+    assert_eq!(
+        keys(&at, &admin),
+        [(format!("email:{kept}"), "read".to_owned())],
+        "one Grant, as kept"
+    );
+}

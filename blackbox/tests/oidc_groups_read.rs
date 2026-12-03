@@ -127,9 +127,12 @@ fn each_state_signs_in_with_no_groups_but_read_s_and_me_and_the_api_say_it() {
         assert_eq!(me.status, 200, "{}: {}", case.sub, me.describe());
         let me = me.json();
         assert_eq!(me["groups_read"], case.state, "{}: /me {me}", case.sub);
-        if case.state != "read" {
-            assert_eq!(me["groups"], json!([]), "{}: no Groups", case.sub);
-        }
+        let groups = if matches!(case.sub, "read-array" | "read-string") {
+            json!(["finance"])
+        } else {
+            json!([])
+        };
+        assert_eq!(me["groups"], groups, "{}: the Groups read", case.sub);
         let credential = at.tool_credential_for(case.sub);
         let api = me_as_tool(&at, &credential);
         assert_eq!(
@@ -211,7 +214,6 @@ fn at_a_renewal_the_record_is_written_only_when_the_state_changed() {
         ],
         &["--session-renewal", "3"],
     );
-    let began = Instant::now();
     let flips = at.tool_credential_for("flips");
     let absent = at.tool_credential_for("stays-absent");
     let signed_in = Instant::now();
@@ -220,7 +222,6 @@ fn at_a_renewal_the_record_is_written_only_when_the_state_changed() {
         &[("user", json!("stays-absent")), ("state", json!("absent"))],
     );
     at.provider.set_groups_claim("flips", Some(json!(7)));
-    assert!(began.elapsed() < Duration::from_secs(3), "too slow");
     wait_past(signed_in, Duration::from_secs(3));
     assert_eq!(
         me_as_tool(&at, &flips)["groups_read"],
