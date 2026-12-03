@@ -744,6 +744,19 @@ pub fn keys_of(value: &Value) -> Vec<String> {
     keys
 }
 
+/// The strings of a JSON array, in order (what is not a string left out;
+/// none when it is no array).
+pub fn strings_of(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// `text` as a form writes a value (`application/x-www-form-urlencoded`: a
 /// space is `+`, and `*` is kept), for a query an Application's code reads
 /// with `URLSearchParams`. [`crate::logs::encode`] writes every byte but

@@ -9,12 +9,12 @@
 use std::fs;
 
 use blackbox::deploy::{
-    BUILDERS, IMPORTS_NOWHERE_TS, NOWHERE_DTS, commit_all, deploy, deploy_in_words, deploy_project,
-    init_repository, project_tree, signed_in,
+    BUILDERS, Deployed, IMPORTS_NOWHERE_TS, NOWHERE_DTS, commit_all, deploy, deploy_in_words,
+    deploy_project, init_repository, project_tree, signed_in,
 };
 use blackbox::generate::{Generated, generate};
 use blackbox::people::dana;
-use blackbox::project::{NOTES_SCHEMA_TS, Report, check, manifest_ts, type_errors};
+use blackbox::project::{NOTES_SCHEMA_TS, OLD_TSCONFIG, Report, check, manifest_ts, type_errors};
 use blackbox::scenario::Scenario;
 use blackbox::sdk::TempProject;
 use blackbox::tool::Machine;
@@ -193,6 +193,64 @@ fn a_type_error_fails_the_deploy_as_it_fails_the_check() {
         "type-error",
     );
     assert_eq!(report.problems_for("type-error").len(), 2);
+}
+
+#[test]
+fn a_name_a_browser_has_fails_the_deploy_as_it_fails_the_check() {
+    // Red now: the projects' `lib` has had `DOM`, so `WebSocket` type-checks
+    // (CONTRACT.md, "A project is type-checked against what the platform
+    // serves": `vibe deploy` refuses the same code with the same words).
+    let (scenario, machine) = ready();
+    let project = deploy_project("deploy-check-browser", "socket-board");
+    project.write(
+        "src/socket.ts",
+        "export const socket = new WebSocket(\"wss://example.test/\");\n",
+    );
+    commit_all(&project.dir, "names WebSocket");
+    let report = assert_fails_as_the_check(
+        &scenario,
+        &machine,
+        &project,
+        "socket-board",
+        "types",
+        "type-error",
+    );
+    let problems = report.problems_for("type-error");
+    assert!(
+        problems.len() == 1
+            && problems[0]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Cannot find name 'WebSocket'")),
+        "expected the compiler's `Cannot find name 'WebSocket'`\n{}",
+        report.run.describe()
+    );
+}
+
+#[test]
+fn a_project_checked_as_a_browser_is_deployed_with_the_same_note_as_the_check() {
+    // Red now: the note has no `declarations` (CONTRACT.md, "A project is
+    // type-checked against what the platform serves": `vibe deploy` runs
+    // the same checks and gives the same note, once).
+    let (_scenario, machine) = ready();
+    let project = deploy_project("deploy-check-browser-note", "older-board");
+    project.write("tsconfig.json", OLD_TSCONFIG);
+    commit_all(&project.dir, "the tsconfig.json of an earlier vibe new");
+    let deployed = Deployed::of(&deploy(&machine, &project.dir, &[]));
+    let checked = Report::passed(&check(&machine, &project.dir));
+    let note = deployed.notes_for("browser-types");
+    assert!(
+        note.len() == 1
+            && note[0]["file"] == "tsconfig.json"
+            && note[0]["declarations"] == "in-sdk"
+            && blackbox::http::keys_of(&note[0]) == ["declarations", "file", "message", "reason"],
+        "expected the deploy's notes to have `browser-types` once, {{ reason, message, file, declarations: \"in-sdk\" }}\n{}",
+        deployed.run.describe()
+    );
+    assert_eq!(
+        note,
+        checked.notes_for("browser-types"),
+        "expected the deploy's note to be the check's"
+    );
 }
 
 #[test]

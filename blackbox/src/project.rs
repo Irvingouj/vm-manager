@@ -227,6 +227,79 @@ pub fn type_errors(n: usize) -> String {
         .collect()
 }
 
+/// The `tsconfig.json` `vibe new` wrote before this ticket (the template's
+/// as it was), with `DOM` and `DOM.Iterable` in `lib`.
+pub const OLD_TSCONFIG: &str = r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "useUnknownInCatchVariables": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "forceConsistentCasingInFileNames": true,
+    "paths": {
+      "@vm/own-structure": ["./src/db/schema.ts"]
+    }
+  },
+  "include": ["manifest.ts", "src", "resources"]
+}
+"#;
+
+/// Gives the project in `dir` an SDK of its own from before the
+/// declarations of the globals (CONTRACT.md, "A project is type-checked
+/// against what the platform serves: It does not depend on the project's
+/// SDK"), as a project made by an earlier `vibe new` holds it: the files of
+/// this repository's `sdk/` package, copied into the project's own
+/// `node_modules/@vm/sdk` (which the project's type check finds before the
+/// repository's, so no other project sees it), without `globals.d.ts`, the
+/// list kept out beside it, and the `./globals` export of its
+/// `package.json`.
+pub fn sdk_before_the_declarations(dir: &Path) {
+    let sdk = repository_root().join("sdk");
+    let text = fs::read_to_string(sdk.join("package.json"))
+        .unwrap_or_else(|e| panic!("cannot read sdk/package.json: {e}"));
+    let mut package: Value =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("sdk/package.json: {e}"));
+    // The tooling's own files stay: the copy's `tooling/main.js` is today's
+    // and imports them; an older package's tooling did not name them.
+    let later = |file: &str| file.starts_with("globals");
+    let files: Vec<String> = package["files"]
+        .as_array()
+        .unwrap_or_else(|| panic!("sdk/package.json has no `files`"))
+        .iter()
+        .filter_map(|f| f.as_str().map(str::to_owned))
+        .filter(|f| !later(f))
+        .collect();
+    let into = dir.join("node_modules/@vm/sdk");
+    for file in &files {
+        let to = into.join(file);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)
+                .unwrap_or_else(|e| panic!("cannot make {}: {e}", parent.display()));
+        }
+        fs::copy(sdk.join(file), &to).unwrap_or_else(|e| panic!("cannot copy sdk/{file}: {e}"));
+    }
+    package["files"] = Value::from(files);
+    if let Some(exports) = package["exports"].as_object_mut() {
+        exports.remove("./globals");
+    }
+    let written = serde_json::to_string_pretty(&package)
+        .unwrap_or_else(|e| panic!("cannot write the older package.json: {e}"));
+    fs::write(into.join("package.json"), written)
+        .unwrap_or_else(|e| panic!("cannot write the older package.json: {e}"));
+}
+
 /// The name of [`checked_project`]'s Application.
 pub const CHECKED: &str = "checked";
 

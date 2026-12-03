@@ -1,0 +1,7 @@
+[
+  {
+    "type": "Transferable",
+    "members": ["OffscreenCanvas", "ImageBitmap", "MessagePort", "MediaSourceHandle", "AudioData", "VideoFrame", "RTCDataChannel"],
+    "reason": "structuredClone's transfer list: the platform serves no canvas, image bitmap, message port, media source, audio or video frame, nor RTC data channel, so none of them can be transferred; the streams and ArrayBuffer stay"
+  }
+]

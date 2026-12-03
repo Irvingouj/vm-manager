@@ -17,7 +17,11 @@
 //!   (`site/scripts/capture-commands.sh`) and the commands the tool's clap
 //!   derive declares.
 //!
-//! Files only: nothing is built or started.
+//! - The declarations of the globals (`sdk/globals.d.ts`) and what the SDK's
+//!   tooling makes of TypeScript's library files.
+//!
+//! Files only: nothing is built or started, but node once, for the SDK's
+//! tooling to make the declarations again.
 #![expect(
     clippy::string_slice,
     reason = "source text is sliced at positions found in that same text"
@@ -986,4 +990,90 @@ fn the_commands_page_captures_every_command_the_tool_has() {
          the tool does not have. Change the script's list and run it again \
          (site/scripts/capture-commands.sh <a built vibe>)"
     );
+}
+
+#[test]
+fn the_projects_the_rig_writes_have_the_templates_lib_and_types() {
+    // Red now: the template's `lib` still names `DOM` and `DOM.Iterable`,
+    // and it has no `types` (CONTRACT.md, "A project is type-checked against
+    // what the platform serves: The declarations"); the rig's projects
+    // (`blackbox::sdk::TSCONFIG`) already have `["ES2022"]` and the SDK's
+    // declarations.
+    let template: serde_json::Value =
+        serde_json::from_str(&read("crates/vibe/template/tsconfig.json"))
+            .unwrap_or_else(|e| panic!("crates/vibe/template/tsconfig.json is not JSON: {e}"));
+    let rig: serde_json::Value = serde_json::from_str(blackbox::sdk::TSCONFIG)
+        .unwrap_or_else(|e| panic!("blackbox::sdk::TSCONFIG is not JSON: {e}"));
+    for option in ["lib", "types"] {
+        assert_eq!(
+            template["compilerOptions"][option], rig["compilerOptions"][option],
+            "`compilerOptions.{option}` of crates/vibe/template/tsconfig.json (left) and of the \
+             projects the rig writes (blackbox/src/sdk.rs, TSCONFIG, right) differ: the projects \
+             the tests write stand for a new one. Change both."
+        );
+    }
+}
+
+#[test]
+fn the_declarations_of_the_globals_are_what_the_tooling_makes_again() {
+    // Red now: the SDK has no `globals.d.ts` and its tooling no `globals`
+    // command (CONTRACT.md, "A project is type-checked against what the
+    // platform serves: Where the declarations come from": "a test makes them
+    // again and fails when the file in the repository differs"). This runs
+    // node once (a second); the rest of this file reads files only.
+    let made = blackbox::sdk::node(&["sdk/tooling/main.js", "globals", "--declarations"]);
+    assert_eq!(
+        made.code,
+        Some(0),
+        "`node sdk/tooling/main.js globals --declarations` did not end with 0\n{}\n{}",
+        made.stdout,
+        made.stderr
+    );
+    let checked_in = read("sdk/globals.d.ts");
+    assert!(
+        made.stdout == checked_in,
+        "sdk/globals.d.ts is not what `node sdk/tooling/main.js globals --declarations` makes \
+         again ({} bytes made, {} checked in): a change of TypeScript's version or of the list \
+         of names served shows here. Make the file again and check it in.",
+        made.stdout.len(),
+        checked_in.len()
+    );
+}
+
+#[test]
+fn the_release_notes_of_what_is_on_the_way_are_named_where_a_release_is_made() {
+    // Red now: docs/releasing.md does not name docs/releases/next.md
+    // (CONTRACT.md, "A project is type-checked against what the platform
+    // serves": "a release's notes begin from that file and leave it empty").
+    let releasing = read("docs/releasing.md");
+    assert!(
+        releasing.contains("docs/releases/next.md"),
+        "docs/releasing.md does not name docs/releases/next.md, the notes a release begins from"
+    );
+    assert!(
+        root().join("docs/releases/next.md").is_file(),
+        "docs/releases/next.md is not there"
+    );
+}
+
+#[test]
+fn the_sdk_package_ships_the_declarations_of_the_globals_and_the_names_kept_out() {
+    // Passes or red as the package stands (CONTRACT.md, "The SDK": the
+    // package has `globals.d.ts` and `globals-kept-out.json`). The list of
+    // members omitted (`sdk/tooling/globals-members-omitted.json`) is the
+    // tooling's and is not asked of the package.
+    let package: serde_json::Value = serde_json::from_str(&read("sdk/package.json"))
+        .unwrap_or_else(|e| panic!("sdk/package.json is not JSON: {e}"));
+    let files: Vec<&str> = package["files"]
+        .as_array()
+        .unwrap_or_else(|| panic!("sdk/package.json has no `files` array"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    for file in ["globals.d.ts", "globals-kept-out.json"] {
+        assert!(
+            files.contains(&file),
+            "sdk/package.json's `files` does not hold {file}: {files:?}"
+        );
+    }
 }

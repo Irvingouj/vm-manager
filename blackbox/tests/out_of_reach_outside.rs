@@ -35,6 +35,7 @@ use blackbox::changed_outside::{
     assert_capture_check_entry, capture_checks, capture_checks_eventually, capture_shape,
 };
 use blackbox::history::{history_after, last_history_id};
+use blackbox::http::strings_of;
 use blackbox::out_of_reach::{
     Answers, ON_DELETE, ON_INSERT, ON_UPDATE, assert_answer, base_and, capture_triggers,
     install_seeded, refused, start,
@@ -189,24 +190,13 @@ fn records(own: &Own, application: &str) -> Vec<Value> {
         .collect()
 }
 
-fn names_of(value: &Value) -> Vec<String> {
-    value
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// Fails unless the record names these tables and these uncaptured ones.
 fn assert_record(own: &Own, application: &str, change: Change) {
     let record = own.vm.wait_for_record(
         &format!("a `capture-changed-outside` record for {application:?}"),
         |r| r["event"] == "capture-changed-outside" && r["application"] == application,
     );
-    let tables = names_of(&record["tables"]);
+    let tables = strings_of(&record["tables"]);
     for table in change.tables() {
         assert!(
             tables.iter().any(|t| t == table),
@@ -217,7 +207,7 @@ fn assert_record(own: &Own, application: &str, change: Change) {
         record["uncaptured"].is_array(),
         "expected the record's `uncaptured` to be an array, got {record}"
     );
-    let mut uncaptured = names_of(&record["uncaptured"]);
+    let mut uncaptured = strings_of(&record["uncaptured"]);
     uncaptured.sort();
     assert_eq!(
         uncaptured,

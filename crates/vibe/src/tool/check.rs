@@ -14,7 +14,9 @@
 //! `resources` (left out when the Manifest cannot be read), `migrations`
 //! (`drizzle-kit generate` against a copy of `migrations/`, which the
 //! check also reads itself: see [`drizzle`]) and `types`
-//! (`tsc`). Warnings and notes come from the `resources` check.
+//! (`tsc`, which also lists the files it loaded: a browser's library among
+//! them is the note `browser-types`). Warnings and the other notes come
+//! from the `resources` check.
 //!
 //! **Nothing in the project is made, changed or removed.** What the check
 //! and its tools write goes in the check's own folder ([`Scratch`]):
@@ -78,7 +80,7 @@ use super::project_tools::{
 };
 use super::pull::INDEX_FIRST_LINE;
 use super::theirs::Theirs;
-use super::wire::Notice;
+use super::wire::{Declarations, NoteReason, Notice};
 use super::{
     Done, Ending, Exit, Output, get_signed_in, project_of, read_kept, resource_folder,
     resources_folder, shaped,
@@ -250,6 +252,9 @@ pub(super) struct Packages {
     pub tooling: PathBuf,
     tsc: PathBuf,
     drizzle_kit: PathBuf,
+    /// Whether the project's SDK has the declarations of the globals
+    /// (`globals.d.ts` beside its `tooling/`).
+    declarations: Declarations,
 }
 
 /// What the four checks found.
@@ -404,8 +409,18 @@ struct CheckBody<'a, P> {
 }
 
 pub(super) fn packages(project: &Path, who: &Who) -> Result<Packages, Ending> {
+    let tooling = super::project_tools::sdk_tooling(project, who)?;
+    let has_globals = tooling
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|sdk| sdk.join("globals.d.ts").is_file());
     Ok(Packages {
-        tooling: super::project_tools::sdk_tooling(project, who)?,
+        declarations: if has_globals {
+            Declarations::InSdk
+        } else {
+            Declarations::NotInSdk
+        },
+        tooling,
         tsc: super::project_tools::tsc(project, who)?,
         drizzle_kit: super::project_tools::drizzle_kit(project, who)?,
     })
@@ -794,8 +809,8 @@ pub(super) fn resources(
             matches!(first_line(&schema, SCHEMA_FIRST_LINE), FirstLine::Generated);
         if pulled_database || matches!(storage_file_state(project, &name), FirstLine::Generated) {
             found.notes.push(
-                Notice::new(
-                    "pulled-not-declared",
+                Notice::note(
+                    NoteReason::PulledNotDeclared,
                     format!("resources/{name}/ holds a pulled Resource that manifest.ts does not declare: declare {name} in manifest.ts if the Application uses it, or remove the folder resources/{name}/"),
                 )
                 .with("resource", &name),
@@ -910,8 +925,16 @@ struct TypeError {
     message: String,
 }
 
-/// `tsc --pretty false`'s output, read as errors: the first
-/// [`MAX_TYPE_ERRORS`] kept, the rest counted.
+/// `tsc --pretty false --listFiles`'s output, read as it streams: the
+/// errors, the first [`MAX_TYPE_ERRORS`] kept and the rest counted, and of
+/// the files listed after them only the names of a browser's library files.
+///
+/// A line is told by its form: a diagnostic is `file(line,col): error TSn:
+/// ...` or `error TSn: ...` ([`type_error`]), its continuation begins with a
+/// space, and a line of the listing is one absolute path with nothing else
+/// (`--pretty false` writes no colour and no summary). A diagnostic's line
+/// is never an absolute path alone, and a path alone is never read as an
+/// error.
 struct TypeErrors {
     lines: Lines,
     read: ReadErrors,
@@ -924,8 +947,31 @@ struct ReadErrors {
     /// Whether the last error seen is the last one kept, so that a line of
     /// its message's continuation is added to it.
     last_kept: bool,
-    /// What else was printed, for when nothing could be read as an error.
+    /// What else was printed, for when nothing could be read as an error
+    /// (the listing's lines are not kept there).
     other: Kept,
+    /// The browser's library files among those listed, by name, at most
+    /// [`MAX_BROWSER_FILES`]: past it a name is not kept (one is enough for
+    /// the note, and TypeScript has fewer than that).
+    browser: BTreeSet<String>,
+}
+
+/// The most names of a browser's library files kept from `--listFiles`.
+const MAX_BROWSER_FILES: usize = 16;
+
+/// The name of `line`, a line of `tsc --listFiles`, when it is a library
+/// file of a browser: `lib.dom*.d.ts` or `lib.webworker*.d.ts` in
+/// TypeScript's own `lib/` folder (`.../typescript/lib/`).
+fn browser_library(line: &str) -> Option<&str> {
+    let path = Path::new(line);
+    let folder = path.parent()?;
+    if folder.file_name()? != "lib" || folder.parent()?.file_name()? != "typescript" {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    let browser = (name.starts_with("lib.dom") || name.starts_with("lib.webworker"))
+        && name.ends_with(".d.ts");
+    browser.then_some(name)
 }
 
 impl TypeErrors {
@@ -937,6 +983,7 @@ impl TypeErrors {
                 more: 0,
                 last_kept: false,
                 other: Kept::up_to(TEXT_BYTES),
+                browser: BTreeSet::new(),
             },
         }
     }
@@ -994,6 +1041,13 @@ impl ReadErrors {
                 last.message.push(' ');
                 last.message.push_str(line.trim());
             }
+        } else if Path::new(line).is_absolute() {
+            // A line of the listing.
+            if let Some(name) = browser_library(line)
+                && self.browser.len() < MAX_BROWSER_FILES
+            {
+                self.browser.insert(name.to_owned());
+            }
         } else if !line.trim().is_empty() {
             self.other.take(line.as_bytes());
             self.other.take(b"\n");
@@ -1013,8 +1067,41 @@ impl Sink for TypeErrors {
     }
 }
 
+/// The note `browser-types` when the project's own type check loaded a
+/// browser's library files (`browser`, their names; none, no note), in the
+/// words for whether the project's SDK has the declarations of the globals.
+fn browser_note(browser: &BTreeSet<String>, declarations: Declarations, found: &mut Found) {
+    if browser.is_empty() {
+        return;
+    }
+    let files = browser
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let first = format!(
+        "tsconfig.json checks the project against a browser's types ({files}), and the code does not run in a browser: what a browser has and the platform does not serve (WebSocket, localStorage, document, window) passes the check and fails in a request."
+    );
+    let lines = "In tsconfig.json, make \"lib\" [\"ES2022\"] and add \"types\": [\"@vm/sdk/globals\"], then run vibe check again; if this note is still given then, a source file names the library itself in a triple-slash \"reference lib\" line at its top: remove that line";
+    let message = match declarations {
+        Declarations::InSdk => format!("{first} {lines}"),
+        Declarations::NotInSdk => {
+            let tarball = super::template::tarball_path();
+            format!(
+                "{first} The project's SDK (@vm/sdk) is from before the declarations of what the platform serves, and the SDK this vibe carries has them. To put it in the project: run vibe new in another folder, copy the {tarball} it writes into this project's .vibe/packages/, and run npm install ./{tarball} (by its path, which names it in package.json as \"@vm/sdk\": \"file:{tarball}\" and installs it even where the old one had the same name). Then: {lines}"
+            )
+        }
+    };
+    found.notes.push(
+        Notice::note(NoteReason::BrowserTypes, message)
+            .with("file", "tsconfig.json")
+            .with("declarations", &declarations),
+    );
+}
+
 /// The `types` check: `tsc --noEmit` with the project's own
-/// `tsconfig.json`. `who` names the command in its endings.
+/// `tsconfig.json`, and the note `browser-types` when what it loaded holds
+/// a browser's library files. `who` names the command in its endings.
 pub(super) async fn types(
     cx: &Cx<'_>,
     packages: &Packages,
@@ -1035,6 +1122,7 @@ pub(super) async fn types(
                 OsStr::new("tsconfig.json"),
                 OsStr::new("--pretty"),
                 OsStr::new("false"),
+                OsStr::new("--listFiles"),
                 OsStr::new("--incremental"),
                 OsStr::new("--tsBuildInfoFile"),
                 build_information.as_os_str(),
@@ -1045,6 +1133,7 @@ pub(super) async fn types(
         .await
         .map_err(|error| tool_failed("node", &format!("cannot be started ({error})"), who))?;
     let errors = ran.out.read;
+    browser_note(&errors.browser, packages.declarations, found);
     for error in &errors.kept {
         let message = match (&error.file, error.line, error.column) {
             (Some(file), Some(line), Some(column)) => format!(
