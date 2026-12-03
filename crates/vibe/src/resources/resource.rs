@@ -150,6 +150,72 @@ pub(super) enum Grants {
     LetGo,
 }
 
+/// What [`Grants::install`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub(super) enum Install {
+    /// Taken, or memory already had it or a later Grant of the holder, or
+    /// memory does not know the Grants.
+    Taken,
+    /// A write of the Resource at a later revision was put in memory
+    /// first, and memory has no Grant of the holder at this revision or
+    /// later: that write may have removed what this one granted (a removal
+    /// of the Group, a binding, which take no write turn), so nothing is
+    /// put in, and the Resource must be forgotten and read back.
+    Overtaken,
+}
+
+impl Grants {
+    /// Takes what a write committed: `granted` for `holder` unless memory
+    /// already has a later revision for it, and the Resource's counter
+    /// `revision`; over forgotten Grants it only raises `seen`, since a
+    /// lost write may have gone further. Every write of a Resource's Grants
+    /// takes its revision under the Resource's row lock, so a revision
+    /// below the counter memory holds, for a holder memory has no Grant of,
+    /// is a write that a later one overtook on its way to memory.
+    pub(super) fn install(&mut self, holder: &Named, granted: Granted, revision: i64) -> Install {
+        match self {
+            Self::Known {
+                grants,
+                revision: known,
+            } => {
+                match grants.get_mut(holder) {
+                    Some(current) if current.revision >= granted.revision => {}
+                    Some(current) => *current = granted,
+                    None if granted.revision < *known => return Install::Overtaken,
+                    None => grants.insert(holder.clone(), granted),
+                }
+                *known = (*known).max(revision);
+            }
+            Self::Unknown { seen, .. } => *seen = (*seen).max(revision),
+            Self::LetGo => {}
+        }
+        Install::Taken
+    }
+
+    /// Takes what a revoke (or a binding) committed: `holder`'s Grant is
+    /// gone unless memory holds a later one for it, and the Resource's
+    /// counter is `revision`; over forgotten Grants it only raises `seen`.
+    pub(super) fn uninstall(&mut self, holder: &Named, revision: i64) {
+        match self {
+            Self::Known {
+                grants,
+                revision: known,
+            } => {
+                if grants
+                    .get(holder)
+                    .is_some_and(|current| current.revision < revision)
+                {
+                    grants.remove(holder);
+                }
+                *known = (*known).max(revision);
+            }
+            Self::Unknown { seen, .. } => *seen = (*seen).max(revision),
+            Self::LetGo => {}
+        }
+    }
+}
+
 /// A registered Resource. Its public face is what every signed-in User may
 /// see; its connection is only in its pool.
 #[derive(Debug)]
@@ -570,50 +636,16 @@ impl Resource {
         }
     }
 
-    /// Takes what a write committed: `granted` for `holder` unless memory
-    /// already has a later revision for it, and the Resource's counter
-    /// `revision`; over forgotten Grants it only raises `seen`, since a
-    /// lost write may have gone further.
-    pub(super) fn install(&self, holder: &Named, granted: Granted, revision: i64) {
-        let mut grants = self.grants.write();
-        match &mut *grants {
-            Grants::Known {
-                grants,
-                revision: known,
-            } => {
-                match grants.get_mut(holder) {
-                    Some(current) if current.revision >= granted.revision => {}
-                    Some(current) => *current = granted,
-                    None => grants.insert(holder.clone(), granted),
-                }
-                *known = (*known).max(revision);
-            }
-            Grants::Unknown { seen, .. } => *seen = (*seen).max(revision),
-            Grants::LetGo => {}
-        }
+    /// Takes what a write committed ([`Grants::install`]). An install that
+    /// a later write of the Resource overtook is [`Install::Overtaken`]:
+    /// the caller forgets the Resource, to be read back.
+    pub(super) fn install(&self, holder: &Named, granted: Granted, revision: i64) -> Install {
+        self.grants.write().install(holder, granted, revision)
     }
 
-    /// Takes what a revoke (or a binding) committed: `holder`'s Grant is
-    /// gone unless memory holds a later one for it, and the Resource's
-    /// counter is `revision`; over forgotten Grants it only raises `seen`.
+    /// Takes what a revoke (or a binding) committed ([`Grants::uninstall`]).
     pub(super) fn uninstall(&self, holder: &Named, revision: i64) {
-        let mut grants = self.grants.write();
-        match &mut *grants {
-            Grants::Known {
-                grants,
-                revision: known,
-            } => {
-                if grants
-                    .get(holder)
-                    .is_some_and(|current| current.revision < revision)
-                {
-                    grants.remove(holder);
-                }
-                *known = (*known).max(revision);
-            }
-            Grants::Unknown { seen, .. } => *seen = (*seen).max(revision),
-            Grants::LetGo => {}
-        }
+        self.grants.write().uninstall(holder, revision);
     }
 
     /// The Resource's counter as memory last saw it, 0 when it knows none.
@@ -857,6 +889,74 @@ log::record_type! {
         asked: &'static str,
         access: Option<AccessLevel>,
         by: Option<&'a str>,
+    }
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::{Granted, Grants, Install};
+    use crate::resource_name::Group;
+    use crate::resources::holders::Holders;
+    use crate::who::Named;
+    use authz::AccessLevel;
+
+    fn granted(revision: i64) -> Granted {
+        Granted {
+            level: AccessLevel::Read,
+            revision,
+            granted_by: None,
+            granted_at: None,
+        }
+    }
+
+    #[test]
+    fn an_install_that_a_later_removal_overtook_puts_nothing_back() {
+        let group = Named::PlatformGroup(Group::new("crew").unwrap());
+        let mut grants = Grants::Known {
+            grants: Holders::default(),
+            revision: 0,
+        };
+        // The removal of the Group commits r2 and reaches memory first: it
+        // finds no Grant of the Group, and raises the counter.
+        grants.uninstall(&group, 2);
+        // The Grant set at r1, before the removal, reaches memory after.
+        assert_eq!(grants.install(&group, granted(1), 1), Install::Overtaken);
+        let Grants::Known {
+            grants: held,
+            revision,
+        } = &grants
+        else {
+            panic!("known");
+        };
+        assert!(held.get(&group).is_none(), "nothing put back");
+        assert_eq!(*revision, 2);
+    }
+
+    #[test]
+    fn an_install_that_a_later_binding_overtook_puts_nothing_back() {
+        let pending = Named::of_stored(crate::who::EntryKind::Email, "p@x.test".to_owned());
+        let mut grants = Grants::Known {
+            grants: Holders::default(),
+            revision: 0,
+        };
+        // A binding of the address commits r2 (it takes the pending Grant
+        // away) and reaches memory before the set of that pending Grant, r1.
+        grants.uninstall(&pending, 2);
+        assert_eq!(grants.install(&pending, granted(1), 1), Install::Overtaken);
+        // In order, the set is taken and the binding takes it away.
+        let mut grants = Grants::Known {
+            grants: Holders::default(),
+            revision: 0,
+        };
+        assert_eq!(grants.install(&pending, granted(1), 1), Install::Taken);
+        grants.uninstall(&pending, 2);
+        let Grants::Known { grants: held, .. } = &grants else {
+            panic!("known");
+        };
+        assert!(held.get(&pending).is_none());
+        // A later Grant of a holder memory has is taken over an earlier one.
+        assert_eq!(grants.install(&pending, granted(3), 3), Install::Taken);
+        assert_eq!(grants.install(&pending, granted(2), 2), Install::Taken);
     }
 }
 

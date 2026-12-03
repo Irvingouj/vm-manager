@@ -573,6 +573,7 @@ impl Ingress {
                         access_error: access_error.map(str::to_owned),
                         who_points: admin_pages::WhoPoints::Nowhere,
                     },
+                    StatusCode::BAD_REQUEST,
                 )
                 .await;
         };
@@ -644,6 +645,8 @@ impl Ingress {
                         access_error: None,
                         who_points: admin_pages::WhoPoints::ToGroups,
                     },
+                    // The API's `422` `unknown-group`.
+                    StatusCode::UNPROCESSABLE_ENTITY,
                 )
                 .await
             }
@@ -672,6 +675,7 @@ impl Ingress {
         resource: &ResourceName,
         name: &str,
         form: &admin_pages::GrantForm,
+        status: StatusCode,
     ) -> Answer {
         let read = match self.api.read_admin_resource(resource).await {
             AdminResourceRead::Found(read) => read,
@@ -683,7 +687,7 @@ impl Ingress {
             }
             AdminResourceRead::Failed(error) => return self.unavailable(viewer, &error),
         };
-        admin_pages::resource_page(viewer, &read, StatusCode::BAD_REQUEST, None, form)
+        admin_pages::resource_page(viewer, &read, status, None, form)
     }
 
     /// `GET /admin/resources/<name>/everyone-write`: the page that asks for
@@ -793,6 +797,8 @@ impl Ingress {
             Ok(holder) => holder,
             Err(page) => return *page,
         };
+        // Resolved above in its own statement: no worse than inside the write, which reads `users`
+        // before it locks the row too; either way a binding in flight answers "nothing changed".
         match self
             .resources
             .write_grant(
@@ -820,13 +826,10 @@ impl Ingress {
             Ok(GrantWritten::NoSuchResource) => admin_pages::no_resource(viewer, name),
             Ok(GrantWritten::Unknown) => admin_pages::resource_finding_out(viewer, name),
             Ok(GrantWritten::Busy) => admin_pages::resource_busy(viewer, name),
-            // A revoke names no Group it checks: an unknown one holds none.
-            Ok(GrantWritten::UnknownGroup(holder)) => pages::see_other(&format!(
-                "{}?changed={}&{}",
-                DashboardPath::AdminResource(name),
-                GrantNotice::Nothing.word(),
-                holder_query(&holder)
-            )),
+            // The API's `422` `unknown-group`, in the Grants' refusal page.
+            Ok(GrantWritten::UnknownGroup(holder)) => {
+                admin_pages::unknown_group(viewer, name, &holder)
+            }
             Ok(GrantWritten::TooMany) => admin_pages::resource_not_taken(
                 viewer,
                 name,
@@ -975,7 +978,16 @@ impl Ingress {
                 );
             }
         };
-        let form = administrator_form(&bytes);
+        let Ok(form) = administrator_form(&bytes) else {
+            // A broken escape, or bytes that are no UTF-8: the form cannot
+            // be read at all, which is not a field's error.
+            return admin_pages::administrators_not_changed(
+                viewer,
+                StatusCode::BAD_REQUEST,
+                "malformed",
+                "The form could not be read: a value in it is not written as a form writes it. Send it again from the page.",
+            );
+        };
         // What was typed, kept for the page that shows it again when the
         // Group of the platform named is not there.
         let form_again = AdministratorForm {
@@ -1029,7 +1041,7 @@ impl Ingress {
                     who_error: Some(admin_pages::UNKNOWN_GROUP_WORDS),
                     ..form_again
                 };
-                self.installation_with(viewer, StatusCode::BAD_REQUEST, None, &again)
+                self.installation_with(viewer, StatusCode::UNPROCESSABLE_ENTITY, None, &again)
                     .await
             }
             Err(refused) => admin_pages::administrators_not_changed(
@@ -1146,15 +1158,29 @@ pub(crate) struct AdministratorForm {
     pub(crate) who_error: Option<&'static str>,
 }
 
+/// A form that cannot be read at all: a broken escape, or bytes that are
+/// no UTF-8.
+struct Unreadable;
+
+/// One field of a form read alone: its value, or `true` when it is given
+/// twice; [`Unreadable`] when the form cannot be read at all.
+fn field_once<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<Option<T>, Unreadable> {
+    match fields_of::<T>(bytes) {
+        Ok(found) => Ok(Some(found)),
+        Err(Unread::Fields(FormError::Twice(_))) => Ok(None),
+        Err(_) => Err(Unreadable),
+    }
+}
+
 /// The fields of a form of the administrators' list.
-fn administrator_form(bytes: &[u8]) -> AdministratorForm {
-    let (kind, kind_twice) = match fields_of::<KindField>(bytes) {
-        Ok(found) => (found.kind, false),
-        Err(_) => (None, true),
+fn administrator_form(bytes: &[u8]) -> Result<AdministratorForm, Unreadable> {
+    let (kind, kind_twice) = match field_once::<KindField>(bytes)? {
+        Some(found) => (found.kind, false),
+        None => (None, true),
     };
-    let (who, who_twice) = match fields_of::<WhoField>(bytes) {
-        Ok(found) => (found.who, false),
-        Err(_) => (None, true),
+    let (who, who_twice) = match field_once::<WhoField>(bytes)? {
+        Some(found) => (found.who, false),
+        None => (None, true),
     };
     let mut form = AdministratorForm {
         kind_error: None,
@@ -1194,7 +1220,7 @@ fn administrator_form(bytes: &[u8]) -> AdministratorForm {
     } else if who_twice {
         form.who_error = Some("The form gives who twice: give it once.");
     }
-    form
+    Ok(form)
 }
 
 impl AdministratorForm {

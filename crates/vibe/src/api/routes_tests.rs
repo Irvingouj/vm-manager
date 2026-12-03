@@ -263,7 +263,7 @@ async fn a_refusal_at_the_gate_carries_the_json_content_type_but_the_plain_401_i
 /// Grants, `disable` and `enable`) need the platform's parts for that, and
 /// are held by black-box tests (`blackbox/tests/api_*.rs`, `resources_*.rs`);
 /// what is answered before the lookup is tested below.
-const PLAIN: [(&str, &str); 14] = [
+const PLAIN: [(&str, &str); 15] = [
     ("/v1/applications", "GET, POST"),
     ("/v1/administrators", "GET, POST"),
     ("/v1/admin/applications", "GET"),
@@ -278,6 +278,7 @@ const PLAIN: [(&str, &str); 14] = [
     ("/v1/outbound-hosts", "GET"),
     ("/v1/outbound-hosts/api.example.com", "PUT, DELETE"),
     ("/v1/admin/resources/a", "GET"),
+    ("/v1/directory-groups", "GET"),
 ];
 
 #[tokio::test]

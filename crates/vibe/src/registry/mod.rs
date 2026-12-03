@@ -48,9 +48,10 @@
 //! list's bound checked, and the whole rolled back if either fails. A
 //! list holds at most [`MAX_CONTRIBUTORS`] or [`MAX_SHARED_WITH`] entries;
 //! a change past that is refused and changes nothing. The API asks the
-//! database whether a User is a Contributor (`is_contributor!`). Who may
-//! open an Application is decided at each request from memory, like
-//! Grants (crate::resources).
+//! database whether a User is a Contributor (`is_contributor!`), with the
+//! Groups of the platform they are in as memory holds them, never a read of
+//! those Groups' members. Who may open an Application is decided at each
+//! request from memory, like Grants (crate::resources).
 //!
 //! Going back ([`Registry::go_back`]) is one `UPDATE`, in a transaction of
 //! its own, that changes the serving Version only where it is still the one
@@ -79,51 +80,40 @@ use crate::own_db::OwnDatabases;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
 
 /// SQL: whether the entry `e` (of `application_entries`) names the person
-/// whose id is `$user` and whose Groups from the directory are `$groups` (a
-/// `text[]`): them, one of their Groups, a Group of the platform they are a
-/// member of (as the platform database has it, in the same statement), or
-/// everyone. Compared exactly, byte for byte.
+/// whose id is `$user`, whose Groups from the directory are `$groups` and
+/// whose Groups of the platform are `$platform` (both `text[]`; `$platform`
+/// as memory holds them, crate::platform_groups, `NULL` while memory does
+/// not know them): them, one of their Groups, or everyone. Compared exactly,
+/// byte for byte. An entry of a Group of the platform is `NULL` (not known)
+/// while `$platform` is: the platform database's members are never read for
+/// a request (blackbox/CONTRACT.md, "What a decision costs").
 macro_rules! names_person {
-    ($user:literal, $groups:literal) => {
+    ($user:literal, $groups:literal, $platform:literal) => {
         concat!(
             "(e.kind = 'everyone' OR (e.kind = 'user' AND e.name = ",
             $user,
             ") OR (e.kind = 'group' AND e.name = ANY (",
             $groups,
-            ")) OR (e.kind = 'platform-group' AND EXISTS (SELECT 1 FROM platform_groups pg
-                JOIN platform_group_members pm ON pm.group_id = pg.id
-               WHERE pg.name = e.name AND pm.kind = 'user' AND pm.name = ",
-            $user,
+            ")) OR (e.kind = 'platform-group' AND e.name = ANY (",
+            $platform,
             ")))"
         )
     };
 }
 
-/// SQL: whether that person can open the Application whose id is `$app`:
-/// an entry of either list names them (an entry of the Contributors never
-/// is `everyone`). One probe of the index `(application_id, kind, name,
-/// list)` for each kind.
-macro_rules! can_open {
-    ($app:literal, $user:literal, $groups:literal) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM application_entries e WHERE e.application_id = ",
-            $app,
-            " AND ",
-            crate::registry::names_person!($user, $groups),
-            ")"
-        )
-    };
-}
-
-/// SQL: whether that person is a Contributor of the Application `$app`.
+/// SQL: whether that person is a Contributor of the Application `$app`:
+/// `true` when an entry of its Contributors names them, `NULL` when none
+/// does and one names a Group of the platform whose members memory does not
+/// know now, else `false`. The Contributors are a bounded list, read whole.
 macro_rules! is_contributor {
-    ($app:literal, $user:literal, $groups:literal) => {
+    ($app:literal, $user:literal, $groups:literal, $platform:literal) => {
         concat!(
-            "EXISTS (SELECT 1 FROM application_entries e WHERE e.application_id = ",
+            "(SELECT CASE WHEN bool_or(n IS TRUE) THEN true WHEN bool_or(n IS NULL) THEN NULL ELSE false END
+                FROM (SELECT ",
+            crate::registry::names_person!($user, $groups, $platform),
+            " AS n FROM application_entries e WHERE e.application_id = ",
             $app,
-            " AND e.list = 'contributors' AND ",
-            crate::registry::names_person!($user, $groups),
-            ")"
+            " AND e.list = 'contributors') named)"
         )
     };
 }
@@ -145,9 +135,9 @@ pub use applications::BoundLists;
 pub use memory::ForRequest;
 pub use types::{
     ApplicationName, ApplicationRecord, Asked, Change, Changed, Created, Declaration, Declared,
-    DeclaredAccess, Disabled, Entry, Found, Held, Kept, List, ListedApplication, Listing,
-    MAX_CONTRIBUTORS, MAX_SHARED_WITH, NameProblem, Named, NewVersion, Resource, Seen, Sent,
-    Serving, ShownApplication, ShownPerson, Standing, Stop, Switch, VersionRecord, WentBack,
+    DeclaredAccess, Disabled, Entry, Found, GroupsUnknown, Held, Kept, List, ListedApplication,
+    Listing, MAX_CONTRIBUTORS, MAX_SHARED_WITH, NameProblem, Named, NewVersion, Resource, Seen,
+    Sent, Serving, ShownApplication, ShownPerson, Standing, Stop, Switch, VersionRecord, WentBack,
     is_dns_label,
 };
 

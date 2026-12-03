@@ -473,3 +473,304 @@ fn entries_named_before_anybody_signs_in_show_the_name_once_a_sign_in_tells_it()
         "the installation's page",
     );
 }
+
+#[test]
+fn the_operation_log_s_page_shows_a_through_directory_group_with_its_name() {
+    // Red now (not run before this round): the entry's `through` is shown
+    // with no `data-vm-group-id`.
+    let (at, graph) = entra_world(&[elsewhere("far")], None, &[]);
+    graph.reply("far", Reply::objects(&[DirGroup::group("g-1", "Finance")]));
+    let admin = at.tool_credential_for(ADA);
+    let _db = register(&at, &admin, "ledger");
+    grant_to_group(&at, &admin, "ledger", "g-1", "read");
+    let far = at.tool_credential_for("far");
+    let pulled = bearer(&at.vm, "/v1/resources/ledger/structure", &far).send();
+    assert_eq!(pulled.status, 200, "{}", pulled.describe());
+    let mut browser = at.browser_as(ADA);
+    oidc_sign_in(&at, &mut browser);
+    let page = oidc_page(
+        &at,
+        &mut browser,
+        blackbox::admin_pages::OPERATION_LOG,
+        200,
+        "the Operation log's page",
+    );
+    assert_group_shown(&page, "g-1", Some("Finance"), "`through` of far's entry");
+}
+
+/// The ids `GET /v1/directory-groups` answers `admin`, in order.
+fn seen(at: &Installation, admin: &str) -> Vec<String> {
+    let answer = bearer(&at.vm, "/v1/directory-groups", admin).send();
+    assert_eq!(answer.status, 200, "{}", answer.describe());
+    answer.json()["groups"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|g| g["group"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `PUT /v1/oidc` with `admin`'s credential, which must be `200`.
+fn put_again(at: &Installation, admin: &str, connection: &blackbox::connection::Connection) {
+    let answer = blackbox::connection::put_oidc(&at.vm, Some(admin), &connection.body());
+    assert_eq!(
+        answer.status,
+        200,
+        "{}",
+        blackbox::connection::shown(&answer, &[connection.secret().expose()])
+    );
+}
+
+/// An Entra installation where `far` signed in and was seen in `g-1`;
+/// Ada's tool credential.
+fn seen_world() -> (Installation, blackbox::directory::Graph, String) {
+    let (at, graph) = entra_world(&[elsewhere("far")], None, &[]);
+    graph.reply("far", Reply::objects(&[DirGroup::group("g-1", "Finance")]));
+    at.tool_credential_for("far");
+    let admin = at.tool_credential_for(ADA);
+    assert_eq!(seen(&at, &admin), ["g-1"], "the harness's own check");
+    (at, graph, admin)
+}
+
+#[test]
+fn a_connection_to_another_entra_endpoint_empties_what_was_seen() {
+    // Red now: what was seen stays.
+    use blackbox::connection::Directory;
+    use blackbox::directory::{Graph, connection_with};
+    let (at, _graph, admin) = seen_world();
+    let other = Graph::start(&at.provider.access_tokens());
+    put_again(
+        &at,
+        &admin,
+        &connection_with(
+            &at.provider,
+            Some(Directory::entra(None, &other.endpoint())),
+        ),
+    );
+    assert_eq!(
+        seen(&at, &admin),
+        Vec::<String>::new(),
+        "another endpoint empties it"
+    );
+    drop(at);
+}
+
+#[test]
+fn a_connection_to_another_issuer_empties_what_was_seen() {
+    // Red now (not reached before this round: it was behind the endpoint's
+    // check). The endpoint stays; Ada's credential ends with the issuer, so
+    // she signs in again at the new provider.
+    use blackbox::connection::Directory;
+    use blackbox::directory::{ada_by_id, connection_with};
+    let (mut at, graph, admin) = seen_world();
+    let old = std::mem::replace(
+        &mut at.provider,
+        blackbox::oidc::Provider::start(&[ada_by_id()]),
+    );
+    put_again(
+        &at,
+        &admin,
+        &connection_with(
+            &at.provider,
+            Some(Directory::entra(None, &graph.endpoint())),
+        ),
+    );
+    let admin = at.tool_credential_for(ADA);
+    assert_eq!(
+        seen(&at, &admin),
+        Vec::<String>::new(),
+        "another issuer empties it"
+    );
+    drop(at);
+    drop(old);
+}
+
+#[test]
+fn a_new_client_secret_alone_empties_nothing() {
+    // Passes now; pins that only a change of the directory empties it.
+    use blackbox::connection::Directory;
+    use blackbox::directory::connection_with;
+    let (at, graph, admin) = seen_world();
+    at.provider.also_take_secret("a-new-client-secret");
+    put_again(
+        &at,
+        &admin,
+        &connection_with(
+            &at.provider,
+            Some(Directory::entra(None, &graph.endpoint())),
+        )
+        .client_secret("a-new-client-secret"),
+    );
+    assert_eq!(seen(&at, &admin), ["g-1"], "a new client secret alone");
+}
+
+/// A Google installation where `ann` signed in and was seen in `01abc`;
+/// the stand-in, the key and Ada's tool credential.
+fn google_seen_world() -> (
+    Installation,
+    blackbox::directory::Google,
+    blackbox::directory::GoogleKey,
+    String,
+) {
+    let (at, google, key) = google_world(
+        &[Person::new("ann")
+            .email("ann@example.test")
+            .groups_claim(None)],
+        None,
+        &[],
+    );
+    google.reply(
+        "ann@example.test",
+        Reply::objects(&[DirGroup::google("01abc", "Finance", "finance@example.test")]),
+    );
+    at.tool_credential_for("ann");
+    let admin = at.tool_credential_for(ADA);
+    assert_eq!(seen(&at, &admin), ["01abc"], "the harness's own check");
+    (at, google, key, admin)
+}
+
+/// The Google `directory` with this key file's JSON and `subject`.
+fn google_with(
+    file: Value,
+    google: &blackbox::directory::Google,
+    subject: Option<&str>,
+) -> blackbox::connection::Directory {
+    blackbox::connection::Directory::google(file, None, subject, &google.endpoint())
+}
+
+#[test]
+fn a_google_connection_with_the_same_key_empties_nothing_and_another_subject_empties_it() {
+    // Red now: another subject leaves what was seen (the same key again
+    // passes now).
+    use blackbox::directory::connection_with;
+    let (at, google, key, admin) = google_seen_world();
+    let file = key.file_json(&google.token_uri());
+    put_again(
+        &at,
+        &admin,
+        &connection_with(&at.provider, Some(google_with(file.clone(), &google, None))),
+    );
+    assert_eq!(seen(&at, &admin), ["01abc"], "the same key put again");
+    put_again(
+        &at,
+        &admin,
+        &connection_with(
+            &at.provider,
+            Some(google_with(file, &google, Some("other-admin@example.test"))),
+        ),
+    );
+    assert_eq!(
+        seen(&at, &admin),
+        Vec::<String>::new(),
+        "another subject empties it"
+    );
+}
+
+#[test]
+fn a_google_connection_with_another_client_email_empties_what_was_seen() {
+    // Red now (not reached before this round: it was behind the subject's
+    // check).
+    use blackbox::directory::connection_with;
+    let (at, google, key, admin) = google_seen_world();
+    let mut file = key.file_json(&google.token_uri());
+    file["client_email"] = json!("another-account@vm-tests.iam.gserviceaccount.com");
+    put_again(
+        &at,
+        &admin,
+        &connection_with(&at.provider, Some(google_with(file, &google, None))),
+    );
+    assert_eq!(
+        seen(&at, &admin),
+        Vec::<String>::new(),
+        "another client_email empties it"
+    );
+}
+
+#[test]
+fn a_name_or_an_address_that_is_empty_or_over_1024_bytes_is_as_if_none_was_given() {
+    // Passes now; pins the bound of 1,024 bytes on a name and an address.
+    let (at, graph) = entra_world(&[elsewhere("far")], None, &[]);
+    let exact = "n".repeat(1024);
+    let over = "o".repeat(1025);
+    graph.reply(
+        "far",
+        Reply::objects(&[
+            DirGroup::group("g-empty", ""),
+            DirGroup::group("g-over", &over),
+            DirGroup::group("g-exact", &exact),
+        ]),
+    );
+    at.tool_credential_for("far");
+    let admin = at.tool_credential_for(ADA);
+    let body = bearer(&at.vm, "/v1/directory-groups", &admin).send().json();
+    let groups = &body["groups"];
+    assert_eq!(
+        entry_of(groups, "g-empty")["display_name"],
+        Value::Null,
+        "empty"
+    );
+    assert_eq!(
+        entry_of(groups, "g-over")["display_name"],
+        Value::Null,
+        "1,025 bytes"
+    );
+    assert_eq!(
+        entry_of(groups, "g-exact")["display_name"],
+        json!(exact),
+        "1,024 bytes kept"
+    );
+    drop(at);
+
+    let (at, google, _key) = google_world(
+        &[Person::new("ann")
+            .email("ann@example.test")
+            .groups_claim(None)],
+        None,
+        &[],
+    );
+    let exact_email = format!("{}@example.test", "e".repeat(1024 - "@example.test".len()));
+    let over_email = format!("{}@example.test", "f".repeat(1025 - "@example.test".len()));
+    google.reply(
+        "ann@example.test",
+        Reply::objects(&[
+            DirGroup::google("01-empty", "", ""),
+            DirGroup::google("01-over", &over, &over_email),
+            DirGroup::google("01-exact", &exact, &exact_email),
+        ]),
+    );
+    at.tool_credential_for("ann");
+    let admin = at.tool_credential_for(ADA);
+    let body = bearer(&at.vm, "/v1/directory-groups", &admin).send().json();
+    let groups = &body["groups"];
+    for id in ["01-empty", "01-over"] {
+        let entry = entry_of(groups, id);
+        assert_eq!(entry["display_name"], Value::Null, "{id}: {entry}");
+        assert_eq!(entry["email"], Value::Null, "{id}: {entry}");
+    }
+    let entry = entry_of(groups, "01-exact");
+    assert_eq!(entry["display_name"], json!(exact), "1,024 bytes kept");
+    assert_eq!(entry["email"], json!(exact_email), "1,024 bytes kept");
+}
+
+#[test]
+fn a_body_of_64_kib_and_one_byte_on_directory_groups_is_not_413() {
+    // Red now (not run before this round): `413`, as on the paths whose
+    // bodies are bounded to 64 KiB.
+    let (at, admin) = {
+        let (at, _graph, admin) = seen_world();
+        (at, admin)
+    };
+    let answer = bearer(&at.vm, "/v1/directory-groups", &admin)
+        .body(vec![b'x'; 64 * 1024 + 1])
+        .send();
+    assert_ne!(answer.status, 413, "{}", answer.describe());
+    assert_eq!(
+        answer.status,
+        200,
+        "the list answered: {}",
+        answer.describe()
+    );
+    assert_eq!(answer.json()["groups"][0]["group"], "g-1");
+}

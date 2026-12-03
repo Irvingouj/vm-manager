@@ -6,8 +6,8 @@
 //! 1 second ("Bounds of what is written: Writes of a Grant"), under the
 //! rig's memory cap (`blackbox/src/memory_cap.rs`, 4 GiB).
 //!
-//! Red now: the program has no `/v1/groups` (the test fails at the first
-//! Group it makes).
+//! The Application is warmed first (one operation before the timed rounds),
+//! so that what is timed is the decision, not the start of its process.
 
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,9 @@ fn a_member_of_a_thousand_groups_is_answered_an_operation_and_me_within_a_second
     // The Grant is the last Group's, so that nothing is found early.
     grant_ok(&s.vm, RESOURCE, &nth("g", MAX_GROUPS - 1), "read");
     let bob = bob();
+    // Warm: the first request of the Application starts its process, which
+    // is not the cost the contract bounds.
+    s.one(&bob, "viewer", &op("query", &who()));
     for round in 0..3 {
         let asked = Instant::now();
         let groups = platform_groups_of(&s.vm, &bob);

@@ -11,7 +11,7 @@ use super::{PlatformDatabase, testing};
 
 /// The shape of `tool_credentials::user_of`'s statement, against a table of
 /// this test's own.
-const USER_OF: &str = "SELECT user_id, groups,
+const USER_OF: &str = "SELECT user_id, groups, groups_read,
         from_sign_in
         AND renewed_at + $2::interval <= now() AS due
  FROM measured
@@ -20,6 +20,7 @@ const USER_OF: &str = "SELECT user_id, groups,
 
 const TABLE: &str = "CREATE TABLE measured (
     digest bytea PRIMARY KEY, user_id text NOT NULL, groups text[] NOT NULL,
+    groups_read text NOT NULL,
     from_sign_in boolean NOT NULL, renewed_at timestamptz NOT NULL,
     expires_at timestamptz NOT NULL)";
 

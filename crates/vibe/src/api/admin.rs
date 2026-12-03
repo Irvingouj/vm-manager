@@ -332,16 +332,26 @@ impl Api {
             .collect();
         let deadline = resources::read_back_deadline();
         let mut remaining = all.into_iter().peekable();
-        // First the page's Resources and their Grants, from memory (each
-        // read back first when it is not known)...
-        let mut pages = Vec::new();
-        while pages.len() < limit {
-            let Some(resource) = remaining.next() else {
+        // One Resource at a time, decided as it goes: read back when memory
+        // does not know its Grants, its people looked up (one query, none
+        // when no Grant is a person's), its view measured; the next is not
+        // read once the answer's bound is reached, so a Resource past it
+        // costs nothing and cannot fail the page.
+        let mut views: Vec<AdminResourceView> = Vec::new();
+        // The envelope's own bytes, and one comma between Resources.
+        let budget = MAX_ADMIN_LIST_BYTES.saturating_sub(256);
+        let mut used = 0usize;
+        let mut stopped_early = false;
+        while views.len() < limit {
+            let Some(resource) = remaining.peek() else {
                 break;
             };
-            match self.resources.read_back(&resource, deadline).await {
+            match self.resources.read_back(resource, deadline).await {
                 resources::ReadBack::Known => {}
-                resources::ReadBack::Removed => continue,
+                resources::ReadBack::Removed => {
+                    remaining.next();
+                    continue;
+                }
                 resources::ReadBack::Unknown => {
                     return Err(AdminResourceRead::Unknown(resource.name.clone()));
                 }
@@ -349,29 +359,13 @@ impl Api {
             let Some(page) = resource.grants_page(MAX_GRANTS_SHOWN) else {
                 return Err(AdminResourceRead::Unknown(resource.name.clone()));
             };
-            pages.push((resource, page));
-        }
-        // ...then the people among the holders of all of them, in one query
-        // for the page (none when no Grant is a person's)...
-        let holders: Vec<&crate::who::Named> = pages
-            .iter()
-            .flat_map(|(_, page)| page.entries.iter().map(|entry| &entry.holder))
-            .collect();
-        let people = self
-            .resources
-            .people(holders.into_iter())
-            .await
-            .map_err(AdminResourceRead::Failed)?;
-        // ...then the views, as many as the bound on the answer's bytes
-        // takes.
-        let mut views: Vec<AdminResourceView> = Vec::new();
-        // The envelope's own bytes, and one comma between Resources.
-        let budget = MAX_ADMIN_LIST_BYTES.saturating_sub(256);
-        let mut used = 0usize;
-        let mut stopped_early = false;
-        for (resource, page) in &pages {
+            let people = self
+                .resources
+                .people(page.entries.iter().map(|entry| &entry.holder))
+                .await
+                .map_err(AdminResourceRead::Failed)?;
             let view = self.admin_resource_view_with(resource, &page.entries, &people, page.more);
-            // Measured once here, and dropped from the end by that size.
+            // Measured once here.
             let size = serde_json::to_vec(&view).map_or(0, |body| body.len()) + 1;
             if !views.is_empty() && used.saturating_add(size) > budget {
                 stopped_early = true;
@@ -379,6 +373,7 @@ impl Api {
             }
             used = used.saturating_add(size);
             views.push(view);
+            remaining.next();
         }
         let next = if stopped_early || remaining.peek().is_some() {
             views.last().map(|view| view.name.clone())
@@ -470,31 +465,25 @@ impl Api {
         }))
     }
 
-    /// A Resource as a Platform administrator sees it; `None` while its
-    /// Grants are not known.
-    /// The people among its holders are read in one query, none when no
-    /// Grant is a person's.
-    pub(super) async fn admin_resource_view(
+    /// A Resource as a Platform administrator sees it after a change of it
+    /// committed, `None` while its Grants are not known: its Grants are
+    /// taken from memory under the write turn `turn`, the turn is given
+    /// back, and only then are the people among them read, a failure of
+    /// that read answering them without names rather than a `503` for a
+    /// change that took effect.
+    pub(super) async fn admin_resource_view_after_commit(
         &self,
         resource: &resources::Resource,
-    ) -> Result<Option<AdminResourceView>, DbError> {
-        let Some(GrantsPage {
-            entries: grants,
-            more: grants_more,
-        }) = resource.grants_page(MAX_GRANTS_SHOWN)
-        else {
-            return Ok(None);
-        };
+        turn: tokio::sync::MutexGuard<'_, ()>,
+    ) -> Option<AdminResourceView> {
+        let page = resource.grants_page(MAX_GRANTS_SHOWN);
+        drop(turn);
+        let page = page?;
         let people = self
             .resources
-            .people(grants.iter().map(|entry| &entry.holder))
-            .await?;
-        Ok(Some(self.admin_resource_view_with(
-            resource,
-            &grants,
-            &people,
-            grants_more,
-        )))
+            .people_after_commit(page.entries.iter().map(|entry| &entry.holder))
+            .await;
+        Some(self.admin_resource_view_with(resource, &page.entries, &people, page.more))
     }
 
     /// A Resource as a Platform administrator sees it, from Grants already

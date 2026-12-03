@@ -88,7 +88,7 @@ At your identity provider, register an OpenID Connect client for the platform, w
 - the ID token holds the person's Groups in the claim `groups`;
 - the ID token is signed with `RS256` or `ES256`.
 
-Note the issuer, the client id and the client secret. Choose the Group whose members are Platform administrators.
+Note the issuer, the client id and the client secret. Choose who the first Platform administrators are: people by their email address or user id, or a Group. (The release `v0.1.5` this page downloads takes only a Group here, its members the Platform administrators.)
 
 Then, on the server, print the setup credential. It is shown once, and it is good for 24 hours:
 
@@ -155,18 +155,9 @@ vibe admin connect-oidc --domain vibe.example.com \
     --administrator-email you@example.com
 ```
 
-`--administrator-email` names you as the first Platform administrator (`--administrator-user <id>` and `--administrator-group <Group>` name a person by id or a Group of the identity provider, `--administrator-platform-group <Group>` a Group of the platform; each may be given several times). `vibe admin administrators` shows and changes the list later.
+`--administrator-email` names you as the first Platform administrator (`--administrator-user <id>` and `--administrator-group <Group>` name a person by id or a Group of the identity provider, `--administrator-platform-group <Group>` a Group of the platform; each may be given several times). Those named are the administrators' list: an address nobody has signed in with yet is kept until its person signs in with it (when the identity provider vouches for it). `vibe admin administrators` shows and changes the list later. The command shown is the next release's: the release `v0.1.5` this page downloads names the administrators with `--administrators-group <group>` in place of these options.
 
 Now `curl https://api.vibe.example.com/v1/installation` says `"sign_in":"oidc"`.
-
-### When the ID token does not carry a person's Groups
-
-Microsoft Entra ID leaves the Groups out of the token of a person in more than 200 of them, and Google never puts them in. The platform can then ask the company's directory for them, at each sign-in and renewal. Add one of these to the `connect-oidc` command above:
-
-- **Microsoft Entra ID**: `--directory entra`. The platform asks Microsoft Graph with the person's own access token (`/me/transitiveMemberOf`), so it holds no key of its own; the tool adds the scope `User.Read` to the connection. Without `--directory-ask always`, only the people whose token says their Groups are elsewhere are asked. A Group is named by its object id; its name shows when Graph gives it, which may need a permission your Entra administrator consents to (which one was not checked).
-- **Google Workspace**: `--directory google --google-key-file key.json`, with the JSON key of a service account that may read Groups through the Admin SDK's Directory API (scope `https://www.googleapis.com/auth/admin.directory.group.readonly`). With domain-wide delegation, `--google-subject admin@example.com` names the administrator the key acts as. The tool reads the file and sends it once; the platform keeps it sealed and never shows it. A Group is named by its id; memberships through nested Groups are not counted, and Google says a change can take up to 24 hours to show.
-
-These steps follow the vendors' documentation; they were not run against a real tenant. Once people have signed in, `vibe admin directory-groups --query <name>` (or the Dashboard's Groups page) finds a Group's id by its name, to name it in a Grant. The installation's page on the Dashboard counts how each person's Groups were read, and says what the directory answered when it refused.
 
 ## 5. Sign in
 
@@ -221,15 +212,13 @@ The Application now answers at `https://hello.vibe.example.com/`. Open it in you
 
 ## 9. Share it
 
-Let others open it. Share it with a person by their email address (someone who has not signed in to the installation yet can open it from their first sign-in with that address), with a Group, or with everyone who can sign in:
+Let others open it. Share it with a person by their email address (they must have signed in to the installation once), with a Group, or with everyone who can sign in:
 
 ```sh
 vibe share hello --email colleague@example.com
 vibe share hello --group engineering
 vibe share hello --everyone
 ```
-
-`--group` names a Group of the company's directory. When the directory has no Group that fits, a Platform administrator makes a Group of the platform and keeps its members by hand (`vibe admin group create on-call`, `vibe admin group members add on-call --email colleague@example.com`, or the Dashboard's Groups page), and it is named with `--platform-group on-call` wherever a Group is.
 
 ## What next
 

@@ -203,10 +203,12 @@ fn write_to_everyone_with_the_name_is_made_and_on_record_and_asked_again_every_t
     // `read` and `structure` to everyone need none, and are ordinary.
     let lower = set_ok(&s.admin(), RESOURCE, &Holder::Everyone, "read");
     assert_eq!(lower["was"], "write", "{lower}");
-    let record = records_waited(&s.vm, "grant-set", 2)
-        .into_iter()
+    let records = records_waited(&s.vm, "grant-set", 2);
+    assert_eq!(records.len(), 2, "two `grant-set` records: {records:?}");
+    let record = records
+        .iter()
         .find(|r| r["access"] == "read")
-        .unwrap_or(Value::Null);
+        .unwrap_or_else(|| panic!("a `grant-set` of `read` to everyone: {records:?}"));
     assert!(
         record.get("confirmed").is_none_or(|c| c != &json!(true)),
         "a `read` to everyone is no confirmed one: {record}"
@@ -420,9 +422,11 @@ fn on_a_storage_resource_write_to_everyone_needs_the_confirmation_and_structure_
         blackbox::storage::VIEWER,
         &head(MARKETING, "nothing.txt"),
     );
-    let refusal = &answer["refused"]["refusal"];
-    assert!(
-        refusal.is_null() || refusal["reason"] != "no-grant",
+    // `storage.head` of a key no file has answers `{ ok: null }`
+    // (CONTRACT.md, the operations' table): an answer, not a refusal.
+    assert_eq!(
+        answer,
+        json!({ "ok": null }),
         "a User in no Group reads through everyone's Grant: {answer}"
     );
 }

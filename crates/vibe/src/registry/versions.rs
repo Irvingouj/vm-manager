@@ -6,7 +6,7 @@ use tokio_postgres::types::Json;
 
 use crate::own_db::{NotToTheEnd, Problem, continues};
 use crate::platform_db::{DbError, FromRow, column};
-use crate::registry::ApplicationName;
+use crate::registry::{ApplicationName, Standing};
 use crate::user::User;
 
 use super::Registry;
@@ -23,7 +23,9 @@ use crate::version_number::{GoBack, VersionNumber};
 /// (`serving_version`, for the words of a refusal).
 struct SendFound {
     id: i64,
-    contributor: bool,
+    /// [`Standing::GroupsUnknown`] while it names a Group of the platform
+    /// memory does not know.
+    contributor: Standing,
     previous: Vec<Recorded>,
     serving: Option<u64>,
 }
@@ -34,7 +36,7 @@ impl FromRow for SendFound {
     fn from_row(row: &Row) -> Result<Self, DbError> {
         Ok(Self {
             id: column(row, "id")?,
-            contributor: column(row, "is_contributor")?,
+            contributor: Standing::from_row(row)?,
             previous: recorded_of(column(row, "migrations")?),
             serving: column::<Option<i32>>(row, "serving_version")?
                 .map(number_of)
@@ -127,6 +129,7 @@ impl Registry {
         version: NewVersion,
         sender: &User,
     ) -> Result<Sent, DbError> {
+        let platform = self.membership().groups_of(sender.id.as_str());
         let found = self
             .database
             .pool()
@@ -135,14 +138,19 @@ impl Registry {
                     .query_opt(
                         concat!(
                             "SELECT a.id, ",
-                            is_contributor!("a.id", "$2", "$3"),
+                            is_contributor!("a.id", "$2", "$3", "$4"),
                             " AS is_contributor, (SELECT v.migrations FROM versions v
                                 WHERE v.application_id = a.id
                                 ORDER BY v.number DESC LIMIT 1) AS migrations,
                                a.serving_version
                              FROM applications a WHERE a.name = $1"
                         ),
-                        &[&name.as_str(), &sender.id.as_str(), &sender.groups],
+                        &[
+                            &name.as_str(),
+                            &sender.id.as_str(),
+                            &sender.groups,
+                            &platform,
+                        ],
                     )
                     .await
                     .map_err(DbError::from)
@@ -157,8 +165,10 @@ impl Registry {
             previous,
             serving,
         } = SendFound::from_row(&found)?;
-        if !contributor {
-            return Ok(Sent::NotAContributor);
+        match contributor {
+            Standing::Contributor => {}
+            Standing::NotAContributor => return Ok(Sent::NotAContributor),
+            Standing::GroupsUnknown => return Ok(Sent::GroupsUnknown),
         }
         if !continues(&previous, &version.migrations) {
             return Ok(Sent::Diverged);

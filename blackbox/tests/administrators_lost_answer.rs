@@ -261,3 +261,116 @@ fn a_member_of_the_stand_in_s_group_is_answered_throughout() {
     let answer = vm.api_as(&administrator()).get(PATH);
     assert_eq!(answer.status, 200, "{}", answer.describe());
 }
+
+/// Fails unless `GET /v1/administrators` with `credential` is answered at
+/// once with `503` `unavailable` and `retry-after`: never `403`
+/// `not-an-administrator` on what the program held.
+fn assert_undecided_with(at: &blackbox::sessions::Installation, credential: &str, what: &str) {
+    let answer = quickly(
+        &at.vm,
+        &blackbox::tool::bearer(&at.vm, PATH, credential),
+        what,
+    );
+    assert_unavailable_retry(&answer, what);
+}
+
+#[test]
+fn a_connection_whose_answer_is_lost_answers_nobody_it_names_not_an_administrator() {
+    // Red now (not run before this round). Worst case while red: `PUT
+    // /v1/oidc` is answered after the program's limit (about 20 s), or
+    // Grace is answered `403` meanwhile, which fails at once.
+    use blackbox::connection::Connection;
+    use blackbox::scenario::ADMINISTRATORS;
+    use blackbox::sessions::{ADA, GRACE, Installation, ada_administrator, grace, oidc_options};
+    let postgres = HeldPostgres::start();
+    let options = oidc_options()
+        .platform(&postgres.platform("vm_platform_lost_connection"))
+        .args_extra(&["--session-renewal", "86400"]);
+    let at = Installation::from(
+        blackbox::oidc::Provider::start(&[ada_administrator(), grace()]),
+        &options,
+    );
+    let ada = at.tool_credential_for(ADA);
+    let grace = at.tool_credential_for(GRACE);
+    let before = blackbox::tool::bearer(&at.vm, PATH, &grace).send();
+    assert_eq!(before.status, 403, "before: {}", before.describe());
+    let named = Connection::to(&at.provider)
+        .administrators(&[Entry::group(ADMINISTRATORS), Entry::user(GRACE)]);
+    lose_held(
+        &postgres,
+        at.vm
+            .api_request("/v1/oidc")
+            .method("PUT")
+            .bearer(&ada)
+            .json(&named.body())
+            .timeout(LOST_WRITE_TIMEOUT),
+        "a connection naming Grace while commits are held",
+    );
+    assert_undecided_with(&at, &grace, "Grace meanwhile");
+    postgres.let_through();
+    postgres.wait_until_none_waiting("once commits go through");
+    let after = wait::poll_until(
+        SETTLE,
+        Duration::from_millis(200),
+        || blackbox::tool::bearer(&at.vm, PATH, &grace).send(),
+        |r| r.status != 503,
+    );
+    assert_eq!(after.status, 200, "once settled: {}", after.describe());
+}
+
+#[test]
+fn a_renewal_that_binds_a_pending_address_whose_answer_is_lost_answers_nobody_not_an_administrator()
+{
+    // Red now (not run before this round). Slow by nature (about 90 s):
+    // the first session renews after 60 s and its write is given up after
+    // the program's limit (20 s), while the second, begun 30 s after the
+    // first, is not due. Worst case while red: as long, then Grace's other
+    // session is answered `403` meanwhile, which fails at once.
+    use blackbox::sessions::{
+        ADA, GRACE, Installation, ada_administrator, grace, oidc_options, post_as_tool, wait_past,
+    };
+    use std::time::Instant;
+    const RENEWAL: Duration = Duration::from_secs(60);
+    let postgres = HeldPostgres::start();
+    let options = oidc_options()
+        .platform(&postgres.platform("vm_platform_lost_binding"))
+        .args_extra(&["--session-renewal", "60"]);
+    let at = Installation::from(
+        blackbox::oidc::Provider::start(&[ada_administrator(), grace()]),
+        &options,
+    );
+    let ada = at.tool_credential_for(ADA);
+    let added = post_as_tool(
+        &at,
+        &ada,
+        PATH,
+        &change_body(&[Entry::email("grace.new@example.test")], &[]),
+    );
+    assert_eq!(added.status, 200, "{}", added.describe());
+    // Two sessions of Grace's, the second begun 30 s after the first, so
+    // that the first renews (and binds) and its answer is lost while the
+    // second is not due.
+    let first = at.tool_credential_for(GRACE);
+    let first_at = Instant::now();
+    wait_past(first_at, Duration::from_secs(30));
+    let second = at.tool_credential_for(GRACE);
+    let second_at = Instant::now();
+    at.provider.set_email(GRACE, Some("grace.new@example.test"));
+    wait_past(first_at, RENEWAL);
+    assert!(
+        second_at.elapsed() < RENEWAL - Duration::from_secs(25),
+        "the harness's own timing: the second session is not due yet"
+    );
+    lose_held(
+        &postgres,
+        blackbox::tool::bearer(&at.vm, "/v1/me", &first).timeout(LOST_WRITE_TIMEOUT),
+        "the renewal that brings Grace's new address while commits are held",
+    );
+    assert!(
+        second_at.elapsed() < RENEWAL,
+        "the harness's own timing: the second session is still not due"
+    );
+    assert_undecided_with(&at, &second, "Grace's other session meanwhile");
+    postgres.let_through();
+    postgres.wait_until_none_waiting("once commits go through");
+}

@@ -95,16 +95,18 @@ pub fn platform_group_named(
 
 /// The six sections of `nav[data-vm-admin-sections]`: (`data-vm-section`,
 /// the path it links to). "Groups" is a section from "Groups of the
-/// platform" on; the contract names its words, and `groups` as its
-/// `data-vm-section` is the harness's reading of the pattern of the five
-/// before it.
+/// platform" on, after "Resources" (CONTRACT.md); the contract names its
+/// words, and `groups` as its `data-vm-section` is the harness's reading of
+/// the pattern of the five before it. Where Groups stands beside
+/// "Outbound" is not said: [`assert_sections`] compares the links as a
+/// set, and `outbound_dashboard.rs` holds the order the contract says.
 pub const SECTIONS: [(&str, &str); 6] = [
     ("applications", APPLICATIONS),
     ("operation-log", OPERATION_LOG),
     ("resources", RESOURCES),
+    ("groups", GROUPS),
     ("outbound", OUTBOUND),
     ("installation", INSTALLATION),
-    ("groups", GROUPS),
 ];
 
 /// The words of the administrator's link, as a screen reader says it.
@@ -242,7 +244,8 @@ pub fn assert_no_admin_trace(page: &Page, context: &str) {
 }
 
 /// Fails unless the page has, under its header, one
-/// `nav[data-vm-admin-sections]` with the five links of [`SECTIONS`], each
+/// `nav[data-vm-admin-sections]` with the six links of [`SECTIONS`] (in
+/// any order: the order is `outbound_dashboard.rs`'s), each
 /// to its path, the one of `current` with `aria-current="page"` and no
 /// other with `aria-current`.
 pub fn assert_sections(page: &Page, current: &str, context: &str) {

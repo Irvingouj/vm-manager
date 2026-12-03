@@ -181,12 +181,13 @@ fn now() -> i64 {
 
 /// The claims the platform must sign, at this token endpoint.
 fn claims(token_uri: &str, subject: Option<&str>) -> Value {
+    let at = now();
     let mut claims = json!({
         "iss": blackbox::directory::CLIENT_EMAIL,
         "scope": GOOGLE_SCOPE,
         "aud": token_uri,
-        "iat": now(),
-        "exp": now() + 60,
+        "iat": at,
+        "exp": at + 60,
     });
     if let Some(subject) = subject {
         claims["sub"] = json!(subject);

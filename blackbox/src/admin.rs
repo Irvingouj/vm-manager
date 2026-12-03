@@ -323,6 +323,42 @@ pub fn platform_sql(vm: &Vm) -> Sql {
     })
 }
 
+/// Puts `new` in every text cell of the platform database's own tables
+/// (schema `public`) that holds exactly `current`, as the harness's
+/// superuser: a stored name made to break today's rule, which no write of
+/// the program can make. Answers how many cells it changed. The program
+/// holds some of what it stores in memory: start it again on the same
+/// platform database afterwards.
+pub fn rewrite_stored_text(vm: &Vm, current: &str, new: &str) -> usize {
+    let platform = platform_sql(vm);
+    let cells: Vec<(String, String)> = platform
+        .batch(
+            "SELECT table_name, column_name FROM information_schema.columns
+             WHERE table_schema = 'public' AND data_type IN ('text', 'character varying')",
+        )
+        .into_iter()
+        .filter_map(|row| {
+            let mut row = row.into_iter();
+            Some((row.next()??, row.next()??))
+        })
+        .collect();
+    let was = crate::body::hex(current.as_bytes());
+    let now = crate::body::hex(new.as_bytes());
+    let mut changed = 0;
+    for (table, column) in cells {
+        let rows = platform
+            .value(&format!(
+                "WITH c AS (UPDATE \"{table}\" SET \"{column}\" = convert_from(decode('{now}', 'hex'), 'UTF8')
+                 WHERE \"{column}\" = convert_from(decode('{was}', 'hex'), 'UTF8') RETURNING 1)
+                 SELECT count(*)::text FROM c"
+            ))
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0);
+        changed += rows;
+    }
+    changed
+}
+
 /// Writes `text` into `column` (`description`, `owner` or `contact`) of the
 /// Resource `name`'s row at the platform database, as the harness's
 /// superuser, as a Resource registered before the bounds on a Resource's

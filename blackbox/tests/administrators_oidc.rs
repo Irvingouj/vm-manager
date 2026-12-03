@@ -548,3 +548,120 @@ fn removing_by_an_address_that_was_not_checked_takes_away_the_pending_entry_only
     );
     assert_eq!(me_as_tool(&at, &theirs)["platform_administrator"], true);
 }
+
+/// What a pending address becomes when the platform database is edited by
+/// hand so that it is no email address (no write of the program can make
+/// it): [`blackbox::admin::rewrite_stored_text`].
+const ODD_ADDRESS: &str = "Oddity-No-At";
+/// The person whose token's `email` is [`ODD_ADDRESS`] in other letters.
+const ODD: &str = "00u-oddity";
+
+/// An installation whose administrators' list holds [`ODD_ADDRESS`],
+/// written by hand over a pending address, and the pending address
+/// `kept@example.test`, which keeps its rule; the program started again on
+/// it. Ada (by the administrators' Group) and [`ODD`] at the provider;
+/// Ada's tool credential.
+fn with_odd_address() -> (Installation, String) {
+    let odd = Person::new(ODD)
+        .named("Odd Person")
+        .email(&ODD_ADDRESS.to_lowercase());
+    let at = Installation::start_with(&[], &[ada_administrator(), odd], &[]);
+    let admin = at.tool_credential_for(ADA);
+    changed_with(
+        &at,
+        &admin,
+        &change_body(
+            &[
+                Entry::email("oddity@example.test"),
+                Entry::email("kept@example.test"),
+            ],
+            &[],
+        ),
+    );
+    let rewritten =
+        blackbox::admin::rewrite_stored_text(&at.vm, "oddity@example.test", ODD_ADDRESS);
+    assert!(
+        rewritten >= 1,
+        "the harness's own check: the pending address is stored as written"
+    );
+    let at = at.restarted();
+    let admin = at.tool_credential_for(ADA);
+    assert!(
+        keys(&list_with(&at, &admin)).contains(&format!("email:{ODD_ADDRESS}")),
+        "kept and listed as written"
+    );
+    (at, admin)
+}
+
+#[test]
+fn a_stored_address_that_is_no_email_address_is_shown_with_a_note_that_it_has_no_effect() {
+    // Red now: the page shows the entry as an address whose person has not
+    // signed in yet (`data-vm-pending`, no `data-vm-no-effect`).
+    let (at, _admin) = with_odd_address();
+    let mut browser = at.browser_as(ADA);
+    oidc_sign_in(&at, &mut browser);
+    let page = oidc_page(
+        &at,
+        &mut browser,
+        INSTALLATION,
+        200,
+        "the installation's page",
+    );
+    let root = page.root();
+    let entry_of = |id: &str| {
+        let found: Vec<_> = root
+            .with_attr("data-vm-administrator")
+            .into_iter()
+            .filter(|e| e.attr("data-vm-id") == Some(id))
+            .collect();
+        assert_eq!(
+            found.len(),
+            1,
+            "one entry `data-vm-id={id:?}`\n{}",
+            page.describe()
+        );
+        found.into_iter().next().unwrap()
+    };
+    let odd = entry_of(ODD_ADDRESS);
+    let notes = odd.with_attr("data-vm-no-effect");
+    assert!(
+        notes.iter().any(|n| !n.text().trim().is_empty()),
+        "a `data-vm-no-effect` with words inside the entry's own element: {:?}",
+        odd.text()
+    );
+    assert!(
+        !odd.has("data-vm-pending") && odd.with_attr("data-vm-pending").is_empty(),
+        "an odd address has no `data-vm-pending`: {:?}",
+        odd.text()
+    );
+    let kept = entry_of("kept@example.test");
+    assert!(
+        !kept.has("data-vm-no-effect") && kept.with_attr("data-vm-no-effect").is_empty(),
+        "an entry that keeps its rule has no `data-vm-no-effect`: {:?}",
+        kept.text()
+    );
+}
+
+#[test]
+fn a_sign_in_whose_email_equals_a_stored_address_that_is_none_binds_nothing() {
+    // Red now if the address binds (not reached before this round: it was
+    // behind the page's check).
+    let (at, admin) = with_odd_address();
+    let theirs = at.tool_credential_for(ODD);
+    assert_eq!(
+        me_as_tool(&at, &theirs)["platform_administrator"],
+        false,
+        "no Platform administrator by an address that is none"
+    );
+    let list = list_with(&at, &admin);
+    assert!(
+        keys(&list).contains(&format!("email:{ODD_ADDRESS}"))
+            && !keys(&list).contains(&format!("user:{ODD}")),
+        "the entry stays: {list}"
+    );
+    assert!(
+        at.logged("pending-email-bound").is_empty(),
+        "no record for it: {:?}",
+        at.logged("pending-email-bound")
+    );
+}

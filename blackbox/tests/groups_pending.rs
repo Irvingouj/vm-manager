@@ -99,11 +99,15 @@ fn a_pending_member_is_a_member_of_nothing_until_bound_then_from_the_first_reque
         expected(&[&format!("user:{GRACE}"), &format!("user:{HEDY}")]),
         "bound, in its place"
     );
+    // Red now (`source` added this round): the record names the Group with
+    // no `source` (CONTRACT.md, "A Group has a source": every record but
+    // the four `group-*` ones).
     at.assert_logged(
         "pending-email-bound",
         &[
             ("list", json!("group-members")),
             ("group", json!(CREW)),
+            ("source", json!("platform")),
             ("user", json!(HEDY)),
             ("email", json!(HEDY_EMAIL)),
         ],
@@ -135,6 +139,21 @@ fn an_address_the_provider_did_not_check_binds_nothing() {
         "{:?}",
         at.logged("pending-email-bound")
     );
+    // CONTRACT.md, "Naming a person by their address, in every list":
+    // `pending-email-not-bound` (reason `not-verified`) once a sign-in, its
+    // `list` the one list the address is pending in, a Group of the
+    // platform's members (`group-members`, the word of `pending-email-bound`).
+    at.assert_logged(
+        "pending-email-not-bound",
+        &[
+            ("list", json!("group-members")),
+            ("user", json!(UNCHECKED)),
+            ("email", json!(UNCHECKED_EMAIL)),
+            ("reason", json!("not-verified")),
+        ],
+    );
+    let records = at.logged("pending-email-not-bound");
+    assert_eq!(records.len(), 1, "once a sign-in: {records:?}");
 }
 
 #[test]

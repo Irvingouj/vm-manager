@@ -510,7 +510,6 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
     table.register(
         ApiPattern::DirectoryGroups,
         &route()
-            .small()
             .get(Administrators, admin::directory_groups::<H>)
             .finish(),
     );

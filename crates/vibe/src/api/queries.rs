@@ -181,6 +181,9 @@ impl HolderQuery {
                     .ok_or(HolderProblem("source is not directory or platform"))?,
             ),
         };
+        // With neither a user nor a Group given, a value out of bounds is
+        // the email's, and is said as one.
+        let only_an_email = self.user.is_none() && self.group.is_none();
         EntryIn {
             user: self.user,
             group: self.group,
@@ -192,8 +195,11 @@ impl HolderQuery {
         .map_err(|problem| {
             HolderProblem(match problem {
                 EntryProblem::Fixed(text) => text,
+                EntryProblem::Bounds { .. } if only_an_email => {
+                    "email is 1 to 256 bytes without control characters"
+                }
                 EntryProblem::Bounds { .. } => {
-                    "a user id or a Group is 1 to 256 bytes without control characters"
+                    "a user id, a Group or an email is 1 to 256 bytes without control characters"
                 }
                 EntryProblem::NotAnAddress => {
                     "email is not an address: exactly one @, with something on each side of it"

@@ -61,7 +61,7 @@ How much of a Resource a Grant opens. For a database there are three, each inclu
 _Avoid_: Role, permission set, scope
 
 **Group**:
-A set of Users that a Grant, a sharing, a Contributors' list or the administrators' list can name. It has a source: a Group from the directory has the members the enterprise directory says, learned from the identity provider and never changed in the platform; a Group of the platform is made by a Platform administrator, who keeps its members (ADR 0025). The program knows both: Groups from the directory as the identity provider reports them at sign-in or, where the connection says so, as the directory itself answers when asked at sign-in and renewal (Microsoft Entra ID through Graph, Google Workspace through its Directory API), named by the directory's id with its name beside it; and Groups of the platform as Platform administrators make them on the Dashboard or with `vibe admin group`.
+A set of Users that a Grant, a sharing, a Contributors' list or the administrators' list can name. It has a source: a Group from the directory has the members the enterprise directory says, learned from the identity provider and never changed in the platform; a Group of the platform is made by a Platform administrator, who keeps its members (ADR 0025). The program knows both: Groups from the directory as the identity provider reports them at sign-in and renewal or, where the connection says so, as the directory itself answers when asked at sign-in and renewal (Microsoft Entra ID through Graph, Google Workspace through its Directory API), named by the directory's id with its name beside it; and Groups of the platform as Platform administrators make them on the Dashboard or with `vibe admin group`.
 _Avoid_: Role, team, access list
 
 **Declared access**:
@@ -85,7 +85,7 @@ _Avoid_: Audit log, versioning, revision table
 ### People
 
 **Platform administrator**:
-A person on the administrators' list, by name or through a Group on it. The first is named when the identity provider is connected; someone with a shell on the installation's host can add one (ADR 0025). They register Resources, write Grants, keep the platform's Groups, see every Application and can disable any of them. The platform keeps no passwords of its own: an administrator signs in through the identity provider like anyone. The administrators' list is built: it names people by user id or by an email address kept until its person signs in, and Groups from the directory; the platform's own Groups are not built yet.
+A person on the administrators' list, by name or through a Group on it. The first is named when the identity provider is connected; someone with a shell on the installation's host can add one (ADR 0025). They register Resources, write Grants, keep the platform's Groups, see every Application and can disable any of them. The platform keeps no passwords of its own: an administrator signs in through the identity provider like anyone. The administrators' list is built: it names people by user id or by an email address kept until its person signs in, Groups from the directory and Groups of the platform.
 _Avoid_: Superuser, root, IT (when this specific role is meant)
 
 **Builder**:

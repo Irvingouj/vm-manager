@@ -147,14 +147,18 @@ impl Platform {
         if let Some(vault) = &vault {
             vault.seal_old(&database).await;
         }
-        let unreadable = |e: platform_db::DbError| {
-            OpenError::of(
-                &e,
-                format!(
-                    "cannot read the Applications and Resources from the platform database \"{}\": {e}",
-                    address.database()
-                ),
-            )
+        // Each part read names what it could not read: an operator whose
+        // start fails on the administrators' list is pointed at that list.
+        let unreadable = |what: &'static str| {
+            move |e: platform_db::DbError| {
+                OpenError::of(
+                    &e,
+                    format!(
+                        "cannot read {what} from the platform database \"{}\": {e}",
+                        address.database()
+                    ),
+                )
+            }
         };
         let started = tokio::time::timeout(start, async {
             let own = Arc::new(
@@ -164,13 +168,15 @@ impl Platform {
                     vault.as_ref().map(Arc::clone),
                 )
                 .await
-                .map_err(unreadable)?,
+                .map_err(unreadable("the Applications' own databases"))?,
             );
             // The administrators' list and the Groups of the platform first:
             // the Applications and the Resources decide with the Groups.
             let administrators = crate::administrators::Administrators::load(Arc::clone(&database))
                 .await
-                .map_err(unreadable)?;
+                .map_err(unreadable(
+                    "the administrators' list and the Groups of the platform",
+                ))?;
             let groups = Arc::clone(administrators.administrators.groups());
             // One bound on readings of what memory does not know, for both.
             let read_backs = crate::resources::read_backs();
@@ -181,7 +187,7 @@ impl Platform {
                 Arc::clone(&groups),
             )
             .await
-            .map_err(unreadable)?;
+            .map_err(unreadable("the Applications"))?;
             let resources = Resources::load(
                 Arc::clone(&database),
                 vault.as_ref().map(Arc::clone),
@@ -192,13 +198,13 @@ impl Platform {
                 groups,
             )
             .await
-            .map_err(unreadable)?;
+            .map_err(unreadable("the Resources and their Grants"))?;
             let outbound = Outbound::load(Arc::clone(&database))
                 .await
-                .map_err(unreadable)?;
+                .map_err(unreadable("the list of the hosts Applications may call"))?;
             let cursors = storage::cursor::Sealer::from_database(&database)
                 .await
-                .map_err(unreadable)?;
+                .map_err(unreadable("the key of the listing cursors"))?;
             Ok::<_, OpenError>((own, registry, resources, outbound, cursors, administrators))
         })
         .await;

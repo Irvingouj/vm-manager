@@ -221,7 +221,7 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
 ];
 
 /// Fields of text type named like an Application, a Resource, a Group or a
-/// User that remain (22 files, 58 since the pass of 2026-11-30 that typed the
+/// User that remain (22 files, 51 now; 58 after the pass of 2026-11-30 that typed the
 /// views; 24 files, 86 before it; 30 files, 103 before the closing pass).
 ///
 /// Typed in that pass: the views a request's path or body names, so that
@@ -258,10 +258,10 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
 /// - filters and forms as typed: `api/queries.rs` 6 (`LogParams`,
 ///   `LogQuery`: an admin's filter on the Operation log, which also holds
 ///   refused operations on a text that is no name, `oplog::Entry.resource`),
-///   `dashboard/admin.rs` 5 (`ResourceParams`, `RevokeParams`, `GrantFields`,
-///   `GrantRead`, `GroupField`: the text typed is shown again beside the
+///   `dashboard/admin.rs` 2 (of `ResourceParams`, `RevokeParams`,
+///   `GrantFields`, `GrantRead`, `GroupField`, as the table counts: the text typed is shown again beside the
 ///   refusal of an invalid one, which a `Group` cannot hold) and
-///   `dashboard/admin_pages.rs` 4 (`Typed`, the admin's filter as typed, and
+///   `dashboard/admin_pages.rs` 3 (`Typed`, the admin's filter as typed, and
 ///   `GrantForm.group`);
 /// - history as written: `oplog.rs` 7 (`Entry.resource` as Application code
 ///   sent it, logged with that text when the operation is refused; `Filter`,

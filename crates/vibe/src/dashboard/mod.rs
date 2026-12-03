@@ -153,7 +153,9 @@ impl Ingress {
             offset,
         };
         let mut listed = match self.registry.listed_for(viewer.user, listing).await {
-            Ok(listed) => listed,
+            Ok(Ok(listed)) => listed,
+            // The members of the Groups of the platform are not known now.
+            Ok(Err(crate::registry::GroupsUnknown)) => return pages::unavailable(viewer),
             Err(error) => return self.unavailable(viewer, &error),
         };
         let more = if listed.len() > usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX) {
@@ -383,6 +385,9 @@ impl Ingress {
             }
             ListChanged::NotAContributor | ListChanged::Made(Changed::NotAContributor) => {
                 Refusal::NotAContributor
+            }
+            ListChanged::GroupsUnknown | ListChanged::Made(Changed::GroupsUnknown) => {
+                Refusal::Unavailable
             }
             ListChanged::Malformed(problem) => Refusal::Malformed(problem.to_string()),
             ListChanged::Made(Changed::Changed { added, removed, .. }) => {

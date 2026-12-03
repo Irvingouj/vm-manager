@@ -46,6 +46,9 @@ use crate::who::HolderView;
 pub(crate) enum ListChanged {
     NoSuchApplication,
     NotAContributor,
+    /// Whether they are a Contributor names a Group of the platform whose
+    /// members memory does not know now.
+    GroupsUnknown,
     /// The change could not be read: what was wrong.
     Malformed(FormProblem),
     /// Asked of the registry: made, or refused by its rules.
@@ -199,8 +202,10 @@ pub(super) async fn version_then_405<H: ApiHost>(
     }) else {
         return ApiError::NoApplication;
     };
-    if !api.may_read(standing, &signed.user) {
-        return wrong.error();
+    match api.may_read(standing, &signed.user) {
+        Ok(true) => {}
+        Ok(false) => return wrong.error(),
+        Err(error) => return error,
     }
     match api.version_of(&name, number.map(|number| number.0.0)).await {
         Ok(_) => wrong.error(),
@@ -315,7 +320,7 @@ log::record_type! {
 
 impl Api {
     pub(super) async fn applications(&self, user: &User) -> Result<Answer, ApiError> {
-        let listed = self.registry.listed_for(user, Listing::All).await?;
+        let listed = self.registry.listed_for(user, Listing::All).await??;
         let view = ListedApplicationsView {
             applications: listed
                 .iter()
@@ -400,9 +405,14 @@ impl Api {
 
     /// Whether `user` may read the Application's Versions and its logs: a
     /// Contributor, and a Platform administrator. Someone it is only
-    /// shared with uses it and does not read how it is made.
-    pub(super) fn may_read(&self, standing: Standing, user: &User) -> bool {
-        standing.is_contributor() || self.is_administrator(user)
+    /// shared with uses it and does not read how it is made. `503` while
+    /// that is not decided (a Group of the platform whose members memory
+    /// does not know), unless they are a Platform administrator.
+    pub(super) fn may_read(&self, standing: Standing, user: &User) -> Result<bool, ApiError> {
+        if self.is_administrator(user) {
+            return Ok(true);
+        }
+        Ok(standing.is_contributor()?)
     }
 
     /// `POST /v1/applications/<name>/contributors` and `.../sharing`
@@ -422,7 +432,7 @@ impl Api {
         ChangeIn<W>: Sends + serde::de::DeserializeOwned,
     {
         let standing = self.standing_of(name, user).await?;
-        if !standing.is_contributor() {
+        if !standing.is_contributor()? {
             return Err(ApiError::NotAContributor(Contributing::Lists));
         }
         let change = body
@@ -461,8 +471,10 @@ impl Api {
         let Some(standing) = self.standing(name, user).await? else {
             return Ok(ListChanged::NoSuchApplication);
         };
-        if !standing.is_contributor() {
-            return Ok(ListChanged::NotAContributor);
+        match standing.is_contributor() {
+            Ok(true) => {}
+            Ok(false) => return Ok(ListChanged::NotAContributor),
+            Err(_) => return Ok(ListChanged::GroupsUnknown),
         }
         match change {
             Ok(change) => Ok(ListChanged::Made(
@@ -507,7 +519,7 @@ impl Api {
         query: Result<VersionsQuery, ApiError>,
     ) -> Result<Answer, ApiError> {
         let standing = self.standing_of(name, user).await?;
-        if !self.may_read(standing, user) {
+        if !self.may_read(standing, user)? {
             return Err(ApiError::NotAContributor(Contributing::ReadVersions));
         }
         let limit = query?.limit();
@@ -527,7 +539,7 @@ impl Api {
         body: ApiJson<VersionIn>,
     ) -> Result<Answer, ApiError> {
         let standing = self.standing_of(name, user).await?;
-        if !standing.is_contributor() {
+        if !standing.is_contributor()? {
             return Err(ApiError::NotAContributor(Contributing::SendVersion));
         }
         let version = body
@@ -581,7 +593,7 @@ impl Api {
         number: Result<VersionNumber, ApiError>,
     ) -> Result<crate::registry::VersionRecord, ApiError> {
         let standing = self.standing_of(name, user).await?;
-        if !self.may_read(standing, user) {
+        if !self.may_read(standing, user)? {
             return Err(ApiError::NotAContributor(Contributing::ReadVersions));
         }
         self.version_of(name, number).await
@@ -597,7 +609,7 @@ impl Api {
         body: ApiJson<GoBackIn>,
     ) -> Result<Answer, ApiError> {
         let standing = self.standing_of(name, user).await?;
-        if !standing.is_contributor() {
+        if !standing.is_contributor()? {
             return Err(ApiError::NotAContributor(Contributing::GoBack));
         }
         let back = body
@@ -645,7 +657,7 @@ impl Api {
         query: Result<LogsQuery, ApiError>,
     ) -> Result<Answer, ApiError> {
         let standing = self.standing_of(name, user).await?;
-        if !self.may_read(standing, user) {
+        if !self.may_read(standing, user)? {
             return Err(ApiError::NotAContributor(Contributing::ReadLogs));
         }
         let query = query?.into_query();

@@ -17,7 +17,7 @@
 //! - **What is kept** of the Groups a sign-in or a renewal brings: the
 //!   person's ids where their Groups are (the session, the tool credential),
 //!   and the ids with their names in the table `directory_groups`, written
-//!   by [`keep_seen`] right after the sign-in's transaction, bounded at
+//!   by [`keep_seen`] right after the sign-in's or the renewal's transaction, bounded at
 //!   [`MAX_SEEN`].
 
 mod entra;
@@ -728,8 +728,8 @@ pub async fn seen(database: &PlatformDatabase, query: Option<&str>) -> Result<Se
 /// only when it is new, its name or address changed, or its `seen_at` is
 /// older than [`SEEN_GOOD_FOR`] (so a renewal that brings nothing new
 /// writes nothing), then, when it added a row, the longest unseen dropped
-/// past [`MAX_SEEN`]. Run right after the sign-in's transaction, never
-/// inside it: a failure here is logged by the caller and the sign-in goes
+/// past [`MAX_SEEN`]. Run right after the sign-in's or the renewal's transaction, never
+/// inside it: a failure here is logged by the caller and the sign-in or the renewal goes
 /// on.
 ///
 /// The drop walks the index `directory_groups_seen (seen_at, group_id)`

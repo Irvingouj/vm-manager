@@ -13,8 +13,8 @@ use super::Registry;
 use super::rows::{Key, added_to, number_of, record_of, removed_from};
 use super::types::ApplicationName;
 use super::types::{
-    ApplicationRecord, Change, Changed, Created, EntryKind, List, ListedApplication, Listing,
-    Lists, ListsWrittenBy, LostWrite, Named, ShownApplication, ShownPerson, Standing,
+    ApplicationRecord, Change, Changed, Created, EntryKind, GroupsUnknown, List, ListedApplication,
+    Listing, Lists, ListsWrittenBy, LostWrite, Named, ShownApplication, ShownPerson, Standing,
     StoredDeclaration,
 };
 use crate::who::{Asked, Resolved, resolved_to_add, unknown_group};
@@ -81,23 +81,22 @@ impl FromRow for Standing {
     type Error = DbError;
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
-        let contributor: bool = column(row, "contributor")?;
-        let can_open: bool = column(row, "can_open")?;
-        Ok(if contributor {
-            Self::Contributor
-        } else if can_open {
-            Self::Opens
-        } else {
-            Self::Neither
+        // The column `is_contributor!` makes: null while it names a Group
+        // of the platform whose members memory does not know.
+        Ok(match column::<Option<bool>>(row, "is_contributor")? {
+            Some(true) => Self::Contributor,
+            Some(false) => Self::NotAContributor,
+            None => Self::GroupsUnknown,
         })
     }
 }
 
 /// An Application's `id` and whether the User asking is a Contributor of it
-/// (`is_contributor`).
+/// (`is_contributor`; [`Standing::GroupsUnknown`] while that names a Group
+/// of the platform memory does not know).
 struct Locked {
     id: i64,
-    contributor: bool,
+    contributor: Standing,
 }
 
 impl FromRow for Locked {
@@ -106,7 +105,7 @@ impl FromRow for Locked {
     fn from_row(row: &Row) -> Result<Self, DbError> {
         Ok(Self {
             id: column(row, "id")?,
-            contributor: column(row, "is_contributor")?,
+            contributor: Standing::from_row(row)?,
         })
     }
 }
@@ -210,12 +209,18 @@ impl Registry {
     /// The Applications `user` is a Contributor of or can open, each once,
     /// by name (compared byte by byte, whatever the database's collation);
     /// with [`Listing::Paged`], those they are a Contributor of first, and
-    /// one page of them. One query.
+    /// one page of them. One query, with the Groups of the platform `user`
+    /// is in as memory holds them; [`GroupsUnknown`], before any query,
+    /// while memory does not know them (any Application's entries may name
+    /// one).
     pub async fn listed_for(
         &self,
         user: &User,
         listing: Listing,
-    ) -> Result<Vec<ListedApplication>, DbError> {
+    ) -> Result<Result<Vec<ListedApplication>, GroupsUnknown>, DbError> {
+        let Some(platform) = self.membership().groups_of(user.id.as_str()) else {
+            return Ok(Err(GroupsUnknown));
+        };
         let (contributors_first, limit, offset) = match listing {
             Listing::All => (false, None, 0_i64),
             Listing::Paged { limit, offset } => (true, Some(limit), offset),
@@ -229,20 +234,27 @@ impl Registry {
                         concat!(
                             "SELECT name, description, serving_version, contributor, disabled_since FROM (
                                SELECT a.name, a.description, a.serving_version, a.disabled_at AS disabled_since, ",
-                            is_contributor!("a.id", "$1", "$2"),
+                            is_contributor!("a.id", "$1", "$2", "$6"),
                             " AS contributor FROM applications a
                               WHERE a.id IN (SELECT e.application_id FROM application_entries e
                                              WHERE ",
-                            names_person!("$1", "$2"),
+                            names_person!("$1", "$2", "$6"),
                             ")) l ORDER BY $5 AND contributor DESC, name COLLATE \"C\" LIMIT $3 OFFSET $4"
                         ),
-                        &[&user.id.as_str(), &user.groups, &limit, &offset, &contributors_first],
+                        &[
+                            &user.id.as_str(),
+                            &user.groups,
+                            &limit,
+                            &offset,
+                            &contributors_first,
+                            &platform,
+                        ],
                     )
                     .await
                     .map_err(DbError::from)
             })
             .await?;
-        all(&rows)
+        all(&rows).map(Ok)
     }
 
     /// What the Dashboard shows of each of the Applications `names` besides
@@ -296,12 +308,14 @@ impl Registry {
     }
 
     /// What `user` may do with `name`; `None` when there is no such
-    /// Application. One query.
+    /// Application. One query, with the Groups of the platform `user` is in
+    /// as memory holds them.
     pub async fn standing(
         &self,
         name: &ApplicationName,
         user: &User,
     ) -> Result<Option<Standing>, DbError> {
+        let platform = self.membership().groups_of(user.id.as_str());
         let row = self
             .database
             .pool()
@@ -310,12 +324,10 @@ impl Registry {
                     .query_opt(
                         concat!(
                             "SELECT ",
-                            is_contributor!("a.id", "$2", "$3"),
-                            " AS contributor, ",
-                            can_open!("a.id", "$2", "$3"),
-                            " AS can_open FROM applications a WHERE a.name = $1"
+                            is_contributor!("a.id", "$2", "$3", "$4"),
+                            " AS is_contributor FROM applications a WHERE a.name = $1"
                         ),
-                        &[&name.as_str(), &user.id.as_str(), &user.groups],
+                        &[&name.as_str(), &user.id.as_str(), &user.groups, &platform],
                     )
                     .await
                     .map_err(DbError::from)
@@ -340,17 +352,22 @@ impl Registry {
         let list = change.list;
         let bound = change.list.bound();
         let contributors = change.list == List::Contributors;
+        let platform = self.membership().groups_of(by.id.as_str());
         let changed = self
             .database
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
-                // A Group of the platform named is there, and stays there
-                // until this commits: asked before the Application's lock,
+                // A Group of the platform named, added or taken away alike,
+                // is there, and stays there until this commits: asked before the Application's lock,
                 // as a removal of the Group takes the Group's row first.
                 let unknown = unknown_group(
                     &transaction,
-                    change.add.iter().filter_map(|asked| match asked {
+                    change
+            .add
+            .iter()
+            .chain(&change.remove)
+            .filter_map(|asked| match asked {
                         Asked::Entry(named) => Some(named),
                         Asked::Email(_) => None,
                     }),
@@ -360,18 +377,20 @@ impl Registry {
                     .query_opt(
                         concat!(
                             "SELECT a.id, ",
-                            is_contributor!("a.id", "$2", "$3"),
+                            is_contributor!("a.id", "$2", "$3", "$4"),
                             " AS is_contributor FROM applications a WHERE a.name = $1 FOR UPDATE OF a"
                         ),
-                        &[&name.as_str(), &by.id.as_str(), &by.groups],
+                        &[&name.as_str(), &by.id.as_str(), &by.groups, &platform],
                     )
                     .await?;
                 let Some(found) = found else {
                     return Ok(Changed::NoSuchApplication);
                 };
                 let Locked { id, contributor } = Locked::from_row(&found)?;
-                if !contributor {
-                    return Ok(Changed::NotAContributor);
+                match contributor {
+                    Standing::Contributor => {}
+                    Standing::NotAContributor => return Ok(Changed::NotAContributor),
+                    Standing::GroupsUnknown => return Ok(Changed::GroupsUnknown),
                 }
                 if let Some(unknown) = unknown {
                     return Ok(Changed::UnknownGroup(unknown));

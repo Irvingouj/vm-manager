@@ -101,11 +101,16 @@ impl<'de, const N: usize, T: Deserialize<'de>> Collects<'de> for AtMost<N, T> {
         // Grown as it is read: nothing is reserved on what the body says it
         // holds.
         let mut items = Vec::new();
-        while let Some(item) = seq.next_element::<T>()? {
-            if items.len() == N {
-                return Err(de::Error::custom(format_args!("{TOO_MANY}{N}")));
+        while items.len() < N {
+            match seq.next_element::<T>()? {
+                Some(item) => items.push(item),
+                None => return Ok(Self(items)),
             }
-            items.push(item);
+        }
+        // The element past `N` is not read as a `T`: whatever it holds, the
+        // refusal is the bound's (its JSON is still checked as JSON).
+        if seq.next_element::<de::IgnoredAny>()?.is_some() {
+            return Err(de::Error::custom(format_args!("{TOO_MANY}{N}")));
         }
         Ok(Self(items))
     }
@@ -114,5 +119,32 @@ impl<'de, const N: usize, T: Deserialize<'de>> Collects<'de> for AtMost<N, T> {
 impl<'de, const N: usize, T: Deserialize<'de>> Deserialize<'de> for AtMost<N, T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_seq(Reads(std::marker::PhantomData))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AtMost, TOO_MANY};
+
+    #[test]
+    fn an_array_up_to_its_bound_is_read_whole() {
+        let read: AtMost<2, u32> = serde_json::from_str("[1, 2]").unwrap();
+        assert_eq!(read.0, vec![1, 2]);
+        let read: AtMost<2, u32> = serde_json::from_str("[]").unwrap();
+        assert!(read.0.is_empty());
+    }
+
+    #[test]
+    fn a_malformed_element_past_the_bound_is_refused_as_too_many() {
+        for body in ["[1, 2, \"three\"]", "[1, 2, {\"a\": [1]}]", "[1, 2, 3]"] {
+            let error = serde_json::from_str::<AtMost<2, u32>>(body).unwrap_err();
+            assert!(error.to_string().starts_with(TOO_MANY), "{body}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_element_within_the_bound_is_refused_as_itself() {
+        let error = serde_json::from_str::<AtMost<2, u32>>("[1, \"two\"]").unwrap_err();
+        assert!(!error.to_string().starts_with(TOO_MANY), "{error}");
     }
 }

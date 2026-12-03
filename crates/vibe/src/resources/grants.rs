@@ -12,7 +12,7 @@ use crate::who::{
 };
 
 use super::read_back::ReadBack;
-use super::resource::{GrantUnsettled, Granted, Resource};
+use super::resource::{GrantUnsettled, Granted, Install, Resource};
 use super::{
     GrantChange, GrantWritten, MAX_GRANTS, Resources, StoredLevel, WRITE_ROW_WAIT, WRITE_TURN_WAIT,
     WrittenGrant, read_back_deadline,
@@ -62,6 +62,16 @@ impl FromRow for Existing {
 /// The Grant `holder` holds on the Resource `resource`, read in the
 /// write's transaction: an address letter case ignored (by the index
 /// `grants_pending`), any other by the primary key.
+/// The holder as its entry is kept: an address keeps the letter case it
+/// was first given in (`existing`, the entry found), whatever case it is
+/// given in again.
+fn as_kept(existing: Option<Existing>, holder: Named) -> Named {
+    match (existing, holder) {
+        (Some(kept), Named::Pending(_)) => Named::of_stored(EntryKind::Email, kept.name),
+        (_, holder) => holder,
+    }
+}
+
 async fn existing<C: crate::platform_db::Prepared>(
     client: &C,
     resource: i64,
@@ -283,7 +293,10 @@ impl Resources {
                     // The same level again writes nothing: no row, no
                     // counter, no record.
                     transaction.commit().await?;
-                    return Ok(WrittenGrant::Unchanged { was, holder });
+                    return Ok(WrittenGrant::Unchanged {
+                        was,
+                        holder: as_kept(existing, holder),
+                    });
                 }
                 if existing.is_none() {
                     // Under the row's lock every write of this Resource's
@@ -305,13 +318,7 @@ impl Resources {
                     .query_one("SELECT nextval('grant_revisions') AS revision", &[])
                     .await?;
                 let Revision(revision) = Revision::from_row(&next)?;
-                // An address keeps the letter case it was first given in.
-                let holder = match (existing, holder) {
-                    (Some(kept), Named::Pending(_)) => {
-                        Named::of_stored(EntryKind::Email, kept.name)
-                    }
-                    (_, holder) => holder,
-                };
+                let holder = as_kept(existing, holder);
                 let row = transaction
                     .query_one(
                         "INSERT INTO grants
@@ -357,7 +364,7 @@ impl Resources {
             }) => {
                 // Certain from here: nothing may write `grant-unsettled`.
                 unsettled.settled();
-                resource.install(
+                let installed = resource.install(
                     &holder,
                     Granted {
                         level,
@@ -367,6 +374,9 @@ impl Resources {
                     },
                     revision,
                 );
+                if installed == Install::Overtaken {
+                    self.write_failed(resource);
+                }
                 log::report(&GrantSet {
                     resource: &resource.name,
                     holder: HolderView::bare(&holder),
@@ -440,6 +450,15 @@ impl Resources {
                 // From the first statement on, an answer lost leaves the
                 // outcome unknown.
                 unsettled.arm();
+                // A Group of the platform that does not exist is refused, as
+                // wherever an entry is taken: asked before the Resource's
+                // lock, as for a setting.
+                let unknown = match &asked {
+                    Asked::Entry(named) => {
+                        unknown_group(&transaction, std::iter::once(named)).await?
+                    }
+                    Asked::Email(_) => None,
+                };
                 let locked = transaction
                     .query_opt(
                         "SELECT grants_revision FROM resources
@@ -449,6 +468,10 @@ impl Resources {
                     .await?;
                 if locked.is_none() {
                     return Ok(WrittenGrant::NoSuchResource);
+                }
+                if let Some(unknown) = unknown {
+                    transaction.commit().await?;
+                    return Ok(WrittenGrant::UnknownGroup(unknown));
                 }
                 let holder = match resolved_to_remove(&transaction, asked).await? {
                     Resolved::Named(holder) => holder,
@@ -536,10 +559,14 @@ impl Resources {
                 self.forget_removed(resource);
                 Ok(GrantWritten::NoSuchResource)
             }
+            Ok(WrittenGrant::UnknownGroup(named)) => {
+                // Nothing written.
+                unsettled.settled();
+                Ok(GrantWritten::UnknownGroup(named))
+            }
             Ok(
                 WrittenGrant::Changed { .. }
                 | WrittenGrant::Unchanged { .. }
-                | WrittenGrant::UnknownGroup(_)
                 | WrittenGrant::TooMany,
             ) => Err(DbError::unexpected(
                 "a revoke's answer is not what a revoke writes",
@@ -599,7 +626,7 @@ impl Resources {
                 &Named::of_stored(EntryKind::Email, grant.address.clone()),
                 grant.revision,
             );
-            resource.install(
+            let installed = resource.install(
                 &Named::User(person.clone()),
                 Granted {
                     level: grant.level,
@@ -609,6 +636,11 @@ impl Resources {
                 },
                 grant.revision,
             );
+            // A set of the person's own Grant at a later revision reached
+            // memory first: read the Resource back.
+            if installed == Install::Overtaken {
+                self.write_failed(&resource);
+            }
         }
     }
 

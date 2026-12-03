@@ -420,18 +420,31 @@ pub enum Switch {
 pub enum Standing {
     /// On its list of Contributors.
     Contributor,
-    /// Not a Contributor, and it is shared with them. No reader asks for it
-    /// today; it is kept because the three are the truth of the row.
-    Opens,
-    /// Neither.
-    Neither,
+    /// Not on it.
+    NotAContributor,
+    /// No entry names them by themselves, a Group from the directory or
+    /// everyone, and one names a Group of the platform whose members memory
+    /// does not know now: not decided (`503`).
+    GroupsUnknown,
 }
 
 impl Standing {
-    pub fn is_contributor(self) -> bool {
-        self == Self::Contributor
+    /// Whether they are a Contributor; [`GroupsUnknown`] when that is not
+    /// decided now.
+    pub fn is_contributor(self) -> Result<bool, GroupsUnknown> {
+        match self {
+            Self::Contributor => Ok(true),
+            Self::NotAContributor => Ok(false),
+            Self::GroupsUnknown => Err(GroupsUnknown),
+        }
     }
 }
+
+/// A decision that names a Group of the platform while memory does not know
+/// its members (crate::platform_groups): the API's `503` `unavailable`.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("the members of the Groups of the platform are not known now")]
+pub struct GroupsUnknown;
 
 pub use crate::who::Asked;
 
@@ -455,6 +468,9 @@ pub enum Changed {
     },
     NoSuchApplication,
     NotAContributor,
+    /// Whether the one asking is a Contributor names a Group of the
+    /// platform whose members memory does not know now.
+    GroupsUnknown,
     /// More than one person has it.
     AmbiguousEmail(String),
     /// The same person in `add` and in `remove`, once the emails are
@@ -652,6 +668,9 @@ pub enum Sent {
     Sent(VersionRecord),
     NoSuchApplication,
     NotAContributor,
+    /// Whether the sender is a Contributor names a Group of the platform
+    /// whose members memory does not know now.
+    GroupsUnknown,
     /// Its migrations do not continue the previous Version's.
     Diverged,
     /// A migration failed in the database; nothing was applied or recorded.

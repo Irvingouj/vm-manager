@@ -165,11 +165,8 @@ fn sharing_with_an_email_nobody_signed_in_with_shows_it_pending_on_the_page() {
         "[data-vm-shared=\"email\"][data-vm-id=\"{unknown}\"]"
     ));
     assert!(
-        browser.attribute(&pending, "data-vm-pending").is_some()
-            || !browser
-                .find_within(&pending, "[data-vm-pending]")
-                .is_empty(),
-        "the entry is marked pending\n{}",
+        browser.attribute(&pending, "data-vm-pending").is_some(),
+        "the entry is marked pending (on the entry's own element)\n{}",
         browser.describe()
     );
     assert_eq!(

@@ -548,8 +548,19 @@ fn an_email_nobody_is_known_by_is_shared_with_pending_and_the_page_marks_it() {
         .filter(|e| e.attr("data-vm-id") == Some(address))
         .collect();
     assert!(
-        matches!(pending.as_slice(), [e] if e.has("data-vm-pending") || !e.with_attr("data-vm-pending").is_empty()),
-        "one `data-vm-shared=\"email\"` with `data-vm-id` {address} and `data-vm-pending`\n{}",
+        matches!(pending.as_slice(), [e] if e.has("data-vm-pending")),
+        "one `data-vm-shared=\"email\"` with `data-vm-id` {address} and `data-vm-pending` on it\n{}",
+        page.describe()
+    );
+    // "saying that the person is not signed in here yet" (CONTRACT.md, "An
+    // Application's page"): the words, loosely.
+    let said = pending
+        .first()
+        .map(|e| e.text().to_lowercase())
+        .unwrap_or_default();
+    assert!(
+        said.contains("not signed in") || said.contains("has not signed in"),
+        "the pending entry says that the person is not signed in here yet, got {said:?}\n{}",
         page.describe()
     );
     assert!(

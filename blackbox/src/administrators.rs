@@ -70,7 +70,7 @@ impl Entry {
         Self::Email(address.to_owned())
     }
 
-    /// `user`, `group` or `email`: the member it is, the `kind` of the
+    /// `user`, `group`, `platform-group` or `email`: the member it is, the `kind` of the
     /// Dashboard's form, and the word after `--` of the commands' options.
     pub fn kind(&self) -> &'static str {
         match self {
@@ -105,13 +105,15 @@ impl Entry {
     }
 
     /// The option of `vibe admin administrators add` and `remove` and of
-    /// `vibe setup administrator`: `--user`, `--group`, `--email`.
+    /// `vibe setup administrator`: `--user`, `--group`, `--platform-group`,
+    /// `--email`.
     pub fn option(&self) -> String {
         format!("--{}", self.kind())
     }
 
     /// The option of `vibe admin connect-oidc`: `--administrator-user`,
-    /// `--administrator-group`, `--administrator-email`.
+    /// `--administrator-group`, `--administrator-platform-group`,
+    /// `--administrator-email`.
     pub fn connect_option(&self) -> String {
         format!("--administrator-{}", self.kind())
     }
@@ -126,8 +128,9 @@ pub fn options_of(entries: &[Entry]) -> Vec<String> {
 }
 
 /// What an entry as answered names, as one string: `user:<id>`,
-/// `group:<Group>` or, for a pending address, `email:<address>`; `None`
-/// when it is none of the three.
+/// `group:<Group>` (a directory Group), `platform-group:<Group>` (a Group of
+/// the platform) or, for a pending address, `email:<address>`; `None` when
+/// it is none of the four.
 pub fn entry_key(entry: &Value) -> Option<String> {
     let user = entry.get("user").and_then(Value::as_str);
     // A Group says its `source` (CONTRACT.md, "Groups of the platform"):
@@ -171,10 +174,13 @@ pub fn entry_named<'a>(list: &'a Value, key: &str) -> &'a Value {
 }
 
 /// Fails unless this entry has exactly the members an entry of the list is
-/// answered with wherever it is answered: `{ "user", "name", "email",
-/// "added_by", "added_at" }`, `{ "group", "added_by", "added_at" }` or `{
-/// "email", "pending": true, "added_by", "added_at" }`; `name` and `email`
-/// of a person text or null, `added_by` text, `added_at` an RFC 3339 time.
+/// answered with wherever it is answered: a person `{ "user", "name",
+/// "email", "added_by", "added_at" }`; a Group of the platform `{ "group",
+/// "source", "added_by", "added_at" }`; a directory Group `{ "group",
+/// "source", "display_name", "added_by", "added_at" }`; a pending address `{
+/// "email", "pending": true, "added_by", "added_at" }`. `name` and `email`
+/// of a person and `display_name` are text or null, `added_by` text,
+/// `added_at` an RFC 3339 time.
 pub fn assert_entry_members(entry: &Value, context: &str) {
     let key =
         entry_key(entry).unwrap_or_else(|| panic!("{context}: expected an entry, got {entry}"));

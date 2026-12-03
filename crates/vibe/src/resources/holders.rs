@@ -271,8 +271,8 @@ impl Holders {
             granted,
         });
         let groups = Merged {
-            directory: directory.peekable(),
-            platform: platform.peekable(),
+            first: directory.peekable(),
+            second: platform.peekable(),
         };
         let people = self.people.iter().map(|(id, granted)| HeldBy {
             kind: EntryKind::User,
@@ -289,38 +289,41 @@ impl Holders {
             name: address.as_str(),
             granted,
         });
-        everyone
-            .chain(groups)
-            .chain(people)
-            .chain(odd)
-            .chain(pending)
+        // A person by an id edited by hand is in its place among the ids.
+        let people = Merged {
+            first: people.peekable(),
+            second: odd.peekable(),
+        };
+        everyone.chain(groups).chain(people).chain(pending)
     }
 }
 
-/// The Grants of both kinds of Group in one order: by name in byte order,
-/// of two of one name the directory's first.
-struct Merged<D: Iterator, P: Iterator> {
-    directory: std::iter::Peekable<D>,
-    platform: std::iter::Peekable<P>,
+/// Two runs of Grants, each in byte order of its names, in one order: by
+/// name in byte order, of two of one name the first run's first (both kinds
+/// of Group, the directory's first; people by a valid id and by one edited
+/// by hand, which never share a name).
+struct Merged<F: Iterator, S: Iterator> {
+    first: std::iter::Peekable<F>,
+    second: std::iter::Peekable<S>,
 }
 
-impl<'a, D, P> Iterator for Merged<D, P>
+impl<'a, F, S> Iterator for Merged<F, S>
 where
-    D: Iterator<Item = HeldBy<'a>>,
-    P: Iterator<Item = HeldBy<'a>>,
+    F: Iterator<Item = HeldBy<'a>>,
+    S: Iterator<Item = HeldBy<'a>>,
 {
     type Item = HeldBy<'a>;
 
     fn next(&mut self) -> Option<HeldBy<'a>> {
-        let directory_first = match (self.directory.peek(), self.platform.peek()) {
-            (Some(d), Some(p)) => d.name.as_bytes() <= p.name.as_bytes(),
+        let first = match (self.first.peek(), self.second.peek()) {
+            (Some(f), Some(s)) => f.name.as_bytes() <= s.name.as_bytes(),
             (Some(_), None) => true,
             (None, _) => false,
         };
-        if directory_first {
-            self.directory.next()
+        if first {
+            self.first.next()
         } else {
-            self.platform.next()
+            self.second.next()
         }
     }
 }

@@ -524,6 +524,12 @@ pub(crate) enum ApiError {
     Internal,
 }
 
+impl From<crate::registry::GroupsUnknown> for ApiError {
+    fn from(_: crate::registry::GroupsUnknown) -> Self {
+        Self::Unavailable(Unavailable::GroupsUnknown)
+    }
+}
+
 impl ApiError {
     /// The refusal of a change of a list the registry did not make.
     pub(crate) fn of_change(refused: Changed, list: List) -> Self {
@@ -531,6 +537,7 @@ impl ApiError {
             Changed::Changed { .. } => Self::Internal,
             Changed::NoSuchApplication => Self::NoApplication,
             Changed::NotAContributor => Self::NotAContributor(Contributing::Lists),
+            Changed::GroupsUnknown => Self::Unavailable(Unavailable::GroupsUnknown),
             Changed::AmbiguousEmail(email) => Self::AmbiguousEmail(email),
             Changed::SameInBoth(person) => Self::Invalid {
                 problem: FormProblem::SameInBoth { person },
@@ -548,6 +555,7 @@ impl ApiError {
             Sent::Sent(_) => Self::Internal,
             Sent::NoSuchApplication => Self::NoApplication,
             Sent::NotAContributor => Self::NotAContributor(Contributing::SendVersion),
+            Sent::GroupsUnknown => Self::Unavailable(Unavailable::GroupsUnknown),
             Sent::Diverged => Self::Diverged,
             Sent::MigrationFailed {
                 migration,

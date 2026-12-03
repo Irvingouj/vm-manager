@@ -132,9 +132,10 @@ impl<'a> Person<'a> {
     }
 
     /// Whether the person's element carries `data-vm-pending`: an address
-    /// nobody has signed in with yet.
+    /// nobody has signed in with yet (one stored that is no address has no
+    /// effect, and is not pending).
     pub(super) fn is_pending(&self) -> bool {
-        self.named.is_pending()
+        matches!(self.named, Named::Pending(_))
     }
 
     /// `user`, `group` or `everyone`, and the id or the Group.
@@ -228,14 +229,14 @@ impl<'a> Person<'a> {
                 (theme::icon(Icon::Person, "A person:"))
                 span.lines {
                     span.name { code.id.as-name { (id) } }
-                    span.unseen { (Icon::Warn.svg()) "has no effect: not a user id" }
+                    span.unseen data-vm-no-effect { (Icon::Warn.svg()) "has no effect: not a user id" }
                 }
             },
             Named::OddGroup(group) => html! {
                 (theme::icon(Icon::Group, "The Group"))
                 span.lines {
                     span.name { (group) }
-                    span.unseen { (Icon::Warn.svg()) "has no effect: not a Group's name" }
+                    span.unseen data-vm-no-effect { (Icon::Warn.svg()) "has no effect: not a Group's name" }
                 }
             },
             Named::PlatformGroup(group) => html! {
@@ -250,18 +251,25 @@ impl<'a> Person<'a> {
                 span.lines {
                     span.name { (group) }
                     (platform_mark())
-                    span.unseen { (Icon::Warn.svg()) "has no effect: not a Group's name" }
+                    span.unseen data-vm-no-effect { (Icon::Warn.svg()) "has no effect: not a Group's name" }
                 }
             },
             Named::Everyone => html! {
                 (Icon::Everyone.svg())
                 span.lines { span.name { "Everyone who can sign in here" } }
             },
-            Named::Pending(_) | Named::OddPending(_) => html! {
+            Named::Pending(address) => html! {
                 (theme::icon(Icon::Person, "A person:"))
                 span.lines {
-                    span.name { (self.named.stored_name()) }
+                    span.name { (address.as_str()) }
                     span.unseen { (Icon::Pending.svg()) "has not signed in yet" }
+                }
+            },
+            Named::OddPending(written) => html! {
+                (theme::icon(Icon::Person, "A person:"))
+                span.lines {
+                    span.name { (written) }
+                    span.unseen data-vm-no-effect { (Icon::Warn.svg()) "has no effect: not an email address" }
                 }
             },
         }
@@ -1117,7 +1125,7 @@ pub(crate) fn refused(viewer: &Viewer<'_>, application: &str, refusal: &Refusal)
             },
         ),
         Refusal::UnknownGroup(group) => (
-            StatusCode::BAD_REQUEST,
+            StatusCode::UNPROCESSABLE_ENTITY,
             "unknown-group",
             html! {
                 "No Group of the platform is named " code { (group) }

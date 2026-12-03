@@ -338,6 +338,32 @@ struct Earlier {
     issuer: String,
     client_id: String,
     directory: Option<Kind>,
+    endpoint: Option<String>,
+    client_email: Option<String>,
+    subject: Option<String>,
+}
+
+/// What says which directory a connection is of: its identity provider,
+/// and, for a directory that is asked, its kind, its endpoint, and for
+/// Google the key's account and the person it acts as.
+struct DirectoryOf<'a> {
+    issuer: &'a str,
+    kind: Option<Kind>,
+    endpoint: Option<&'a str>,
+    client_email: Option<&'a str>,
+    subject: Option<&'a str>,
+}
+
+/// Whether the connection `now` is of another directory than `earlier`:
+/// then the ids of the directory Groups the platform was told mean nothing
+/// in it (blackbox/CONTRACT.md, "the directory behind it"). Another client
+/// id or secret alone, or the same key put again, is the same directory.
+fn is_another_directory(earlier: &Earlier, now: &DirectoryOf<'_>) -> bool {
+    earlier.directory != now.kind
+        || earlier.issuer != now.issuer
+        || earlier.endpoint.as_deref() != now.endpoint
+        || earlier.client_email.as_deref() != now.client_email
+        || earlier.subject.as_deref() != now.subject
 }
 
 impl FromRow for Earlier {
@@ -348,6 +374,9 @@ impl FromRow for Earlier {
             issuer: column(row, "issuer")?,
             client_id: column(row, "client_id")?,
             directory: column(row, "directory_kind")?,
+            endpoint: column(row, "directory_endpoint")?,
+            client_email: column(row, "google_client_email")?,
+            subject: column(row, "google_subject")?,
         })
     }
 }
@@ -885,10 +914,11 @@ impl Oidc {
             add: asked.administrators,
             remove: Vec::new(),
         };
-        // A lost answer of this write leaves the list's memory as it was:
-        // a connection only adds, so memory never grants what the platform
-        // database does not, and the follower reads the list within its
-        // second.
+        // A lost answer of this write makes the list's memory unknown when
+        // the connection named anyone: they may be on the list now, and are
+        // answered `503`, not `403` on a guess, until the follower has read
+        // it again.
+        let names_anyone = !change.add.is_empty();
         let directory = DirectoryRow {
             columns: columns.as_ref(),
             sealed: sealed_key.as_deref(),
@@ -897,7 +927,12 @@ impl Oidc {
             match store(&self.database, &connected, &sealed, &directory, by, change).await {
                 Ok(Storing::Stored(stored, made)) => (*stored, made),
                 Ok(Storing::NotConnected(why)) => return Err(why),
-                Err(error) => return Ok(Answer::unavailable(&error)),
+                Err(error) => {
+                    if names_anyone {
+                        self.administrators.lost();
+                    }
+                    return Ok(Answer::unavailable(&error));
+                }
             };
         self.administrators.made(&made);
         log::report(&OidcConnected {
@@ -1013,8 +1048,9 @@ async fn store(
             };
             let earlier = transaction
                 .query_opt(
-                    "SELECT issuer, client_id, directory_kind FROM oidc_connection
-                     WHERE id = 1 FOR UPDATE",
+                    "SELECT issuer, client_id, directory_kind, directory_endpoint,
+                            google_client_email, google_subject
+                       FROM oidc_connection WHERE id = 1 FOR UPDATE",
                     &[],
                 )
                 .await?;
@@ -1070,9 +1106,16 @@ async fn store(
                 Err(_) => true,
             });
             // The names a directory told are of its own Groups: another
-            // kind of directory (or the claim alone) starts with none.
+            // directory (or the claim alone) starts with none.
+            let now = DirectoryOf {
+                issuer: &settings.issuer,
+                kind,
+                endpoint,
+                client_email,
+                subject,
+            };
             let other_directory = match &earlier {
-                Some(Ok(earlier)) => earlier.directory != kind,
+                Some(Ok(earlier)) => is_another_directory(earlier, &now),
                 Some(Err(_)) | None => true,
             };
             if other_directory {

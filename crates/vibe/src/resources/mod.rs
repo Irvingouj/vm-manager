@@ -634,6 +634,17 @@ impl Resources {
         }
     }
 
+    /// The same, for an answer to a change that has committed: a failure
+    /// of the read answers the holders without a person's name or email
+    /// (each null, as for a person not known), not a `503` for a change
+    /// that took effect.
+    pub async fn people_after_commit<'a>(
+        &self,
+        holders: impl Iterator<Item = &'a Named> + Send,
+    ) -> People {
+        self.people(holders).await.unwrap_or_default()
+    }
+
     /// What `asked` names, an address resolved to the one person known by
     /// it, else kept pending (`who::resolved_to_add`): one indexed read.
     pub async fn resolved(&self, asked: Asked) -> Result<Resolved, DbError> {

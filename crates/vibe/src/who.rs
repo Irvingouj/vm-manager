@@ -1137,6 +1137,7 @@ impl Bound {
                 resource: record.resource.as_ref(),
                 application: record.application.as_ref(),
                 group: record.group.as_ref(),
+                source: record.group.as_ref().map(|_| Source::Platform),
                 user: person.as_str(),
                 email: &record.email,
             });
@@ -1281,6 +1282,12 @@ pub async fn bind_at_sign_in<C: Prepared>(
     let Some(email) = person.email else {
         return Ok(Bound::default());
     };
+    // A token's `email` that is no address binds nothing in any list: a
+    // stored text that is none (written by hand) names nobody, and every
+    // list's binding passes here.
+    if Address::check(email).is_err() {
+        return Ok(Bound::default());
+    }
     let rows = client
         .query(
             "SELECT 'administrators' AS list WHERE EXISTS (
@@ -1799,6 +1806,10 @@ log::record_type! {
         application: Option<&'a ApplicationName>,
         #[serde(skip_serializing_if = "Option::is_none")]
         group: Option<&'a Group>,
+        /// `platform` beside a Group of the platform's member list, as
+        /// every record that names a Group says its source.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<Source>,
         user: &'a str,
         email: &'a str,
     }
@@ -1877,11 +1888,26 @@ mod tests {
                 resource: None,
                 application: None,
                 group: None,
+                source: None,
                 user: "u",
                 email: "a@x",
             },
             Severity::Info,
             r#"{"email":"a@x","event":"pending-email-bound","list":"administrators","time_ms":0,"user":"u"}"#,
+        );
+        let crew = Group::new("crew").unwrap();
+        pin(
+            &PendingEmailBound {
+                list: PendingList::GroupMembers,
+                resource: None,
+                application: None,
+                group: Some(&crew),
+                source: Some(Source::Platform),
+                user: "u",
+                email: "a@x",
+            },
+            Severity::Info,
+            r#"{"email":"a@x","event":"pending-email-bound","group":"crew","list":"group-members","source":"platform","time_ms":0,"user":"u"}"#,
         );
         pin(
             &PendingEmailNotBound {
