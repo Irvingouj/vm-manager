@@ -809,6 +809,10 @@ fn resources_prints_the_apis_page_and_in_words_one_block_each() {
     s.register("gamma");
     s.grant("alpha", READERS, "read");
     s.grant("alpha", "ops", "write");
+    // A Group of the platform of the same name as a Group of the directory
+    // that holds a Grant: both could be meant, so each line says its source.
+    blackbox::groups::create_ok(&s.vm, "ops", None);
+    blackbox::groups::grant_ok(&s.vm, "alpha", "ops", "read");
     for n in 0..201 {
         s.grant("beta", &format!("group{n:03}"), "read");
     }
@@ -838,10 +842,16 @@ fn resources_prints_the_apis_page_and_in_words_one_block_each() {
     );
     assert!(words.contains("logins: read, write, structure"), "{words}");
     assert!(words.contains("logins: read"), "{words}");
-    for line in [format!("{READERS}  read"), "ops  write".to_owned()] {
+    // "In words, a Group is printed with its source wherever both could be
+    // meant, which is every listing of entries (a Resource's Grants, ...)".
+    for line in [
+        format!("group {READERS} (directory)  read"),
+        "group ops (directory)  write".to_owned(),
+        "group ops (platform)  read".to_owned(),
+    ] {
         assert!(
             words.lines().any(|l| l.trim() == line),
-            "expected a Grant on a line `<group>  <access>`: {line:?}\n{words}"
+            "expected a Grant on a line `<group with its source>  <access>`: {line:?}\n{words}"
         );
     }
     assert!(

@@ -828,7 +828,23 @@
         "reason": "no-grant",
         "resource": "devops",
         "through": {
-          "group": "analysts"
+          "group": "analysts",
+          "source": "directory"
+        },
+        "user": "u-1"
+      }
+    },
+    {
+      "fix": "the User \"u-1\" holds only \"structure\" on \"devops\" and this operation needs \"read\": ask  for access; a Platform administrator can give it to the person, to a Group they are in, or to everyone",
+      "refusal": {
+        "contact": "",
+        "held": "structure",
+        "needed": "read",
+        "reason": "no-grant",
+        "resource": "devops",
+        "through": {
+          "group": "on-call",
+          "source": "platform"
         },
         "user": "u-1"
       }

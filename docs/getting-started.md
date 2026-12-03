@@ -155,7 +155,7 @@ vibe admin connect-oidc --domain vibe.example.com \
     --administrator-email you@example.com
 ```
 
-`--administrator-email` names you as the first Platform administrator (`--administrator-user <id>` and `--administrator-group <Group>` name a person by id or a Group of the identity provider; each may be given several times). `vibe admin administrators` shows and changes the list later.
+`--administrator-email` names you as the first Platform administrator (`--administrator-user <id>` and `--administrator-group <Group>` name a person by id or a Group of the identity provider, `--administrator-platform-group <Group>` a Group of the platform; each may be given several times). `vibe admin administrators` shows and changes the list later.
 
 Now `curl https://api.vibe.example.com/v1/installation` says `"sign_in":"oidc"`.
 
@@ -219,6 +219,8 @@ vibe share hello --email colleague@example.com
 vibe share hello --group engineering
 vibe share hello --everyone
 ```
+
+`--group` names a Group of the company's directory. When the directory has no Group that fits, a Platform administrator makes a Group of the platform and keeps its members by hand (`vibe admin group create on-call`, `vibe admin group members add on-call --email colleague@example.com`, or the Dashboard's Groups page), and it is named with `--platform-group on-call` wherever a Group is.
 
 ## What next
 

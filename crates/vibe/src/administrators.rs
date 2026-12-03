@@ -29,6 +29,17 @@
 //!   lock (it took it first, and its answer for it came), so it is waited
 //!   out, never read past. The rule is the registry's, made simpler: one
 //!   list, one generation.
+//!
+//! **The Groups of the platform and their members are followed by the same
+//! row, the same follower and the same rule** (crate::platform_groups): a
+//! second generation in the row (`groups_generation`), raised under the
+//! same lock by every write of a Group or its members; the follower reads
+//! both generations in one look, and each list again when its own moved. A
+//! write of the Groups whose answer is lost makes their memory unknown and
+//! wakes the follower, as for the list. The Groups are in this one memory
+//! rather than a third mechanism because the administrators' list names
+//! them: who is a Platform administrator is decided from both, under one
+//! follower that cannot have read one without the other's lock.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,12 +49,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use crate::log;
-use crate::platform_db::{Client, DbError, PlatformDatabase, Prepared, all, column};
+use crate::platform_db::{Client, DbError, FromRow, PlatformDatabase, Prepared, all, column};
+use crate::platform_groups::{GroupsMemory, Held, Reach, members_of_all};
 use crate::task::OwnedTask;
 use crate::user::{ProviderGroup, User, UserId};
 use crate::who::{
-    Address, AdministratorsBound, Asked, Entry, EntryKind, EntryView, Named, Person,
-    administrators_named, person_of,
+    Address, AdministratorsBound, Asked, Entry, EntryKind, EntryView, GroupsBound, Named, Person,
+    administrators_named, person_of, unknown_group,
 };
 
 /// The most entries the list holds.
@@ -53,6 +65,12 @@ pub const MAX_ADMINISTRATORS: i64 = 100;
 /// another process holds within this and the read's time (the contract
 /// gives 5 seconds; chosen by the agent).
 pub const FOLLOW_EVERY: Duration = Duration::from_secs(1);
+
+/// How often the follower looks while memory does not know the list or
+/// the Groups of the platform: a write whose answer was lost is read soon
+/// after its commit lands (chosen by the agent: ten looks a second, each
+/// one statement that does not wait for a lock).
+pub const FOLLOW_UNKNOWN_EVERY: Duration = Duration::from_millis(100);
 
 words! {
     /// Who added an entry, when it was not a User: `added_by`'s words.
@@ -95,37 +113,13 @@ pub enum Standing {
     NotKnown,
 }
 
-/// What memory holds of the list.
-enum Held {
-    Known {
-        generation: i64,
-        named: Arc<[Named]>,
-    },
-    Unknown,
-}
-
-impl Held {
-    /// The list at `generation` put in memory when memory does not know it
-    /// or holds an earlier one: memory never leads the platform database
-    /// and never goes back, whatever order a change and a look end in. The
-    /// one rule of a change installed and of a look.
-    fn take(&mut self, generation: i64, named: Arc<[Named]>) {
-        let later = match self {
-            Self::Known {
-                generation: had, ..
-            } => generation > *had,
-            Self::Unknown => true,
-        };
-        if later {
-            *self = Self::Known { generation, named };
-        }
-    }
-}
-
 /// The list in memory, followed from the platform database.
 pub struct Administrators {
     database: Arc<PlatformDatabase>,
-    held: RwLock<Held>,
+    held: RwLock<Held<[Named]>>,
+    /// The Groups of the platform and their members, followed by the same
+    /// row and the same follower.
+    groups: Arc<GroupsMemory>,
     /// Wakes the follower at once when memory became unknown.
     wake: Notify,
 }
@@ -166,6 +160,8 @@ pub enum Applied {
     /// More than [`MAX_ADMINISTRATORS`] after the change: the entries it
     /// added.
     TooMany(Vec<Entry>),
+    /// A Group of the platform named that is not there.
+    UnknownGroup(Named),
     /// The list would be empty (a connection that names nobody over an
     /// empty list).
     NoAdministrator,
@@ -316,6 +312,17 @@ pub async fn apply<C: Prepared>(
     empty: Empty,
 ) -> Result<Applied, DbError> {
     let generation = locked_generation(client).await?;
+    if let Some(unknown) = unknown_group(
+        client,
+        change.add.iter().filter_map(|asked| match asked {
+            Asked::Entry(named) => Some(named),
+            Asked::Email(_) => None,
+        }),
+    )
+    .await?
+    {
+        return Ok(Applied::UnknownGroup(unknown));
+    }
     let mut add: Vec<Named> = Vec::with_capacity(change.add.len());
     for asked in change.add {
         match asked {
@@ -492,25 +499,52 @@ pub async fn add_on_host(database: &PlatformDatabase, add: Vec<Asked>) -> Result
         .await
 }
 
+/// The two generations of the row, as one look reads them.
+struct Generations {
+    list: i64,
+    groups: i64,
+}
+
+impl FromRow for Generations {
+    type Error = DbError;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        Ok(Self {
+            list: column(row, "generation")?,
+            groups: column(row, "groups_generation")?,
+        })
+    }
+}
+
 impl Administrators {
-    /// The list read from the platform database, and its follower started.
+    /// The list and the Groups of the platform read from the platform
+    /// database, and their follower started.
     pub async fn load(database: Arc<PlatformDatabase>) -> Result<Loaded, DbError> {
-        let (generation, named) = database
+        let (generations, named, members) = database
             .pool()
             .run(async |client: &mut Client| {
-                let row = client
+                let transaction = client.transaction().await?;
+                let row = transaction
                     .query_one(
-                        "SELECT generation FROM administrators_generation WHERE id = 1",
+                        "SELECT generation, groups_generation FROM administrators_generation
+                          WHERE id = 1 FOR SHARE",
                         &[],
                     )
                     .await?;
-                let generation: i64 = column(&row, "generation")?;
-                Ok((generation, named_of(client).await?))
+                let generations = Generations::from_row(&row)?;
+                let named = named_of(&transaction).await?;
+                let members = members_of_all(&transaction).await?;
+                transaction.commit().await?;
+                Ok((generations, named, members))
             })
             .await?;
         let administrators = Arc::new(Self {
             database,
-            held: RwLock::new(Held::Known { generation, named }),
+            held: RwLock::new(Held::Known {
+                generation: generations.list,
+                value: named,
+            }),
+            groups: Arc::new(GroupsMemory::new(generations.groups, members)),
             wake: Notify::new(),
         });
         let task = OwnedTask::spawn(follow(Arc::clone(&administrators)));
@@ -528,16 +562,70 @@ impl Administrators {
         if stand_in.is_some_and(|group| user.is_in(group)) {
             return Standing::Administrator;
         }
+        let membership = self.groups.now();
+        let person = membership.person(user.id.as_str());
         match &*self.held.read() {
-            Held::Known { named, .. } => {
-                if named.iter().any(|n| n.names(user)) {
-                    Standing::Administrator
+            Held::Known { value: named, .. } => {
+                // An entry that names them decides; one naming a Group of
+                // the platform whose members memory does not know leaves it
+                // unknown, unless another names them.
+                let mut unknown = false;
+                for entry in named.iter() {
+                    match entry.reach(user, person) {
+                        Reach::In => return Standing::Administrator,
+                        Reach::Unknown => unknown = true,
+                        Reach::Out => {}
+                    }
+                }
+                if unknown {
+                    Standing::NotKnown
                 } else {
                     Standing::NotAnAdministrator
                 }
             }
             Held::Unknown => Standing::NotKnown,
         }
+    }
+
+    /// The Groups of the platform in memory: what every decision takes a
+    /// membership of.
+    pub fn groups(&self) -> &Arc<GroupsMemory> {
+        &self.groups
+    }
+
+    /// A change of the Groups committed in a transaction of this program's
+    /// from generation `from` to `to`: `change` applied to memory
+    /// ([`GroupsMemory::changed`]); the follower woken when memory could
+    /// not take it.
+    pub fn groups_changed(
+        &self,
+        from: i64,
+        to: i64,
+        change: impl FnOnce(&crate::platform_groups::Members) -> crate::platform_groups::Members,
+    ) {
+        match self.groups.changed(from, to, change) {
+            crate::platform_groups::Installed::Holds => {}
+            crate::platform_groups::Installed::Unknown => self.wake.notify_one(),
+        }
+    }
+
+    /// A binding at a sign-in that changed members, committed: put in
+    /// memory, one copy for all its Groups.
+    pub fn groups_bound(&self, bound: &GroupsBound) {
+        self.groups_changed(bound.from, bound.to, |members| {
+            let mut next = members.clone();
+            for group in &bound.groups {
+                next.set_group(&group.name, group.users.iter().map(String::as_str));
+            }
+            next
+        });
+    }
+
+    /// A write of the Groups whose answer was lost: their memory is
+    /// unknown until the follower has read them again.
+    pub fn groups_lost(&self) {
+        self.groups.lost();
+        self.wake.notify_one();
     }
 
     /// The list as kept, read from the platform database (a person's name
@@ -584,6 +672,13 @@ impl Administrators {
         self.install(bound.generation, bound.named.into());
     }
 
+    /// A change of the list committed by another writer of this program
+    /// (the removal of a Group of the platform), with the list as its
+    /// transaction left it at `generation`: put in memory.
+    pub fn list_changed(&self, generation: i64, named: Vec<Named>) {
+        self.install(generation, named.into());
+    }
+
     /// A write of the list whose answer was lost: memory is unknown until
     /// the follower has read the list in a way that cannot be earlier than
     /// the write.
@@ -599,45 +694,61 @@ impl Administrators {
 
     /// The generation memory holds, `None` when it is unknown.
     fn generation(&self) -> Option<i64> {
-        match &*self.held.read() {
-            Held::Known { generation, .. } => Some(*generation),
-            Held::Unknown => None,
-        }
+        self.held.read().generation()
     }
 
-    /// One look: the generation read `FOR SHARE NOWAIT` (a write on its
-    /// way is waited out), and the list when it moved or memory does not
-    /// know it.
+    /// One look: both generations read `FOR SHARE NOWAIT` (a write on its
+    /// way is waited out), and each list when its generation moved or
+    /// memory does not know it.
     async fn look(&self) -> Result<(), DbError> {
         let held = self.generation();
+        let held_groups = self.groups.generation();
         let read = self
             .database
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
+                // Row locks only: nothing of this transaction must last, so
+                // its commit need not wait to be flushed or replicated (a
+                // look whose commit waited would hold the row's lock, and
+                // keep every write of the lists waiting behind it).
+                transaction
+                    .batch_execute("SET LOCAL synchronous_commit = off")
+                    .await?;
                 let row = transaction
                     .query_one(
-                        "SELECT generation FROM administrators_generation WHERE id = 1 FOR SHARE NOWAIT",
+                        "SELECT generation, groups_generation FROM administrators_generation
+                          WHERE id = 1 FOR SHARE NOWAIT",
                         &[],
                     )
                     .await?;
-                let generation: i64 = column(&row, "generation")?;
-                if held == Some(generation) {
-                    return Ok(None);
-                }
-                let named = named_of(&transaction).await?;
+                let generations = Generations::from_row(&row)?;
+                let named = if held == Some(generations.list) {
+                    None
+                } else {
+                    Some(named_of(&transaction).await?)
+                };
+                let members = if held_groups == Some(generations.groups) {
+                    None
+                } else {
+                    Some(members_of_all(&transaction).await?)
+                };
                 transaction.commit().await?;
-                Ok(Some((generation, named)))
+                Ok((generations, named, members))
             })
             .await;
         match read {
-            Ok(Some((generation, named))) => {
+            Ok((generations, named, members)) => {
                 // A change made meanwhile may have put a later list in
                 // memory: memory never goes back (`Held::take`).
-                self.held.write().take(generation, named);
+                if let Some(named) = named {
+                    self.held.write().take(generations.list, named);
+                }
+                if let Some(members) = members {
+                    self.groups.take(generations.groups, members);
+                }
                 Ok(())
             }
-            Ok(None) => Ok(()),
             Err(error)
                 if error.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) =>
             {
@@ -654,10 +765,18 @@ impl Administrators {
 async fn follow(administrators: Arc<Administrators>) {
     let mut tick = tokio::time::interval(FOLLOW_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // While memory does not know the list or the Groups (a write whose
+    // answer was lost, still on its way), it is looked at again sooner: a
+    // request is answered `503` until then.
+    let mut soon = tokio::time::interval(FOLLOW_UNKNOWN_EVERY);
+    soon.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let said = crate::throttle::Throttle::default();
     loop {
+        let unknown =
+            administrators.generation().is_none() || administrators.groups.generation().is_none();
         tokio::select! {
             _ = tick.tick() => {}
+            _ = soon.tick(), if unknown => {}
             () = administrators.wake.notified() => {}
         }
         if let Err(error) = administrators.look().await
@@ -690,17 +809,14 @@ mod tests {
         );
     }
 
-    fn generation_of(held: &Held) -> Option<i64> {
-        match held {
-            Held::Known { generation, .. } => Some(*generation),
-            Held::Unknown => None,
-        }
+    fn generation_of(held: &Held<[Named]>) -> Option<i64> {
+        held.generation()
     }
 
     #[test]
     fn memory_takes_only_a_later_list() {
         let none: Arc<[Named]> = Arc::from(Vec::new());
-        let mut held = Held::Unknown;
+        let mut held: Held<[Named]> = Held::Unknown;
         held.take(5, Arc::clone(&none));
         assert_eq!(generation_of(&held), Some(5));
         // A change committed G+1 and was installed; a look that read G

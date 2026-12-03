@@ -8,6 +8,7 @@ use crate::log;
 use crate::platform_db::{Count, DbError, FromRow, column};
 use crate::who::{
     Asked, EntryKind, HolderView, Named, Resolved, resolved_to_add, resolved_to_remove,
+    unknown_group,
 };
 
 use super::read_back::ReadBack;
@@ -243,6 +244,15 @@ impl Resources {
                 // From the first statement on, an answer lost leaves the
                 // outcome unknown.
                 unsettled.arm();
+                // A Group of the platform named is there and stays there
+                // until this commits: asked before the Resource's lock, as
+                // a removal of the Group takes the Group's row first.
+                let unknown = match &asked {
+                    Asked::Entry(named) => {
+                        unknown_group(&transaction, std::iter::once(named)).await?
+                    }
+                    Asked::Email(_) => None,
+                };
                 let locked = transaction
                     .query_opt(
                         "SELECT grants_revision FROM resources
@@ -252,6 +262,10 @@ impl Resources {
                     .await?;
                 if locked.is_none() {
                     return Ok(WrittenGrant::NoSuchResource);
+                }
+                if let Some(unknown) = unknown {
+                    transaction.commit().await?;
+                    return Ok(WrittenGrant::UnknownGroup(unknown));
                 }
                 let holder = match resolved_to_add(&transaction, asked).await? {
                     Resolved::Named(holder) => holder,
@@ -382,6 +396,10 @@ impl Resources {
             Ok(WrittenGrant::AmbiguousEmail(email)) => {
                 unsettled.settled();
                 Ok(GrantWritten::AmbiguousEmail(email))
+            }
+            Ok(WrittenGrant::UnknownGroup(named)) => {
+                unsettled.settled();
+                Ok(GrantWritten::UnknownGroup(named))
             }
             Ok(WrittenGrant::NoSuchResource) => {
                 // Certain: the row is not there. Memory lets it go, and the
@@ -521,6 +539,7 @@ impl Resources {
             Ok(
                 WrittenGrant::Changed { .. }
                 | WrittenGrant::Unchanged { .. }
+                | WrittenGrant::UnknownGroup(_)
                 | WrittenGrant::TooMany,
             ) => Err(DbError::unexpected(
                 "a revoke's answer is not what a revoke writes",
@@ -601,6 +620,38 @@ impl Resources {
     pub fn binding_lost(&self, grants: &[crate::who::GrantBound]) {
         for grant in grants {
             if let Some(resource) = self.by_id(grant.resource_id) {
+                self.write_failed(&resource);
+            }
+        }
+    }
+}
+
+/// A Grant taken away by the removal of the Group of the platform that held
+/// it (crate::groups): its Resource and the Resource's counter after.
+#[derive(Debug)]
+pub struct GrantGone {
+    pub resource_id: i64,
+    pub revision: i64,
+}
+
+impl Resources {
+    /// Puts into memory what the removal of a Group of the platform
+    /// committed: on each Resource, `holder`'s Grant is gone, at its
+    /// revision, as a revoke's is.
+    pub fn holder_removed(&self, holder: &Named, gone: &[GrantGone]) {
+        for grant in gone {
+            if let Some(resource) = self.by_id(grant.resource_id) {
+                resource.uninstall(holder, grant.revision);
+            }
+        }
+    }
+
+    /// A removal whose answer was lost: each Resource it was taking a Grant
+    /// from is forgotten at once and read back, as for any write of a
+    /// Grant whose answer is lost.
+    pub fn removal_lost(&self, resource_ids: &[i64]) {
+        for id in resource_ids {
+            if let Some(resource) = self.by_id(*id) {
                 self.write_failed(&resource);
             }
         }

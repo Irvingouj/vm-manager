@@ -67,6 +67,7 @@ impl Api {
             Applied::AmbiguousEmail(email) => Err(ApiError::AmbiguousEmail(email)),
             Applied::LastAdministrator(removed) => Err(ApiError::LastAdministrator(removed)),
             Applied::TooMany(added) => Err(ApiError::TooManyAdministrators(added)),
+            Applied::UnknownGroup(named) => Err(ApiError::UnknownGroup(named)),
             Applied::SameInBoth(person) => Err(ApiError::Invalid {
                 problem: FormProblem::SameInBoth { person },
                 form: ADMINISTRATORS_FORM,
@@ -80,13 +81,14 @@ impl Api {
 
 /// `vibe setup administrator`'s change as the API would have answered it:
 /// what was made, or the refusal's body, its reason and message the API's
-/// (`ambiguous-email`, `too-many`).
+/// (`ambiguous-email`, `too-many`, `unknown-group`).
 pub fn made_on_host(applied: Applied) -> Result<Made, ErrorBody> {
     let error = match applied {
         Applied::Made(made) => return Ok(made),
         Applied::AmbiguousEmail(email) => ApiError::AmbiguousEmail(email),
         Applied::TooMany(added) => ApiError::TooManyAdministrators(added),
         Applied::LastAdministrator(removed) => ApiError::LastAdministrator(removed),
+        Applied::UnknownGroup(named) => ApiError::UnknownGroup(named),
         Applied::SameInBoth(person) => ApiError::Invalid {
             problem: FormProblem::SameInBoth { person },
             form: ADMINISTRATORS_FORM,

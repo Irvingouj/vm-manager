@@ -41,6 +41,7 @@ fn asked<'a>(grants: &'a [Grant<'a>], needed: AccessLevel) -> Question<'a> {
         user: USER,
         own_database: false,
         groups: &GROUPS,
+        platform_groups: &[],
         declared: Some(Write),
         registered: true,
         grants,

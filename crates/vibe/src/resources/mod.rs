@@ -273,6 +273,9 @@ pub enum GrantWritten {
     TooMany,
     /// More than one person is known by the address: nothing was written.
     AmbiguousEmail(String),
+    /// A Group of the platform named that is not there: nothing was
+    /// written.
+    UnknownGroup(Named),
     NoSuchResource,
     /// The program is still finding the Resource out: nothing was sent.
     Unknown,
@@ -301,12 +304,13 @@ enum WrittenGrant {
     TooMany,
     AmbiguousEmail(String),
     NoSuchResource,
+    UnknownGroup(Named),
 }
 
 pub use crate::resource_name::{Group, NotAGroup, NotAResourceName, ResourceName};
 pub use crate::user::fits_text;
 use crate::who::{Asked, Named, People, Resolved, resolved_to_add};
-pub use grants::{Confirmation, Confirmed, GrantWrite, confirmation};
+pub use grants::{Confirmation, Confirmed, GrantGone, GrantWrite, confirmation};
 use holders::Holders;
 
 /// Whether a Resource of `kind` takes `level`: a Storage Resource has
@@ -343,6 +347,10 @@ pub struct Resources {
     /// The readings of what memory does not know (Applications and
     /// Grants), shared with crate::registry: at most [`READ_BACKS`].
     reading_back: Arc<Semaphore>,
+    /// Who is in each Group of the platform (crate::administrators follows
+    /// it): what a Grant held by one is decided with, taken at each
+    /// decision.
+    groups: Arc<crate::platform_groups::GroupsMemory>,
 }
 
 /// The most readings of what memory does not know (an Application, a
@@ -379,6 +387,13 @@ macro_rules! RESOURCE_COLUMNS {
 pub(super) use RESOURCE_COLUMNS;
 
 impl Resources {
+    /// The Groups of the platform as memory knows them now: taken at
+    /// each decision, so that a change of members holds for the later
+    /// operations of a request in flight.
+    pub fn membership(&self) -> crate::platform_groups::Membership {
+        self.groups.now()
+    }
+
     /// Reads every Resource and Grant from the platform database. Each
     /// Resource's pool uses `limits`; each Storage Resource's directory is
     /// opened on `files`.
@@ -396,6 +411,7 @@ impl Resources {
         reading_back: Arc<Semaphore>,
         files: Arc<Files>,
         root: Option<Arc<crate::storage::Root>>,
+        groups: Arc<crate::platform_groups::GroupsMemory>,
     ) -> Result<Self, DbError> {
         let (locked, resources, grants) = database
             .pool()
@@ -445,6 +461,7 @@ impl Resources {
             forgotten: AtomicU64::new(0),
             unknown: AtomicUsize::new(0),
             reading_back,
+            groups,
         };
         let mut read: BTreeMap<i64, Holders> = BTreeMap::new();
         for row in &grants {

@@ -74,12 +74,13 @@ fn kind_words(kind: Option<ResourceKind>) -> &'static str {
 }
 
 listed! {
-    /// The five sections of the pages of Platform administrators, each with
+    /// The six sections of the pages of Platform administrators, each with
     /// the word the markup names it by (`parts`).
     pub(crate) Section {
         Applications,
         OperationLog,
         Resources,
+        Groups,
         Outbound,
         Installation,
     }
@@ -105,6 +106,12 @@ impl Section {
                 DashboardPattern::AdminResources.word(),
                 "Resources",
                 Icon::Database,
+            ),
+            Self::Groups => (
+                "groups",
+                DashboardPattern::AdminGroups.word(),
+                "Groups",
+                Icon::Group,
             ),
             Self::Outbound => (
                 "outbound",
@@ -156,7 +163,7 @@ fn sections(current: Section) -> Markup {
 }
 
 /// A page of one of the sections: the sections, then `main`.
-fn section_page(
+pub(super) fn section_page(
     status: StatusCode,
     viewer: &Viewer<'_>,
     section: Section,
@@ -173,7 +180,7 @@ fn section_page(
 }
 
 /// The heading of a section's page.
-fn page_title(title: &str) -> Markup {
+pub(super) fn page_title(title: &str) -> Markup {
     html! { h1.page-title { (title) } }
 }
 
@@ -1154,7 +1161,7 @@ fn administrator_who(named: &Named) -> &str {
 }
 
 /// Who added an entry, in words: a user id, or what each word means.
-fn added_by_words(added_by: &str) -> Markup {
+pub(super) fn added_by_words(added_by: &str) -> Markup {
     match AddedBy::of(added_by) {
         Some(AddedBy::SetupCredential) => html! { "the setup credential" },
         Some(AddedBy::Host) => html! { "a command on the host" },
@@ -1206,7 +1213,8 @@ fn administrator_form(form: &AdministratorForm) -> Markup {
     let choices = [
         (EntryKind::Email, "Email address"),
         (EntryKind::User, "User id"),
-        (EntryKind::Group, "Group"),
+        (EntryKind::Group, "A Group from the directory"),
+        (EntryKind::PlatformGroup, "A Group of the platform"),
     ];
     html! {
         form.card data-vm-form="administrator" aria-label="Add a Platform administrator" method="post" action=(DashboardPattern::AdminAdministrators.word()) {
@@ -1543,12 +1551,46 @@ pub(crate) struct GrantForm {
     pub(crate) kind_error: Option<String>,
     pub(crate) who_error: Option<String>,
     pub(crate) access_error: Option<String>,
+    /// Whether the error on `who` links to where Groups of the platform
+    /// are made.
+    pub(crate) who_points: WhoPoints,
+}
+
+/// Where the error on a form's `who` points a Platform administrator.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WhoPoints {
+    /// Nowhere: the words say it all.
+    #[default]
+    Nowhere,
+    /// To `/admin/groups`: no Group of the platform has the name typed.
+    ToGroups,
+}
+
+/// The words of `unknown-group` on a form's `who`.
+pub(crate) const UNKNOWN_GROUP_WORDS: &str =
+    "No Group of the platform has that name: check it, or make the Group first.";
+
+/// An error on `who`, with the link to the Groups of the platform when it
+/// points there.
+fn who_error(words: &str, points: WhoPoints) -> Markup {
+    html! {
+        p.field-error id="who-error" data-vm-field-error="who" {
+            (Icon::Cross.svg())
+            span {
+                (words)
+                @if points == WhoPoints::ToGroups {
+                    " " a href=(DashboardPattern::AdminGroups.word()) { "The Groups of the platform" }
+                }
+            }
+        }
+    }
 }
 
 /// The mark of the kind of a Grant's holder, named for a screen reader.
 fn holder_mark(kind: EntryKind) -> Markup {
     match kind {
         EntryKind::Group => theme::icon(Icon::Group, "The Group"),
+        EntryKind::PlatformGroup => theme::icon(Icon::Group, "A Group of the platform:"),
         EntryKind::User => theme::icon(Icon::Person, "A person:"),
         EntryKind::Email => theme::icon(Icon::Person, "A person by email address:"),
         EntryKind::Everyone => theme::icon(Icon::Everyone, "Everyone:"),
@@ -1680,7 +1722,7 @@ fn grant_row(
                         (person.row())
                         (no_effect(who))
                     }
-                    EntryKind::User => { (person.row()) }
+                    EntryKind::PlatformGroup | EntryKind::User => { (person.row()) }
                 }
             }
             span.lv-pill { (access) }
@@ -1715,6 +1757,9 @@ fn holder_name(holder: &Named) -> &str {
 fn holder_words(holder: &Named) -> String {
     match holder.stored_kind() {
         EntryKind::Group => format!("the Group {}", holder.stored_name()),
+        EntryKind::PlatformGroup => {
+            format!("the Group of the platform {}", holder.stored_name())
+        }
         EntryKind::User => format!("the person {}", holder.stored_name()),
         EntryKind::Email => format!("the address {}", holder.stored_name()),
         EntryKind::Everyone => "everyone who can sign in".to_owned(),
@@ -1732,8 +1777,9 @@ fn revoked_words(holder: &Named) -> String {
 
 /// The kinds of holder the form offers, in its order: its value and its
 /// words.
-const KINDS: [(EntryKind, &str); 4] = [
-    (EntryKind::Group, "A Group"),
+const KINDS: [(EntryKind, &str); 5] = [
+    (EntryKind::Group, "A Group from the directory"),
+    (EntryKind::PlatformGroup, "A Group of the platform"),
     (EntryKind::Email, "A person, by email address"),
     (EntryKind::User, "A person, by user id"),
     (EntryKind::Everyone, "Everyone who can sign in"),
@@ -1779,7 +1825,7 @@ fn grant_form(resource_name: &str, kind: ResourceKind, form: &GrantForm) -> Mark
                         aria-describedby=(described("who-help", "who-error", form.who_error.as_deref()))
                         aria-invalid=[form.who_error.is_some().then_some("true")];
                 }
-                @if let Some(words) = &form.who_error { (field_error("who", words)) }
+                @if let Some(words) = &form.who_error { (who_error(words, form.who_points)) }
             }
             div.field {
                 label for="access" { "Access" }
@@ -1873,7 +1919,7 @@ pub(crate) fn ambiguous_email(viewer: &Viewer<'_>, name: &str, email: &str) -> A
     )
 }
 
-fn field_error(field: &str, words: &str) -> Markup {
+pub(super) fn field_error(field: &str, words: &str) -> Markup {
     html! {
         p.field-error id={(field) "-error"} data-vm-field-error=(field) {
             (Icon::Cross.svg())
@@ -1968,6 +2014,9 @@ pub(crate) struct Noticed {
 fn notice_html(changed: GrantNotice, holder: &Named) -> Markup {
     let who = match holder.stored_kind() {
         EntryKind::Group => html! { "The Group " code { (holder.stored_name()) } },
+        EntryKind::PlatformGroup => {
+            html! { "The Group of the platform " code { (holder.stored_name()) } }
+        }
         EntryKind::User => html! { "The person " code { (holder.stored_name()) } },
         EntryKind::Email => html! { "The address " code { (holder.stored_name()) } },
         EntryKind::Everyone => html! { "Everyone who can sign in" },
@@ -2012,7 +2061,7 @@ pub(crate) fn confirm_revoke(
         Some(grant) => {
             let level = grant.level.word();
             let after = match kind {
-                EntryKind::Group => {
+                EntryKind::Group | EntryKind::PlatformGroup => {
                     "every Application stops reaching the Resource for the Group's members, unless another Grant reaches them."
                 }
                 EntryKind::User => {

@@ -92,6 +92,10 @@ enum Command {
     /// Every registered Resource: its description, your Access level, and
     /// whom to ask.
     Resources(tool::Output),
+    /// The Groups of the platform, by name, with their descriptions: the
+    /// Groups Platform administrators keep here, which can be named where
+    /// access is given.
+    Groups(tool::Output),
     /// The hosts Applications may call, as the Platform administrators
     /// listed them, and who added each.
     Outbound(tool::OutboundArgs),
@@ -448,6 +452,7 @@ fn main() -> ExitCode {
         Some(Command::SignOut(output)) => tool::run(tool::Command::SignOut(output)),
         Some(Command::Whoami(output)) => tool::run(tool::Command::Whoami(output)),
         Some(Command::Resources(output)) => tool::run(tool::Command::Resources(output)),
+        Some(Command::Groups(output)) => tool::run(tool::Command::Groups(output)),
         Some(Command::Outbound(args)) => tool::run(tool::Command::Outbound(args)),
         Some(Command::Applications(output)) => tool::run(tool::Command::Applications(output)),
         Some(Command::Pull(args)) => tool::run(tool::Command::Pull(args)),
@@ -869,7 +874,12 @@ fn added_words(view: &vibe::administrators::AddedView<'_>) -> String {
         for entry in &view.added {
             let who = entry.who();
             if entry.holder.named.group.is_some() {
-                writeln!(text, "  the Group {who}").ok();
+                let source = entry
+                    .holder
+                    .named
+                    .source
+                    .unwrap_or(vibe::who::Source::Directory);
+                writeln!(text, "  group {who} ({})", source.word()).ok();
             } else if entry.holder.named.pending == Some(true) {
                 writeln!(text, "  {who} (has not signed in yet)").ok();
             } else {

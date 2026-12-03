@@ -7,10 +7,14 @@
 //! over the Grants of other people: with 1,000 Grants on a Resource, a
 //! decision costs one look-up in a map of at most 1,000 for the person
 //! (about ten comparisons), one for each of their Groups, and one read of
-//! everyone's.
+//! everyone's. A Group of the platform's Grant reaches the members memory
+//! knows of it now (crate::platform_groups): the person looked up once,
+//! then one look-up of the Group and one of its set for each such Grant
+//! on the Resource, whatever the number of Groups the person is in.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::platform_groups::{Membership, Reach};
 use crate::resource_name::Group;
 use crate::user::UserId;
 use crate::who::{EntryKind, Named};
@@ -22,6 +26,12 @@ use super::resource::Granted;
 pub(crate) struct Holders {
     everyone: Option<Granted>,
     groups: BTreeMap<Group, Granted>,
+    /// The Groups of the platform's, by name.
+    platform_groups: BTreeMap<Group, Granted>,
+    /// Of those, the names that break the rule of a Group (edited by
+    /// hand): listed as written, they reach nobody. Decided when the Grant
+    /// is put in memory, so that a decision does not check a name.
+    odd_platform_groups: BTreeSet<Group>,
     people: BTreeMap<UserId, Granted>,
     /// A stored id that fails the rule of a `UserId` (edited by hand): it
     /// is listed as written and reaches nobody.
@@ -37,6 +47,7 @@ impl Holders {
     pub(crate) fn len(&self) -> usize {
         usize::from(self.everyone.is_some())
             + self.groups.len()
+            + self.platform_groups.len()
             + self.people.len()
             + self.odd_people.len()
             + self.pending.len()
@@ -83,6 +94,8 @@ impl Holders {
             Named::Everyone => self.everyone.as_ref(),
             Named::Group(group) => self.groups.get(group.as_str()),
             Named::OddGroup(text) => self.groups.get(text.as_str()),
+            Named::PlatformGroup(group) => self.platform_groups.get(group.as_str()),
+            Named::OddPlatformGroup(text) => self.platform_groups.get(text.as_str()),
             Named::User(id) => self.people.get(id.as_str()),
             Named::OddUser(text) => self.odd_people.get(text.as_str()),
             Named::Pending(address) => self.pending_of(address.as_str()),
@@ -96,6 +109,8 @@ impl Holders {
             Named::Everyone => self.everyone.as_mut(),
             Named::Group(group) => self.groups.get_mut(group.as_str()),
             Named::OddGroup(text) => self.groups.get_mut(text.as_str()),
+            Named::PlatformGroup(group) => self.platform_groups.get_mut(group.as_str()),
+            Named::OddPlatformGroup(text) => self.platform_groups.get_mut(text.as_str()),
             Named::User(id) => self.people.get_mut(id.as_str()),
             Named::OddUser(text) => self.odd_people.get_mut(text.as_str()),
             Named::Pending(address) => self.pending_of_mut(address.as_str()),
@@ -113,6 +128,15 @@ impl Holders {
             }
             Named::OddGroup(text) => {
                 self.groups.insert(Group::from_stored(text), granted);
+            }
+            Named::PlatformGroup(group) => {
+                self.platform_groups.insert(group, granted);
+            }
+            Named::OddPlatformGroup(text) => {
+                let group = Group::from_stored(text);
+                // Copied once, when a Grant edited by hand is put in memory.
+                self.odd_platform_groups.insert(group.clone());
+                self.platform_groups.insert(group, granted);
             }
             Named::User(id) => {
                 self.people.insert(id, granted);
@@ -141,6 +165,11 @@ impl Holders {
             Named::Everyone => self.everyone.take(),
             Named::Group(group) => self.groups.remove(group.as_str()),
             Named::OddGroup(text) => self.groups.remove(text.as_str()),
+            Named::PlatformGroup(group) => self.platform_groups.remove(group.as_str()),
+            Named::OddPlatformGroup(text) => {
+                self.odd_platform_groups.remove(text.as_str());
+                self.platform_groups.remove(text.as_str())
+            }
             Named::User(id) => self.people.remove(id.as_str()),
             Named::OddUser(text) => self.odd_people.remove(text.as_str()),
             Named::Pending(address) => {
@@ -156,13 +185,37 @@ impl Holders {
 
     /// The Grants that reach the User `user` in `groups`, as the
     /// Authorization decision takes them, into `out`: their own, each of
-    /// their Groups', everyone's. One look-up each.
+    /// their Groups' from the directory, each Group of the platform's whose
+    /// member `membership` says they are (its name also into `platform`),
+    /// everyone's. One look-up each. `None` when a Group of the platform
+    /// holds a Grant here and memory does not know its members now: never
+    /// decided on a guess.
     pub(crate) fn reaching<'a>(
         &'a self,
         user: &str,
         groups: &[&str],
+        membership: &Membership,
         out: &mut Vec<authz::Grant<'a>>,
-    ) {
+        platform: &mut Vec<&'a str>,
+    ) -> Option<()> {
+        // The person looked up once, whatever the number of Grants.
+        let person = membership.person(user);
+        for (group, granted) in &self.platform_groups {
+            if !self.odd_platform_groups.is_empty() && self.odd_platform_groups.contains(group) {
+                continue;
+            }
+            match person.reach(group) {
+                Reach::In => {
+                    platform.push(group.as_str());
+                    out.push(authz::Grant {
+                        holder: authz::Holder::PlatformGroup(group.as_str()),
+                        level: granted.level,
+                    });
+                }
+                Reach::Out => {}
+                Reach::Unknown => return None,
+            }
+        }
         if let Some((id, granted)) = self.people.get_key_value(user) {
             out.push(authz::Grant {
                 holder: authz::Holder::User(id.as_str()),
@@ -188,22 +241,39 @@ impl Holders {
                 level: granted.level,
             });
         }
+        Some(())
+    }
+
+    /// How many Grants Groups of the platform hold: what one decision
+    /// looks up membership for.
+    pub(crate) fn platform_group_count(&self) -> usize {
+        self.platform_groups.len()
     }
 
     /// Each Grant in the API's order (everyone's first, then Groups by
-    /// Group in byte order, then people by id in byte order, then pending
-    /// addresses by address in byte order), with what holds it.
+    /// name in byte order, of two of one name the directory's first, then
+    /// people by id in byte order, then pending addresses by address in
+    /// byte order), with what holds it.
     pub(crate) fn each(&self) -> impl Iterator<Item = HeldBy<'_>> {
         let everyone = self.everyone.iter().map(|granted| HeldBy {
             kind: EntryKind::Everyone,
             name: "",
             granted,
         });
-        let groups = self.groups.iter().map(|(group, granted)| HeldBy {
+        let directory = self.groups.iter().map(|(group, granted)| HeldBy {
             kind: EntryKind::Group,
             name: group.as_str(),
             granted,
         });
+        let platform = self.platform_groups.iter().map(|(group, granted)| HeldBy {
+            kind: EntryKind::PlatformGroup,
+            name: group.as_str(),
+            granted,
+        });
+        let groups = Merged {
+            directory: directory.peekable(),
+            platform: platform.peekable(),
+        };
         let people = self.people.iter().map(|(id, granted)| HeldBy {
             kind: EntryKind::User,
             name: id.as_str(),
@@ -224,6 +294,34 @@ impl Holders {
             .chain(people)
             .chain(odd)
             .chain(pending)
+    }
+}
+
+/// The Grants of both kinds of Group in one order: by name in byte order,
+/// of two of one name the directory's first.
+struct Merged<D: Iterator, P: Iterator> {
+    directory: std::iter::Peekable<D>,
+    platform: std::iter::Peekable<P>,
+}
+
+impl<'a, D, P> Iterator for Merged<D, P>
+where
+    D: Iterator<Item = HeldBy<'a>>,
+    P: Iterator<Item = HeldBy<'a>>,
+{
+    type Item = HeldBy<'a>;
+
+    fn next(&mut self) -> Option<HeldBy<'a>> {
+        let directory_first = match (self.directory.peek(), self.platform.peek()) {
+            (Some(d), Some(p)) => d.name.as_bytes() <= p.name.as_bytes(),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if directory_first {
+            self.directory.next()
+        } else {
+            self.platform.next()
+        }
     }
 }
 

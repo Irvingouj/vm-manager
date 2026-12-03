@@ -82,7 +82,7 @@ fn count(map: &Value, key: &str) -> usize {
 // --- A flood of calls that are not awaited --------------------------------------
 
 #[test]
-fn a_flood_of_calls_to_a_host_not_listed_is_refused_72_at_most_and_unavailable_for_the_rest() {
+fn a_flood_of_calls_to_a_host_not_listed_is_refused_first_and_unavailable_past_the_bound() {
     let o = Outbound::start();
     let (response, rise) = flood(
         &o,
@@ -94,14 +94,20 @@ fn a_flood_of_calls_to_a_host_not_listed_is_refused_72_at_most_and_unavailable_f
     let counts = response.json();
     let refused = count(&counts["refused"], "host-not-listed");
     let unavailable = count(&counts["failed"], "unavailable");
-    // A refused call stops counting once it is answered, so a few more than
-    // 72 may be refused while the loop is still making calls: what is
-    // promised is that the bound bites (some are `unavailable`, with no
-    // entry) and that every refused call has its entry.
+    // "A refused call counts until its entry is written and its refusal
+    // given": how many of the 5,000 find the bound full depends on how fast
+    // the refusals are given while the loop is still making calls, from none
+    // (each refused before the next is made) to all past the 72nd. What holds
+    // at any speed: no call finds the bound full before 72 are made, so at
+    // least 72 are refused; every call is one or the other; each refused
+    // call has its entry and each `unavailable` one has none and a `limit`
+    // record. That the bound bites at all is proven, at any speed, by the
+    // flood of calls that are never answered (below).
     assert!(
-        refused >= 72 && unavailable >= 1,
-        "expected the first 72 calls refused `host-not-listed` and the bound to bite on the rest, got {refused} refused and {unavailable} unavailable: {counts}"
+        refused >= 72,
+        "expected at least the first 72 calls refused `host-not-listed`, got {refused} refused and {unavailable} unavailable: {counts}"
     );
+    eprintln!("MEASURED flood to a host not listed: {refused} refused, {unavailable} unavailable");
     assert_eq!(
         refused + unavailable,
         FLOOD,

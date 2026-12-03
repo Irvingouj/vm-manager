@@ -60,6 +60,7 @@ mod credentials;
 mod error;
 mod extract;
 mod forms;
+mod groups;
 mod inputs;
 mod outbound;
 mod queries;
@@ -76,8 +77,12 @@ pub(crate) use applications::ListChanged;
 pub(crate) use error::{ApiError, Unidentified};
 use extract::{Administrators, Anyone, ApiRoute, Finished, SetupOrAdministrators, Then, Users};
 pub(crate) use extract::{Caller, Callers, RequestId};
+pub(crate) use forms::{DescribeIn, GroupIn};
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
-pub(crate) use queries::{Given, HolderQuery, LogFilter, LogParams, LogProblem, LogQuery};
+pub(crate) use inputs::group_segment;
+pub(crate) use queries::{
+    Given, HolderProblem, HolderQuery, LogFilter, LogParams, LogProblem, LogQuery,
+};
 pub(crate) use wire::{AdminResourceView, AdminResourcesView};
 
 /// How the installation signs people in, as the API needs it.
@@ -140,6 +145,8 @@ pub struct Api {
     readings: tokio::sync::Semaphore,
     /// The checks of logins running now: at most [`CHECKS_AT_ONCE`].
     checks: tokio::sync::Semaphore,
+    /// The Groups of the platform.
+    groups: crate::groups::Groups,
 }
 
 /// At most this many checks of logins run at once in the program; a third
@@ -200,7 +207,14 @@ impl Api {
         domain: Arc<str>,
         signing: Signing,
     ) -> Self {
+        let groups = crate::groups::Groups::new(
+            Arc::clone(&signing.database),
+            Arc::clone(&signing.administrators),
+            Arc::clone(&resources),
+            Arc::clone(&registry),
+        );
         Self {
+            groups,
             registry,
             resources,
             outbound,
@@ -227,6 +241,11 @@ impl Api {
         self.signing
             .administrators
             .standing(user, stand_in.as_ref())
+    }
+
+    /// The Groups of the platform.
+    pub(crate) fn groups(&self) -> &crate::groups::Groups {
+        &self.groups
     }
 
     /// The administrators' list.
@@ -543,6 +562,30 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
             .administrators()
             .get(Administrators, administrators::list::<H>)
             .post(Administrators, administrators::change::<H>)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::Groups,
+        &route()
+            .administrators()
+            .get(Users, groups::list::<H>)
+            .post(Administrators, groups::create::<H>)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::Group,
+        &route()
+            .administrators()
+            .get(Administrators, groups::show::<H>)
+            .post(Administrators, groups::describe::<H>)
+            .delete(Administrators, groups::remove::<H>)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::GroupMembers,
+        &route()
+            .administrators()
+            .post(Administrators, groups::members::<H>)
             .finish(),
     );
     table.register(

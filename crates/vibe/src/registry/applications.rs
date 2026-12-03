@@ -17,7 +17,7 @@ use super::types::{
     Lists, ListsWrittenBy, LostWrite, Named, ShownApplication, ShownPerson, Standing,
     StoredDeclaration,
 };
-use crate::who::{Resolved, resolved_to_add};
+use crate::who::{Asked, Resolved, resolved_to_add, unknown_group};
 
 impl FromRow for ListedApplication {
     type Error = DbError;
@@ -345,6 +345,17 @@ impl Registry {
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
+                // A Group of the platform named is there, and stays there
+                // until this commits: asked before the Application's lock,
+                // as a removal of the Group takes the Group's row first.
+                let unknown = unknown_group(
+                    &transaction,
+                    change.add.iter().filter_map(|asked| match asked {
+                        Asked::Entry(named) => Some(named),
+                        Asked::Email(_) => None,
+                    }),
+                )
+                .await?;
                 let found = transaction
                     .query_opt(
                         concat!(
@@ -361,6 +372,9 @@ impl Registry {
                 let Locked { id, contributor } = Locked::from_row(&found)?;
                 if !contributor {
                     return Ok(Changed::NotAContributor);
+                }
+                if let Some(unknown) = unknown {
+                    return Ok(Changed::UnknownGroup(unknown));
                 }
                 // An address is the person known by it; nobody, it is kept
                 // pending (added) or names the pending entry (removed).
@@ -389,12 +403,13 @@ impl Registry {
                 if let Some(at) = add.iter().position(|a| remove.contains(a)) {
                     return Ok(Changed::SameInBoth(match add.swap_remove(at) {
                         Named::User(name) => name.into_string(),
-                        Named::Group(name) => name.into_string(),
+                        Named::Group(name) | Named::PlatformGroup(name) => name.into_string(),
                         Named::Pending(address) => address.into_string(),
                         Named::Everyone => "everyone".to_owned(),
-                        Named::OddUser(name) | Named::OddGroup(name) | Named::OddPending(name) => {
-                            name
-                        }
+                        Named::OddUser(name)
+                        | Named::OddGroup(name)
+                        | Named::OddPlatformGroup(name)
+                        | Named::OddPending(name) => name,
                     }));
                 }
                 let removed = removed_from(&transaction, id, list, &remove).await?;

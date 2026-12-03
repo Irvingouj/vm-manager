@@ -32,6 +32,7 @@ use authz::AccessLevel;
 use crate::application_name::ApplicationName;
 use crate::calendar::Finite;
 use crate::platform_db::{DbError, FromRow, Prepared, all, column};
+use crate::platform_groups::{Member, Reach};
 use crate::resource_name::{Group, ResourceName};
 use crate::user::{User, UserId, fits_text};
 use crate::words::Stored;
@@ -103,7 +104,10 @@ words! {
     /// it, and as the Dashboard's forms and the tool's options name it.
     EntryKind {
         User => "user",
+        /// A Group from the directory.
         Group => "group",
+        /// A Group of the platform (crate::platform_groups).
+        PlatformGroup => "platform-group",
         Everyone => "everyone",
         /// A person who has not signed in yet, by an address.
         Email => "email",
@@ -112,13 +116,28 @@ words! {
 
 sql_words!(EntryKind, "an entry of a list of an unknown kind");
 
+words! {
+    /// Where a Group comes from (blackbox/CONTRACT.md, "Groups of the
+    /// platform: A Group has a source"): said beside every Group answered,
+    /// and read in a request (absent: the directory's).
+    Source {
+        /// A name the identity provider reports at a sign-in.
+        Directory => "directory",
+        /// Made in the platform, its members kept there by hand.
+        Platform => "platform",
+    }
+}
+
 /// What an entry of a list names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Named {
     /// A person, by their user id.
     User(UserId),
-    /// A Group.
+    /// A Group from the directory.
     Group(Group),
+    /// A Group of the platform: its members are kept by the platform
+    /// (crate::platform_groups).
+    PlatformGroup(Group),
     /// Every User who can sign in (shared with only).
     Everyone,
     /// A person who has not signed in here yet, by an address: the entry
@@ -133,6 +152,8 @@ pub enum Named {
     /// A stored Group that fails the rule of a `Group`, as written; it
     /// names no Group of anyone.
     OddGroup(String),
+    /// The same, of a Group of the platform.
+    OddPlatformGroup(String),
     /// A stored address that fails the rule of an [`Address`], as written;
     /// it names nobody and binds nobody.
     OddPending(String),
@@ -144,6 +165,7 @@ impl Named {
         match self {
             Self::User(_) | Self::OddUser(_) => EntryKind::User,
             Self::Group(_) | Self::OddGroup(_) => EntryKind::Group,
+            Self::PlatformGroup(_) | Self::OddPlatformGroup(_) => EntryKind::PlatformGroup,
             Self::Everyone => EntryKind::Everyone,
             Self::Pending(_) | Self::OddPending(_) => EntryKind::Email,
         }
@@ -154,9 +176,12 @@ impl Named {
     pub fn stored_name(&self) -> &str {
         match self {
             Self::User(id) => id.as_str(),
-            Self::Group(group) => group.as_str(),
+            Self::Group(group) | Self::PlatformGroup(group) => group.as_str(),
             Self::Pending(address) => address.as_str(),
-            Self::OddUser(text) | Self::OddGroup(text) | Self::OddPending(text) => text,
+            Self::OddUser(text)
+            | Self::OddGroup(text)
+            | Self::OddPlatformGroup(text)
+            | Self::OddPending(text) => text,
             Self::Everyone => "",
         }
     }
@@ -177,6 +202,10 @@ impl Named {
                 Ok(group) => Self::Group(group),
                 Err(_) => Self::OddGroup(name),
             },
+            EntryKind::PlatformGroup => match Group::new(&name) {
+                Ok(group) => Self::PlatformGroup(group),
+                Err(_) => Self::OddPlatformGroup(name),
+            },
             EntryKind::Everyone => Self::Everyone,
             EntryKind::Email => match Address::check(&name) {
                 Ok(()) => Self::Pending(Address(name)),
@@ -185,14 +214,29 @@ impl Named {
         }
     }
 
-    /// Whether it names `user` (them, one of their Groups, or everyone).
-    pub fn names(&self, user: &User) -> bool {
+    /// Whether it names `user` (them, one of their Groups from the
+    /// directory, one of the Groups of the platform `membership` says
+    /// they are in, or everyone): the one decision of every list. A Group
+    /// of the platform whose members memory does not know now is
+    /// [`Reach::Unknown`], never a guess.
+    pub fn reach(&self, user: &User, person: Member<'_>) -> Reach {
         match self {
-            Self::User(id) => id.as_str() == user.id.as_str(),
-            Self::Group(group) => group.includes(user),
-            Self::Everyone => true,
-            Self::Pending(_) | Self::OddUser(_) | Self::OddGroup(_) | Self::OddPending(_) => false,
+            Self::User(id) if id.as_str() == user.id.as_str() => Reach::In,
+            Self::Group(group) if group.includes(user) => Reach::In,
+            Self::User(_) | Self::Group(_) => Reach::Out,
+            Self::PlatformGroup(group) => person.reach(group),
+            Self::Everyone => Reach::In,
+            Self::Pending(_)
+            | Self::OddUser(_)
+            | Self::OddGroup(_)
+            | Self::OddPlatformGroup(_)
+            | Self::OddPending(_) => Reach::Out,
         }
+    }
+
+    /// Whether it is a Group of the platform.
+    pub fn is_platform_group(&self) -> bool {
+        matches!(self, Self::PlatformGroup(_) | Self::OddPlatformGroup(_))
     }
 
     /// Whether it is a person (named by id), for the members a person's
@@ -340,6 +384,41 @@ pub async fn resolved_to_remove<C: Prepared>(
     resolved_to_add(client, asked).await
 }
 
+/// The first of the Groups of the platform `named` names that is not there,
+/// read in `client`'s transaction (the one that writes the entries): the
+/// one decision of `unknown-group`, for every list. Each one that is there
+/// is locked `FOR KEY SHARE` until that transaction ends, so a removal of
+/// the Group (which takes its row `FOR UPDATE` before it takes away the
+/// entries that name it) waits for the write, and a write after the
+/// removal finds no Group: no entry is left naming nothing. Nothing is
+/// read when no entry is a Group of the platform. Every writer asks this
+/// before it takes its own list's lock (the removal's order: the Group's
+/// row, then the lists').
+pub async fn unknown_group<'a, C: Prepared>(
+    client: &C,
+    named: impl Iterator<Item = &'a Named>,
+) -> Result<Option<Named>, DbError> {
+    let groups: Vec<&Named> = named.filter(|n| n.is_platform_group()).collect();
+    if groups.is_empty() {
+        return Ok(None);
+    }
+    let names: Vec<&str> = groups.iter().map(|n| n.stored_name()).collect();
+    let rows = client
+        .query(
+            "SELECT name FROM platform_groups WHERE name = ANY ($1) ORDER BY id FOR KEY SHARE",
+            &[&names],
+        )
+        .await?;
+    let found: Vec<String> = rows
+        .iter()
+        .map(|row| column(row, "name"))
+        .collect::<Result<_, _>>()?;
+    Ok(groups
+        .into_iter()
+        .find(|n| !found.iter().any(|f| f == n.stored_name()))
+        .cloned())
+}
+
 /// A person's name and email as the platform last read them at a sign-in.
 #[derive(Clone, Debug, Default)]
 pub struct PersonShown {
@@ -418,6 +497,9 @@ pub enum Takes {
     PeopleAndEveryone,
     /// A person by id or by address, a Group (the administrators).
     Administrators,
+    /// A person by id or by address only (the members of a Group of the
+    /// platform: a Group is not a member of a Group).
+    Members,
 }
 
 /// A member that, when it is there, is a `T`: `null` is not (a member that
@@ -432,7 +514,8 @@ where
 
 /// One entry of a change or of a connection, as a body holds it: exactly
 /// one of `user`, `group`, `email` and `everyone` (for whom an Application
-/// is shared with only, and only `true`). The one reader of an entry, and
+/// is shared with only, and only `true`); beside `group`, `source` (absent:
+/// the directory's). The one reader of an entry, and
 /// of whom a Grant's body, a query and the Dashboard's form name: they
 /// build one of the members they read ([`EntryIn::read`]).
 #[derive(Default, Deserialize)]
@@ -446,6 +529,8 @@ pub struct EntryIn {
     pub(crate) email: Option<String>,
     #[serde(default, deserialize_with = "given")]
     pub(crate) everyone: Option<bool>,
+    #[serde(default, deserialize_with = "given")]
+    pub(crate) source: Option<Source>,
 }
 
 /// Why an entry of a body is not taken: the sentence, never a value.
@@ -483,10 +568,24 @@ impl EntryIn {
                 Takes::Administrators => {
                     "everyone cannot be an administrator: name a person or a Group"
                 }
+                Takes::Members => {
+                    "everyone cannot be a member of a Group: name a person by user or email"
+                }
                 Takes::People | Takes::PeopleAndEveryone => {
                     "everyone cannot be a Contributor: name a person or a Group"
                 }
             }));
+        }
+        if self.source.is_some() && group.is_none() {
+            return Err(EntryProblem::Fixed(
+                "source names where a Group comes from: give it beside group",
+            ));
+        }
+        let platform = self.source == Some(Source::Platform);
+        if group.is_some() && takes == Takes::Members {
+            return Err(EntryProblem::Fixed(
+                "a Group cannot be a member of a Group: name a person by user or email",
+            ));
         }
         match (user, group, email, everyone) {
             // Both texts passed `fits_text` above, which is the rule of both
@@ -495,7 +594,13 @@ impl EntryIn {
                 .map(|id| Asked::Entry(Named::User(id)))
                 .map_err(|_| EntryProblem::Bounds { member: "user" }),
             (None, Some(group), None, false) => Group::from_owned(group)
-                .map(|group| Asked::Entry(Named::Group(group)))
+                .map(|group| {
+                    Asked::Entry(if platform {
+                        Named::PlatformGroup(group)
+                    } else {
+                        Named::Group(group)
+                    })
+                })
                 .map_err(|_| EntryProblem::Bounds { member: "group" }),
             (None, None, Some(email), false) => {
                 if Address::check(&email).is_err() {
@@ -514,15 +619,18 @@ impl EntryIn {
     }
 }
 
-/// What an entry names: `user`, `group`, `everyone: true`, or a pending
-/// address (`email` beside it in [`EntryView`], and `pending: true`), one
-/// of them.
+/// What an entry names: `user`, `group` with its `source`, `everyone:
+/// true`, or a pending address (`email` beside it in [`EntryView`], and
+/// `pending: true`), one of them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NamedView<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<Cow<'a, str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<Cow<'a, str>>,
+    /// Beside `group`, always.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub everyone: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -530,18 +638,43 @@ pub struct NamedView<'a> {
 }
 
 impl<'a> NamedView<'a> {
-    pub fn of(named: &'a Named) -> Self {
-        let mut view = Self {
+    /// Names nothing yet.
+    fn nothing() -> Self {
+        Self {
             user: None,
             group: None,
+            source: None,
             everyone: None,
             pending: None,
-        };
+        }
+    }
+
+    /// A Group of `source`.
+    fn group_of(name: Cow<'a, str>, source: Source) -> Self {
+        Self {
+            group: Some(name),
+            source: Some(source),
+            ..Self::nothing()
+        }
+    }
+
+    pub fn of(named: &'a Named) -> Self {
+        let mut view = Self::nothing();
         match named {
             Named::User(id) => view.user = Some(Cow::Borrowed(id.as_str())),
             Named::OddUser(id) => view.user = Some(Cow::Borrowed(id.as_str())),
-            Named::Group(group) => view.group = Some(Cow::Borrowed(group.as_str())),
-            Named::OddGroup(group) => view.group = Some(Cow::Borrowed(group.as_str())),
+            Named::Group(group) => {
+                return Self::group_of(Cow::Borrowed(group.as_str()), Source::Directory);
+            }
+            Named::OddGroup(group) => {
+                return Self::group_of(Cow::Borrowed(group.as_str()), Source::Directory);
+            }
+            Named::PlatformGroup(group) => {
+                return Self::group_of(Cow::Borrowed(group.as_str()), Source::Platform);
+            }
+            Named::OddPlatformGroup(group) => {
+                return Self::group_of(Cow::Borrowed(group.as_str()), Source::Platform);
+            }
             Named::Everyone => view.everyone = Some(true),
             Named::Pending(_) | Named::OddPending(_) => view.pending = Some(true),
         }
@@ -652,17 +785,17 @@ impl<'a> HolderView<'a> {
 
 impl<'a> NamedView<'a> {
     /// The Grant that decided, as the Authorization decision names it: a
-    /// person, a Group or everyone (`through`).
+    /// person, a Group of either source or everyone (`through`).
     pub fn of_holder(holder: authz::Holder<'a>) -> Self {
-        let mut view = Self {
-            user: None,
-            group: None,
-            everyone: None,
-            pending: None,
-        };
+        let mut view = Self::nothing();
         match holder {
             authz::Holder::User(id) => view.user = Some(Cow::Borrowed(id)),
-            authz::Holder::Group(group) => view.group = Some(Cow::Borrowed(group)),
+            authz::Holder::Group(group) => {
+                return Self::group_of(Cow::Borrowed(group), Source::Directory);
+            }
+            authz::Holder::PlatformGroup(group) => {
+                return Self::group_of(Cow::Borrowed(group), Source::Platform);
+            }
             authz::Holder::Everyone => view.everyone = Some(true),
         }
         view
@@ -673,7 +806,10 @@ impl<'a> NamedView<'a> {
         if self.user.is_some() {
             EntryKind::User
         } else if self.group.is_some() {
-            EntryKind::Group
+            match self.source {
+                Some(Source::Platform) => EntryKind::PlatformGroup,
+                Some(Source::Directory) | None => EntryKind::Group,
+            }
         } else if self.pending == Some(true) {
             EntryKind::Email
         } else {
@@ -690,16 +826,16 @@ impl<'a> NamedView<'a> {
     /// The Grant that decided as two columns store it (`through_kind`,
     /// `through_name`): `None` when the kind is null.
     pub fn stored(kind: Option<EntryKind>, name: Option<String>) -> Option<NamedView<'static>> {
-        let text = Some(Cow::Owned(name.unwrap_or_default()));
-        let mut view = NamedView {
-            user: None,
-            group: None,
-            everyone: None,
-            pending: None,
-        };
+        let text = Cow::Owned(name.unwrap_or_default());
+        let mut view = NamedView::nothing();
         match kind? {
-            EntryKind::User => view.user = text,
-            EntryKind::Group => view.group = text,
+            EntryKind::User => view.user = Some(text),
+            // A Group that decided before Groups of the platform were is
+            // the directory's.
+            EntryKind::Group => return Some(NamedView::group_of(text, Source::Directory)),
+            EntryKind::PlatformGroup => {
+                return Some(NamedView::group_of(text, Source::Platform));
+            }
             EntryKind::Everyone => view.everyone = Some(true),
             // No decision is made through an address: not stored.
             EntryKind::Email => return None,
@@ -714,6 +850,7 @@ impl<'a> NamedView<'a> {
         NamedView {
             user: owned(self.user),
             group: owned(self.group),
+            source: self.source,
             everyone: self.everyone,
             pending: self.pending,
         }
@@ -763,6 +900,8 @@ words! {
         Sharing => "sharing",
         /// An Application's Contributors.
         Contributors => "contributors",
+        /// The members of a Group of the platform.
+        GroupMembers => "group-members",
     }
 }
 
@@ -823,6 +962,24 @@ pub struct AdministratorsBound {
     pub named: Vec<Named>,
 }
 
+/// The Groups of the platform a binding changed the members of, in the same
+/// transaction: the generation it found and the one it left, and each
+/// Group's members by id as it left them (crate::platform_groups installs
+/// them over what memory holds).
+#[derive(Debug)]
+pub struct GroupsBound {
+    pub from: i64,
+    pub to: i64,
+    pub groups: Vec<GroupUsers>,
+}
+
+/// One Group of the platform and its members by id.
+#[derive(Debug)]
+pub struct GroupUsers {
+    pub name: String,
+    pub users: Vec<String>,
+}
+
 /// A pending Grant made a person's by a binding: the person's Grant on the
 /// Resource as the binding left it, its revision and the Resource's counter
 /// (crate::resources installs it over what memory holds).
@@ -844,6 +1001,7 @@ pub struct GrantBound {
 #[derive(Debug, Default)]
 pub struct Bound {
     pub administrators: Option<AdministratorsBound>,
+    pub groups: Option<GroupsBound>,
     pub grants: Vec<GrantBound>,
     /// The Applications whose lists changed, by id: their lists are read
     /// again in the same transaction (crate::registry).
@@ -859,6 +1017,8 @@ pub struct BoundRecord {
     list: PendingList,
     resource: Option<ResourceName>,
     application: Option<ApplicationName>,
+    /// The Group of the platform whose members the address was among.
+    group: Option<Group>,
     /// The address as it was kept.
     email: String,
 }
@@ -866,7 +1026,10 @@ pub struct BoundRecord {
 impl Bound {
     /// Whether nothing was bound.
     pub fn is_empty(&self) -> bool {
-        self.administrators.is_none() && self.grants.is_empty() && self.applications.is_empty()
+        self.administrators.is_none()
+            && self.groups.is_none()
+            && self.grants.is_empty()
+            && self.applications.is_empty()
     }
 
     /// Says `pending-email-bound` for each entry bound to `person`: called
@@ -878,6 +1041,7 @@ impl Bound {
                 list: record.list,
                 resource: record.resource.as_ref(),
                 application: record.application.as_ref(),
+                group: record.group.as_ref(),
                 user: person.as_str(),
                 email: &record.email,
             });
@@ -1004,12 +1168,14 @@ impl FromRow for PendingEntry {
 /// memory once the transaction is committed.
 ///
 /// What it costs a sign-in that binds nothing: one statement, one round
-/// trip, of four index probes, each of a partial index of the pending
+/// trip, of five index probes, each of a partial index of the pending
 /// addresses by `lower(name)`: `administrators_pending`,
-/// `grants_pending_address`, and `application_entries_pending_address`
-/// twice (sharing and the Contributors). One that binds takes, in each
+/// `grants_pending_address`, `application_entries_pending_address` twice
+/// (sharing and the Contributors), and
+/// `platform_group_members_pending_address`. One that binds takes, in each
 /// list it binds in, the locks a change of that list takes (the
-/// administrators' generation row; the Resource's row `FOR NO KEY UPDATE`;
+/// administrators' generation row, also for the members of a Group of the
+/// platform; the Resource's row `FOR NO KEY UPDATE`;
 /// the Application's row `FOR UPDATE`), in the order of their ids, so
 /// bindings and changes take turns.
 pub async fn bind_at_sign_in<C: Prepared>(
@@ -1034,7 +1200,10 @@ pub async fn bind_at_sign_in<C: Prepared>(
              UNION ALL
              SELECT 'contributors' WHERE EXISTS (
                  SELECT 1 FROM application_entries
-                  WHERE kind = 'email' AND lower(name) = lower($1) AND list = 'contributors')",
+                  WHERE kind = 'email' AND lower(name) = lower($1) AND list = 'contributors')
+             UNION ALL
+             SELECT 'group-members' WHERE EXISTS (
+                 SELECT 1 FROM platform_group_members WHERE kind = 'email' AND lower(name) = lower($1))",
             &[&email],
         )
         .await?;
@@ -1060,6 +1229,9 @@ pub async fn bind_at_sign_in<C: Prepared>(
     if lists.contains(&PendingList::Administrators) {
         bound.administrators =
             bind_administrators(client, person, email, &mut bound.records).await?;
+    }
+    if lists.contains(&PendingList::GroupMembers) {
+        bound.groups = bind_group_members(client, person, email, &mut bound.records).await?;
     }
     if lists.contains(&PendingList::Grants) {
         bound.grants = bind_grants(client, person, email, &mut bound.records).await?;
@@ -1128,9 +1300,147 @@ async fn bind_administrators<C: Prepared>(
         list: PendingList::Administrators,
         resource: None,
         application: None,
+        group: None,
         email: pending.name,
     });
     Ok(Some(AdministratorsBound { generation, named }))
+}
+
+/// A pending member of a Group of the platform the address names: its row,
+/// its Group (row and name), the address as kept.
+struct PendingMember {
+    id: i64,
+    group_id: i64,
+    group: Group,
+    name: String,
+}
+
+impl FromRow for PendingMember {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            id: column(row, "id")?,
+            group_id: column(row, "group_id")?,
+            group: Group::from_stored(column(row, "group_name")?),
+            name: column(row, "name")?,
+        })
+    }
+}
+
+/// A member by id of a Group of the platform, and the Group's name.
+struct UserOfGroup {
+    group: Group,
+    member: String,
+}
+
+impl FromRow for UserOfGroup {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            group: Group::from_stored(column(row, "group_name")?),
+            member: column(row, "member")?,
+        })
+    }
+}
+
+/// The members' part of [`bind_at_sign_in`]: under the generation row's
+/// lock (as a change of members takes it), each pending member of the
+/// address becomes the person, or goes when the person is a member of that
+/// Group already; the Groups' generation is raised, and each changed
+/// Group's members read for memory.
+async fn bind_group_members<C: Prepared>(
+    client: &C,
+    person: &SignedInPerson<'_>,
+    email: &str,
+    records: &mut Vec<BoundRecord>,
+) -> Result<Option<GroupsBound>, DbError> {
+    let from: i64 = column(
+        &client
+            .query_one(
+                "SELECT groups_generation FROM administrators_generation WHERE id = 1 FOR UPDATE",
+                &[],
+            )
+            .await?,
+        "groups_generation",
+    )?;
+    let rows = client
+        .query(
+            "SELECT m.id, m.group_id, g.name AS group_name, m.name
+               FROM platform_group_members m JOIN platform_groups g ON g.id = m.group_id
+              WHERE m.kind = 'email' AND lower(m.name) = lower($1)
+              ORDER BY g.name",
+            &[&email],
+        )
+        .await?;
+    let pending = all::<PendingMember>(&rows)?;
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    let user = person.user.as_str();
+    let ids: Vec<i64> = pending.iter().map(|member| member.id).collect();
+    let mut group_ids: Vec<i64> = pending.iter().map(|member| member.group_id).collect();
+    group_ids.dedup();
+    // Three statements, whatever the number of Groups: a pending member
+    // goes where the person is a member already, or where an earlier
+    // pending member of the same Group becomes them; the rest become the
+    // person; then the changed Groups' members are read for memory.
+    client
+        .execute(
+            "DELETE FROM platform_group_members p
+              WHERE p.id = ANY($1) AND (
+                    EXISTS (SELECT 1 FROM platform_group_members o
+                             WHERE o.group_id = p.group_id AND o.kind = 'user' AND o.name = $2)
+                 OR EXISTS (SELECT 1 FROM platform_group_members o
+                             WHERE o.group_id = p.group_id AND o.id = ANY($1) AND o.id < p.id))",
+            &[&ids, &user],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE platform_group_members SET kind = 'user', name = $2 WHERE id = ANY($1)",
+            &[&ids, &user],
+        )
+        .await?;
+    let rows = client
+        .query(
+            "SELECT g.name AS group_name, m.name AS member
+               FROM platform_group_members m JOIN platform_groups g ON g.id = m.group_id
+              WHERE m.group_id = ANY($1) AND m.kind = 'user'
+              ORDER BY g.name, m.id",
+            &[&group_ids],
+        )
+        .await?;
+    let mut groups: Vec<GroupUsers> = Vec::with_capacity(group_ids.len());
+    for row in all::<UserOfGroup>(&rows)? {
+        match groups.last_mut() {
+            Some(last) if last.name == row.group.as_str() => last.users.push(row.member),
+            _ => groups.push(GroupUsers {
+                name: row.group.into_string(),
+                users: vec![row.member],
+            }),
+        }
+    }
+    for member in pending {
+        records.push(BoundRecord {
+            list: PendingList::GroupMembers,
+            resource: None,
+            application: None,
+            group: Group::check(member.group.as_str())
+                .is_ok()
+                .then_some(member.group),
+            email: member.name,
+        });
+    }
+    let to = from.saturating_add(1);
+    client
+        .execute(
+            "UPDATE administrators_generation SET groups_generation = $1 WHERE id = 1",
+            &[&to],
+        )
+        .await?;
+    Ok(Some(GroupsBound { from, to, groups }))
 }
 
 /// The Grants' part of [`bind_at_sign_in`]: under each Resource's row lock
@@ -1239,6 +1549,7 @@ async fn bind_grants<C: Prepared>(
             list: PendingList::Grants,
             resource: Some(grant.resource),
             application: None,
+            group: None,
             // Copied once an entry bound: the record and memory each keep
             // the address.
             email: grant.name.clone(),
@@ -1355,6 +1666,7 @@ async fn bind_entries<C: Prepared>(
             list: entry.list,
             resource: None,
             application: entry.application,
+            group: None,
             email: entry.name,
         });
         if changed.last() != Some(&entry.application_id) {
@@ -1390,6 +1702,8 @@ log::record_type! {
         resource: Option<&'a ResourceName>,
         #[serde(skip_serializing_if = "Option::is_none")]
         application: Option<&'a ApplicationName>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        group: Option<&'a Group>,
         user: &'a str,
         email: &'a str,
     }
@@ -1450,7 +1764,13 @@ mod tests {
         assert_eq!(EntryView::of(&entry).who(), "p@x.test");
         let stored = Named::of_stored(EntryKind::Email, "p@x.test".to_owned());
         assert_eq!(stored, entry.named);
-        assert!(!stored.names(&User::new("p".into(), Vec::new())));
+        assert_eq!(
+            stored.reach(
+                &User::new("p".into(), Vec::new()),
+                crate::platform_groups::Membership::none().person("p")
+            ),
+            Reach::Out
+        );
     }
 
     #[test]
@@ -1460,6 +1780,7 @@ mod tests {
                 list: PendingList::Administrators,
                 resource: None,
                 application: None,
+                group: None,
                 user: "u",
                 email: "a@x",
             },

@@ -166,12 +166,19 @@ impl Platform {
                 .await
                 .map_err(unreadable)?,
             );
+            // The administrators' list and the Groups of the platform first:
+            // the Applications and the Resources decide with the Groups.
+            let administrators = crate::administrators::Administrators::load(Arc::clone(&database))
+                .await
+                .map_err(unreadable)?;
+            let groups = Arc::clone(administrators.administrators.groups());
             // One bound on readings of what memory does not know, for both.
             let read_backs = crate::resources::read_backs();
             let registry = Registry::load(
                 Arc::clone(&database),
                 Arc::clone(&own),
                 Arc::clone(&read_backs),
+                Arc::clone(&groups),
             )
             .await
             .map_err(unreadable)?;
@@ -182,6 +189,7 @@ impl Platform {
                 read_backs,
                 Arc::clone(&files),
                 root.as_ref().map(Arc::clone),
+                groups,
             )
             .await
             .map_err(unreadable)?;
@@ -189,9 +197,6 @@ impl Platform {
                 .await
                 .map_err(unreadable)?;
             let cursors = storage::cursor::Sealer::from_database(&database)
-                .await
-                .map_err(unreadable)?;
-            let administrators = crate::administrators::Administrators::load(Arc::clone(&database))
                 .await
                 .map_err(unreadable)?;
             Ok::<_, OpenError>((own, registry, resources, outbound, cursors, administrators))

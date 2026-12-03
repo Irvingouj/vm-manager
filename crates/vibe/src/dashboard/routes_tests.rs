@@ -16,6 +16,7 @@ use tower::ServiceExt;
 use super::admin::{
     AfterParams, InstallationParams, LogParams, ResourceParams, RevokeParams, WhoParams,
 };
+use super::groups::{GroupParams, MemberParams};
 use super::pages::Viewer;
 use super::routes::{PageHost, Standing, routes};
 use super::{ListParams, NoticeParams};
@@ -208,6 +209,64 @@ impl PageHost for Fake {
     async fn revoke(&self, _: &Viewer<'_>, name: &str, form: PageForm) -> Answer {
         said_by(
             "revoke",
+            &format!("{name} {:?}", form.fields::<Probe>().await),
+        )
+    }
+
+    async fn groups(&self, _: &Viewer<'_>, query: Result<GroupParams, FormError>) -> Answer {
+        said_by("groups", &format!("{query:?}"))
+    }
+
+    async fn make_group(&self, _: &Viewer<'_>, form: PageForm) -> Answer {
+        said_by("make_group", &format!("{:?}", form.fields::<Probe>().await))
+    }
+
+    async fn group(
+        &self,
+        _: &Viewer<'_>,
+        name: &str,
+        query: Result<GroupParams, FormError>,
+    ) -> Answer {
+        said_by("group", &format!("{name} {query:?}"))
+    }
+
+    async fn describe_group(&self, _: &Viewer<'_>, name: &str, form: PageForm) -> Answer {
+        said_by(
+            "describe_group",
+            &format!("{name} {:?}", form.fields::<Probe>().await),
+        )
+    }
+
+    async fn add_member(&self, _: &Viewer<'_>, name: &str, form: PageForm) -> Answer {
+        said_by(
+            "add_member",
+            &format!("{name} {:?}", form.fields::<Probe>().await),
+        )
+    }
+
+    async fn confirm_remove_member(
+        &self,
+        _: &Viewer<'_>,
+        name: &str,
+        query: Result<MemberParams, FormError>,
+    ) -> Answer {
+        said_by("confirm_remove_member", &format!("{name} {query:?}"))
+    }
+
+    async fn remove_member(&self, _: &Viewer<'_>, name: &str, form: PageForm) -> Answer {
+        said_by(
+            "remove_member",
+            &format!("{name} {:?}", form.fields::<Probe>().await),
+        )
+    }
+
+    async fn confirm_remove_group(&self, _: &Viewer<'_>, name: &str) -> Answer {
+        said_by("confirm_remove_group", name)
+    }
+
+    async fn remove_group(&self, _: &Viewer<'_>, name: &str, form: PageForm) -> Answer {
+        said_by(
+            "remove_group",
             &format!("{name} {:?}", form.fields::<Probe>().await),
         )
     }

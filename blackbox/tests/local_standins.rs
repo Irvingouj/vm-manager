@@ -9,6 +9,7 @@
 
 use std::fs;
 
+use blackbox::holders::directory_group;
 use blackbox::local::{
     BUILDER, Board, DEVOPS, INCOMPLETE_KEYS, OUTSIDER, Requested, declaring, dev_json,
     statements_of_standin_file,
@@ -237,7 +238,7 @@ fn writing_through_a_read_declaration_or_a_read_grant_is_refused_as_deployed() {
         refusal_of(&refused),
         json!({
             "reason": "no-grant", "resource": DEVOPS, "user": BUILDER,
-            "needed": "write", "held": "read", "through": { "group": "builder" }, "contact": CONTACT
+            "needed": "write", "held": "read", "through": directory_group("builder"), "contact": CONTACT
         }),
         "{}",
         refused.describe()

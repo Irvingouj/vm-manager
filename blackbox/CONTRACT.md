@@ -4356,3 +4356,101 @@ vibe admin grants (--resource <name> | --group <Group> | --user <id> | --email <
 - **The local run's test Users file** (`vibe.dev.json`) names Groups only: a Grant to one test User is written there as a Group of one, as `vibe pull` writes the Builder's own.
 - **A Grant that ends by itself, a reason for a Grant, the Resource's owner writing Grants**: as ADR 0023 and ADR 0025 leave them.
 - **Whether an address the identity provider does not vouch for may be named**: the product owner's issue; the default here is above.
+
+## Groups of the platform (ticket: Groups of the platform)
+
+The third ticket of ADR 0025 (decisions 1, 2 and 4). Until it, a Group was a name the identity provider reported at a sign-in and nothing else, so a company whose provider reports none could name people one by one only. It builds on "The administrators' list, and Group information that is missing", "A Grant is given to a person, a Group or everyone" and "Contributors and sharing". What is marked "chosen by the agent" is technical and stands until somebody finds a reason against it.
+
+### A Group has a source
+
+- **A Group is from the directory or of the platform.** A Group **from the directory** is what it was: a name the identity provider reports for a person at their sign-in and renewal (with the stand-in: a name the request states); the platform keeps no list of them and cannot change who is in one. A Group **of the platform** is made in the platform by a Platform administrator, and its members are kept there by hand.
+- **The two are two Groups, also when they have one name.** Wherever a Group is named (a Grant, whom an Application is shared with, its Contributors, the administrators' list) the entry says which:
+  - in a request: `{ "group": "<name>" }` names the Group from the directory, as ever; `{ "group": "<name>", "source": "platform" }` the Group of the platform (`"source": "directory"` may be said; another word is `400` `malformed`);
+  - **in every answer and every log record a Group has `"source": "directory" | "platform"` beside `"group"`**, from this ticket on, for both kinds.
+- **A User is in** the Groups from the directory their sign-in holds, as last read, **and in the Groups of the platform they are a member of now**. Every rule that says "one of their Groups" means both: who is a Platform administrator, who is a Contributor, who can open an Application, which Grants reach a User, and `through` in a refusal and in the Operation log (`{ "group", "source" }`).
+- **A change of a Group of the platform's members holds at once**: from the next request at the latest, and for the later operations of a request already in flight, with no renewal and no sign-in again, as a Grant written does. A person taken out loses at once what only that Group gave them.
+- Naming a Group of the platform **that does not exist** is refused: `422` `unknown-group`, with `error.entry`, nothing changed, wherever an entry is taken. (A Group from the directory is still not checked: the platform cannot know it.)
+- **Order where Groups are in order** (a Resource's Grants, `through` among Groups that give the same level): by name in byte order, and of two of one name the one from the directory first.
+
+### A Group of the platform
+
+- Its **name** is a Group's: 1 to 256 bytes, no control character, compared exactly. Its **description**: optional text, at most 1,024 bytes, no control character but a line end.
+- Its **members** are people: `{ "user": "<user id>" }`, or `{ "email": "<address>" }`, resolved, kept pending and bound at a sign-in exactly as in every list ("Naming a person by their address, in every list": the log's `pending-email-bound` has `"list":"group-members","group":"<name>"`). A pending address is a member of nothing until it is bound. A Group is not a member of a Group, and there is no `everyone`.
+- **Bounds** (chosen by the agent): at most 1,000 Groups of the platform; at most 1,000 members in one, pending addresses counted; `409` `too-many` beyond either, with what would have been added, as elsewhere.
+- **What a decision costs**: the program holds the Groups of the platform and their members in memory, in step with the platform database it alone writes ("The program decides from what it holds in memory", "A write whose answer is lost"): a request adds no read of the platform database for them, and whether a User is in a Group named by an entry is one look-up, whatever the number of Groups they are in. A change whose answer is lost is never decided on a guess: while the program does not know a Group's members, an operation or a page that would be decided by an entry naming that Group is answered as one whose Grants it does not know is (`grants-unknown` for an operation; `503` with `retry-after` for opening an Application, an administrators' route or a listing), until it has read the Group back, within the bounds of that section. What a User is told of their own Groups of the platform is not guessed either: meanwhile `GET /v1/me` is `503` `unavailable` with `retry-after` (its `error.message` says that the Groups of the platform are being read again after a change whose answer was lost), `<sign-in address>/me` is the plain `503` page with `retry-after`, and `vibe whoami` ends as it does on any `503` of the API.
+
+### On the platform's API
+
+| Request | By | Answer |
+|---|---|---|
+| `GET /v1/groups` | every signed-in User | `200` `{ "groups": [ { "name", "description", "source": "platform" } ] }`, by name: every Group of the platform, so that someone sharing an Application can name one. Nothing of the members |
+| `POST /v1/groups` with `{ "name", "description" }` (`description` optional) | a Platform administrator | `201`, the Group as below, with no member. `409` `name-taken`; `400` `malformed`; `409` `too-many` |
+| `GET /v1/groups/<name>` | a Platform administrator | `200`, the Group as below. `404` `not-found` |
+| `POST /v1/groups/<name>` with `{ "description" }` | a Platform administrator | `200`, the Group as below |
+| `POST /v1/groups/<name>/members` with `{ "add": [...], "remove": [...] }` | a Platform administrator | `200`, the Group as below with `added` and `removed` |
+| `DELETE /v1/groups/<name>` | a Platform administrator | `200` (below) |
+
+The name in a path is percent-encoded as a Grant's Group is. Everyone else on an administrators' request: `403` `not-an-administrator` (`401` without a sign-in); another method: `405` with `allow` (`GET, POST` for `/v1/groups`; `GET, POST, DELETE` for `/v1/groups/<name>`; `POST` for its `/members`). A Group made without `description` has `"description": ""`. `too-many` for members has `error.entries`, those it would have added; for a Group too many it has nothing more.
+
+```json
+{ "name": "sre", "source": "platform", "description": "...", "created_by": "<user id>", "created_at": "<RFC 3339, UTC>",
+  "members": [ { "user": "<id>", "name": "...", "email": "...", "added_by": "<user id>", "added_at": "..." },
+               { "email": "ana@example.com", "pending": true, "added_by": "...", "added_at": "..." } ],
+  "named_by": { "administrators": false,
+                "grants": [ { "resource": "devops", "access": "read" } ],
+                "shared_with": [ "incident-board" ], "contributors": [ "incident-board" ] } }
+```
+
+- `members` are in the order they were added; `named_by` says every entry that names this Group: whether the administrators' list does, its Grants by Resource, and the Applications it is shared with and is a Contributor of, by name.
+- **Members** change as the Contributors do: `add` and `remove` together 1 to 100 entries, whole or not at all; one that is there added, or one that is not removed, changes nothing; `added` and `removed` as there; `400` `malformed` for an entry that is no person's, the same person in both, neither or none; `409` `ambiguous-email`; `409` `too-many`. A Group may be left with no member, also one the administrators' list names: the list still has its entry, a Group from the directory can be as empty without the platform knowing, and the host's command is the way back (chosen by the agent). The tool and the page say so, in words, when a change leaves a Group on the administrators' list with no member.
+- **Removing a Group** removes with it, in the same act, every entry that names it, and answers what went: `{ "removed": { the Group as above, with its members and `named_by` as they were } }`. It is refused, with nothing changed: `409` `last-administrator` when the administrators' list would be left with no entry (`error.entries` has the one entry that would have gone, the Group's, as the list's own refusal has); `409` `last-contributor`, with `error.applications`, when an Application's Contributors would be left with no entry. A Group removed and made again under the same name is a new Group: no entry names it and it has no member.
+- The program's log: `{"event":"group-created","group","by"}`, `{"event":"group-changed","group","by"}` (its description), `{"event":"group-members-changed","group","by","added","removed"}`, `{"event":"group-removed","group","by","named_by"}`; each when something changed and never otherwise. Every other record that names a Group has `source` beside it.
+- **What a User is told**: `GET /v1/me`, `<sign-in address>/me` and `vibe whoami` gain `"platform_groups": [ "<name>", ... ]`, by name, the Groups of the platform they are a member of now; `groups` stays what the directory said at their last sign-in.
+- **With the stand-in** Groups of the platform work as with OIDC, with members by user id (an address stays pending, as in every list there); the Groups a request states are Groups from the directory.
+
+### The lower seam
+
+`authz::Holder` gains `PlatformGroup(&'a str)`, and `Question` gains `pub platform_groups: &'a [&'a str]` (the Groups of the platform the User is a member of now). A `PlatformGroup` Grant reaches the User when its name is exactly one of `platform_groups`, and never through `groups`; a `Group` Grant never through `platform_groups`. Among Grants that give the same level: the person's own, then Groups by name with the directory's first of two of one name, then everyone. Its tests gain the rows for it.
+
+### The tool
+
+```
+vibe groups [--json]
+vibe admin group create <name> [--description <text>] [--json]
+vibe admin group show <name> [--json]
+vibe admin group describe <name> --description <text> [--json]
+vibe admin group members add <name> (--user <id> | --email <address>)... [--json]
+vibe admin group members remove <name> (--user <id> | --email <address>)... [--json]
+vibe admin group remove <name> --yes [--json]
+```
+
+- `vibe groups` is every User's; the rest need a Platform administrator. Exit codes as "The tool: Every command"; the API's refusals end with `3`. With `--json` each prints the API's answer as it is.
+- `remove` without `--yes` is exit code `2`. In words it says what went with the Group: its members, and every Grant, sharing, Contributors' entry and the administrators' entry that named it.
+- **Every command that names a Group takes `--platform-group <name>` beside `--group <Group>`**: `vibe admin grant`, `revoke`, `grants`; `vibe admin administrators add` and `remove`; `vibe admin connect-oidc --administrator-platform-group <name>`; `vibe share`, `unshare`, `vibe contributors add` and `remove`; `vibe setup administrator --platform-group <name>` (which is refused, exit code `1`, `unknown-group`, for a Group that is not there). In words, a Group is printed with its source wherever both could be meant, which is every listing of entries (a Resource's Grants, the Grants of a Group, the administrators' list, whom an Application is shared with, its Contributors, `through`): `group sre (directory)`, `group sre (platform)`.
+- In a query (`GET /v1/admin/grants`, `DELETE /v1/resources/<name>/grants`), a Group of the platform is `group=<name>&source=platform`; the answer of `GET /v1/admin/grants?group=` says the Group with its `source`, as every answer does.
+
+### The Dashboard
+
+- **`GET /admin/groups`**, a section of the administrators' pages ("Groups" in `nav[data-vm-admin-sections]`, `data-vm-section="groups"`, after "Resources"): every Group of the platform, each an element `data-vm-group="<name>"` with its description, how many members it has (`data-vm-members="<n>"`) and its name as the link `a[data-vm-details]` to its page; words saying that these are the platform's own Groups, kept here by hand, and that Groups from the company's directory are named where access is given and are not listed here. One `form[data-vm-form="group"]` (`action="/admin/groups"`; `input name="name"`, `textarea name="description"`, since a description may have line ends; button "Make Group") makes one: `303` to its page with `?changed=created`; a field not taken: `400` with `data-vm-field-error="name" | "description"` and what was typed kept; `409` pages for `name-taken` and `too-many`. With none: an empty state saying what a Group of the platform is for.
+- **`GET /admin/groups/<name>`**: its `<h1>` the name; its description, in one `form[data-vm-form="describe"]` (`action="/admin/groups/<name>"`; `textarea name="description"` holding it; button "Save description": `303` to the Group's page with `?changed=described`, or `nothing` when it was the same; over the bound or with a control character: `400` with `data-vm-field-error="description"` and what was typed kept); **its members**, each an element `data-vm-member="user" | "email"` with `data-vm-id`, shown as a person is everywhere, with who added them and when, and a link `a[data-vm-remove]` to `/admin/groups/<name>/members/remove?<kind>=<value>` (a page that asks, then `POST`, as an administrator is removed); one `form[data-vm-form="member"]` (`action="/admin/groups/<name>/members"`; `select name="kind"` with `email`, `user`; `input name="who"`; button "Add member"); **what names it** (`data-vm-named-by`: the administrators' list, each Grant with a link to the Resource's page, each Application); and one step away, a link `a[data-vm-remove-group]` to **`GET /admin/groups/<name>/remove`**, the page that asks: its `<h1>` "Remove the Group <name>?", what goes with it (the members, and each entry that names it, listed), one `form[data-vm-form="remove-group"]` with one `--danger` button "Remove <name>", and a quiet link back. `POST /admin/groups/<name>/remove`: `303` to `/admin/groups?changed=removed&group=<name>`; `409` pages for `last-administrator` and `last-contributor` naming what would be left empty.
+- **Wherever a page takes a Group** (the Grant form, the administrators' form, the sharing and Contributors' forms of an Application's page), the `select name="kind"` gains `A Group of the platform` with the value `platform-group`, and `A Group` reads "A Group from the directory"; an unknown one is a field error on `who` (`unknown-group`), saying that no Group of the platform has that name and where they are made (for a Platform administrator, the link). Wherever a page shows a Group, a Group of the platform has `data-vm-holder="platform-group"` (a Grant), `data-vm-administrator="platform-group"`, `data-vm-contributor="platform-group"`, `data-vm-shared="platform-group"`, and a mark of its own that says, also to a screen reader, that it is the platform's; links and redirects name it `platform-group=<name>`.
+- After a member is added or removed: `303` to the Group's page with `?changed=added | removed | nothing`, where an element `data-vm-notice="<value>"` says so (as it does for `created` and `described`). Each `409` page has `data-vm-error="<reason>"` in words and a link `a[data-vm-back]`: to the Group's page, or to `/admin/groups` when the Group was not made. Another method is `405` with `allow`: `GET, HEAD, POST` for `/admin/groups`, for a Group's page and for a Group's remove pages, `POST` for `/admin/groups/<name>/members`.
+- The pages keep everything of "The Dashboard for Platform administrators" (who is refused, the origin rule, bounds, headers, escaping, `405`, the `503`) and of "How the pages look"; they are made with the repository's `ui-ux` skill; `browser_look` and the 320-pixel walk gain the list, a Group's page with members and what names it, and the page that asks before a Group is removed.
+- **A browser walk**, over HTTPS with OIDC, with a provider that reports no Group at all: the administrator makes a Group, adds two people (one by an address that has not signed in yet), gives the Group `read` on a Resource and shares an Application with it; both people, each in a browser of their own, open the Application and read the Resource; the administrator takes one out and that person's next request is refused, with no sign-in again; the administrator removes the Group through its page, which lists the Grant and the sharing, and the other person's next request is refused.
+
+### What changes in earlier sections
+
+- Every answered entry and record that names a Group gains `source` ("Contributors and sharing", "Grants in full", "The administrators' list", "A Grant is given to a person, a Group or everyone": the holder `"group"` has `"source"` beside it). An entry in a request without `source` means the directory's, so every earlier request means what it meant.
+- "Who is a Platform administrator", "A User is a Contributor", "A User can open", "A User holds on a Resource": "their Groups" are both kinds. "It does not wait for a session to be renewed" is true of a Group of the platform's members too.
+- "The administrators' list": `last-administrator` counts a Group of the platform as an entry, also one with no member; `vibe setup administrator` is the way back.
+- `GET /v1/me` and its like gain `platform_groups`.
+- "Who is allowed" and the SDK: `through` naming a Group is `{ "group": "<name>", "source": "directory" | "platform" }`, in the `no-grant` refusal, the Operation log entry (a Group that decided before this ticket reads `directory`) and the SDK's type, whose Group member gains `readonly source: "directory" | "platform"` (its type test and `sdk_*` hold it).
+- "Naming a person by their address, in every list": a Group of the platform's members are one more list. A pending member is bound at the sign-in that brings the address, in the same act as the others, and `pending-email-not-bound` counts it among the lists.
+
+### What this does not close
+
+- **A Group of the platform whose members come from the directory** (a rule, a sync, SCIM): ADR 0025, "What was considered and not taken". **Asking the directory** for a person's Groups: the next ticket.
+- **The local run** has no Groups of the platform: the Groups of its test Users file (`vibe.dev.json`) are Groups from the directory, as the stand-in's are, and `through` says `directory` there.
+- **A Group that is a member of a Group.** Not built: who is in a Group is one list of people.
+- **Who else may keep a Group's members** (a Group's own owner): only Platform administrators, by decision 4.
+- **A page for a person** ("everything this person is in and reaches"): with the ticket on asking the directory, which says what the platform knows of a person's Groups from the directory.

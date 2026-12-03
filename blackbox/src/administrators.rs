@@ -44,8 +44,11 @@ pub const BEFORE_THE_LIST: crate::history_earlier::Earlier = crate::history_earl
 pub enum Entry {
     /// `{ "user": <id> }`.
     User(String),
-    /// `{ "group": <Group> }`.
+    /// `{ "group": <Group> }`: a Group from the directory.
     Group(String),
+    /// `{ "group": <name>, "source": "platform" }`: a Group of the
+    /// platform (CONTRACT.md, "Groups of the platform").
+    PlatformGroup(String),
     /// `{ "email": <address> }`.
     Email(String),
 }
@@ -59,6 +62,10 @@ impl Entry {
         Self::Group(name.to_owned())
     }
 
+    pub fn platform_group(name: &str) -> Self {
+        Self::PlatformGroup(name.to_owned())
+    }
+
     pub fn email(address: &str) -> Self {
         Self::Email(address.to_owned())
     }
@@ -69,6 +76,7 @@ impl Entry {
         match self {
             Self::User(_) => "user",
             Self::Group(_) => "group",
+            Self::PlatformGroup(_) => "platform-group",
             Self::Email(_) => "email",
         }
     }
@@ -76,12 +84,15 @@ impl Entry {
     /// The id, the Group or the address.
     pub fn value(&self) -> &str {
         match self {
-            Self::User(v) | Self::Group(v) | Self::Email(v) => v,
+            Self::User(v) | Self::Group(v) | Self::PlatformGroup(v) | Self::Email(v) => v,
         }
     }
 
     /// The entry as JSON, in a change or a connection.
     pub fn json(&self) -> Value {
+        if let Self::PlatformGroup(name) = self {
+            return crate::holders::platform_group(name);
+        }
         let mut entry = serde_json::Map::new();
         entry.insert(self.kind().to_owned(), json!(self.value()));
         Value::Object(entry)
@@ -119,12 +130,17 @@ pub fn options_of(entries: &[Entry]) -> Vec<String> {
 /// when it is none of the three.
 pub fn entry_key(entry: &Value) -> Option<String> {
     let user = entry.get("user").and_then(Value::as_str);
-    let group = entry.get("group").and_then(Value::as_str);
+    // A Group says its `source` (CONTRACT.md, "Groups of the platform"):
+    // `group:<name>` from the directory, `platform-group:<name>`.
+    let group = entry
+        .as_object()
+        .filter(|o| o.contains_key("group"))
+        .map(|o| crate::holders::group_key(o).unwrap_or_default());
     let pending = entry.get("pending").and_then(Value::as_bool) == Some(true);
     let email = entry.get("email").and_then(Value::as_str);
     match (user, group, pending, email) {
         (Some(id), None, false, _) => Some(format!("user:{id}")),
-        (None, Some(name), false, None) => Some(format!("group:{name}")),
+        (None, Some(key), false, None) if !key.is_empty() => Some(key),
         (None, None, true, Some(address)) => Some(format!("email:{address}")),
         _ => None,
     }
@@ -169,8 +185,8 @@ pub fn assert_entry_members(entry: &Value, context: &str) {
     members.sort_unstable();
     let want: &[&str] = if key.starts_with("user:") {
         &["added_at", "added_by", "email", "name", "user"]
-    } else if key.starts_with("group:") {
-        &["added_at", "added_by", "group"]
+    } else if key.starts_with("group:") || key.starts_with("platform-group:") {
+        &["added_at", "added_by", "group", "source"]
     } else {
         &["added_at", "added_by", "email", "pending"]
     };
@@ -518,8 +534,17 @@ mod tests {
             Some("user:bob")
         );
         assert_eq!(
-            entry_key(&json!({ "group": "ops" })).as_deref(),
+            entry_key(&json!({ "group": "ops", "source": "directory" })).as_deref(),
             Some("group:ops")
+        );
+        assert_eq!(
+            entry_key(&json!({ "group": "ops", "source": "platform" })).as_deref(),
+            Some("platform-group:ops")
+        );
+        assert_eq!(entry_key(&json!({ "group": "ops" })), None, "no source");
+        assert_eq!(
+            Entry::platform_group("g").json(),
+            json!({ "group": "g", "source": "platform" })
         );
         assert_eq!(
             entry_key(&json!({ "email": "a@x", "pending": true })).as_deref(),

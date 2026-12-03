@@ -208,7 +208,8 @@ function optionalText(record, name) {
 }
 /**
  * The member `through` of a `no-grant`: null, or an object with exactly one
- * member, `user` or `group` (a text) or `everyone` (`true`); anything else is
+ * member, `user` (a text) or `everyone` (`true`), or exactly the two members
+ * `group` (a text) and `source` (`directory` or `platform`); anything else is
  * `unreadable()`.
  */
 function holder(value) {
@@ -217,12 +218,18 @@ function holder(value) {
     if (typeof value !== "object" || Array.isArray(value))
         throw unreadable("the refusal member through is not an object or null");
     const members = Object.keys(value);
+    if (hasOwn(value, "group")) {
+        if (members.length !== 2 || !hasOwn(value, "source"))
+            throw unreadable("the refusal member through names a group without exactly its source beside it");
+        const source = memberOf(value, "source");
+        if (source !== "directory" && source !== "platform")
+            throw unreadable("the member source of through is neither directory nor platform");
+        return Object.freeze({ group: text(memberOf(value, "group"), "the member group of through"), source });
+    }
     if (members.length !== 1)
         throw unreadable("the refusal member through has not exactly one member");
     if (hasOwn(value, "user"))
         return Object.freeze({ user: text(memberOf(value, "user"), "the member user of through") });
-    if (hasOwn(value, "group"))
-        return Object.freeze({ group: text(memberOf(value, "group"), "the member group of through") });
     if (hasOwn(value, "everyone") && memberOf(value, "everyone") === true)
         return Object.freeze({ everyone: true });
     throw unreadable("the refusal member through names no user, group or everyone");

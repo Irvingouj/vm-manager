@@ -108,6 +108,8 @@ export type GrantHolder = {
     readonly user: string;
 } | {
     readonly group: string;
+    /** A Group from the company's directory, or one of the platform's own. */
+    readonly source: "directory" | "platform";
 } | {
     readonly everyone: true;
 };

@@ -40,14 +40,71 @@ pub const OUTBOUND: &str = "/admin/outbound";
 /// The installation.
 pub const INSTALLATION: &str = "/admin/installation";
 
-/// The five sections of `nav[data-vm-admin-sections]`: (`data-vm-section`,
-/// the path it links to).
-pub const SECTIONS: [(&str, &str); 5] = [
+/// The Groups of the platform (CONTRACT.md, "Groups of the platform: The
+/// Dashboard").
+pub const GROUPS: &str = "/admin/groups";
+
+/// A Group of the platform's page: `/admin/groups/<name, percent-encoded>`.
+pub fn group_target(name: &str) -> String {
+    format!("{GROUPS}/{}", crate::resources::encode_segment(name))
+}
+
+/// The page that asks before a Group of the platform is removed, and where
+/// its form posts.
+pub fn remove_group_target(name: &str) -> String {
+    format!("{}/remove", group_target(name))
+}
+
+/// The Group of the platform the walks look at.
+pub const PLATFORM_GROUP: &str = "on-call";
+
+/// With a Platform administrator's tool `credential`: makes the Group of
+/// the platform `name` (described), adds these user ids and one address
+/// nobody signed in with (pending), and gives it `read` on `resource`.
+pub fn platform_group_named(
+    site: &Site,
+    credential: &str,
+    name: &str,
+    members: &[&str],
+    resource: &str,
+) {
+    use serde_json::json;
+    let post = |target: &str, body: &serde_json::Value| {
+        let answer = crate::tool::bearer(&site.at.vm, target, credential)
+            .method("POST")
+            .json(body)
+            .send();
+        assert!(
+            matches!(answer.status, 200 | 201),
+            "the harness's own setup: {target}\n{}",
+            answer.describe()
+        );
+    };
+    post(
+        crate::groups::PATH,
+        &json!({ "name": name, "description": "Who is on call this week" }),
+    );
+    let mut add: Vec<serde_json::Value> = members.iter().map(|id| json!({ "user": id })).collect();
+    add.push(json!({ "email": "pending-member@example.test" }));
+    post(&crate::groups::members_path(name), &json!({ "add": add }));
+    post(
+        &format!("/v1/resources/{resource}/grants"),
+        &crate::groups::grant_body(name, "read"),
+    );
+}
+
+/// The six sections of `nav[data-vm-admin-sections]`: (`data-vm-section`,
+/// the path it links to). "Groups" is a section from "Groups of the
+/// platform" on; the contract names its words, and `groups` as its
+/// `data-vm-section` is the harness's reading of the pattern of the five
+/// before it.
+pub const SECTIONS: [(&str, &str); 6] = [
     ("applications", APPLICATIONS),
     ("operation-log", OPERATION_LOG),
     ("resources", RESOURCES),
     ("outbound", OUTBOUND),
     ("installation", INSTALLATION),
+    ("groups", GROUPS),
 ];
 
 /// The words of the administrator's link, as a screen reader says it.
@@ -74,6 +131,7 @@ pub fn get_paths(application: &str) -> Vec<String> {
         RESOURCES.to_owned(),
         OUTBOUND.to_owned(),
         INSTALLATION.to_owned(),
+        GROUPS.to_owned(),
     ]
 }
 
@@ -86,6 +144,7 @@ pub fn pages_with_sections(application: &str) -> Vec<(String, Option<&'static st
         (RESOURCES.to_owned(), Some("resources")),
         (OUTBOUND.to_owned(), Some("outbound")),
         (INSTALLATION.to_owned(), Some("installation")),
+        (GROUPS.to_owned(), Some("groups")),
         (disable_target(application), None),
     ]
 }
@@ -230,7 +289,7 @@ pub fn assert_sections(page: &Page, current: &str, context: &str) {
     assert_eq!(
         sorted,
         wanted_sorted,
-        "{context}: expected the five links of the sections (section, element:path, aria-current), {current:?} the current one\n{}",
+        "{context}: expected the six links of the sections (section, element:path, aria-current), {current:?} the current one\n{}",
         page.describe()
     );
     assert_eq!(
@@ -477,6 +536,18 @@ pub fn field_value(page: &Page, name: &str) -> Option<String> {
         .iter()
         .find(|o| o.has("selected"))
         .map(|o| o.attr("value").map_or_else(|| o.text(), str::to_owned))
+}
+
+/// The page an answer of `status` is, read; fails unless it has that
+/// status.
+pub fn page_of(answer: Response, dashboard: &Dashboard<'_>, status: u16, context: &str) -> Page {
+    assert_eq!(
+        answer.status,
+        status,
+        "{context}: expected `{status}`\n{}",
+        answer.describe()
+    );
+    Page::read(answer, dashboard.url("/"), context)
 }
 
 /// The elements `data-vm-field-error`: (field, text).
@@ -959,6 +1030,62 @@ pub fn group_typed(page: &Page) -> Option<String> {
         .into_iter()
         .find(|i| i.attr("name") == Some("who"))
         .map(|i| i.attr("value").unwrap_or_default().to_owned())
+}
+
+/// The options of the `select name="kind"` of the first
+/// `form[data-vm-form=<form>]` of the page: (value, words), in order.
+pub fn kind_options(page: &Page, form: &str) -> Vec<(String, String)> {
+    let root = page.root();
+    let forms = root.with_attr_value("data-vm-form", form);
+    let Some(form) = forms.first() else {
+        return Vec::new();
+    };
+    form.named("select")
+        .into_iter()
+        .filter(|s| s.attr("name") == Some("kind"))
+        .flat_map(|s| s.named("option"))
+        .map(|o| {
+            let words = o.text().trim().to_owned();
+            (
+                o.attr("value").map_or_else(|| words.clone(), str::to_owned),
+                words,
+            )
+        })
+        .collect()
+}
+
+/// Fails unless the `kind` of the page's `form[data-vm-form=<form>]` offers
+/// `others` in this order with `platform-group` somewhere among them, `group`
+/// in the words "A Group from the directory" and `platform-group` in "A
+/// Group of the platform" (CONTRACT.md, "Groups of the platform: The
+/// Dashboard": "Wherever a page takes a Group").
+pub fn assert_group_kinds(page: &Page, form: &str, others: &[&str], context: &str) {
+    let options = kind_options(page, form);
+    let values: Vec<&str> = options
+        .iter()
+        .map(|(v, _)| v.as_str())
+        .filter(|v| *v != "platform-group")
+        .collect();
+    assert_eq!(
+        values, others,
+        "{context}: the kinds besides `platform-group`: {options:?}"
+    );
+    let words_of = |value: &str| {
+        options
+            .iter()
+            .find(|(v, _)| v == value)
+            .map(|(_, w)| w.clone())
+    };
+    assert_eq!(
+        words_of("platform-group").as_deref(),
+        Some("A Group of the platform"),
+        "{context}: {options:?}"
+    );
+    assert_eq!(
+        words_of("group").as_deref(),
+        Some("A Group from the directory"),
+        "{context}: {options:?}"
+    );
 }
 
 /// The value of the option of the grant form's `kind` that is `selected`.

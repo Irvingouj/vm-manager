@@ -356,18 +356,19 @@ Options:
 ```text
 Share the Application: let people, Groups or everyone signed in open it (--user, --email, --group, --everyone; each as often as needed)
 
-Usage: vibe share [OPTIONS] <--user <ID>|--email <ADDRESS>|--group <GROUP>|--everyone> <APPLICATION>
+Usage: vibe share [OPTIONS] <--user <ID>|--email <ADDRESS>|--group <GROUP>|--platform-group <NAME>|--everyone> <APPLICATION>
 
 Arguments:
   <APPLICATION>  The Application, by name
 
 Options:
-      --user <ID>        A person, by their user id (vibe whoami shows it)
-      --email <ADDRESS>  A person, by their email address: the one who signed in here with it
-      --group <GROUP>    A Group, by its name
-      --everyone         Everyone who can sign in to the installation
-      --json             Print exactly one JSON object on standard output
-  -h, --help             Print help
+      --user <ID>              A person, by their user id (vibe whoami shows it)
+      --email <ADDRESS>        A person, by their email address: the one who signed in here with it
+      --group <GROUP>          A Group from the company's directory, by its name
+      --platform-group <NAME>  A Group of the platform, by its name (vibe groups lists them)
+      --everyone               Everyone who can sign in to the installation
+      --json                   Print exactly one JSON object on standard output
+  -h, --help                   Print help
 ```
 
 ### `vibe unshare`
@@ -375,18 +376,19 @@ Options:
 ```text
 Stop sharing the Application with people, Groups or everyone
 
-Usage: vibe unshare [OPTIONS] <--user <ID>|--email <ADDRESS>|--group <GROUP>|--everyone> <APPLICATION>
+Usage: vibe unshare [OPTIONS] <--user <ID>|--email <ADDRESS>|--group <GROUP>|--platform-group <NAME>|--everyone> <APPLICATION>
 
 Arguments:
   <APPLICATION>  The Application, by name
 
 Options:
-      --user <ID>        A person, by their user id (vibe whoami shows it)
-      --email <ADDRESS>  A person, by their email address: the one who signed in here with it
-      --group <GROUP>    A Group, by its name
-      --everyone         Everyone who can sign in to the installation
-      --json             Print exactly one JSON object on standard output
-  -h, --help             Print help
+      --user <ID>              A person, by their user id (vibe whoami shows it)
+      --email <ADDRESS>        A person, by their email address: the one who signed in here with it
+      --group <GROUP>          A Group from the company's directory, by its name
+      --platform-group <NAME>  A Group of the platform, by its name (vibe groups lists them)
+      --everyone               Everyone who can sign in to the installation
+      --json                   Print exactly one JSON object on standard output
+  -h, --help                   Print help
 ```
 
 ### `vibe contributors`
@@ -410,17 +412,18 @@ Options:
 ```text
 Make people or Groups Contributors of the Application: they can open it, deploy it, and change both of its lists
 
-Usage: vibe contributors add [OPTIONS] <--user <ID>|--email <ADDRESS>|--group <GROUP>> <APPLICATION>
+Usage: vibe contributors add [OPTIONS] <--user <ID>|--email <ADDRESS>|--group <GROUP>|--platform-group <NAME>> <APPLICATION>
 
 Arguments:
   <APPLICATION>  The Application, by name
 
 Options:
-      --user <ID>        A person, by their user id (vibe whoami shows it)
-      --email <ADDRESS>  A person, by their email address: the one who signed in here with it
-      --group <GROUP>    A Group, by its name
-      --json             Print exactly one JSON object on standard output
-  -h, --help             Print help
+      --user <ID>              A person, by their user id (vibe whoami shows it)
+      --email <ADDRESS>        A person, by their email address: the one who signed in here with it
+      --group <GROUP>          A Group from the company's directory, by its name
+      --platform-group <NAME>  A Group of the platform, by its name (vibe groups lists them)
+      --json                   Print exactly one JSON object on standard output
+  -h, --help                   Print help
 ```
 
 ### `vibe contributors remove`
@@ -428,17 +431,30 @@ Options:
 ```text
 Take people or Groups off the Application's Contributors (one must be left)
 
-Usage: vibe contributors remove [OPTIONS] <--user <ID>|--email <ADDRESS>|--group <GROUP>> <APPLICATION>
+Usage: vibe contributors remove [OPTIONS] <--user <ID>|--email <ADDRESS>|--group <GROUP>|--platform-group <NAME>> <APPLICATION>
 
 Arguments:
   <APPLICATION>  The Application, by name
 
 Options:
-      --user <ID>        A person, by their user id (vibe whoami shows it)
-      --email <ADDRESS>  A person, by their email address: the one who signed in here with it
-      --group <GROUP>    A Group, by its name
-      --json             Print exactly one JSON object on standard output
-  -h, --help             Print help
+      --user <ID>              A person, by their user id (vibe whoami shows it)
+      --email <ADDRESS>        A person, by their email address: the one who signed in here with it
+      --group <GROUP>          A Group from the company's directory, by its name
+      --platform-group <NAME>  A Group of the platform, by its name (vibe groups lists them)
+      --json                   Print exactly one JSON object on standard output
+  -h, --help                   Print help
+```
+
+### `vibe groups`
+
+```text
+The Groups of the platform, by name, with their descriptions: the Groups Platform administrators keep here, which can be named where access is given
+
+Usage: vibe groups [OPTIONS]
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
 ```
 
 
@@ -526,14 +542,15 @@ Options:
 ```text
 Add people, addresses and Groups to the administrators' list, on the installation's host, with no sign-in: the way back in when nobody on the list can sign in. It never removes. A running program follows within 5 seconds. The platform database is named by VIBE_DATABASE_URL
 
-Usage: vibe setup administrator [OPTIONS] <--user <ID>|--email <ADDRESS>|--group <GROUP>>
+Usage: vibe setup administrator [OPTIONS] <--user <ID>|--email <ADDRESS>|--group <GROUP>|--platform-group <NAME>>
 
 Options:
-      --user <ID>        A person, by their user id (vibe whoami shows it)
-      --email <ADDRESS>  A person, by their email address: someone who has not signed in yet is kept by the address until they do
-      --group <GROUP>    A Group of the company's sign-in: its members are Platform administrators
-      --json             Print exactly one JSON object on standard output
-  -h, --help             Print help
+      --user <ID>              A person, by their user id (vibe whoami shows it)
+      --email <ADDRESS>        A person, by their email address: someone who has not signed in yet is kept by the address until they do
+      --group <GROUP>          A Group of the company's sign-in: its members are Platform administrators
+      --platform-group <NAME>  A Group of the platform (vibe groups lists them): its members are Platform administrators
+      --json                   Print exactly one JSON object on standard output
+  -h, --help                   Print help
 ```
 
 ### `vibe admin`
@@ -556,6 +573,7 @@ Commands:
   revoke          Take a person's, a Group's or everyone's access to a Resource away
   grants          The Grants of a Resource, or the Grants a person, an address, a Group or everyone holds
   administrators  The administrators' list: the people, addresses and Groups who are Platform administrators; add and remove change it
+  group           The Groups of the platform: create, show, describe, members add and remove, remove
   help            Print this message or the help of the given subcommand(s)
 
 Options:
@@ -599,6 +617,9 @@ Options:
       --administrator-group <GROUP>
           A Group to put on the administrators' list: its members are Platform administrators; may be given several times. None of the three is needed when the list has an entry already
 
+      --administrator-platform-group <NAME>
+          A Group of the platform to put on the administrators' list, by its name; may be given several times
+
       --groups-claim <GROUPS_CLAIM>
           The ID token's claim that holds the person's Groups (groups without it)
 
@@ -635,14 +656,15 @@ Options:
 ```text
 Add people, addresses and Groups to the administrators' list: from the next request on, they are Platform administrators
 
-Usage: vibe admin administrators add [OPTIONS] <--user <ID>|--email <ADDRESS>|--group <GROUP>>
+Usage: vibe admin administrators add [OPTIONS] <--user <ID>|--email <ADDRESS>|--group <GROUP>|--platform-group <NAME>>
 
 Options:
-      --user <ID>        A person, by their user id (vibe whoami shows it)
-      --email <ADDRESS>  A person, by their email address: someone who has not signed in yet is kept by the address until they do
-      --group <GROUP>    A Group of the company's sign-in: its members are Platform administrators
-      --json             Print exactly one JSON object on standard output
-  -h, --help             Print help
+      --user <ID>              A person, by their user id (vibe whoami shows it)
+      --email <ADDRESS>        A person, by their email address: someone who has not signed in yet is kept by the address until they do
+      --group <GROUP>          A Group of the company's sign-in: its members are Platform administrators
+      --platform-group <NAME>  A Group of the platform (vibe groups lists them): its members are Platform administrators
+      --json                   Print exactly one JSON object on standard output
+  -h, --help                   Print help
 ```
 
 ### `vibe admin administrators remove`
@@ -650,14 +672,15 @@ Options:
 ```text
 Take entries off the list: from the next request on, they are no longer Platform administrators (unless a Group on the list still makes them one)
 
-Usage: vibe admin administrators remove [OPTIONS] <--user <ID>|--email <ADDRESS>|--group <GROUP>>
+Usage: vibe admin administrators remove [OPTIONS] <--user <ID>|--email <ADDRESS>|--group <GROUP>|--platform-group <NAME>>
 
 Options:
-      --user <ID>        A person, by their user id (vibe whoami shows it)
-      --email <ADDRESS>  A person, by their email address: someone who has not signed in yet is kept by the address until they do
-      --group <GROUP>    A Group of the company's sign-in: its members are Platform administrators
-      --json             Print exactly one JSON object on standard output
-  -h, --help             Print help
+      --user <ID>              A person, by their user id (vibe whoami shows it)
+      --email <ADDRESS>        A person, by their email address: someone who has not signed in yet is kept by the address until they do
+      --group <GROUP>          A Group of the company's sign-in: its members are Platform administrators
+      --platform-group <NAME>  A Group of the platform (vibe groups lists them): its members are Platform administrators
+      --json                   Print exactly one JSON object on standard output
+  -h, --help                   Print help
 ```
 
 ### `vibe admin applications`
@@ -915,19 +938,20 @@ Options:
 ```text
 Give a person, a Group or everyone signed in access to a Resource, or change its level
 
-Usage: vibe admin grant [OPTIONS] --access <ACCESS> <--group <GROUP>|--user <ID>|--email <ADDRESS>|--everyone> <RESOURCE>
+Usage: vibe admin grant [OPTIONS] --access <ACCESS> <--group <GROUP>|--platform-group <NAME>|--user <ID>|--email <ADDRESS>|--everyone> <RESOURCE>
 
 Arguments:
   <RESOURCE>  
 
 Options:
-      --group <GROUP>    A Group, exactly as the company's directory names it
-      --user <ID>        A person, by their user id (vibe whoami shows it)
-      --email <ADDRESS>  A person, by their email address: someone who has not signed in yet holds it from their first sign-in with it
-      --everyone         Everyone who can sign in to the installation
-      --access <ACCESS>  `structure`, `read` or `write`
-      --json             Print exactly one JSON object on standard output
-  -h, --help             Print help
+      --group <GROUP>          A Group, exactly as the company's directory names it
+      --platform-group <NAME>  A Group of the platform, by its name (vibe groups lists them)
+      --user <ID>              A person, by their user id (vibe whoami shows it)
+      --email <ADDRESS>        A person, by their email address: someone who has not signed in yet holds it from their first sign-in with it
+      --everyone               Everyone who can sign in to the installation
+      --access <ACCESS>        `structure`, `read` or `write`
+      --json                   Print exactly one JSON object on standard output
+  -h, --help                   Print help
 ```
 
 ### `vibe admin revoke`
@@ -935,18 +959,19 @@ Options:
 ```text
 Take a person's, a Group's or everyone's access to a Resource away
 
-Usage: vibe admin revoke [OPTIONS] <--group <GROUP>|--user <ID>|--email <ADDRESS>|--everyone> <RESOURCE>
+Usage: vibe admin revoke [OPTIONS] <--group <GROUP>|--platform-group <NAME>|--user <ID>|--email <ADDRESS>|--everyone> <RESOURCE>
 
 Arguments:
   <RESOURCE>  
 
 Options:
-      --group <GROUP>    A Group, exactly as the company's directory names it
-      --user <ID>        A person, by their user id (vibe whoami shows it)
-      --email <ADDRESS>  A person, by their email address: someone who has not signed in yet holds it from their first sign-in with it
-      --everyone         Everyone who can sign in to the installation
-      --json             Print exactly one JSON object on standard output
-  -h, --help             Print help
+      --group <GROUP>          A Group, exactly as the company's directory names it
+      --platform-group <NAME>  A Group of the platform, by its name (vibe groups lists them)
+      --user <ID>              A person, by their user id (vibe whoami shows it)
+      --email <ADDRESS>        A person, by their email address: someone who has not signed in yet holds it from their first sign-in with it
+      --everyone               Everyone who can sign in to the installation
+      --json                   Print exactly one JSON object on standard output
+  -h, --help                   Print help
 ```
 
 ### `vibe admin grants`
@@ -954,16 +979,149 @@ Options:
 ```text
 The Grants of a Resource, or the Grants a person, an address, a Group or everyone holds
 
-Usage: vibe admin grants [OPTIONS] <--resource <RESOURCE>|--group <GROUP>|--user <ID>|--email <ADDRESS>|--everyone>
+Usage: vibe admin grants [OPTIONS] <--resource <RESOURCE>|--group <GROUP>|--platform-group <NAME>|--user <ID>|--email <ADDRESS>|--everyone>
 
 Options:
-      --resource <RESOURCE>  The Resource whose Grants are listed
-      --group <GROUP>        A Group whose Grants are listed
-      --user <ID>            A person whose own Grants are listed, by user id
-      --email <ADDRESS>      A person's Grants by email address, or the pending ones of it
-      --everyone             Everyone's Grants
-      --json                 Print exactly one JSON object on standard output
-  -h, --help                 Print help
+      --resource <RESOURCE>    The Resource whose Grants are listed
+      --group <GROUP>          A Group whose Grants are listed
+      --platform-group <NAME>  A Group of the platform whose Grants are listed
+      --user <ID>              A person whose own Grants are listed, by user id
+      --email <ADDRESS>        A person's Grants by email address, or the pending ones of it
+      --everyone               Everyone's Grants
+      --json                   Print exactly one JSON object on standard output
+  -h, --help                   Print help
+```
+
+### `vibe admin group`
+
+```text
+The Groups of the platform: create, show, describe, members add and remove, remove
+
+Usage: vibe admin group <COMMAND>
+
+Commands:
+  create    Make a Group of the platform, with no member
+  show      A Group of the platform: its description, its members, and every entry that names it
+  describe  Change a Group of the platform's description
+  members   Add people to a Group of the platform, or take them out: from the next request on, what the Group holds is theirs, or no longer
+  remove    Remove a Group of the platform, and with it every Grant, sharing, Contributors' entry and administrators' entry that names it
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+### `vibe admin group create`
+
+```text
+Make a Group of the platform, with no member
+
+Usage: vibe admin group create [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Its name: 1 to 256 bytes, no control character
+
+Options:
+      --description <DESCRIPTION>  What it is for: at most 1,024 bytes
+      --json                       Print exactly one JSON object on standard output
+  -h, --help                       Print help
+```
+
+### `vibe admin group show`
+
+```text
+A Group of the platform: its description, its members, and every entry that names it
+
+Usage: vibe admin group show [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+### `vibe admin group describe`
+
+```text
+Change a Group of the platform's description
+
+Usage: vibe admin group describe [OPTIONS] --description <DESCRIPTION> <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --description <DESCRIPTION>  What it is for: at most 1,024 bytes; empty for none
+      --json                       Print exactly one JSON object on standard output
+  -h, --help                       Print help
+```
+
+### `vibe admin group members`
+
+```text
+Add people to a Group of the platform, or take them out: from the next request on, what the Group holds is theirs, or no longer
+
+Usage: vibe admin group members <COMMAND>
+
+Commands:
+  add     Add people to the Group
+  remove  Take people out of the Group
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+### `vibe admin group remove`
+
+```text
+Remove a Group of the platform, and with it every Grant, sharing, Contributors' entry and administrators' entry that names it
+
+Usage: vibe admin group remove [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --yes...  Remove it: without this, nothing is asked
+      --json    Print exactly one JSON object on standard output
+  -h, --help    Print help
+```
+
+### `vibe admin group members add`
+
+```text
+Add people to the Group
+
+Usage: vibe admin group members add [OPTIONS] <--user <ID>|--email <ADDRESS>> <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --user <ID>        A person, by their user id (vibe whoami shows it)
+      --email <ADDRESS>  A person, by their email address: someone who has not signed in yet is kept by the address until they do
+      --json             Print exactly one JSON object on standard output
+  -h, --help             Print help
+```
+
+### `vibe admin group members remove`
+
+```text
+Take people out of the Group
+
+Usage: vibe admin group members remove [OPTIONS] <--user <ID>|--email <ADDRESS>> <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --user <ID>        A person, by their user id (vibe whoami shows it)
+      --email <ADDRESS>  A person, by their email address: someone who has not signed in yet is kept by the address until they do
+      --json             Print exactly one JSON object on standard output
+  -h, --help             Print help
 ```
 
 
@@ -980,6 +1138,7 @@ Commands:
   sign-out      End the tool's credential at the installation and remove it from this machine
   whoami        Who the tool is signed in as: the User, their Groups, the installation
   resources     Every registered Resource: its description, your Access level, and whom to ask
+  groups        The Groups of the platform, by name, with their descriptions: the Groups Platform administrators keep here, which can be named where access is given
   outbound      The hosts Applications may call, as the Platform administrators listed them, and who added each
   applications  The Applications you contribute to and those shared with you: name, description, address, and which is which
   show          An Application: its address, serving Version, Contributors and whom it is shared with

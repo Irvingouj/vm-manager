@@ -391,10 +391,13 @@ fn the_form_sets_a_grant_with_a_visible_label_for_each_field_and_three_levels_fo
     // Dashboard": the form has `kind`, `who` and `access`; `group` is no
     // longer its field.
     assert!(form.has_text_input("who"), "a text input `who`: {form:?}");
-    assert_eq!(
-        form.choices("kind"),
-        ["group", "email", "user", "everyone"],
-        "a `select` `kind`: {form:?}"
+    // CONTRACT.md, "Groups of the platform: The Dashboard": `kind` gains
+    // `platform-group`.
+    blackbox::admin_pages::assert_group_kinds(
+        &page,
+        "grant",
+        &["group", "email", "user", "everyone"],
+        "a `select` `kind`",
     );
     assert_eq!(
         form.choices("access"),

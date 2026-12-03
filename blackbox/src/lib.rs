@@ -129,6 +129,10 @@
 //! - [`administrators`] is what the tests of the administrators' list
 //!   share: an entry as a test names it and as the platform answers it,
 //!   `GET` and `POST /v1/administrators`, and `vibe setup administrator`;
+//! - [`groups`] is what the tests of Groups of the platform share: the
+//!   paths of `/v1/groups`, a Group made, read, described, its members
+//!   changed and removed, a Group as answered, many Groups made at once,
+//!   and `platform_groups` of `GET /v1/me`;
 //! - [`holders`] is what the tests of a Grant to a person, a Group, everyone
 //!   or a pending address share: the holder as a body, a query and a key;
 //! - [`terminal`] runs the tool with its standard input and error on a
@@ -203,6 +207,7 @@ pub mod engine_process;
 pub mod expect;
 pub mod firefox;
 pub mod generate;
+pub mod groups;
 pub mod history;
 pub mod history_earlier;
 pub mod history_kept;

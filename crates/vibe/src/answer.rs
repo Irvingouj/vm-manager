@@ -72,6 +72,8 @@ words! {
     DirectoryUnusable => "directory-unusable",
     DirectoryInUse => "directory-in-use",
     InvalidIssuer => "invalid-issuer",
+    /// A Group of the platform named that is not there.
+    UnknownGroup => "unknown-group",
     IdentityProviderUnusable => "identity-provider-unusable",
     }
 }
@@ -232,6 +234,7 @@ mod tests {
                 "directory-unusable",
                 "directory-in-use",
                 "invalid-issuer",
+                "unknown-group",
                 "identity-provider-unusable",
             ]
         );

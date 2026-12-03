@@ -229,9 +229,22 @@ impl<'a> ResourceView<'a> {
 impl<'a> ResourceRead<'a> {
     /// `groups`: the reader's, as [`User::group_names`] gives them, once a request.
     /// `None` while memory does not know the Resource's Grants.
-    fn of(resource: &'a resources::Resource, user: &str, groups: &[&str]) -> Option<Self> {
-        let held = resource.with_grants(user, groups, |grants| {
-            authz::held(user, groups, grants).map(|held| held.level)
+    fn of(
+        resource: &'a resources::Resource,
+        user: &str,
+        groups: &[&str],
+        membership: &crate::platform_groups::Membership,
+    ) -> Option<Self> {
+        let held = resource.with_grants(user, groups, membership, |grants, platform_groups| {
+            authz::held(
+                authz::Whom {
+                    user,
+                    groups,
+                    platform_groups,
+                },
+                grants,
+            )
+            .map(|held| held.level)
         })?;
         Some(Self {
             face: ResourceView::of(resource),
@@ -323,9 +336,10 @@ impl Api {
             Err(GrantsUnknown(name)) => return Err(ApiError::grants_unknown(&name)),
         };
         let groups = user.group_names();
+        let membership = self.resources.membership();
         let mut resources = Vec::with_capacity(all.len());
         for resource in &all {
-            match ResourceRead::of(resource, user.id.as_str(), &groups) {
+            match ResourceRead::of(resource, user.id.as_str(), &groups, &membership) {
                 Some(read) => resources.push(read),
                 None => return Err(ApiError::grants_unknown(&resource.name)),
             }
@@ -578,7 +592,12 @@ impl Api {
             resources::ReadBack::Removed => return Err(ApiError::NoResource),
             resources::ReadBack::Unknown => return Err(ApiError::grants_unknown(name)),
         }
-        match ResourceRead::of(&resource, user.id.as_str(), &user.group_names()) {
+        match ResourceRead::of(
+            &resource,
+            user.id.as_str(),
+            &user.group_names(),
+            &self.resources.membership(),
+        ) {
             Some(read) => Ok(Answer::json(StatusCode::OK, &read)),
             None => Err(ApiError::grants_unknown(name)),
         }
@@ -1391,6 +1410,7 @@ impl Api {
             }
             GrantWritten::TooMany => Err(ApiError::TooMany(Full::Grants)),
             GrantWritten::AmbiguousEmail(email) => Err(ApiError::AmbiguousEmail(email)),
+            GrantWritten::UnknownGroup(named) => Err(ApiError::UnknownGroup(named)),
             GrantWritten::NoSuchResource => Err(ApiError::NoResource),
             GrantWritten::Unknown => Err(ApiError::grants_unknown(&resource.name)),
             GrantWritten::Busy => Err(ApiError::Unavailable(Unavailable::ResourceBusy(
@@ -1466,6 +1486,7 @@ impl Api {
             )),
             GrantWritten::TooMany => Err(ApiError::TooMany(Full::Grants)),
             GrantWritten::AmbiguousEmail(email) => Err(ApiError::AmbiguousEmail(email)),
+            GrantWritten::UnknownGroup(named) => Err(ApiError::UnknownGroup(named)),
             GrantWritten::NoSuchResource => Err(ApiError::NoResource),
             GrantWritten::Unknown => Err(ApiError::grants_unknown(&resource.name)),
             GrantWritten::Busy => Err(ApiError::Unavailable(Unavailable::ResourceBusy(
@@ -1502,30 +1523,44 @@ impl Api {
         // The decision, the level held and the Grant that decided, owned:
         // the entry is written after the lock on the Grants is let go (one
         // copy of an id or a Group).
-        let decided = resource.with_grants(user.id.as_str(), &groups, |grants| {
-            let decision = authz::decide(&authz::Question {
-                request_in_flight: true,
-                actor: authz::Actor::User,
-                user: user.id.as_str(),
-                own_database: false,
-                groups: &groups,
-                // No Application declares a pull: the Builder asks for the
-                // structure, which is what the pull needs.
-                declared: Some(authz::AccessLevel::Structure),
-                registered: true,
-                grants,
-                needed: authz::AccessLevel::Structure,
-            });
-            let held = authz::held(user.id.as_str(), &groups, grants);
-            PullDecided {
-                allowed: match decision {
-                    authz::Decision::Allow { .. } => Pulled::Allowed,
-                    authz::Decision::Refuse(_) => Pulled::Refused,
-                },
-                held: held.map(|held| held.level),
-                through: held.map(|held| NamedView::of_holder(held.through).into_owned()),
-            }
-        });
+        let membership = self.resources.membership();
+        let decided = resource.with_grants(
+            user.id.as_str(),
+            &groups,
+            &membership,
+            |grants, platform_groups| {
+                let decision = authz::decide(&authz::Question {
+                    request_in_flight: true,
+                    actor: authz::Actor::User,
+                    user: user.id.as_str(),
+                    own_database: false,
+                    groups: &groups,
+                    platform_groups,
+                    // No Application declares a pull: the Builder asks for the
+                    // structure, which is what the pull needs.
+                    declared: Some(authz::AccessLevel::Structure),
+                    registered: true,
+                    grants,
+                    needed: authz::AccessLevel::Structure,
+                });
+                let held = authz::held(
+                    authz::Whom {
+                        user: user.id.as_str(),
+                        groups: &groups,
+                        platform_groups,
+                    },
+                    grants,
+                );
+                PullDecided {
+                    allowed: match decision {
+                        authz::Decision::Allow { .. } => Pulled::Allowed,
+                        authz::Decision::Refuse(_) => Pulled::Refused,
+                    },
+                    held: held.map(|held| held.level),
+                    through: held.map(|held| NamedView::of_holder(held.through).into_owned()),
+                }
+            },
+        );
         let Some(PullDecided {
             allowed,
             held,

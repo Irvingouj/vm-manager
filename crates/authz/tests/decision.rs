@@ -97,16 +97,24 @@ fn reaches(q: &Question<'_>, holder: Holder<'_>) -> bool {
     match holder {
         Holder::User(id) => id.as_bytes() == q.user.as_bytes(),
         Holder::Group(group) => q.groups.iter().any(|g| g.as_bytes() == group.as_bytes()),
+        // CONTRACT.md, "Groups of the platform: The lower seam": by
+        // `platform_groups` only.
+        Holder::PlatformGroup(group) => q
+            .platform_groups
+            .iter()
+            .any(|g| g.as_bytes() == group.as_bytes()),
         Holder::Everyone => true,
     }
 }
 
-/// The rank of a holder among Grants of one level: lower decides first.
-fn rank(holder: Holder<'_>) -> (u8, Vec<u8>) {
+/// The rank of a holder among Grants of one level: lower decides first;
+/// Groups by name, the directory's first of two of one name.
+fn rank(holder: Holder<'_>) -> (u8, Vec<u8>, u8) {
     match holder {
-        Holder::User(_) => (0, Vec::new()),
-        Holder::Group(group) => (1, group.as_bytes().to_vec()),
-        Holder::Everyone => (2, Vec::new()),
+        Holder::User(_) => (0, Vec::new(), 0),
+        Holder::Group(group) => (1, group.as_bytes().to_vec(), 0),
+        Holder::PlatformGroup(group) => (1, group.as_bytes().to_vec(), 1),
+        Holder::Everyone => (2, Vec::new(), 0),
     }
 }
 
@@ -202,6 +210,7 @@ fn for_every_question(mut check: impl FnMut(&Question<'_>)) -> usize {
                                         user: USER,
                                         own_database,
                                         groups,
+                                        platform_groups: &[],
                                         declared,
                                         registered,
                                         grants,
@@ -288,6 +297,7 @@ fn allowed<'a>(groups: &'a [&'a str], grants: &'a [Grant<'a>]) -> Question<'a> {
         user: USER,
         own_database: false,
         groups,
+        platform_groups: &[],
         declared: Some(AccessLevel::Read),
         registered: true,
         grants,
@@ -325,6 +335,7 @@ fn row_no_request_with_no_request_in_flight_whatever_else_holds() {
         user: USER,
         own_database: false,
         groups: &[],
+        platform_groups: &[],
         declared: None,
         registered: false,
         grants: &[],
@@ -347,6 +358,7 @@ fn on_own_database(actor: Actor, needed: AccessLevel) -> Question<'static> {
         user: USER,
         own_database: true,
         groups: &[],
+        platform_groups: &[],
         declared: None,
         registered: false,
         grants: &[],

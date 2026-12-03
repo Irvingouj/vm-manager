@@ -30,9 +30,15 @@ pub fn user(id: &str) -> Value {
     json!({ "user": id })
 }
 
-/// `{ "group": <Group> }`.
+/// `{ "group": <Group> }`: a Group from the directory, as a request names
+/// it.
 pub fn group(name: &str) -> Value {
     json!({ "group": name })
+}
+
+/// `{ "group": <name>, "source": "platform" }`: a Group of the platform.
+pub fn platform_group(name: &str) -> Value {
+    crate::holders::platform_group(name)
 }
 
 /// `{ "everyone": true }`.
@@ -60,11 +66,16 @@ pub fn add_remove(added: &[Value], removed: &[Value]) -> Value {
     json!({ "add": added, "remove": removed })
 }
 
-/// What an entry names, as one string: `user:<id>`, `group:<Group>` or
-/// `everyone`; `None` when it is none of the three (or more than one).
+/// What an entry as answered names, as one string: `user:<id>`,
+/// `group:<Group>` (from the directory), `platform-group:<name>`,
+/// `email:<address>` (pending) or `everyone`; `None` when it is none of
+/// them (or more than one), or a Group without its `source`.
 pub fn entry_key(entry: &Value) -> Option<String> {
     let user = entry.get("user").and_then(Value::as_str);
-    let group = entry.get("group").and_then(Value::as_str);
+    let group = entry
+        .as_object()
+        .filter(|o| o.contains_key("group"))
+        .map(|o| crate::holders::group_key(o).unwrap_or_default());
     let everyone = entry.get("everyone").and_then(Value::as_bool) == Some(true);
     // A pending entry (CONTRACT.md, "A Grant is given to a person, a Group
     // or everyone: Naming a person by their address, in every list"):
@@ -72,7 +83,7 @@ pub fn entry_key(entry: &Value) -> Option<String> {
     let pending = entry.get("pending").and_then(Value::as_bool) == Some(true);
     match (user, group, everyone) {
         (Some(id), None, false) => Some(format!("user:{id}")),
-        (None, Some(name), false) => Some(format!("group:{name}")),
+        (None, Some(key), false) if !key.is_empty() => Some(key),
         (None, None, true) => Some("everyone".to_owned()),
         (None, None, false) if pending => entry
             .get("email")
@@ -80,6 +91,30 @@ pub fn entry_key(entry: &Value) -> Option<String> {
             .map(|address| format!("email:{address}")),
         _ => None,
     }
+}
+
+/// What an entry of a request names, as [`entry_key`] names an answered
+/// one: a Group without `source` is the directory's (CONTRACT.md, "Groups
+/// of the platform: A Group has a source"), and an address is
+/// `email:<address>`.
+pub fn request_key(entry: &Value) -> Option<String> {
+    let mut answered = entry.as_object()?.clone();
+    if answered.contains_key("group") && !answered.contains_key("source") {
+        answered.insert("source".to_owned(), Value::from("directory"));
+    }
+    if answered.contains_key("email") {
+        answered.insert("pending".to_owned(), Value::Bool(true));
+    }
+    entry_key(&Value::Object(answered))
+}
+
+/// [`request_key`] of each entry of a request's list, in order.
+pub fn request_keys(list: &Value) -> Vec<String> {
+    list.as_array()
+        .unwrap_or_else(|| panic!("expected a list of entries, got {list}"))
+        .iter()
+        .map(|e| request_key(e).unwrap_or_else(|| panic!("expected an entry, got {e} in {list}")))
+        .collect()
 }
 
 /// What each entry of a list names (see [`entry_key`]), in order; fails
@@ -157,8 +192,8 @@ pub fn assert_entry_members(entry: &Value, context: &str) {
     members.sort_unstable();
     let want: &[&str] = if key.starts_with("user:") {
         &["added_at", "added_by", "email", "name", "user"]
-    } else if key.starts_with("group:") {
-        &["added_at", "added_by", "group"]
+    } else if key.starts_with("group:") || key.starts_with("platform-group:") {
+        &["added_at", "added_by", "group", "source"]
     } else if key.starts_with("email:") {
         &["added_at", "added_by", "email", "pending"]
     } else {

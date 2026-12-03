@@ -524,7 +524,14 @@ mod grants_of_tests {
         let listed: Vec<&str> = kept.each().map(|held| held.name).collect();
         assert_eq!(listed, ["", "a\u{7}b", "staff"]);
         let mut reaching = Vec::new();
-        kept.reaching("ada", &["staff", "a\u{7}b", ""], &mut reaching);
+        let mut platform = Vec::new();
+        kept.reaching(
+            "ada",
+            &["staff", "a\u{7}b", ""],
+            &crate::platform_groups::Membership::none(),
+            &mut reaching,
+            &mut platform,
+        );
         let matching: Vec<authz::Holder<'_>> = reaching.iter().map(|g| g.holder).collect();
         assert_eq!(matching, [authz::Holder::Group("staff")]);
     }

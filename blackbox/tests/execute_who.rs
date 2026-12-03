@@ -11,6 +11,7 @@
 //! is unchanged whatever the levels: the read login, in a read-only
 //! transaction, also for a User with `write`.
 
+use blackbox::holders::directory_group;
 use blackbox::people::{bea, nobody, nogroups, raised, rita, ruth, sam, wanda, wes, wil, wyn};
 use blackbox::scenario::{
     CONTACT, Expected, READERS, RESOURCE, Scenario, WRITERS, assert_entry, assert_error_kind,
@@ -96,17 +97,17 @@ fn a_user_whose_grant_is_read_is_refused_a_write_even_when_the_application_decla
         (
             rita().in_groups(&[READERS]),
             json!("read"),
-            json!({ "group": READERS }),
+            directory_group(READERS),
         ),
         (
             ruth().in_groups(&["finance", READERS, "auditors"]),
             json!("read"),
-            json!({ "group": READERS }),
+            directory_group(READERS),
         ),
         (
             sam().in_groups(&["auditors"]),
             json!("structure"),
-            json!({ "group": "auditors" }),
+            directory_group("auditors"),
         ),
         (nobody().in_groups(&["finance"]), json!(null), json!(null)),
         (nogroups(), json!(null), json!(null)),

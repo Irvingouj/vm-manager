@@ -921,7 +921,7 @@ fn a_change_answers_what_it_added_and_removed_as_kept_in_the_order_added() {
             more["added"],
             json!([entry_named(
                 &more[list],
-                &blackbox::sharing::entry_key(&second).unwrap()
+                &blackbox::sharing::request_key(&second).unwrap()
             )]),
             "{path}: only what this request added: {more}"
         );
@@ -1210,7 +1210,7 @@ fn changes_made_at_once_leave_the_address_deciding_by_the_lists_the_api_answers(
             let asked: Vec<String> = if asked.is_null() {
                 Vec::new()
             } else {
-                keys(asked)
+                blackbox::sharing::request_keys(asked)
             };
             for key in keys(&answer[member]) {
                 assert!(

@@ -486,25 +486,38 @@ impl Resource {
     }
 
     /// Runs `decide` with the Grants on this Resource that reach the User
-    /// `user` in `groups` (their own, their Groups', everyone's: one
+    /// `user` in `groups` and, by `membership`, in the Groups of the
+    /// platform (their own, their Groups' of both kinds, everyone's: one
     /// look-up each, [`Holders::reaching`]), as the Authorization decision
-    /// takes them; `None`, without running it, while memory does not know
-    /// them. One allocation, of at most two more than their Groups.
+    /// takes them, and the names of the Groups of the platform among them
+    /// (the decision's `platform_groups`); `None`, without running it,
+    /// while memory does not know them, or does not know the members of a
+    /// Group of the platform that holds one. Two allocations, of at most
+    /// two more than their Groups and the Groups of the platform holding a
+    /// Grant here.
     pub fn with_grants<T>(
         &self,
         user: &str,
         groups: &[&str],
-        decide: impl FnOnce(&[authz::Grant<'_>]) -> T,
+        membership: &crate::platform_groups::Membership,
+        decide: impl FnOnce(&[authz::Grant<'_>], &[&str]) -> T,
     ) -> Option<T> {
         let grants = self.grants.read();
         let grants = match &*grants {
             Grants::Known { grants, .. } => grants,
-            Grants::LetGo => return Some(decide(&[])),
+            Grants::LetGo => return Some(decide(&[], &[])),
             Grants::Unknown { .. } => return None,
         };
-        let mut reaching = Vec::with_capacity(groups.len().saturating_add(2));
-        grants.reaching(user, groups, &mut reaching);
-        Some(decide(&reaching))
+        let platform_count = grants.platform_group_count();
+        let mut reaching = Vec::with_capacity(
+            groups
+                .len()
+                .saturating_add(2)
+                .saturating_add(platform_count),
+        );
+        let mut platform = Vec::with_capacity(platform_count);
+        grants.reaching(user, groups, membership, &mut reaching, &mut platform)?;
+        Some(decide(&reaching, &platform))
     }
 
     /// Whether memory knows the Grants on this Resource now.

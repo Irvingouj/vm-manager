@@ -164,11 +164,12 @@ code.id.as-name{font-size:1em;line-height:inherit;font-weight:600;color:var(--in
 label{display:block;font-weight:600;font-size:1rem;line-height:1.5rem}
 .help{margin-top:.25rem;font-size:.875rem;line-height:1.25rem;color:var(--ink-2);max-width:65ch}
 .control{position:relative;margin-top:.5rem;width:100%;max-width:24rem}
-input[type=text],input[type=datetime-local],select{display:block;width:100%;min-height:2.75rem;padding:.5rem .75rem;border:1px solid var(--edge);border-radius:.375rem;background:var(--surface);color:var(--ink);font:400 1rem/1.5rem var(--sans)}
+input[type=text],input[type=datetime-local],select,textarea{display:block;width:100%;min-height:2.75rem;padding:.5rem .75rem;border:1px solid var(--edge);border-radius:.375rem;background:var(--surface);color:var(--ink);font:400 1rem/1.5rem var(--sans)}
 select{-webkit-appearance:none;appearance:none;padding-right:2.5rem;cursor:pointer}
 .control .chevron{position:absolute;right:.75rem;top:50%;width:1rem;height:1rem;margin-top:-.5rem;color:var(--ink-2);pointer-events:none}
 input.code{font-family:var(--mono);letter-spacing:.08em;text-transform:uppercase}
-input[aria-invalid=true]{border-color:var(--danger);border-width:2px}
+input[aria-invalid=true],textarea[aria-invalid=true]{border-color:var(--danger);border-width:2px}
+textarea{min-height:5.25rem;resize:vertical;max-width:100%}
 .form-actions{margin-top:1.5rem}
 .notice{display:flex;align-items:flex-start;gap:.75rem;padding:.75rem 1rem;border-radius:.375rem;background:var(--accent-soft);color:var(--accent-soft-ink);max-width:65ch}
 .field .notice{margin-top:.5rem}
@@ -343,6 +344,7 @@ pre.statement{white-space:pre-wrap;overflow-wrap:anywhere;padding:.75rem 1rem;bo
 .res-card h2 .i{color:var(--ink-3)}
 .res-card h2 code{background:none;padding:0;font-size:1em;font-weight:600}
 .res-card .desc{color:var(--ink-2)}
+.who-is .lines>.desc{color:var(--ink-2)}
 .res-card .more>a{display:inline-flex;align-items:center;gap:.375rem;min-height:1.5rem}
 .res-card .more>a .i{width:1rem;height:1rem}
 dl.facts.big{font-size:1rem;line-height:1.5rem;gap:.5rem 1.5rem}
@@ -373,8 +375,8 @@ code.cmd{white-space:nowrap}
 .rows .who-is{flex-basis:auto}
 .admin-link .word,.sections a:not([aria-current=page]) .word{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 .sections ul{flex-wrap:nowrap}
-.sections a{padding-inline:.25rem;white-space:nowrap;font-size:.875rem}
-.sections a[aria-current=page]{padding-inline:.25rem}
+.sections a{padding-inline:.125rem;white-space:nowrap;font-size:.875rem}
+.sections a[aria-current=page]{padding-inline:.125rem}
 .filters{padding:0;background:none;border:0;box-shadow:none}
 .filter-grid input[type=datetime-local]{letter-spacing:-.03em}
 .admin-link{padding-inline:.5rem}

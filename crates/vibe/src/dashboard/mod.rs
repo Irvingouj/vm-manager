@@ -38,6 +38,7 @@
 
 mod admin;
 mod admin_pages;
+mod groups;
 mod pages;
 mod path;
 
@@ -221,9 +222,21 @@ impl Ingress {
             Ok(None) => return pages::no_application(viewer, name),
             Err(error) => return self.unavailable(viewer, &error),
         };
-        let contributor = record.is_contributor(user);
-        let opens = record.can_open(user);
-        let administrator = self.api.is_administrator(user);
+        // Never refused or shown on a guess: an entry naming a Group of the
+        // platform whose members memory does not know, or an
+        // administrators' list memory does not know, is the page's `503`.
+        let membership = self.registry.membership();
+        let (Ok(contributor), Ok(opens)) = (
+            known(record.contributes(user, &membership)),
+            known(record.opens_to(user, &membership)),
+        ) else {
+            return pages::unavailable(viewer);
+        };
+        let administrator = match self.api.administrator_standing(user) {
+            crate::administrators::Standing::Administrator => true,
+            crate::administrators::Standing::NotAnAdministrator => false,
+            crate::administrators::Standing::NotKnown => return pages::unavailable(viewer),
+        };
         if !opens && !administrator {
             return pages::not_shared(viewer, &typed);
         }
@@ -389,6 +402,9 @@ impl Ingress {
                 ));
             }
             ListChanged::Made(Changed::AmbiguousEmail(email)) => Refusal::AmbiguousEmail(email),
+            ListChanged::Made(Changed::UnknownGroup(named)) => {
+                Refusal::UnknownGroup(named.stored_name().to_owned())
+            }
             ListChanged::Made(Changed::TooMany(_)) => Refusal::TooMany,
             // Neither can come of one entry of whom it is shared with;
             // said as the API would say them, all the same.
@@ -430,9 +446,22 @@ impl Ingress {
             if !resource.grants_known() {
                 self.resources.read_back(&resource, deadline).await;
             }
-            let held = resource.with_grants(user.id.as_str(), &groups, |grants| {
-                authz::held(user.id.as_str(), &groups, grants).map(|held| held.level)
-            });
+            let held = resource.with_grants(
+                user.id.as_str(),
+                &groups,
+                &self.resources.membership(),
+                |grants, platform_groups| {
+                    authz::held(
+                        authz::Whom {
+                            user: user.id.as_str(),
+                            groups: &groups,
+                            platform_groups,
+                        },
+                        grants,
+                    )
+                    .map(|held| held.level)
+                },
+            );
             seen.insert(
                 name,
                 Seen {
@@ -582,6 +611,7 @@ fn share_form(fields: ShareFields) -> Result<ShareForm, FormProblem> {
         Some(ShareKind::Email) => "email address",
         Some(ShareKind::User) => "user id",
         Some(ShareKind::Group) => "Group",
+        Some(ShareKind::PlatformGroup) => "Group of the platform",
         Some(ShareKind::Everyone) | None => {
             return Err(FormProblem::UnknownKind);
         }
@@ -600,6 +630,9 @@ fn share_form(fields: ShareFields) -> Result<ShareForm, FormProblem> {
         Some(ShareKind::Email) => Asked::Email(value.to_owned()),
         Some(ShareKind::User) => Asked::Entry(Named::User(
             UserId::new(value).map_err(|_| FormProblem::ValueBounds { what })?,
+        )),
+        Some(ShareKind::PlatformGroup) => Asked::Entry(Named::PlatformGroup(
+            Group::new(value).map_err(|_| FormProblem::ValueBounds { what })?,
         )),
         _ => Asked::Entry(Named::Group(
             Group::new(value).map_err(|_| FormProblem::ValueBounds { what })?,
@@ -687,3 +720,18 @@ mod form_tests {
         );
     }
 }
+
+/// What a page shows of a [`Reach`](crate::platform_groups::Reach): whether
+/// it is so, or an error when memory does not know (the page's `503`).
+fn known(reach: crate::platform_groups::Reach) -> Result<bool, GroupsNotKnown> {
+    match reach {
+        crate::platform_groups::Reach::In => Ok(true),
+        crate::platform_groups::Reach::Out => Ok(false),
+        crate::platform_groups::Reach::Unknown => Err(GroupsNotKnown),
+    }
+}
+
+/// The members of a Group of the platform an entry names are not known now.
+#[derive(Debug, thiserror::Error)]
+#[error("the members of a Group of the platform are not known now")]
+struct GroupsNotKnown;

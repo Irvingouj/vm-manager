@@ -26,16 +26,18 @@ use http_body_util::Full as Whole;
 
 use super::forms::{FormProblem, list_form};
 use super::wire::{
-    ConfirmationAsked, EmailEntry, EmailOnly, EntryView, Extras, Listed, LoginFailed, LoginFailure,
-    MigrationFailed, MigrationRefused, NoGrant,
+    Applications, ConfirmationAsked, EmailEntry, EmailOnly, EntryNamed, EntryView, Extras, Listed,
+    LoginFailed, LoginFailure, MigrationFailed, MigrationRefused, NoGrant,
 };
 use crate::answer::{Answer, NoExtras, RefusalReason};
 use crate::platform_db::DbError;
+use crate::registry::ApplicationName;
 use crate::registry::{Changed, Entry, List, MAX_CONTRIBUTORS, MAX_SHARED_WITH, Named, Sent};
 use crate::resource_name::ResourceName;
 use crate::resources::Failure;
 use crate::storage::directory::Refused;
 use crate::version_number::VersionNumber;
+use crate::who::NamedView;
 
 /// How large a body may be on the path it came to: what the answer says of
 /// the bound it passed.
@@ -223,6 +225,8 @@ pub(crate) enum Contributing {
 pub(crate) enum Taken {
     Application,
     Resource,
+    /// A Group of the platform.
+    Group,
 }
 
 /// What the installation's key would have sealed.
@@ -244,6 +248,8 @@ pub(crate) enum Full {
     Resources,
     Grants,
     Hosts,
+    /// The Groups of the platform.
+    Groups,
 }
 
 /// What another change of a Resource stopped.
@@ -275,6 +281,10 @@ pub(crate) enum Unavailable {
     /// The administrators' list is not known now (a change of it whose
     /// answer was lost): who is a Platform administrator is not decided.
     AdministratorsUnknown,
+    /// The Groups of the platform's members are not known now (a change of
+    /// them whose answer was lost): what an entry naming one decides, and
+    /// what a User is told of their own, is not said on a guess.
+    GroupsUnknown,
 }
 
 /// What is wrong with the Resource's kind for the path.
@@ -443,6 +453,20 @@ pub(crate) enum ApiError {
     /// `409`: a connection that would leave the administrators' list empty.
     #[error("no administrator")]
     NoAdministrator,
+    /// `422`: a Group of the platform named that is not there.
+    #[error("no such Group of the platform")]
+    UnknownGroup(Named),
+    /// `404`: no Group of the platform of the name in the path.
+    #[error("no such Group of the platform")]
+    NoGroup,
+    /// `409`: a Group would hold more than 1,000 members: the entries the
+    /// change would have added.
+    #[error("too many members")]
+    TooManyMembers(Vec<Entry>),
+    /// `409`: removing a Group would leave these Applications with no
+    /// Contributor.
+    #[error("the last Contributor")]
+    LastContributorOf(Vec<ApplicationName>),
     /// `409`: the serving Version is not the one the request saw.
     #[error("the serving Version changed")]
     ServingChanged {
@@ -514,6 +538,7 @@ impl ApiError {
             },
             Changed::LastContributor(removed) => Self::LastContributor(removed),
             Changed::TooMany(added) => Self::TooManyEntries { list, added },
+            Changed::UnknownGroup(named) => Self::UnknownGroup(named),
         }
     }
 
@@ -572,6 +597,7 @@ impl ApiError {
             | Self::NoPath
             | Self::NoApplication
             | Self::NoResource
+            | Self::NoGroup
             | Self::NoVersion => StatusCode::NOT_FOUND,
             Self::StandInSignIn
             | Self::NoSecretKey(_)
@@ -585,6 +611,8 @@ impl ApiError {
             | Self::LastAdministrator(_)
             | Self::TooManyAdministrators(_)
             | Self::NoAdministrator
+            | Self::TooManyMembers(_)
+            | Self::LastContributorOf(_)
             | Self::ServingChanged { .. }
             | Self::NoPreviousVersion { .. }
             | Self::TooMany(_)
@@ -602,6 +630,7 @@ impl ApiError {
             Self::MigrationFailed { .. }
             | Self::MigrationRefused { .. }
             | Self::LoginFailed(_)
+            | Self::UnknownGroup(_)
             | Self::PullFailed(PullFailed::TooLarge(_)) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::StorageRefused(refused) => match refused {
                 Refused::InUse => StatusCode::CONFLICT,
@@ -634,6 +663,7 @@ impl ApiError {
             | Self::NoPath
             | Self::NoApplication
             | Self::NoResource
+            | Self::NoGroup
             | Self::NoVersion => RefusalReason::NotFound,
             Self::StandInSignIn => RefusalReason::StandInSignIn,
             Self::NoSecretKey(_) => RefusalReason::NoSecretKey,
@@ -651,10 +681,12 @@ impl ApiError {
             Self::MigrationRefused { .. } => RefusalReason::MigrationRefused,
             Self::AmbiguousEmail(_) => RefusalReason::AmbiguousEmail,
             Self::ConfirmationNeeded { .. } => RefusalReason::ConfirmationNeeded,
-            Self::LastContributor(_) => RefusalReason::LastContributor,
-            Self::TooManyEntries { .. } | Self::TooMany(_) | Self::TooManyAdministrators(_) => {
-                RefusalReason::TooMany
-            }
+            Self::LastContributor(_) | Self::LastContributorOf(_) => RefusalReason::LastContributor,
+            Self::TooManyEntries { .. }
+            | Self::TooMany(_)
+            | Self::TooManyAdministrators(_)
+            | Self::TooManyMembers(_) => RefusalReason::TooMany,
+            Self::UnknownGroup(_) => RefusalReason::UnknownGroup,
             Self::LastAdministrator(_) => RefusalReason::LastAdministrator,
             Self::NoAdministrator => RefusalReason::NoAdministrator,
             Self::ServingChanged { .. } => RefusalReason::ServingChanged,
@@ -701,7 +733,7 @@ impl ApiError {
             ),
             Self::NoToolCredential => "this request was not signed in with a tool credential, so there is none to end: send it with the credential in `Authorization: Bearer`".to_owned(),
             Self::OidcNotConnected => "OIDC is not connected: a Platform administrator connects it with `vibe admin connect-oidc`".to_owned(),
-            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/resources/<name>/location, /v1/outbound-hosts, /v1/outbound-hosts/<entry>, /v1/operation-log and /v1/administrators".to_owned(),
+            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/resources/<name>/location, /v1/outbound-hosts, /v1/outbound-hosts/<entry>, /v1/operation-log, /v1/administrators, /v1/groups, /v1/groups/<name> and /v1/groups/<name>/members".to_owned(),
             Self::NoVersion => "no such Version: list the Application's Versions at /v1/applications/<name>/versions".to_owned(),
             Self::StandInSignIn => "this installation was started with --stand-in-sign-in, which cannot be on together with OIDC: start it without the stand-in to connect OIDC".to_owned(),
             Self::NoSecretKey(Sealing::Oidc) => "this installation was started without an installation's key (VIBE_SECRET_KEY), so it can keep no client secret: start it with one, then connect OIDC".to_owned(),
@@ -735,6 +767,9 @@ impl ApiError {
             }
             Self::NameTaken(Taken::Resource) => {
                 "a Resource with this name is registered: choose another name".to_owned()
+            }
+            Self::NameTaken(Taken::Group) => {
+                "a Group of the platform with this name exists: choose another name".to_owned()
             }
             Self::Diverged => "the Version's migrations do not begin with exactly the previous Version's (the same names and texts, in the same order): send the Application's whole history of migrations, with new ones only at the end".to_owned(),
             Self::MigrationFailed { migration, code, serving, .. } => format!(
@@ -774,6 +809,24 @@ impl ApiError {
                 described(added),
                 crate::administrators::MAX_ADMINISTRATORS
             ),
+            Self::UnknownGroup(named) => format!(
+                "no Group of the platform is named {:?}: Platform administrators make one with `vibe admin group create` or on the Dashboard's page of Groups, or name a Group from the directory without \"source\"; nothing was changed",
+                named.stored_name()
+            ),
+            Self::NoGroup => "no such Group of the platform: `vibe groups` lists them".to_owned(),
+            Self::TooManyMembers(added) => format!(
+                "adding {} would give the Group more than {} members: remove some in the same request; nothing was changed",
+                described(added),
+                crate::platform_groups::MAX_MEMBERS
+            ),
+            Self::LastContributorOf(applications) => format!(
+                "removing the Group would leave {} with no Contributor: add another Contributor there first; nothing was changed",
+                applications
+                    .iter()
+                    .map(|a| format!("the Application {:?}", a.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             Self::NoAdministrator => "the list of administrators is empty and this connection names nobody: name a Platform administrator with --administrator-email, --administrator-user or --administrator-group (\"administrators\" in the body); nothing was changed".to_owned(),
             Self::ServingChanged { from, serving: Some(serving) } => format!(
                 "Version {from} is not the serving Version: Version {serving} serves now (someone deployed or went back meanwhile). Look at the Application's Versions, then go back from Version {serving} if that is still what you want; nothing was changed"
@@ -784,6 +837,10 @@ impl ApiError {
             ),
             Self::TooMany(Full::Resources) => "the installation holds the 1,000 Resources it may hold: remove one before registering another".to_owned(),
             Self::TooMany(Full::Grants) => "the Resource holds the 1,000 Grants it may hold: revoke one that is no longer needed before giving another".to_owned(),
+            Self::TooMany(Full::Groups) => format!(
+                "the installation holds the {} Groups of the platform it may hold: remove one before making another; nothing was changed",
+                crate::platform_groups::MAX_GROUPS
+            ),
             Self::TooMany(Full::Hosts) => format!(
                 "the list holds {} hosts already, the most it takes: remove one with `vibe admin outbound remove <host>`, then add this one",
                 crate::outbound::MOST
@@ -830,6 +887,7 @@ impl ApiError {
                 "the platform is finding out the Grants on the Resource {name} after a change of them whose answer was lost: try again shortly"
             ),
             Self::Unavailable(Unavailable::AdministratorsUnknown) => "the platform is finding out who its administrators are after a change of the list whose answer was lost: try again shortly".to_owned(),
+            Self::Unavailable(Unavailable::GroupsUnknown) => "the platform is reading the Groups of the platform again after a change of their members whose answer was lost: try again shortly".to_owned(),
             Self::Unavailable(Unavailable::LoginsMovedWhileChecked) => "the Resource's logins changed while they were being checked: nothing was changed; ask again".to_owned(),
             Self::TooLarge(Bound::Small) => {
                 "the body is larger than 64 KiB: send what this path takes".to_owned()
@@ -888,8 +946,15 @@ impl ApiError {
             Self::LastContributor(entries)
             | Self::TooManyEntries { added: entries, .. }
             | Self::LastAdministrator(entries)
+            | Self::TooManyMembers(entries)
             | Self::TooManyAdministrators(entries) => Extras::Entries(Listed {
                 entries: entries.iter().map(EntryView::of).collect(),
+            }),
+            Self::UnknownGroup(named) => Extras::UnknownGroup(EntryNamed {
+                entry: NamedView::of(named),
+            }),
+            Self::LastContributorOf(applications) => Extras::Applications(Applications {
+                applications: applications.iter().map(ApplicationName::as_str).collect(),
             }),
             Self::LoginFailed(failures) => Extras::LoginFailed(LoginFailed {
                 failed: failures
@@ -963,8 +1028,14 @@ fn described(entries: &[Entry]) -> String {
             text.push_str(", ");
         }
         match &entry.named {
-            Named::User(id) => text.push_str(&format!("the person {id:?}")),
-            Named::Group(group) => text.push_str(&format!("the Group {group:?}")),
+            Named::User(id) => text.push_str(&format!("the person {:?}", id.as_str())),
+            Named::Group(group) => text.push_str(&format!("the Group {:?}", group.as_str())),
+            Named::PlatformGroup(group) => {
+                text.push_str(&format!("the Group of the platform {:?}", group.as_str()));
+            }
+            Named::OddPlatformGroup(group) => {
+                text.push_str(&format!("the Group of the platform {group:?}"));
+            }
             Named::Everyone => text.push_str("everyone"),
             Named::OddUser(id) => text.push_str(&format!("the person {id:?}")),
             Named::OddGroup(group) => text.push_str(&format!("the Group {group:?}")),

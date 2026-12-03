@@ -39,6 +39,7 @@ use super::admin::{
     is_admin_path,
 };
 use super::admin_pages;
+use super::groups::{GroupParams, MemberParams};
 use super::pages::{self, Viewer};
 use super::path::DashboardPattern;
 use super::{ListParams, NoticeParams};
@@ -226,6 +227,66 @@ pub(crate) trait PageHost: Send + Sync + 'static {
         name: &str,
         form: PageForm,
     ) -> impl Future<Output = Answer> + Send;
+    /// `GET /admin/groups`.
+    fn groups(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<GroupParams, FormError>,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `POST /admin/groups`.
+    fn make_group(
+        &self,
+        viewer: &Viewer<'_>,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `GET /admin/groups/{name}`.
+    fn group(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        query: Result<GroupParams, FormError>,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `POST /admin/groups/{name}`: its description.
+    fn describe_group(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `POST /admin/groups/{name}/members`.
+    fn add_member(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `GET /admin/groups/{name}/members/remove`.
+    fn confirm_remove_member(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        query: Result<MemberParams, FormError>,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `POST /admin/groups/{name}/members/remove`.
+    fn remove_member(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `GET /admin/groups/{name}/remove`.
+    fn confirm_remove_group(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `POST /admin/groups/{name}/remove`.
+    fn remove_group(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send;
 }
 
 impl PageHost for Ingress {
@@ -399,6 +460,84 @@ impl PageHost for Ingress {
         form: PageForm,
     ) -> impl Future<Output = Answer> + Send {
         Ingress::revoke(self, viewer, name, form)
+    }
+
+    fn groups(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<GroupParams, FormError>,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::groups_page(self, viewer, query)
+    }
+
+    fn make_group(
+        &self,
+        viewer: &Viewer<'_>,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::make_group(self, viewer, form)
+    }
+
+    fn group(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        query: Result<GroupParams, FormError>,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::group_page(self, viewer, name, query)
+    }
+
+    fn describe_group(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::describe_group(self, viewer, name, form)
+    }
+
+    fn add_member(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::add_member(self, viewer, name, form)
+    }
+
+    fn confirm_remove_member(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        query: Result<MemberParams, FormError>,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::confirm_remove_member(self, viewer, name, query)
+    }
+
+    fn remove_member(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::remove_member(self, viewer, name, form)
+    }
+
+    fn confirm_remove_group(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::confirm_remove_group(self, viewer, name)
+    }
+
+    fn remove_group(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::remove_group(self, viewer, name, form)
     }
 }
 
@@ -638,6 +777,38 @@ pub(crate) fn routes<H: PageHost>(host: Arc<H>) -> Router {
                 .posting(revoke::<H>)
                 .finish(),
         )
+        .routed(
+            DashboardPattern::AdminGroups.word(),
+            PageRoute::new()
+                .reading(groups::<H>)
+                .posting(make_group::<H>)
+                .finish(),
+        )
+        .routed(
+            DashboardPattern::AdminGroup.word(),
+            PageRoute::new()
+                .reading(group::<H>)
+                .posting(describe_group::<H>)
+                .finish(),
+        )
+        .routed(
+            DashboardPattern::GroupMembers.word(),
+            PageRoute::new().posting(add_member::<H>).finish(),
+        )
+        .routed(
+            DashboardPattern::RemoveMember.word(),
+            PageRoute::new()
+                .reading(confirm_remove_member::<H>)
+                .posting(remove_member::<H>)
+                .finish(),
+        )
+        .routed(
+            DashboardPattern::RemoveGroup.word(),
+            PageRoute::new()
+                .reading(confirm_remove_group::<H>)
+                .posting(remove_group::<H>)
+                .finish(),
+        )
         .fallback(no_such_page)
         .with_state(Arc::clone(&host));
     // The gate is outside the router, so that it decides before the path and
@@ -858,4 +1029,102 @@ async fn revoke<H: PageHost>(
     let name = named(name, &stand)?;
     let viewer = stand.0.viewer();
     Ok(host.revoke(&viewer, &name, form).await)
+}
+
+async fn groups<H: PageHost>(
+    State(host): State<Arc<H>>,
+    stand: Stand,
+    query: Result<PageQuery<GroupParams>, FormError>,
+) -> Answer {
+    let viewer = stand.0.viewer();
+    host.groups(&viewer, query.map(|PageQuery(q)| q)).await
+}
+
+async fn make_group<H: PageHost>(
+    State(host): State<Arc<H>>,
+    stand: Stand,
+    form: PageForm,
+) -> Answer {
+    let viewer = stand.0.viewer();
+    host.make_group(&viewer, form).await
+}
+
+async fn group<H: PageHost>(
+    State(host): State<Arc<H>>,
+    stand: Stand,
+    name: Result<Name, FormError>,
+    query: Result<PageQuery<GroupParams>, FormError>,
+) -> Result<Answer, PageError> {
+    let name = named(name, &stand)?;
+    let viewer = stand.0.viewer();
+    Ok(host
+        .group(&viewer, &name, query.map(|PageQuery(q)| q))
+        .await)
+}
+
+async fn describe_group<H: PageHost>(
+    State(host): State<Arc<H>>,
+    stand: Stand,
+    name: Result<Name, FormError>,
+    form: PageForm,
+) -> Result<Answer, PageError> {
+    let name = named(name, &stand)?;
+    let viewer = stand.0.viewer();
+    Ok(host.describe_group(&viewer, &name, form).await)
+}
+
+async fn add_member<H: PageHost>(
+    State(host): State<Arc<H>>,
+    stand: Stand,
+    name: Result<Name, FormError>,
+    form: PageForm,
+) -> Result<Answer, PageError> {
+    let name = named(name, &stand)?;
+    let viewer = stand.0.viewer();
+    Ok(host.add_member(&viewer, &name, form).await)
+}
+
+async fn confirm_remove_member<H: PageHost>(
+    State(host): State<Arc<H>>,
+    stand: Stand,
+    name: Result<Name, FormError>,
+    query: Result<PageQuery<MemberParams>, FormError>,
+) -> Result<Answer, PageError> {
+    let name = named(name, &stand)?;
+    let viewer = stand.0.viewer();
+    Ok(host
+        .confirm_remove_member(&viewer, &name, query.map(|PageQuery(q)| q))
+        .await)
+}
+
+async fn remove_member<H: PageHost>(
+    State(host): State<Arc<H>>,
+    stand: Stand,
+    name: Result<Name, FormError>,
+    form: PageForm,
+) -> Result<Answer, PageError> {
+    let name = named(name, &stand)?;
+    let viewer = stand.0.viewer();
+    Ok(host.remove_member(&viewer, &name, form).await)
+}
+
+async fn confirm_remove_group<H: PageHost>(
+    State(host): State<Arc<H>>,
+    stand: Stand,
+    name: Result<Name, FormError>,
+) -> Result<Answer, PageError> {
+    let name = named(name, &stand)?;
+    let viewer = stand.0.viewer();
+    Ok(host.confirm_remove_group(&viewer, &name).await)
+}
+
+async fn remove_group<H: PageHost>(
+    State(host): State<Arc<H>>,
+    stand: Stand,
+    name: Result<Name, FormError>,
+    form: PageForm,
+) -> Result<Answer, PageError> {
+    let name = named(name, &stand)?;
+    let viewer = stand.0.viewer();
+    Ok(host.remove_group(&viewer, &name, form).await)
 }

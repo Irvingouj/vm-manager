@@ -14,7 +14,7 @@
 
 use blackbox::admin_pages::{
     INSTALLATION, assert_error_page, assert_not_an_administrator, assert_plain_403,
-    assert_same_body, field_errors, query_pairs, to_the_minute,
+    assert_same_body, field_errors, page_of, query_pairs, to_the_minute,
 };
 use blackbox::administrators::{
     ADD_ON_PAGE, BY_HOST, Entry, MAX_ENTRIES, REMOVE_ON_PAGE, add_form, add_on_host, add_with_form,
@@ -34,17 +34,6 @@ use blackbox::{DOMAIN, Response, Vm};
 use serde_json::json;
 
 const PENDING: &str = "later@example.test";
-
-/// The page an answer of `status` is, read.
-fn page_of(answer: Response, dashboard: &Dashboard<'_>, status: u16, context: &str) -> Page {
-    assert_eq!(
-        answer.status,
-        status,
-        "{context}: expected `{status}`\n{}",
-        answer.describe()
-    );
-    Page::read(answer, dashboard.url("/"), context)
-}
 
 /// Fails unless the answer is `303` to `/admin/installation?changed=<changed>`
 /// on the Dashboard; the page it leads to, read.
@@ -163,7 +152,19 @@ fn one_form_adds_an_entry_303_to_the_page_with_the_notice() {
     assert_eq!(form.action.as_deref(), Some(ADD_ON_PAGE));
     let mut choices = form.choices("kind");
     choices.sort();
-    assert_eq!(choices, ["email", "group", "user"]);
+    // CONTRACT.md, "Groups of the platform: The Dashboard": `kind` gains
+    // `platform-group`, and `group` reads "A Group from the directory".
+    assert_eq!(choices, ["email", "group", "platform-group", "user"]);
+    let options = blackbox::admin_pages::kind_options(&page, "administrator");
+    assert!(
+        options
+            .iter()
+            .any(|(v, w)| v == "platform-group" && w == "A Group of the platform")
+            && options
+                .iter()
+                .any(|(v, w)| v == "group" && w == "A Group from the directory"),
+        "{options:?}"
+    );
     assert!(form.has_text_input("who"), "{form:?}");
     assert_eq!(form.buttons.len(), 1, "one button: {form:?}");
     let text = page.body_text();

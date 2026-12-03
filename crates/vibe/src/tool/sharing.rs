@@ -73,6 +73,7 @@ enum Given {
     User(String),
     Email(String),
     Group(String),
+    PlatformGroup(String),
     Everyone,
 }
 
@@ -84,6 +85,7 @@ impl Given {
             Self::User(id) => EntryBody::User(id.clone()),
             Self::Email(address) => EntryBody::Email(address.clone()),
             Self::Group(group) => EntryBody::Group(group.clone()),
+            Self::PlatformGroup(group) => EntryBody::platform_group(group),
             Self::Everyone => EntryBody::Everyone(true),
         }
     }
@@ -167,10 +169,11 @@ fn entry_text(text: &str) -> Result<String, Rejected> {
 /// The arguments that name an entry, in the order the command line's help
 /// and the group of required arguments list them: each word is the
 /// argument's clap id and its long flag.
-const ENTRY_FLAGS: [ShareKind; 4] = [
+const ENTRY_FLAGS: [ShareKind; 5] = [
     ShareKind::User,
     ShareKind::Email,
     ShareKind::Group,
+    ShareKind::PlatformGroup,
     ShareKind::Everyone,
 ];
 
@@ -204,7 +207,12 @@ impl<L: List> clap::Args for ChangeArgs<L> {
             .arg(named(
                 ShareKind::Group.word(),
                 "GROUP",
-                "A Group, by its name",
+                "A Group from the company's directory, by its name",
+            ))
+            .arg(named(
+                ShareKind::PlatformGroup.word(),
+                "NAME",
+                "A Group of the platform, by its name (vibe groups lists them)",
             ));
         let everyone = Self::ENTRIES == Entries::PeopleAndEveryone;
         if everyone {
@@ -251,6 +259,7 @@ impl<L: List> FromArgMatches for ChangeArgs<L> {
             (ShareKind::User, Given::User as fn(String) -> Given),
             (ShareKind::Email, Given::Email),
             (ShareKind::Group, Given::Group),
+            (ShareKind::PlatformGroup, Given::PlatformGroup),
         ] {
             let id = flag.word();
             if let (Some(indices), Some(values)) =
@@ -306,12 +315,13 @@ impl Change {
 
 /// The reasons a refusal ends with exit code `3`; any other refusal is a
 /// failure (`1`).
-const REFUSED: [RefusalReason; 5] = [
+const REFUSED: [RefusalReason; 6] = [
     RefusalReason::NotAContributor,
     RefusalReason::NotShared,
     RefusalReason::NotFound,
     RefusalReason::AmbiguousEmail,
     RefusalReason::LastContributor,
+    RefusalReason::UnknownGroup,
 ];
 
 /// The API's refusal, with the exit code the contract gives its reason.
@@ -506,13 +516,8 @@ pub(super) fn entry_words(kept: &Kept, entry: &EntryView<'_>) -> String {
             (None, None) => id.to_string(),
         };
     }
-    if let Some(group) = entry
-        .named
-        .group
-        .as_ref()
-        .map(|group| Theirs::from(&**group))
-    {
-        return format!("the Group {group}");
+    if let Some(group) = entry.named.group.as_ref() {
+        return format!("group {}", super::group_words(group, entry.named.source));
     }
     if entry.named.everyone == Some(true) {
         return format!(
@@ -665,7 +670,7 @@ mod tests {
             shaped(kept.at(), application_wire()).unwrap_or_else(|_| unreachable!());
         assert_eq!(
             shown(&kept, &application),
-            "shop (shop.example.test)\n  Sells\n  Serving: Version 2\n  You are one of its Contributors.\n  Contributors:\n    Ada <a@b.test> (u1)\n  Shared with:\n    the Group g\n    everyone who can sign in to example.test\n"
+            "shop (shop.example.test)\n  Sells\n  Serving: Version 2\n  You are one of its Contributors.\n  Contributors:\n    Ada <a@b.test> (u1)\n  Shared with:\n    group g (directory)\n    everyone who can sign in to example.test\n"
         );
         let mut disabled = application_wire();
         disabled["disabled"] = json!({"since": "2026-01-01T00:00:00.000000Z", "by": "admin"});

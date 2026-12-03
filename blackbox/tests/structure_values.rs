@@ -295,7 +295,8 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
 ///   `test_users::BUILDER`, a `&'static str` of the program's;
 /// - `storage/directory.rs` 1: `MarkerFile.resource`, a file's text (a marker
 ///   naming a non-name must still read as "marked for another");
-/// - `authz/src/lib.rs` 1: the authz crate holds no vibe type.
+/// - `authz/src/lib.rs` 2: the authz crate holds no vibe type (`Question.user`,
+///   `Whom.user`).
 ///
 /// The count only shrinks.
 ///
@@ -305,7 +306,7 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
 /// stops a struct literal outside the module); the fields are named `id` and
 /// `groups`, which this table does not scan for.
 const NAMED_FIELDS_AS_TEXT: &[(&str, usize)] = &[
-    ("crates/authz/src/lib.rs", 1),
+    ("crates/authz/src/lib.rs", 2),
     ("crates/vibe/src/api/forms.rs", 1),
     ("crates/vibe/src/api/queries.rs", 6),
     ("crates/vibe/src/api/wire.rs", 1),

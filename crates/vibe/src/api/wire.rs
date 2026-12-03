@@ -58,6 +58,10 @@ pub(crate) enum Extras<'a> {
     Confirmation(ConfirmationAsked),
     /// `last-contributor` and `too-many`.
     Entries(Listed<'a>),
+    /// `unknown-group`: the entry that named it.
+    UnknownGroup(EntryNamed<'a>),
+    /// `last-contributor` of a Group's removal: the Applications.
+    Applications(Applications<'a>),
     /// No members beside `reason` and `message`.
     Nothing(NoExtras),
 }
@@ -118,6 +122,20 @@ impl From<RefusalBody> for Refusal {
             extras,
         }
     }
+}
+
+/// `unknown-group`: the entry that names a Group of the platform that is
+/// not there.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct EntryNamed<'a> {
+    pub entry: crate::who::NamedView<'a>,
+}
+
+/// `last-contributor` of the removal of a Group: the Applications it would
+/// leave with no Contributor, by name.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct Applications<'a> {
+    pub applications: Vec<&'a str>,
 }
 
 /// `migration-failed`: the migration, the SQLSTATE and the database's own
@@ -751,6 +769,9 @@ pub(crate) struct LoginsBody {
 pub(crate) struct GrantBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<&'a Group>,
+    /// Beside `group`: `platform` for a Group of the platform.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::who::Source>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<&'a UserId>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -807,6 +828,22 @@ pub(crate) enum EntryBody {
     Group(String),
     /// Always `true`: the sharing of an Application with everyone.
     Everyone(bool),
+    /// A Group of the platform: `{ "group": <name>, "source": "platform" }`.
+    #[serde(untagged)]
+    PlatformGroup {
+        group: String,
+        source: crate::who::Source,
+    },
+}
+
+impl EntryBody {
+    /// The Group of the platform `name`.
+    pub(crate) fn platform_group(name: &str) -> Self {
+        Self::PlatformGroup {
+            group: name.to_owned(),
+            source: crate::who::Source::Platform,
+        }
+    }
 }
 
 /// The body of `POST /v1/applications/<name>/contributors` and `.../sharing`
@@ -1099,6 +1136,7 @@ mod entry_tests {
                 named: NamedView {
                     user: Some(Cow::Owned("u1".into())),
                     group: None,
+                    source: None,
                     everyone: None,
                     pending: None,
                 },
@@ -1209,6 +1247,7 @@ mod view_tests {
                 named: NamedView {
                     user: Some(Cow::Owned("u1".into())),
                     group: None,
+                    source: None,
                     everyone: None,
                     pending: None,
                 },
@@ -1820,6 +1859,7 @@ mod view_tests {
                 user: None,
                 email: None,
                 everyone: None,
+                source: None,
                 access,
                 confirm: None,
             };
@@ -1983,8 +2023,8 @@ mod view_tests {
             "contact": "c", "created_by": "u0", "created_at": "2026-01-01T00:00:00.000000Z", "usable": false,
             "problem": "no-secret-key", "logins": null,
             "location": {"backend": "directory", "directory": "/srv"},
-            "grants": [{"group": "devs", "access": "write", "granted_by": null,
-                "granted_at": null}], "grants_more": 3})
+            "grants": [{"group": "devs", "source": "directory", "access": "write",
+                "granted_by": null, "granted_at": null}], "grants_more": 3})
     }
 
     #[test]
@@ -2017,6 +2057,7 @@ mod view_tests {
             named: crate::who::NamedView {
                 user: None,
                 group: Some(Cow::Owned(group.to_owned())),
+                source: Some(crate::who::Source::Directory),
                 everyone: None,
                 pending: None,
             },
@@ -2037,8 +2078,8 @@ mod view_tests {
                 }],
                 grants_more: 0,
             },
-            json!({"grants": [{"group": "devs", "access": "read", "granted_by": "u0",
-                "granted_at": null}], "grants_more": 0}),
+            json!({"grants": [{"group": "devs", "source": "directory", "access": "read",
+                "granted_by": "u0", "granted_at": null}], "grants_more": 0}),
         );
         round_trip(
             &GrantSet {
@@ -2048,8 +2089,8 @@ mod view_tests {
                 changed: true,
                 was: None,
             },
-            json!({"resource": "orders", "group": "devs", "access": "write",
-                "changed": true, "was": null}),
+            json!({"resource": "orders", "group": "devs", "source": "directory",
+                "access": "write", "changed": true, "was": null}),
         );
         round_trip(
             &GrantRevoked {
@@ -2058,8 +2099,8 @@ mod view_tests {
                 changed: true,
                 was: Some(AccessLevel::Structure),
             },
-            json!({"resource": "orders", "group": "devs", "changed": true,
-                "was": "structure"}),
+            json!({"resource": "orders", "group": "devs", "source": "directory",
+                "changed": true, "was": "structure"}),
         );
         round_trip(
             &HolderGrantsView {
@@ -2072,7 +2113,7 @@ mod view_tests {
                     granted_at: None,
                 }],
             },
-            json!({"group": "devs", "grants": [{"resource": "orders", "kind": "storage",
+            json!({"group": "devs", "source": "directory", "grants": [{"resource": "orders", "kind": "storage",
                 "access": "read", "granted_by": null, "granted_at": null}]}),
         );
         round_trip(

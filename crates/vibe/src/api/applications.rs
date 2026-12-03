@@ -13,7 +13,7 @@ use axum::extract::State;
 use hyper::StatusCode;
 use serde::Serialize;
 
-use super::error::{ApiError, Contributing, Taken};
+use super::error::{ApiError, Contributing, Taken, Unavailable};
 use super::extract::{
     Administrator, ApiJson, ApiJsonOrEmpty, NoMembers, Sends, Signed, WrongMethod,
 };
@@ -28,10 +28,12 @@ use super::wire::{
     ListedApplicationsView, SwitchedView, VersionView, VersionsView,
 };
 use super::{ADMIN_READ_TIME, Api, ApiHost};
+use crate::administrators::Standing as AdminStanding;
 use crate::answer::Answer;
 use crate::calendar::Timestamp;
 use crate::log;
 use crate::platform_db::DbError;
+use crate::platform_groups::Reach;
 use crate::registry::{
     ApplicationName, ApplicationRecord, Change, Changed, Created, Entry, List, Listing, Sent,
     Standing, Switch, SwitchChange, Switched, WentBack,
@@ -343,7 +345,7 @@ impl Api {
         match created {
             Created::Created(application) => Ok(Answer::json(
                 StatusCode::CREATED,
-                &self.view(&application, user),
+                &self.view(&application, user)?,
             )),
             Created::NameTaken => Err(ApiError::NameTaken(Taken::Application)),
         }
@@ -360,10 +362,22 @@ impl Api {
         let Some(application) = self.find(name).await? else {
             return Err(ApiError::NoApplication);
         };
-        if !application.can_open(user) && !self.is_administrator(user) {
-            return Err(ApiError::NotShared);
+        // Never refused on a guess: an entry naming a Group of the platform
+        // whose members memory does not know leaves it unknown, and so
+        // does an administrators' list memory does not know.
+        let opens = application.opens_to(user, &self.registry.membership());
+        match (opens, self.administrator_standing(user)) {
+            (Reach::In, _) | (_, AdminStanding::Administrator) => {}
+            (Reach::Unknown, _) => return Err(ApiError::Unavailable(Unavailable::GroupsUnknown)),
+            (Reach::Out, AdminStanding::NotKnown) => {
+                return Err(ApiError::Unavailable(Unavailable::AdministratorsUnknown));
+            }
+            (Reach::Out, AdminStanding::NotAnAdministrator) => return Err(ApiError::NotShared),
         }
-        Ok(Answer::json(StatusCode::OK, &self.view(&application, user)))
+        Ok(Answer::json(
+            StatusCode::OK,
+            &self.view(&application, user)?,
+        ))
     }
 
     /// What `user` may do with `name`; `None` for no such Application,
@@ -426,7 +440,7 @@ impl Api {
             } => Ok(Answer::json(
                 StatusCode::OK,
                 &ChangedView {
-                    application: self.view(&application, user),
+                    application: self.view(&application, user)?,
                     added: added.iter().map(EntryView::of).collect(),
                     removed: removed.iter().map(EntryView::of).collect(),
                 },
@@ -670,7 +684,7 @@ impl Api {
             Some(switched) => Ok(Answer::json(
                 StatusCode::OK,
                 &SwitchedView {
-                    application: self.view(&switched.application, user),
+                    application: self.view(&switched.application, user)?,
                     changed: switched.change == SwitchChange::Made,
                 },
             )),
@@ -703,11 +717,21 @@ impl Api {
     }
 
     /// The Application as `asker` is answered it: whom it is shared with
-    /// only to a Contributor or a Platform administrator.
-    fn view<'a>(&self, application: &'a ApplicationRecord, asker: &User) -> ApplicationView<'a> {
-        let contributor = application.is_contributor(asker);
+    /// only to a Contributor or a Platform administrator. Whether the asker
+    /// is a Contributor is never said on a guess: `503` while it hangs on a
+    /// Group of the platform whose members memory does not know.
+    fn view<'a>(
+        &self,
+        application: &'a ApplicationRecord,
+        asker: &User,
+    ) -> Result<ApplicationView<'a>, ApiError> {
+        let contributor = match application.contributes(asker, &self.registry.membership()) {
+            Reach::In => true,
+            Reach::Out => false,
+            Reach::Unknown => return Err(ApiError::Unavailable(Unavailable::GroupsUnknown)),
+        };
         let sees_sharing = contributor || self.is_administrator(asker);
-        ApplicationView {
+        Ok(ApplicationView {
             name: Cow::Borrowed(&application.name),
             description: application.description.as_deref().map(Cow::Borrowed),
             address: Cow::Owned(format!("{}.{}", application.name, self.domain)),
@@ -720,7 +744,7 @@ impl Api {
             created_by: Cow::Borrowed(&application.created_by),
             created_at: application.created_at,
             disabled: application.disabled.as_ref().map(DisabledView::of),
-        }
+        })
     }
 }
 
@@ -754,7 +778,7 @@ mod record_tests {
             added: added.iter().map(KeptView::of).collect(),
             removed: removed.iter().map(KeptView::of).collect(),
         };
-        let body = r#""added":[{"added_at":"2026-01-01T00:00:00.000000Z","added_by":"u1","user":"u2"},{"added_at":"2026-01-01T00:00:00.000000Z","added_by":"u1","group":"g"}],"application":"notes","by":"u1""#;
+        let body = r#""added":[{"added_at":"2026-01-01T00:00:00.000000Z","added_by":"u1","user":"u2"},{"added_at":"2026-01-01T00:00:00.000000Z","added_by":"u1","group":"g","source":"directory"}],"application":"notes","by":"u1""#;
         let tail = r#""removed":[{"added_at":"2026-01-01T00:00:00.000000Z","added_by":"u1","everyone":true}],"time_ms":0}"#;
         pin(
             &ContributorsChanged { what: what() },

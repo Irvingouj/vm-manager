@@ -52,7 +52,7 @@ fn it_answers_each_grant_of_the_group_by_resource_with_kind_who_and_when() {
     answer.expect_status(200);
     blackbox::api::assert_json_content_type(&answer);
     let body = answer.json();
-    assert_eq!(member_names(&body), ["grants", "group"], "{body}");
+    assert_eq!(member_names(&body), ["grants", "group", "source"], "{body}");
     assert_eq!(body["group"], json!("sre"));
     let grants = body["grants"].as_array().unwrap();
     let seen: Vec<(&str, &str, &str)> = grants
@@ -106,7 +106,7 @@ fn a_group_that_holds_none_is_200_with_an_empty_list() {
     answer.expect_status(200);
     assert_eq!(
         answer.json(),
-        json!({ "group": "nobody-we-know", "grants": [] })
+        json!({ "group": "nobody-we-know", "source": "directory", "grants": [] })
     );
 }
 

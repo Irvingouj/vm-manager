@@ -91,6 +91,7 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `engine_processes`: the program's side of the engine processes: starts and ends each Application's engine process (through the `Spawner`/`Child` seam, `spawn.rs`: the pairs of sockets, the pids, the signals and the exit codes are there), reads its memory (`memory.rs`, `/proc`), and speaks the program's side of the protocol; `ENGINE_FLAG` and `ENGINE_ARGUMENT`, the flag the executable is started with as an engine process.
 - `platform_db`: the platform database: connecting, its structure in numbered steps, a bounded pool.
 - `resource_name`: a Resource's name and a Group's name, each with its one rule (`ResourceName`, `Group`); `resources` re-exports them (ADR 0036).
+- `platform_groups`: who is in each Group of the platform, as memory holds it (`Members`, a `Membership` taken at each decision, `GroupsMemory`), the description's rule, the bounds, and `Held`, what memory holds of what is followed by a generation (the administrators' list and the Groups of the platform, followed by crate::administrators).
 - `who`: who a list names, the one entry of every list (`Named`: a user id, a Group, everyone, an address pending until its person signs in; `Entry` as kept, with who added it and when), its one reader from JSON (`EntryIn`), its one writer (`EntryView`), the one resolution of an address against the people who signed in (`person_of`), and the one binding of a pending address at a sign-in (`bind_at_sign_in`).
 - `administrators`: the administrators' list (ADR 0025), the database's, followed in memory: who is a Platform administrator (`Administrators::standing`, one function of the list, the User and the stand-in's Group), a change of the list (`apply`), and the task that reads the list's generation again every second.
 - `answer`: an answer of the API, and the one shape of an error's body.
@@ -106,6 +107,7 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `own_db`: the Own-database provisioner and migrator.
 - `resources`: the Resources and their Grants, in memory in step with the platform database.
 - `registry`: the Application registry: Applications, Contributors, Versions, the serving Version.
+- `groups`: the Groups of the platform as Platform administrators keep them: made, described, their members changed and removed with every entry that names them, each in one transaction, and put in the memories that decide by them (`platform_groups`, `administrators`, `resources`, `registry`) once committed.
 - `sent`: the body a response sends.
 - `app_logs`: Logs: what Applications printed and did not catch.
 - `gateway`: where every operation from Application code enters the host, and is decided.

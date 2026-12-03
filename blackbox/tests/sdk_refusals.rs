@@ -157,6 +157,34 @@ fn a_refusal_caught_by_application_code_names_the_grant_that_decides_in_through(
     );
 }
 
+/// CONTRACT.md, "Groups of the platform: What changes in earlier
+/// sections": `through` naming a Group has its `source`, in the refusal
+/// Application code catches.
+#[test]
+fn a_refusal_caught_by_application_code_names_a_deciding_group_with_its_source() {
+    let sdk = Sdk::board();
+    blackbox::holders::set_ok(
+        &sdk.scenario.admin(),
+        RESOURCE,
+        &blackbox::holders::Holder::group("lookers"),
+        "structure",
+    );
+    let (_, body) = sdk.get_ok(&nobody().in_groups(&["lookers"]), "/refuse/no-grant");
+    assert_refused(
+        &body["caught"],
+        &json!({
+            "reason": "no-grant",
+            "resource": RESOURCE,
+            "user": "nobody",
+            "needed": "read",
+            "held": "structure",
+            "through": { "group": "lookers", "source": "directory" },
+            "contact": CONTACT,
+        }),
+        "no-grant through a Group from the directory",
+    );
+}
+
 #[test]
 fn a_resource_not_in_the_manifest_forced_past_the_types_is_refused_not_declared() {
     let sdk = Sdk::board();

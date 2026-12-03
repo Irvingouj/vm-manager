@@ -60,16 +60,55 @@ pub(crate) struct AfterParams {
 #[derive(Debug, serde::Deserialize)]
 pub(crate) struct ResourceParams {
     changed: Option<String>,
-    group: Option<String>,
-    user: Option<String>,
-    email: Option<String>,
-    everyone: Option<String>,
+    #[serde(flatten)]
+    holder: RevokeParams,
 }
 
 /// The query of the page that confirms a revoke, and the form of the
-/// revoke: exactly one holder, read as the API reads the revoke's query
-/// (one type, `api::HolderQuery`).
-pub(crate) type RevokeParams = crate::api::HolderQuery;
+/// revoke: exactly one holder, as the Dashboard's addresses name it
+/// (`group=`, `platform-group=`, `user=`, `email=` or `everyone=true`),
+/// read through the API's reader of the revoke's query
+/// (`api::HolderQuery`): a Group of the platform is its `group` with
+/// `source=platform`. Written by [`holder_query`], read here: one type.
+#[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
+pub(crate) struct RevokeParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<String>,
+    #[serde(rename = "platform-group", skip_serializing_if = "Option::is_none")]
+    platform_group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    everyone: Option<String>,
+}
+
+impl RevokeParams {
+    /// Who it names, by the API's reader of the same query.
+    pub(crate) fn holder(self) -> Result<Asked, crate::api::HolderProblem> {
+        let (group, source) = match (self.group, self.platform_group) {
+            (Some(_), Some(_)) => {
+                return Err(crate::api::HolderProblem(
+                    "an entry names more than one thing: give one of user, group, email, everyone",
+                ));
+            }
+            (None, Some(name)) => (
+                Some(name),
+                Some(crate::who::Source::Platform.word().to_owned()),
+            ),
+            (group, None) => (group, None),
+        };
+        crate::api::HolderQuery {
+            group,
+            user: self.user,
+            email: self.email,
+            everyone: self.everyone,
+            source,
+        }
+        .holder()
+    }
+}
 
 // The filters of the Operation log's page are the API's own struct
 // ([`LogParams`], one for both readings of the log).
@@ -101,34 +140,32 @@ fn grant_form(bytes: &[u8]) -> Result<GrantRead, Unread> {
 }
 
 /// The holder of a Grant as the Dashboard's addresses name it: one member
-/// of the query (`group=`, `user=`, `email=` or `everyone=true`), written
-/// by the one writer of a query from the type the revoke reads.
+/// of the query (`group=`, `platform-group=`, `user=`, `email=` or
+/// `everyone=true`), written by the one writer of a query from the type
+/// the revoke reads.
 pub(super) fn holder_query(named: &Named) -> String {
-    let value = Some(named.stored_name());
+    // Copied once into the query's text (a link or a redirect).
+    let value = Some(named.stored_name().to_owned());
     let query = match named.stored_kind() {
-        EntryKind::Group => crate::api_path::shape::HolderQuery {
+        EntryKind::Group => RevokeParams {
             group: value,
-            user: None,
-            email: None,
-            everyone: None,
+            ..RevokeParams::default()
         },
-        EntryKind::User => crate::api_path::shape::HolderQuery {
-            group: None,
+        EntryKind::PlatformGroup => RevokeParams {
+            platform_group: value,
+            ..RevokeParams::default()
+        },
+        EntryKind::User => RevokeParams {
             user: value,
-            email: None,
-            everyone: None,
+            ..RevokeParams::default()
         },
-        EntryKind::Email => crate::api_path::shape::HolderQuery {
-            group: None,
-            user: None,
+        EntryKind::Email => RevokeParams {
             email: value,
-            everyone: None,
+            ..RevokeParams::default()
         },
-        EntryKind::Everyone => crate::api_path::shape::HolderQuery {
-            group: None,
-            user: None,
-            email: None,
-            everyone: Some("true"),
+        EntryKind::Everyone => RevokeParams {
+            everyone: Some("true".to_owned()),
+            ..RevokeParams::default()
         },
     };
     crate::query::write(&query).unwrap_or_default()
@@ -150,6 +187,9 @@ fn asked_of(kind: EntryKind, who: Option<String>) -> Result<Asked, WhoWords> {
                 EntryKind::Group => {
                     "Give the Group, written exactly as the company's directory names it."
                 }
+                EntryKind::PlatformGroup => {
+                    "Give the name of the Group of the platform, written exactly as it was made."
+                }
                 EntryKind::User => {
                     "Give the person's user id (they see it when they sign in to the Dashboard)."
                 }
@@ -158,6 +198,11 @@ fn asked_of(kind: EntryKind, who: Option<String>) -> Result<Asked, WhoWords> {
         }
         EntryKind::Group => EntryIn {
             group: who,
+            ..EntryIn::default()
+        },
+        EntryKind::PlatformGroup => EntryIn {
+            group: who,
+            source: Some(crate::who::Source::Platform),
             ..EntryIn::default()
         },
         EntryKind::User => EntryIn {
@@ -175,6 +220,9 @@ fn asked_of(kind: EntryKind, who: Option<String>) -> Result<Asked, WhoWords> {
         }
         (EntryKind::Group, _) => {
             "A Group is 1 to 256 bytes of UTF-8 without a control character: write it exactly as the company's directory names it."
+        }
+        (EntryKind::PlatformGroup, _) => {
+            "A Group's name is 1 to 256 bytes of UTF-8 without a control character."
         }
         (EntryKind::Email, _) => {
             "An email address is 1 to 256 bytes without a control character."
@@ -507,34 +555,26 @@ impl Ingress {
             _ => None,
         };
         let (Ok(asked), None, Some(level)) = (asked, access_error, level) else {
-            let read = match self.api.read_admin_resource(&resource.name).await {
-                AdminResourceRead::Found(read) => read,
-                AdminResourceRead::NoSuchResource => {
-                    return admin_pages::no_resource(viewer, name);
-                }
-                AdminResourceRead::Unknown(resource) => {
-                    return admin_pages::grants_unknown(viewer, &resource);
-                }
-                AdminResourceRead::Failed(error) => return self.unavailable(viewer, &error),
-            };
-            return admin_pages::resource_page(
-                viewer,
-                &read,
-                StatusCode::BAD_REQUEST,
-                None,
-                &admin_pages::GrantForm {
-                    kind: chosen,
-                    who: if given_twice("who") {
-                        String::new()
-                    } else {
-                        who_typed
+            return self
+                .grant_form_again(
+                    viewer,
+                    &resource.name,
+                    name,
+                    &admin_pages::GrantForm {
+                        kind: chosen,
+                        who: if given_twice("who") {
+                            String::new()
+                        } else {
+                            who_typed
+                        },
+                        access,
+                        kind_error: kind_error.map(str::to_owned),
+                        who_error: who_error.map(str::to_owned),
+                        access_error: access_error.map(str::to_owned),
+                        who_points: admin_pages::WhoPoints::Nowhere,
                     },
-                    access,
-                    kind_error: kind_error.map(str::to_owned),
-                    who_error: who_error.map(str::to_owned),
-                    access_error: access_error.map(str::to_owned),
-                },
-            );
+                )
+                .await;
         };
         // `write` to everyone: the Resource's name typed again, or the page
         // that asks for it (`resources::confirmation`, the rule's one home).
@@ -590,6 +630,23 @@ impl Ingress {
             Ok(GrantWritten::AmbiguousEmail(email)) => {
                 admin_pages::ambiguous_email(viewer, name, &email)
             }
+            Ok(GrantWritten::UnknownGroup(_)) => {
+                self.grant_form_again(
+                    viewer,
+                    &resource.name,
+                    name,
+                    &admin_pages::GrantForm {
+                        kind: chosen,
+                        who: who_typed,
+                        access: Some(level.word().to_owned()),
+                        kind_error: None,
+                        who_error: Some(admin_pages::UNKNOWN_GROUP_WORDS.to_owned()),
+                        access_error: None,
+                        who_points: admin_pages::WhoPoints::ToGroups,
+                    },
+                )
+                .await
+            }
             Ok(GrantWritten::TooMany) => admin_pages::resource_not_taken(
                 viewer,
                 name,
@@ -605,6 +662,28 @@ impl Ingress {
                 admin_pages::write_unavailable(viewer, name)
             }
         }
+    }
+
+    /// The Resource's page again, `400`, with the Grant form as it was sent
+    /// and what was not taken beside its fields.
+    async fn grant_form_again(
+        &self,
+        viewer: &Viewer<'_>,
+        resource: &ResourceName,
+        name: &str,
+        form: &admin_pages::GrantForm,
+    ) -> Answer {
+        let read = match self.api.read_admin_resource(resource).await {
+            AdminResourceRead::Found(read) => read,
+            AdminResourceRead::NoSuchResource => {
+                return admin_pages::no_resource(viewer, name);
+            }
+            AdminResourceRead::Unknown(resource) => {
+                return admin_pages::grants_unknown(viewer, &resource);
+            }
+            AdminResourceRead::Failed(error) => return self.unavailable(viewer, &error),
+        };
+        admin_pages::resource_page(viewer, &read, StatusCode::BAD_REQUEST, None, form)
     }
 
     /// `GET /admin/resources/<name>/everyone-write`: the page that asks for
@@ -741,6 +820,13 @@ impl Ingress {
             Ok(GrantWritten::NoSuchResource) => admin_pages::no_resource(viewer, name),
             Ok(GrantWritten::Unknown) => admin_pages::resource_finding_out(viewer, name),
             Ok(GrantWritten::Busy) => admin_pages::resource_busy(viewer, name),
+            // A revoke names no Group it checks: an unknown one holds none.
+            Ok(GrantWritten::UnknownGroup(holder)) => pages::see_other(&format!(
+                "{}?changed={}&{}",
+                DashboardPath::AdminResource(name),
+                GrantNotice::Nothing.word(),
+                holder_query(&holder)
+            )),
             Ok(GrantWritten::TooMany) => admin_pages::resource_not_taken(
                 viewer,
                 name,
@@ -887,6 +973,14 @@ impl Ingress {
             }
         };
         let form = administrator_form(&bytes);
+        // What was typed, kept for the page that shows it again when the
+        // Group of the platform named is not there.
+        let form_again = AdministratorForm {
+            kind: form.kind.clone(),
+            who: form.who.clone(),
+            kind_error: None,
+            who_error: None,
+        };
         let asked = match form.asked() {
             Ok(asked) => asked,
             Err(refused) => {
@@ -926,6 +1020,14 @@ impl Ingress {
                     "unavailable",
                     "The platform could not reach its database, so it cannot tell whether the list was changed: look at the installation's page again shortly.",
                 )
+            }
+            Err(ApiError::UnknownGroup(_)) => {
+                let again = AdministratorForm {
+                    who_error: Some(admin_pages::UNKNOWN_GROUP_WORDS),
+                    ..form_again
+                };
+                self.installation_with(viewer, StatusCode::BAD_REQUEST, None, &again)
+                    .await
             }
             Err(refused) => admin_pages::administrators_not_changed(
                 viewer,
@@ -1000,16 +1102,19 @@ pub(crate) struct InstallationParams {
 pub(crate) struct WhoParams {
     user: Option<UserId>,
     group: Option<Group>,
+    #[serde(rename = "platform-group")]
+    platform_group: Option<Group>,
     email: Option<String>,
 }
 
 impl WhoParams {
     /// The entry it names, when it names exactly one that is one.
     fn named(self) -> Option<Named> {
-        match (self.user, self.group, self.email) {
-            (Some(id), None, None) => Some(Named::User(id)),
-            (None, Some(group), None) => Some(Named::Group(group)),
-            (None, None, Some(email)) => Address::from_owned(email).ok().map(Named::Pending),
+        match (self.user, self.group, self.platform_group, self.email) {
+            (Some(id), None, None, None) => Some(Named::User(id)),
+            (None, Some(group), None, None) => Some(Named::Group(group)),
+            (None, None, Some(group), None) => Some(Named::PlatformGroup(group)),
+            (None, None, None, Some(email)) => Address::from_owned(email).ok().map(Named::Pending),
             _ => None,
         }
     }
@@ -1057,9 +1162,13 @@ fn administrator_form(bytes: &[u8]) -> AdministratorForm {
     };
     let kind = kind.as_deref().and_then(EntryKind::of);
     form.kind_error = match kind {
-        Some(EntryKind::User | EntryKind::Group | EntryKind::Email) => None,
+        Some(EntryKind::User | EntryKind::Group | EntryKind::PlatformGroup | EntryKind::Email) => {
+            None
+        }
         _ if kind_twice => Some("The form gives what to add twice: give it once."),
-        _ => Some("Choose what to add: an email address, a user id or a Group."),
+        _ => Some(
+            "Choose what to add: an email address, a user id, a Group from the directory or a Group of the platform.",
+        ),
     };
     if form.kind_error.is_none() {
         form.who_error = match (kind, who.as_deref()) {
@@ -1071,6 +1180,9 @@ fn administrator_form(bytes: &[u8]) -> AdministratorForm {
             (Some(EntryKind::Group), Some(group)) if Group::new(group).is_err() => Some(
                 "A Group is 1 to 256 bytes without a control character, written exactly as the company's directory names it.",
             ),
+            (Some(EntryKind::PlatformGroup), Some(group)) if Group::new(group).is_err() => {
+                Some("A Group's name is 1 to 256 bytes of UTF-8 without a control character.")
+            }
             (Some(EntryKind::Email), Some(email)) if Address::check(email).is_err() => Some(
                 "An email address has exactly one @, with something on each side of it, and at most 256 bytes.",
             ),
@@ -1095,6 +1207,9 @@ impl AdministratorForm {
             Some(EntryKind::Group) => Group::new(&self.who)
                 .ok()
                 .map(|g| Asked::Entry(Named::Group(g))),
+            Some(EntryKind::PlatformGroup) => Group::new(&self.who)
+                .ok()
+                .map(|g| Asked::Entry(Named::PlatformGroup(g))),
             // Copied once, into the change.
             Some(EntryKind::Email) => Some(Asked::Email(self.who.clone())),
             Some(EntryKind::Everyone) | None => None,
@@ -1304,14 +1419,7 @@ fn form_not_taken(viewer: &Viewer<'_>, name: &str, problem: &Unread) -> Answer {
 fn resource_notice(query: Option<ResourceParams>) -> Option<admin_pages::Noticed> {
     let found = query?;
     let changed = GrantNotice::of(found.changed.as_deref()?)?;
-    let asked = RevokeParams {
-        group: found.group,
-        user: found.user,
-        email: found.email,
-        everyone: found.everyone,
-    }
-    .holder()
-    .ok()?;
+    let asked = found.holder.holder().ok()?;
     let holder = asked.named();
     Some(admin_pages::Noticed { changed, holder })
 }

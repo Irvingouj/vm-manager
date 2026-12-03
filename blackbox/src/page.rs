@@ -426,6 +426,32 @@ impl<'a> Element<'a> {
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
+    /// The text inside this element as written: entities decoded and white
+    /// space kept, line ends normalised to `\n` as a browser's reading of
+    /// the page does. In a `<textarea>` (or `<pre>`) one line end right
+    /// after the opening tag is dropped, as HTML says, so this is the value
+    /// a browser shows and sends. The raw text of a `<script>` or `<style>`
+    /// inside it is left out.
+    pub fn text_as_written(&self) -> String {
+        let mut text = String::new();
+        let mut stack: Vec<usize> = self.child_nodes().iter().rev().copied().collect();
+        while let Some(at) = stack.pop() {
+            match &self.document.nodes[at] {
+                Node::Text(t) => text.push_str(t),
+                Node::Element { name, children, .. } => {
+                    if !matches!(name.as_str(), "script" | "style") {
+                        stack.extend(children.iter().rev());
+                    }
+                }
+            }
+        }
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        match text.strip_prefix('\n') {
+            Some(after) if matches!(self.name(), "textarea" | "pre") => after.to_owned(),
+            _ => text,
+        }
+    }
+
     /// The text inside this element as a screen reader says it, near
     /// enough for a test: what is inside an element with
     /// `aria-hidden="true"` is left out; an element with an `aria-label`
@@ -544,6 +570,21 @@ mod tests {
         assert_eq!(root.with_attr("y")[0].spoken(), "Missing access Fix pic");
         assert_eq!(root.with_attr("z")[0].accessible_name(), "Open board");
         assert_eq!(root.with_attr("x")[0].accessible_name(), "Open board");
+    }
+
+    #[test]
+    fn text_as_written_keeps_white_space_and_a_textarea_drops_its_first_line_end() {
+        let doc = Document::parse(
+            "<textarea a>\nOn call\r\nevery  week &amp; more</textarea><textarea b>\n\nkept</textarea><textarea c></textarea><p d> x <b>y</b>\n</p>",
+        );
+        let root = doc.root();
+        assert_eq!(
+            root.with_attr("a")[0].text_as_written(),
+            "On call\nevery  week & more"
+        );
+        assert_eq!(root.with_attr("b")[0].text_as_written(), "\nkept");
+        assert_eq!(root.with_attr("c")[0].text_as_written(), "");
+        assert_eq!(root.with_attr("d")[0].text_as_written(), " x y\n");
     }
 
     #[test]

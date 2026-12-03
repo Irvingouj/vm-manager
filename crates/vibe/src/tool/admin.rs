@@ -128,13 +128,16 @@ pub enum AdminCommand {
     /// The administrators' list: the people, addresses and Groups who are
     /// Platform administrators; add and remove change it.
     Administrators(super::administrators::AdministratorsArgs),
+    /// The Groups of the platform: create, show, describe, members add and
+    /// remove, remove.
+    Group(super::groups::GroupArgs),
 }
 
 /// Who holds a Grant, on the command line: exactly one of the four.
 #[derive(clap::Args)]
 #[command(group(
     clap::ArgGroup::new("holder")
-        .args(["group", "user", "email", "everyone"])
+        .args(["group", "platform_group", "user", "email", "everyone"])
         .required(true)
         .multiple(false)
 ))]
@@ -142,6 +145,9 @@ pub struct HolderArgs {
     /// A Group, exactly as the company's directory names it.
     #[arg(long, value_name = "GROUP", value_parser = group_name)]
     pub group: Option<Group>,
+    /// A Group of the platform, by its name (vibe groups lists them).
+    #[arg(long = "platform-group", value_name = "NAME", value_parser = group_name)]
+    pub platform_group: Option<Group>,
     /// A person, by their user id (vibe whoami shows it).
     #[arg(long, value_name = "ID", value_parser = user_id)]
     pub user: Option<UserId>,
@@ -159,6 +165,7 @@ pub struct HolderArgs {
 #[derive(Clone, Copy)]
 enum HolderAsked<'a> {
     Group(&'a Group),
+    PlatformGroup(&'a Group),
     User(&'a UserId),
     Email(&'a Address),
     Everyone,
@@ -167,6 +174,9 @@ enum HolderAsked<'a> {
 impl HolderArgs {
     /// The one holder named (clap refuses none and two).
     fn asked(&self) -> HolderAsked<'_> {
+        if let Some(group) = &self.platform_group {
+            return HolderAsked::PlatformGroup(group);
+        }
         match (&self.group, &self.user, &self.email) {
             (Some(group), _, _) => HolderAsked::Group(group),
             (None, Some(user), _) => HolderAsked::User(user),
@@ -182,12 +192,17 @@ impl<'a> HolderAsked<'a> {
     fn query(self) -> HolderQuery<&'a str> {
         let mut query = HolderQuery {
             group: None,
+            source: None,
             user: None,
             email: None,
             everyone: None,
         };
         match self {
             Self::Group(group) => query.group = Some(group.as_str()),
+            Self::PlatformGroup(group) => {
+                query.group = Some(group.as_str());
+                query.source = Some(crate::who::Source::Platform.word());
+            }
             Self::User(user) => query.user = Some(user.as_str()),
             Self::Email(email) => query.email = Some(email.as_str()),
             Self::Everyone => query.everyone = Some("true"),
@@ -199,6 +214,7 @@ impl<'a> HolderAsked<'a> {
     fn body(self, access: AccessLevel, confirm: Option<&'a str>) -> GrantBody<'a> {
         let mut body = GrantBody {
             group: None,
+            source: None,
             user: None,
             email: None,
             everyone: None,
@@ -207,6 +223,10 @@ impl<'a> HolderAsked<'a> {
         };
         match self {
             Self::Group(group) => body.group = Some(group),
+            Self::PlatformGroup(group) => {
+                body.group = Some(group);
+                body.source = Some(crate::who::Source::Platform);
+            }
             Self::User(user) => body.user = Some(user),
             Self::Email(email) => body.email = Some(email.as_str()),
             Self::Everyone => body.everyone = Some(true),
@@ -247,7 +267,7 @@ pub struct RevokeArgs {
 #[derive(clap::Args)]
 #[command(group(
     clap::ArgGroup::new("listed")
-        .args(["resource", "group", "user", "email", "everyone"])
+        .args(["resource", "group", "platform_group", "user", "email", "everyone"])
         .required(true)
         .multiple(false)
 ))]
@@ -258,6 +278,9 @@ pub struct GrantsArgs {
     /// A Group whose Grants are listed.
     #[arg(long, value_name = "GROUP", value_parser = group_name)]
     pub group: Option<Group>,
+    /// A Group of the platform whose Grants are listed.
+    #[arg(long = "platform-group", value_name = "NAME", value_parser = group_name)]
+    pub platform_group: Option<Group>,
     /// A person whose own Grants are listed, by user id.
     #[arg(long, value_name = "ID", value_parser = user_id)]
     pub user: Option<UserId>,
@@ -562,6 +585,10 @@ pub struct ConnectOidcArgs {
     /// needed when the list has an entry already.
     #[arg(long, value_name = "GROUP", value_parser = super::administrators::group)]
     pub administrator_group: Vec<Group>,
+    /// A Group of the platform to put on the administrators' list, by its
+    /// name; may be given several times.
+    #[arg(long, value_name = "NAME", value_parser = super::administrators::group)]
+    pub administrator_platform_group: Vec<Group>,
     /// The ID token's claim that holds the person's Groups (groups without
     /// it).
     #[arg(long)]
@@ -596,6 +623,7 @@ impl AdminArgs {
             AdminCommand::Revoke(args) => args.output.json,
             AdminCommand::Grants(args) => args.output.json,
             AdminCommand::Administrators(args) => args.json(),
+            AdminCommand::Group(args) => args.json(),
         }
     }
 }
@@ -627,6 +655,7 @@ pub async fn admin(args: &AdminArgs) -> Result<Done, Ending> {
         AdminCommand::Revoke(args) => revoke(args).await,
         AdminCommand::Grants(args) => grants(args).await,
         AdminCommand::Administrators(args) => super::administrators::administrators(args).await,
+        AdminCommand::Group(args) => super::groups::group_command(args).await,
     }
 }
 
@@ -752,7 +781,7 @@ fn application_block(words: &mut String, application: &AdminApplicationView<'_>)
 }
 
 /// An entry of a list in words: a person by name and email when known,
-/// and by id; a Group as a Group; everyone.
+/// and by id; a Group with its source; everyone.
 fn entry_words(entry: &EntryView<'_>) -> String {
     let entry = &entry.holder;
     let text = |text: Option<&Cow<'_, str>>| text.map(|text| Theirs::from(&**text));
@@ -766,13 +795,8 @@ fn entry_words(entry: &EntryView<'_>) -> String {
             (None, None) => id.to_string(),
         };
     }
-    if let Some(group) = entry
-        .named
-        .group
-        .as_ref()
-        .map(|group| Theirs::from(&**group))
-    {
-        return format!("the Group {group}");
+    if let Some(group) = entry.named.group.as_ref() {
+        return format!("group {}", super::group_words(group, entry.named.source));
     }
     "everyone".to_owned()
 }
@@ -1046,6 +1070,11 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
                     .iter()
                     .map(|group| EntryBody::Group(group.as_str().to_owned())),
             )
+            .chain(
+                args.administrator_platform_group
+                    .iter()
+                    .map(|group| EntryBody::platform_group(group.as_str())),
+            )
             .collect(),
         client_id: &args.client_id,
         client_secret: &client_secret,
@@ -1247,7 +1276,7 @@ fn login_of(role: &Option<String>, login: Login) -> Result<Option<LoginBody>, En
 
 /// A signed-in request with a JSON body; its answer must be `200` or `201`,
 /// and is read as `T`.
-async fn send_signed_in<T: for<'de> Deserialize<'de>>(
+pub(super) async fn send_signed_in<T: for<'de> Deserialize<'de>>(
     kept: &Kept,
     method: Method,
     path: &ApiTarget,
@@ -1419,7 +1448,7 @@ fn resource_block(words: &mut String, resource: &AdminResourceView) {
             say!(
                 words,
                 "  {}  {}",
-                holder_in_block(&grant.holder),
+                holder_marked(&grant.holder),
                 grant.access.word()
             );
         }
@@ -1998,7 +2027,10 @@ async fn revoke(args: &RevokeArgs) -> Result<Done, Ending> {
 fn holder_words(holder: &HolderView<'_>) -> String {
     let text = |text: Option<&Cow<'_, str>>| text.map(|text| Theirs::from(&**text));
     if let Some(group) = &holder.named.group {
-        return format!("The Group {}", Theirs::from(&**group));
+        return format!(
+            "The Group {}",
+            super::group_words(group, holder.named.source)
+        );
     }
     if let Some(id) = &holder.named.user {
         let id = Theirs::from(&**id);
@@ -2020,7 +2052,12 @@ fn holder_words(holder: &HolderView<'_>) -> String {
 fn holder_option(holder: &HolderView<'_>) -> String {
     let marked = holder_marked(holder);
     if let Some(group) = &holder.named.group {
-        return format!("--group {}", Theirs::from(&**group));
+        return match holder.named.source {
+            Some(crate::who::Source::Platform) => {
+                format!("--platform-group {}", Theirs::from(&**group))
+            }
+            _ => format!("--group {}", Theirs::from(&**group)),
+        };
     }
     if let Some(id) = &holder.named.user {
         return format!("--user {}", Theirs::from(&**id));
@@ -2031,22 +2068,14 @@ fn holder_option(holder: &HolderView<'_>) -> String {
     }
 }
 
-/// A holder marked with its kind, for a line of a list: `group sre`, `user
-/// <id> (<name>)`, `pending <address>`, `everyone`.
-/// A holder in a Resource's block of `vibe admin resources`: a Group by
-/// its name, as before there were other holders; any other marked with its
-/// kind.
-fn holder_in_block(holder: &HolderView<'_>) -> String {
-    match &holder.named.group {
-        Some(group) => Theirs::from(&**group).to_string(),
-        None => holder_marked(holder),
-    }
-}
-
+/// A holder marked with its kind, for a line of a list (a Resource's
+/// Grants, in `vibe admin grants` and in the blocks of `vibe admin
+/// resources`): `group sre (directory)`, `user <id> (<name>)`, `pending
+/// <address>`, `everyone`.
 fn holder_marked(holder: &HolderView<'_>) -> String {
     let text = |text: Option<&Cow<'_, str>>| text.map(|text| Theirs::from(&**text));
     if let Some(group) = &holder.named.group {
-        return format!("group {}", Theirs::from(&**group));
+        return format!("group {}", super::group_words(group, holder.named.source));
     }
     if let Some(id) = &holder.named.user {
         let id = Theirs::from(&**id);
@@ -2087,8 +2116,12 @@ fn grant_line(
 /// `vibe admin grants (--resource <name> | --group | --user | --email |
 /// --everyone)`.
 async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
+    let platform = args.platform_group.as_ref();
     let holder = match (&args.resource, &args.group, &args.user, &args.email) {
         (Some(resource), ..) => Listed::Resource(resource),
+        (None, ..) if let Some(group) = platform => {
+            Listed::Holder(HolderAsked::PlatformGroup(group))
+        }
         (None, Some(group), ..) => Listed::Holder(HolderAsked::Group(group)),
         (None, None, Some(user), _) => Listed::Holder(HolderAsked::User(user)),
         (None, None, None, Some(email)) => Listed::Holder(HolderAsked::Email(email)),
@@ -2427,7 +2460,7 @@ mod application_view_tests {
         application_block(&mut words, application);
         assert_eq!(
             words,
-            "shop  shop.example.test\n  disabled since 2026-01-01T00:00:00.000000Z by admin\n  serving Version 3\n  declares files (storage) write, orders (postgres) read, and 2 more\n  Contributors: Ada (u1), the Group devs\n  shared with 1 Group and 2 people\n  5 requests by 2 Users in the last 30 days\n"
+            "shop  shop.example.test\n  disabled since 2026-01-01T00:00:00.000000Z by admin\n  serving Version 3\n  declares files (storage) write, orders (postgres) read, and 2 more\n  Contributors: Ada (u1), group devs (directory)\n  shared with 1 Group and 2 people\n  5 requests by 2 Users in the last 30 days\n"
         );
         assert_eq!(page.next.as_deref(), Some("shop"));
     }
@@ -2529,7 +2562,7 @@ mod resource_view_tests {
         resource_block(&mut words, &view);
         assert_eq!(
             words,
-            "orders (postgres)\n  the orders\n  Owner: ops\n  For access, ask: ops@example.test\n  logins: read, structure\n  not usable: no-secret-key\n  what to do: start the program with VIBE_SECRET_KEY, then it is served\n  devs  write\n  and 2 more\n"
+            "orders (postgres)\n  the orders\n  Owner: ops\n  For access, ask: ops@example.test\n  logins: read, structure\n  not usable: no-secret-key\n  what to do: start the program with VIBE_SECRET_KEY, then it is served\n  group devs (directory)  write\n  and 2 more\n"
         );
     }
 

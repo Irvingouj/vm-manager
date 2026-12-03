@@ -20,9 +20,10 @@
 
 use blackbox::Response;
 use blackbox::admin_pages::{
-    Granted, assert_error_page, assert_no_sections, assert_not_an_administrator, assert_plain_403,
-    everyone_write_target, field_errors, grant_form, grants_shown, grants_target, group_typed,
-    kind_chosen, post, query_pairs, resource_target, revoke_target, set_grant, stand_in_world,
+    Granted, assert_error_page, assert_group_kinds, assert_no_sections,
+    assert_not_an_administrator, assert_plain_403, everyone_write_target, field_errors, grant_form,
+    grants_shown, grants_target, group_typed, kind_chosen, post, query_pairs, resource_target,
+    revoke_target, set_grant, stand_in_world,
 };
 use blackbox::browser::target_of;
 use blackbox::dashboard::{
@@ -212,11 +213,14 @@ fn the_form_has_kind_who_and_access_with_group_chosen_first() {
     let dashboard = Dashboard::new(&s.vm, &administrator());
     let page = dashboard.page(&resource_target(NAME), 200, "the form");
     let form = grant_form(&page);
-    assert_eq!(
-        form.choices("kind"),
-        strings(&["group", "email", "user", "everyone"]),
-        "{}",
-        page.describe()
+    // CONTRACT.md, "Groups of the platform: The Dashboard": the `kind`
+    // gains `platform-group`, and `group` reads "A Group from the
+    // directory".
+    assert_group_kinds(
+        &page,
+        "grant",
+        &["group", "email", "user", "everyone"],
+        "the grant form",
     );
     let chosen = kind_chosen(&page).unwrap_or_else(|| form.choices("kind")[0].clone());
     assert_eq!(chosen, "group");

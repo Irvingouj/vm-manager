@@ -15,6 +15,7 @@
 //! tests of `blackbox/sdk-types/projects/storage/`.
 
 use blackbox::User;
+use blackbox::holders::directory_group;
 use blackbox::http::{Response, form_encode};
 use blackbox::people::{nobody, rita, wanda};
 use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, install};
@@ -388,7 +389,7 @@ fn refusals_reject_with_a_platform_error_and_a_mismatch_carries_the_kinds() {
     );
     assert_refused(
         &caught(&s, &rita().in_groups(&[FILE_READERS]), "put"),
-        &json!({ "reason": "no-grant", "resource": MARKETING, "user": "rita", "needed": "write", "held": "read", "through": { "group": FILE_READERS }, "contact": FILES_CONTACT }),
+        &json!({ "reason": "no-grant", "resource": MARKETING, "user": "rita", "needed": "write", "held": "read", "through": directory_group(FILE_READERS), "contact": FILES_CONTACT }),
         "a put by a reader",
     );
     assert_eq!(

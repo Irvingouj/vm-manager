@@ -102,8 +102,15 @@ fn signing_in_prints_the_user_their_groups_and_the_installation() {
     let who = machine.run(&["whoami", "--json"]).ok_json();
     assert_eq!(
         keys_of(&who),
-        ["domain", "groups", "platform_administrator", "user"],
-        "expected {{ user, groups, platform_administrator, domain }}, got {who}"
+        [
+            "domain",
+            "groups",
+            "groups_read",
+            "platform_administrator",
+            "platform_groups",
+            "user"
+        ],
+        "expected {{ user, groups, groups_read, platform_groups, platform_administrator, domain }} (CONTRACT.md, \"The administrators' list, and Group information that is missing\" and \"Groups of the platform: What a User is told\"), got {who}"
     );
     assert_eq!(who["user"], "alice");
     assert_eq!(

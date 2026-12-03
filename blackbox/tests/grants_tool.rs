@@ -116,7 +116,7 @@ fn in_words_a_pending_address_is_said_and_grants_marks_each_holder() {
     set_ok(&s.admin(), RESOURCE, &Holder::user("bob"), "write");
     let listed = words_run(&machine, &["grants", "--resource", RESOURCE]).ok_text();
     for line in [
-        "group sre",
+        "group sre (directory)",
         "user bob",
         "pending ana@example.test",
         "everyone",

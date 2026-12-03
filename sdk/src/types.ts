@@ -133,7 +133,11 @@ export type RefusalDetail =
 /** Who holds the Grant that decides a `no-grant`: the person, a Group, or everyone. */
 export type GrantHolder =
   | { readonly user: string }
-  | { readonly group: string }
+  | {
+      readonly group: string;
+      /** A Group from the company's directory, or one of the platform's own. */
+      readonly source: "directory" | "platform";
+    }
   | { readonly everyone: true };
 
 /** What every failure of an operation has besides its `kind`; the host may say more. */

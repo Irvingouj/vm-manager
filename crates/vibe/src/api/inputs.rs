@@ -198,6 +198,18 @@ pub(crate) trait Escaped: Sized {
 #[error("{0}")]
 pub(crate) struct WhatIsWrong(pub(crate) String);
 
+/// A segment as sent, percent-decoded strictly, once (`+` kept): the one
+/// reading of an escaped segment, the API's and the Dashboard's.
+pub(crate) fn decoded(written: &str) -> Option<String> {
+    crate::percent::decode_with(written, crate::percent::Plus::Kept)
+}
+
+/// A Group's name in a path as sent: none when it is not percent-encoded
+/// as it must be or cannot be a Group's name.
+pub(crate) fn group_segment(written: &str) -> Option<crate::resource_name::Group> {
+    decoded(written).and_then(|text| crate::resource_name::Group::from_owned(text).ok())
+}
+
 /// An [`Escaped`] segment as an extractor.
 pub(crate) struct RawSegment<E>(pub(crate) E);
 
@@ -206,8 +218,7 @@ impl<S: Send + Sync, E: Escaped> FromRequestParts<S> for RawSegment<E> {
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
         let written = segment(parts, E::CAPTURE).ok_or(ApiError::Internal)?;
-        let decoded = crate::percent::decode_with(written, crate::percent::Plus::Kept)
-            .ok_or_else(|| ApiError::BadSegment(E::BROKEN.to_owned()))?;
+        let decoded = decoded(written).ok_or_else(|| ApiError::BadSegment(E::BROKEN.to_owned()))?;
         E::read(decoded)
             .map(Self)
             .map_err(|WhatIsWrong(words)| ApiError::BadSegment(words))

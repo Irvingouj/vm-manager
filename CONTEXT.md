@@ -61,7 +61,7 @@ How much of a Resource a Grant opens. For a database there are three, each inclu
 _Avoid_: Role, permission set, scope
 
 **Group**:
-A set of Users that a Grant, a sharing, a Contributors' list or the administrators' list can name. It has a source: a Group from the directory has the members the enterprise directory says, learned from the identity provider and never changed in the platform; a Group of the platform is made by a Platform administrator, who keeps its members (ADR 0025). Until the tickets of ADR 0025 are built, the program knows only Groups from the directory, as the identity provider reports them at sign-in.
+A set of Users that a Grant, a sharing, a Contributors' list or the administrators' list can name. It has a source: a Group from the directory has the members the enterprise directory says, learned from the identity provider and never changed in the platform; a Group of the platform is made by a Platform administrator, who keeps its members (ADR 0025). The program knows both: Groups from the directory as the identity provider reports them at sign-in, and Groups of the platform as Platform administrators make them on the Dashboard or with `vibe admin group`.
 _Avoid_: Role, team, access list
 
 **Declared access**:

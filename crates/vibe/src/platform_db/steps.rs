@@ -709,6 +709,62 @@ pub const STEPS: &[Step] = &[
         ALTER TABLE operation_log ADD COLUMN through_name text;
     ",
     },
+    Step {
+        number: 22,
+        name: "Groups of the platform and their members",
+        sql: "
+        -- A Group of the platform (crate::platform_groups; blackbox/
+        -- CONTRACT.md, \"Groups of the platform\"; ADR 0025): made by a
+        -- Platform administrator, its members kept here by hand. At most
+        -- 1,000: the writer counts them under the generation row's lock.
+        CREATE TABLE platform_groups (
+            id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            name text NOT NULL UNIQUE,
+            description text NOT NULL,
+            created_by text NOT NULL,
+            created_at timestamptz NOT NULL DEFAULT now()
+        );
+        -- Its members: people by id (`user`) and addresses of people who
+        -- have not signed in yet (`email`, pending; bound at the sign-in
+        -- that brings it, crate::who). `id` is the order they were added
+        -- in. A Group removed takes its members with it.
+        CREATE TABLE platform_group_members (
+            id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            group_id bigint NOT NULL REFERENCES platform_groups (id) ON DELETE CASCADE,
+            kind text NOT NULL CHECK (kind IN ('user', 'email')),
+            name text NOT NULL,
+            added_by text NOT NULL,
+            added_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE (group_id, kind, name)
+        );
+        CREATE UNIQUE INDEX platform_group_members_pending
+            ON platform_group_members (group_id, lower(name)) WHERE kind = 'email';
+        CREATE INDEX platform_group_members_pending_address
+            ON platform_group_members (lower(name)) WHERE kind = 'email';
+        -- The Groups of the platform and their members are followed in
+        -- memory as the administrators' list is, by the same row: a second
+        -- generation beside the list's, raised under the same row lock.
+        ALTER TABLE administrators_generation ADD COLUMN groups_generation bigint NOT NULL DEFAULT 0;
+        -- Every list may name a Group of the platform (`platform-group`).
+        ALTER TABLE administrators DROP CONSTRAINT administrators_kind_check;
+        ALTER TABLE administrators ADD CONSTRAINT administrators_kind_check
+            CHECK (kind IN ('user', 'group', 'platform-group', 'email'));
+        ALTER TABLE grants DROP CONSTRAINT grants_kind_check;
+        ALTER TABLE grants ADD CONSTRAINT grants_kind_check
+            CHECK (kind IN ('user', 'group', 'platform-group', 'everyone', 'email'));
+        ALTER TABLE application_entries DROP CONSTRAINT application_entries_kind_check;
+        ALTER TABLE application_entries ADD CONSTRAINT application_entries_kind_check
+            CHECK (kind IN ('user', 'group', 'platform-group', 'everyone', 'email'));
+        -- An entry is found by the Group it names when the Group goes.
+        CREATE INDEX administrators_named ON administrators (kind, name);
+        CREATE INDEX grants_named ON grants (kind, name);
+        -- `through` of an operation decided through a Group of the
+        -- platform; a `group` written before is a Group from the directory.
+        ALTER TABLE operation_log DROP CONSTRAINT operation_log_through_kind_check;
+        ALTER TABLE operation_log ADD CONSTRAINT operation_log_through_kind_check
+            CHECK (through_kind IN ('user', 'group', 'platform-group', 'everyone'));
+    ",
+    },
 ];
 
 /// The advisory lock every step's transaction takes first: "vm steps".

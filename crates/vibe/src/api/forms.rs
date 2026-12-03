@@ -507,7 +507,7 @@ impl RegisterIn {
 }
 
 /// `POST /v1/resources/<name>/grants`
-pub(super) const GRANT_FORM: &str = r#"{ "group": "<Group>" | "user": "<user id>" | "email": "<address>" | "everyone": true, "access": "structure|read|write", "confirm"?: "<the Resource's name, for write to everyone only>" }"#;
+pub(super) const GRANT_FORM: &str = r#"{ "group": "<Group>", "source"?: "directory|platform" | "user": "<user id>" | "email": "<address>" | "everyone": true, "access": "structure|read|write", "confirm"?: "<the Resource's name, for write to everyone only>" }"#;
 
 /// The body of a Grant: one holder, as an entry of a list is read
 /// ([`crate::who::EntryIn`]), a level, and the confirmation of `write` to
@@ -525,6 +525,8 @@ pub(super) struct GrantIn {
     email: Option<String>,
     #[serde(default, deserialize_with = "crate::who::given")]
     everyone: Option<bool>,
+    #[serde(default, deserialize_with = "crate::who::given")]
+    source: Option<crate::who::Source>,
     access: String,
     #[serde(default, deserialize_with = "crate::who::given")]
     confirm: Option<String>,
@@ -545,6 +547,7 @@ impl GrantIn {
             group: self.group,
             email: self.email,
             everyone: self.everyone,
+            source: self.source,
         }
         .read(Takes::PeopleAndEveryone)?;
         let level = AccessLevel::of(&self.access).ok_or(FormProblem::Fixed(
@@ -612,10 +615,10 @@ impl GoBackIn {
 }
 
 /// `POST /v1/applications/<name>/contributors`
-const CONTRIBUTORS_FORM: &str = r#"{ "add": [ { "user": "<user id>" } | { "group": "<Group>" } | { "email": "<address>" }, ... ], "remove": [ ... ] } (each optional, together 1 to 100 entries, no entry in both)"#;
+const CONTRIBUTORS_FORM: &str = r#"{ "add": [ { "user": "<user id>" } | { "group": "<Group>", "source"?: "directory|platform" } | { "email": "<address>" }, ... ], "remove": [ ... ] } (each optional, together 1 to 100 entries, no entry in both)"#;
 
 /// `POST /v1/applications/<name>/sharing`
-const SHARING_FORM: &str = r#"{ "add": [ { "user": "<user id>" } | { "group": "<Group>" } | { "everyone": true } | { "email": "<address>" }, ... ], "remove": [ ... ] } (each optional, together 1 to 100 entries, no entry in both)"#;
+const SHARING_FORM: &str = r#"{ "add": [ { "user": "<user id>" } | { "group": "<Group>", "source"?: "directory|platform" } | { "everyone": true } | { "email": "<address>" }, ... ], "remove": [ ... ] } (each optional, together 1 to 100 entries, no entry in both)"#;
 
 /// What a body of a change of `list` says of how it should be written.
 pub(crate) fn list_form(list: List) -> &'static str {
@@ -748,6 +751,95 @@ impl ChangeIn<OfAdministrators> {
         self,
     ) -> Result<crate::administrators::Change, FormProblem> {
         self.entries(Takes::Administrators)
+    }
+}
+
+/// The list a body changes is a Group of the platform's members (people
+/// only).
+pub(super) struct OfMembers;
+
+/// `POST /v1/groups/<name>/members`
+pub(super) const MEMBERS_FORM: &str = r#"{ "add": [ { "user": "<user id>" } | { "email": "<address>" }, ... ], "remove": [ ... ] } (each optional, together 1 to 100 entries, no entry in both)"#;
+
+impl Sends for ChangeIn<OfMembers> {
+    const FORM: &'static str = MEMBERS_FORM;
+}
+
+impl ChangeIn<OfMembers> {
+    /// The change of a Group of the platform's members, with the rules of
+    /// a change of the Contributors; a member is a person.
+    pub(super) fn into_members_change(self) -> Result<crate::administrators::Change, FormProblem> {
+        self.entries(Takes::Members)
+    }
+}
+
+/// `POST /v1/groups`
+pub(super) const GROUP_FORM: &str = r#"{ "name": "<1 to 256 bytes, no control character>", "description"?: "<at most 1024 bytes, no control character but a line end>" }"#;
+
+/// The body that makes a Group of the platform: what the API reads and
+/// the tool writes.
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GroupIn {
+    pub(crate) name: String,
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) description: Option<String>,
+}
+
+impl Sends for GroupIn {
+    const FORM: &'static str = GROUP_FORM;
+}
+
+/// A Group of the platform a body asks to make.
+pub(crate) struct GroupAsked {
+    pub name: crate::resource_name::Group,
+    pub description: crate::platform_groups::Description,
+}
+
+/// The words of a name that is no Group's.
+const NOT_A_GROUP_NAME: &str = "name is not a Group's name: 1 to 256 bytes, no control character";
+
+/// The words of a description that is none.
+const NOT_A_DESCRIPTION: &str =
+    "description is more than 1024 bytes, or holds a control character other than a line end";
+
+impl GroupIn {
+    /// Its name and description, each by its rule.
+    pub(super) fn read(self) -> Result<GroupAsked, FormProblem> {
+        let name = crate::resource_name::Group::from_owned(self.name)
+            .map_err(|_| FormProblem::Fixed(NOT_A_GROUP_NAME))?;
+        let description =
+            crate::platform_groups::Description::from_owned(self.description.unwrap_or_default())
+                .map_err(|_| FormProblem::Fixed(NOT_A_DESCRIPTION))?;
+        Ok(GroupAsked { name, description })
+    }
+}
+
+/// `POST /v1/groups/<name>`
+pub(super) const DESCRIBE_FORM: &str =
+    r#"{ "description": "<at most 1024 bytes, no control character but a line end>" }"#;
+
+/// The body that describes a Group of the platform again: what the API
+/// reads and the tool writes.
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DescribeIn {
+    pub(crate) description: String,
+}
+
+impl Sends for DescribeIn {
+    const FORM: &'static str = DESCRIBE_FORM;
+}
+
+impl DescribeIn {
+    /// The description, by its rule.
+    pub(super) fn read(self) -> Result<crate::platform_groups::Description, FormProblem> {
+        crate::platform_groups::Description::from_owned(self.description)
+            .map_err(|_| FormProblem::Fixed(NOT_A_DESCRIPTION))
     }
 }
 
@@ -1102,6 +1194,32 @@ mod tests {
         // The first Version has none before it.
         let first = back(r#"{"from":1}"#).ok().and_then(Result::ok);
         assert_eq!(first.map(|back| back.to), Some(None));
+    }
+
+    #[test]
+    fn an_address_in_add_and_in_remove_of_a_groups_members_is_the_same_person_whatever_its_letter_case()
+     {
+        // Read before anything is resolved, as the `DELETE` beside it
+        // compares: letter case ignored. So `A@x.example` added and
+        // `a@x.example` removed never reach the comparison of the
+        // resolved entries, which is exact.
+        let read = |body: &str| {
+            ApiJson::<ChangeIn<OfMembers>>::parse(body.as_bytes())
+                .map(|c| {
+                    c.into_members_change()
+                        .map(|_| ())
+                        .map_err(|p| p.to_string())
+                })
+                .ok()
+        };
+        assert_eq!(
+            read(r#"{"add":[{"email":"A@x.example"}],"remove":[{"email":"a@x.example"}]}"#),
+            Some(Err("the same entry is both in add and in remove".to_owned()))
+        );
+        assert_eq!(
+            read(r#"{"add":[{"email":"a@x.example"}],"remove":[{"email":"b@x.example"}]}"#),
+            Some(Ok(()))
+        );
     }
 
     #[test]

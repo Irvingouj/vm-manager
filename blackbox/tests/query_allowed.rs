@@ -3,6 +3,7 @@
 //! different Applications with nothing set up per Application). CONTRACT.md,
 //! "Operations on a shared database" and "Who is allowed".
 
+use blackbox::holders::directory_group;
 use blackbox::people::{ann, ben, cat, dan, eve, rita, wes};
 use blackbox::records::event;
 use blackbox::scenario::{
@@ -298,7 +299,7 @@ fn a_later_grant_for_the_same_group_takes_effect_for_the_next_request() {
         &answer,
         "no-grant",
         &json!({
-            "resource": RESOURCE, "user": "rita", "needed": "read", "held": "structure", "through": { "group": READERS },
+            "resource": RESOURCE, "user": "rita", "needed": "read", "held": "structure", "through": directory_group(READERS),
             "contact": blackbox::scenario::CONTACT,
         }),
         "after the Grant was lowered to structure",

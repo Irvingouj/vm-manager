@@ -49,6 +49,7 @@ mod data_loss;
 mod deploy;
 mod drizzle;
 mod generate;
+mod groups;
 mod local;
 mod logs;
 mod new;
@@ -217,6 +218,7 @@ pub enum Command {
     SignOut(Output),
     Whoami(Output),
     Resources(Output),
+    Groups(Output),
     Outbound(OutboundArgs),
     Applications(Output),
     Pull(PullArgs),
@@ -537,6 +539,7 @@ pub fn run(command: Command) -> ExitCode {
         Command::SignOut(o)
         | Command::Whoami(o)
         | Command::Resources(o)
+        | Command::Groups(o)
         | Command::Applications(o) => o.json,
     };
     // The members of an output whose contract orders them.
@@ -564,6 +567,7 @@ pub fn run(command: Command) -> ExitCode {
                     Command::SignOut(_) => sign_out().await,
                     Command::Whoami(_) => whoami().await,
                     Command::Resources(_) => resources().await,
+                    Command::Groups(_) => groups::list().await,
                     Command::Outbound(args) => outbound::list(&args).await,
                     Command::Applications(_) => applications().await,
                     Command::Pull(args) => pull::pull(&args).await,
@@ -1098,6 +1102,7 @@ struct WhoAmI<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     groups_read: Option<crate::user::GroupsRead>,
     platform_administrator: bool,
+    platform_groups: &'a [Theirs],
     user: &'a Theirs,
 }
 
@@ -1111,6 +1116,22 @@ struct Me {
     #[serde(default)]
     groups_read: Option<crate::user::GroupsRead>,
     platform_administrator: bool,
+    /// The Groups of the platform the person is a member of now; none from
+    /// an installation that does not say it.
+    #[serde(default)]
+    platform_groups: Vec<Theirs>,
+}
+
+/// A Group's name in words with its source, as every listing of entries
+/// says it (`sre (directory)`, `sre (platform)`). A Group of an
+/// installation that does not say its source is the directory's.
+pub(crate) fn group_words(name: &str, source: Option<crate::who::Source>) -> String {
+    match source {
+        Some(crate::who::Source::Platform) => format!("{} (platform)", Theirs::from(name)),
+        Some(crate::who::Source::Directory) | None => {
+            format!("{} (directory)", Theirs::from(name))
+        }
+    }
 }
 
 /// `texts` in words, joined by `between`.
@@ -1376,6 +1397,13 @@ async fn whoami() -> Result<Done, Ending> {
             Standing::Member
         },
     );
+    if !me.platform_groups.is_empty() {
+        say!(
+            text,
+            "A member of the Groups of the platform {}.",
+            listed(&me.platform_groups, ", ")
+        );
+    }
     if me.groups_read.is_some_and(crate::user::GroupsRead::missed) {
         say!(
             text,
@@ -1389,6 +1417,7 @@ async fn whoami() -> Result<Done, Ending> {
             groups: &me.groups,
             groups_read: me.groups_read,
             platform_administrator: me.platform_administrator,
+            platform_groups: &me.platform_groups,
             user: &me.user,
         },
         text,

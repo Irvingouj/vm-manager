@@ -52,10 +52,11 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use blackbox::admin_pages::{
-    APPLICATIONS as ADMIN_APPLICATIONS, Aged, FOUR_KINDS_RESOURCE, INSTALLATION, OLD_GROUP,
-    OLD_RESOURCE, OPERATION_LOG, PreparedSite, RESOURCES, SITE_DISABLED, SITE_RESOURCE,
-    changed_target, disable_target, everyone_write_target, four_kinds_of_grant, grant_form,
-    prepare_site, resource_target, revoke_page_target, start_aged,
+    APPLICATIONS as ADMIN_APPLICATIONS, Aged, FOUR_KINDS_RESOURCE, GROUPS, INSTALLATION, OLD_GROUP,
+    OLD_RESOURCE, OPERATION_LOG, PLATFORM_GROUP, PreparedSite, RESOURCES, SITE_DISABLED,
+    SITE_RESOURCE, changed_target, disable_target, everyone_write_target, four_kinds_of_grant,
+    grant_form, group_target, platform_group_named, prepare_site, remove_group_target,
+    resource_target, revoke_page_target, start_aged,
 };
 use blackbox::browser::url;
 use blackbox::dashboard::{Page, oidc_post};
@@ -124,9 +125,12 @@ const ASK_NAME_ERROR: &str = "the page that asks for the Resource's name, with i
 /// A wrong name typed on the page that asks for it.
 const WRONG_NAME: &str = "not-the-name";
 const NOT_ADMIN: &str = "the refusal page of someone who is not a Platform administrator";
+const GROUPS_PAGE: &str = "the Groups of the platform";
+const GROUP_PAGE: &str = "a Group of the platform's page with members and what names it";
+const REMOVE_GROUP: &str = "the page that asks before a Group of the platform is removed";
 
 /// The pages, in the order each browser visits them.
-const PAGES: [&str; 22] = [
+const PAGES: [&str; 25] = [
     LIST,
     DETAILS,
     PENDING,
@@ -145,6 +149,9 @@ const PAGES: [&str; 22] = [
     FOUR_KINDS,
     ASK_NAME,
     ASK_NAME_ERROR,
+    GROUPS_PAGE,
+    GROUP_PAGE,
+    REMOVE_GROUP,
     SIGN_OUT,
     TOOL_SIGN_IN,
     TEST_USER,
@@ -247,6 +254,15 @@ fn run_walk() -> Walk {
             "sre",
             GRACE,
             "pending-person@example.test",
+        );
+        // CONTRACT.md, "Groups of the platform: The Dashboard": a Group of
+        // the platform with members, named by a Grant.
+        platform_group_named(
+            &site,
+            &prepared.credential,
+            PLATFORM_GROUP,
+            &[GRACE],
+            FOUR_KINDS_RESOURCE,
         );
         (site, prepared, aged)
     }) {
@@ -490,6 +506,34 @@ fn walk_admin_pages(browser: &mut Firefox, scheme: Scheme, site: &Site, looks: &
     click_to_another_page(browser, &button);
     expect_on_page(browser, "[data-vm-field-error=\"confirm\"]", ASK_NAME_ERROR);
     looks.push(look(browser, scheme, ASK_NAME_ERROR));
+
+    // CONTRACT.md, "Groups of the platform: The Dashboard": the list, a
+    // Group's page with members and what names it, and the page that asks
+    // before a Group is removed.
+    browser.navigate(&site.dashboard(GROUPS));
+    expect_on_page(
+        browser,
+        &format!("[data-vm-group=\"{PLATFORM_GROUP}\"] a[data-vm-details]"),
+        GROUPS_PAGE,
+    );
+    expect_on_page(browser, "form[data-vm-form=\"group\"]", GROUPS_PAGE);
+    looks.push(look(browser, scheme, GROUPS_PAGE));
+
+    browser.navigate(&site.dashboard(&group_target(PLATFORM_GROUP)));
+    for css in [
+        "[data-vm-member=\"user\"]",
+        "[data-vm-member=\"email\"]",
+        "[data-vm-named-by]",
+        "form[data-vm-form=\"member\"]",
+        "a[data-vm-remove-group]",
+    ] {
+        expect_on_page(browser, css, GROUP_PAGE);
+    }
+    looks.push(look(browser, scheme, GROUP_PAGE));
+
+    browser.navigate(&site.dashboard(&remove_group_target(PLATFORM_GROUP)));
+    expect_on_page(browser, "form[data-vm-form=\"remove-group\"]", REMOVE_GROUP);
+    looks.push(look(browser, scheme, REMOVE_GROUP));
 }
 
 /// The tool's sign-in page without a port (it asks for the check code), as
@@ -628,6 +672,9 @@ fn policies(site: &Site, dev: &Dev<'_>) -> Vec<(&'static str, Option<String>)> {
         (REVOKE_CONFIRM, revoke_page_target(OLD_RESOURCE, OLD_GROUP)),
         (FOUR_KINDS, resource_target(FOUR_KINDS_RESOURCE)),
         (ASK_NAME, everyone_write_target(FOUR_KINDS_RESOURCE)),
+        (GROUPS_PAGE, GROUPS.to_owned()),
+        (GROUP_PAGE, group_target(PLATFORM_GROUP)),
+        (REMOVE_GROUP, remove_group_target(PLATFORM_GROUP)),
     ] {
         let answer = browser.open(&url(&site.dashboard(&target))).response;
         found.push((page, policy_of(&answer)));

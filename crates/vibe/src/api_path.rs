@@ -57,6 +57,9 @@ words! {
         OutboundHosts => "/v1/outbound-hosts",
         OutboundHost => "/v1/outbound-hosts/{entry}",
         Administrators => "/v1/administrators",
+        Groups => "/v1/groups",
+        Group => "/v1/groups/{name}",
+        GroupMembers => "/v1/groups/{name}/members",
     }
 }
 
@@ -100,6 +103,12 @@ pub(crate) enum ApiPath<'a> {
     OutboundHosts,
     OutboundHost(&'a str),
     Administrators,
+    /// The Groups of the platform, listed or one made.
+    Groups,
+    /// A Group of the platform, by name.
+    Group(&'a str),
+    /// Its members, changed.
+    GroupMembers(&'a str),
 }
 
 impl ApiPath<'_> {
@@ -137,6 +146,9 @@ impl ApiPath<'_> {
             Self::OutboundHosts => ApiPattern::OutboundHosts,
             Self::OutboundHost(_) => ApiPattern::OutboundHost,
             Self::Administrators => ApiPattern::Administrators,
+            Self::Groups => ApiPattern::Groups,
+            Self::Group(_) => ApiPattern::Group,
+            Self::GroupMembers(_) => ApiPattern::GroupMembers,
         }
     }
 
@@ -202,7 +214,9 @@ impl fmt::Display for ApiPath<'_> {
             | Self::Structure(a)
             | Self::Connection(a)
             | Self::Location(a)
-            | Self::OutboundHost(a) => (Some(a), None),
+            | Self::OutboundHost(a)
+            | Self::Group(a)
+            | Self::GroupMembers(a) => (Some(a), None),
             Self::Version(a, n) => {
                 number = n.to_string();
                 (Some(a), Some(number.as_str()))
@@ -221,7 +235,8 @@ impl fmt::Display for ApiPath<'_> {
             | Self::OperationLog
             | Self::Resources
             | Self::OutboundHosts
-            | Self::Administrators => (None, None),
+            | Self::Administrators
+            | Self::Groups => (None, None),
         };
         let mut parts = [first, second].into_iter().flatten();
         let mut rest = self.pattern().word();
@@ -271,8 +286,9 @@ pub(crate) mod shape {
         pub(crate) after: Option<A>,
     }
 
-    /// Who holds a Grant, as a query names them: exactly one of `?group`,
-    /// `?user`, `?email` and `?everyone=true`. `GET /v1/admin/grants` and
+    /// Who holds a Grant, as a query names them: exactly one of `?group`
+    /// (with `?source=platform` for a Group of the platform), `?user`,
+    /// `?email` and `?everyone=true`. `GET /v1/admin/grants` and
     /// `DELETE /v1/resources/<name>/grants`.
     #[derive(Debug, Deserialize, Serialize)]
     pub(crate) struct HolderQuery<T> {
@@ -284,6 +300,9 @@ pub(crate) mod shape {
         pub(crate) email: Option<T>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub(crate) everyone: Option<T>,
+        /// Beside `group`: `directory` (as when absent) or `platform`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) source: Option<T>,
     }
 
     /// Two queries written as one, for what the server reads as two types
@@ -351,6 +370,9 @@ mod tests {
             ApiPath::OutboundHosts,
             ApiPath::OutboundHost(name),
             ApiPath::Administrators,
+            ApiPath::Groups,
+            ApiPath::Group(name),
+            ApiPath::GroupMembers(name),
         ]
     }
 
@@ -465,7 +487,8 @@ mod tests {
                     | ApiPath::OperationLog
                     | ApiPath::Resources
                     | ApiPath::OutboundHosts
-                    | ApiPath::Administrators => String::new(),
+                    | ApiPath::Administrators
+                    | ApiPath::Groups => String::new(),
                     _ => format!("name={}", encoded(name)),
                 };
                 assert_eq!(captures, expected, "{sent}");
@@ -530,6 +553,7 @@ mod tests {
             user: None,
             email: None,
             everyone: None,
+            source: None,
         };
         assert_eq!(
             ApiPath::AdminGrants
@@ -545,6 +569,7 @@ mod tests {
                 user: None,
                 email: None,
                 everyone: None,
+                source: None,
             },
             second: LimitQuery { limit: Some(2u8) },
         };

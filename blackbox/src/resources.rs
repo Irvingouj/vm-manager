@@ -657,9 +657,12 @@ pub fn member_names(value: &Value) -> Vec<String> {
 }
 
 /// A list of Grants as `GET /v1/resources/<name>/grants` answers them
-/// (`{ group, access, granted_by, granted_at }`), as the earlier stage's
-/// `{ group, access }`: fails unless each entry has exactly those four
-/// members.
+/// (`{ group, source, access, granted_by, granted_at }`), as the earlier
+/// stage's `{ group, access }`: fails unless each entry has exactly those
+/// five members and its Group is one from the directory (CONTRACT.md,
+/// "Groups of the platform: A Group has a source": every answered entry
+/// that names a Group has `source`; every Group of the earlier stages is
+/// the directory's).
 pub fn without_who_and_when(grants: &Value) -> Value {
     let entries = grants
         .as_array()
@@ -670,9 +673,10 @@ pub fn without_who_and_when(grants: &Value) -> Value {
             .map(|entry| {
                 assert_eq!(
                     member_names(entry),
-                    ["access", "granted_at", "granted_by", "group"],
-                    "expected each Grant to say who set it and when, beside its Group and level, got {entry}"
+                    ["access", "granted_at", "granted_by", "group", "source"],
+                    "expected each Grant to say who set it and when, beside its Group, the Group's source and level, got {entry}"
                 );
+                assert_eq!(entry["source"], "directory", "a Group from the directory: {entry}");
                 json!({ "group": entry["group"], "access": entry["access"] })
             })
             .collect(),
@@ -680,12 +684,17 @@ pub fn without_who_and_when(grants: &Value) -> Value {
 }
 
 /// The answer of `POST .../grants` as the earlier stage gave it
-/// (`{ resource, group, access }`): fails unless it also has `changed` and
-/// `was`, and takes them away.
+/// (`{ resource, group, access }`): fails unless it also has `changed`,
+/// `was` and `"source": "directory"` (CONTRACT.md, "Groups of the
+/// platform"), and takes them away.
 pub fn without_changed_and_was(answer: &Value) -> Value {
     assert!(
         answer.get("changed").is_some() && answer.get("was").is_some(),
         "expected the answer of a Grant set to say `changed` and `was`, got {answer}"
+    );
+    assert_eq!(
+        answer["source"], "directory",
+        "expected the Group's source beside it, got {answer}"
     );
     json!({
         "resource": answer["resource"],

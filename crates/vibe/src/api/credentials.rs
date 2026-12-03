@@ -5,7 +5,7 @@ use bytes::Bytes;
 use hyper::StatusCode;
 use serde::Serialize;
 
-use super::error::{ApiError, Sealing};
+use super::error::{ApiError, Sealing, Unavailable};
 use super::extract::{
     Administrator, ApiJson, ApiJsonOrEmpty, Connecting, NoMembers, Sends, Signed,
 };
@@ -27,6 +27,8 @@ struct MeView<'a> {
     user: &'a crate::user::UserId,
     groups: &'a [String],
     groups_read: crate::user::GroupsRead,
+    /// The Groups of the platform the User is a member of now, by name.
+    platform_groups: Vec<String>,
     platform_administrator: bool,
 }
 
@@ -51,16 +53,28 @@ impl Sends for TakeBody {
 }
 
 /// `GET /v1/me`: who is signed in.
-pub(super) async fn me<H: ApiHost>(State(host): State<Arc<H>>, signed: Signed) -> Answer {
-    Answer::json(
+pub(super) async fn me<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+) -> Result<Answer, ApiError> {
+    // Never said on a guess: while memory does not know the Groups of the
+    // platform, the answer is their own `503`.
+    let platform_groups = host
+        .api()
+        .resources
+        .membership()
+        .groups_of(signed.user.id.as_str())
+        .ok_or(ApiError::Unavailable(Unavailable::GroupsUnknown))?;
+    Ok(Answer::json(
         StatusCode::OK,
         &MeView {
             user: &signed.user.id,
             groups: &signed.user.groups,
             groups_read: signed.user.groups_read,
+            platform_groups,
             platform_administrator: host.is_administrator(&signed.user),
         },
-    )
+    ))
 }
 
 /// `GET /v1/installation`, by anyone: how to sign in.
@@ -181,6 +195,7 @@ pub(super) async fn oidc_connect<H: ApiHost>(
         NotConnected::NoAdministrator => ApiError::NoAdministrator,
         NotConnected::AmbiguousEmail(email) => ApiError::AmbiguousEmail(email),
         NotConnected::TooMany(added) => ApiError::TooManyAdministrators(added),
+        NotConnected::UnknownGroup(named) => ApiError::UnknownGroup(named),
     })
 }
 

@@ -420,6 +420,9 @@ pub enum NotConnected {
     /// The list would hold more than 100: `409` `too-many`, with the
     /// entries it would have added.
     TooMany(Vec<Entry>),
+    /// A Group of the platform named that is not there: `422`
+    /// `unknown-group`.
+    UnknownGroup(crate::who::Named),
 }
 
 /// What storing a connection came to.
@@ -605,6 +608,9 @@ async fn store(
                 }
                 Applied::TooMany(added) => {
                     return Ok(Storing::NotConnected(NotConnected::TooMany(added)));
+                }
+                Applied::UnknownGroup(named) => {
+                    return Ok(Storing::NotConnected(NotConnected::UnknownGroup(named)));
                 }
                 // The body's reader refuses both before (an address that is
                 // none; the same entry twice is one).

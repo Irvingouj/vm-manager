@@ -13,9 +13,10 @@
 //! (`browser_harness.rs`).
 
 use blackbox::admin_pages::{
-    APPLICATIONS, FOUR_KINDS_RESOURCE, INSTALLATION, OLD_GROUP, OLD_RESOURCE, OPERATION_LOG,
-    RESOURCES, SECTIONS, SITE_RESOURCE, changed_target, disable_target, everyone_write_target,
-    four_kinds_of_grant, prepare_site, resource_target, revoke_page_target, start_aged,
+    APPLICATIONS, FOUR_KINDS_RESOURCE, GROUPS, INSTALLATION, OLD_GROUP, OLD_RESOURCE,
+    OPERATION_LOG, RESOURCES, SECTIONS, SITE_RESOURCE, changed_target, disable_target,
+    everyone_write_target, four_kinds_of_grant, group_target, platform_group_named, prepare_site,
+    remove_group_target, resource_target, revoke_page_target, start_aged,
 };
 use blackbox::dev::Dev;
 use blackbox::firefox::{self, Firefox, Options, no_wider_than};
@@ -380,6 +381,44 @@ fn the_pages_of_platform_administrators_are_no_wider_than_a_window_320_css_pixel
         "the page that asks for the Resource's name, with its field error",
     );
 
+    // CONTRACT.md, "Groups of the platform: The Dashboard": the list, a
+    // Group's page with members and what names it, and the page that asks
+    // before a Group is removed, a Group of 256 bytes with no place to
+    // break and a long user id among its members.
+    let longest_platform_group = "p".repeat(256);
+    platform_group_named(
+        &site,
+        &credential,
+        &longest_platform_group,
+        &[long_user.as_str()],
+        FOUR_KINDS_RESOURCE,
+    );
+    for (target, css, page) in [
+        (
+            GROUPS.to_owned(),
+            "[data-vm-group] a[data-vm-details]",
+            "the Groups of the platform",
+        ),
+        (
+            group_target(&longest_platform_group),
+            "[data-vm-named-by]",
+            "a Group of the platform's page with members and what names it",
+        ),
+        (
+            remove_group_target(&longest_platform_group),
+            "form[data-vm-form=\"remove-group\"]",
+            "the page that asks before a Group of the platform is removed",
+        ),
+    ] {
+        browser.navigate(&site.dashboard(&target));
+        assert!(
+            browser.find(css).is_some(),
+            "{page}: expected `{css}`\n{}",
+            browser.describe()
+        );
+        assert_narrow(&mut browser, page);
+    }
+
     browser.navigate(&site.dashboard(OPERATION_LOG));
     let summaries = browser.find_all("[data-vm-entry] details summary");
     assert!(
@@ -421,12 +460,13 @@ fn admin_at_320() -> (Site, Firefox) {
 }
 
 /// Each section's name as the contract gives it.
-const SECTION_NAMES: [(&str, &str); 5] = [
+const SECTION_NAMES: [(&str, &str); 6] = [
     ("applications", "Applications"),
     ("operation-log", "Operation log"),
     ("resources", "Resources"),
     ("outbound", "Outbound"),
     ("installation", "Installation"),
+    ("groups", "Groups"),
 ];
 
 #[test]
@@ -477,7 +517,11 @@ return { height: r.height, links };",
             "{at}: the sections' `nav` is {height} CSS pixels high, at most 64"
         );
         let links = measured["links"].as_array().cloned().unwrap_or_default();
-        assert_eq!(links.len(), 5, "{at}: five links: {links:?}");
+        assert_eq!(
+            links.len(),
+            SECTION_NAMES.len(),
+            "{at}: a link for each section: {links:?}"
+        );
         let tops: Vec<f64> = links
             .iter()
             .map(|l| l["top"].as_f64().unwrap_or(0.0))

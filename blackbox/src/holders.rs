@@ -30,10 +30,39 @@ pub fn two_applications_world() -> crate::scenario::Scenario {
     s
 }
 
+/// A Group from the directory as every answer and record names it
+/// (CONTRACT.md, "Groups of the platform: A Group has a source"): `{
+/// "group": <name>, "source": "directory" }`.
+pub fn directory_group(name: &str) -> Value {
+    json!({ "group": name, "source": "directory" })
+}
+
+/// A Group of the platform, in a request and as every answer and record
+/// names it: `{ "group": <name>, "source": "platform" }`.
+pub fn platform_group(name: &str) -> Value {
+    json!({ "group": name, "source": "platform" })
+}
+
+/// The key of a Group as an answer or a record names it: `group:<name>`
+/// for one from the directory, `platform-group:<name>` for one of the
+/// platform; `None` when `group` is not text or `source` is not one of the
+/// two (also when it is missing: every answer says it).
+pub fn group_key(entry: &Map<String, Value>) -> Option<String> {
+    let name = entry.get("group").and_then(Value::as_str)?;
+    match entry.get("source").and_then(Value::as_str) {
+        Some("directory") => Some(format!("group:{name}")),
+        Some("platform") => Some(format!("platform-group:{name}")),
+        _ => None,
+    }
+}
+
 /// One holder of a Grant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Holder {
+    /// A Group from the directory.
     Group(String),
+    /// A Group of the platform (CONTRACT.md, "Groups of the platform").
+    PlatformGroup(String),
     User(String),
     Email(String),
     Everyone,
@@ -44,6 +73,10 @@ impl Holder {
         Self::Group(name.to_owned())
     }
 
+    pub fn platform_group(name: &str) -> Self {
+        Self::PlatformGroup(name.to_owned())
+    }
+
     pub fn user(id: &str) -> Self {
         Self::User(id.to_owned())
     }
@@ -52,11 +85,13 @@ impl Holder {
         Self::Email(address.to_owned())
     }
 
-    /// The word of its kind: `group`, `user`, `email` or `everyone` (the
-    /// form's `kind`, the query's name, `data-vm-holder`).
+    /// The word of its kind: `group`, `platform-group`, `user`, `email` or
+    /// `everyone` (the form's `kind`, `data-vm-holder`, the tool's option
+    /// after `--`).
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Group(_) => "group",
+            Self::PlatformGroup(_) => "platform-group",
             Self::User(_) => "user",
             Self::Email(_) => "email",
             Self::Everyone => "everyone",
@@ -67,7 +102,7 @@ impl Holder {
     /// or nothing for everyone.
     pub fn who(&self) -> &str {
         match self {
-            Self::Group(v) | Self::User(v) | Self::Email(v) => v,
+            Self::Group(v) | Self::PlatformGroup(v) | Self::User(v) | Self::Email(v) => v,
             Self::Everyone => "",
         }
     }
@@ -81,13 +116,18 @@ impl Holder {
         }
     }
 
-    /// The holder as a request's members: `{ "group": .. }`, `{ "user":
-    /// .. }`, `{ "email": .. }` or `{ "everyone": true }`.
+    /// The holder as a request's members: `{ "group": .. }`, `{ "group":
+    /// .., "source": "platform" }`, `{ "user": .. }`, `{ "email": .. }` or
+    /// `{ "everyone": true }`.
     pub fn members(&self) -> Map<String, Value> {
         let mut members = Map::new();
         match self {
             Self::Everyone => {
                 members.insert("everyone".to_owned(), json!(true));
+            }
+            Self::PlatformGroup(name) => {
+                members.insert("group".to_owned(), json!(name));
+                members.insert("source".to_owned(), json!("platform"));
             }
             other => {
                 members.insert(other.kind().to_owned(), json!(other.who()));
@@ -104,17 +144,21 @@ impl Holder {
         Value::Object(members)
     }
 
-    /// The query that names it: `group=<..>`, `user=<..>`, `email=<..>`
-    /// (percent-encoded) or `everyone=true`.
+    /// The query that names it: `group=<..>`, `group=<..>&source=platform`,
+    /// `user=<..>`, `email=<..>` (percent-encoded) or `everyone=true`.
     pub fn query(&self) -> String {
         match self {
             Self::Everyone => "everyone=true".to_owned(),
+            Self::PlatformGroup(name) => {
+                format!("group={}&source=platform", encode_segment(name))
+            }
             other => format!("{}={}", other.kind(), encode_segment(other.who())),
         }
     }
 
     /// The key [`holder_key`] reads for it, an address as given (a pending
-    /// one): `group:<..>`, `user:<..>`, `email:<..>` or `everyone`.
+    /// one): `group:<..>`, `platform-group:<..>`, `user:<..>`, `email:<..>`
+    /// or `everyone`.
     pub fn key(&self) -> String {
         match self {
             Self::Everyone => "everyone".to_owned(),
@@ -124,7 +168,7 @@ impl Holder {
 }
 
 /// The holder a Grant, an answer, a record or a `through` names, as one
-/// string (`group:<..>`, `user:<..>`, `email:<..>` for a pending address,
+/// string (`group:<..>`, `platform-group:<..>` (see [`group_key`]), `user:<..>`, `email:<..>` for a pending address,
 /// `everyone`); `None` unless exactly one of the four is there (the other
 /// three left out, not null) and a pending one says `"pending": true`.
 pub fn holder_key(value: &Value) -> Option<String> {
@@ -135,7 +179,7 @@ pub fn holder_key(value: &Value) -> Option<String> {
         .filter(|name| object.contains_key(*name))
         .collect();
     match present.as_slice() {
-        ["group"] => text("group").map(|g| format!("group:{g}")),
+        ["group"] => group_key(object),
         ["everyone"] if object.get("everyone") == Some(&json!(true)) => Some("everyone".to_owned()),
         ["email"] if object.get("pending") == Some(&json!(true)) => {
             text("email").map(|e| format!("email:{e}"))
@@ -249,8 +293,21 @@ mod tests {
     #[test]
     fn holders_are_read_into_their_keys() {
         assert_eq!(
-            holder_key(&json!({ "group": "sre" })).as_deref(),
+            holder_key(&directory_group("sre")).as_deref(),
             Some("group:sre")
+        );
+        assert_eq!(
+            holder_key(&platform_group("sre")).as_deref(),
+            Some("platform-group:sre")
+        );
+        assert_eq!(holder_key(&json!({ "group": "sre" })), None, "no source");
+        assert_eq!(
+            holder_key(&json!({ "group": "sre", "source": "other" })),
+            None
+        );
+        assert_eq!(
+            Holder::platform_group("a b").query(),
+            "group=a%20b&source=platform"
         );
         assert_eq!(
             holder_key(&json!({ "user": "bob", "name": null, "email": null })).as_deref(),

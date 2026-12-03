@@ -260,8 +260,27 @@ pub struct UserRecord {
     groups_read: GroupsRead,
     id: String,
     name: Option<String>,
+    /// The Groups of the platform the User is a member of now, by name:
+    /// from memory, not from the row.
+    platform_groups: Vec<String>,
     session_renewed: Timestamp,
     session_started: Timestamp,
+}
+
+impl UserRecord {
+    /// The User's id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// With the Groups of the platform the User is a member of now.
+    #[must_use]
+    pub fn with_platform_groups(self, platform_groups: Vec<String>) -> Self {
+        Self {
+            platform_groups,
+            ..self
+        }
+    }
 }
 
 impl FromRow for UserRecord {
@@ -274,6 +293,7 @@ impl FromRow for UserRecord {
             email: column(row, "email")?,
             groups: column(row, "groups")?,
             groups_read: column(row, "groups_read")?,
+            platform_groups: Vec::new(),
             first_sign_in: column(row, "first_sign_in")?,
             session_started: column(row, "session_started")?,
             session_renewed: column(row, "session_renewed")?,
@@ -980,6 +1000,9 @@ impl PendingLists {
             Ok(()) => {
                 // Committed: the bindings are said now, and only now.
                 binding.bound.report(&binding.person);
+                if let Some(groups) = &binding.bound.groups {
+                    self.administrators.groups_bound(groups);
+                }
                 if let Some(administrators) = binding.bound.administrators {
                     self.administrators.bound(administrators);
                 }
@@ -991,6 +1014,9 @@ impl PendingLists {
             // binding that did land is then not recorded in the log (the
             // lists, read back, show it).
             Err(_) => {
+                if binding.bound.groups.is_some() {
+                    self.administrators.groups_lost();
+                }
                 self.resources.binding_lost(&binding.bound.grants);
                 self.registry.binding_lost(&binding.lists);
             }

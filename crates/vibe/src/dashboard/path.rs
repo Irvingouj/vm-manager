@@ -25,6 +25,12 @@ words! {
         EveryoneWrite => "/admin/resources/{name}/everyone-write",
         AdminAdministrators => "/admin/administrators",
         RemoveAdministrator => "/admin/administrators/remove",
+        /// The Groups of the platform.
+        AdminGroups => "/admin/groups",
+        AdminGroup => "/admin/groups/{name}",
+        GroupMembers => "/admin/groups/{name}/members",
+        RemoveMember => "/admin/groups/{name}/members/remove",
+        RemoveGroup => "/admin/groups/{name}/remove",
     }
 }
 
@@ -56,6 +62,14 @@ pub(crate) enum DashboardPath<'a> {
     Revoke(&'a str),
     /// The page that asks before everyone is given `write`.
     EveryoneWrite(&'a str),
+    /// A Group of the platform's page.
+    Group(&'a str),
+    /// The form that changes its members.
+    GroupMembers(&'a str),
+    /// The page that asks before a member is taken out.
+    RemoveMember(&'a str),
+    /// The page that asks before the Group is removed.
+    RemoveGroup(&'a str),
 }
 
 impl DashboardPath<'_> {
@@ -70,6 +84,10 @@ impl DashboardPath<'_> {
             Self::Access(_) => DashboardPattern::Grants,
             Self::Revoke(_) => DashboardPattern::Revoke,
             Self::EveryoneWrite(_) => DashboardPattern::EveryoneWrite,
+            Self::Group(_) => DashboardPattern::AdminGroup,
+            Self::GroupMembers(_) => DashboardPattern::GroupMembers,
+            Self::RemoveMember(_) => DashboardPattern::RemoveMember,
+            Self::RemoveGroup(_) => DashboardPattern::RemoveGroup,
         }
     }
 
@@ -82,7 +100,11 @@ impl DashboardPath<'_> {
             | Self::Enable(name)
             | Self::Access(name)
             | Self::Revoke(name)
-            | Self::EveryoneWrite(name) => name,
+            | Self::EveryoneWrite(name)
+            | Self::Group(name)
+            | Self::GroupMembers(name)
+            | Self::RemoveMember(name)
+            | Self::RemoveGroup(name) => name,
         }
     }
 }
@@ -124,6 +146,10 @@ mod tests {
             DashboardPath::Access(name),
             DashboardPath::Revoke(name),
             DashboardPath::EveryoneWrite(name),
+            DashboardPath::Group(name),
+            DashboardPath::GroupMembers(name),
+            DashboardPath::RemoveMember(name),
+            DashboardPath::RemoveGroup(name),
         ]
     }
 

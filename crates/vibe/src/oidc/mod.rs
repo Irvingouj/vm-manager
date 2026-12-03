@@ -744,13 +744,25 @@ impl Oidc {
             }
         };
         match self.sessions.record(session).await {
-            Ok(Some(record)) => match serde_json::to_string(&record) {
-                Ok(text) => pages::json(text),
-                Err(_) => pages::plain(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Unavailable: try again shortly.\n",
-                ),
-            },
+            Ok(Some(record)) => {
+                // The Groups of the platform from memory: never said on a
+                // guess while memory does not know them.
+                let Some(platform_groups) =
+                    self.administrators.groups().now().groups_of(record.id())
+                else {
+                    return pages::plain(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Unavailable: try again shortly.\n",
+                    );
+                };
+                match serde_json::to_string(&record.with_platform_groups(platform_groups)) {
+                    Ok(text) => pages::json(text),
+                    Err(_) => pages::plain(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Unavailable: try again shortly.\n",
+                    ),
+                }
+            }
             Ok(None) => pages::plain(StatusCode::UNAUTHORIZED, "Not signed in.\n"),
             Err(error) => {
                 log_database(&error);

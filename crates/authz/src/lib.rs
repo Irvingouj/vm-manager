@@ -50,12 +50,13 @@ impl AccessLevel {
     }
 }
 
-/// Who holds a Grant: a person, by their user id; a Group; or everyone
-/// signed in.
+/// Who holds a Grant: a person, by their user id; a Group from the
+/// directory; a Group of the platform; or everyone signed in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Holder<'a> {
     User(&'a str),
     Group(&'a str),
+    PlatformGroup(&'a str),
     Everyone,
 }
 
@@ -110,8 +111,10 @@ pub struct Question<'a> {
     /// Is the target the Application's own database? When true, `declared`,
     /// `registered`, `grants` and `groups` do not matter.
     pub own_database: bool,
-    /// The Groups of the User whose request it is.
+    /// The Groups from the directory of the User whose request it is.
     pub groups: &'a [&'a str],
+    /// The Groups of the platform the User is a member of now.
+    pub platform_groups: &'a [&'a str],
     /// What the serving Version declares for the Resource asked for, if anything.
     pub declared: Option<AccessLevel>,
     /// Is a Resource of that name registered?
@@ -188,7 +191,14 @@ pub fn decide<'a>(question: &Question<'a>) -> Decision<'a> {
             needed: question.needed,
         });
     }
-    let found = held(question.user, question.groups, question.grants);
+    let found = held(
+        Whom {
+            user: question.user,
+            groups: question.groups,
+            platform_groups: question.platform_groups,
+        },
+        question.grants,
+    );
     match found {
         Some(Held { level, through }) if level >= question.needed => Decision::Allow {
             through: Some(through),
@@ -208,36 +218,62 @@ pub struct Held<'a> {
     pub through: Holder<'a>,
 }
 
-/// Whether a Grant held by `holder` reaches the User `user` in `groups`.
-fn reaches(holder: Holder<'_>, user: &str, groups: &[&str]) -> bool {
+/// The User a level is asked for: their id, their Groups from the
+/// directory and their Groups of the platform.
+#[derive(Clone, Copy, Debug)]
+pub struct Whom<'a> {
+    pub user: &'a str,
+    pub groups: &'a [&'a str],
+    pub platform_groups: &'a [&'a str],
+}
+
+/// Whether a Grant held by `holder` reaches the User `whom`: a Group from
+/// the directory through `groups` only, a Group of the platform through
+/// `platform_groups` only.
+fn reaches(holder: Holder<'_>, whom: Whom<'_>) -> bool {
     match holder {
-        Holder::User(id) => !user.is_empty() && id == user,
-        Holder::Group(group) => groups.contains(&group),
+        Holder::User(id) => !whom.user.is_empty() && id == whom.user,
+        Holder::Group(group) => whom.groups.contains(&group),
+        Holder::PlatformGroup(group) => whom.platform_groups.contains(&group),
         Holder::Everyone => true,
     }
 }
 
+/// A Group's place among Groups: its name's bytes, then the directory's
+/// before the platform's of one name.
+fn group_place(holder: Holder<'_>) -> Option<(&[u8], u8)> {
+    match holder {
+        Holder::Group(name) => Some((name.as_bytes(), 0)),
+        Holder::PlatformGroup(name) => Some((name.as_bytes(), 1)),
+        Holder::User(_) | Holder::Everyone => None,
+    }
+}
+
 /// Of two holders giving one level, whether `a` is named before `b`: the
-/// person's own, then the Group first in byte order, then everyone.
+/// person's own, then Groups by name in byte order with the directory's
+/// first of two of one name, then everyone.
 fn named_before(a: Holder<'_>, b: Holder<'_>) -> bool {
     match (a, b) {
         (Holder::User(_), Holder::User(_)) => false,
         (Holder::User(_), _) => true,
-        (Holder::Group(a), Holder::Group(b)) => a.as_bytes() < b.as_bytes(),
-        (Holder::Group(_), Holder::Everyone) => true,
-        (Holder::Group(_) | Holder::Everyone, _) => false,
+        (_, Holder::User(_)) | (Holder::Everyone, _) => false,
+        (_, Holder::Everyone) => true,
+        _ => match (group_place(a), group_place(b)) {
+            (Some(a), Some(b)) => a < b,
+            _ => false,
+        },
     }
 }
 
-/// The highest level of the Grants that reach the User `user` in `groups`
-/// (their own, their Groups', everyone's), and the Grant that decides, by
+/// The highest level of the Grants that reach the User `whom` (their own,
+/// their Groups' of both kinds, everyone's), and the Grant that decides, by
 /// the order [`named_before`] says, if any: the level a User holds on a
 /// Resource, by the same ordering the decision uses (the platform's API
 /// shows it as `your_access`). Allocates nothing.
-pub fn held<'a>(user: &str, groups: &[&str], grants: &[Grant<'a>]) -> Option<Held<'a>> {
+pub fn held<'a>(whom: Whom<'_>, grants: &[Grant<'a>]) -> Option<Held<'a>> {
     let mut best: Option<Held<'a>> = None;
     for grant in grants {
-        if !reaches(grant.holder, user, groups) {
+        if !reaches(grant.holder, whom) {
             continue;
         }
         let better = match best {

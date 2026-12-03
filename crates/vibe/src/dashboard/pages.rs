@@ -159,6 +159,14 @@ impl<'a> Person<'a> {
                 kind: "group",
                 id: Some(group.as_str()),
             },
+            Named::PlatformGroup(group) => PersonKind {
+                kind: crate::who::EntryKind::PlatformGroup.word(),
+                id: Some(group.as_str()),
+            },
+            Named::OddPlatformGroup(group) => PersonKind {
+                kind: crate::who::EntryKind::PlatformGroup.word(),
+                id: Some(group.as_str()),
+            },
             // An address nobody has signed in with, kept pending.
             Named::Pending(_) | Named::OddPending(_) => PersonKind {
                 kind: crate::who::EntryKind::Email.word(),
@@ -219,6 +227,21 @@ impl<'a> Person<'a> {
                     span.unseen { (Icon::Warn.svg()) "has no effect: not a Group's name" }
                 }
             },
+            Named::PlatformGroup(group) => html! {
+                (theme::icon(Icon::Group, "A Group of the platform:"))
+                span.lines {
+                    span.name { (group) }
+                    (platform_mark())
+                }
+            },
+            Named::OddPlatformGroup(group) => html! {
+                (theme::icon(Icon::Group, "A Group of the platform:"))
+                span.lines {
+                    span.name { (group) }
+                    (platform_mark())
+                    span.unseen { (Icon::Warn.svg()) "has no effect: not a Group's name" }
+                }
+            },
             Named::Everyone => html! {
                 (Icon::Everyone.svg())
                 span.lines { span.name { "Everyone who can sign in here" } }
@@ -242,8 +265,18 @@ impl<'a> Person<'a> {
             Named::Everyone => "everyone".to_owned(),
             Named::OddUser(id) => id.clone(),
             Named::OddGroup(group) => format!("the Group {group}"),
+            Named::PlatformGroup(group) => format!("the Group of the platform {group}"),
+            Named::OddPlatformGroup(group) => format!("the Group of the platform {group}"),
             Named::Pending(_) | Named::OddPending(_) => self.named.stored_name().to_owned(),
         }
+    }
+}
+
+/// The mark of a Group of the platform beside its name, in words a screen
+/// reader says too: the platform keeps it, not the company's directory.
+pub(super) fn platform_mark() -> Markup {
+    html! {
+        span.pill data-vm-platform-group { "kept on the platform" }
     }
 }
 
@@ -304,6 +337,8 @@ pub(crate) enum Refusal {
     NotAContributor,
     Malformed(String),
     AmbiguousEmail(String),
+    /// No Group of the platform has this name.
+    UnknownGroup(String),
     TooMany,
     LastContributor,
     Unavailable,
@@ -946,7 +981,8 @@ pub(crate) fn application(
                             select id="kind" name="kind" {
                                 option value="email" { "a person, by email address" }
                                 option value="user" { "a person, by user id" }
-                                option value="group" { "a Group" }
+                                option value="group" { "a Group from the directory" }
+                                option value="platform-group" { "a Group of the platform" }
                                 option value="everyone" { "everyone who can sign in" }
                             }
                             (theme::chevron())
@@ -1056,6 +1092,18 @@ pub(crate) fn refused(viewer: &Viewer<'_>, application: &str, refusal: &Refusal)
                 ". Share with the user id of the one you mean instead."
             },
         ),
+        Refusal::UnknownGroup(group) => (
+            StatusCode::BAD_REQUEST,
+            "unknown-group",
+            html! {
+                "No Group of the platform is named " code { (group) }
+                ": Platform administrators make them"
+                @if viewer.admin {
+                    " on " a href=(DashboardPattern::AdminGroups.word()) { "the Groups page" }
+                }
+                ". A Group from the company's directory is chosen as \"A Group from the directory\"."
+            },
+        ),
         Refusal::TooMany => (
             StatusCode::CONFLICT,
             "too-many",
@@ -1082,7 +1130,11 @@ pub(crate) fn refused(viewer: &Viewer<'_>, application: &str, refusal: &Refusal)
     };
     let main = html! {
         (theme::state_title(Mark::Error, Icon::Cross, "Not changed"))
-        p.said data-vm-error=(reason) role="alert" { (words) }
+        // An unknown Group of the platform is what was typed in the form's
+        // field of whom, so the words are that field's error too.
+        p.said data-vm-error=(reason)
+            data-vm-field-error=[matches!(refusal, Refusal::UnknownGroup(_)).then_some("who")]
+            role="alert" { (words) }
         div.actions {
             a.btn.primary data-vm-back href=(DashboardPath::Application(application)) {
                 (Icon::Back.svg())

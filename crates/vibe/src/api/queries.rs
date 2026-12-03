@@ -170,11 +170,19 @@ impl HolderQuery {
             Some("true") => Some(true),
             Some(_) => return Err(HolderProblem("everyone is not true")),
         };
+        let source = match self.source.as_deref() {
+            None => None,
+            Some(word) => Some(
+                crate::who::Source::of(word)
+                    .ok_or(HolderProblem("source is not directory or platform"))?,
+            ),
+        };
         EntryIn {
             user: self.user,
             group: self.group,
             email: self.email,
             everyone,
+            source,
         }
         .read(Takes::PeopleAndEveryone)
         .map_err(|problem| {

@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::VmOptions;
+use blackbox::holders::directory_group;
 use blackbox::lost_answer::{CREW, host_call_of, who};
 use blackbox::people::{both, carl, flyer, runner, trent, wanda};
 use blackbox::records::{event, user_of};
@@ -99,7 +100,7 @@ fn a_user_with_another_groups_lower_grant_keeps_it() {
     assert_refusal(
         &refused,
         "no-grant",
-        &json!({ "resource": RESOURCE, "user": "both", "needed": "write", "held": "read", "through": { "group": LOW }, "contact": CONTACT }),
+        &json!({ "resource": RESOURCE, "user": "both", "needed": "write", "held": "read", "through": directory_group(LOW), "contact": CONTACT }),
         "a write by a User whose other Group holds `read`",
     );
     let (_, allowed) = s.one(&both, "viewer", &op("query", &who()));

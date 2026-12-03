@@ -30,6 +30,7 @@ cmd() {
   sec "Sharing and Contributors"
   for c in applications show share unshare contributors; do cmd "$c"; done
   cmd contributors add; cmd contributors remove
+  cmd groups
   sec "For Platform administrators" '`vibe serve` is the program the image runs; `vibe setup` is run inside the installation'"'"'s container: `docker compose exec vibe vibe setup`.'
   cmd serve; cmd setup; cmd setup administrator; cmd admin; cmd admin connect-oidc
   cmd admin administrators; cmd admin administrators add; cmd admin administrators remove
@@ -38,6 +39,9 @@ cmd() {
   cmd admin resources; cmd admin resource
   for c in register logins edit location remove; do cmd admin resource "$c"; done
   for c in grant revoke grants; do cmd admin "$c"; done
+  cmd admin group
+  for c in create show describe members remove; do cmd admin group "$c"; done
+  cmd admin group members add; cmd admin group members remove
   sec "Every command and the exit codes"
   printf '```text\n'
   "$B" --help

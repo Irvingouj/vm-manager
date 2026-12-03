@@ -79,8 +79,10 @@ use crate::own_db::OwnDatabases;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
 
 /// SQL: whether the entry `e` (of `application_entries`) names the person
-/// whose id is `$user` and whose Groups are `$groups` (a `text[]`): them,
-/// one of their Groups, or everyone. Compared exactly, byte for byte.
+/// whose id is `$user` and whose Groups from the directory are `$groups` (a
+/// `text[]`): them, one of their Groups, a Group of the platform they are a
+/// member of (as the platform database has it, in the same statement), or
+/// everyone. Compared exactly, byte for byte.
 macro_rules! names_person {
     ($user:literal, $groups:literal) => {
         concat!(
@@ -88,6 +90,10 @@ macro_rules! names_person {
             $user,
             ") OR (e.kind = 'group' AND e.name = ANY (",
             $groups,
+            ")) OR (e.kind = 'platform-group' AND EXISTS (SELECT 1 FROM platform_groups pg
+                JOIN platform_group_members pm ON pm.group_id = pg.id
+               WHERE pg.name = e.name AND pm.kind = 'user' AND pm.name = ",
+            $user,
             ")))"
         )
     };
@@ -163,9 +169,17 @@ pub struct Registry {
     /// [`Registry::held`] is held (read or written), after it, and never
     /// across an await.
     stops: Mutex<HashMap<Arc<ApplicationName>, Arc<Stop>>>,
+    /// Who is in each Group of the platform (crate::administrators follows
+    /// it): what an opening is decided with, taken at each request.
+    groups: Arc<crate::platform_groups::GroupsMemory>,
 }
 
 impl Registry {
+    /// The Groups of the platform as memory knows them now.
+    pub fn membership(&self) -> crate::platform_groups::Membership {
+        self.groups.now()
+    }
+
     /// Reads every Application, its serving Version and its lists from the
     /// platform database.
     ///
@@ -180,6 +194,7 @@ impl Registry {
         database: Arc<PlatformDatabase>,
         own: Arc<OwnDatabases>,
         reading_back: Arc<Semaphore>,
+        groups: Arc<crate::platform_groups::GroupsMemory>,
     ) -> Result<Self, DbError> {
         let (applications, entries) = database
             .pool()
@@ -262,6 +277,7 @@ impl Registry {
             forgotten,
             reading_back,
             stops: Mutex::new(HashMap::new()),
+            groups,
         })
     }
 

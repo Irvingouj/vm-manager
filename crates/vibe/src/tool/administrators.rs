@@ -50,7 +50,7 @@ pub enum AdministratorsCommand {
 #[derive(clap::Args)]
 #[command(group(
     clap::ArgGroup::new("entries")
-        .args(["user", "email", "group"])
+        .args(["user", "email", "group", "platform_group"])
         .required(true)
         .multiple(true)
 ))]
@@ -66,6 +66,10 @@ pub struct WhoArgs {
     /// administrators.
     #[arg(long, value_name = "GROUP", value_parser = group)]
     pub group: Vec<Group>,
+    /// A Group of the platform (vibe groups lists them): its members are
+    /// Platform administrators.
+    #[arg(long = "platform-group", value_name = "NAME", value_parser = group)]
+    pub platform_group: Vec<Group>,
     #[command(flatten)]
     pub output: Output,
 }
@@ -94,11 +98,15 @@ impl WhoArgs {
             .group
             .iter()
             .map(|group| EntryBody::Group(group.as_str().to_owned()));
+        let platform = self
+            .platform_group
+            .iter()
+            .map(|group| EntryBody::platform_group(group.as_str()));
         let emails = self
             .email
             .iter()
             .map(|address| EntryBody::Email(address.as_str().to_owned()));
-        users.chain(groups).chain(emails).collect()
+        users.chain(groups).chain(platform).chain(emails).collect()
     }
 
     /// The entries as `vibe setup administrator` adds them, in the same
@@ -112,11 +120,15 @@ impl WhoArgs {
             .group
             .iter()
             .map(|group| Asked::Entry(Named::Group(group.clone())));
+        let platform = self
+            .platform_group
+            .iter()
+            .map(|group| Asked::Entry(Named::PlatformGroup(group.clone())));
         let emails = self
             .email
             .iter()
             .map(|address| Asked::Email(address.as_str().to_owned()));
-        users.chain(groups).chain(emails).collect()
+        users.chain(groups).chain(platform).chain(emails).collect()
     }
 
     /// Whether `--json` was given.
@@ -148,10 +160,11 @@ pub(super) fn address(text: &str) -> Result<Address, Rejected> {
 
 /// The refusals that are the person's to act on (exit code `3`); every
 /// other refusal of the list is a failure (`1`).
-const REFUSED: [RefusalReason; 3] = [
+const REFUSED: [RefusalReason; 4] = [
     RefusalReason::NotAnAdministrator,
     RefusalReason::AmbiguousEmail,
     RefusalReason::LastAdministrator,
+    RefusalReason::UnknownGroup,
 ];
 
 fn refused(kept: &Kept, reply: &Reply) -> Ending {
@@ -275,7 +288,7 @@ async fn change(side: Side, who: &WhoArgs) -> Result<Done, Ending> {
 
 /// Whom an entry names, in words: a person by their name, address and id;
 /// a Group as a Group; a pending address with "has not signed in yet".
-fn entry_words(entry: &EntryView<'_>) -> String {
+pub(super) fn entry_words(entry: &EntryView<'_>) -> String {
     let entry = &entry.holder;
     let text = |text: Option<&std::borrow::Cow<'_, str>>| text.map(|text| Theirs::from(&**text));
     if let Some(id) = entry.named.user.as_ref().map(|id| Theirs::from(&**id)) {
@@ -289,7 +302,7 @@ fn entry_words(entry: &EntryView<'_>) -> String {
         };
     }
     if let Some(group) = entry.named.group.as_ref() {
-        return format!("the Group {}", Theirs::from(&**group));
+        return format!("group {}", super::group_words(group, entry.named.source));
     }
     if entry.named.pending == Some(true)
         && let Some(address) = text(entry.email.as_ref().and_then(Option::as_ref))

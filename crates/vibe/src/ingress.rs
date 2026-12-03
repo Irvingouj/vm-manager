@@ -72,6 +72,7 @@ use crate::log;
 use crate::oidc::sessions::Current;
 use crate::oidc::{Oidc, asks_for_a_page, pages, signs_in_to};
 use crate::origin::{AUTH_NAME, Address, Host, Public, Scheme, from_another_origin};
+use crate::platform_groups::Reach;
 use crate::registry::{ApplicationName, ForRequest, Found, Registry};
 use crate::resources::{Resources, read_back_deadline};
 use crate::runner::{AnswerBody, InFlight, Incoming, IncomingBody, Outcome, RequestRunner};
@@ -432,9 +433,24 @@ impl Ingress {
         };
         // One not shared with the User is the `403`, before the Application
         // is handed anything, and before its serving Version is looked for.
-        if self.decides_opening
+        // While it hangs on the members of a Group of the platform memory
+        // does not know (a write whose answer was lost), `503` as for an
+        // Application memory does not know: nobody is served on a guess.
+        let opens = if self.decides_opening {
+            kept.opens(&user, &self.registry.membership())
+        } else {
+            Reach::In
+        };
+        if let (Reach::Unknown, Some(name)) = (opens, &application) {
+            let known = Known {
+                user: Some(user.id.as_str()),
+                application: Some(name),
+                ..known
+            };
+            return finish(&known, application_unknown());
+        }
+        if opens == Reach::Out
             && let Some(name) = &application
-            && !kept.opens(&user)
         {
             let known = Known {
                 user: Some(user.id.as_str()),

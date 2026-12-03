@@ -131,7 +131,7 @@ const ANGLE_LITERALS: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/vibe/src/api/forms.rs",
-        10,
+        13,
         "the shapes of forms in words, with `<name>`, `<text>`, `<host>`",
     ),
     (
@@ -250,6 +250,11 @@ const ANGLE_LITERALS: &[(&str, usize, &str)] = &[
         "`<domain>`, `<id>` in the words the tool prints",
     ),
     (
+        "crates/vibe/src/tool/groups.rs",
+        2,
+        "`<name>`, `<id>` in the commands the tool prints",
+    ),
+    (
         "crates/vibe/src/tool/outbound.rs",
         1,
         "`<host>` in the words the tool prints",
@@ -309,8 +314,9 @@ const HAND_REPLACES: &[(&str, usize, &str)] = &[];
 
 /// The files that name `maud`: the one home of the markup the pages share and
 /// the pages' own modules.
-const MAUD_HOMES: [&str; 6] = [
+const MAUD_HOMES: [&str; 7] = [
     "crates/vibe/src/dashboard/admin_pages.rs",
+    "crates/vibe/src/dashboard/groups.rs",
     "crates/vibe/src/dashboard/pages.rs",
     "crates/vibe/src/oidc/pages.rs",
     "crates/vibe/src/theme.rs",

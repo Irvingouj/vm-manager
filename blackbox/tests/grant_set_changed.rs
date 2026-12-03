@@ -56,7 +56,7 @@ fn a_new_grant_says_changed_true_and_was_null() {
     answer.expect_status(200);
     assert_eq!(
         answer.json(),
-        json!({ "resource": RESOURCE, "group": "sre", "access": "write", "changed": true, "was": null }),
+        json!({ "resource": RESOURCE, "group": "sre", "source": "directory", "access": "write", "changed": true, "was": null }),
         "a Group that held none"
     );
 }
@@ -76,7 +76,7 @@ fn another_level_says_what_the_group_held_before() {
         answer.expect_status(200);
         assert_eq!(
             answer.json(),
-            json!({ "resource": RESOURCE, "group": "sre", "access": access, "changed": true, "was": was }),
+            json!({ "resource": RESOURCE, "group": "sre", "source": "directory", "access": access, "changed": true, "was": was }),
             "{was} to {access}"
         );
     }
@@ -100,7 +100,7 @@ fn the_same_level_again_is_changed_false_and_writes_nothing() {
         answer.expect_status(200);
         assert_eq!(
             answer.json(),
-            json!({ "resource": RESOURCE, "group": "sre", "access": "write", "changed": false, "was": "write" }),
+            json!({ "resource": RESOURCE, "group": "sre", "source": "directory", "access": "write", "changed": false, "was": "write" }),
             "the same level again, asked by {who} Platform administrator"
         );
         assert_eq!(
@@ -140,7 +140,7 @@ fn every_listing_says_who_set_a_grant_and_when() {
     for g in grants {
         assert_eq!(
             member_names(g),
-            ["access", "granted_at", "granted_by", "group"],
+            ["access", "granted_at", "granted_by", "group", "source"],
             "{g}"
         );
         assert_utc_time(&g["granted_at"], &format!("granted_at of {}", g["group"]));
@@ -188,9 +188,8 @@ fn a_grant_from_before_this_stage_has_neither_who_nor_when_until_it_is_changed()
         vm: blackbox::storage::terminate(vm).start(),
         db,
     };
-    let old = json!({ "group": "old", "access": "read", "granted_by": null, "granted_at": null });
-    let older =
-        json!({ "group": "older", "access": "write", "granted_by": null, "granted_at": null });
+    let old = json!({ "group": "old", "source": "directory", "access": "read", "granted_by": null, "granted_at": null });
+    let older = json!({ "group": "older", "source": "directory", "access": "write", "granted_by": null, "granted_at": null });
     assert_eq!(listed(&s)["grants"], json!([old, older]), "GET .../grants");
     assert_eq!(
         admin_resource(&s.admin(), RESOURCE).json()["grants"],
@@ -213,7 +212,7 @@ fn a_grant_from_before_this_stage_has_neither_who_nor_when_until_it_is_changed()
             .grant(RESOURCE, "old", "read");
     assert_eq!(
         again.json(),
-        json!({ "resource": RESOURCE, "group": "old", "access": "read", "changed": false, "was": "read" })
+        json!({ "resource": RESOURCE, "group": "old", "source": "directory", "access": "read", "changed": false, "was": "read" })
     );
     assert_eq!(
         entry(&s, "old"),
@@ -303,7 +302,7 @@ fn the_log_has_grant_set_with_was_and_by_when_something_changed_and_only_then() 
         assert_eq!(
             keys(record),
             [
-                "access", "by", "event", "group", "request", "resource", "time_ms", "was"
+                "access", "by", "event", "group", "request", "resource", "source", "time_ms", "was"
             ],
             "{record}"
         );
@@ -370,7 +369,7 @@ fn a_resource_holds_at_most_1000_grants_and_a_group_that_holds_one_is_changed_an
     changed.expect_status(200);
     assert_eq!(
         changed.json(),
-        json!({ "resource": RESOURCE, "group": "group0007", "access": "write", "changed": true, "was": "read" })
+        json!({ "resource": RESOURCE, "group": "group0007", "source": "directory", "access": "write", "changed": true, "was": "read" })
     );
     admin
         .grant(RESOURCE, "group0007", "write")

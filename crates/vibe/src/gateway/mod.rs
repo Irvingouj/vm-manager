@@ -974,6 +974,7 @@ impl PlatformGateway {
                     user,
                     own_database: true,
                     groups: &groups,
+                    platform_groups: &[],
                     declared: None,
                     registered: false,
                     grants: &[],
@@ -1004,13 +1005,14 @@ impl PlatformGateway {
                 // Grants that lent the holder's name (one copy of an id or a
                 // Group, for an operation that came to the check of a
                 // Grant).
-                let decide = |grants: &[authz::Grant<'_>]| {
+                let decide = |grants: &[authz::Grant<'_>], platform_groups: &[&str]| {
                     let decision = authz::decide(&Question {
                         request_in_flight: activity.is_in_flight(),
                         actor,
                         user,
                         own_database: false,
                         groups: &groups,
+                        platform_groups,
                         declared,
                         registered: resource.is_some(),
                         grants,
@@ -1045,10 +1047,18 @@ impl PlatformGateway {
                 // the refusals checked before the Grant are given as ever,
                 // and `grants-unknown` in place of the Grant's.
                 let decided = match &resource {
-                    Some(resource) => match resource.with_grants(user, &groups, decide) {
+                    // The Groups of the platform as memory knows them at this
+                    // operation: a change of members made while the request
+                    // is in flight holds from its next operation.
+                    Some(resource) => match resource.with_grants(
+                        user,
+                        &groups,
+                        &self.resources.membership(),
+                        decide,
+                    ) {
                         Some(decided) => decided,
                         None => {
-                            let decided = decide(&[]);
+                            let decided = decide(&[], &[]);
                             match decided.came {
                                 // Allowed or `no-grant` with no Grant known.
                                 Came::ToTheGrant => Decided {
@@ -1060,7 +1070,7 @@ impl PlatformGateway {
                             }
                         }
                     },
-                    None => decide(&[]),
+                    None => decide(&[], &[]),
                 };
                 // Copied: the operation runs on another thread, beyond the
                 // Application's call that lent the name.

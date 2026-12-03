@@ -85,6 +85,14 @@ mod tests {
                 },
                 plain,
             ),
+            of(
+                Why::NoGrant {
+                    held: Some(AccessLevel::Structure),
+                    through: Some(authz::Holder::PlatformGroup("on-call")),
+                    needed: AccessLevel::Read,
+                },
+                plain,
+            ),
             fetch::not_https(Some("example.com")),
             fetch::not_https(None),
             fetch::platform_itself("api.example.test"),

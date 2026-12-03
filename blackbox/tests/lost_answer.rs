@@ -36,6 +36,7 @@ use std::thread;
 use std::time::Duration;
 
 use blackbox::api::{marked_bundle, version_body};
+use blackbox::holders::directory_group;
 use blackbox::lost_answer::{
     CREW, HeldPostgres, LOST_WRITE_TIMEOUT, assert_503_retry, call, call_request, crew,
     host_call_of, host_call_refused, marker, quickly,
@@ -88,7 +89,7 @@ fn no_grant(resource: &str, user: &User, needed: &str, held: Option<&str>) -> Va
         "user": user.id,
         "needed": needed,
         "held": held,
-        "through": held.map(|_| json!({ "group": CREW })),
+        "through": held.map(|_| directory_group(CREW)),
         "contact": CONTACT,
     })
 }
