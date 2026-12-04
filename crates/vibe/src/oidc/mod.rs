@@ -40,6 +40,7 @@
 //! and in `state`), [`under_way`], [`sessions`], [`tool`], [`pages`].
 
 pub mod connection;
+pub mod directory;
 pub mod http;
 pub mod pages;
 pub mod path;
@@ -54,6 +55,10 @@ pub mod tool;
 pub mod under_way;
 
 use std::sync::Arc;
+
+use crate::administrators::Administrators;
+use crate::resources::Resources;
+use sessions::PendingLists;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -72,6 +77,7 @@ use crate::platform_db::PlatformDatabase;
 use crate::registry::{ApplicationName, Registry};
 use crate::tool_credentials::ToolCredentials;
 use connection::{Connected, Live};
+use directory::{Asked, Stopped, Told};
 use provider::{Configuration, Problem, Tokens};
 use sessions::{Current, Outcome, Sessions, log_database};
 use under_way::{Begun, MAX_NEXT, MAX_STEP_ONE_STATE, NotTaken, Opened, States};
@@ -97,6 +103,8 @@ pub struct Oidc {
     /// Where a sign-in of the tool makes its credential.
     credentials: Arc<ToolCredentials>,
     registry: Arc<Registry>,
+    /// The administrators' list: a connection adds to it.
+    administrators: Arc<Administrators>,
     domain: Arc<str>,
     public: Public,
     /// How long a session lives from its sign-in.
@@ -108,6 +116,10 @@ pub struct OidcParts {
     pub database: Arc<PlatformDatabase>,
     pub credentials: Arc<ToolCredentials>,
     pub registry: Arc<Registry>,
+    /// The administrators' list.
+    pub administrators: Arc<Administrators>,
+    /// The Resources, whose Grants a sign-in may bind a pending address of.
+    pub resources: Arc<Resources>,
     pub domain: Arc<str>,
     pub public: Public,
     /// How long the Groups read are used before the provider is asked
@@ -278,6 +290,11 @@ impl Oidc {
         let sessions = Sessions::new(
             Arc::clone(&with.database),
             Arc::clone(&live),
+            Arc::new(PendingLists {
+                administrators: Arc::clone(&with.administrators),
+                resources: Arc::clone(&with.resources),
+                registry: Arc::clone(&with.registry),
+            }),
             Sealer::new(key, Use::RefreshTokens)?,
             with.renewal,
             with.lifetime,
@@ -290,6 +307,7 @@ impl Oidc {
             database: with.database,
             credentials: with.credentials,
             registry: with.registry,
+            administrators: with.administrators,
             domain: with.domain,
             public: with.public,
             lifetime: with.lifetime,
@@ -667,6 +685,7 @@ impl Oidc {
             .begin(
                 &value.digest(),
                 &tokens.claims,
+                &tokens.told,
                 tokens.refresh_token.as_ref(),
             )
             .await
@@ -706,13 +725,37 @@ impl Oidc {
             .provider
             .exchange(&code, verifier, &self.callback(port), nonce)
             .await;
-        match exchanged {
-            Ok(tokens) => Ok(tokens),
-            Err(Problem::Unanswered(why)) => Err(ExchangeProblem::Unanswered { why }),
-            Err(Problem::NoIdToken) => Err(ExchangeProblem::NoIdToken),
-            Err(Problem::Refused) => Err(ExchangeProblem::CodeRefused),
-            Err(Problem::Invalid(why)) => Err(ExchangeProblem::Invalid { why }),
-        }
+        let mut tokens = match exchanged {
+            Ok(tokens) => tokens,
+            Err(Problem::Unanswered(why)) => return Err(ExchangeProblem::Unanswered { why }),
+            Err(Problem::NoIdToken) => return Err(ExchangeProblem::NoIdToken),
+            Err(Problem::Refused) => return Err(ExchangeProblem::CodeRefused),
+            Err(Problem::Invalid(why)) => return Err(ExchangeProblem::Invalid { why }),
+        };
+        // Where the person's Groups were read from the token until now:
+        // the directory, when the connection asks one.
+        let asked = match &connected.directory {
+            Some(directory) => {
+                directory
+                    .ask(
+                        &tokens.claims,
+                        tokens.access_token.as_ref(),
+                        directory::deadline(),
+                    )
+                    .await
+            }
+            None => Asked::NotAsked,
+        };
+        tokens.told = match Told::of(asked, &mut tokens.claims) {
+            Ok(told) => told,
+            Err(Stopped::NotAnswered(why)) => {
+                return Err(ExchangeProblem::DirectoryUnanswered { why });
+            }
+            Err(Stopped::Invalid(why)) => {
+                return Err(ExchangeProblem::DirectoryInvalid { why });
+            }
+        };
+        Ok(tokens)
     }
 
     /// `GET /me`.
@@ -728,13 +771,25 @@ impl Oidc {
             }
         };
         match self.sessions.record(session).await {
-            Ok(Some(record)) => match serde_json::to_string(&record) {
-                Ok(text) => pages::json(text),
-                Err(_) => pages::plain(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Unavailable: try again shortly.\n",
-                ),
-            },
+            Ok(Some(record)) => {
+                // The Groups of the platform from memory: never said on a
+                // guess while memory does not know them.
+                let Some(platform_groups) =
+                    self.administrators.groups().now().groups_of(record.id())
+                else {
+                    return pages::plain(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Unavailable: try again shortly.\n",
+                    );
+                };
+                match serde_json::to_string(&record.with_platform_groups(platform_groups)) {
+                    Ok(text) => pages::json(text),
+                    Err(_) => pages::plain(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Unavailable: try again shortly.\n",
+                    ),
+                }
+            }
             Ok(None) => pages::plain(StatusCode::UNAUTHORIZED, "Not signed in.\n"),
             Err(error) => {
                 log_database(&error);
@@ -848,18 +903,25 @@ enum ExchangeProblem {
     CodeRefused,
     #[error("The ID token does not hold: {why}.")]
     Invalid { why: &'static str },
+    #[error("The company's directory did not answer when asked for your Groups: {why}.")]
+    DirectoryUnanswered { why: directory::NotAnswered },
+    #[error("The company's directory answered Groups the platform cannot take: {why}.")]
+    DirectoryInvalid { why: directory::Invalid },
 }
 
 impl ExchangeProblem {
     /// The status of the page that says it.
     fn status(&self) -> StatusCode {
         match self {
-            Self::Unanswered { .. } | Self::NoIdToken => StatusCode::BAD_GATEWAY,
+            Self::Unanswered { .. } | Self::NoIdToken | Self::DirectoryUnanswered { .. } => {
+                StatusCode::BAD_GATEWAY
+            }
             Self::OtherProvider
             | Self::NotSignedIn { .. }
             | Self::NoCode
             | Self::CodeRefused
-            | Self::Invalid { .. } => StatusCode::BAD_REQUEST,
+            | Self::Invalid { .. }
+            | Self::DirectoryInvalid { .. } => StatusCode::BAD_REQUEST,
         }
     }
 }

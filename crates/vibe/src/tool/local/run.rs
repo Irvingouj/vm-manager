@@ -413,6 +413,10 @@ impl Live {
             usage_writer: _,
             storage,
             outbound,
+            administrators,
+            // The local run has no other process that changes the list:
+            // nothing to follow, and the task ends here.
+            administrators_follower: _,
         } = Platform::open(
             &pg.platform_address(),
             Limits {
@@ -501,10 +505,12 @@ impl Live {
                 Arc::from(DOMAIN),
                 Signing {
                     stand_in: false,
-                    administrators: None,
+                    stand_in_group: None,
+                    administrators,
                     oidc: None,
                     database: Arc::clone(&database),
                     public: Public::local(),
+                    everyone_write_page: crate::dashboard::everyone_write_page,
                 },
             ),
             sign_in: Box::new(LocalSignIn),
@@ -1223,6 +1229,7 @@ async fn local_version(
         Sent::Busy
         | Sent::NoSuchApplication
         | Sent::NotAContributor
+        | Sent::GroupsUnknown
         | Sent::OwnDatabaseNotServed
         | Sent::NoSecretKey => Err(tool_failed(name, "could not make the local Version", who)),
     }

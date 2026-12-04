@@ -145,7 +145,7 @@ fn a_contributor_gets_one_share_form_and_an_unshare_form_beside_each_entry() {
         choices.sort();
         assert_eq!(
             choices,
-            strings(&["email", "everyone", "group", "user"]),
+            strings(&["email", "everyone", "group", "platform-group", "user"]),
             "{}: expected the share form to offer the four kinds\n{}",
             person.id,
             page.describe()

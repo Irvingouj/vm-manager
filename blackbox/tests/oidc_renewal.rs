@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use blackbox::connection::{Connection, SecretKey};
 use blackbox::oidc::{Outage, TokenAnswer, TokenFault, TokenStatus};
-use blackbox::sessions::{ADA, GRACE, Installation, ada, grace, wait_past};
+use blackbox::sessions::{ADA, GRACE, Installation, ada, grace, wait_out_retry_after, wait_past};
 use blackbox::wait;
 use blackbox::{Request, Response};
 use serde_json::json;
@@ -121,6 +121,7 @@ fn a_provider_that_does_not_answer_at_renewal_is_503_with_retry_after_and_the_co
         let began = Instant::now();
         let answer = at.get_json(&mut browser, "honest", "/");
         let took = began.elapsed();
+        let answered = Instant::now();
         assert_eq!(answer.status, 503, "{outage:?}\n{}", answer.describe());
         assert!(
             answer.header("retry-after").is_some(),
@@ -132,6 +133,9 @@ fn a_provider_that_does_not_answer_at_renewal_is_503_with_retry_after_and_the_co
             took < Duration::from_secs(within),
             "{outage:?}: expected the answer within {within} s (the provider is asked within 10 s), it took {took:?}"
         );
+        // Not tried again before its Retry-After (CONTRACT.md, "A renewal
+        // that was not answered is not tried again at once").
+        wait_out_retry_after(&answer, answered);
     }
     at.assert_logged(
         "identity-provider-unanswered",
@@ -325,6 +329,7 @@ fn requests_that_come_while_the_provider_does_not_answer_share_one_renewal_and_a
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    let answered = Instant::now();
     for (i, (answer, took)) in answers.iter().enumerate() {
         assert_eq!(answer.status, 503, "request {i}\n{}", answer.describe());
         assert!(
@@ -345,6 +350,7 @@ fn requests_that_come_while_the_provider_does_not_answer_share_one_renewal_and_a
     );
     at.provider.set_outage(Outage::None);
     at.provider.set_groups(ADA, &["devops"]);
+    wait_out_retry_after(&answers[0].0, answered);
     assert_eq!(
         at.user_seen(&mut browser, "ledger")["groups"],
         json!(["devops"]),
@@ -415,6 +421,7 @@ fn a_408_429_or_5xx_at_a_renewal_is_503_and_the_session_stays() {
             "try later",
         )));
         let answer = at.get_json(&mut browser, "honest", "/");
+        let answered = Instant::now();
         assert_eq!(answer.status, 503, "{code}\n{}", answer.describe());
         assert!(
             answer.header("retry-after").is_some(),
@@ -431,6 +438,7 @@ fn a_408_429_or_5xx_at_a_renewal_is_503_and_the_session_stays() {
             ],
         );
         at.provider.token_status(None);
+        wait_out_retry_after(&answer, answered);
         assert_eq!(
             at.user_seen(&mut browser, "honest")["groups"],
             json!(["devops"]),
@@ -569,6 +577,7 @@ fn a_renewal_that_must_first_fetch_a_configuration_that_is_held_ends_within_10_s
     });
     let began = Instant::now();
     let answer = at.get_json(&mut browser, "honest", "/");
+    let answered = Instant::now();
     assert_503_in_time(&answer, began.elapsed(), "the configuration held");
     at.vm.records_of(&answer).assert_no_application_code_ran();
     assert!(
@@ -578,6 +587,7 @@ fn a_renewal_that_must_first_fetch_a_configuration_that_is_held_ends_within_10_s
         "the program, started again, asked for the configuration"
     );
     at.provider.set_outage(Outage::None);
+    wait_out_retry_after(&answer, answered);
     assert_eq!(
         at.user_seen(&mut browser, "honest")["groups"],
         json!(["devops"]),
@@ -595,6 +605,7 @@ fn a_renewal_whose_configuration_is_slow_and_token_endpoint_held_ends_within_10_
     });
     let began = Instant::now();
     let answer = at.get_json(&mut browser, "honest", "/");
+    let answered = Instant::now();
     assert_503_in_time(
         &answer,
         began.elapsed(),
@@ -602,6 +613,7 @@ fn a_renewal_whose_configuration_is_slow_and_token_endpoint_held_ends_within_10_
     );
     at.provider.config_delay(Duration::ZERO);
     at.provider.token_delay(Duration::ZERO);
+    wait_out_retry_after(&answer, answered);
     assert_eq!(
         at.user_seen(&mut browser, "honest")["groups"],
         json!(["devops"]),
@@ -768,6 +780,13 @@ fn at_most_256_sessions_are_renewed_at_once_and_meanwhile_others_are_answered_at
         late.is_empty(),
         "each held request ends 503 with Retry-After within about 12 s of its start; some did not: {late:?}"
     );
+    // The renewals held and the one refused meanwhile were not answered:
+    // none is tried again before its Retry-After (CONTRACT.md, "A renewal
+    // that was not answered is not tried again at once"); every one of
+    // them was answered before now.
+    if let Some((_, Ok(refused), _)) = meanwhile.last() {
+        wait_out_retry_after(refused, Instant::now());
+    }
     for (n, cookie) in cookies[..20].iter().chain(&cookies[RENEWING..]).enumerate() {
         let answer = Request::new(at.vm.address(), "/", &host)
             .header("accept", "application/json")

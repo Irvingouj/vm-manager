@@ -417,6 +417,11 @@ export default defineApp(manifest, {
   const offRefusal = expect("a refusal with a known reason and a host that is a number", wire.refusedOf(refusal({ host: 1 })), "unknown", true);
   if (offRefusal.detail.word !== "not-https" || offRefusal.detail.raw.host !== 1) problems.push("off shape, a refusal: detail.word and detail.raw are not the word and the host's object");
   expect("a no-grant refusal without its members", wire.refusedOf({ refusal: { reason: "no-grant" }, fix: "x" }), "unknown", true);
+  const noGrant = (held, through) => wire.refusedOf({ refusal: { reason: "no-grant", resource: "devops", user: "u-1", needed: "read", held, through, contact: "" }, fix: "x" });
+  expect("a no-grant refusal that holds nothing through someone", noGrant(null, { user: "u-1" }), "unknown", true);
+  expect("a no-grant refusal that holds a level through nobody", noGrant("structure", null), "unknown", true);
+  const heldThrough = noGrant("structure", { everyone: true });
+  if (heldThrough?.code !== "no-grant" || heldThrough.detail?.held !== "structure") problems.push(`a no-grant refusal held through everyone: read as ${heldThrough?.code}`);
   expect("a refusal of a word the SDK does not know", wire.refusedOf({ refusal: { reason: "from-the-future" }, fix: "x" }), "unknown", true);
   const offFailure = expect("a database failure without its code", wire.failedOf({ kind: "database" }), "unknown", false);
   if (offFailure.detail.word !== "database") problems.push("off shape, a failure: detail.word is not the kind");

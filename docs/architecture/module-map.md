@@ -65,6 +65,7 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `client`: the parts of an HTTP/1.1 client call: TLS with the trust passed in, hyper's handshake, one request and its answer read whole to a bound.
 - `calendar`: points in time and lengths of time: `Timestamp` (from the clock, a `timestamptz` column, RFC 3339 text; written as JSON in one form), `Interval` (a `Duration` bound as a Postgres `interval`), seconds to a civil date and back.
 - `body`: reading a bounded request body within a time bound.
+- `bounded`: a JSON array or object of a body bounded while it is read (`AtMost<N, T>`, `UniqueMap<N, V>`, the words `TOO_MANY`), which the API's bodies and the OIDC connection's body read their lists with.
 - `body_streams`: one request's body streams on the program's side (`BodyStreams`): the ones the program feeds (a file a get opened, an outbound call's answer, the request's own body) and the ones it drains (a put's or a call's body the code made), by the number the protocol names them with, each a bounded queue of the protocol's `BodyMessage`; at most `MAX_OPEN` open at once in a request. Nothing of the guest's own streams, which the engine process keeps in the runtime's table.
 - `percent`: percent-encoding and strict percent-decoding of UTF-8 text.
 - `query`: the one reader of a query's or a form's text as a serde type (`+` a space, a broken escape refused anywhere, a parameter named twice refused, the others ignored), generic over the caller's error; the API's `ApiQuery` and the pages' `PageQuery` and `PageForm` call it (ADR 0030).
@@ -90,6 +91,9 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `engine_processes`: the program's side of the engine processes: starts and ends each Application's engine process (through the `Spawner`/`Child` seam, `spawn.rs`: the pairs of sockets, the pids, the signals and the exit codes are there), reads its memory (`memory.rs`, `/proc`), and speaks the program's side of the protocol; `ENGINE_FLAG` and `ENGINE_ARGUMENT`, the flag the executable is started with as an engine process.
 - `platform_db`: the platform database: connecting, its structure in numbered steps, a bounded pool.
 - `resource_name`: a Resource's name and a Group's name, each with its one rule (`ResourceName`, `Group`); `resources` re-exports them (ADR 0036).
+- `platform_groups`: who is in each Group of the platform, as memory holds it (`Members`, a `Membership` taken at each decision, `GroupsMemory`), the description's rule, the bounds, and `Held`, what memory holds of what is followed by a generation (the administrators' list and the Groups of the platform, followed by crate::administrators).
+- `who`: who a list names, the one entry of every list (`Named`: a user id, a Group, everyone, an address pending until its person signs in; `Entry` as kept, with who added it and when), its one reader from JSON (`EntryIn`), its one writer (`EntryView`), the one resolution of an address against the people who signed in (`person_of`), and the one binding of a pending address at a sign-in or renewal (`bind_at_sign_in`).
+- `administrators`: the administrators' list (ADR 0025), the database's, followed in memory: who is a Platform administrator (`Administrators::standing`, one function of the list, the User and the stand-in's Group), a change of the list (`apply`), and the task that reads the list's generation again every second.
 - `answer`: an answer of the API, and the one shape of an error's body.
 - `credentials`: the installation's key and what it seals.
 - `executor`: the Database executor: bounded pools to shared databases, the limits of one statement.
@@ -103,6 +107,7 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `own_db`: the Own-database provisioner and migrator.
 - `resources`: the Resources and their Grants, in memory in step with the platform database.
 - `registry`: the Application registry: Applications, Contributors, Versions, the serving Version.
+- `groups`: the Groups of the platform as Platform administrators keep them: made, described, their members changed and removed with every entry that names them, each in one transaction, and put in the memories that decide by them (`platform_groups`, `administrators`, `resources`, `registry`) once committed.
 - `sent`: the body a response sends.
 - `app_logs`: Logs: what Applications printed and did not catch.
 - `gateway`: where every operation from Application code enters the host, and is decided.
@@ -135,7 +140,9 @@ State that lives in memory beside the platform database, and the one module that
 | Resources, Grants, a Resource's reach (its pool or its directory) | `resources` | the same outline with one revision a Resource; a writer's turn a Resource |
 | The hosts Applications may call | `outbound` | one writer at a time; after a lost answer the whole list is read again |
 | The OIDC connection | `oidc::connection` | replaced whole when it is changed |
-| Sessions, tool credentials, tool sign-ins | the platform database only (`oidc::sessions`, `tool_credentials`, `oidc::tool`) | nothing is cached |
+| The directory asked for a person's Groups, a Google key's token, the directory Groups seen | `oidc::directory` (the asking and its throttles in the connection in use; the token in memory under one lock, one asker at a time; the Groups seen in the table `directory_groups`) | the token is asked again a minute before it ends and forgotten on a `401`; the seen Groups are written after a sign-in's or a renewal's transaction, never in it |
+| The administrators' list | `administrators::Administrators` | a generation in the platform database, raised by every change under a row lock; a change installs after its commit, a binding at a sign-in or renewal after its own, and a follower reads the generation every second and the list again when it moved (a change by `vibe setup administrator` from another process); a lost answer makes the list unknown, and a decision refused with `503`, until it is read again |
+| Sessions, tool credentials, tool sign-ins | the platform database (`oidc::sessions`, `tool_credentials`, `oidc::tool`); in memory only the renewals under way and the marks of those not answered (`oidc::sessions`, at most `MAX_UNANSWERED`) | nothing is cached; a mark goes when the `Retry-After` of a `503` has passed |
 | Connections to the platform database | `platform_db::Pool` | bounded; a connection whose operation timed out is dropped |
 | Which own databases are ready and served (by Application, with their number and role passwords), which are ready and not served (with the reason), each Application's forgetting number | `own_db::OwnDatabases` | read from the platform database at start; a provisioning or a replacement installs only if the Application's forgetting number is the one it began with, and `forget` raises it, deletes the rows and lets go of what is held, before and after the deletion; the locks are taken in the order `known`, `unusable`, `forgotten` and never held across an await |
 | How many entries of Logs were dropped and not yet told, by Application | `app_logs::Dropped` | in memory only; added when the queue is full or a batch is not written, taken by the next entry kept for that Application, which carries the count into its record |

@@ -53,7 +53,7 @@ _Avoid_: Session, token, credentials
 ### Authorization
 
 **Grant**:
-A Platform administrator's statement of who may reach a Resource and at what access level. It is given to a person, to a Group, or to everyone signed in, and covers the whole Resource. It holds in every Application, and it also decides who may build against the Resource. A Grant of write to everyone needs a person's confirmation (ADR 0025). Until the tickets of ADR 0025 are built, the program gives a Grant to a Group only.
+A Platform administrator's statement of who may reach a Resource and at what access level. It is given to a person, to a Group, or to everyone signed in, and covers the whole Resource. It holds in every Application, and it also decides who may build against the Resource. A Grant of write to everyone needs a person's confirmation (ADR 0025). The program gives a Grant to a person (by user id, or by an address that stays pending until that person's first sign-in), to a Group, or to everyone signed in.
 _Avoid_: Permission, ACL, role
 
 **Access level**:
@@ -61,7 +61,7 @@ How much of a Resource a Grant opens. For a database there are three, each inclu
 _Avoid_: Role, permission set, scope
 
 **Group**:
-A set of Users that a Grant, a sharing, a Contributors' list or the administrators' list can name. It has a source: a Group from the directory has the members the enterprise directory says, learned from the identity provider and never changed in the platform; a Group of the platform is made by a Platform administrator, who keeps its members (ADR 0025). Until the tickets of ADR 0025 are built, the program knows only Groups from the directory, as the identity provider reports them at sign-in.
+A set of Users that a Grant, a sharing, a Contributors' list or the administrators' list can name. It has a source: a Group from the directory has the members the enterprise directory says, learned from the identity provider and never changed in the platform; a Group of the platform is made by a Platform administrator, who keeps its members (ADR 0025). The program knows both: Groups from the directory as the identity provider reports them at sign-in and renewal or, where the connection says so, as the directory itself answers when asked at sign-in and renewal (Microsoft Entra ID through Graph, Google Workspace through its Directory API), named by the directory's id with its name beside it; and Groups of the platform as Platform administrators make them on the Dashboard or with `vibe admin group`.
 _Avoid_: Role, team, access list
 
 **Declared access**:
@@ -85,7 +85,7 @@ _Avoid_: Audit log, versioning, revision table
 ### People
 
 **Platform administrator**:
-A person on the administrators' list, by name or through a Group on it. The first is named when the identity provider is connected; someone with a shell on the installation's host can add one (ADR 0025). They register Resources, write Grants, keep the platform's Groups, see every Application and can disable any of them. The platform keeps no passwords of its own: an administrator signs in through the identity provider like anyone. Until the tickets of ADR 0025 are built, the administrators are the members of one Group from the directory.
+A person on the administrators' list, by name or through a Group on it. The first is named when the identity provider is connected; someone with a shell on the installation's host can add one (ADR 0025). They register Resources, write Grants, keep the platform's Groups, see every Application and can disable any of them. The platform keeps no passwords of its own: an administrator signs in through the identity provider like anyone. The administrators' list is built: it names people by user id or by an email address kept until its person signs in, Groups from the directory and Groups of the platform.
 _Avoid_: Superuser, root, IT (when this specific role is meant)
 
 **Builder**:

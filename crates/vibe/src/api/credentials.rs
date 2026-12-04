@@ -5,7 +5,7 @@ use bytes::Bytes;
 use hyper::StatusCode;
 use serde::Serialize;
 
-use super::error::{ApiError, Sealing};
+use super::error::{ApiError, Sealing, Unavailable};
 use super::extract::{
     Administrator, ApiJson, ApiJsonOrEmpty, Connecting, NoMembers, Sends, Signed,
 };
@@ -13,8 +13,9 @@ use super::{Api, ApiHost, SignedInWith};
 use crate::answer::Answer;
 use crate::log;
 use crate::oidc::connection::{
-    self as oidc_connection, By, ConnectionBody, FORM as CONNECTION_FORM,
+    self as oidc_connection, By, ConnectionBody, FORM as CONNECTION_FORM, NotConnected,
 };
+use crate::oidc::directory::NamedGroup;
 use crate::oidc::tool::TakeBody;
 use crate::platform_db::DbError;
 use crate::setup;
@@ -26,6 +27,11 @@ use crate::tool_credentials::{MadeView, MakeError};
 struct MeView<'a> {
     user: &'a crate::user::UserId,
     groups: &'a [String],
+    groups_read: crate::user::GroupsRead,
+    /// The Groups of the platform the User is a member of now, by name.
+    platform_groups: Vec<String>,
+    /// `groups` with their names, in their order.
+    directory_groups: Vec<NamedGroup>,
     platform_administrator: bool,
 }
 
@@ -50,15 +56,31 @@ impl Sends for TakeBody {
 }
 
 /// `GET /v1/me`: who is signed in.
-pub(super) async fn me<H: ApiHost>(State(host): State<Arc<H>>, signed: Signed) -> Answer {
-    Answer::json(
+pub(super) async fn me<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+) -> Result<Answer, ApiError> {
+    // Never said on a guess: while memory does not know the Groups of the
+    // platform, the answer is their own `503`.
+    let platform_groups = host
+        .api()
+        .resources
+        .membership()
+        .groups_of(signed.user.id.as_str())
+        .ok_or(ApiError::Unavailable(Unavailable::GroupsUnknown))?;
+    let directory_groups =
+        crate::oidc::directory::named(&host.api().signing.database, &signed.user.groups).await?;
+    Ok(Answer::json(
         StatusCode::OK,
         &MeView {
             user: &signed.user.id,
             groups: &signed.user.groups,
+            groups_read: signed.user.groups_read,
+            platform_groups,
+            directory_groups,
             platform_administrator: host.is_administrator(&signed.user),
         },
-    )
+    ))
 }
 
 /// `GET /v1/installation`, by anyone: how to sign in.
@@ -132,8 +154,15 @@ pub(super) async fn oidc_read<H: ApiHost>(
     _administrator: Administrator,
     State(host): State<Arc<H>>,
 ) -> Result<Answer, ApiError> {
-    match host.api().oidc_connection().await? {
-        Some(stored) => Ok(Answer::json(StatusCode::OK, &stored.view())),
+    let api = host.api();
+    match api.oidc_connection().await? {
+        Some(stored) => {
+            let counts = oidc_connection::groups_counts(&api.signing.database).await?;
+            Ok(Answer::json(
+                StatusCode::OK,
+                &stored.view().with_counts(counts),
+            ))
+        }
         None => Err(ApiError::OidcNotConnected),
     }
 }
@@ -164,11 +193,16 @@ pub(super) async fn oidc_connect<H: ApiHost>(
     let connected = match who {
         Connecting::Setup(digest) => oidc.connect(body, By::Setup(digest.bytes())).await,
         Connecting::Administrator(administrator) => {
-            oidc.connect(body, By::User(administrator.user.id.as_str()))
-                .await
+            oidc.connect(body, By::User(&administrator.user.id)).await
         }
     };
-    connected.map_err(|_: crate::oidc::connection::SetupUsedUp| ApiError::SetupRefused)
+    connected.map_err(|why| match why {
+        NotConnected::SetupUsedUp => ApiError::SetupRefused,
+        NotConnected::NoAdministrator => ApiError::NoAdministrator,
+        NotConnected::AmbiguousEmail(email) => ApiError::AmbiguousEmail(email),
+        NotConnected::TooMany(added) => ApiError::TooManyAdministrators(added),
+        NotConnected::UnknownGroup(named) => ApiError::UnknownGroup(named),
+    })
 }
 
 impl Api {

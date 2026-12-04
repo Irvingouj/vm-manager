@@ -891,8 +891,9 @@ const SERDE_WITH: [(&str, usize); 10] = [
     // `store_password`: a Resource's login written through `sealed_form`, the
     // named place a secret is stored (`SEALED_CALLERS`).
     ("crates/vibe/src/resources/connection.rs", 1),
-    // `hidden::store` for `OidcBody.client_secret`, sent once in a request's body.
-    ("crates/vibe/src/tool/admin.rs", 1),
+    // `hidden::store` for `OidcBody.client_secret`, sent once in a request's body, and
+    // `hidden::store_json` for `DirectoryOut.key`, the Google key file sent once in the same body.
+    ("crates/vibe/src/tool/admin.rs", 2),
     // `hidden::store` and `hidden::store_any` for `SignInBody.verifier` and `.grant`, the body of
     // `POST /v1/tool-sign-ins`, sent once (it was a `json!` of `expose`d texts, counted under
     // `EXPOSE_CALLS` 3 and `JSON_MACRO` 2 until the closing pass: made visible here, not added).

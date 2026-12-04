@@ -126,6 +126,17 @@
 //!   administrators share: the paths under `/admin`, the way in and the
 //!   sections, the refusal page, the forms of a disable and an enable, and
 //!   the Operation log page read into its entries and fields;
+//! - [`administrators`] is what the tests of the administrators' list
+//!   share: an entry as a test names it and as the platform answers it,
+//!   `GET` and `POST /v1/administrators`, and `vibe setup administrator`;
+//! - [`groups`] is what the tests of Groups of the platform share: the
+//!   paths of `/v1/groups`, a Group made, read, described, its members
+//!   changed and removed, a Group as answered, many Groups made at once,
+//!   and `platform_groups` of `GET /v1/me`;
+//! - [`holders`] is what the tests of a Grant to a person, a Group, everyone
+//!   or a pending address share: the holder as a body, a query and a key;
+//! - [`terminal`] runs the tool with its standard input and error on a
+//!   terminal of the harness's own, a line typed ahead;
 //! - [`release`] is what the tests of the first release share: the
 //!   package's version, the scripts of `scripts/` run by their interface
 //!   with a time limit, a throwaway clone of the repository for a tag or a
@@ -182,6 +193,7 @@
 
 pub mod admin;
 pub mod admin_pages;
+pub mod administrators;
 pub mod api;
 pub mod body;
 pub mod browser;
@@ -191,10 +203,12 @@ pub mod connection;
 pub mod dashboard;
 pub mod deploy;
 pub mod dev;
+pub mod directory;
 pub mod engine_process;
 pub mod expect;
 pub mod firefox;
 pub mod generate;
+pub mod groups;
 pub mod history;
 pub mod history_earlier;
 pub mod history_kept;
@@ -203,6 +217,7 @@ pub mod history_reading;
 pub mod history_rewrite;
 pub mod history_shipping;
 pub mod history_structure;
+pub mod holders;
 pub mod host_call;
 pub mod http;
 pub mod install;
@@ -242,6 +257,7 @@ pub mod sql;
 pub mod storage;
 pub mod storage_tool;
 pub mod structure;
+pub mod terminal;
 pub mod tls;
 pub mod tool;
 pub mod tool_sign_ins;

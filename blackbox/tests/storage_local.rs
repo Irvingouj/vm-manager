@@ -20,6 +20,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use blackbox::dev::Dev;
+use blackbox::holders::directory_group;
 use blackbox::local::{BUILDER, OUTSIDER, dev_json, write_dev_json};
 use blackbox::project::Tree;
 use blackbox::scenario::{Expected, assert_entry};
@@ -157,7 +158,7 @@ fn the_grants_of_vibe_dev_json_decide_each_run() {
             "resource": MARKETING,
             "user": OUTSIDER,
             "needed": "read",
-            "held": null,
+            "held": null, "through": null,
             "contact": FILES_CONTACT,
         }),
         "expected the refusal an installation gives, the Resource registered with the contact of storage.json"
@@ -218,6 +219,7 @@ fn the_grants_of_vibe_dev_json_decide_each_run() {
             "user": "rita",
             "needed": "write",
             "held": "read",
+            "through": directory_group("file-readers"),
             "contact": FILES_CONTACT,
         }),
         "expected a Grant below what the operation needs to hold exactly what it holds"

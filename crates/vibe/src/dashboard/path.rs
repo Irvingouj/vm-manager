@@ -22,7 +22,23 @@ words! {
         Enable => "/admin/applications/{name}/enable",
         Grants => "/admin/resources/{name}/grants",
         Revoke => "/admin/resources/{name}/revoke",
+        EveryoneWrite => "/admin/resources/{name}/everyone-write",
+        AdminAdministrators => "/admin/administrators",
+        RemoveAdministrator => "/admin/administrators/remove",
+        /// The Groups of the platform.
+        AdminGroups => "/admin/groups",
+        AdminGroup => "/admin/groups/{name}",
+        GroupMembers => "/admin/groups/{name}/members",
+        RemoveMember => "/admin/groups/{name}/members/remove",
+        RemoveGroup => "/admin/groups/{name}/remove",
     }
+}
+
+/// The path of the page that asks before everyone is given `write` on the
+/// Resource `name`: what the API names in `confirmation-needed`, handed to it
+/// at start (the API comes before the Dashboard in the module map).
+pub fn everyone_write(name: &str) -> String {
+    DashboardPath::EveryoneWrite(name).to_string()
 }
 
 impl DashboardPattern {
@@ -44,6 +60,16 @@ pub(crate) enum DashboardPath<'a> {
     /// The form that gives a Group access to a Resource.
     Access(&'a str),
     Revoke(&'a str),
+    /// The page that asks before everyone is given `write`.
+    EveryoneWrite(&'a str),
+    /// A Group of the platform's page.
+    Group(&'a str),
+    /// The form that changes its members.
+    GroupMembers(&'a str),
+    /// The page that asks before a member is taken out.
+    RemoveMember(&'a str),
+    /// The page that asks before the Group is removed.
+    RemoveGroup(&'a str),
 }
 
 impl DashboardPath<'_> {
@@ -57,6 +83,11 @@ impl DashboardPath<'_> {
             Self::Enable(_) => DashboardPattern::Enable,
             Self::Access(_) => DashboardPattern::Grants,
             Self::Revoke(_) => DashboardPattern::Revoke,
+            Self::EveryoneWrite(_) => DashboardPattern::EveryoneWrite,
+            Self::Group(_) => DashboardPattern::AdminGroup,
+            Self::GroupMembers(_) => DashboardPattern::GroupMembers,
+            Self::RemoveMember(_) => DashboardPattern::RemoveMember,
+            Self::RemoveGroup(_) => DashboardPattern::RemoveGroup,
         }
     }
 
@@ -68,7 +99,12 @@ impl DashboardPath<'_> {
             | Self::Disable(name)
             | Self::Enable(name)
             | Self::Access(name)
-            | Self::Revoke(name) => name,
+            | Self::Revoke(name)
+            | Self::EveryoneWrite(name)
+            | Self::Group(name)
+            | Self::GroupMembers(name)
+            | Self::RemoveMember(name)
+            | Self::RemoveGroup(name) => name,
         }
     }
 }
@@ -109,6 +145,11 @@ mod tests {
             DashboardPath::Enable(name),
             DashboardPath::Access(name),
             DashboardPath::Revoke(name),
+            DashboardPath::EveryoneWrite(name),
+            DashboardPath::Group(name),
+            DashboardPath::GroupMembers(name),
+            DashboardPath::RemoveMember(name),
+            DashboardPath::RemoveGroup(name),
         ]
     }
 

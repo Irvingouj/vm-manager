@@ -174,9 +174,11 @@ const TYPED_COLUMNS: [(&str, usize); 5] = [
 /// `into`) and a one-member lenient reader says `#[serde(from = "Member<..>")]`;
 /// what is left is where a derive cannot say it, each with its reason:
 ///
-/// - `api/forms.rs` 3: the bounded containers (`UniqueMap`, `AtMost`, their
-///   `Visitor`): a derive reads the whole before the bound, and these stop at
-///   it (a body of millions of elements never becomes a `Vec`).
+/// - `bounded.rs` 3 (moved from `api/forms.rs` with ticket #110, so that the
+///   OIDC connection's body reads its list with them too): the bounded
+///   containers (`UniqueMap`, `AtMost`, their `Visitor`): a derive reads the
+///   whole before the bound, and these stop at it (a body of millions of
+///   elements never becomes a `Vec`).
 /// - `gateway/args.rs` 2: `OneParam`, which turns the derived `ParamWire`'s
 ///   failure into the parameter's problem without failing the list (a derived
 ///   untagged catch-all around it would buffer every parameter again and
@@ -213,7 +215,7 @@ const TYPED_COLUMNS: [(&str, usize); 5] = [
 ///
 /// The number must be exact and only goes down.
 const HAND_SERDE: [(&str, usize); 8] = [
-    ("crates/vibe/src/api/forms.rs", 3),
+    ("crates/vibe/src/bounded.rs", 3),
     ("crates/vibe/src/gateway/args.rs", 2),
     ("crates/vibe/src/gateway/wire.rs", 1),
     ("crates/vibe/src/hidden.rs", 1),

@@ -38,6 +38,20 @@ use crate::program::{manifest_dir, run_to_exit, vm_binary};
 /// #57 closed, every gate green there.
 pub const EARLIER_COMMIT: &str = "81f7016";
 
+/// An earlier program: the commit it is built from and its package (and
+/// binary) there.
+#[derive(Clone, Copy, Debug)]
+pub struct Earlier {
+    pub commit: &'static str,
+    pub package: &'static str,
+}
+
+/// The program from before ticket #62: [`EARLIER_COMMIT`], still called `vm`.
+pub const BEFORE_T62: Earlier = Earlier {
+    commit: EARLIER_COMMIT,
+    package: "vm",
+};
+
 /// The environment variable that tells the inner run where the script
 /// reads which program to run; set only in the inner run.
 const SELECT_VAR: &str = "VIBE_BLACKBOX_T62_SELECT";
@@ -103,35 +117,40 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 /// The `vm` binary at [`EARLIER_COMMIT`], built once and kept (see the
 /// module's comment). Says on standard error how long a build took.
 pub fn earlier_binary() -> PathBuf {
+    binary_of(&BEFORE_T62)
+}
+
+/// The binary of this earlier program, built once and kept as
+/// `target/t62-earlier/<package>-<commit>` (see the module's comment). Says
+/// on standard error how long a build took.
+pub fn binary_of(earlier: &Earlier) -> PathBuf {
+    let Earlier { commit, package } = *earlier;
     let cache = cache_dir();
-    let kept = cache.join(format!("vm-{EARLIER_COMMIT}"));
+    let kept = cache.join(format!("{package}-{commit}"));
     if kept.is_file() {
         eprintln!(
-            "the earlier program ({EARLIER_COMMIT}): kept at {}, not built",
+            "the earlier program ({commit}): kept at {}, not built",
             kept.display()
         );
         return kept;
     }
     let started = Instant::now();
-    build_earlier(&cache, &kept).unwrap_or_else(|problem| {
-        panic!("cannot build the program at {EARLIER_COMMIT}: {problem}")
-    });
+    build_earlier(&cache, &kept, earlier)
+        .unwrap_or_else(|problem| panic!("cannot build the program at {commit}: {problem}"));
     eprintln!(
-        "the earlier program ({EARLIER_COMMIT}): built in {} s, kept at {}",
+        "the earlier program ({commit}): built in {} s, kept at {}",
         started.elapsed().as_secs(),
         kept.display()
     );
     kept
 }
 
-fn build_earlier(cache: &Path, kept: &Path) -> Result<(), String> {
+fn build_earlier(cache: &Path, kept: &Path, earlier: &Earlier) -> Result<(), String> {
+    let Earlier { commit, package } = *earlier;
     let root = workspace();
     std::fs::create_dir_all(cache).map_err(|e| format!("cannot make {}: {e}", cache.display()))?;
-    let full = git(
-        &root,
-        &["rev-parse", &format!("{EARLIER_COMMIT}^{{commit}}")],
-    )?;
-    let tree = cache.join(format!("src-{EARLIER_COMMIT}"));
+    let full = git(&root, &["rev-parse", &format!("{commit}^{{commit}}")])?;
+    let tree = cache.join(format!("src-{commit}"));
     if tree.is_dir() {
         let head = git(&tree, &["rev-parse", "HEAD"])?;
         if head != full {
@@ -161,9 +180,9 @@ fn build_earlier(cache: &Path, kept: &Path) -> Result<(), String> {
         .args([
             "build",
             "-p",
-            "vm",
+            package,
             "--bin",
-            "vm",
+            package,
             "--message-format=json-render-diagnostics",
         ])
         .env("CARGO_TARGET_DIR", &target)
@@ -179,7 +198,7 @@ fn build_earlier(cache: &Path, kept: &Path) -> Result<(), String> {
     let finished = run_to_exit(command, BUILD_TIMEOUT)?;
     if !finished.status.is_some_and(|s| s.success()) {
         return Err(format!(
-            "`cargo build -p vm --bin vm` in {} failed ({}):\n{}",
+            "`cargo build -p {package} --bin {package}` in {} failed ({}):\n{}",
             tree.display(),
             finished.status_text(),
             finished.stderr
@@ -189,9 +208,9 @@ fn build_earlier(cache: &Path, kept: &Path) -> Result<(), String> {
         .stdout
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == "vm")
+        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == package)
         .find_map(|m| m["executable"].as_str().map(PathBuf::from))
-        .ok_or("cargo built no `vm` executable")?;
+        .ok_or_else(|| format!("cargo built no `{package}` executable"))?;
     // Copied through a child, under a name of its own, and renamed into
     // place: never open for writing in this process, so never "Text file
     // busy" when it is started while other threads start children.
@@ -260,6 +279,12 @@ fn quoted(path: &Path) -> String {
 /// it. In that inner run it calls `body`, which starts the program it
 /// chose before each start; the earlier one first.
 pub fn with_both_programs(test: &str, body: impl FnOnce(&Programs)) {
+    with_programs(test, &BEFORE_T62, body);
+}
+
+/// As [`with_both_programs`], with this earlier program in place of the one
+/// from before ticket #62.
+pub fn with_programs(test: &str, earlier: &Earlier, body: impl FnOnce(&Programs)) {
     if let Some(select) = std::env::var_os(SELECT_VAR) {
         let programs = Programs {
             select: PathBuf::from(select),
@@ -269,7 +294,8 @@ pub fn with_both_programs(test: &str, body: impl FnOnce(&Programs)) {
         return;
     }
     let current = vm_binary().to_path_buf();
-    let earlier = earlier_binary();
+    let commit = earlier.commit;
+    let earlier = binary_of(earlier);
     let dir = std::env::temp_dir().join(format!("vm-blackbox-t62-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("cannot make {}: {e}", dir.display()));
     let select = dir.join("select");
@@ -304,7 +330,7 @@ pub fn with_both_programs(test: &str, body: impl FnOnce(&Programs)) {
         && finished.stdout.contains("test result: ok. 1 passed");
     assert!(
         passed,
-        "{test}, run with the earlier program ({EARLIER_COMMIT}, {}) and then the one under test ({}), failed ({}).\n--- its standard output ---\n{}\n--- its standard error ---\n{}",
+        "{test}, run with the earlier program ({commit}, {}) and then the one under test ({}), failed ({}).\n--- its standard output ---\n{}\n--- its standard error ---\n{}",
         earlier.display(),
         current.display(),
         finished.status_text(),

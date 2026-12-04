@@ -122,7 +122,7 @@ fn an_identity_claimed_in_the_arguments_changes_nothing() {
         // the one the real User, Application and level earn.
         let expected = match reason {
             "no-grant" => json!({
-                "resource": RESOURCE, "user": user.id, "needed": "read", "held": null,
+                "resource": RESOURCE, "user": user.id, "needed": "read", "held": null, "through": null,
                 "contact": CONTACT,
             }),
             "declared-lower" => {
@@ -558,7 +558,7 @@ fn many_queries_fired_without_awaiting_as_different_users_at_once_stay_with_thei
                     "no-grant",
                     &json!({
                         "resource": RESOURCE, "user": user.id, "needed": "read",
-                        "held": null, "contact": CONTACT,
+                        "held": null, "through": null, "contact": CONTACT,
                     }),
                     &format!("{}'s query {k}", user.id),
                 );

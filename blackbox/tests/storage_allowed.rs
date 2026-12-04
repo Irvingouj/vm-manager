@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use blackbox::VmOptions;
 use blackbox::admin::disable_ok;
+use blackbox::holders::directory_group;
 use blackbox::people::{eve, nobody, rita, wanda};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::scenario::{Expected, assert_malformed, assert_refusal, lines};
@@ -77,7 +78,7 @@ fn a_user_whose_groups_hold_nothing_is_refused_every_operation_with_the_contact(
         assert_refusal(
             &answer,
             "no-grant",
-            &json!({ "resource": MARKETING, "user": "nobody", "needed": needed, "held": null, "contact": FILES_CONTACT }),
+            &json!({ "resource": MARKETING, "user": "nobody", "needed": needed, "held": null, "through": null, "contact": FILES_CONTACT }),
             operation,
         );
         assert!(
@@ -117,7 +118,7 @@ fn a_reader_reads_and_is_refused_put_and_delete_with_what_they_hold() {
             assert_refusal(
                 &answer,
                 "no-grant",
-                &json!({ "resource": MARKETING, "user": "rita", "needed": "write", "held": "read", "contact": FILES_CONTACT }),
+                &json!({ "resource": MARKETING, "user": "rita", "needed": "write", "held": "read", "through": directory_group(FILE_READERS), "contact": FILES_CONTACT }),
                 operation,
             );
             assert_storage_entry(
@@ -444,7 +445,7 @@ fn an_identity_claimed_in_the_arguments_changes_nothing() {
     assert_refusal(
         &body["answers"][1],
         "no-grant",
-        &json!({ "resource": MARKETING, "user": "rita", "needed": "write", "held": "read", "contact": FILES_CONTACT }),
+        &json!({ "resource": MARKETING, "user": "rita", "needed": "write", "held": "read", "through": directory_group(FILE_READERS), "contact": FILES_CONTACT }),
         "a put by a reader claiming to be an administrator who writes",
     );
     assert!(!s.dir(MARKETING).join("claimed.txt").exists());

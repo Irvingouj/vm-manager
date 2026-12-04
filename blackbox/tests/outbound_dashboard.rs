@@ -195,8 +195,17 @@ fn the_fifth_section_of_the_navigation_is_outbound_after_resources_before_instal
             .iter()
             .map(|a| a.attr("data-vm-section").unwrap().to_owned())
             .collect();
+        // "Groups" is a section from "Groups of the platform" on, "after
+        // "Resources"" (CONTRACT.md); whether before or after "Outbound" is
+        // not said.
+        let at = |name: &str| order.iter().position(|s| s == name);
+        assert!(
+            matches!((at("resources"), at("groups")), (Some(r), Some(g)) if g > r),
+            "{path}: Groups after Resources: {order:?}"
+        );
+        let five: Vec<&String> = order.iter().filter(|s| *s != "groups").collect();
         assert_eq!(
-            order,
+            five,
             [
                 "applications",
                 "operation-log",

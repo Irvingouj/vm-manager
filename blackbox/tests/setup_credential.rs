@@ -270,7 +270,21 @@ fn vm_setup_is_the_way_back_in_after_a_connection() {
         "a new `vibe setup` connects again over a connection\n{}",
         shown(&again, &[at.provider.client_secret().expose()])
     );
-    assert_eq!(again.json()["administrators_group"], "finance");
+    let again = again.json();
+    assert!(
+        again.get("administrators_group").is_none(),
+        "the connection has no `administrators_group` any more: {again}"
+    );
+    let listed = blackbox::administrators::keys(&again["administrators"]);
+    assert!(
+        listed.iter().any(|k| k == "group:finance"),
+        "the Group named is on the list after: {again}"
+    );
+    assert_eq!(
+        blackbox::administrators::entry_named(&again["administrators"], "group:finance")["added_by"],
+        "setup-credential",
+        "{again}"
+    );
 }
 
 #[test]

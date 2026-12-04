@@ -600,6 +600,229 @@ pub const STEPS: &[Step] = &[
                (SELECT max(g.revision) FROM grants g WHERE g.resource_id = r.id), 0);
     ",
     },
+    Step {
+        number: 20,
+        name: "the administrators' list, and the state of a person's Groups",
+        sql: "
+        -- Who is a Platform administrator (crate::administrators; blackbox/
+        -- CONTRACT.md, \"The administrators' list, and Group information
+        -- that is missing\"; ADR 0025): people by id (`user`), Groups
+        -- (`group`), and addresses of people who have not signed in yet
+        -- (`email`, pending; bound to the person at the sign-in that brings
+        -- it, crate::who). `id` is the order entries were added in. At most
+        -- 100 entries: the writer counts them under the generation row's
+        -- lock, in the transaction that adds.
+        CREATE TABLE administrators (
+            id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            kind text NOT NULL CHECK (kind IN ('user', 'group', 'email')),
+            name text NOT NULL,
+            added_by text NOT NULL,
+            added_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE (kind, name)
+        );
+        -- An address is one entry whatever its letter case.
+        CREATE UNIQUE INDEX administrators_pending
+            ON administrators (lower(name)) WHERE kind = 'email';
+        -- One row: one more at every change of the list, under the row's
+        -- lock, in the change's transaction; the program reads it every
+        -- second and the list again when it moved.
+        CREATE TABLE administrators_generation (
+            id integer PRIMARY KEY CHECK (id = 1),
+            generation bigint NOT NULL
+        );
+        INSERT INTO administrators_generation (id, generation) VALUES (1, 0);
+        -- The Group of an installation connected before the list is its
+        -- first entry, added when it was connected; the column that held it
+        -- goes: the list is the one source of who is an administrator.
+        INSERT INTO administrators (kind, name, added_by, added_at)
+            SELECT 'group', administrators_group, 'upgrade', connected_at
+              FROM oidc_connection;
+        ALTER TABLE oidc_connection DROP COLUMN administrators_group;
+        -- Whether a person's Groups were read at their last sign-in or
+        -- renewal (crate::user::GroupsRead): `read`, `elsewhere`,
+        -- `unreadable`, `absent`. Null for a person who has not signed in
+        -- since this step. Each session, tool credential and tool sign-in
+        -- carries the state its Groups were read in, as it carries them.
+        ALTER TABLE users ADD COLUMN groups_read text
+            CHECK (groups_read IN ('read', 'elsewhere', 'unreadable', 'absent'));
+        ALTER TABLE sessions ADD COLUMN groups_read text NOT NULL DEFAULT 'read'
+            CHECK (groups_read IN ('read', 'elsewhere', 'unreadable', 'absent'));
+        ALTER TABLE tool_sign_ins ADD COLUMN groups_read text NOT NULL DEFAULT 'read'
+            CHECK (groups_read IN ('read', 'elsewhere', 'unreadable', 'absent'));
+        ALTER TABLE tool_credentials ADD COLUMN groups_read text NOT NULL DEFAULT 'read'
+            CHECK (groups_read IN ('read', 'elsewhere', 'unreadable', 'absent'));
+        -- The rows made before this step were read as before it: `read`.
+        -- From here on every writer states it: a writer that forgets the
+        -- column fails rather than say `read` of Groups nobody read.
+        ALTER TABLE sessions ALTER COLUMN groups_read DROP DEFAULT;
+        ALTER TABLE tool_sign_ins ALTER COLUMN groups_read DROP DEFAULT;
+        ALTER TABLE tool_credentials ALTER COLUMN groups_read DROP DEFAULT;
+        -- What the provider said of the person's address at their last
+        -- sign-in or renewal (crate::who::Verified): `checked`,
+        -- `not-checked`, `unsaid`. Null for a person who has not signed in
+        -- since this step. Someone whose address was `not-checked` is known
+        -- by no address (crate::who::person_of).
+        ALTER TABLE users ADD COLUMN email_verified text
+            CHECK (email_verified IN ('checked', 'not-checked', 'unsaid'));
+    ",
+    },
+    Step {
+        number: 21,
+        name: "a Grant held by a person, a Group, everyone or a pending address; through",
+        sql: "
+        -- Who holds a Grant (crate::resources; blackbox/CONTRACT.md, \"A
+        -- Grant is given to a person, a Group or everyone\"; ADR 0025): a
+        -- person by id (`user`), a Group (`group`), everyone signed in
+        -- (`everyone`, with an empty `name`), or an address nobody has
+        -- signed in with yet (`email`, pending; bound to the person at the
+        -- sign-in that brings it, crate::who). The Grants written before
+        -- this step are Groups'. One holder holds one Grant on a Resource,
+        -- an address whatever its letter case.
+        ALTER TABLE grants RENAME COLUMN group_name TO name;
+        ALTER TABLE grants ADD COLUMN kind text NOT NULL DEFAULT 'group'
+            CHECK (kind IN ('user', 'group', 'everyone', 'email'));
+        ALTER TABLE grants ALTER COLUMN kind DROP DEFAULT;
+        ALTER TABLE grants ADD CHECK ((kind = 'everyone') = (name = ''));
+        ALTER TABLE grants DROP CONSTRAINT grants_pkey;
+        ALTER TABLE grants ADD PRIMARY KEY (resource_id, kind, name);
+        CREATE UNIQUE INDEX grants_pending ON grants (resource_id, lower(name))
+            WHERE kind = 'email';
+        -- A sign-in asks whether its address is pending anywhere: one probe
+        -- of each list's index of pending addresses.
+        CREATE INDEX grants_pending_address ON grants (lower(name)) WHERE kind = 'email';
+        -- An Application's Contributors and whom it is shared with keep a
+        -- pending address too, as the administrators' list does.
+        ALTER TABLE application_entries DROP CONSTRAINT application_entries_kind_check;
+        ALTER TABLE application_entries ADD CONSTRAINT application_entries_kind_check
+            CHECK (kind IN ('user', 'group', 'everyone', 'email'));
+        CREATE UNIQUE INDEX application_entries_pending
+            ON application_entries (application_id, list, lower(name)) WHERE kind = 'email';
+        CREATE INDEX application_entries_pending_address
+            ON application_entries (lower(name)) WHERE kind = 'email';
+        -- The Grant that decided an operation (blackbox/CONTRACT.md, \"Who
+        -- is allowed\"): its holder's kind and name (empty for everyone);
+        -- both null for an operation that did not come to the check of a
+        -- Grant, or that no Grant reached, and for every entry written
+        -- before this step.
+        ALTER TABLE operation_log ADD COLUMN through_kind text
+            CHECK (through_kind IN ('user', 'group', 'everyone'));
+        ALTER TABLE operation_log ADD COLUMN through_name text;
+    ",
+    },
+    Step {
+        number: 22,
+        name: "Groups of the platform and their members",
+        sql: "
+        -- A Group of the platform (crate::platform_groups; blackbox/
+        -- CONTRACT.md, \"Groups of the platform\"; ADR 0025): made by a
+        -- Platform administrator, its members kept here by hand. At most
+        -- 1,000: the writer counts them under the generation row's lock.
+        CREATE TABLE platform_groups (
+            id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            name text NOT NULL UNIQUE,
+            description text NOT NULL,
+            created_by text NOT NULL,
+            created_at timestamptz NOT NULL DEFAULT now()
+        );
+        -- Its members: people by id (`user`) and addresses of people who
+        -- have not signed in yet (`email`, pending; bound at the sign-in
+        -- that brings it, crate::who). `id` is the order they were added
+        -- in. A Group removed takes its members with it.
+        CREATE TABLE platform_group_members (
+            id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            group_id bigint NOT NULL REFERENCES platform_groups (id) ON DELETE CASCADE,
+            kind text NOT NULL CHECK (kind IN ('user', 'email')),
+            name text NOT NULL,
+            added_by text NOT NULL,
+            added_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE (group_id, kind, name)
+        );
+        CREATE UNIQUE INDEX platform_group_members_pending
+            ON platform_group_members (group_id, lower(name)) WHERE kind = 'email';
+        CREATE INDEX platform_group_members_pending_address
+            ON platform_group_members (lower(name)) WHERE kind = 'email';
+        -- The Groups of the platform and their members are followed in
+        -- memory as the administrators' list is, by the same row: a second
+        -- generation beside the list's, raised under the same row lock.
+        ALTER TABLE administrators_generation ADD COLUMN groups_generation bigint NOT NULL DEFAULT 0;
+        -- Every list may name a Group of the platform (`platform-group`).
+        ALTER TABLE administrators DROP CONSTRAINT administrators_kind_check;
+        ALTER TABLE administrators ADD CONSTRAINT administrators_kind_check
+            CHECK (kind IN ('user', 'group', 'platform-group', 'email'));
+        ALTER TABLE grants DROP CONSTRAINT grants_kind_check;
+        ALTER TABLE grants ADD CONSTRAINT grants_kind_check
+            CHECK (kind IN ('user', 'group', 'platform-group', 'everyone', 'email'));
+        ALTER TABLE application_entries DROP CONSTRAINT application_entries_kind_check;
+        ALTER TABLE application_entries ADD CONSTRAINT application_entries_kind_check
+            CHECK (kind IN ('user', 'group', 'platform-group', 'everyone', 'email'));
+        -- An entry is found by the Group it names when the Group goes.
+        CREATE INDEX administrators_named ON administrators (kind, name);
+        CREATE INDEX grants_named ON grants (kind, name);
+        -- `through` of an operation decided through a Group of the
+        -- platform; a `group` written before is a Group from the directory.
+        ALTER TABLE operation_log DROP CONSTRAINT operation_log_through_kind_check;
+        ALTER TABLE operation_log ADD CONSTRAINT operation_log_through_kind_check
+            CHECK (through_kind IN ('user', 'group', 'platform-group', 'everyone'));
+    ",
+    },
+    Step {
+        number: 23,
+        name: "Asking the directory for a person's Groups",
+        sql: "
+        -- (blackbox/CONTRACT.md, \"Asking the directory for a person's
+        -- Groups\"; ADR 0025, decision 6.) Two more states a person's
+        -- Groups are read in: `asked` (the directory answered) and
+        -- `refused` (it said no). Every row written before holds one of
+        -- the four earlier words, which the new checks still take.
+        ALTER TABLE users DROP CONSTRAINT users_groups_read_check;
+        ALTER TABLE users ADD CONSTRAINT users_groups_read_check
+            CHECK (groups_read IN ('read', 'elsewhere', 'unreadable', 'absent', 'asked', 'refused'));
+        ALTER TABLE sessions DROP CONSTRAINT sessions_groups_read_check;
+        ALTER TABLE sessions ADD CONSTRAINT sessions_groups_read_check
+            CHECK (groups_read IN ('read', 'elsewhere', 'unreadable', 'absent', 'asked', 'refused'));
+        ALTER TABLE tool_sign_ins DROP CONSTRAINT tool_sign_ins_groups_read_check;
+        ALTER TABLE tool_sign_ins ADD CONSTRAINT tool_sign_ins_groups_read_check
+            CHECK (groups_read IN ('read', 'elsewhere', 'unreadable', 'absent', 'asked', 'refused'));
+        ALTER TABLE tool_credentials DROP CONSTRAINT tool_credentials_groups_read_check;
+        ALTER TABLE tool_credentials ADD CONSTRAINT tool_credentials_groups_read_check
+            CHECK (groups_read IN ('read', 'elsewhere', 'unreadable', 'absent', 'asked', 'refused'));
+        -- What the directory answered a person it refused, at their last
+        -- sign-in or renewal: its status and its code (at most 256 bytes,
+        -- empty when it gave none); both null unless `groups_read` is
+        -- `refused`. The installation's page says the newest.
+        ALTER TABLE users ADD COLUMN directory_refused_status integer;
+        ALTER TABLE users ADD COLUMN directory_refused_code text;
+        -- Where a person's Groups come from (crate::oidc::directory): null
+        -- for the claim alone, else `entra` (with `directory_ask`) or
+        -- `google` (with the key's private half sealed as the client secret
+        -- is, its address, its id, its `token_uri` and the `subject`);
+        -- `directory_endpoint` the
+        -- directory's root when it is not the vendor's.
+        ALTER TABLE oidc_connection ADD COLUMN directory_kind text
+            CHECK (directory_kind IN ('entra', 'google'));
+        ALTER TABLE oidc_connection ADD COLUMN directory_ask text
+            CHECK (directory_ask IN ('when-elsewhere', 'always'));
+        ALTER TABLE oidc_connection ADD COLUMN directory_endpoint text;
+        ALTER TABLE oidc_connection ADD COLUMN google_key bytea;
+        ALTER TABLE oidc_connection ADD COLUMN google_client_email text;
+        ALTER TABLE oidc_connection ADD COLUMN google_key_id text;
+        ALTER TABLE oidc_connection ADD COLUMN google_token_uri text;
+        ALTER TABLE oidc_connection ADD COLUMN google_subject text;
+        -- What the platform was told of each directory Group a sign-in or
+        -- a renewal brought: its id, its name (null when the directory gave
+        -- none), its address (Google), when it was last seen. At most
+        -- 50,000: the writer drops the longest unseen past it. Emptied when
+        -- a connection changes the kind of its directory.
+        CREATE TABLE directory_groups (
+            group_id text PRIMARY KEY,
+            display_name text,
+            address text,
+            seen_at timestamptz NOT NULL DEFAULT now()
+        );
+        CREATE INDEX directory_groups_seen ON directory_groups (seen_at, group_id);
+        CREATE INDEX directory_groups_by_name ON directory_groups (lower(display_name), group_id);
+    ",
+    },
 ];
 
 /// The advisory lock every step's transaction takes first: "vm steps".

@@ -11,11 +11,12 @@ use super::error::{ApiError, Unavailable};
 use super::extract::Administrator;
 use super::inputs::{ApiQuery, Named, ResourcePath};
 use super::queries::{
-    ApplicationsPageQuery, GroupQuery, LogParams, LogQuery, OperationLogLimit, ResourcesPageQuery,
+    ApplicationsPageQuery, DirectoryGroupsQuery, HolderQuery, LogParams, LogQuery,
+    OperationLogLimit, ResourcesPageQuery,
 };
 use super::wire::{
     AdminApplicationView, AdminApplicationsView, AdminGrant, AdminLocation, AdminResourceView,
-    AdminResourcesView, Backend, DisabledView, EntryView, GroupGrantView, GroupGrantsView,
+    AdminResourcesView, Backend, DisabledView, EntryView, GroupGrantView, HolderGrantsView,
     SharedCountsView, UsageView,
 };
 use super::{ADMIN_READ_TIME, Api, ApiHost, MAX_GRANTS_LISTED, took_too_long};
@@ -28,6 +29,7 @@ use crate::registry::{AdminApplication, DeclaredAccess};
 use crate::resource_name::ResourceName;
 use crate::resources::{self, GrantsPage, ResourceKind};
 use crate::storage::directory::{Problem, Refused};
+use crate::who::{HolderView, People, Resolved};
 
 /// The most Grants a Resource's administrator view shows.
 const MAX_GRANTS_SHOWN: usize = 200;
@@ -51,7 +53,20 @@ pub(crate) struct AdminResourcePage {
     pub logins: Option<resources::Logins>,
     pub location: Option<AdminLocation>,
     pub grants: Vec<resources::GrantEntry>,
+    /// The name and email of each person among the Grants' holders.
+    pub people: People,
     pub grants_more: usize,
+}
+
+/// A Grant as a Platform administrator's view of a Resource answers it.
+/// Copied once (the view is owned by its answer, the page by its own).
+fn admin_grant(entry: &resources::GrantEntry, people: &People) -> AdminGrant {
+    AdminGrant {
+        holder: HolderView::of(&entry.holder, people.shown(&entry.holder)).into_owned(),
+        access: entry.level,
+        granted_by: entry.granted_by.as_deref().map(str::to_owned),
+        granted_at: entry.granted_at,
+    }
 }
 
 impl AdminResourcePage {
@@ -77,12 +92,7 @@ impl AdminResourcePage {
             }),
             grants: entries
                 .iter()
-                .map(|entry| AdminGrant {
-                    group: entry.group.as_str().to_owned(),
-                    access: entry.level,
-                    granted_by: entry.granted_by.as_deref().map(str::to_owned),
-                    granted_at: entry.granted_at,
-                })
+                .map(|entry| admin_grant(entry, &self.people))
                 .collect(),
             grants_more: self.grants_more + (self.grants.len() - shown),
         }
@@ -211,9 +221,26 @@ pub(super) async fn resource<H: ApiHost>(
 pub(super) async fn grants<H: ApiHost>(
     _administrator: Administrator,
     State(host): State<Arc<H>>,
-    query: Result<ApiQuery<GroupQuery>, ApiError>,
+    query: Result<ApiQuery<HolderQuery>, ApiError>,
 ) -> Result<Answer, ApiError> {
     host.api().admin_grants(query.map(|query| query.0)).await
+}
+
+/// `GET /v1/directory-groups`, by a Platform administrator: the directory
+/// Groups the platform has been told of, so that an administrator finds a
+/// Group's id by its name.
+pub(super) async fn directory_groups<H: ApiHost>(
+    _administrator: Administrator,
+    State(host): State<Arc<H>>,
+    query: Result<ApiQuery<DirectoryGroupsQuery>, ApiError>,
+) -> Result<Answer, ApiError> {
+    let query = query?.0;
+    let asked = query.q.as_deref().filter(|q| !q.is_empty());
+    if asked.is_some_and(|q| q.len() > crate::oidc::directory::MAX_QUERY_BYTES) {
+        return Err(ApiError::BadQuery("q is too long".to_owned()));
+    }
+    let seen = host.api().directory_groups(asked).await?;
+    Ok(Answer::json(StatusCode::OK, &seen))
 }
 
 /// `GET /v1/operation-log`, by a Platform administrator.
@@ -305,26 +332,40 @@ impl Api {
             .collect();
         let deadline = resources::read_back_deadline();
         let mut remaining = all.into_iter().peekable();
+        // One Resource at a time, decided as it goes: read back when memory
+        // does not know its Grants, its people looked up (one query, none
+        // when no Grant is a person's), its view measured; the next is not
+        // read once the answer's bound is reached, so a Resource past it
+        // costs nothing and cannot fail the page.
         let mut views: Vec<AdminResourceView> = Vec::new();
         // The envelope's own bytes, and one comma between Resources.
         let budget = MAX_ADMIN_LIST_BYTES.saturating_sub(256);
         let mut used = 0usize;
         let mut stopped_early = false;
         while views.len() < limit {
-            let Some(resource) = remaining.next() else {
+            let Some(resource) = remaining.peek() else {
                 break;
             };
-            match self.resources.read_back(&resource, deadline).await {
+            match self.resources.read_back(resource, deadline).await {
                 resources::ReadBack::Known => {}
-                resources::ReadBack::Removed => continue,
+                resources::ReadBack::Removed => {
+                    remaining.next();
+                    continue;
+                }
                 resources::ReadBack::Unknown => {
                     return Err(AdminResourceRead::Unknown(resource.name.clone()));
                 }
             }
-            let Some(view) = self.admin_resource_view(&resource) else {
+            let Some(page) = resource.grants_page(MAX_GRANTS_SHOWN) else {
                 return Err(AdminResourceRead::Unknown(resource.name.clone()));
             };
-            // Measured once here, and dropped from the end by that size.
+            let people = self
+                .resources
+                .people(page.entries.iter().map(|entry| &entry.holder))
+                .await
+                .map_err(AdminResourceRead::Failed)?;
+            let view = self.admin_resource_view_with(resource, &page.entries, &people, page.more);
+            // Measured once here.
             let size = serde_json::to_vec(&view).map_or(0, |body| body.len()) + 1;
             if !views.is_empty() && used.saturating_add(size) > budget {
                 stopped_early = true;
@@ -332,6 +373,7 @@ impl Api {
             }
             used = used.saturating_add(size);
             views.push(view);
+            remaining.next();
         }
         let next = if stopped_early || remaining.peek().is_some() {
             views.last().map(|view| view.name.clone())
@@ -383,6 +425,14 @@ impl Api {
         else {
             return AdminResourceRead::Unknown(resource.name.clone());
         };
+        let people = match self
+            .resources
+            .people(grants.iter().map(|entry| &entry.holder))
+            .await
+        {
+            Ok(people) => people,
+            Err(error) => return AdminResourceRead::Failed(error),
+        };
         let (usable, problem) = match resource.kind {
             ResourceKind::Storage => {
                 let problem = resource
@@ -410,21 +460,30 @@ impl Api {
             logins: resource.logins(),
             location,
             grants,
+            people,
             grants_more,
         }))
     }
 
-    /// A Resource as a Platform administrator sees it; `None` while its
-    /// Grants are not known.
-    pub(super) fn admin_resource_view(
+    /// A Resource as a Platform administrator sees it after a change of it
+    /// committed, `None` while its Grants are not known: its Grants are
+    /// taken from memory under the write turn `turn`, the turn is given
+    /// back, and only then are the people among them read, a failure of
+    /// that read answering them without names rather than a `503` for a
+    /// change that took effect.
+    pub(super) async fn admin_resource_view_after_commit(
         &self,
         resource: &resources::Resource,
+        turn: tokio::sync::MutexGuard<'_, ()>,
     ) -> Option<AdminResourceView> {
-        let GrantsPage {
-            entries: grants,
-            more: grants_more,
-        } = resource.grants_page(MAX_GRANTS_SHOWN)?;
-        Some(self.admin_resource_view_with(resource, &grants, grants_more))
+        let page = resource.grants_page(MAX_GRANTS_SHOWN);
+        drop(turn);
+        let page = page?;
+        let people = self
+            .resources
+            .people_after_commit(page.entries.iter().map(|entry| &entry.holder))
+            .await;
+        Some(self.admin_resource_view_with(resource, &page.entries, &people, page.more))
     }
 
     /// A Resource as a Platform administrator sees it, from Grants already
@@ -433,6 +492,7 @@ impl Api {
         &self,
         resource: &resources::Resource,
         entries: &[resources::GrantEntry],
+        people: &People,
         grants_more: usize,
     ) -> AdminResourceView {
         let (usable, problem) = match resource.kind {
@@ -453,12 +513,7 @@ impl Api {
         // owned by its answer, the page by its own.
         let grants = entries
             .iter()
-            .map(|entry| AdminGrant {
-                group: entry.group.as_str().to_owned(),
-                access: entry.level,
-                granted_by: entry.granted_by.as_deref().map(str::to_owned),
-                granted_at: entry.granted_at,
-            })
+            .map(|entry| admin_grant(entry, people))
             .collect();
         AdminResourceView {
             name: resource.name.as_str().to_owned(),
@@ -483,10 +538,19 @@ impl Api {
     /// Grants are not known is read back, and `503` while it still is not.
     pub(super) async fn admin_grants(
         &self,
-        query: Result<GroupQuery, ApiError>,
+        query: Result<HolderQuery, ApiError>,
     ) -> Result<Answer, ApiError> {
-        let group = query?.group();
-        let group = &group;
+        let asked = query?
+            .holder()
+            .map_err(|problem| ApiError::BadQuery(problem.0.to_owned()))?;
+        let holder = match self.resources.resolved(asked).await? {
+            Resolved::Named(named) => named,
+            Resolved::Ambiguous(email) => return Err(ApiError::AmbiguousEmail(email)),
+            Resolved::NotAnAddress => {
+                return Err(ApiError::BadQuery("email is not an address".to_owned()));
+            }
+        };
+        let holder = &holder;
         let deadline = resources::read_back_deadline();
         let mut grants = Vec::new();
         for resource in self.resources.list() {
@@ -497,7 +561,7 @@ impl Api {
                     return Err(ApiError::grants_unknown(&resource.name));
                 }
             }
-            let Some(entry) = resource.grant_named(group) else {
+            let Some(entry) = resource.grant_named(holder) else {
                 return Err(ApiError::grants_unknown(&resource.name));
             };
             if let Some(entry) = entry {
@@ -510,10 +574,11 @@ impl Api {
                 });
             }
         }
+        let people = self.resources.people(std::iter::once(holder)).await?;
         Ok(Answer::json(
             StatusCode::OK,
-            &GroupGrantsView {
-                group: Cow::Borrowed(group),
+            &HolderGrantsView {
+                holder: HolderView::of(holder, people.shown(holder)),
                 grants,
             },
         ))

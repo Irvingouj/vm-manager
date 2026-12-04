@@ -1,9 +1,10 @@
 //! The installation on the Dashboard (CONTRACT.md, "The Dashboard for
 //! Platform administrators: The installation"): what `GET /v1/installation`
 //! answers (the domain, how people sign in, the sign-in address with OIDC);
-//! with OIDC, the connection as `GET /v1/oidc` answers it (the issuer and
-//! the administrators' Group first, the client id, the Groups claim, the
-//! scopes, when and by whom one step away) and that it is changed with
+//! with OIDC, the connection as `GET /v1/oidc` answers it (the issuer
+//! first, the client id, the Groups claim, the scopes, when and by whom one
+//! step away; the administrators' Group is an entry of the list, CONTRACT.md
+//! "The administrators' list: The Dashboard") and that it is changed with
 //! `vibe admin connect-oidc`; with the stand-in, words saying so and no
 //! issuer; and never a byte of a secret in the answer, headers and body:
 //! the client secret, the setup credential, `VIBE_SECRET_KEY`, the
@@ -158,12 +159,26 @@ fn with_oidc_it_shows_the_connection_as_the_api_answers_it_and_never_a_secret() 
         "expected `data-vm-issuer` holding {}, got {issuer:?}",
         oidc["issuer"]
     );
-    let group = texts(&page, "data-vm-administrators-group");
-    assert!(
-        matches!(group.as_slice(), [(_, t)] if t.contains(ADMINISTRATORS)),
-        "expected `data-vm-administrators-group` holding {ADMINISTRATORS}, got {group:?}"
+    // The element of the administrators' Group is gone (CONTRACT.md, "The
+    // administrators' list: The Dashboard"): the Group the connection named
+    // is an entry of the list the page shows.
+    assert_eq!(
+        page.count("data-vm-administrators-group"),
+        0,
+        "no `data-vm-administrators-group` any more\n{}",
+        page.describe()
     );
-    // The issuer and the Group seen first; the rest in a `<details>`.
+    let groups: Vec<(Option<String>, String)> = page
+        .root()
+        .with_attr_value("data-vm-administrator", "group")
+        .iter()
+        .map(|e| (e.attr("data-vm-id").map(str::to_owned), e.text()))
+        .collect();
+    assert!(
+        matches!(groups.as_slice(), [(Some(id), t)] if id == ADMINISTRATORS && t.contains(ADMINISTRATORS)),
+        "expected one `data-vm-administrator=\"group\"` with `data-vm-id` {ADMINISTRATORS}, got {groups:?}"
+    );
+    // The issuer seen first; the rest in a `<details>`.
     let root = page.root();
     let details: Vec<Element<'_>> = root.named("details");
     let in_details: String = details
@@ -210,16 +225,12 @@ fn with_oidc_it_shows_the_connection_as_the_api_answers_it_and_never_a_secret() 
         in_details.to_lowercase().contains("the setup credential"),
         "expected \"the setup credential\" for who connected it, got {in_details:?}"
     );
-    for e in root
-        .with_attr("data-vm-issuer")
-        .iter()
-        .chain(root.with_attr("data-vm-administrators-group").iter())
-    {
+    for e in root.with_attr("data-vm-issuer") {
         assert!(
-            !details.iter().any(|d| d.with_attr("data-vm-issuer").len()
-                + d.with_attr("data-vm-administrators-group").len()
-                > 0),
-            "expected the issuer and the administrators' Group seen first, not in a `<details>`: {:?}",
+            !details
+                .iter()
+                .any(|d| !d.with_attr("data-vm-issuer").is_empty()),
+            "expected the issuer seen first, not in a `<details>`: {:?}",
             e.text()
         );
     }

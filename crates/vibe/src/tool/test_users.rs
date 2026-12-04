@@ -33,6 +33,11 @@ const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// The User a pull adds, and the Group it is in.
 pub const BUILDER: &str = "builder";
 
+/// The member of the file that lists its Grants. Its own name, not a word
+/// of `who::PendingList` (the log's name of a list), whose `grants` it
+/// happens to spell.
+const GRANTS_MEMBER: &str = "grants";
+
 /// A JSON value with every object's keys in the order they were read.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {
@@ -592,8 +597,8 @@ impl TestUsersFile {
             entries.push(Member::new("users", Json::Array(Vec::new())));
             changed = true;
         }
-        if !entries.iter().any(|m| m.name == "grants") {
-            entries.push(Member::new("grants", Json::Array(Vec::new())));
+        if !entries.iter().any(|m| m.name == GRANTS_MEMBER) {
+            entries.push(Member::new(GRANTS_MEMBER, Json::Array(Vec::new())));
             changed = true;
         }
         let Ok(builder) = Group::new(BUILDER) else {
@@ -637,7 +642,7 @@ impl TestUsersFile {
             .grants
             .iter()
             .position(|g| g.group == builder && &g.resource == resource);
-        if let Some(Json::Array(grants)) = self.whole.member_mut("grants") {
+        if let Some(Json::Array(grants)) = self.whole.member_mut(GRANTS_MEMBER) {
             match at {
                 Some(at) => {
                     if let Some(grant) = self.grants.get_mut(at)

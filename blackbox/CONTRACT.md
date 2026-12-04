@@ -3645,7 +3645,7 @@ Story 17: the Platform administrator narrows what a Resource exposes with ordina
 
 ### Listing, for administrators
 
-**A stored name that breaks today's rule is shown as written and does nothing.** A Resource's name, a Group of a Grant, a user id or a Group of a list entry that breaks the rule of its kind (only possible by editing the platform database by hand: every write of the program checks it) is kept, listed where it is listed, and shown on the Dashboard with a note that it has no effect. No request reaches it (a request that names it is refused as any name that breaks the rule is), it matches no User or provider Group, and no log record is written for it.
+**A stored name that breaks today's rule is shown as written and does nothing.** A Resource's name, a Group of a Grant, a user id or a Group of a list entry, or the address of a pending entry, that breaks the rule of its kind (only possible by editing the platform database by hand: every write of the program checks it) is kept, listed where it is listed, and shown on the Dashboard with a note that it has no effect, in an element `data-vm-no-effect` inside the entry's own element (for an address: that it is no email address, and not that its person has not signed in yet: no `data-vm-pending`). An entry that keeps its rule has no `data-vm-no-effect`. No request reaches it (a request that names it is refused as any name that breaks the rule is), it matches no User or provider Group, no sign-in binds it (a token whose `email` is no email address binds nothing in any list), and no log record is written for it. Where a list is given in an order, such a name is in its place in that order among the names of its kind, not after them.
 
 `GET /v1/admin/resources`, by a Platform administrator. Answers `200`:
 
@@ -4083,3 +4083,437 @@ Measured on the development machine and written into ADR 0024, "Measured": the t
 - **Code that breaks out of the engine itself** (a fault of V8 that lets an Application's code run as the engine process, outside everything the platform gives it). The program trusts what its engine process says (the size of a call, the time a request has left, which request a call is for): the part of that process that speaks to the program is the platform's own code, and an Application's code can make it say only what it lets it. Code that has taken the process over can say anything, and what the program does then (a message past its bound, a call given a false size, a request named that is not its own) is not held in this version; nor is that process denied the rest of the system, as the bullet above says. The product owner's decision of 2026-11-29: both come together, with the confinement of the engine process, when the platform is to run code of people it does not trust (ADR 0024, "What the program trusts").
 - Windows: the ticket "The tool on Linux, macOS and Windows, installed as an npm package".
 - Setting the limits (the 2 GiB, the 2 minutes, the 64 processes): the ticket "Limits per request".
+
+## The administrators' list, and Group information that is missing (ticket: The administrators are a list of people and Groups, and missing Group information is said)
+
+The first ticket of ADR 0025 (the product owner's decisions of 2026-11-29). Until it, the Platform administrators were the members of one Group the identity provider reported, and a token that brought no Groups was read as "no Groups" without a word. What is marked "chosen by the agent" is technical and stands until somebody finds a reason against it.
+
+### The list
+
+- **The platform keeps one list of administrators**, in the platform database. An entry names a person or a Group: `{ "user": "<user id>" }`, `{ "group": "<Group>" }`, or **`{ "email": "<address>" }`: a person who has not signed in here yet** (below). A user id, a Group and an address are each 1 to 256 bytes with no control character; an address has exactly one `@`, with something on each side of it. At most 100 entries. There is no `{ "everyone": true }`.
+- **A User is a Platform administrator** when their id is on the list or one of their Groups, as last read, is. It is decided at each request; nothing else makes one. Being on the list by name needs no Group at all.
+- **The list is empty until its first entry, and never again after**: a change that would leave it empty is refused (`last-administrator`).
+- **An entry, wherever it is answered** (the API, the tool, the page): `{ "user", "name", "email", "added_by", "added_at" }` (`name` and `email` as the platform last read them at a sign-in, null when never or with the stand-in), `{ "group", "added_by", "added_at" }`, or `{ "email", "pending": true, "added_by", "added_at" }`. `added_by` is a user id, or one of three words: `setup-credential` (added while OIDC was connected with it), `host` (added with the command on the installation's host) or `upgrade` (the Group of an installation connected before this ticket). The list is in the order the entries were added.
+- **Naming a person by their email address.** `{ "email": "<address>" }` in a change (letter case ignored, as in sharing):
+  - exactly one person who signed in here has that address: the entry kept is that person's `{ "user": ... }`, as sharing keeps it;
+  - more than one has it: `409` `ambiguous-email`, with `error.entry`, as sharing;
+  - nobody has it: **the entry is kept as it is, pending**. (Sharing and the Contributors' list still answer `unknown-email` there until the next ticket.)
+  - **Someone whose provider said it did not check their address is known by no address.** A person whose last sign-in or renewal had `email_verified` `false` is not the "one person" above and is not counted among the "more than one": their address named in `add` is kept pending, as nobody's (and their own sign-in does not bind it, below), and named in `remove` it takes away the pending entry only, never their own. Otherwise the rule below could be walked round: a person who signs in first with an address they only claim would be given the entry an administrator later means for its owner. It holds wherever a person is named by an address: sharing and the Contributors' list answer `unknown-email` for such an address. From the sign-in or renewal at which the provider no longer says `false`, they are known by their address again.
+- **A pending entry becomes a person at the sign-in that first brings its address.** When someone signs in (or their session is renewed) with an ID token whose `email` is the address, letter case ignored, the entry becomes that person's `{ "user": ... }` in the same place, with the same `added_by` and `added_at`, in the same act as their record is written: **the session that sign-in makes is a Platform administrator's from its first request.** When that person is on the list already, the pending entry goes. The program's log has `{"event":"pending-email-bound","list":"administrators","user","email"}`.
+  - **Not when the provider says it did not check the address**: a token with `email_verified` `false` binds nothing; the entry stays pending and the log has `{"event":"pending-email-not-bound","list":"administrators","user","email","reason":"not-verified"}`, once a sign-in. A token without `email_verified` binds (some providers never send it; chosen by the agent, and whether such an address may be named at all is the next ticket's question for the product owner).
+  - The address decides once. Afterwards the entry is the person's id: a changed address at the provider changes nothing, and somebody else who later signs in with the old address gets nothing.
+  - Two people with one address: the first to sign in with it is the one. With the stand-in, which keeps no record of people, a pending entry stays pending.
+- **With the stand-in** a User is also a Platform administrator when one of their stated Groups is the one `--administrators-group` names, as before: that option is the stand-in's own way to state one, for tests and the local run. The list works with the stand-in as with OIDC (stated ids and Groups are compared with its entries).
+
+### On the platform's API
+
+- `GET /v1/administrators`, by a Platform administrator: `200`, `{ "administrators": [ <entry>, ... ] }`.
+- `POST /v1/administrators`, by a Platform administrator, with `{ "add": [ <entry>, ... ], "remove": [ <entry>, ... ] }` (each optional, together 1 to 100 entries; an entry is one of the three forms): the change is made whole or not at all. `200`, `{ "administrators": [...], "added": [...], "removed": [...] }`: the list as it is after, the entries this request added and those it removed, as kept, as "Contributors and sharing: On the platform's API" says of its `added` and `removed`.
+  - Adding an entry that is there and removing one that is not change nothing and are not refused. `{ "email": ... }` in `remove` takes away the one person's entry whom the platform knows by that address, or else the pending entry of that address.
+  - `400` `malformed`: as for the Contributors (the same entry in `add` and `remove`, an entry that names two things or none, `everyone`, no entry in all, more than 100, a value that is no user id, Group or address).
+  - After those: `409` `ambiguous-email`; `409` `last-administrator` (the list would be empty; `error.entries` has the entries the request would have removed); `409` `too-many` (more than 100 after the whole change; `error.entries` has those it would have added). Each changes nothing.
+  - **An administrator may take themselves off** when an entry is left. Nothing checks that what is left can sign in: the way back is the command on the host (below).
+  - The log gets `{"event":"administrators-changed","by","added":[...],"removed":[...]}` with the entries as kept, when something changed.
+  - It holds from the next request on, for every session and tool credential, with no new sign-in.
+- Everyone else: `401` without a sign-in, `403` `not-an-administrator`, in the order every administrators' request has.
+- `vibe whoami`'s and `GET /v1/me`'s `platform_administrator` say what this section decides.
+- **A change of the list whose answer is lost.** The list is among what the program holds in memory ("A write whose answer is lost"). A change answered `503` `unavailable` may or may not have been made, and may still be made after that answer. From that answer on, until the program has read the list back in a way that cannot be earlier than the write, **nobody is decided a Platform administrator, or not one, by what it held**: every administrators' request of the API is `503` `unavailable` with `retry-after`, and every administrators' page of the Dashboard (`/admin/...`) is the Dashboard's `503` page with `retry-after`; never `403` `not-an-administrator` to someone the list may still name, and never an administrators' answer to someone it may no longer name. Once it is settled, the list the program decides by is the database's: the change made whole or not at all. Where being a Platform administrator only adds to what a person is told or may open (`platform_administrator` of `GET /v1/me` and `vibe whoami`, an Application not shared with them, the Dashboard's list), they are taken as not one meanwhile (chosen by the agent). With the stand-in, the Group `--administrators-group` names decides throughout: it is no part of the list.
+
+### Connecting OIDC names the first
+
+- `PUT /v1/oidc` has no member `administrators_group` any more (it is `400` `malformed`, as any member the request does not have). It takes **`"administrators": [ <entry>, ... ]`** (optional; 1 to 100 entries of the three forms): they are added to the list, in the order the body gives them, in the same act as the connection is taken, by the asker (`added_by` the User's id, or `setup-credential`); one that is there stays as it was. Connecting never removes an entry.
+- **A connection that would leave the list empty is refused**: `409` `no-administrator`, after the body's `400` and before the provider is asked; the message says to name one with `--administrator-email`, `--administrator-user` or `--administrator-group`. Nothing is changed and the setup credential stays good.
+- The connection, wherever it is answered (`PUT` and `GET /v1/oidc`, the tool), has no `administrators_group`; `PUT`'s answer has `"administrators"`, the list as it is after. The `oidc-connected` record has no `administrators_group`; `administrators-changed` is written beside it when entries were added.
+- A connection to another issuer or client id ends the sessions as before and **leaves the list as it is**: its people's ids were the earlier provider's ("What this does not close").
+- The tool:
+
+  ```
+  vibe admin connect-oidc ... --issuer <URL> --client-id <id> \
+      (--administrator-email <address> | --administrator-user <id> | --administrator-group <Group>)... \
+      [--groups-claim <name>] [--scopes "..."] [--json]
+  ```
+
+  Each of the three may be given several times, and none at all when the list has an entry already. `--administrators-group` is no option of it any more (exit code `2`). `no-administrator` ends with exit code `3`. What it prints is the connection with `administrators`. It sends the addresses, then the ids, then the Groups, each in the order of the command line (chosen by the agent).
+- **An installation connected before this ticket keeps its administrators**: at the first start of this program its connection's Group is the list's first entry, `{ "group": ... }`, with `added_by` `upgrade` and `added_at` the time of the connection.
+
+### The tool
+
+```
+vibe admin administrators [--json]
+vibe admin administrators add (--user <id> | --email <address> | --group <Group>)... [--json]
+vibe admin administrators remove (--user <id> | --email <address> | --group <Group>)... [--json]
+```
+
+- All need a sign-in (`4`) and keep "The tool: Every command". The first prints `{ "administrators": [...] }`; the two that change print what `POST /v1/administrators` answers. In words: each entry on a line (a person by name, address and id; a Group; a pending address with the words "has not signed in yet"), who added it and when; after a change, what was added and what was removed, or that nothing changed.
+- None of the three options given, for `add` and `remove`: exit code `2`. A value that could be no user id, Group or address: exit code `2`, nothing asked.
+- The API's refusals keep their reasons: exit code `3` for `not-an-administrator`, `ambiguous-email` and `last-administrator`, `1` for the rest.
+
+### On the installation's host
+
+```
+VIBE_DATABASE_URL=postgres://... vibe setup administrator (--user <id> | --email <address> | --group <Group>)... [--json]
+```
+
+- Run beside the platform database by whoever has a shell on the installation's host, as `vibe setup` is: it needs no sign-in, no setup credential and no identity provider, and works whether the program runs or not (it brings the platform database's structure up to date first). It is the way back when nobody on the list can sign in. (Who can run it can already read the installation's key and the platform database.)
+- **It adds, and never removes.** Each entry as `POST /v1/administrators` would add it (an address one person is known by is that person's entry; an unknown one is pending), with `added_by` `host`. It prints `{ "administrators": [...], "added": [...] }`; in words, the entries added, or that each was there already.
+- `ambiguous-email` and `too-many` end it with exit code `1` and nothing added, the reason in `error.reason` with `--json`. None of the three options, or a value that is none of its kind (empty, over 256 bytes, a control character, an address without exactly one `@`): exit code `2`, nothing added, and the platform database is not opened. Its other failures are `vibe setup`'s.
+- **A running program follows within 5 seconds**, with no restart (chosen by the agent): the person or Group added is a Platform administrator from then on.
+- `vibe setup` with no more words is what it was.
+
+### The Dashboard
+
+- **The installation's page (`GET /admin/installation`) shows the list**, with OIDC and with the stand-in: an element `data-vm-administrators` holding one element for each entry, `data-vm-administrator="user" | "group" | "email"`, in the list's order. Each has `data-vm-id="<the user id, the Group or the address>"` (as a Contributor's element has; `data-vm-user` stays the header's alone, "Said once"). A person: their name, their address and their id. A Group: its name with the mark of a Group. A pending address: the address and the words "has not signed in yet". Each with who added it (`data-vm-added-by`) and when (`data-vm-added-at`, shown in UTC to the minute); for the three words, "the setup credential", "a command on the host", "the upgrade". The element `data-vm-administrators-group` is gone.
+- **One form adds an entry**: `form[data-vm-form="administrator"]`, `method="post"`, `action="/admin/administrators"`, with a `select name="kind"` (label "Add"; `Email address`, `User id`, `Group` with values `email`, `user`, `group`), a text input `name="who"` (label "Who") and one button, "Add administrator". Words under it say that an address of someone who has not signed in yet is kept until they do.
+- **Each entry has a link `a[data-vm-remove]`** to `/admin/administrators/remove?<kind>=<value, percent-encoded>`, destructive in looks, named "Remove <who>" for a screen reader. That page asks, naming the entry: its `<h1>` is "Remove <who> from the administrators?"; words say that they stop being a Platform administrator at once unless a Group on the list still makes them one; one `form[data-vm-form="remove-administrator"]`, `method="post"`, the same action path, hidden `kind` and `who`, one button "Remove", and a quiet link `a[data-vm-back]` to `/admin/installation`. An entry that is not on the list: `200`, the page says so and has no form.
+- `POST /admin/administrators` makes the change `POST /v1/administrators` makes with one entry in `add`; `POST /admin/administrators/remove` with one in `remove`. **Made**: `303` to `/admin/installation?changed=added | removed | nothing`, where an element `data-vm-notice="<value>"` says so. **Not taken** (a `kind` that is none, a `who` that is no id, Group or address, a field missing or given twice): `400`, the installation's page with nothing changed, `data-vm-field-error="kind" | "who"` beside the field and what was typed kept. A body that cannot be read as a form (a broken `%` escape or bytes that are not UTF-8, in any field) is not a field error: it is the Dashboard's `400` for a form that could not be read, as the Grant form answers it: a page with `data-vm-error="malformed"` and `a[data-vm-back]` to the installation's page, no `data-vm-field-error`, nothing changed. `ambiguous-email`, `last-administrator` and `too-many`: `409`, a page with `data-vm-error="<reason>"` in words and `a[data-vm-back]` to the installation's page.
+- **An administrator who removed themselves** is answered the `303`, and the page it leads to is the refusal every other person gets there.
+- Another method is `405` with `allow`: `POST` for `/admin/administrators`, `GET, HEAD, POST` for `/admin/administrators/remove`.
+- Sign-in, the origin rule, who is refused, the bounds of a form's body, headers, escaping, the `503` while the platform database cannot be reached and "How the pages look" are those of "The Dashboard for Platform administrators" and of "The Dashboard: a Resource's page and its Grants". The pages are made with the repository's `ui-ux` skill.
+
+### Group information that is missing is said
+
+- **Each sign-in and each renewal reads the person's Groups to one of four states** (chosen by the agent):
+  - `read`: the Groups claim is there and is an array of strings or one string (an empty array is `read`, with no Groups);
+  - `elsewhere`: the token says its Groups are not in it: it has `_claim_names` with a member of the claim's name, or `hasgroups` `true` (what Microsoft Entra ID sends past its limit), and no claim that can be read;
+  - `unreadable`: the claim is there in another shape (an array with a member that is no string, a number, an object, `true`);
+  - `absent`: none of these. A claim whose value is `null` is as no claim.
+- **In every state but `read` the person signs in, with no Groups.** Nobody is refused for it. (More than 1,000 Groups, or one longer than 256 bytes, fails the sign-in as before.)
+- **The person is told.** `GET <sign-in address>/me`, `GET /v1/me` and `vibe whoami` have `"groups_read": "read" | "elsewhere" | "unreadable" | "absent"` (with the stand-in: `read`). `vibe whoami` in words says, for `elsewhere` and `unreadable`, that the company's sign-in has Groups for them that the platform could not read, and that what a Group would give them is not theirs here. On the Dashboard's list (`GET /`) a person whose state is `elsewhere` or `unreadable` has an element `data-vm-groups-notice="<state>"` saying the same and to ask a Platform administrator; with `read` and `absent` there is none.
+- **The Platform administrators are told.** `GET /v1/oidc` (and not `PUT`'s answer) has `"groups_read": { "read": <n>, "elsewhere": <n>, "unreadable": <n>, "absent": <n> }`: the people who have signed in, counted by the state of their last sign-in or renewal. The installation's page shows the four in an element `data-vm-groups-read` (`data-vm-count-read`, `-elsewhere`, `-unreadable`, `-absent` on it), and under it, in words: when any is `elsewhere` or `unreadable`, that the provider has Groups for those people that were not read, and that a Grant or a sharing given to a Group does not reach them; when nobody is `read` and somebody is `absent`, that no sign-in has carried Groups, that this provider may not send them, and that people can be named one by one.
+- **The log is told.** `{"event":"groups-not-read","user","state":"elsewhere"|"unreadable"|"absent","claim":"<the claim's name>"}`, level `warn`: at each sign-in whose state is not `read`, and at a renewal only when the state differs from the person's last.
+
+### What changes in earlier sections
+
+- "The tool signs in through the browser, and OIDC is connected from the tool: Connecting OIDC" and "Who is a Platform administrator"; "What Platform administrators see and stop: Who may"; "The Dashboard for Platform administrators: Who may", "The way in" and "The installation": who is a Platform administrator is this chapter's, wherever those say "the administrators' Group".
+- "Sign-in and sessions: Starting with OIDC": "Absent, or of another shape: no Groups" is "no Groups, and said" (above).
+- "Serving": `--administrators-group` stays the stand-in's.
+
+### What this does not close
+
+- Whether an address the identity provider does not vouch for may be named before a first sign-in (the next ticket; the default here binds unless the token says `email_verified` `false`).
+- User ids on the list across a connection to another provider: they stay as written and match whoever that provider gives the same id.
+- Sharing and the Contributors' list do not keep a pending address yet, and a Grant names a Group only (the next ticket). Groups of the platform, and asking a directory for a person's Groups, are the two after.
+- The command on the host is not in the program's log (the entry's `added_by` `host` and its time are the record).
+
+## A Grant is given to a person, a Group or everyone (ticket: A Grant is given to a person, a Group or everyone signed in)
+
+The second ticket of ADR 0025 (decisions 2 and 5). Until it, a Grant named a Group and nothing else, and sharing and the Contributors' list refused an address nobody had signed in with. It builds on "Resources and Grants", "Who is allowed", "The Operation log", "Lower seam: the Authorization decision", "Grants in full", "The Dashboard: a Resource's page and its Grants", "Contributors and sharing" and "The administrators' list, and Group information that is missing". What is marked "chosen by the agent" is technical and stands until somebody finds a reason against it.
+
+### Who holds a Grant
+
+- **A Grant on a Resource is held by one of four**: a Group, `{ "group": "<Group>" }`; a person, `{ "user": "<user id>" }`; **everyone signed in**, `{ "everyone": true }`; or an address nobody has signed in with yet, `{ "email": "<address>" }`, **pending** until that person's first sign-in ("Naming a person by their address, in every list", below). A user id, a Group and an address are read as the administrators' list reads them (1 to 256 bytes, no control character, an address with exactly one `@` and something on each side).
+- One holder holds at most one Grant on one Resource. A Group and a person of the same text are two holders, and so are a Group named `everyone` and everyone.
+- **A User holds on a Resource the highest level of the Grants that reach them**: the Grant held by them, the Grants held by their Groups as last read, and the Grant held by everyone. Everyone is every User who can sign in to the installation, as in sharing. A pending address reaches nobody.
+- **The Grant that decides** for a User, wherever this contract names one (`through`, below), is the one that gives them their highest level; when several give it, the person's own before a Group's, the Group first in byte order before another, a Group's before everyone's.
+- **At most 1,000 Grants on a Resource**, of the four kinds together ("Grants in full": `too-many`).
+- **A holder, wherever a Grant is answered** (the API, the tool's `--json`, a log record): `"group": "<Group>"`; or `"user": "<user id>"` (in an answer of the API also `"name"` and `"email"`, as the platform last read them at a sign-in, null when never or with the stand-in); or `"email": "<address>", "pending": true`; or `"everyone": true`. Exactly one of the four is there, and the other three members are left out, not null.
+- A Grant holds in every Application, covers the whole Resource, and is written by Platform administrators only, as before. Being a Platform administrator is still no Grant.
+
+### Naming a person by their address, in every list
+
+What "The administrators' list" says of `{ "email": "<address>" }` holds from this ticket on for **a Resource's Grants, whom an Application is shared with, and its Contributors**:
+
+- exactly one person the platform knows by that address: the entry (the Grant) kept is that person's, by their user id;
+- more than one: `409` `ambiguous-email`, with `error.entry`, nothing changed;
+- nobody: **it is kept pending**. `422` `unknown-email` is answered by nothing any more: "Contributors and sharing: On the platform's API" loses it, and `vibe share`, `vibe contributors add` and the Dashboard's sharing forms take such an address.
+- **A pending entry is answered** `{ "email": "<address>", "pending": true, "added_by", "added_at" }` in the two lists of an Application, and as a holder (above) in a Grant. The address is kept as it was first given; two addresses that differ only in letter case are one entry.
+- **A pending entry gives nothing until it is bound.** The Application is not opened by it, nobody is a Contributor by it, no operation is allowed by it. It counts like any entry: towards the 100 Contributors, the 1,000 entries of whom an Application is shared with and the 1,000 Grants of a Resource, and as an entry that is left (`last-contributor` is answered when no entry at all would be left, as before: so the last person may leave while a pending address stays, and until its person signs in nobody can change the Application; whether that should be refused is the product owner's, "May the last person leave an Application's Contributors while only an address nobody has signed in with is left?", and this is the default meanwhile). A repeat of an entry that is there, typed in another letter case, answers the address as it is kept, not as it was typed.
+- **Removing by address**: `{ "email": "<address>" }` in a `remove`, or in a revoke, names the person the platform knows by it (their entry goes), and when nobody is known by it, the pending entry of that address. More than one person: `ambiguous-email`.
+- **Binding.** At the sign-in or renewal whose ID token first brings the address (letter case ignored; not with `email_verified` `false`; with the stand-in never: all as "The administrators' list" says), **every pending entry of that address, in every list, becomes that person's in the same act as their record is written**: the session that sign-in makes opens what was shared with the address, changes what the address was a Contributor of, and holds its Grants, from its first request, with no restart and no second sign-in. Each entry keeps its place, its `added_by` and `added_at` (a Grant its level, `granted_by` and `granted_at`).
+  - When the person is in that list already, the pending entry goes and theirs stays. For a Grant: afterwards they hold **the higher of the two levels**, with the `granted_by` and `granted_at` of the Grant that gave it (nothing an administrator gave is lost, and nothing is given that none gave).
+  - The program's log has one record for each entry bound: `{"event":"pending-email-bound","list":"grants","resource":"<name>","user","email"}`, `{"event":"pending-email-bound","list":"sharing","application":"<name>","user","email"}`, `{"event":"pending-email-bound","list":"contributors","application":"<name>","user","email"}`, beside the administrators' one. `pending-email-not-bound` (reason `not-verified`) is written once a sign-in, whatever the number of entries, with `"list"` left out when the address is pending in more than one list.
+  - **Never on a guess.** When the platform database does not answer the binding, the sign-in fails as a sign-in fails when the person's record cannot be written, nothing is bound, and the next sign-in binds. The program never serves by a binding the database does not have.
+- **An address the provider says it did not check is not an address the platform knows a person by.** A person whose last sign-in or renewal brought `email_verified` `false` is not found by their address, in any list: naming it keeps a pending entry, which a later sign-in of theirs with the address vouched for binds. Their `email` is still shown where a person's entry is answered. (Chosen by the agent, so that naming an address before and after a person's first sign-in give the same; "The administrators' list" says it first, and it holds here for every list. Whether an unvouched address may be named at all is the product owner's: the issue "May a person be named by an email address the identity provider does not vouch for?".)
+
+### On the platform's API
+
+**Setting.** `POST /v1/resources/<name>/grants`, by a Platform administrator, with one holder and a level:
+
+```json
+{ "group": "sre", "access": "read" }
+{ "user": "<user id>", "access": "write" }
+{ "email": "ana@example.com", "access": "read" }
+{ "everyone": true, "access": "read" }
+```
+
+- Exactly one of `group`, `user`, `email`, `everyone` (`true` and nothing else); none, two, or another member: `400` `malformed`. `{ "group", "access" }` is what it was.
+- The answer is what it was, with the holder as answered in place of `group`: `{ "resource", "user", "name", "email", "access", "changed", "was" }`, `{ "resource", "email", "pending": true, "access", "changed", "was" }`, `{ "resource", "everyone": true, "access", "changed", "was" }`. An `email` the platform knows one person by is answered as that person's `user`. `was`, `changed`, the same level again, who set it and when, `too-many` and the order of refusals are those of "Grants in full"; `409` `ambiguous-email` comes after `malformed` and before `too-many`.
+- **`write` to everyone needs a person's confirmation.** `{ "everyone": true, "access": "write" }` changes nothing: `409` `confirmation-needed`, with `error.resource`, `error.confirm` (the text to type: the Resource's name) and `error.page` (the whole address of the Dashboard's page that asks for it, `https://dashboard.<domain>[:port]/admin/resources/<name>/everyone-write`), the message saying that every person who can sign in would be able to change what is in the Resource through any Application that declares it for writing, and that a person confirms it at a terminal (`vibe admin grant <name> --everyone --access write`) or on that page. It is made only by `{ "everyone": true, "access": "write", "confirm": "<the Resource's name>" }`; a `confirm` that is not the name exactly is the same `409`. This is asked every time, also when everyone holds `write` already. `confirmation-needed` comes after `not-found` and `malformed` and before anything is read or written.
+  - `confirm` with any other holder or level is `400` `malformed`, so that no caller sends it by habit.
+  - **What this holds**: no request, command or form makes this Grant without the Resource's name being said a second time on purpose; the tool has no option that supplies it and reads it from a terminal only, and the Dashboard reads it from a field a person types in. The API cannot tell who typed: a program that holds a Platform administrator's credential and writes `confirm` itself is not stopped by this, and is on record (`grant-set`, with who).
+  - `read` and `structure` to everyone are ordinary Grants and need none. A revoke needs none.
+- The program's log: `grant-set`, `grant-revoked` and `grant-unsettled` are what they were with the holder in place of `group`: `"group": "<Group>"`, `"user": "<user id>"`, `"email": "<address>"` (a pending one) or `"everyone": true`. `grant-set` for `write` to everyone has `"confirmed": true` and level `warn`.
+
+**Reading.** `GET /v1/resources/<name>/grants`: each entry is `{ <holder>, "access", "granted_by", "granted_at" }`. Order: everyone's Grant first, then Groups by Group in byte order, then people by user id in byte order, then pending addresses by address in byte order. `grants_more` and the 1,000 are what they were. The `grants` of `GET /v1/admin/resources` and `GET /v1/admin/resources/<name>` have the same entries in the same order (the first 200).
+
+**Revoking.** `DELETE /v1/resources/<name>/grants/<group>` is what it was (a Group). **`DELETE /v1/resources/<name>/grants?<who>`** revokes any holder's: exactly one of `group=<Group>`, `user=<user id>`, `email=<address>`, `everyone=true`, given once, percent-decoded as the `group` of `GET /v1/admin/grants` is. None, two, one given twice, a value that is none of its kind, or `everyone` with another value than `true`: `400` `malformed`. Another parameter is ignored. Answers `200` with `{ "resource", <holder>, "changed", "was" }`, with everything "Grants in full: Revoking a Grant" says (at once, under way, a revoke asked again, `not-found` first). `email=` names the person known by the address, else the pending Grant of that address; `409` `ambiguous-email` for more than one. The collection's path takes `GET`, `POST` and `DELETE` from this ticket on (`allow` of its `405` says the three).
+
+- **Revoking one holder's Grant leaves the others**: a person whose own Grant is revoked keeps what their Groups and everyone hold; when everyone's is revoked, each person keeps their own and their Groups'. The next operation is decided by what is left, with no renewal.
+
+**The Grants of one holder.** `GET /v1/admin/grants?<who>`, with exactly one of `group=`, `user=`, `email=`, `everyone=true` (read as the revoke reads them; `400` `malformed` otherwise). `?group=` is what it was. The others answer the holder in place of `"group"`:
+
+```json
+{ "user": "<user id>", "name": "...", "email": "...", "grants": [ { "resource", "kind", "access", "granted_by", "granted_at" } ] }
+{ "email": "ana@example.com", "pending": true, "grants": [ ... ] }
+{ "everyone": true, "grants": [ ... ] }
+```
+
+- `?user=` answers the Grants that person holds themselves: not those of their Groups (asked for by Group) nor everyone's (asked for with `everyone=true`). A user id nobody signed in with: `200`, `name` and `email` null, as a Group the directory may not have. `?email=` answers as the person's `?user=` when one person is known by the address, `409` `ambiguous-email` for more than one, else the pending Grants of the address (none: `"grants": []`).
+- Bounds, order (by Resource's name), "never guessed" and "from what the program holds in memory" are those of "Grants in full: The Grants of a Group".
+
+**What a User is told.** `your_access` in `GET /v1/resources` and `GET /v1/resources/<name>` is the highest level of the Grants that reach the asker (their own, their Groups', everyone's). `GET /v1/resources/<name>/structure` and `vibe pull` are decided by it.
+
+### Who is allowed
+
+"Operations on a shared database: Who is allowed" and its like for Storage keep their order and their reasons. What changes:
+
+- `no-grant` is answered when **no Grant that reaches the User is at the level needed**. `held` is the highest level the Grants that reach them give, or null. **The refusal gains `through`**: the Grant that decides (`{ "user": "<user id>" }`, `{ "group": "<Group>" }` or `{ "everyone": true }`) when `held` is not null, else null. Its `fix` names the Resource's contact, as before, and says that a Platform administrator can give access to the person, to a Group they are in, or to everyone.
+- **An Operation log entry gains `"through"`**: for an operation that came to the check of a Grant, the Grant that decided: the one that let it through, or for `no-grant` the one that gives `held` (null when `held` is null). Null for an operation refused before that check, for an operation on the Application's own database, and for every entry written before this ticket. `GET /v1/operation-log`, the Operation log's entries wherever else the API answers them, `vibe admin operation-log --json` and the Dashboard's page have it; the page's entry element has `data-vm-through="user" | "group" | "everyone"` when it is not null, and names the Group in its text, one step away.
+- **At once**, as "Who is allowed" says of any Grant written: a Grant given to a person or to everyone, and its revoke, hold for every operation decided after the `200`, also in a request already in flight.
+- The SDK: the `no-grant` refusal's type gains `readonly through: { readonly user: string } | { readonly group: string } | { readonly everyone: true } | null`, read from the wire as strictly as its other members (a type test and `sdk_*` hold it). The template's words for `no-grant` are unchanged.
+
+### Lower seam: the Authorization decision
+
+The crate `authz` keeps its interface with these changes; its tests in `crates/authz/tests/` are the test agent's.
+
+```rust
+/// Who holds a Grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Holder<'a> { User(&'a str), Group(&'a str), Everyone }
+
+#[derive(Clone, Copy, Debug)]
+pub struct Grant<'a> { pub holder: Holder<'a>, pub level: AccessLevel }
+
+pub struct Question<'a> {
+    // as before, and:
+    /// The id of the User whose request it is. Looked at only where `groups` is.
+    pub user: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision<'a> {
+    /// `through` is the Grant that decided; `None` on the Application's own database.
+    Allow { through: Option<Holder<'a>> },
+    Refuse(Reason<'a>),
+}
+
+// Reason<'a> as before, with:
+//   NoGrant { held: Option<AccessLevel>, through: Option<Holder<'a>>, needed: AccessLevel }
+
+pub fn decide<'a>(question: &Question<'a>) -> Decision<'a>;
+```
+
+- A Grant reaches the User when its holder is `User` of exactly `question.user`, `Group` of exactly one of `question.groups`, or `Everyone`. The order of the checks is unchanged. `through` is the Grant that decides, by the order of "Who holds a Grant" (the person's own, the Group first in byte order, everyone); it is `Some` exactly when a Grant reaches the User on a path that came to that check.
+- Its tests are a table over: each kind alone at each level against each level needed; two and three kinds together with each being the highest; equal levels (which is named); a `User` Grant of another id and a `Group` Grant of no Group of theirs reach nothing; a Group whose text is the User's id is not their own Grant; an empty `user`; the own database (`through` `None`).
+
+### The tool
+
+```
+vibe admin grant <resource> (--group <Group> | --user <id> | --email <address> | --everyone) --access <structure|read|write> [--json]
+vibe admin revoke <resource> (--group <Group> | --user <id> | --email <address> | --everyone) [--json]
+vibe admin grants (--resource <name> | --group <Group> | --user <id> | --email <address> | --everyone) [--json]
+```
+
+- Exactly one of the four says who (for `grants`, one of the five); none or two is exit code `2`, as is a value none of its kind could be. `--group` alone is what it was. The API's `ambiguous-email` and `confirmation-needed` end with `3`.
+- With `--json` each prints the API's answer. In words, `grant` and `revoke` say what they said, of the person (by name when the platform knows it, and by id), of the address (that the person will hold it from their first sign-in with that address, and that nobody holds it until then), or of everyone (that every person who can sign in holds it). `grants` prints one line a Grant, the holder marked with its kind (`group sre`, `user <id> (<name>)`, `pending ana@example.com`, `everyone`).
+- **`vibe admin grant <resource> --everyone --access write` asks a person.** The tool sends the Grant without `confirm` and is answered `confirmation-needed`. Then:
+  - **when its standard input and its standard error are both a terminal**, it writes to standard error what the Grant means (the API's message) and a line asking for the Resource's name to be typed, and reads one line from standard input. The name exactly (the line end and nothing else dropped): it sends the Grant with `confirm` and prints the answer as any `grant`, exit code `0`. Anything else, or the input's end: nothing is sent, the message says that nothing was changed, exit code `3`;
+  - **otherwise** it asks nothing and reads nothing: exit code `3`, the message (and, with `--json`, the API's refusal as it is, `error.reason` `confirmation-needed`) saying that this Grant is confirmed by a person, at a terminal with the same command or on the Dashboard's page, whose address it prints (`error.page`).
+  - The tool has no option, variable or file that supplies the name: `--yes`, `--confirm` and the like are exit code `2`, like any option it does not have.
+- `vibe share`, `vibe unshare`, `vibe contributors add` and `remove` take an address nobody signed in with: their answers show the pending entry, and in words say that the person will open (or be a Contributor of) the Application from their first sign-in with that address. `vibe show` marks a pending entry as one.
+
+### The Dashboard
+
+**A Resource's page (`GET /admin/resources/<name>`)** and the list (`GET /admin/resources`) show every kind of Grant. Each Grant's element has **`data-vm-holder="group" | "user" | "email" | "everyone"`** and `data-vm-grant="<the Group, the user id, the address, or everyone>"`, with `data-vm-access`, `data-vm-granted-by` and `data-vm-granted-at` as before, in the API's order. A Group has the mark of a Group; a person is shown by name when the platform knows it, with their address and their id; a pending address has an element `data-vm-pending` saying that nobody holds this until the person signs in with that address; everyone's says "Everyone who can sign in", and at `write` has the mark of a danger (`--danger`) and the words that every person who can sign in can change what is in the Resource. The empty state says that nobody holds a Grant.
+
+- **The form that sets a Grant** (`form[data-vm-form="grant"]`, `action="/admin/resources/<name>/grants"`) has: a `select name="kind"` (label "Give access to"; `A Group`, `A person, by email address`, `A person, by user id`, `Everyone who can sign in`, with values `group`, `email`, `user`, `everyone`; `group` chosen first), a text input `name="who"` (label "Group, address or id"; words under it say that it is left empty for everyone), the `select name="access"` and the button, as before. The field `group` is no longer the form's.
+- **Setting (`POST /admin/resources/<name>/grants`)**, fields `kind`, `who`, `access`: the change the API makes. Made: `303` to `/admin/resources/<name>?changed=granted | changed | nothing&<kind>=<who>` (`&everyone=true` for everyone; an address the platform knew a person by is answered as `user=<their id>`). A field that is not taken is `400` with `data-vm-field-error="kind" | "who" | "access"` beside it and what was typed and chosen kept: a `kind` that is none of the four, missing or given twice; a `who` that is none of its kind, missing for the three that need one, **not empty for `everyone`**, or given twice; `access` as before. `409` pages for `too-many` and `ambiguous-email` (`data-vm-error`, a link back).
+- **`write` to everyone is asked for on a page of its own.** The form sent with `kind=everyone` and `access=write` and no field `confirm` changes nothing and is answered `303` to **`GET /admin/resources/<name>/everyone-write`**: a page with no `nav[data-vm-admin-sections]`, its `<h1>` "Give everyone write access to <name>?", an element `data-vm-confirm="<name>"` and `data-vm-holder="everyone"`, saying in a few words that every person who can sign in to the installation will be able to change what is in the Resource, through any Application that declares it for writing; that this holds at once; and that revoking it takes it back. One `form[data-vm-form="everyone-write"]`, `method="post"`, `action="/admin/resources/<name>/grants"`, with hidden `kind=everyone` and `access=write`, **a text input `name="confirm"`** (label: "Type the Resource's name to confirm"; never filled in by the page; `autocomplete="off"`), and one button, "Give everyone write access" (a `--danger` fill), and a quiet link `a[data-vm-back]` to the Resource's page, "Do not give it".
+  - `POST` with `confirm` equal to the name: made, `303` to the Resource's page with `changed=granted | changed | nothing&everyone=true`, the `grant-set` record with `"confirmed": true` and the administrator's id.
+  - `POST` with a `confirm` that is not the name (empty too), or given twice: `400`, the same page with `data-vm-field-error="confirm"`, what was typed kept, nothing changed.
+  - `confirm` sent with another kind or level is not looked at (a field that form does not have).
+  - No such Resource: `404`. Another method on the page's path: `405`, `allow: GET, HEAD`. From another origin, or by someone who is not a Platform administrator: refused as every form of these pages, nothing changed.
+- **Revoking**: each Grant's `a[data-vm-revoke]` goes to `/admin/resources/<name>/revoke?<kind>=<value>` (`group=`, `user=`, `email=`, `everyone=true`: exactly one, else the page's `400`); the confirming page names the holder in its words (`data-vm-holder` and `data-vm-grant` on its element beside `data-vm-confirm`; `data-vm-group` stays for a Group), its form has the same one hidden field, and the `POST` answers `303` with `changed=revoked | nothing&<kind>=<value>`. `?group=` is what it was.
+- The notice (`data-vm-notice`) is shown for `changed` with exactly one of `group`, `user`, `email`, `everyone=true`, and names the holder.
+- **An Application's page**: a pending address among its Contributors or whom it is shared with is an element `data-vm-contributor="email"` or `data-vm-shared="email"` with `data-vm-id="<address>"` and `data-vm-pending`, saying that the person is not signed in here yet. The sharing form takes such an address (`303`, as any added entry); no page says `unknown-email`. (The Contributors are shown there and changed with the tool: "Sharing from the Dashboard".)
+- **How the pages look**: all of "How the pages look" holds; the new page and the form are made with the repository's `ui-ux` skill; `browser_look` and the 320-pixel walk gain the Resource's page with the four kinds of Grant and the page that asks for the name, with and without its field error.
+
+**A browser walk** (`browser_admin.rs`, one more step, over HTTPS with OIDC): the administrator gives a person who has never signed in `read` by their address (the Grant is on the page, pending); that person signs in in a browser of their own and their first request through a fixture Application reads the Resource; the page then shows the Grant as theirs. The administrator chooses everyone and `write`, is shown the page that asks, types a wrong name (the field error, nothing given), types the name (the Grant is on the page with its danger mark); a third person in no Group writes through the Application; the administrator revokes everyone's Grant through its confirmation and that person's next write is `no-grant`.
+
+### What changes in earlier sections
+
+- "Resources and Grants": "`POST /v1/resources/<name>/grants` ... with `{ "group": "<Group>", "access" }`" takes one of four holders; "A User holds the highest level any of their Groups is granted" becomes the highest of the Grants that reach them. "Who is allowed": "`no-grant`: No Group of the User holds a Grant at the level needed" becomes "no Grant that reaches the User"; the refusal gains `through`. "The Operation log": the entry gains `through`. "Lower seam: the Authorization decision": the interface above.
+- "Storage: Grants on it" and "Storage: Who is allowed": the same four holders, the same decision; `structure` to anyone on a Storage Resource is still `malformed`; `write` to everyone on a Storage Resource needs the same confirmation.
+- "Grants in full": the answers and records name a holder; `DELETE` on the collection; `GET /v1/admin/grants` takes one of four; "at most 1,000 Grants" counts all kinds; "The tool" and "The Dashboard: a Resource's page and its Grants" as above (the form's field `group` becomes `kind` and `who`; the notice's and the revoke's `group=` stays for a Group).
+- "Contributors and sharing": `unknown-email` is gone; an entry may be pending; "Nothing checks that such a person or Group exists" stays true of a user id and a Group.
+- "The administrators' list": "(Sharing and the Contributors' list still answer `unknown-email` there until the next ticket.)" is done, and "sharing and the Contributors' list answer `unknown-email` for such an address" becomes: they keep it pending, as the administrators' list does.
+- "What else the log records": the records above.
+
+### What this does not close
+
+- **Groups of the platform** and what they change in every list: the next ticket. **Asking the directory**: the one after.
+- **What a person reaches, in one answer** (their own Grants, their Groups' and everyone's together): the platform holds a person's Groups in their sessions, as last read, and has no one list of them; `?user=`, `?group=` and `?everyone=true` are asked for separately until the ticket on asking the directory says what the platform knows of a person's Groups.
+- **The local run's test Users file** (`vibe.dev.json`) names Groups only: a Grant to one test User is written there as a Group of one, as `vibe pull` writes the Builder's own.
+- **A Grant that ends by itself, a reason for a Grant, the Resource's owner writing Grants**: as ADR 0023 and ADR 0025 leave them.
+- **Whether an address the identity provider does not vouch for may be named**: the product owner's issue; the default here is above.
+
+## Groups of the platform (ticket: Groups of the platform)
+
+The third ticket of ADR 0025 (decisions 1, 2 and 4). Until it, a Group was a name the identity provider reported at a sign-in and nothing else, so a company whose provider reports none could name people one by one only. It builds on "The administrators' list, and Group information that is missing", "A Grant is given to a person, a Group or everyone" and "Contributors and sharing". What is marked "chosen by the agent" is technical and stands until somebody finds a reason against it.
+
+### A Group has a source
+
+- **A Group is from the directory or of the platform.** A Group **from the directory** is what it was: a name the identity provider reports for a person at their sign-in and renewal (with the stand-in: a name the request states); the platform keeps no list of them and cannot change who is in one. A Group **of the platform** is made in the platform by a Platform administrator, and its members are kept there by hand.
+- **The two are two Groups, also when they have one name.** Wherever a Group is named (a Grant, whom an Application is shared with, its Contributors, the administrators' list) the entry says which:
+  - in a request: `{ "group": "<name>" }` names the Group from the directory, as ever; `{ "group": "<name>", "source": "platform" }` the Group of the platform (`"source": "directory"` may be said; another word is `400` `malformed`);
+  - **in every answer and every log record a Group has `"source": "directory" | "platform"` beside `"group"`**, from this ticket on, for both kinds. The one exception is the four `group-*` records of a Group of the platform's own life (below), whose Group is always the platform's.
+- **A User is in** the Groups from the directory their sign-in holds, as last read, **and in the Groups of the platform they are a member of now**. Every rule that says "one of their Groups" means both: who is a Platform administrator, who is a Contributor, who can open an Application, which Grants reach a User, and `through` in a refusal and in the Operation log (`{ "group", "source" }`).
+- **A change of a Group of the platform's members holds at once**: from the next request at the latest, and for the later operations of a request already in flight, with no renewal and no sign-in again, as a Grant written does. A person taken out loses at once what only that Group gave them.
+- Naming a Group of the platform **that does not exist** is refused: `422` `unknown-group`, with `error.entry`, nothing changed, wherever an entry is taken: where one is added and where one is taken away alike (a Grant set and a Grant revoked, by the API, the tool and the Dashboard; `add` and `remove` of the administrators' list, of whom an Application is shared with and of its Contributors), so that a revoke or a removal that names a Group that is not there is told so, not answered as nothing to do. (A Group from the directory is still not checked: the platform cannot know it.)
+- **Order where Groups are in order** (a Resource's Grants, `through` among Groups that give the same level): by name in byte order, and of two of one name the one from the directory first.
+
+### A Group of the platform
+
+- Its **name** is a Group's: 1 to 256 bytes, no control character, compared exactly. Its **description**: optional text, at most 1,024 bytes, no control character but a line end.
+- Its **members** are people: `{ "user": "<user id>" }`, or `{ "email": "<address>" }`, resolved, kept pending and bound at a sign-in exactly as in every list ("Naming a person by their address, in every list": the log's `pending-email-bound` has `"list":"group-members","group":"<name>","source":"platform"`). A pending address is a member of nothing until it is bound. A Group is not a member of a Group, and there is no `everyone`.
+- **Bounds** (chosen by the agent): at most 1,000 Groups of the platform; at most 1,000 members in one, pending addresses counted; `409` `too-many` beyond either, with what would have been added, as elsewhere.
+- **What a decision costs**: the program holds the Groups of the platform and their members in memory, in step with the platform database it alone writes ("The program decides from what it holds in memory", "A write whose answer is lost"): a request adds no read of the platform database for them, and whether a User is in a Group named by an entry is one look-up, whatever the number of Groups they are in. A change whose answer is lost is never decided on a guess: while the program does not know a Group's members, an operation or a page that would be decided by an entry naming that Group is answered as one whose Grants it does not know is (`grants-unknown` for an operation; `503` with `retry-after` for opening an Application, an administrators' route or a listing), until it has read the Group back, within the bounds of that section. A listing of Applications (`GET /v1/applications`, the Dashboard's list) is decided by the entries of every Application, so in that window it is `503` for everyone who asks, whatever makes them a Contributor (chosen by the agent: the program does not first look for which Applications name a Group). A decision about one Application for a person its own entry names (not a Group) is not held back. What a User is told of their own Groups of the platform is not guessed either: meanwhile `GET /v1/me` is `503` `unavailable` with `retry-after` (its `error.message` says that the Groups of the platform are being read again after a change whose answer was lost), `<sign-in address>/me` is the plain `503` page with `retry-after`, and `vibe whoami` ends as it does on any `503` of the API.
+
+### On the platform's API
+
+| Request | By | Answer |
+|---|---|---|
+| `GET /v1/groups` | every signed-in User | `200` `{ "groups": [ { "name", "description", "source": "platform" } ] }`, by name: every Group of the platform, so that someone sharing an Application can name one. Nothing of the members |
+| `POST /v1/groups` with `{ "name", "description" }` (`description` optional) | a Platform administrator | `201`, the Group as below, with no member. `409` `name-taken`; `400` `malformed`; `409` `too-many` |
+| `GET /v1/groups/<name>` | a Platform administrator | `200`, the Group as below. `404` `not-found` |
+| `POST /v1/groups/<name>` with `{ "description" }` | a Platform administrator | `200`, the Group as below |
+| `POST /v1/groups/<name>/members` with `{ "add": [...], "remove": [...] }` | a Platform administrator | `200`, the Group as below with `added` and `removed` |
+| `DELETE /v1/groups/<name>` | a Platform administrator | `200` (below) |
+
+The name in a path is percent-encoded as a Grant's Group is. Everyone else on an administrators' request: `403` `not-an-administrator` (`401` without a sign-in); another method: `405` with `allow` (`GET, POST` for `/v1/groups`; `GET, POST, DELETE` for `/v1/groups/<name>`; `POST` for its `/members`). A Group made without `description` has `"description": ""`. `too-many` for members has `error.entries`, those it would have added; for a Group too many it has nothing more.
+
+```json
+{ "name": "sre", "source": "platform", "description": "...", "created_by": "<user id>", "created_at": "<RFC 3339, UTC>",
+  "members": [ { "user": "<id>", "name": "...", "email": "...", "added_by": "<user id>", "added_at": "..." },
+               { "email": "ana@example.com", "pending": true, "added_by": "...", "added_at": "..." } ],
+  "named_by": { "administrators": false,
+                "grants": [ { "resource": "devops", "access": "read" } ],
+                "shared_with": [ "incident-board" ], "contributors": [ "incident-board" ] } }
+```
+
+- `members` are in the order they were added; `named_by` says every entry that names this Group: whether the administrators' list does, its Grants by Resource, and the Applications it is shared with and is a Contributor of, by name.
+- **Members** change as the Contributors do: `add` and `remove` together 1 to 100 entries, whole or not at all; one that is there added, or one that is not removed, changes nothing; `added` and `removed` as there; `400` `malformed` for an entry that is no person's, the same person in both, neither or none; `409` `ambiguous-email`; `409` `too-many`. A Group may be left with no member, also one the administrators' list names: the list still has its entry, a Group from the directory can be as empty without the platform knowing, and the host's command is the way back (chosen by the agent). The tool and the page say so, in words, when a change leaves a Group on the administrators' list with no member.
+- **Removing a Group** removes with it, in the same act, every entry that names it, and answers what went: `{ "removed": { the Group as above, with its members and `named_by` as they were } }`. It is refused, with nothing changed: `409` `last-administrator` when the administrators' list would be left with no entry (`error.entries` has the one entry that would have gone, the Group's, as the list's own refusal has); `409` `last-contributor`, with `error.applications`, when an Application's Contributors would be left with no entry. A Group removed and made again under the same name is a new Group: no entry names it and it has no member.
+- The program's log: `{"event":"group-created","group","by"}`, `{"event":"group-changed","group","by"}` (its description), `{"event":"group-members-changed","group","by","added","removed"}`, `{"event":"group-removed","group","by","named_by"}`; each when something changed and never otherwise. Every other record that names a Group has `source` beside it.
+- **What a User is told**: `GET /v1/me`, `<sign-in address>/me` and `vibe whoami` gain `"platform_groups": [ "<name>", ... ]`, by name, the Groups of the platform they are a member of now; `groups` stays what the directory said at their last sign-in.
+- **With the stand-in** Groups of the platform work as with OIDC, with members by user id (an address stays pending, as in every list there); the Groups a request states are Groups from the directory.
+
+### The lower seam
+
+`authz::Holder` gains `PlatformGroup(&'a str)`, and `Question` gains `pub platform_groups: &'a [&'a str]` (the Groups of the platform the User is a member of now). A `PlatformGroup` Grant reaches the User when its name is exactly one of `platform_groups`, and never through `groups`; a `Group` Grant never through `platform_groups`. Among Grants that give the same level: the person's own, then Groups by name with the directory's first of two of one name, then everyone. Its tests gain the rows for it.
+
+### The tool
+
+```
+vibe groups [--json]
+vibe admin group create <name> [--description <text>] [--json]
+vibe admin group show <name> [--json]
+vibe admin group describe <name> --description <text> [--json]
+vibe admin group members add <name> (--user <id> | --email <address>)... [--json]
+vibe admin group members remove <name> (--user <id> | --email <address>)... [--json]
+vibe admin group remove <name> --yes [--json]
+```
+
+- `vibe groups` is every User's; the rest need a Platform administrator. Exit codes as "The tool: Every command"; the API's refusals end with `3`. With `--json` each prints the API's answer as it is.
+- `remove` without `--yes` is exit code `2`. In words it says what went with the Group: its members, and every Grant, sharing, Contributors' entry and the administrators' entry that named it.
+- **Every command that names a Group takes `--platform-group <name>` beside `--group <Group>`**: `vibe admin grant`, `revoke`, `grants`; `vibe admin administrators add` and `remove`; `vibe admin connect-oidc --administrator-platform-group <name>`; `vibe share`, `unshare`, `vibe contributors add` and `remove`; `vibe setup administrator --platform-group <name>` (which is refused, exit code `1`, `unknown-group`, for a Group that is not there). In words, a Group is printed with its source wherever both could be meant, which is every listing of entries (a Resource's Grants, the Grants of a Group, the administrators' list, whom an Application is shared with, its Contributors, `through`): `group sre (directory)`, `group sre (platform)`.
+- In a query (`GET /v1/admin/grants`, `DELETE /v1/resources/<name>/grants`), a Group of the platform is `group=<name>&source=platform`; the answer of `GET /v1/admin/grants?group=` says the Group with its `source`, as every answer does.
+
+### The Dashboard
+
+- **`GET /admin/groups`**, a section of the administrators' pages ("Groups" in `nav[data-vm-admin-sections]`, `data-vm-section="groups"`, after "Resources"): every Group of the platform, each an element `data-vm-group="<name>"` with its description, how many members it has (`data-vm-members="<n>"`) and its name as the link `a[data-vm-details]` to its page; words saying that these are the platform's own Groups, kept here by hand, and that Groups from the company's directory are named where access is given and are not listed here. One `form[data-vm-form="group"]` (`action="/admin/groups"`; `input name="name"`, `textarea name="description"`, since a description may have line ends; button "Make Group") makes one: `303` to its page with `?changed=created`; a field not taken: `400` with `data-vm-field-error="name" | "description"` and what was typed kept; `409` pages for `name-taken` and `too-many`. With none: an empty state saying what a Group of the platform is for.
+- **`GET /admin/groups/<name>`**: its `<h1>` the name; its description, in one `form[data-vm-form="describe"]` (`action="/admin/groups/<name>"`; `textarea name="description"` holding it; button "Save description": `303` to the Group's page with `?changed=described`, or `nothing` when it was the same; over the bound or with a control character: `400` with `data-vm-field-error="description"` and what was typed kept); **its members**, each an element `data-vm-member="user" | "email"` with `data-vm-id`, shown as a person is everywhere, with who added them and when, and a link `a[data-vm-remove]` to `/admin/groups/<name>/members/remove?<kind>=<value>` (a page that asks, then `POST`, as an administrator is removed); one `form[data-vm-form="member"]` (`action="/admin/groups/<name>/members"`; `select name="kind"` with `email`, `user`; `input name="who"`; button "Add member"); **what names it** (`data-vm-named-by`: the administrators' list, each Grant with a link to the Resource's page, each Application); and one step away, a link `a[data-vm-remove-group]` to **`GET /admin/groups/<name>/remove`**, the page that asks: its `<h1>` "Remove the Group <name>?", what goes with it (the members, and each entry that names it, listed), one `form[data-vm-form="remove-group"]` with one `--danger` button "Remove <name>", and a quiet link back. `POST /admin/groups/<name>/remove`: `303` to `/admin/groups?changed=removed&group=<name>`; `409` pages for `last-administrator` and `last-contributor` naming what would be left empty.
+- **Wherever a page takes a Group** (the Grant form and the revoke beside a Grant, the administrators' form, the sharing form of an Application's page; the Contributors have no form on the Dashboard: "Sharing from the Dashboard"), the `select name="kind"` gains `A Group of the platform` with the value `platform-group`, and `A Group` reads "A Group from the directory"; an unknown one is refused with the API's status, `422`, and its reason `unknown-group`, in each page's own form of a refusal: on the Grant form and the administrators' form, the form's page again with `data-vm-field-error="who"` beside the field and what was typed kept; on an Application's page (sharing), the refusal page of "Sharing from the Dashboard" with `data-vm-error="unknown-group"`; a revoke that names a Group of the platform that does not exist (no page offers one: a request written by hand) is the Grants' refusal page with `422` and `data-vm-error="unknown-group"`, not a redirect that says nothing changed. Its words say that no Group of the platform has that name and where they are made (for a Platform administrator, the link). Wherever a page shows a Group, a Group of the platform has `data-vm-holder="platform-group"` (a Grant), `data-vm-administrator="platform-group"`, `data-vm-contributor="platform-group"`, `data-vm-shared="platform-group"`, and a mark of its own that says, also to a screen reader, that it is the platform's; links and redirects name it `platform-group=<name>`.
+- After a member is added or removed: `303` to the Group's page with `?changed=added | removed | nothing`, where an element `data-vm-notice="<value>"` says so (as it does for `created` and `described`). Each `409` page has `data-vm-error="<reason>"` in words and a link `a[data-vm-back]`: to the Group's page, or to `/admin/groups` when the Group was not made. Another method is `405` with `allow`: `GET, HEAD, POST` for `/admin/groups`, for a Group's page and for a Group's remove pages, `POST` for `/admin/groups/<name>/members`.
+- The pages keep everything of "The Dashboard for Platform administrators" (who is refused, the origin rule, bounds, headers, escaping, `405`, the `503`) and of "How the pages look"; they are made with the repository's `ui-ux` skill; `browser_look` and the 320-pixel walk gain the list, a Group's page with members and what names it, and the page that asks before a Group is removed.
+- **A browser walk**, over HTTPS with OIDC, with a provider that reports no Group at all: the administrator makes a Group, adds two people (one by an address that has not signed in yet), gives the Group `read` on a Resource and shares an Application with it; both people, each in a browser of their own, open the Application and read the Resource; the administrator takes one out and that person's next request is refused, with no sign-in again; the administrator removes the Group through its page, which lists the Grant and the sharing, and the other person's next request is refused.
+
+### What changes in earlier sections
+
+- Every answered entry and record that names a Group gains `source` ("Contributors and sharing", "Grants in full", "The administrators' list", "A Grant is given to a person, a Group or everyone": the holder `"group"` has `"source"` beside it). An entry in a request without `source` means the directory's, so every earlier request means what it meant.
+- "Who is a Platform administrator", "A User is a Contributor", "A User can open", "A User holds on a Resource": "their Groups" are both kinds. "It does not wait for a session to be renewed" is true of a Group of the platform's members too.
+- "The administrators' list": `last-administrator` counts a Group of the platform as an entry, also one with no member; `vibe setup administrator` is the way back.
+- `GET /v1/me` and its like gain `platform_groups`.
+- "Who is allowed" and the SDK: `through` naming a Group is `{ "group": "<name>", "source": "directory" | "platform" }`, in the `no-grant` refusal, the Operation log entry (a Group that decided before this ticket reads `directory`) and the SDK's type, whose Group member gains `readonly source: "directory" | "platform"` (its type test and `sdk_*` hold it).
+- "Naming a person by their address, in every list": a Group of the platform's members are one more list. A pending member is bound at the sign-in that brings the address, in the same act as the others, and `pending-email-not-bound` counts it among the lists.
+
+### What this does not close
+
+- **A Group of the platform whose members come from the directory** (a rule, a sync, SCIM): ADR 0025, "What was considered and not taken". **Asking the directory** for a person's Groups: the next ticket.
+- **The local run** has no Groups of the platform: the Groups of its test Users file (`vibe.dev.json`) are Groups from the directory, as the stand-in's are, and `through` says `directory` there.
+- **A Group that is a member of a Group.** Not built: who is in a Group is one list of people.
+- **Who else may keep a Group's members** (a Group's own owner): only Platform administrators, by decision 4.
+- **A page for a person** ("everything this person is in and reaches"): with the ticket on asking the directory, which says what the platform knows of a person's Groups from the directory.
+
+## Asking the directory for a person's Groups (ticket: Where the directory can be asked, it is asked)
+
+The fourth ticket of ADR 0025 (decision 6). Until it, a person's Groups from the directory were whatever one claim of the ID token held, and a token that said "elsewhere" (Microsoft Entra ID past its limit) or a provider that sends none (Google) left the person with none. It builds on "Signing in with OIDC", "The administrators' list, and Group information that is missing", "A Grant is given to a person, a Group or everyone" and "Groups of the platform". What is marked "chosen by the agent" is technical and stands until somebody finds a reason against it. **Nothing here was run against a real Entra or Google tenant**: the two directories are stand-ins in the test rig, made from Microsoft's and Google's documentation as `docs/research/enterprise-access-without-idp-groups.md` cites it.
+
+### A connection says where a person's Groups come from
+
+- A connection has **`directory`**, one of:
+  - absent (or `null`): **the claim alone**, as before. What the token does not hold is said ("Group information that is missing is said") and nothing is asked.
+  - `{ "kind": "entra", "ask": "when-elsewhere" | "always" }`: **Microsoft Entra ID**. `when-elsewhere` (what is meant without `ask`): the claim is read, and Microsoft Graph is asked only for a person whose token says its Groups are elsewhere. `always`: Graph is asked for every person and the claim is not read.
+  - `{ "kind": "google", "key": { <the service account's key, as Google gives the file> }, "subject": "<an administrator's address>" }`: **Google Workspace**, asked with the company's key. `subject` is optional: the administrator the key acts for, when the company set the key up with domain-wide delegation; without it the key asks as itself.
+- `PUT /v1/oidc` takes `directory` (optional); a connection over an earlier one that does not say `directory` has none (a connection is put whole, as its other members are). `400` `malformed`: another `kind`, another `ask`, a member the kind does not have, a `key` that is no service account's key (`type` `service_account`, `client_email`, `private_key` a PEM of an RSA private key, `token_uri`), a `subject` that is no address, a key over 16 KiB. The directories' addresses are Microsoft's and Google's; **for tests and for a national cloud** each kind takes `"endpoint": "<URL>"` (Graph's root, the Directory API's root), and a Google key's own `token_uri` is where its token is asked: each `https`, or `http` on a loopback address, by the issuer's rule (`400` `invalid-endpoint` otherwise).
+- **The key is a secret.** It is kept sealed under the installation's key as the client secret is, is never answered, printed or logged, and is replaced by connecting again. `GET /v1/oidc` and `PUT`'s answer have `"directory": { "kind": "google", "client_email": "<the key's>", "key_id": "<the key's private_key_id>", "subject" }` (or `{ "kind": "entra", "ask" }`, or `null`): what an administrator needs to tell which key is in use, and nothing that signs. Without the installation's key no connection is stored at all, as before. The key is used for one thing: a token of the scope `https://www.googleapis.com/auth/admin.directory.group.readonly`, to read the Groups of a person who signs in.
+- The tool: `vibe admin connect-oidc ... [--directory entra [--directory-ask when-elsewhere|always] | --directory google --google-key-file <path> [--google-subject <address>]] [--directory-endpoint <URL>]`. The key's file is read by the tool and sent over the connection the command already uses (the setup credential's loopback rule, or HTTPS); it is never an argument. The file missing, unreadable, over 16 KiB, or not the JSON text of a key file: exit code `1` before anything is sent.
+- The installation's page shows the directory's kind, `ask` or the key's `client_email` and `key_id`, and never the key.
+
+### How each directory is asked
+
+- **When.** At each sign-in and at each renewal, after the ID token holds and before the session is written or renewed: where a person's Groups were read from the token until now. Nothing is asked at any other time, and never for a person who is not signing in or being renewed.
+- **Microsoft Entra ID** is asked with **the person's own access token**, which the token endpoint gave with the ID token: the platform holds no key that reads the company's directory. `GET <Graph>/v1.0/me/transitiveMemberOf?$select=id,displayName&$top=999`, following `@odata.nextLink` (which must be under the same root), and of what is answered the members whose `@odata.type` is `#microsoft.graph.group` are the person's Groups (directory roles and the like are left out; the request is not cast to Groups, which Graph answers only as an advanced query; chosen by the agent). A Group is known by its **object id** (`id`); `displayName` is its name, null when Graph does not give it: Microsoft's page says that an object of a type the application may not read is answered with its type and id alone, so the id needs `User.Read` only and the name a permission the company's administrator consents to (which one was not read on Microsoft's pages: not verified). Memberships through nested Groups are counted, as in the token's own claim. A token endpoint that gives no access token leaves nothing to ask with: the directory did not answer (`unreadable`; chosen by the agent). The connection's scopes must let the access token ask this (`User.Read`); the tool adds `User.Read` to the scopes when `--directory entra` is given and `--scopes` does not have it.
+- **Google Workspace** is asked with a token the platform gets for the key: a JWT signed with the key (`RS256`; `iss` the key's `client_email`, `scope` as above, `aud` the key's `token_uri` (Google's own is `https://oauth2.googleapis.com/token`), `iat` now, `exp` 60 seconds later, `sub` the `subject` when there is one), exchanged at `token_uri` (`grant_type` `urn:ietf:params:oauth:grant-type:jwt-bearer`); the token is kept in memory until 60 seconds before it ends and asked again then, never stored. Then `GET <Directory API>/admin/directory/v1/groups?userKey=<the address of the person's ID token>&maxResults=200`, and again with `pageToken` while the answer has a `nextPageToken`. `userKey` is the token's `email` (Google's page: "Email or immutable ID of the user"; that the ID token's `sub` is that ID is not said on the pages read, so the address is used; a token without `email` is asked with its `sub`; chosen by the agent). A Group is known by its **`id`**; its name is `name`, and its address (`email`) is kept beside it. **The Groups counted are those this request answers**: Google's page does not say whether memberships through nested Groups are among them, and another product's documentation says they are not; the API that answers nested ones is not in every edition and is not asked (chosen by the agent).
+- **Bounds** (chosen by the agent): the whole question, with the key's token when one must be asked, ends within the 10 seconds a renewal has; each answer is read to at most 1 MiB; at most 20 pages (a twenty-first is the directory not answering, with the reason `too-large`); more than 1,000 Groups, or a Group's id longer than 256 bytes, fails the sign-in as it does from a claim. The calls are made as the provider's are (`crate::client`: TLS with the trust the installation has, no redirect followed).
+- **A directory Group in an entry is its id.** With a directory that is asked, `{ "group": "<id>" }` (source `directory`) names the Group by the id the directory gives, wherever a Group is named. With the claim alone a Group stays the claim's text, as before. **A connection's Groups are not translated**: changing a connection's `directory` (or its claim) leaves every entry as it is, naming what it named; an entry that names no Group the new way gives reaches nobody until it is changed (the installation's page says so beside the directory, in an element `data-vm-directory-entries`, when entries of the source `directory` exist).
+
+### Names of directory Groups
+
+- The platform keeps **what it was told of each directory Group** a sign-in or renewal brought: its id, its name and, for Google, its address, with when it was last seen. At most 50,000, the longest unseen dropped first (chosen by the agent). It is what was seen, not the directory: a Group nobody who signed in is in is not there, and a name is as old as its last sight. `seen_at` is good to the hour: a Group seen again with the same name within an hour of its `seen_at` is not written again (chosen by the agent, so that a renewal does not rewrite a person's every Group). A connection that changes its directory empties it: the kind, or, the kind staying, the directory behind it (another `issuer`, another `endpoint` of the directory, for Google another key's `client_email` or another `subject`); the ids of one directory mean nothing in another, and a Group of the old one must not be offered for a Grant that would reach nobody. A new client id or client secret alone, or the same key put again, empties nothing (chosen by the agent). A name or an address the directory gives is kept when it is not empty and at most 1,024 bytes; an empty or longer one is as if none was given (`display_name` null; chosen by the agent).
+- **Wherever an entry or `through` naming a directory Group is answered**, it has `"display_name": "<name>" | null` beside `"group"` and `"source": "directory"` (null when the platform was never told a name; always null with the claim alone): a Grant's holder, an entry of sharing, of the Contributors and of the administrators' list, `GET /v1/admin/grants?group=`, and `through` of an Operation log entry as the API answers it (the name as the platform knows it when the entry is read). **What Application code is handed does not gain it**: `through` of the `no-grant` refusal and the SDK's type stay `{ "group", "source" }`, since code compares the id. The Dashboard shows the name with the id under it in an element `data-vm-group-id="<id>"`, and the id alone when there is no name. The tool's words show `<name> (<id>)`.
+- `GET /v1/directory-groups`, by a Platform administrator: `200`, `{ "groups": [ { "group": "<id>", "display_name", "email" (Google), "seen_at" } ], "more": <bool> }`, by name then id, at most 1,000; `?q=<text>` (at most 256 bytes, `400` `malformed` past it) keeps those whose name, address or id holds the text, letter case ignored. So that an administrator can find the id of a Group by its name. `vibe admin directory-groups [--query <text>] [--json]` prints it; the Dashboard's Groups section (`/admin/groups`) lists them under the platform's own, each with its id to copy, and says that these are the Groups the directory has told the platform of so far.
+- `GET /v1/me`, `<sign-in address>/me` and `vibe whoami --json` gain `"directory_groups": [ { "group": "<id>", "display_name" } ]`, the person's Groups from the directory with their names, in the order of `groups` (which stays the ids alone, as Application code sees them).
+
+### A directory that refuses or does not answer
+
+A person's Groups from the directory are read to one of the states of "Group information that is missing is said", which gains three:
+
+- **`asked`**: the directory answered; the Groups are its answer (an empty answer is `asked`, with no Groups).
+- **`refused`**: the directory said no (`401`, `403`, or any other `4xx` but `408` and `429`; for Google also when the key's token is refused): the platform is not allowed to ask, which is a matter of how the connection or the company's directory is set up, and asking again changes nothing. **The person signs in, or is renewed, with no Groups from the directory**, as in every state where the token's Groups could not be read: nobody is refused for it, and what a directory Group would give them is not theirs. Their own Grants, entries by their id and Groups of the platform are untouched.
+- A directory that **does not answer** (not reached, late, `408`, `429`, `5xx`, an answer that cannot be read, is over a bound, or follows to another root) is **not a state a person is left in**. At a renewal it is the provider that does not answer: the request is answered `503` with `Retry-After`, the code is not run, the session stays, and the Groups read before are never used past their time. At a sign-in the sign-in does not complete, exactly as when the provider itself does not answer ("Signing in with OIDC", step 3): the platform's own page, `502`, saying that the company's directory did not answer and which of these it was, with the link to try again; no session begins and nothing is written. The platform never goes on as if the person had no Groups, and never as if they had the ones read before.
+- With `when-elsewhere`, a person whose token holds its Groups is `read` and nobody is asked; `elsewhere` is then the state of nobody (it becomes `asked` or `refused`).
+- **Said**, as the other states are: `groups_read` of `GET /v1/me`, `/me` and `vibe whoami` (`asked` says nothing more; `refused` says, in `whoami`'s words and in the Dashboard's `data-vm-groups-notice="refused"`, that the company's directory would not tell the platform their Groups, and to ask a Platform administrator); the counts of `GET /v1/oidc` and of the installation's page gain `asked` and `refused`, and the page says under them, when anybody is `refused`, what the directory answered last (an element `data-vm-directory-refused="<status>"` with the code in words) and that the connection or the directory's consent needs a look; the log has `{"event":"directory-refused","user","kind","status":<n>,"error":"<the directory's code, at most 256 bytes>"}` (the code: Graph's `error.code`; Google's `error.errors[0].reason`, else `error.status`; for a refused token the token endpoint's `error`; empty when the answer has none; chosen by the agent from the vendors' pages, not seen from a real tenant) (level `warn`) at each sign-in and at a renewal when the state changed, and `{"event":"directory-not-answered","user","kind","reason":"timeout"|"unreachable"|"status"|"unreadable"|"too-large"|"another-root","status"}` (level `error`), at most once in 60 seconds for each reason.
+- **A renewal that was not answered is not tried again at once.** After a renewal that the provider or the directory did not answer, that session's requests are answered `503` with `Retry-After` **without the provider or the directory being asked again** until the time that `Retry-After` said has passed; the first request after it begins the next renewal. So a session in use asks the provider at most once in that time while either does not answer, whatever the number of its requests (before this ticket each request after an unanswered renewal began another; with a directory to ask, each of those would also have taken a new token from the provider). It holds for the provider not answering as well, and for a tool credential's renewal. Chosen by the agent.
+- **No directory**: with the claim alone nothing is asked and nothing changes: a Google company without a key signs in with the state `absent`, nobody is refused, and it works with Grants to people and Groups of the platform.
+
+### How fresh a directory Group's members are
+
+- **A person's directory Groups are those their last sign-in or renewal read**: at most `--session-renewal` old (600 seconds without the option) for a session in use, plus what the directory itself takes to show a change (Google says a change of a Group can take up to 24 hours to show through its API; not measured). A person taken out of a Group in the directory keeps what it gave until their next renewal; one put in has it from theirs.
+- A Group of the platform is the way to a change that holds at once.
+
+### What changes in earlier sections
+
+- "Signing in with OIDC: Connecting": the connection gains `directory`; `connect-oidc` its options.
+- "Signing in with OIDC: Groups are read again at each renewal": a renewal that was not answered is not tried again before its `Retry-After` has passed (above).
+- "Group information that is missing is said": the states gain `asked` and `refused`; with a directory that is asked, `elsewhere` (Entra, `when-elsewhere`) is no longer where a person is left.
+- "Groups of the platform": an entry of the source `directory` gains `display_name` in answers.
+- "What else the log records": `directory-refused`, `directory-not-answered`.
+
+### What this does not close
+
+- **Run against a real tenant**: not done; the stand-ins follow the documentation.
+- **Nested Groups with Google**, through the API that answers them (Cloud Identity, not in every edition); **Google's SAML Groups**; **SCIM** (ADR 0025, "What was considered and not taken").
+- **More than 1,000 Groups for one person** fails their sign-in, as from a claim.
+- **Asking between renewals**, or for somebody who is not signing in ("who is in this directory Group?"): the platform knows a directory Group's members only as each signs in.
+- **Translating entries** when a connection changes the way its Groups are named.

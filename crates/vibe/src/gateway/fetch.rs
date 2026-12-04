@@ -519,6 +519,7 @@ fn entry_of<'a>(in_flight: &'a InFlight, activity: Activity, host: Option<&'a st
         statement: None,
         transaction: None,
         host,
+        through: None,
     }
 }
 

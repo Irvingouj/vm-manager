@@ -27,9 +27,10 @@ use crate::open::{Open, lenient};
 use crate::answer::RefusalReason;
 use crate::api::wire::{
     AdminApplicationView, AdminApplicationsView, AdminChangedView, AdminResourceView,
-    AdminResourcesView, Backend, ConnectionBody, EntryView, Extras, GrantBody, GrantRevoked,
-    GrantSet, GrantsView, GroupGrantsView, LocationBody, LocationChangedView, LoginBody,
-    LoginFailed, LoginsBody, PatchBody, RegisterBody, RegisteredView, RemoveView, SwitchedView,
+    AdminResourcesView, Backend, ConnectionBody, EntryBody, EntryView, Extras, GrantBody,
+    GrantRevoked, GrantSet, GrantsView, HolderGrantsView, LocationBody, LocationChangedView,
+    LoginBody, LoginFailed, LoginsBody, PatchBody, RegisterBody, RegisteredView, RemoveView,
+    SwitchedView,
 };
 
 use super::argument::{NOT_AN_APPLICATION_NAME, Rejected};
@@ -43,16 +44,19 @@ use super::{
     unwritten,
 };
 use crate::api::{EntriesView, LogFilter, LogParams};
-use crate::api_path::shape::{GroupQuery, Joined, LimitQuery, PageQuery};
+use crate::api_path::shape::{DirectoryGroupsQuery, HolderQuery, Joined, LimitQuery, PageQuery};
 use crate::api_path::{ApiPath, ApiTarget};
 use crate::calendar::Timestamp;
 use crate::config::Login;
 use crate::credentials::NotServed;
 use crate::hidden::HiddenText;
+use crate::oidc::connection::DirectoryView;
+use crate::oidc::directory::{Ask as DirectoryAsk, Kind as DirectoryKind, MAX_KEY_BYTES, SeenList};
 use crate::oplog::LoggedEntry;
 use crate::registry::{ApplicationName, Switch};
 use crate::resources::{Group, ResourceKind, ResourceName, Warning, WarningReason};
 use crate::user::UserId;
+use crate::who::{Address, HolderView};
 
 /// The variable that holds the client secret.
 const CLIENT_SECRET_VARIABLE: &str = crate::config::Variable::OidcClientSecret.name();
@@ -115,22 +119,147 @@ pub enum AdminCommand {
     /// Register a Resource, replace its logins, or change its description,
     /// owner and contact.
     Resource(ResourceArgs),
-    /// Give a Group access to a Resource, or change its level.
+    /// Give a person, a Group or everyone signed in access to a Resource,
+    /// or change its level.
     Grant(GrantArgs),
-    /// Take a Group's access to a Resource away.
+    /// Take a person's, a Group's or everyone's access to a Resource away.
     Revoke(RevokeArgs),
-    /// The Grants of a Resource, or the Resources a Group can reach.
+    /// The Grants of a Resource, or the Grants a person, an address, a
+    /// Group or everyone holds.
     Grants(GrantsArgs),
+    /// The administrators' list: the people, addresses and Groups who are
+    /// Platform administrators; add and remove change it.
+    Administrators(super::administrators::AdministratorsArgs),
+    /// The Groups of the platform: create, show, describe, members add and
+    /// remove, remove.
+    Group(super::groups::GroupArgs),
+    /// The directory's Groups the platform has been told of, by name then
+    /// id, each with the id a Grant or a list names it by.
+    DirectoryGroups(DirectoryGroupsArgs),
 }
 
-/// `vibe admin grant <resource> --group <group> --access <level>`.
+/// `vibe admin directory-groups [--query <text>]`.
+#[derive(clap::Args)]
+pub struct DirectoryGroupsArgs {
+    /// Only the Groups whose name, address or id holds this text, letter
+    /// case ignored.
+    #[arg(long, value_name = "TEXT")]
+    pub query: Option<String>,
+    #[command(flatten)]
+    pub output: Output,
+}
+
+/// Who holds a Grant, on the command line: exactly one of the four.
+#[derive(clap::Args)]
+#[command(group(
+    clap::ArgGroup::new("holder")
+        .args(["group", "platform_group", "user", "email", "everyone"])
+        .required(true)
+        .multiple(false)
+))]
+pub struct HolderArgs {
+    /// A Group, exactly as the company's directory names it.
+    #[arg(long, value_name = "GROUP", value_parser = group_name)]
+    pub group: Option<Group>,
+    /// A Group of the platform, by its name (vibe groups lists them).
+    #[arg(long = "platform-group", value_name = "NAME", value_parser = group_name)]
+    pub platform_group: Option<Group>,
+    /// A person, by their user id (vibe whoami shows it).
+    #[arg(long, value_name = "ID", value_parser = user_id)]
+    pub user: Option<UserId>,
+    /// A person, by their email address: someone who has not signed in yet
+    /// holds it from their first sign-in with it.
+    #[arg(long, value_name = "ADDRESS", value_parser = super::administrators::address)]
+    pub email: Option<Address>,
+    /// Everyone who can sign in to the installation.
+    #[arg(long)]
+    pub everyone: bool,
+}
+
+/// Whom a command names, read from [`HolderArgs`] once clap has made sure
+/// there is exactly one.
+#[derive(Clone, Copy)]
+enum HolderAsked<'a> {
+    Group(&'a Group),
+    PlatformGroup(&'a Group),
+    User(&'a UserId),
+    Email(&'a Address),
+    Everyone,
+}
+
+impl HolderArgs {
+    /// The one holder named (clap refuses none and two).
+    fn asked(&self) -> HolderAsked<'_> {
+        if let Some(group) = &self.platform_group {
+            return HolderAsked::PlatformGroup(group);
+        }
+        match (&self.group, &self.user, &self.email) {
+            (Some(group), _, _) => HolderAsked::Group(group),
+            (None, Some(user), _) => HolderAsked::User(user),
+            (None, None, Some(email)) => HolderAsked::Email(email),
+            (None, None, None) => HolderAsked::Everyone,
+        }
+    }
+}
+
+impl<'a> HolderAsked<'a> {
+    /// As the query of `DELETE /v1/resources/<name>/grants` and `GET
+    /// /v1/admin/grants` names it: the one type the server reads.
+    fn query(self) -> HolderQuery<&'a str> {
+        let mut query = HolderQuery {
+            group: None,
+            source: None,
+            user: None,
+            email: None,
+            everyone: None,
+        };
+        match self {
+            Self::Group(group) => query.group = Some(group.as_str()),
+            Self::PlatformGroup(group) => {
+                query.group = Some(group.as_str());
+                query.source = Some(crate::who::Source::Platform.word());
+            }
+            Self::User(user) => query.user = Some(user.as_str()),
+            Self::Email(email) => query.email = Some(email.as_str()),
+            Self::Everyone => query.everyone = Some("true"),
+        }
+        query
+    }
+
+    /// The body of `POST /v1/resources/<name>/grants`.
+    fn body(self, access: AccessLevel, confirm: Option<&'a str>) -> GrantBody<'a> {
+        let mut body = GrantBody {
+            group: None,
+            source: None,
+            user: None,
+            email: None,
+            everyone: None,
+            access,
+            confirm,
+        };
+        match self {
+            Self::Group(group) => body.group = Some(group),
+            Self::PlatformGroup(group) => {
+                body.group = Some(group);
+                body.source = Some(crate::who::Source::Platform);
+            }
+            Self::User(user) => body.user = Some(user),
+            Self::Email(email) => body.email = Some(email.as_str()),
+            Self::Everyone => body.everyone = Some(true),
+        }
+        body
+    }
+}
+
+/// `vibe admin grant <resource> (--group | --user | --email | --everyone)
+/// --access <level>`. No option supplies the confirmation of `write` to
+/// everyone: it is typed at a terminal, or given on the Dashboard.
 #[derive(clap::Args)]
 pub struct GrantArgs {
     #[arg(value_parser = a_resource_name)]
     pub resource: ResourceName,
-    /// The Group, exactly as the company's directory names it.
-    #[arg(long, value_parser = group_name)]
-    pub group: Group,
+    #[command(flatten)]
+    pub holder: HolderArgs,
     /// `structure`, `read` or `write`.
     #[arg(long, value_parser = access_level)]
     pub access: AccessLevel,
@@ -138,27 +267,45 @@ pub struct GrantArgs {
     pub output: Output,
 }
 
-/// `vibe admin revoke <resource> --group <group>`.
+/// `vibe admin revoke <resource> (--group | --user | --email | --everyone)`.
 #[derive(clap::Args)]
 pub struct RevokeArgs {
     #[arg(value_parser = a_resource_name)]
     pub resource: ResourceName,
-    /// The Group whose Grant is revoked, exactly as it was given.
-    #[arg(long, value_parser = group_name)]
-    pub group: Group,
+    #[command(flatten)]
+    pub holder: HolderArgs,
     #[command(flatten)]
     pub output: Output,
 }
 
-/// `vibe admin grants (--resource <name> | --group <group>)`.
+/// `vibe admin grants (--resource <name> | --group | --user | --email |
+/// --everyone)`.
 #[derive(clap::Args)]
+#[command(group(
+    clap::ArgGroup::new("listed")
+        .args(["resource", "group", "platform_group", "user", "email", "everyone"])
+        .required(true)
+        .multiple(false)
+))]
 pub struct GrantsArgs {
     /// The Resource whose Grants are listed.
-    #[arg(long, value_parser = a_resource_name, conflicts_with = "group")]
+    #[arg(long, value_parser = a_resource_name)]
     pub resource: Option<ResourceName>,
-    /// The Group whose Grants are listed.
-    #[arg(long, value_parser = group_name, conflicts_with = "resource")]
+    /// A Group whose Grants are listed.
+    #[arg(long, value_name = "GROUP", value_parser = group_name)]
     pub group: Option<Group>,
+    /// A Group of the platform whose Grants are listed.
+    #[arg(long = "platform-group", value_name = "NAME", value_parser = group_name)]
+    pub platform_group: Option<Group>,
+    /// A person whose own Grants are listed, by user id.
+    #[arg(long, value_name = "ID", value_parser = user_id)]
+    pub user: Option<UserId>,
+    /// A person's Grants by email address, or the pending ones of it.
+    #[arg(long, value_name = "ADDRESS", value_parser = super::administrators::address)]
+    pub email: Option<Address>,
+    /// Everyone's Grants.
+    #[arg(long)]
+    pub everyone: bool,
     #[command(flatten)]
     pub output: Output,
 }
@@ -440,18 +587,74 @@ pub struct ConnectOidcArgs {
     /// The platform's client id at the identity provider.
     #[arg(long)]
     pub client_id: String,
-    /// The Group whose members are Platform administrators.
-    #[arg(long)]
-    pub administrators_group: String,
+    /// A person to put on the administrators' list, by their email
+    /// address (kept until they sign in when nobody has it yet); may be
+    /// given several times.
+    #[arg(long, value_name = "ADDRESS", value_parser = super::administrators::address)]
+    pub administrator_email: Vec<Address>,
+    /// A person to put on the administrators' list, by their user id; may
+    /// be given several times.
+    #[arg(long, value_name = "ID", value_parser = super::administrators::user_id)]
+    pub administrator_user: Vec<UserId>,
+    /// A Group to put on the administrators' list: its members are Platform
+    /// administrators; may be given several times. None of the three is
+    /// needed when the list has an entry already.
+    #[arg(long, value_name = "GROUP", value_parser = super::administrators::group)]
+    pub administrator_group: Vec<Group>,
+    /// A Group of the platform to put on the administrators' list, by its
+    /// name; may be given several times.
+    #[arg(long, value_name = "NAME", value_parser = super::administrators::group)]
+    pub administrator_platform_group: Vec<Group>,
     /// The ID token's claim that holds the person's Groups (groups without
     /// it).
     #[arg(long)]
     pub groups_claim: Option<String>,
     /// The scopes asked for, separated by spaces; openid is always asked.
+    /// With --directory entra, User.Read is added when it is not there.
     #[arg(long)]
     pub scopes: Option<String>,
+    /// Ask the company's directory for a person's Groups: entra (Microsoft
+    /// Entra ID, with the person's own access token) or google (Google
+    /// Workspace, with a service account's key).
+    #[arg(long, value_name = "DIRECTORY", value_parser = directory_kind)]
+    pub directory: Option<DirectoryKind>,
+    /// With --directory entra: when-elsewhere (only for a person whose
+    /// token says their Groups are elsewhere; without it) or always.
+    #[arg(long, value_name = "WHEN", value_parser = directory_ask, requires = "directory")]
+    pub directory_ask: Option<DirectoryAsk>,
+    /// With --directory google: the service account's key file, read by
+    /// the tool and sent in the request (never printed); at most 16 KiB.
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "directory",
+        required_if_eq("directory", "google")
+    )]
+    pub google_key_file: Option<std::path::PathBuf>,
+    /// With --directory google: the address of an administrator the
+    /// service account acts as (domain-wide delegation).
+    #[arg(long, value_name = "ADDRESS", requires = "google_key_file")]
+    pub google_subject: Option<String>,
+    /// Where the directory is asked instead of the vendor's own address
+    /// (https://..., http:// only on a loopback host).
+    #[arg(long, value_name = "URL", requires = "directory")]
+    pub directory_endpoint: Option<String>,
     #[command(flatten)]
     pub output: Output,
+}
+
+/// `--directory`: one of the directories the platform asks.
+fn directory_kind(text: &str) -> Result<DirectoryKind, Rejected> {
+    DirectoryKind::of(text).ok_or(Rejected::Fixed(
+        "the directory is entra or google: give one of those",
+    ))
+}
+
+/// `--directory-ask`: when Microsoft Entra ID is asked.
+fn directory_ask(text: &str) -> Result<DirectoryAsk, Rejected> {
+    DirectoryAsk::of(text).ok_or(Rejected::Fixed(
+        "--directory-ask is when-elsewhere or always: give one of those",
+    ))
 }
 
 impl AdminArgs {
@@ -476,6 +679,9 @@ impl AdminArgs {
             AdminCommand::Grant(args) => args.output.json,
             AdminCommand::Revoke(args) => args.output.json,
             AdminCommand::Grants(args) => args.output.json,
+            AdminCommand::Administrators(args) => args.json(),
+            AdminCommand::Group(args) => args.json(),
+            AdminCommand::DirectoryGroups(args) => args.output.json,
         }
     }
 }
@@ -506,7 +712,57 @@ pub async fn admin(args: &AdminArgs) -> Result<Done, Ending> {
         AdminCommand::Grant(args) => grant(args).await,
         AdminCommand::Revoke(args) => revoke(args).await,
         AdminCommand::Grants(args) => grants(args).await,
+        AdminCommand::Administrators(args) => super::administrators::administrators(args).await,
+        AdminCommand::Group(args) => super::groups::group_command(args).await,
+        AdminCommand::DirectoryGroups(args) => directory_groups(args).await,
     }
+}
+
+/// `vibe admin directory-groups`: `GET /v1/directory-groups`, each Group a
+/// line of its name and its id (the id alone when the directory gave no
+/// name); with `--json` the API's answer as it is.
+async fn directory_groups(args: &DirectoryGroupsArgs) -> Result<Done, Ending> {
+    let kept = signed_in()?;
+    let target = ApiPath::DirectoryGroups
+        .with_query(&DirectoryGroupsQuery {
+            q: args.query.as_deref(),
+        })
+        .map_err(unwritten)?;
+    let answer = get_signed_in(&kept, &target).await?;
+    let answer: SeenList = shaped(kept.at(), answer)?;
+    let mut words = String::new();
+    if answer.groups.is_empty() {
+        say!(
+            words,
+            "The directory has told the platform of no Group{} so far: a Group is seen when a person in it signs in.",
+            if args.query.is_some() {
+                " that holds this text"
+            } else {
+                ""
+            }
+        );
+    }
+    for group in &answer.groups {
+        let mut line = match &group.display_name {
+            Some(name) => format!(
+                "{}  {}",
+                Theirs::from(name.as_str()),
+                Theirs::from(group.group.as_str())
+            ),
+            None => Theirs::from(group.group.as_str()).to_string(),
+        };
+        if let Some(email) = &group.email {
+            put!(line, "  {}", Theirs::from(email.as_str()));
+        }
+        say!(words, "{line}");
+    }
+    if answer.more {
+        say!(
+            words,
+            "and more: give --query with part of a Group's name, address or id to find it."
+        );
+    }
+    Ok(Done::of(&answer, words)?)
 }
 
 /// The options of `pairs` given, as a command line takes them: ` --a b`.
@@ -631,8 +887,9 @@ fn application_block(words: &mut String, application: &AdminApplicationView<'_>)
 }
 
 /// An entry of a list in words: a person by name and email when known,
-/// and by id; a Group as a Group; everyone.
+/// and by id; a Group with its source; everyone.
 fn entry_words(entry: &EntryView<'_>) -> String {
+    let entry = &entry.holder;
     let text = |text: Option<&Cow<'_, str>>| text.map(|text| Theirs::from(&**text));
     if let Some(id) = entry.named.user.as_ref().map(|id| Theirs::from(&**id)) {
         let name = text(entry.name.as_ref().and_then(Option::as_ref));
@@ -644,13 +901,15 @@ fn entry_words(entry: &EntryView<'_>) -> String {
             (None, None) => id.to_string(),
         };
     }
-    if let Some(group) = entry
-        .named
-        .group
-        .as_ref()
-        .map(|group| Theirs::from(&**group))
-    {
-        return format!("the Group {group}");
+    if let Some(group) = entry.named.group.as_ref() {
+        return format!(
+            "group {}",
+            super::group_words(
+                group,
+                entry.named.source,
+                entry.display_name.as_ref().and_then(Option::as_deref)
+            )
+        );
     }
     "everyone".to_owned()
 }
@@ -855,7 +1114,8 @@ fn entry_line(words: &mut String, entry: &LoggedEntry) {
 /// in these bytes once, in the one request, and is never printed or kept.
 #[derive(Serialize)]
 struct OidcBody<'a> {
-    administrators_group: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    administrators: Vec<EntryBody>,
     client_id: &'a str,
     #[serde(serialize_with = "crate::hidden::store")]
     client_secret: &'a HiddenText,
@@ -864,14 +1124,85 @@ struct OidcBody<'a> {
     issuer: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     scopes: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    directory: Option<DirectoryOut<'a>>,
+}
+
+/// `directory` of `PUT /v1/oidc` as the tool sends it: the key's file as
+/// its JSON, in these bytes once.
+#[derive(Serialize)]
+struct DirectoryOut<'a> {
+    kind: DirectoryKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ask: Option<DirectoryAsk>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::hidden::store_json"
+    )]
+    key: Option<&'a HiddenText>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    endpoint: Option<&'a str>,
+}
+
+/// The scopes `PUT /v1/oidc` is sent: as given (none: the platform's own),
+/// with `User.Read` added once for Microsoft Entra ID.
+fn scopes_with_directory(args: &ConnectOidcArgs) -> Option<Cow<'_, str>> {
+    let given = args.scopes.as_deref();
+    if args.directory != Some(DirectoryKind::Entra) {
+        return given.map(Cow::Borrowed);
+    }
+    let scopes = given.unwrap_or(crate::oidc::settings::DEFAULT_SCOPES);
+    if scopes
+        .split_ascii_whitespace()
+        .any(|scope| scope == USER_READ)
+    {
+        Some(Cow::Borrowed(scopes))
+    } else {
+        Some(Cow::Owned(format!("{} {USER_READ}", scopes.trim_end())))
+    }
+}
+
+/// The scope Microsoft Graph's `/me` needs.
+const USER_READ: &str = "User.Read";
+
+/// The service account's key file, read whole and held hidden: the file
+/// missing, unreadable, over [`MAX_KEY_BYTES`] or no UTF-8 text is exit
+/// code 1, before anything is sent.
+fn read_key_file(path: &std::path::Path) -> Result<HiddenText, Ending> {
+    use std::io::Read;
+    let cannot = |why: &str| {
+        Ending::new(
+            Exit::Failed,
+            "key-file",
+            format!(
+                "the key file {} {why}: give the service account's JSON key file Google made, then run the command again",
+                Theirs::from(path.to_string_lossy().as_ref())
+            ),
+        )
+    };
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    let limit = u64::try_from(MAX_KEY_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    std::fs::File::open(path)
+        .and_then(|file| file.take(limit).read_to_end(&mut bytes))
+        .map_err(|_| cannot("cannot be read"))?;
+    if bytes.len() > MAX_KEY_BYTES {
+        return Err(cannot("is larger than 16 KiB"));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| cannot("is not text"))?;
+    if crate::open::read_str::<serde::de::IgnoredAny>(text).is_err() {
+        return Err(cannot("is not JSON"));
+    }
+    Ok(HiddenText::new(text.to_owned()))
 }
 
 /// What the words of `connect-oidc` take of the connection the API answers:
 /// each member as text, empty when it is anything else.
 #[derive(Default, Deserialize)]
 struct Connected {
-    #[serde(default, deserialize_with = "lenient")]
-    administrators_group: String,
     #[serde(default, deserialize_with = "lenient")]
     client_id: String,
     #[serde(default, deserialize_with = "lenient")]
@@ -884,6 +1215,13 @@ struct Connected {
     issuer: String,
     #[serde(default, deserialize_with = "lenient_texts")]
     scopes: Vec<String>,
+}
+
+/// What the words of `connect-oidc` take of the connection's `directory`.
+#[derive(Deserialize)]
+struct ConnectedDirectory {
+    #[serde(default)]
+    directory: Option<DirectoryView>,
 }
 
 /// A list of texts: the texts of a list, whatever else it holds.
@@ -908,15 +1246,46 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
             ),
         ));
     };
+    let key = match &args.google_key_file {
+        Some(path) => Some(read_key_file(path)?),
+        None => None,
+    };
+    let scopes = scopes_with_directory(args);
     // The body that carries the client secret is bytes sent once, in the
     // one request below; it is never printed or kept.
     let body = OidcBody {
-        administrators_group: &args.administrators_group,
+        administrators: args
+            .administrator_email
+            .iter()
+            .map(|address| EntryBody::Email(address.as_str().to_owned()))
+            .chain(
+                args.administrator_user
+                    .iter()
+                    .map(|id| EntryBody::User(id.as_str().to_owned())),
+            )
+            .chain(
+                args.administrator_group
+                    .iter()
+                    .map(|group| EntryBody::Group(group.as_str().to_owned())),
+            )
+            .chain(
+                args.administrator_platform_group
+                    .iter()
+                    .map(|group| EntryBody::platform_group(group.as_str())),
+            )
+            .collect(),
         client_id: &args.client_id,
         client_secret: &client_secret,
         groups_claim: args.groups_claim.as_deref(),
         issuer: &args.issuer,
-        scopes: args.scopes.as_deref(),
+        scopes: scopes.as_deref(),
+        directory: args.directory.map(|kind| DirectoryOut {
+            kind,
+            ask: args.directory_ask,
+            key: key.as_ref(),
+            subject: args.google_subject.as_deref(),
+            endpoint: args.directory_endpoint.as_deref(),
+        }),
     };
     let body = Bytes::from(serde_json::to_vec(&body).map_err(|_| {
         Ending::new(
@@ -926,6 +1295,7 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
         )
     })?);
     drop(client_secret);
+    drop(key);
     // The setup credential is a Secret from the moment it is read; a value
     // that cannot be one is said so, never shown.
     // What is kept, when the command goes with the tool's own credential:
@@ -1033,11 +1403,49 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
     );
     say!(
         text,
-        "Platform administrators are the members of {}. Connected at {} by {}.",
-        text_of(&read.administrators_group),
+        "Connected at {} by {}.",
         text_of(&read.connected_at),
         text_of(&read.connected_by)
     );
+    // Where Groups are also asked, read as far as the words need.
+    let asked = connection
+        .to_object::<ConnectedDirectory>()
+        .ok()
+        .and_then(|read| read.directory);
+    match asked {
+        Some(DirectoryView::Entra { ask }) => say!(
+            text,
+            "Microsoft Entra ID is asked for a person's Groups ({}), with the person's own access token.",
+            match ask {
+                DirectoryAsk::WhenElsewhere => "when their token says they are elsewhere",
+                DirectoryAsk::Always => "at every sign-in and renewal",
+            }
+        ),
+        Some(DirectoryView::Google {
+            client_email,
+            key_id,
+            subject,
+        }) => {
+            say!(
+                text,
+                "Google Workspace is asked for a person's Groups with the key {} of {}.",
+                Theirs::from(key_id.as_str()),
+                Theirs::from(client_email.as_str())
+            );
+            if let Some(subject) = subject {
+                say!(text, "It acts as {}.", Theirs::from(subject.as_str()));
+            }
+        }
+        None => {}
+    }
+    // The list as it is after, read as far as the words need.
+    let listed = connection
+        .to_object::<super::administrators::Listed>()
+        .unwrap_or_default();
+    say!(text, "The administrators' list:");
+    for entry in &listed.administrators {
+        say!(text, "  {}", super::administrators::entry_line(entry));
+    }
     Ok(Done::passing(connection, text))
 }
 
@@ -1105,7 +1513,7 @@ fn login_of(role: &Option<String>, login: Login) -> Result<Option<LoginBody>, En
 
 /// A signed-in request with a JSON body; its answer must be `200` or `201`,
 /// and is read as `T`.
-async fn send_signed_in<T: for<'de> Deserialize<'de>>(
+pub(super) async fn send_signed_in<T: for<'de> Deserialize<'de>>(
     kept: &Kept,
     method: Method,
     path: &ApiTarget,
@@ -1268,13 +1676,16 @@ fn resource_block(words: &mut String, resource: &AdminResourceView) {
         say!(words, "  what to do: {remedy}");
     }
     if resource.grants.is_empty() {
-        say!(words, "  no Group holds a Grant");
+        say!(
+            words,
+            "  no Group, person or address holds a Grant, nor everyone"
+        );
     } else {
         for grant in &resource.grants {
             say!(
                 words,
                 "  {}  {}",
-                Theirs::from(grant.group.as_str()),
+                holder_marked(&grant.holder),
                 grant.access.word()
             );
         }
@@ -1618,77 +2029,322 @@ async fn remove(args: &RemoveArgs) -> Result<Done, Ending> {
     Ok(Done::of(&answer, words)?)
 }
 
-/// `vibe admin grant <resource> --group <group> --access <level>`.
+/// What `vibe admin grant` does after the API asked for a confirmation of
+/// `write` to everyone.
+enum Confirming {
+    /// Standard input and standard error are a terminal: ask the person.
+    Ask,
+    /// They are not: ask nothing, and say where a person confirms it.
+    SayWhere,
+}
+
+impl Confirming {
+    /// Whether a person can be asked here: standard input and standard
+    /// error both a terminal.
+    fn here() -> Self {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+            Self::Ask
+        } else {
+            Self::SayWhere
+        }
+    }
+}
+
+/// What the person typed, read: the Resource's name exactly, or anything
+/// else (the input's end too).
+enum Typed {
+    /// Send the Grant with the name as `confirm`.
+    Send,
+    /// Send nothing.
+    Refuse,
+}
+
+/// The longest the tool waits for a person to type the name (chosen by the
+/// agent): then nothing is sent, as at the input's end.
+const TYPING_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Reads one line of standard input, off the async workers (the read
+/// blocks), within [`TYPING_WAIT`]; the line end dropped and nothing else.
+/// `None` at the input's end, on a read that failed, or past the wait.
+async fn line_typed() -> Option<String> {
+    let mut reading = tokio::task::JoinSet::new();
+    reading.spawn_blocking(|| {
+        let mut line = String::new();
+        match std::io::BufRead::read_line(&mut std::io::stdin().lock(), &mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line),
+        }
+    });
+    let read = tokio::time::timeout(TYPING_WAIT, reading.join_next()).await;
+    let mut line = read.ok().flatten().and_then(Result::ok).flatten()?;
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    Some(line)
+}
+
+/// `vibe admin grant <resource> (--group | --user | --email | --everyone)
+/// --access <level>`. Sent without `confirm`; when the API asks for the
+/// confirmation of `write` to everyone, a person at a terminal is asked for
+/// the Resource's name, and anywhere else the tool says where it is given.
 async fn grant(args: &GrantArgs) -> Result<Done, Ending> {
     let kept = signed_in()?;
-    let answer: GrantSet<'static> = send_signed_in(
+    let resource = args.resource.as_str();
+    let target = ApiPath::Access(resource).target();
+    let holder = args.holder.asked();
+    let first = call(
         &kept,
         Method::POST,
-        &ApiPath::Access(args.resource.as_str()).target(),
-        &GrantBody {
-            group: &args.group,
-            access: args.access,
-        },
+        &target,
+        Some(json_body(&holder.body(args.access, None))?),
+        &[StatusCode::OK],
     )
     .await?;
+    let answer: GrantSet<'static> = match first {
+        Ok(answer) => shaped(kept.at(), answer)?,
+        Err(reply) => {
+            let Some(asked) = confirmation_asked(&reply) else {
+                return Err(reply_ending(&kept, &reply));
+            };
+            let typed = match Confirming::here() {
+                Confirming::SayWhere => return Err(confirm_elsewhere(&kept, &reply, &asked)),
+                Confirming::Ask => ask_the_name(&asked, &args.resource).await,
+            };
+            match typed {
+                Typed::Refuse => {
+                    return Err(Ending::new(
+                        Exit::Refused,
+                        RefusalReason::ConfirmationNeeded.word(),
+                        format!(
+                            "what was typed is not the Resource's name {resource}: nothing was sent, and nothing was changed"
+                        ),
+                    ));
+                }
+                Typed::Send => {
+                    send_signed_in(
+                        &kept,
+                        Method::POST,
+                        &target,
+                        &holder.body(args.access, Some(resource)),
+                    )
+                    .await?
+                }
+            }
+        }
+    };
     let resource = Theirs::from(answer.resource.as_str());
-    let group = Theirs::from(answer.group.as_str());
+    let holder = holder_words(&answer.holder);
     let access = answer.access.word();
     let mut words = String::new();
     match (answer.changed, answer.was) {
         (true, Some(was)) => say!(
             words,
-            "The Group {group} held {} on {resource} and holds {access} from now on, in every Application.",
+            "{holder} held {} on {resource} and holds {access} from now on, in every Application.",
             was.word()
         ),
         (true, None) => say!(
             words,
-            "The Group {group} holds {access} on {resource} from now on, in every Application."
+            "{holder} holds {access} on {resource} from now on, in every Application."
         ),
         _ => say!(
             words,
-            "The Group {group} already held {access} on {resource}: nothing changed."
+            "{holder} already held {access} on {resource}: nothing changed."
         ),
+    }
+    if answer.holder.named.pending == Some(true) {
+        say!(
+            words,
+            "Nobody holds it until then: the person holds it from their first sign-in with that address."
+        );
+    }
+    if answer.holder.named.everyone == Some(true) {
+        say!(words, "Every person who can sign in holds it.");
     }
     Ok(Done::of(&answer, words)?)
 }
 
-/// `vibe admin revoke <resource> --group <group>`.
+/// `body` as the bytes of a request.
+fn json_body(body: &impl Serialize) -> Result<Bytes, Ending> {
+    Ok(Bytes::from(serde_json::to_vec(body).map_err(|_| {
+        Ending::new(
+            Exit::Failed,
+            "unexpected-answer",
+            "the request could not be written: run the command again".to_owned(),
+        )
+    })?))
+}
+
+/// What a `confirmation-needed` said: its message, and the members beside
+/// it. `None` for any other answer.
+fn confirmation_asked(reply: &client::Reply) -> Option<Asked> {
+    let refused = refusal(reply)?;
+    if !refused.is(RefusalReason::ConfirmationNeeded) {
+        return None;
+    }
+    let Extras::Confirmation(confirmation) = refused.extras else {
+        return None;
+    };
+    Some(Asked {
+        message: refused.message,
+        page: confirmation.page,
+    })
+}
+
+/// The API's `confirmation-needed`, read.
+struct Asked {
+    message: String,
+    page: String,
+}
+
+/// The API's `confirmation-needed` where no person can be asked: exit code
+/// `3`, the API's refusal as it came with `--json`, and in words where a
+/// person confirms it.
+fn confirm_elsewhere(kept: &Kept, reply: &client::Reply, asked: &Asked) -> Ending {
+    let mut ending = not_success(kept.at(), reply);
+    let text = format!(
+        "{}\nThis Grant is confirmed by a person: at a terminal, with this same command, or on the Dashboard's page {}. Nothing was changed.\n",
+        Theirs::from(asked.message.as_str()),
+        Theirs::from(asked.page.as_str())
+    );
+    if let Some(json) = &reply.json {
+        ending.detail = Some(Box::new(Done::passing(json.clone(), text)));
+    }
+    ending
+}
+
+/// Writes to standard error what `write` to everyone means (the API's
+/// message) and asks for the Resource's name; reads one line.
+async fn ask_the_name(asked: &Asked, resource: &ResourceName) -> Typed {
+    super::say_on_stderr(&Theirs::from(asked.message.as_str()).to_string());
+    super::say_on_stderr(&format!(
+        "Type the Resource's name ({resource}) to give everyone write access, or anything else to give nothing:"
+    ));
+    match line_typed().await {
+        Some(line) if line == resource.as_str() => Typed::Send,
+        _ => Typed::Refuse,
+    }
+}
+
+/// `vibe admin revoke <resource> (--group | --user | --email |
+/// --everyone)`: a Group by the path, as before; any holder by the query.
 async fn revoke(args: &RevokeArgs) -> Result<Done, Ending> {
     let kept = signed_in()?;
-    let answer: GrantRevoked<'static> = send_signed_in(
-        &kept,
-        Method::DELETE,
-        &ApiPath::GroupAccess {
+    let holder = args.holder.asked();
+    let target = match holder {
+        HolderAsked::Group(group) => ApiPath::GroupAccess {
             resource: args.resource.as_str(),
-            group: args.group.as_str(),
+            group: group.as_str(),
         }
         .target(),
-        &(),
-    )
-    .await?;
+        other => ApiPath::Access(args.resource.as_str())
+            .with_query(&other.query())
+            .map_err(unwritten)?,
+    };
+    let answer: GrantRevoked<'static> = send_signed_in(&kept, Method::DELETE, &target, &()).await?;
     let resource = Theirs::from(&*answer.resource);
-    let group = Theirs::from(&*answer.group);
+    let holder = holder_words(&answer.holder);
     let mut words = String::new();
     match (answer.changed, answer.was) {
         (true, was) => say!(
             words,
-            "The Group {group} no longer holds a Grant on {resource}: it held {}. This holds from now on in every Application; vibe admin grant gives it again.",
+            "{holder} no longer holds a Grant on {resource}: it held {}. This holds from now on in every Application; vibe admin grant gives it again.",
             was.map_or("", AccessLevel::word)
         ),
-        (false, _) => say!(
-            words,
-            "The Group {group} held none on {resource}: nothing changed."
-        ),
+        (false, _) => say!(words, "{holder} held none on {resource}: nothing changed."),
     }
     Ok(Done::of(&answer, words)?)
+}
+
+/// A holder in a sentence: the Group, the person by name and id, the
+/// pending address, or everyone who can sign in.
+fn holder_words(holder: &HolderView<'_>) -> String {
+    let text = |text: Option<&Cow<'_, str>>| text.map(|text| Theirs::from(&**text));
+    if let Some(group) = &holder.named.group {
+        return format!(
+            "The Group {}",
+            super::group_words(
+                group,
+                holder.named.source,
+                holder.display_name.as_ref().and_then(Option::as_deref)
+            )
+        );
+    }
+    if let Some(id) = &holder.named.user {
+        let id = Theirs::from(&**id);
+        return match text(holder.name.as_ref().and_then(Option::as_ref)) {
+            Some(name) => format!("{name} ({id})"),
+            None => format!("The person {id}"),
+        };
+    }
+    if holder.named.pending == Some(true)
+        && let Some(address) = text(holder.email.as_ref().and_then(Option::as_ref))
+    {
+        return format!("The address {address}");
+    }
+    "Everyone who can sign in".to_owned()
+}
+
+/// The options of the tool that name a holder: `--group sre`, `--user
+/// <id>`, `--email <address>`, `--everyone`.
+fn holder_option(holder: &HolderView<'_>) -> String {
+    let marked = holder_marked(holder);
+    if let Some(group) = &holder.named.group {
+        return match holder.named.source {
+            Some(crate::who::Source::Platform) => {
+                format!("--platform-group {}", Theirs::from(&**group))
+            }
+            _ => format!("--group {}", Theirs::from(&**group)),
+        };
+    }
+    if let Some(id) = &holder.named.user {
+        return format!("--user {}", Theirs::from(&**id));
+    }
+    match marked.strip_prefix("pending ") {
+        Some(address) => format!("--email {address}"),
+        None => "--everyone".to_owned(),
+    }
+}
+
+/// A holder marked with its kind, for a line of a list (a Resource's
+/// Grants, in `vibe admin grants` and in the blocks of `vibe admin
+/// resources`): `group sre (directory)`, `user <id> (<name>)`, `pending
+/// <address>`, `everyone`.
+fn holder_marked(holder: &HolderView<'_>) -> String {
+    let text = |text: Option<&Cow<'_, str>>| text.map(|text| Theirs::from(&**text));
+    if let Some(group) = &holder.named.group {
+        return format!(
+            "group {}",
+            super::group_words(
+                group,
+                holder.named.source,
+                holder.display_name.as_ref().and_then(Option::as_deref)
+            )
+        );
+    }
+    if let Some(id) = &holder.named.user {
+        let id = Theirs::from(&**id);
+        return match text(holder.name.as_ref().and_then(Option::as_ref)) {
+            Some(name) => format!("user {id} ({name})"),
+            None => format!("user {id}"),
+        };
+    }
+    if holder.named.pending == Some(true)
+        && let Some(address) = text(holder.email.as_ref().and_then(Option::as_ref))
+    {
+        return format!("pending {address}");
+    }
+    "everyone".to_owned()
 }
 
 /// A Grant in words: who set it and when, or `not recorded` for one from
 /// before stage three.
 fn grant_line(
     words: &mut String,
-    group: &Theirs,
+    what: &str,
     access: AccessLevel,
     by: Option<&str>,
     at: Option<Timestamp>,
@@ -1696,45 +2352,45 @@ fn grant_line(
     match (by, at) {
         (Some(by), Some(at)) => say!(
             words,
-            "  {group}  {}  set by {} on {}",
+            "  {what}  {}  set by {} on {}",
             access.word(),
             Theirs::from(by),
             at.day()
         ),
-        _ => say!(words, "  {group}  {}  not recorded", access.word()),
+        _ => say!(words, "  {what}  {}  not recorded", access.word()),
     }
 }
 
-/// `vibe admin grants (--resource <name> | --group <group>)`.
+/// `vibe admin grants (--resource <name> | --group | --user | --email |
+/// --everyone)`.
 async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
-    let asked = match (&args.resource, &args.group) {
-        (Some(resource), None) => Ok(Either::Resource(resource)),
-        (None, Some(group)) => Ok(Either::Group(group)),
-        _ => Err(Ending::new(
-            Exit::Usage,
-            "usage",
-            "grants lists one Resource's or one Group's: give exactly one of --resource and --group"
-                .to_owned(),
-        )),
+    let platform = args.platform_group.as_ref();
+    let holder = match (&args.resource, &args.group, &args.user, &args.email) {
+        (Some(resource), ..) => Listed::Resource(resource),
+        (None, ..) if let Some(group) = platform => {
+            Listed::Holder(HolderAsked::PlatformGroup(group))
+        }
+        (None, Some(group), ..) => Listed::Holder(HolderAsked::Group(group)),
+        (None, None, Some(user), _) => Listed::Holder(HolderAsked::User(user)),
+        (None, None, None, Some(email)) => Listed::Holder(HolderAsked::Email(email)),
+        (None, None, None, None) => Listed::Holder(HolderAsked::Everyone),
     };
-    // What the tool checks itself comes before the sign-in is looked for.
-    let asked = asked?;
     let kept = signed_in()?;
     let mut words = String::new();
-    match asked {
-        Either::Resource(resource) => {
+    match holder {
+        Listed::Resource(resource) => {
             let answer = get_signed_in(&kept, &ApiPath::Access(resource.as_str()).target()).await?;
             let answer: GrantsView<'static> = shaped(kept.at(), answer)?;
             if answer.grants.is_empty() {
                 say!(
                     words,
-                    "No Group holds a Grant on {resource}: a Platform administrator gives one with vibe admin grant {resource} --group <group> --access <level>."
+                    "No Group, person or address holds a Grant on {resource}, nor everyone: a Platform administrator gives one with vibe admin grant {resource} --group <group> --access <level> (or --user, --email, --everyone)."
                 );
             } else {
                 for grant in &answer.grants {
                     grant_line(
                         &mut words,
-                        &Theirs::from(&*grant.group),
+                        &holder_marked(&grant.holder),
                         grant.access,
                         grant.granted_by.as_deref(),
                         grant.granted_at,
@@ -1746,26 +2402,25 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
             }
             Ok(Done::of(&answer, words)?)
         }
-        Either::Group(group) => {
+        Listed::Holder(holder) => {
             let target = ApiPath::AdminGrants
-                .with_query(&GroupQuery {
-                    group: group.as_str(),
-                })
+                .with_query(&holder.query())
                 .map_err(unwritten)?;
             let answer = get_signed_in(&kept, &target).await?;
-            let answer: GroupGrantsView<'static> = shaped(kept.at(), answer)?;
+            let answer: HolderGrantsView<'static> = shaped(kept.at(), answer)?;
+            let who = holder_marked(&answer.holder);
             if answer.grants.is_empty() {
                 say!(
                     words,
-                    "The Group {} holds none: a Platform administrator gives one with vibe admin grant <resource> --group {} --access <level>.",
-                    Theirs::from(group),
-                    Theirs::from(group)
+                    "{} holds none: a Platform administrator gives one with vibe admin grant <resource> {} --access <level>.",
+                    holder_words(&answer.holder),
+                    holder_option(&answer.holder)
                 );
             } else {
+                say!(words, "{who}:");
                 for grant in &answer.grants {
-                    // The Resource and its kind stand where the Group does:
-                    // their escapes are already words, which a second pass
-                    // leaves as they are.
+                    // The Resource and its kind stand where the holder does
+                    // in a Resource's list.
                     let what = format!(
                         "{} ({})",
                         Theirs::from(grant.resource.as_str()),
@@ -1773,7 +2428,7 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
                     );
                     grant_line(
                         &mut words,
-                        &Theirs::from(what.as_str()),
+                        &what,
                         grant.access,
                         grant.granted_by.as_deref(),
                         grant.granted_at,
@@ -1785,10 +2440,10 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
     }
 }
 
-/// Which of `grants`' two lists was asked for.
-enum Either<'a> {
+/// Which list `grants` was asked for.
+enum Listed<'a> {
     Resource(&'a ResourceName),
-    Group(&'a Group),
+    Holder(HolderAsked<'a>),
 }
 
 #[cfg(test)]
@@ -2053,7 +2708,7 @@ mod application_view_tests {
         application_block(&mut words, application);
         assert_eq!(
             words,
-            "shop  shop.example.test\n  disabled since 2026-01-01T00:00:00.000000Z by admin\n  serving Version 3\n  declares files (storage) write, orders (postgres) read, and 2 more\n  Contributors: Ada (u1), the Group devs\n  shared with 1 Group and 2 people\n  5 requests by 2 Users in the last 30 days\n"
+            "shop  shop.example.test\n  disabled since 2026-01-01T00:00:00.000000Z by admin\n  serving Version 3\n  declares files (storage) write, orders (postgres) read, and 2 more\n  Contributors: Ada (u1), group devs (directory)\n  shared with 1 Group and 2 people\n  5 requests by 2 Users in the last 30 days\n"
         );
         assert_eq!(page.next.as_deref(), Some("shop"));
     }
@@ -2114,7 +2769,7 @@ mod resource_view_tests {
     use super::{resource_block, say_warnings, shaped};
     use crate::api::wire::{
         AdminChangedView, AdminResourceView, AdminResourcesView, GrantRevoked, GrantSet,
-        GrantsView, GroupGrantsView, LocationChangedView, RegisteredView, RemoveView,
+        GrantsView, HolderGrantsView, LocationChangedView, RegisteredView, RemoveView,
     };
     use crate::resources::{Evidence, Warning, WarningReason};
     use authz::AccessLevel;
@@ -2155,7 +2810,7 @@ mod resource_view_tests {
         resource_block(&mut words, &view);
         assert_eq!(
             words,
-            "orders (postgres)\n  the orders\n  Owner: ops\n  For access, ask: ops@example.test\n  logins: read, structure\n  not usable: no-secret-key\n  what to do: start the program with VIBE_SECRET_KEY, then it is served\n  devs  write\n  and 2 more\n"
+            "orders (postgres)\n  the orders\n  Owner: ops\n  For access, ask: ops@example.test\n  logins: read, structure\n  not usable: no-secret-key\n  what to do: start the program with VIBE_SECRET_KEY, then it is served\n  group devs (directory)  write\n  and 2 more\n"
         );
     }
 
@@ -2182,7 +2837,7 @@ mod resource_view_tests {
         )
         .unwrap_or_else(|_| unreachable!());
         assert_eq!(grants.grants.len(), 1);
-        let by_group: GroupGrantsView<'static> = shaped(
+        let by_group: HolderGrantsView<'static> = shaped(
             at(),
             json!({"group": "devs", "grants": [{"resource": "orders", "kind": "postgres",
                 "access": "read", "granted_by": null, "granted_at": null}]}),
@@ -2224,7 +2879,7 @@ mod resource_view_tests {
             unexpected::<AdminResourcesView>(wire.clone());
             unexpected::<AdminResourceView>(wire.clone());
             unexpected::<GrantsView<'static>>(wire.clone());
-            unexpected::<GroupGrantsView<'static>>(wire.clone());
+            unexpected::<HolderGrantsView<'static>>(wire.clone());
             unexpected::<RegisteredView<'static>>(wire.clone());
             unexpected::<AdminChangedView>(wire.clone());
             unexpected::<RemoveView<'static>>(wire.clone());

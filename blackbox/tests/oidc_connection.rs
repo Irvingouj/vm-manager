@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use blackbox::api::assert_recent_rfc3339;
 use blackbox::connection::{
-    Connection, connect_args, connect_with_setup, hide, installation_of, put_oidc,
-    setup_credential, shown,
+    Connection, connect_args, connect_signed_in, connect_with_setup, hide, installation_of,
+    put_oidc, setup_credential, shown,
 };
 use blackbox::http::keys_of;
 use blackbox::oidc::{ConfigFault, Person, Provider};
@@ -65,31 +65,62 @@ fn strings(value: &Value) -> BTreeSet<String> {
         .collect()
 }
 
+/// The members of the connection wherever it is answered (CONTRACT.md,
+/// "The administrators' list: Connecting OIDC names the first": no
+/// `administrators_group` any more).
 const CONNECTION_KEYS: [&str; 7] = [
-    "administrators_group",
     "client_id",
     "connected_at",
     "connected_by",
+    "directory",
     "groups_claim",
     "issuer",
     "scopes",
 ];
 
+/// Where a connection was answered: `PUT /v1/oidc` and the tool have the
+/// list as it is after (`administrators`); `GET /v1/oidc` has the counts of
+/// how people's Groups were read (`groups_read`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answered {
+    Put,
+    Get,
+}
+
 /// Fails unless `value` is the connection to `connection`'s settings with
-/// the defaults for what was not given, made by `by`.
-fn assert_connection(value: &Value, connection: &Connection, by: &str, context: &str) {
-    assert_eq!(keys_of(value), CONNECTION_KEYS, "{context}: {value}");
+/// the defaults for what was not given, made by `by`, with the one more
+/// member of where it was answered: after `PUT /v1/oidc` (or the tool),
+/// the list, which holds each entry the connection named.
+fn assert_connection(
+    value: &Value,
+    connection: &Connection,
+    by: &str,
+    answered: Answered,
+    context: &str,
+) {
+    let mut want: Vec<&str> = CONNECTION_KEYS.to_vec();
+    want.push(match answered {
+        Answered::Put => "administrators",
+        Answered::Get => "groups_read",
+    });
+    want.sort_unstable();
+    assert_eq!(keys_of(value), want, "{context}: {value}");
     assert_eq!(value["issuer"], connection.issuer.as_str(), "{context}");
     assert_eq!(
         value["client_id"],
         connection.client_id.as_str(),
         "{context}"
     );
-    assert_eq!(
-        value["administrators_group"],
-        connection.administrators_group.as_str(),
-        "{context}"
-    );
+    if answered == Answered::Put {
+        let listed = blackbox::administrators::keys(&value["administrators"]);
+        for entry in &connection.administrators {
+            assert!(
+                listed.contains(&entry.key()),
+                "{context}: expected {} on the list after: {value}",
+                entry.key()
+            );
+        }
+    }
     assert_eq!(
         value["groups_claim"],
         connection.groups_claim.as_deref().unwrap_or("groups"),
@@ -118,6 +149,7 @@ fn connecting_from_the_tool_with_the_setup_credential_takes_effect_at_once() {
         &printed,
         &connection,
         "setup-credential",
+        Answered::Put,
         "the tool's answer",
     );
     assert_eq!(
@@ -187,9 +219,25 @@ fn the_log_says_oidc_connected_and_holds_no_secret() {
         &[
             ("issuer", json!(connection.issuer)),
             ("client_id", json!(connection.client_id)),
-            ("administrators_group", json!(ADMINISTRATORS)),
             ("by", printed["connected_by"].clone()),
         ],
+    );
+    // No `administrators_group` in the record any more; the entries added
+    // are in `administrators-changed` beside it.
+    for record in at.logged("oidc-connected") {
+        assert!(
+            record.get("administrators_group").is_none(),
+            "the `oidc-connected` record has no `administrators_group`: {record}"
+        );
+    }
+    let changed = at.assert_logged(
+        "administrators-changed",
+        &[("by", json!("setup-credential"))],
+    );
+    assert_eq!(
+        blackbox::administrators::keys(&changed["added"]),
+        [format!("group:{ADMINISTRATORS}")],
+        "{changed}"
     );
     at.assert_none_in_log(
         &[
@@ -365,31 +413,18 @@ fn with_the_tool_s_own_credential_domain_port_resolve_and_connect_are_each_exit_
     }
 }
 
-/// `vibe admin connect-oidc` with the tool's own credential: no `--domain`,
-/// no `--connect`, no setup credential.
-fn connect_as_signed_in(machine: &Machine, connection: &Connection) -> blackbox::tool::Run {
-    let mut args = vec!["admin".to_owned(), "connect-oidc".to_owned()];
-    args.extend(connection.tool_args());
-    args.push("--json".to_owned());
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let run = machine.run_with_env(
-        &refs,
-        &[("VIBE_OIDC_CLIENT_SECRET", connection.secret().expose())],
-    );
-    hide(&run, &[connection.secret().expose()])
-}
-
 #[test]
 fn a_platform_administrator_connects_again_with_the_tool_s_own_credential() {
     let at = connected();
     let machine = Machine::new();
     at.sign_in_tool(&machine, IT_ADMIN);
     let connection = Connection::to(&at.provider).groups_claim("groups");
-    let printed = connect_as_signed_in(&machine, &connection).ok_json();
+    let printed = connect_signed_in(&machine, &connection).ok_json();
     assert_connection(
         &printed,
         &connection,
         IT_ADMIN,
+        Answered::Put,
         "connected by an administrator",
     );
     at.assert_logged("oidc-connected", &[("by", json!(IT_ADMIN))]);
@@ -401,9 +436,9 @@ fn connecting_with_the_tool_s_own_credential_is_refused_to_anyone_else() {
     let grace_machine = Machine::new();
     at.sign_in_tool(&grace_machine, GRACE);
     let connection = Connection::to(&at.provider).administrators_group("devops");
-    connect_as_signed_in(&grace_machine, &connection).json_error(3, "not-an-administrator");
+    connect_signed_in(&grace_machine, &connection).json_error(3, "not-an-administrator");
     let nobody = Machine::new();
-    connect_as_signed_in(&nobody, &connection).json_error(4, "not-signed-in");
+    connect_signed_in(&nobody, &connection).json_error(4, "not-signed-in");
     let me = bearer(&at.vm, "/v1/me", &at.tool_credential_for(GRACE)).send();
     assert_eq!(
         me.json()["platform_administrator"],
@@ -426,7 +461,13 @@ fn put_oidc_answers_the_connection_with_the_groups_claim_and_scopes_given() {
         "the answer never holds the client secret"
     );
     let body = answer.json();
-    assert_connection(&body, &connection, "setup-credential", "PUT /v1/oidc");
+    assert_connection(
+        &body,
+        &connection,
+        "setup-credential",
+        Answered::Put,
+        "PUT /v1/oidc",
+    );
     assert_eq!(
         strings(&body["scopes"]),
         set_of(&["openid", "email", "profile"]),
@@ -512,16 +553,58 @@ fn a_connection_that_is_not_well_formed_is_malformed_and_changes_nothing() {
             with("client_secret", json!("se\ncret")),
         ),
         (
-            "an empty administrators_group",
-            with("administrators_group", json!("")),
+            "an administrators' Group that is empty",
+            with("administrators", json!([{ "group": "" }])),
         ),
         (
-            "an administrators_group of 257 bytes",
-            with("administrators_group", json!("g".repeat(257))),
+            "an administrators' Group of 257 bytes",
+            with("administrators", json!([{ "group": "g".repeat(257) }])),
         ),
         (
-            "an administrators_group with a control character",
-            with("administrators_group", json!("ad\u{1b}mins")),
+            "an administrators' Group with a control character",
+            with("administrators", json!([{ "group": "ad\u{1b}mins" }])),
+        ),
+        (
+            "an administrators_group (a member the request does not have any more)",
+            with("administrators_group", json!(ADMINISTRATORS)),
+        ),
+        (
+            "administrators with no entry",
+            with("administrators", json!([])),
+        ),
+        (
+            "administrators with 101 entries",
+            with(
+                "administrators",
+                Value::Array(
+                    (0..101)
+                        .map(|i| json!({ "group": format!("g{i}") }))
+                        .collect(),
+                ),
+            ),
+        ),
+        (
+            "an administrator that is everyone",
+            with("administrators", json!([{ "everyone": true }])),
+        ),
+        (
+            "an administrator entry that names two things",
+            with("administrators", json!([{ "user": "u", "group": "g" }])),
+        ),
+        (
+            "an administrator entry that names nothing",
+            with("administrators", json!([{}])),
+        ),
+        (
+            "an administrator's address with no @",
+            with(
+                "administrators",
+                json!([{ "email": "nobody.example.test" }]),
+            ),
+        ),
+        (
+            "administrators that are not a list",
+            with("administrators", json!({ "group": ADMINISTRATORS })),
         ),
         ("an empty groups_claim", with("groups_claim", json!(""))),
         (
@@ -534,7 +617,6 @@ fn a_connection_that_is_not_well_formed_is_malformed_and_changes_nothing() {
         ),
         ("no client_id", without("client_id")),
         ("no client_secret", without("client_secret")),
-        ("no administrators_group", without("administrators_group")),
         ("no issuer", without("issuer")),
         ("an issuer that is a number", with("issuer", json!(7))),
         ("an issuer that is null", with("issuer", Value::Null)),
@@ -804,6 +886,7 @@ fn get_oidc_answers_the_connection_to_a_platform_administrator_only() {
         &answer.json(),
         &connection,
         "setup-credential",
+        Answered::Get,
         "GET /v1/oidc",
     );
     let grace = at.tool_credential_for(GRACE);

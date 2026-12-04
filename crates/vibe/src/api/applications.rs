@@ -13,7 +13,7 @@ use axum::extract::State;
 use hyper::StatusCode;
 use serde::Serialize;
 
-use super::error::{ApiError, Contributing, Taken};
+use super::error::{ApiError, Contributing, Taken, Unavailable};
 use super::extract::{
     Administrator, ApiJson, ApiJsonOrEmpty, NoMembers, Sends, Signed, WrongMethod,
 };
@@ -28,21 +28,27 @@ use super::wire::{
     ListedApplicationsView, SwitchedView, VersionView, VersionsView,
 };
 use super::{ADMIN_READ_TIME, Api, ApiHost};
+use crate::administrators::Standing as AdminStanding;
 use crate::answer::Answer;
 use crate::calendar::Timestamp;
 use crate::log;
 use crate::platform_db::DbError;
+use crate::platform_groups::Reach;
 use crate::registry::{
     ApplicationName, ApplicationRecord, Change, Changed, Created, Entry, List, Listing, Sent,
     Standing, Switch, SwitchChange, Switched, WentBack,
 };
 use crate::user::User;
 use crate::version_number::{GoBack, VersionNumber};
+use crate::who::HolderView;
 
 /// What a change of a list came to, for the API and the Dashboard alike.
 pub(crate) enum ListChanged {
     NoSuchApplication,
     NotAContributor,
+    /// Whether they are a Contributor names a Group of the platform whose
+    /// members memory does not know now.
+    GroupsUnknown,
     /// The change could not be read: what was wrong.
     Malformed(FormProblem),
     /// Asked of the registry: made, or refused by its rules.
@@ -59,29 +65,18 @@ pub(crate) enum ListChanged {
 struct KeptView<'a> {
     added_at: Timestamp,
     added_by: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    everyone: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    group: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    user: Option<&'a str>,
+    /// Who it names, by the one writer of a holder; a pending address as
+    /// `email` with `pending`.
+    #[serde(flatten)]
+    holder: HolderView<'a>,
 }
 
 impl<'a> KeptView<'a> {
     fn of(entry: &'a Entry) -> Self {
-        let (user, group, everyone) = match &entry.named {
-            crate::registry::Named::User(id) => (Some(id.as_str()), None, None),
-            crate::registry::Named::Group(group) => (None, Some(group.as_str()), None),
-            crate::registry::Named::Everyone => (None, None, Some(true)),
-            crate::registry::Named::OddUser(id) => (Some(id.as_str()), None, None),
-            crate::registry::Named::OddGroup(group) => (None, Some(group.as_str()), None),
-        };
         Self {
             added_at: entry.added_at,
             added_by: &entry.added_by,
-            everyone,
-            group,
-            user,
+            holder: HolderView::bare(&entry.named),
         }
     }
 }
@@ -207,8 +202,10 @@ pub(super) async fn version_then_405<H: ApiHost>(
     }) else {
         return ApiError::NoApplication;
     };
-    if !api.may_read(standing, &signed.user) {
-        return wrong.error();
+    match api.may_read(standing, &signed.user) {
+        Ok(true) => {}
+        Ok(false) => return wrong.error(),
+        Err(error) => return error,
     }
     match api.version_of(&name, number.map(|number| number.0.0)).await {
         Ok(_) => wrong.error(),
@@ -323,7 +320,7 @@ log::record_type! {
 
 impl Api {
     pub(super) async fn applications(&self, user: &User) -> Result<Answer, ApiError> {
-        let listed = self.registry.listed_for(user, Listing::All).await?;
+        let listed = self.registry.listed_for(user, Listing::All).await??;
         let view = ListedApplicationsView {
             applications: listed
                 .iter()
@@ -353,7 +350,7 @@ impl Api {
         match created {
             Created::Created(application) => Ok(Answer::json(
                 StatusCode::CREATED,
-                &self.view(&application, user),
+                &self.view(&application, user)?,
             )),
             Created::NameTaken => Err(ApiError::NameTaken(Taken::Application)),
         }
@@ -370,10 +367,22 @@ impl Api {
         let Some(application) = self.find(name).await? else {
             return Err(ApiError::NoApplication);
         };
-        if !application.can_open(user) && !self.is_administrator(user) {
-            return Err(ApiError::NotShared);
+        // Never refused on a guess: an entry naming a Group of the platform
+        // whose members memory does not know leaves it unknown, and so
+        // does an administrators' list memory does not know.
+        let opens = application.opens_to(user, &self.registry.membership());
+        match (opens, self.administrator_standing(user)) {
+            (Reach::In, _) | (_, AdminStanding::Administrator) => {}
+            (Reach::Unknown, _) => return Err(ApiError::Unavailable(Unavailable::GroupsUnknown)),
+            (Reach::Out, AdminStanding::NotKnown) => {
+                return Err(ApiError::Unavailable(Unavailable::AdministratorsUnknown));
+            }
+            (Reach::Out, AdminStanding::NotAnAdministrator) => return Err(ApiError::NotShared),
         }
-        Ok(Answer::json(StatusCode::OK, &self.view(&application, user)))
+        Ok(Answer::json(
+            StatusCode::OK,
+            &self.view(&application, user)?,
+        ))
     }
 
     /// What `user` may do with `name`; `None` for no such Application,
@@ -396,9 +405,14 @@ impl Api {
 
     /// Whether `user` may read the Application's Versions and its logs: a
     /// Contributor, and a Platform administrator. Someone it is only
-    /// shared with uses it and does not read how it is made.
-    pub(super) fn may_read(&self, standing: Standing, user: &User) -> bool {
-        standing.is_contributor() || self.is_administrator(user)
+    /// shared with uses it and does not read how it is made. `503` while
+    /// that is not decided (a Group of the platform whose members memory
+    /// does not know), unless they are a Platform administrator.
+    pub(super) fn may_read(&self, standing: Standing, user: &User) -> Result<bool, ApiError> {
+        if self.is_administrator(user) {
+            return Ok(true);
+        }
+        Ok(standing.is_contributor()?)
     }
 
     /// `POST /v1/applications/<name>/contributors` and `.../sharing`
@@ -418,7 +432,7 @@ impl Api {
         ChangeIn<W>: Sends + serde::de::DeserializeOwned,
     {
         let standing = self.standing_of(name, user).await?;
-        if !standing.is_contributor() {
+        if !standing.is_contributor()? {
             return Err(ApiError::NotAContributor(Contributing::Lists));
         }
         let change = body
@@ -436,7 +450,7 @@ impl Api {
             } => Ok(Answer::json(
                 StatusCode::OK,
                 &ChangedView {
-                    application: self.view(&application, user),
+                    application: self.view(&application, user)?,
                     added: added.iter().map(EntryView::of).collect(),
                     removed: removed.iter().map(EntryView::of).collect(),
                 },
@@ -457,8 +471,10 @@ impl Api {
         let Some(standing) = self.standing(name, user).await? else {
             return Ok(ListChanged::NoSuchApplication);
         };
-        if !standing.is_contributor() {
-            return Ok(ListChanged::NotAContributor);
+        match standing.is_contributor() {
+            Ok(true) => {}
+            Ok(false) => return Ok(ListChanged::NotAContributor),
+            Err(_) => return Ok(ListChanged::GroupsUnknown),
         }
         match change {
             Ok(change) => Ok(ListChanged::Made(
@@ -503,7 +519,7 @@ impl Api {
         query: Result<VersionsQuery, ApiError>,
     ) -> Result<Answer, ApiError> {
         let standing = self.standing_of(name, user).await?;
-        if !self.may_read(standing, user) {
+        if !self.may_read(standing, user)? {
             return Err(ApiError::NotAContributor(Contributing::ReadVersions));
         }
         let limit = query?.limit();
@@ -523,7 +539,7 @@ impl Api {
         body: ApiJson<VersionIn>,
     ) -> Result<Answer, ApiError> {
         let standing = self.standing_of(name, user).await?;
-        if !standing.is_contributor() {
+        if !standing.is_contributor()? {
             return Err(ApiError::NotAContributor(Contributing::SendVersion));
         }
         let version = body
@@ -577,7 +593,7 @@ impl Api {
         number: Result<VersionNumber, ApiError>,
     ) -> Result<crate::registry::VersionRecord, ApiError> {
         let standing = self.standing_of(name, user).await?;
-        if !self.may_read(standing, user) {
+        if !self.may_read(standing, user)? {
             return Err(ApiError::NotAContributor(Contributing::ReadVersions));
         }
         self.version_of(name, number).await
@@ -593,7 +609,7 @@ impl Api {
         body: ApiJson<GoBackIn>,
     ) -> Result<Answer, ApiError> {
         let standing = self.standing_of(name, user).await?;
-        if !standing.is_contributor() {
+        if !standing.is_contributor()? {
             return Err(ApiError::NotAContributor(Contributing::GoBack));
         }
         let back = body
@@ -641,7 +657,7 @@ impl Api {
         query: Result<LogsQuery, ApiError>,
     ) -> Result<Answer, ApiError> {
         let standing = self.standing_of(name, user).await?;
-        if !self.may_read(standing, user) {
+        if !self.may_read(standing, user)? {
             return Err(ApiError::NotAContributor(Contributing::ReadLogs));
         }
         let query = query?.into_query();
@@ -680,7 +696,7 @@ impl Api {
             Some(switched) => Ok(Answer::json(
                 StatusCode::OK,
                 &SwitchedView {
-                    application: self.view(&switched.application, user),
+                    application: self.view(&switched.application, user)?,
                     changed: switched.change == SwitchChange::Made,
                 },
             )),
@@ -713,11 +729,21 @@ impl Api {
     }
 
     /// The Application as `asker` is answered it: whom it is shared with
-    /// only to a Contributor or a Platform administrator.
-    fn view<'a>(&self, application: &'a ApplicationRecord, asker: &User) -> ApplicationView<'a> {
-        let contributor = application.is_contributor(asker);
+    /// only to a Contributor or a Platform administrator. Whether the asker
+    /// is a Contributor is never said on a guess: `503` while it hangs on a
+    /// Group of the platform whose members memory does not know.
+    fn view<'a>(
+        &self,
+        application: &'a ApplicationRecord,
+        asker: &User,
+    ) -> Result<ApplicationView<'a>, ApiError> {
+        let contributor = match application.contributes(asker, &self.registry.membership()) {
+            Reach::In => true,
+            Reach::Out => false,
+            Reach::Unknown => return Err(ApiError::Unavailable(Unavailable::GroupsUnknown)),
+        };
         let sees_sharing = contributor || self.is_administrator(asker);
-        ApplicationView {
+        Ok(ApplicationView {
             name: Cow::Borrowed(&application.name),
             description: application.description.as_deref().map(Cow::Borrowed),
             address: Cow::Owned(format!("{}.{}", application.name, self.domain)),
@@ -730,7 +756,7 @@ impl Api {
             created_by: Cow::Borrowed(&application.created_by),
             created_at: application.created_at,
             disabled: application.disabled.as_ref().map(DisabledView::of),
-        }
+        })
     }
 }
 
@@ -745,6 +771,7 @@ mod record_tests {
             named,
             name: name.map(str::to_owned),
             email: Some("e@x".into()),
+            group_name: None,
             added_by: "u1".into(),
             added_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
         }
@@ -764,7 +791,7 @@ mod record_tests {
             added: added.iter().map(KeptView::of).collect(),
             removed: removed.iter().map(KeptView::of).collect(),
         };
-        let body = r#""added":[{"added_at":"2026-01-01T00:00:00.000000Z","added_by":"u1","user":"u2"},{"added_at":"2026-01-01T00:00:00.000000Z","added_by":"u1","group":"g"}],"application":"notes","by":"u1""#;
+        let body = r#""added":[{"added_at":"2026-01-01T00:00:00.000000Z","added_by":"u1","user":"u2"},{"added_at":"2026-01-01T00:00:00.000000Z","added_by":"u1","group":"g","source":"directory"}],"application":"notes","by":"u1""#;
         let tail = r#""removed":[{"added_at":"2026-01-01T00:00:00.000000Z","added_by":"u1","everyone":true}],"time_ms":0}"#;
         pin(
             &ContributorsChanged { what: what() },

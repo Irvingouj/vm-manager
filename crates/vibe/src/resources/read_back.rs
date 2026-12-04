@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -11,13 +10,15 @@ use crate::calendar::Finite;
 use crate::credentials::NotServed;
 use crate::log;
 use crate::platform_db::{DbError, FromRow, all, column};
-use crate::resource_name::{Group, ResourceName};
+use crate::resource_name::ResourceName;
 use crate::storage::{Directory, Location};
 use crate::throttle::Throttle;
+use crate::who::{EntryKind, Named};
 
 use super::register::StoredTexts;
 
 use super::connection::sealed;
+use super::holders::Holders;
 use super::resource::{Database, Granted, Grants, Resource, Unserved};
 use super::{
     READ_BACK_WAIT, RESOURCE_COLUMNS, ResourceKind, Resources, StoredLevel, StoredResource,
@@ -69,7 +70,7 @@ impl Resources {
                 let id: i64 = column(&found, "id")?;
                 let grants = transaction
                     .query(
-                        "SELECT group_name, access, revision, granted_by, granted_at
+                        "SELECT kind, name, access, revision, granted_by, granted_at
                                FROM grants WHERE resource_id = $1",
                         &[&id],
                     )
@@ -364,7 +365,7 @@ impl Resources {
                 };
                 let rows = transaction
                     .query(
-                        "SELECT group_name, access, revision, granted_by, granted_at
+                        "SELECT kind, name, access, revision, granted_by, granted_at
                                FROM grants WHERE resource_id = $1",
                         &[&id],
                     )
@@ -404,7 +405,7 @@ impl FromRow for StoredRow {
             contact: column(row, "contact")?,
             kind: column(row, "kind")?,
             grants_revision: column(row, "grants_revision")?,
-            grants: BTreeMap::new(),
+            grants: Holders::default(),
         })
     }
 }
@@ -418,7 +419,7 @@ struct StoredRow {
     contact: String,
     kind: ResourceKind,
     grants_revision: i64,
-    grants: BTreeMap<Group, Granted>,
+    grants: Holders,
 }
 
 /// A record of something that could not be read back, without the
@@ -441,22 +442,23 @@ log::record_type! {
     ResourceUnknown<'a> = "resource-unknown", Info { resource: &'a ResourceName, error: String }
 }
 
-/// The Grants of rows `group_name, access, revision`, by Group.
+/// The Grants of rows `kind, name, access, revision`, by holder.
 ///
-/// A row whose Group fails the rule of a `Group` (no write of the program
+/// A row whose name fails the rule of its kind (no write of the program
 /// stores one; it can only be edited by hand) is kept as written, as before
-/// the types, and matches no User.
-fn grants_of(stored: Vec<StoredGrant>) -> BTreeMap<Group, Granted> {
-    stored
-        .into_iter()
-        .map(|StoredGrant { group, granted }| (group, granted))
-        .collect()
+/// the types, and reaches no User.
+pub(super) fn grants_of(stored: Vec<StoredGrant>) -> Holders {
+    let mut holders = Holders::default();
+    for StoredGrant { holder, granted } in stored {
+        holders.insert(holder, granted);
+    }
+    holders
 }
 
-/// A Grant as the columns `group_name`, `access`, `revision`, `granted_by`
-/// and `granted_at` hold it, with its Group.
+/// A Grant as the columns `kind`, `name`, `access`, `revision`,
+/// `granted_by` and `granted_at` hold it, with its holder.
 pub(super) struct StoredGrant {
-    pub(super) group: Group,
+    pub(super) holder: Named,
     pub(super) granted: Granted,
 }
 
@@ -466,8 +468,9 @@ impl FromRow for StoredGrant {
     fn from_row(row: &Row) -> Result<Self, DbError> {
         let granted_by: Option<String> = column(row, "granted_by")?;
         let granted_at = column::<Finite>(row, "granted_at")?.0;
+        let kind: EntryKind = column(row, "kind")?;
         Ok(Self {
-            group: Group::from_stored(column::<String>(row, "group_name")?),
+            holder: Named::of_stored(kind, column::<String>(row, "name")?),
             granted: Granted {
                 level: StoredLevel::from_row(row)?.0,
                 revision: column(row, "revision")?,
@@ -501,7 +504,7 @@ mod grants_of_tests {
 
     fn stored(group: &str) -> StoredGrant {
         StoredGrant {
-            group: Group::from_stored(group.to_owned()),
+            holder: Named::of_stored(EntryKind::Group, group.to_owned()),
             granted: Granted {
                 level: authz::AccessLevel::Read,
                 revision: 1,
@@ -512,23 +515,25 @@ mod grants_of_tests {
     }
 
     /// The reload path (`row_of`, `grants_of`) and the start-up load
-    /// (`read.entry(..).insert(grant.group, ..)`) both keep a stored Group
-    /// that breaks the rule as written, and it matches nobody.
+    /// (`read.entry(..).insert(grant.holder, ..)`) both keep a stored Group
+    /// that breaks the rule as written, and it reaches nobody.
     #[test]
     fn a_stored_grant_whose_group_breaks_the_rule_is_kept_as_written_and_matches_nobody() {
         let kept = grants_of(vec![stored("staff"), stored(""), stored("a\u{7}b")]);
         assert_eq!(kept.len(), 3);
-        assert!(kept.contains_key("a\u{7}b") && kept.contains_key(""));
-        let user = crate::user::User::new(
-            crate::user::UserId::new("ada").expect("a user id"),
-            crate::user::ProviderGroup::all(vec!["staff".into(), "a\u{7}b".into(), String::new()]),
+        let listed: Vec<&str> = kept.each().map(|held| held.name).collect();
+        assert_eq!(listed, ["", "a\u{7}b", "staff"]);
+        let mut reaching = Vec::new();
+        let mut platform = Vec::new();
+        kept.reaching(
+            "ada",
+            &["staff", "a\u{7}b", ""],
+            &crate::platform_groups::Membership::none(),
+            &mut reaching,
+            &mut platform,
         );
-        let matching: Vec<&str> = kept
-            .keys()
-            .filter(|group| group.includes(&user))
-            .map(Group::as_str)
-            .collect();
-        assert_eq!(matching, ["staff"]);
+        let matching: Vec<authz::Holder<'_>> = reaching.iter().map(|g| g.holder).collect();
+        assert_eq!(matching, [authz::Holder::Group("staff")]);
     }
 
     /// A Resource's stored name that breaks the rule is carried as written
@@ -541,7 +546,7 @@ mod grants_of_tests {
             ResourceName::new("Not A Name").is_ok_and(|n| n != odd)
                 || ResourceName::new("Not A Name").is_err()
         );
-        let mut all = BTreeMap::new();
+        let mut all = std::collections::BTreeMap::new();
         all.insert(odd, 1);
         all.insert(ResourceName::new("orders").expect("a name"), 2);
         assert_eq!(all.len(), 2);

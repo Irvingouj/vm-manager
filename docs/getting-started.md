@@ -88,7 +88,7 @@ At your identity provider, register an OpenID Connect client for the platform, w
 - the ID token holds the person's Groups in the claim `groups`;
 - the ID token is signed with `RS256` or `ES256`.
 
-Note the issuer, the client id and the client secret. Choose the Group whose members are Platform administrators.
+Note the issuer, the client id and the client secret. Choose who the first Platform administrators are: people by their email address or user id, or a Group. (The release `v0.1.5` this page downloads takes only a Group here, its members the Platform administrators.)
 
 Then, on the server, print the setup credential. It is shown once, and it is good for 24 hours:
 
@@ -152,8 +152,10 @@ read -rs VIBE_OIDC_CLIENT_SECRET && export VIBE_OIDC_CLIENT_SECRET
 vibe admin connect-oidc --domain vibe.example.com \
     --issuer https://idp.example.com \
     --client-id vibe \
-    --administrators-group vibe-administrators
+    --administrator-email you@example.com
 ```
+
+`--administrator-email` names you as the first Platform administrator (`--administrator-user <id>` and `--administrator-group <Group>` name a person by id or a Group of the identity provider, `--administrator-platform-group <Group>` a Group of the platform; each may be given several times). Those named are the administrators' list: an address nobody has signed in with yet is kept until its person signs in with it (when the identity provider vouches for it). `vibe admin administrators` shows and changes the list later. The command shown is the next release's: the release `v0.1.5` this page downloads names the administrators with `--administrators-group <group>` in place of these options.
 
 Now `curl https://api.vibe.example.com/v1/installation` says `"sign_in":"oidc"`.
 

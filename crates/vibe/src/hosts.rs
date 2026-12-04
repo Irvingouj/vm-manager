@@ -302,6 +302,10 @@ impl Callers for Ingress {
     fn is_administrator(&self, user: &User) -> bool {
         self.api.is_administrator(user)
     }
+
+    fn standing(&self, user: &User) -> crate::administrators::Standing {
+        self.api.administrator_standing(user)
+    }
 }
 
 impl ApiHost for Ingress {

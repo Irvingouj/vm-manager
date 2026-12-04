@@ -43,9 +43,12 @@ words! {
     MigrationsDiverged => "migrations-diverged",
     MigrationFailed => "migration-failed",
     MigrationRefused => "migration-refused",
-    UnknownEmail => "unknown-email",
     AmbiguousEmail => "ambiguous-email",
+    /// `write` to everyone, asked without the person's confirmation.
+    ConfirmationNeeded => "confirmation-needed",
     LastContributor => "last-contributor",
+    LastAdministrator => "last-administrator",
+    NoAdministrator => "no-administrator",
     TooMany => "too-many",
     ServingChanged => "serving-changed",
     NoPreviousVersion => "no-previous-version",
@@ -69,6 +72,11 @@ words! {
     DirectoryUnusable => "directory-unusable",
     DirectoryInUse => "directory-in-use",
     InvalidIssuer => "invalid-issuer",
+    /// A directory's address (or a Google key's `token_uri`) that is not
+    /// `https`, nor `http` on a loopback address.
+    InvalidEndpoint => "invalid-endpoint",
+    /// A Group of the platform named that is not there.
+    UnknownGroup => "unknown-group",
     IdentityProviderUnusable => "identity-provider-unusable",
     }
 }
@@ -201,9 +209,11 @@ mod tests {
                 "migrations-diverged",
                 "migration-failed",
                 "migration-refused",
-                "unknown-email",
                 "ambiguous-email",
+                "confirmation-needed",
                 "last-contributor",
+                "last-administrator",
+                "no-administrator",
                 "too-many",
                 "serving-changed",
                 "no-previous-version",
@@ -227,6 +237,8 @@ mod tests {
                 "directory-unusable",
                 "directory-in-use",
                 "invalid-issuer",
+                "invalid-endpoint",
+                "unknown-group",
                 "identity-provider-unusable",
             ]
         );

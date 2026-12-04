@@ -35,12 +35,67 @@ pub fn wait_past(since: Instant, period: Duration) {
     thread::sleep(until.saturating_duration_since(Instant::now()));
 }
 
+/// The `Retry-After` of `answer`, in whole seconds; fails unless `answer`
+/// is `503` with one.
+pub fn retry_after(answer: &Response, context: &str) -> Duration {
+    assert_eq!(answer.status, 503, "{context}\n{}", answer.describe());
+    let seconds = answer
+        .header("retry-after")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "{context}: expected Retry-After in seconds\n{}",
+                answer.describe()
+            )
+        });
+    Duration::from_secs(seconds)
+}
+
+/// Sleeps until the `Retry-After` of `answer` (a `503`, answered at or after
+/// `asked`) has passed: a renewal that was not answered is not tried again
+/// before (CONTRACT.md, "A directory that refuses or does not answer").
+pub fn wait_out_retry_after(answer: &Response, asked: Instant) {
+    wait_past(asked, retry_after(answer, "waiting out Retry-After"));
+}
+
 /// A `POST` of JSON to the API of `at` with this tool credential.
 pub fn post_as_tool(at: &Installation, credential: &str, target: &str, body: &Value) -> Response {
     bearer(&at.vm, target, credential)
         .method("POST")
         .json(body)
         .send()
+}
+
+/// Creates the Application `name` as the holder of `credential` and sends
+/// `fixtures/honest.js` as its first Version, shared with nobody; fails
+/// unless each is `201`.
+pub fn application_of_tool(at: &Installation, credential: &str, name: &str) {
+    let made = post_as_tool(
+        at,
+        credential,
+        "/v1/applications",
+        &serde_json::json!({ "name": name }),
+    );
+    assert_eq!(made.status, 201, "creating {name:?}\n{}", made.describe());
+    let sent = post_as_tool(
+        at,
+        credential,
+        &format!("/v1/applications/{name}/versions"),
+        &crate::api::version_body(&crate::vm::fixture_bundle(crate::sharing::TRACED)),
+    );
+    assert_eq!(
+        sent.status,
+        201,
+        "sending {name:?}'s Version\n{}",
+        sent.describe()
+    );
+}
+
+/// `GET /v1/me` of `at` with this tool credential, which must be `200`.
+pub fn me_as_tool(at: &Installation, credential: &str) -> Value {
+    let answer = bearer(&at.vm, "/v1/me", credential).send();
+    assert_eq!(answer.status, 200, "{}", shown(&answer, &[]));
+    answer.json()
 }
 
 /// The platform's session cookie with `--public-scheme http`.

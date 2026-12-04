@@ -3,8 +3,8 @@
 //! Authorization decision"; ADR 0003): whether an operation may run, decided
 //! from the request in flight, who it acts as, whether its target is the
 //! Application's own database, and, for a Resource, the serving Version's
-//! Declared access, whether the Resource is registered, and the Grants of
-//! the User's Groups. It knows nothing of HTTP, Postgres or V8.
+//! Declared access, whether the Resource is registered, and the Grants
+//! that reach the User (their own, their Groups', everyone's). It knows nothing of HTTP, Postgres or V8.
 //!
 //! The interface is the contract's, exactly. Its tests are in `tests/` and
 //! were written before the decision itself.
@@ -50,11 +50,21 @@ impl AccessLevel {
     }
 }
 
-/// A Platform administrator's statement that a Group may reach the Resource
-/// at a level.
+/// Who holds a Grant: a person, by their user id; a Group from the
+/// directory; a Group of the platform; or everyone signed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Holder<'a> {
+    User(&'a str),
+    Group(&'a str),
+    PlatformGroup(&'a str),
+    Everyone,
+}
+
+/// A Platform administrator's statement that a holder may reach the
+/// Resource at a level.
 #[derive(Clone, Copy, Debug)]
 pub struct Grant<'a> {
-    pub group: &'a str,
+    pub holder: Holder<'a>,
     pub level: AccessLevel,
 }
 
@@ -95,11 +105,16 @@ pub struct Question<'a> {
     pub request_in_flight: bool,
     /// Who the operation acts as.
     pub actor: Actor,
+    /// The id of the User whose request it is. Looked at only where
+    /// `groups` is.
+    pub user: &'a str,
     /// Is the target the Application's own database? When true, `declared`,
     /// `registered`, `grants` and `groups` do not matter.
     pub own_database: bool,
-    /// The Groups of the User whose request it is.
+    /// The Groups from the directory of the User whose request it is.
     pub groups: &'a [&'a str],
+    /// The Groups of the platform the User is a member of now.
+    pub platform_groups: &'a [&'a str],
     /// What the serving Version declares for the Resource asked for, if anything.
     pub declared: Option<AccessLevel>,
     /// Is a Resource of that name registered?
@@ -112,14 +127,18 @@ pub struct Question<'a> {
 
 /// The answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Decision {
-    Allow,
-    Refuse(Reason),
+pub enum Decision<'a> {
+    /// `through` is the Grant that decided; `None` on the Application's own
+    /// database.
+    Allow {
+        through: Option<Holder<'a>>,
+    },
+    Refuse(Reason<'a>),
 }
 
 /// Why an operation is refused, in the order the checks are made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reason {
+pub enum Reason<'a> {
     NoRequest,
     NotOwnDatabase,
     NotDeclared,
@@ -130,6 +149,7 @@ pub enum Reason {
     },
     NoGrant {
         held: Option<AccessLevel>,
+        through: Option<Holder<'a>>,
         needed: AccessLevel,
     },
 }
@@ -141,15 +161,20 @@ pub enum Reason {
 /// allowed, to either actor, with nothing else asked; then acting as the
 /// Application on a Resource is refused; then, for the User on a Resource: a
 /// declaration of the Resource; the Resource registered; declared at the
-/// level needed or above; a Grant to one of the User's Groups at the level
-/// needed or above. A User holds the highest level any of their Groups is
-/// granted; Groups are compared exactly, byte for byte.
-pub fn decide(question: &Question<'_>) -> Decision {
+/// level needed or above; a Grant that reaches the User at the level needed
+/// or above. A User holds the highest level of the Grants that reach them
+/// ([`held`]); ids and Groups are compared exactly, byte for byte.
+///
+/// It allocates nothing: one pass over `grants`, each compared with the
+/// User's id and Groups. The caller passes the Grants of the Resource it
+/// holds for this User (their own, their Groups', everyone's), so the pass
+/// is over at most two more than their Groups.
+pub fn decide<'a>(question: &Question<'a>) -> Decision<'a> {
     if !question.request_in_flight {
         return Decision::Refuse(Reason::NoRequest);
     }
     if question.own_database {
-        return Decision::Allow;
+        return Decision::Allow { through: None };
     }
     if question.actor == Actor::Application {
         return Decision::Refuse(Reason::NotOwnDatabase);
@@ -166,23 +191,104 @@ pub fn decide(question: &Question<'_>) -> Decision {
             needed: question.needed,
         });
     }
-    let held = held(question.groups, question.grants);
-    match held {
-        Some(level) if level >= question.needed => Decision::Allow,
+    let found = held(
+        Whom {
+            user: question.user,
+            groups: question.groups,
+            platform_groups: question.platform_groups,
+        },
+        question.grants,
+    );
+    match found {
+        Some(Held { level, through }) if level >= question.needed => Decision::Allow {
+            through: Some(through),
+        },
         _ => Decision::Refuse(Reason::NoGrant {
-            held,
+            held: found.map(|held| held.level),
+            through: found.map(|held| held.through),
             needed: question.needed,
         }),
     }
 }
 
-/// The highest level any of `groups` is granted, if any: the level a User
-/// holds on a Resource, by the same ordering the decision uses (the
-/// platform's API shows it as `your_access`).
-pub fn held(groups: &[&str], grants: &[Grant<'_>]) -> Option<AccessLevel> {
-    grants
-        .iter()
-        .filter(|grant| groups.contains(&grant.group))
-        .map(|grant| grant.level)
-        .max()
+/// The level a User holds, and the Grant that gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held<'a> {
+    pub level: AccessLevel,
+    pub through: Holder<'a>,
+}
+
+/// The User a level is asked for: their id, their Groups from the
+/// directory and their Groups of the platform.
+#[derive(Clone, Copy, Debug)]
+pub struct Whom<'a> {
+    pub user: &'a str,
+    pub groups: &'a [&'a str],
+    pub platform_groups: &'a [&'a str],
+}
+
+/// Whether a Grant held by `holder` reaches the User `whom`: a Group from
+/// the directory through `groups` only, a Group of the platform through
+/// `platform_groups` only.
+fn reaches(holder: Holder<'_>, whom: Whom<'_>) -> bool {
+    match holder {
+        Holder::User(id) => !whom.user.is_empty() && id == whom.user,
+        Holder::Group(group) => whom.groups.contains(&group),
+        Holder::PlatformGroup(group) => whom.platform_groups.contains(&group),
+        Holder::Everyone => true,
+    }
+}
+
+/// A Group's place among Groups: its name's bytes, then the directory's
+/// before the platform's of one name.
+fn group_place(holder: Holder<'_>) -> Option<(&[u8], u8)> {
+    match holder {
+        Holder::Group(name) => Some((name.as_bytes(), 0)),
+        Holder::PlatformGroup(name) => Some((name.as_bytes(), 1)),
+        Holder::User(_) | Holder::Everyone => None,
+    }
+}
+
+/// Of two holders giving one level, whether `a` is named before `b`: the
+/// person's own, then Groups by name in byte order with the directory's
+/// first of two of one name, then everyone.
+fn named_before(a: Holder<'_>, b: Holder<'_>) -> bool {
+    match (a, b) {
+        (Holder::User(_), Holder::User(_)) => false,
+        (Holder::User(_), _) => true,
+        (_, Holder::User(_)) | (Holder::Everyone, _) => false,
+        (_, Holder::Everyone) => true,
+        _ => match (group_place(a), group_place(b)) {
+            (Some(a), Some(b)) => a < b,
+            _ => false,
+        },
+    }
+}
+
+/// The highest level of the Grants that reach the User `whom` (their own,
+/// their Groups' of both kinds, everyone's), and the Grant that decides, by
+/// the order [`named_before`] says, if any: the level a User holds on a
+/// Resource, by the same ordering the decision uses (the platform's API
+/// shows it as `your_access`). Allocates nothing.
+pub fn held<'a>(whom: Whom<'_>, grants: &[Grant<'a>]) -> Option<Held<'a>> {
+    let mut best: Option<Held<'a>> = None;
+    for grant in grants {
+        if !reaches(grant.holder, whom) {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some(held) => {
+                grant.level > held.level
+                    || (grant.level == held.level && named_before(grant.holder, held.through))
+            }
+        };
+        if better {
+            best = Some(Held {
+                level: grant.level,
+                through: grant.holder,
+            });
+        }
+    }
+    best
 }

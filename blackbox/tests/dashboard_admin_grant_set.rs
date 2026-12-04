@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 use blackbox::admin_pages::{
     access_chosen, api_grants, assert_changed_resource, assert_error_page, field_errors,
     grant_form, grants_shown, grants_target, group_typed, resource_target, set_access,
+    stand_in_world,
 };
-use blackbox::dashboard::{Dashboard, MAX_FORM_BODY, Page, form_body, stand_in_options};
+use blackbox::dashboard::{Dashboard, MAX_FORM_BODY, Page, form_body};
 use blackbox::people::administrator;
 use blackbox::resources::{fill_grants, member_names, records_waited};
 use blackbox::scenario::Scenario;
@@ -28,9 +29,7 @@ use serde_json::{Value, json};
 const NAME: &str = "devops";
 
 fn world() -> Scenario {
-    let s = Scenario::start_with(&stand_in_options());
-    s.register(NAME);
-    s
+    stand_in_world(NAME)
 }
 
 fn storage_world() -> Storage {
@@ -263,20 +262,15 @@ fn a_field_not_taken_is_400_with_the_page_an_error_beside_the_right_field_and_no
     let before = api_grants(&s.vm, NAME);
     let too_long = "g".repeat(257);
     let cases: Vec<(&str, String, &str, &str)> = vec![
-        ("an empty Group", String::new(), "read", "group"),
-        ("a Group of 257 bytes", too_long, "read", "group"),
+        ("an empty Group", String::new(), "read", "who"),
+        ("a Group of 257 bytes", too_long, "read", "who"),
         (
             "a Group with a control character",
             "a\u{7}b".to_owned(),
             "read",
-            "group",
+            "who",
         ),
-        (
-            "a Group with a newline",
-            "a\nb".to_owned(),
-            "write",
-            "group",
-        ),
+        ("a Group with a newline", "a\nb".to_owned(), "write", "who"),
         (
             "a level that is none",
             "sre".to_owned(),
@@ -368,11 +362,15 @@ fn a_field_missing_or_given_twice_is_400_and_nothing_changes() {
     let before = api_grants(&s.vm, NAME);
     let dashboard = Dashboard::new(&s.vm, &administrator());
     for (what, body, field) in [
-        ("no group", "access=read", "group"),
-        ("no access", "group=sre", "access"),
+        ("no who", "kind=group&access=read", "who"),
+        ("no access", "kind=group&who=sre", "access"),
         ("no field", "", ""),
-        ("two groups", "group=a&group=b&access=read", "group"),
-        ("two levels", "group=a&access=read&access=write", "access"),
+        ("two groups", "kind=group&who=a&who=b&access=read", "who"),
+        (
+            "two levels",
+            "kind=group&who=a&access=read&access=write",
+            "access",
+        ),
     ] {
         let answer = dashboard.post_form(&grants_target(NAME), body);
         let page = assert_status_page(answer, &dashboard, 400, what);
@@ -382,7 +380,7 @@ fn a_field_missing_or_given_twice_is_400_and_nothing_changes() {
                 && (field.is_empty() || errors.iter().any(|(f, _)| f == field))
                 && errors
                     .iter()
-                    .all(|(f, w)| (f == "group" || f == "access") && !w.is_empty()),
+                    .all(|(f, w)| (f == "kind" || f == "who" || f == "access") && !w.is_empty()),
             "{what}: expected an error beside {field:?}, got {errors:?}\n{}",
             page.describe()
         );
@@ -395,11 +393,11 @@ fn a_field_given_twice_loses_only_itself_and_the_other_keeps_what_was_typed() {
     let s = world();
     let dashboard = Dashboard::new(&s.vm, &administrator());
     // A Group given twice: its own error, and the choice stays.
-    let answer = dashboard.post_form(&grants_target(NAME), "group=a&group=b&access=read");
+    let answer = dashboard.post_form(&grants_target(NAME), "kind=group&who=a&who=b&access=read");
     let page = assert_status_page(answer, &dashboard, 400, "two groups");
     let errors = field_errors(&page);
     assert!(
-        errors.iter().all(|(f, _)| f == "group") && !errors.is_empty(),
+        errors.iter().all(|(f, _)| f == "who") && !errors.is_empty(),
         "expected an error beside the Group only, got {errors:?}\n{}",
         page.describe()
     );
@@ -415,7 +413,10 @@ fn a_field_given_twice_loses_only_itself_and_the_other_keeps_what_was_typed() {
         page.describe()
     );
     // A level given twice: its own error, and the Group stays.
-    let answer = dashboard.post_form(&grants_target(NAME), "group=sre&access=read&access=write");
+    let answer = dashboard.post_form(
+        &grants_target(NAME),
+        "kind=group&who=sre&access=read&access=write",
+    );
     let page = assert_status_page(answer, &dashboard, 400, "two levels");
     let errors = field_errors(&page);
     assert!(
@@ -441,7 +442,7 @@ fn a_field_given_twice_loses_only_itself_and_the_other_keeps_what_was_typed() {
     );
     // A `%` that is not an escape: the body is not read, `400`, nothing
     // changed.
-    let answer = dashboard.post_form(&grants_target(NAME), "group=%zz&access=read");
+    let answer = dashboard.post_form(&grants_target(NAME), "kind=group&who=%zz&access=read");
     assert_error_page(
         answer,
         &dashboard.url("/"),
@@ -450,7 +451,7 @@ fn a_field_given_twice_loses_only_itself_and_the_other_keeps_what_was_typed() {
         &resource_target(NAME),
         "a broken escape in the body",
     );
-    let answer = dashboard.post_form(&grants_target(NAME), "group=ops&access=read&x=%zz");
+    let answer = dashboard.post_form(&grants_target(NAME), "kind=group&who=ops&access=read&x=%zz");
     assert_error_page(
         answer,
         &dashboard.url("/"),
@@ -464,14 +465,20 @@ fn a_field_given_twice_loses_only_itself_and_the_other_keeps_what_was_typed() {
 }
 
 fn set_access_with_extra(dashboard: &Dashboard<'_>) -> Response {
-    dashboard.post_form(&grants_target(NAME), "group=sre&access=read&note=1&note=2")
+    dashboard.post_form(
+        &grants_target(NAME),
+        "kind=group&who=sre&access=read&note=1&note=2",
+    )
 }
 
 #[test]
 fn a_body_over_4_kib_is_400_malformed_with_a_way_back_and_nothing_changes() {
     let s = world();
     let dashboard = Dashboard::new(&s.vm, &administrator());
-    let body = format!("group=sre&access=read&pad={}", "a".repeat(MAX_FORM_BODY));
+    let body = format!(
+        "kind=group&who=sre&access=read&pad={}",
+        "a".repeat(MAX_FORM_BODY)
+    );
     assert!(body.len() > MAX_FORM_BODY, "the harness's own count");
     let answer = dashboard.post_form(&grants_target(NAME), &body);
     assert_error_page(
@@ -501,7 +508,7 @@ fn a_body_not_whole_within_10_seconds_is_408_timed_out_and_changes_nothing() {
     let s = world();
     let dashboard = Dashboard::new(&s.vm, &administrator());
     let request = dashboard
-        .form_request(&grants_target(NAME), "group=sre&access=read")
+        .form_request(&grants_target(NAME), "kind=group&who=sre&access=read")
         .declare_length(64)
         .timeout(Duration::from_secs(30));
     let began = Instant::now();
@@ -566,7 +573,7 @@ fn no_such_resource_is_404_naming_it_and_nothing_is_made() {
     let s = world();
     let dashboard = Dashboard::new(&s.vm, &administrator());
     for name in ["nope", "Not_A_Name", "-x"] {
-        let answer = dashboard.post_form(&grants_target(name), "group=sre&access=read");
+        let answer = dashboard.post_form(&grants_target(name), "kind=group&who=sre&access=read");
         let page = assert_error_page(
             answer,
             &dashboard.url("/"),
@@ -610,7 +617,11 @@ fn a_storage_resource_takes_read_and_write_and_structure_is_a_field_error_of_acc
     let answer = dashboard
         .form_request(
             &grants_target(MARKETING),
-            &form_body(&[("group", "designers"), ("access", "structure")]),
+            &form_body(&[
+                ("kind", "group"),
+                ("who", "designers"),
+                ("access", "structure"),
+            ]),
         )
         .send();
     let page = assert_status_page(answer, &dashboard, 400, "structure on a Storage Resource");

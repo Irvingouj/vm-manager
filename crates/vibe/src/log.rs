@@ -144,6 +144,13 @@ pub trait Record: Serialize {
     const EVENT: &'static str;
     /// The level the record is written at.
     const LEVEL: Severity;
+
+    /// The level this one record is written at: [`Record::LEVEL`], unless
+    /// the type says that one of its records is raised (`grant-set` for
+    /// `write` to everyone, confirmed).
+    fn level(&self) -> Severity {
+        Self::LEVEL
+    }
 }
 
 /// Declares a kind of record and gives it the [`Record`] trait: the type is
@@ -210,7 +217,7 @@ fn fields_of(fields: &impl Serialize) -> Fields {
 /// returns. If another global subscriber was installed first, the line is
 /// written directly, the same bytes.
 pub fn report<T: Record>(made: &T) {
-    record_with(T::EVENT, T::LEVEL.tracing(), fields_of(made), now());
+    record_with(T::EVENT, made.level().tracing(), fields_of(made), now());
 }
 
 /// For the tests of a record's type: the line `made` is written as, with
@@ -218,7 +225,9 @@ pub fn report<T: Record>(made: &T) {
 /// by-name code wrote before the type was made (keys in byte order).
 #[cfg(test)]
 pub(crate) fn pin<T: Record>(made: &T, level: Severity, line: &str) {
-    assert_eq!(T::LEVEL, level, "the level of {}", T::EVENT);
+    // The level `report` writes at: the record's own, which may differ
+    // from its type's (a confirmed `grant-set` is a warning).
+    assert_eq!(made.level(), level, "the level of {}", T::EVENT);
     assert_eq!(
         assemble(T::EVENT, 0, &fields_of(made)).as_deref(),
         Some(line),

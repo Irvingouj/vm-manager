@@ -151,7 +151,7 @@ fn assert_unsettled(vm: &Vm, group: &str, asked: &str, access: &Value, by: &str,
     assert_eq!(
         member_names(record),
         [
-            "access", "asked", "by", "event", "group", "request", "resource", "time_ms"
+            "access", "asked", "by", "event", "group", "request", "resource", "source", "time_ms"
         ],
         "{what}: {record}"
     );
@@ -222,7 +222,7 @@ fn a_revoke_held_and_landing(label: &str, grants: &[(&str, &str)]) {
     assert_refusal(
         &after,
         "no-grant",
-        &json!({ "resource": RESOURCE, "user": after["refused"]["refusal"]["user"], "needed": "read", "held": null, "contact": CONTACT }),
+        &json!({ "resource": RESOURCE, "user": after["refused"]["refusal"]["user"], "needed": "read", "held": null, "through": null, "contact": CONTACT }),
         "a read once the revoke landed",
     );
     let groups = groups_listed(vm);
@@ -271,7 +271,7 @@ fn a_revoke_held_and_landing(label: &str, grants: &[(&str, &str)]) {
     again.expect_status(200);
     assert_eq!(
         again.json(),
-        json!({ "resource": RESOURCE, "group": CREW, "changed": false, "was": null })
+        json!({ "resource": RESOURCE, "group": CREW, "source": "directory", "display_name": null, "changed": false, "was": null })
     );
 }
 
@@ -422,7 +422,7 @@ fn a_setting_that_lands_after_its_503_leaves_one_unsettled_record_and_the_asker_
     again.expect_status(200);
     assert_eq!(
         again.json(),
-        json!({ "resource": RESOURCE, "group": new_group, "access": "write", "changed": false, "was": "write" })
+        json!({ "resource": RESOURCE, "group": new_group, "source": "directory", "display_name": null, "access": "write", "changed": false, "was": "write" })
     );
 }
 

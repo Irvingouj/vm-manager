@@ -11,6 +11,7 @@
 
 use std::time::Duration;
 
+use blackbox::holders::directory_group;
 use blackbox::people::{abe, ada, fin, lena, nobody, rita, wes, will};
 use blackbox::scenario::{
     CONTACT, Expected, READERS, RESOURCE, Scenario, assert_entry, assert_malformed, assert_refusal,
@@ -222,7 +223,7 @@ fn a_user_with_no_grant_is_refused_and_told_whom_to_ask() {
             &answer,
             "no-grant",
             &json!({
-                "resource": RESOURCE, "user": user.id, "needed": "read", "held": null,
+                "resource": RESOURCE, "user": user.id, "needed": "read", "held": null, "through": null,
                 "contact": CONTACT,
             }),
             &format!("{} in {:?}, holding no Grant", user.id, user.groups),
@@ -267,7 +268,7 @@ fn a_grant_at_structure_does_not_let_rows_be_read() {
             &answer,
             "no-grant",
             &json!({
-                "resource": RESOURCE, "user": user.id, "needed": "read", "held": "structure",
+                "resource": RESOURCE, "user": user.id, "needed": "read", "held": "structure", "through": directory_group("auditors"),
                 "contact": CONTACT,
             }),
             &format!("{}, whose only Grant is structure", user.id),
@@ -295,7 +296,7 @@ fn groups_are_compared_exactly() {
             &answer,
             "no-grant",
             &json!({
-                "resource": RESOURCE, "user": "lena", "needed": "read", "held": null,
+                "resource": RESOURCE, "user": "lena", "needed": "read", "held": null, "through": null,
                 "contact": CONTACT,
             }),
             &format!("a User in {group:?}, which is not {READERS:?}"),
@@ -312,7 +313,7 @@ fn groups_are_compared_exactly() {
         &answer,
         "no-grant",
         &json!({
-            "resource": RESOURCE, "user": "will", "needed": "read", "held": null,
+            "resource": RESOURCE, "user": "will", "needed": "read", "held": null, "through": null,
             "contact": CONTACT,
         }),
         "a User in \"writers\" when only a look-alike was granted",

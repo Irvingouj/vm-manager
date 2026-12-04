@@ -79,12 +79,14 @@ extern crate vibe_protocol;
 #[macro_use]
 mod words;
 
+pub mod administrators;
 pub mod answer;
 pub mod api;
 pub mod api_path;
 pub mod app_logs;
 pub mod body;
 pub mod body_streams;
+pub mod bounded;
 pub mod calendar;
 pub mod check;
 pub mod client;
@@ -97,6 +99,7 @@ pub mod disk;
 pub mod engine_processes;
 pub mod executor;
 pub mod gateway;
+pub mod groups;
 pub mod hex;
 pub mod hidden;
 pub mod host_port;
@@ -117,6 +120,7 @@ pub mod page_routes;
 pub mod percent;
 pub mod platform;
 pub mod platform_db;
+pub mod platform_groups;
 pub mod query;
 pub mod random;
 pub mod registry;
@@ -143,6 +147,7 @@ pub mod usage;
 pub mod user;
 pub mod version_number;
 pub mod wait;
+pub mod who;
 
 // What the program shares with an engine process, and the values the
 // protocol names, are `vibe-protocol`'s: their paths in the program stay

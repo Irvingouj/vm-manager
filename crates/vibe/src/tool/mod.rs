@@ -38,6 +38,7 @@ macro_rules! put {
 }
 
 mod admin;
+mod administrators;
 mod argument;
 mod browser;
 mod check;
@@ -48,6 +49,7 @@ mod data_loss;
 mod deploy;
 mod drizzle;
 mod generate;
+mod groups;
 mod local;
 mod logs;
 mod new;
@@ -62,6 +64,7 @@ mod versions;
 mod wire;
 
 pub use admin::{AdminArgs, usage_problem as admin_usage_problem};
+pub use administrators::WhoArgs;
 pub use check::CheckArgs;
 pub use deploy::DeployArgs;
 pub use generate::GenerateArgs;
@@ -90,9 +93,11 @@ use crate::answer::{ErrorBody, ErrorWords, NoExtras};
 use crate::api::wire::{ListedApplicationsView, Refusal, ResourcesView};
 use crate::api_path::{ApiPath, ApiTarget};
 use crate::hidden::HiddenText;
+use crate::oidc::directory::NamedGroup;
 use crate::open::{Open, OpenError};
 use crate::origin::HTTPS_PORT;
 use crate::resources::ResourceKind;
+use crate::user::GroupsNotice;
 use argument::Rejected;
 use authz::AccessLevel;
 use client::{Failure, Installation, Reply, Route, Sign};
@@ -215,6 +220,7 @@ pub enum Command {
     SignOut(Output),
     Whoami(Output),
     Resources(Output),
+    Groups(Output),
     Outbound(OutboundArgs),
     Applications(Output),
     Pull(PullArgs),
@@ -535,6 +541,7 @@ pub fn run(command: Command) -> ExitCode {
         Command::SignOut(o)
         | Command::Whoami(o)
         | Command::Resources(o)
+        | Command::Groups(o)
         | Command::Applications(o) => o.json,
     };
     // The members of an output whose contract orders them.
@@ -562,6 +569,7 @@ pub fn run(command: Command) -> ExitCode {
                     Command::SignOut(_) => sign_out().await,
                     Command::Whoami(_) => whoami().await,
                     Command::Resources(_) => resources().await,
+                    Command::Groups(_) => groups::list().await,
                     Command::Outbound(args) => outbound::list(&args).await,
                     Command::Applications(_) => applications().await,
                     Command::Pull(args) => pull::pull(&args).await,
@@ -1093,7 +1101,11 @@ struct SignedOut {
 struct WhoAmI<'a> {
     domain: &'a str,
     groups: &'a [Theirs],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    groups_read: Option<crate::user::GroupsRead>,
     platform_administrator: bool,
+    platform_groups: &'a [Theirs],
+    directory_groups: &'a [NamedGroup],
     user: &'a Theirs,
 }
 
@@ -1102,7 +1114,42 @@ struct WhoAmI<'a> {
 struct Me {
     user: Theirs,
     groups: Vec<Theirs>,
+    /// How the person's Groups were read at their last sign-in; none from
+    /// an installation that does not say it.
+    #[serde(default)]
+    groups_read: Option<crate::user::GroupsRead>,
     platform_administrator: bool,
+    /// The Groups of the platform the person is a member of now; none from
+    /// an installation that does not say it.
+    #[serde(default)]
+    platform_groups: Vec<Theirs>,
+    /// `groups` with their names; none from an installation that does not
+    /// say them.
+    #[serde(default)]
+    directory_groups: Vec<NamedGroup>,
+}
+
+/// A Group's name in words with its source, as every listing of entries
+/// says it (`sre (directory)`, `sre (platform)`). A Group of an
+/// installation that does not say its source is the directory's.
+pub(crate) fn group_words(
+    name: &str,
+    source: Option<crate::who::Source>,
+    display_name: Option<&str>,
+) -> String {
+    match (source, display_name) {
+        (Some(crate::who::Source::Platform), _) => format!("{} (platform)", Theirs::from(name)),
+        // A directory Group whose name the platform was told: `<name>
+        // (<id>)`, then its source.
+        (Some(crate::who::Source::Directory) | None, Some(shown)) => format!(
+            "{} ({}) (directory)",
+            Theirs::from(shown),
+            Theirs::from(name)
+        ),
+        (Some(crate::who::Source::Directory) | None, None) => {
+            format!("{} (directory)", Theirs::from(name))
+        }
+    }
 }
 
 /// `texts` in words, joined by `between`.
@@ -1358,23 +1405,64 @@ async fn whoami() -> Result<Done, Ending> {
         kept.at(),
         get_signed_in(&kept, &ApiPath::Me.target()).await?,
     )?;
+    // A Group from the directory is said `<name> (<id>)` when its name is
+    // known.
+    let shown: Vec<Theirs> = me
+        .groups
+        .iter()
+        .map(|group| {
+            let name = me
+                .directory_groups
+                .iter()
+                .find(|named| named.group.as_str() == group.for_json())
+                .and_then(|named| named.display_name.as_deref());
+            match name {
+                Some(name) => Theirs::from(format!("{name} ({})", group.for_json()).as_str()),
+                None => Theirs::from(group.for_json()),
+            }
+        })
+        .collect();
+    let mut text = who_in_words(
+        &kept.domain,
+        &me.user,
+        &shown,
+        if me.platform_administrator {
+            Standing::PlatformAdministrator
+        } else {
+            Standing::Member
+        },
+    );
+    if !me.platform_groups.is_empty() {
+        say!(
+            text,
+            "A member of the Groups of the platform {}.",
+            listed(&me.platform_groups, ", ")
+        );
+    }
+    match me.groups_read.map(crate::user::GroupsRead::notice) {
+        None | Some(GroupsNotice::None) => {}
+        Some(GroupsNotice::NotRead) => say!(
+            text,
+            "The company's sign-in has Groups for you that {} could not read: what a Group would give you is not yours here. Ask a Platform administrator.",
+            kept.domain
+        ),
+        Some(GroupsNotice::Refused) => say!(
+            text,
+            "The company's directory would not tell {} your Groups: what a Group from it would give you is not yours here. Ask a Platform administrator.",
+            kept.domain
+        ),
+    }
     Ok(Done::of(
         &WhoAmI {
             domain: &kept.domain,
             groups: &me.groups,
+            groups_read: me.groups_read,
             platform_administrator: me.platform_administrator,
+            platform_groups: &me.platform_groups,
+            directory_groups: &me.directory_groups,
             user: &me.user,
         },
-        who_in_words(
-            &kept.domain,
-            &me.user,
-            &me.groups,
-            if me.platform_administrator {
-                Standing::PlatformAdministrator
-            } else {
-                Standing::Member
-            },
-        ),
+        text,
     )?)
 }
 

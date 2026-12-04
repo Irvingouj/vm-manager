@@ -27,6 +27,7 @@ use crate::calendar::Seconds;
 use crate::check;
 use crate::log;
 use crate::resources::ResourceKind;
+use crate::who::NamedView;
 
 log::record_type! {
     /// A shape of the gateway could not be written as JSON: a defect, the
@@ -673,6 +674,8 @@ enum Extras {
         user: crate::user::UserId,
         needed: AccessLevel,
         held: Option<AccessLevel>,
+        /// The Grant that gives `held`; null when `held` is.
+        through: Option<NamedView<'static>>,
         contact: String,
     },
 }
@@ -805,6 +808,7 @@ impl Refusal {
         asked: &Asked<'_>,
         needed: AccessLevel,
         held: Option<AccessLevel>,
+        through: Option<authz::Holder<'_>>,
         fix: String,
     ) -> Self {
         Self::new(
@@ -815,6 +819,8 @@ impl Refusal {
                 user: asked.user.clone(),
                 needed,
                 held,
+                // Copied once, as the user.
+                through: through.map(|holder| NamedView::of_holder(holder).into_owned()),
                 contact: asked.contact.to_owned(),
             },
             fix,

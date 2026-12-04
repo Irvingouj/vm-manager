@@ -36,6 +36,7 @@ use std::time::Duration;
 use axum::Router;
 use hyper::HeaderMap;
 
+use crate::administrators::Standing;
 use crate::api_path::ApiPattern;
 use crate::app_logs::Logs;
 use crate::oidc::Oidc;
@@ -53,11 +54,13 @@ use crate::storage::Storage;
 use crate::tool_credentials::{self, Digest, Presented, ToolCredentials};
 use crate::user::{ProviderGroup, User};
 mod admin;
+mod administrators;
 mod applications;
 mod credentials;
 mod error;
 mod extract;
 mod forms;
+mod groups;
 mod inputs;
 mod outbound;
 mod queries;
@@ -69,27 +72,38 @@ pub(crate) use admin::{
     AdminRead, AdminResourcePage, AdminResourceRead, CutDeclared, EntriesView, MAX_ADMIN_PAGE,
     Which,
 };
+pub use administrators::made_on_host;
 pub(crate) use applications::ListChanged;
-pub(crate) use error::Unidentified;
+pub(crate) use error::{ApiError, Unidentified};
 use extract::{Administrators, Anyone, ApiRoute, Finished, SetupOrAdministrators, Then, Users};
 pub(crate) use extract::{Caller, Callers, RequestId};
+pub(crate) use forms::{DescribeIn, GroupIn};
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
-pub(crate) use queries::{Given, LogFilter, LogParams, LogProblem, LogQuery};
+pub(crate) use inputs::group_segment;
+pub(crate) use queries::{
+    Given, HolderProblem, HolderQuery, LogFilter, LogParams, LogProblem, LogQuery,
+};
 pub(crate) use wire::{AdminResourceView, AdminResourcesView};
 
 /// How the installation signs people in, as the API needs it.
 pub struct Signing {
     /// The stand-in sign-in is on.
     pub stand_in: bool,
-    /// With the stand-in, the Group whose members are Platform
-    /// administrators (`--administrators-group`).
-    pub administrators: Option<Arc<str>>,
+    /// With the stand-in, a Group whose members are Platform
+    /// administrators besides the list (`--administrators-group`, the
+    /// stand-in's own way to state one).
+    pub stand_in_group: Option<Arc<str>>,
+    /// The administrators' list, followed from the platform database.
+    pub administrators: Arc<crate::administrators::Administrators>,
     /// OIDC, when the program has an installation's key and no stand-in.
     pub oidc: Option<Arc<Oidc>>,
     /// Where the setup credential and the connection are kept.
     pub database: Arc<PlatformDatabase>,
     /// How a browser reaches the installation.
     pub public: Public,
+    /// The path of the Dashboard's page that asks before everyone is given
+    /// `write` on a Resource (`dashboard::path::everyone_write`).
+    pub everyone_write_page: fn(&str) -> String,
 }
 
 /// How the request's User was signed in.
@@ -131,6 +145,8 @@ pub struct Api {
     readings: tokio::sync::Semaphore,
     /// The checks of logins running now: at most [`CHECKS_AT_ONCE`].
     checks: tokio::sync::Semaphore,
+    /// The Groups of the platform.
+    groups: crate::groups::Groups,
 }
 
 /// At most this many checks of logins run at once in the program; a third
@@ -191,7 +207,14 @@ impl Api {
         domain: Arc<str>,
         signing: Signing,
     ) -> Self {
+        let groups = crate::groups::Groups::new(
+            Arc::clone(&signing.database),
+            Arc::clone(&signing.administrators),
+            Arc::clone(&resources),
+            Arc::clone(&registry),
+        );
         Self {
+            groups,
             registry,
             resources,
             outbound,
@@ -206,18 +229,57 @@ impl Api {
         }
     }
 
-    /// The Group whose members are Platform administrators now: the
-    /// connection's in use, else the stand-in's.
-    fn administrators(&self) -> Option<Arc<str>> {
-        match self.signing.oidc.as_ref().and_then(|o| o.connected()) {
-            Some(connected) => Some(Arc::clone(&connected.administrators)),
-            None => self.signing.administrators.as_ref().map(Arc::clone),
-        }
+    /// Whether `user` is a Platform administrator now: the one decision
+    /// (crate::administrators), of the list, the User and the stand-in's
+    /// Group.
+    pub(crate) fn administrator_standing(&self, user: &User) -> Standing {
+        let stand_in = self
+            .signing
+            .stand_in_group
+            .as_deref()
+            .map(ProviderGroup::borrowed);
+        self.signing
+            .administrators
+            .standing(user, stand_in.as_ref())
     }
 
+    /// The Groups of the platform.
+    pub(crate) fn groups(&self) -> &crate::groups::Groups {
+        &self.groups
+    }
+
+    /// The administrators' list.
+    pub(crate) fn administrators(&self) -> &crate::administrators::Administrators {
+        &self.signing.administrators
+    }
+
+    /// How many people's Groups were read in each state.
+    pub(crate) async fn groups_counts(
+        &self,
+    ) -> Result<crate::oidc::connection::GroupsCounts, DbError> {
+        crate::oidc::connection::groups_counts(&self.signing.database).await
+    }
+
+    /// The directory Groups seen whose name, address or id holds `query`:
+    /// what `GET /v1/directory-groups` and the Groups section list.
+    pub(crate) async fn directory_groups(
+        &self,
+        query: Option<&str>,
+    ) -> Result<crate::oidc::directory::SeenList, DbError> {
+        crate::oidc::directory::seen(&self.signing.database, query).await
+    }
+
+    /// What the installation's page says beside the directory.
+    pub(crate) async fn directory_notes(
+        &self,
+    ) -> Result<crate::oidc::connection::DirectoryNotes, DbError> {
+        crate::oidc::connection::directory_notes(&self.signing.database).await
+    }
+
+    /// Whether `user` is a Platform administrator now, known: a list that
+    /// is not known now makes nobody one.
     pub(crate) fn is_administrator(&self, user: &User) -> bool {
-        self.administrators()
-            .is_some_and(|group| user.is_in(&ProviderGroup::borrowed(&group)))
+        self.administrator_standing(user) == Standing::Administrator
     }
 
     /// Who a request is from: its `Authorization` header decides alone when
@@ -446,6 +508,12 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
             .finish(),
     );
     table.register(
+        ApiPattern::DirectoryGroups,
+        &route()
+            .get(Administrators, admin::directory_groups::<H>)
+            .finish(),
+    );
+    table.register(
         ApiPattern::OperationLog,
         &route()
             .get(Administrators, admin::operation_log::<H>)
@@ -477,6 +545,7 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
             .administrators()
             .get(Administrators, resources::grants_list::<H>)
             .post(Administrators, resources::grants_give::<H>)
+            .delete(Administrators, resources::grants_revoke_holder::<H>)
             .refusing(Then::ResourceGrants)
             .finish(),
     );
@@ -507,6 +576,38 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
         &route()
             .small()
             .put(Administrators, resources::location::<H>)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::Administrators,
+        &route()
+            .administrators()
+            .get(Administrators, administrators::list::<H>)
+            .post(Administrators, administrators::change::<H>)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::Groups,
+        &route()
+            .administrators()
+            .get(Users, groups::list::<H>)
+            .post(Administrators, groups::create::<H>)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::Group,
+        &route()
+            .administrators()
+            .get(Administrators, groups::show::<H>)
+            .post(Administrators, groups::describe::<H>)
+            .delete(Administrators, groups::remove::<H>)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::GroupMembers,
+        &route()
+            .administrators()
+            .post(Administrators, groups::members::<H>)
             .finish(),
     );
     table.register(

@@ -158,8 +158,15 @@ fn get_me_says_who_is_signed_in() {
         let body = answer.json();
         assert_eq!(
             keys_of(&body),
-            ["groups", "platform_administrator", "user"],
-            "expected {{ user, groups, platform_administrator }}, got {body}"
+            [
+                "directory_groups",
+                "groups",
+                "groups_read",
+                "platform_administrator",
+                "platform_groups",
+                "user"
+            ],
+            "expected {{ user, groups, groups_read, platform_groups, directory_groups, platform_administrator }} (CONTRACT.md, \"The administrators' list, and Group information that is missing\" and \"Groups of the platform: What a User is told\", \"Asking the directory for a person's Groups: Names of directory Groups\"), got {body}"
         );
         assert_eq!(body["user"], user.id.as_str());
         assert_eq!(groups_set(&body["groups"]), groups_of(&user));

@@ -11,6 +11,7 @@
 //! is unchanged whatever the levels: the read login, in a read-only
 //! transaction, also for a User with `write`.
 
+use blackbox::holders::directory_group;
 use blackbox::people::{bea, nobody, nogroups, raised, rita, ruth, sam, wanda, wes, wil, wyn};
 use blackbox::scenario::{
     CONTACT, Expected, READERS, RESOURCE, Scenario, WRITERS, assert_entry, assert_error_kind,
@@ -93,16 +94,25 @@ fn a_user_whose_grant_is_read_is_refused_a_write_even_when_the_application_decla
     let before = s.db.fingerprint();
     let (marker, args) = marked_insert("no-grant");
     let cases = [
-        (rita().in_groups(&[READERS]), json!("read")),
+        (
+            rita().in_groups(&[READERS]),
+            json!("read"),
+            directory_group(READERS),
+        ),
         (
             ruth().in_groups(&["finance", READERS, "auditors"]),
             json!("read"),
+            directory_group(READERS),
         ),
-        (sam().in_groups(&["auditors"]), json!("structure")),
-        (nobody().in_groups(&["finance"]), json!(null)),
-        (nogroups(), json!(null)),
+        (
+            sam().in_groups(&["auditors"]),
+            json!("structure"),
+            directory_group("auditors"),
+        ),
+        (nobody().in_groups(&["finance"]), json!(null), json!(null)),
+        (nogroups(), json!(null), json!(null)),
     ];
-    for (user, held) in cases {
+    for (user, held, through) in cases {
         let (response, answer) = s.execute(&user, "board", &args);
         let context = format!(
             "{} in {:?} executing in board (declares write)",
@@ -113,7 +123,7 @@ fn a_user_whose_grant_is_read_is_refused_a_write_even_when_the_application_decla
             "no-grant",
             &json!({
                 "resource": RESOURCE, "user": user.id, "needed": "write", "held": held,
-                "contact": CONTACT,
+                "through": through, "contact": CONTACT,
             }),
             &context,
         );

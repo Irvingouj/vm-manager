@@ -19,7 +19,8 @@ use std::collections::BTreeMap;
 use crate::credentials::secret::{Secret, same};
 use crate::hidden::HiddenText;
 use crate::open::{Member, ObjectOnly, read};
-use crate::user::UserId;
+use crate::user::{GroupsRead, UserId};
+use crate::who::Verified;
 
 /// The clock difference allowed on `exp`, `nbf` and `iat`, in seconds.
 pub const CLOCK_SKEW: i64 = 30;
@@ -153,11 +154,21 @@ fn key_of(jwk: Jwk) -> Option<Key> {
     })
 }
 
+/// Whether a token's Groups claim is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupsClaim<'a> {
+    /// The claim of this name (`groups` without one).
+    Read(&'a str),
+    /// Not at all: a directory asked for every person (Entra's `always`)
+    /// says the Groups, so no bound or state of the claim applies.
+    NotRead,
+}
+
 /// What a token must hold besides its signature.
 pub struct Expected<'a> {
     pub issuer: &'a str,
     pub client_id: &'a str,
-    pub groups_claim: &'a str,
+    pub groups_claim: GroupsClaim<'a>,
     /// The `nonce` of the authorization request; `None` at a renewal, which
     /// asks none.
     pub nonce: Option<&'a Secret>,
@@ -169,6 +180,10 @@ pub struct Claims {
     pub name: Option<String>,
     pub email: Option<String>,
     pub groups: Vec<String>,
+    /// How the Groups were read ([`groups_read`]).
+    pub groups_read: GroupsRead,
+    /// What the token says of the address: `email_verified`.
+    pub verified: Verified,
 }
 
 /// Why a token is not taken.
@@ -262,13 +277,26 @@ struct Registered {
     name: Member<String>,
     #[serde(default)]
     email: Member<String>,
+    /// Whether the provider checked `email`: `false` binds no pending
+    /// address (crate::who).
+    #[serde(default)]
+    email_verified: Member<bool>,
+    /// The claims a provider says are elsewhere (OpenID Connect Core,
+    /// section 5.6.2, distributed claims): only which names it has.
+    #[serde(default, rename = "_claim_names")]
+    claim_names: Member<BTreeMap<String, IgnoredAny>>,
+    /// Microsoft Entra ID's word that the Groups are past its limit and
+    /// not in the token.
+    #[serde(default)]
+    hasgroups: Member<bool>,
 }
 
 /// Every claim of a token as a possible Groups claim: the claim's name is
-/// the connection's, so any member may be it.
+/// the connection's, so any member may be it. A `null` is `Is(None)`: as no
+/// claim.
 #[derive(Deserialize)]
 #[serde(transparent)]
-struct GroupsOf(BTreeMap<String, Member<OneOrMany>>);
+struct GroupsOf(BTreeMap<String, Member<Option<OneOrMany>>>);
 
 /// A time claim in whole seconds; `None` when absent, `Err` when it is not
 /// a number. A time with a fraction of a second is read as its whole
@@ -370,12 +398,23 @@ pub fn verify(
     let claims: Registered =
         read(&payload).map_err(|_| Refused::Invalid("its claims cannot be read"))?;
     check_claims(&claims, expected, now)?;
-    // The configured Groups claim is any member of the same payload, whatever
-    // its name (even a registered one), so the payload is read once more for
-    // it.
-    let every: GroupsOf =
-        read(&payload).map_err(|_| Refused::Invalid("its claims cannot be read"))?;
-    read_claims(claims, every.0.get(expected.groups_claim))
+    match expected.groups_claim {
+        GroupsClaim::Read(name) => {
+            // The configured Groups claim is any member of the same payload,
+            // whatever its name (even a registered one), so the payload is
+            // read once more for it.
+            let every: GroupsOf =
+                read(&payload).map_err(|_| Refused::Invalid("its claims cannot be read"))?;
+            read_claims(
+                claims,
+                Some(ClaimFound {
+                    member: every.0.get(name),
+                    name,
+                }),
+            )
+        }
+        GroupsClaim::NotRead => read_claims(claims, None),
+    }
 }
 
 fn check_claims(claims: &Registered, expected: &Expected<'_>, now: i64) -> Result<(), Refused> {
@@ -422,21 +461,93 @@ fn check_claims(claims: &Registered, expected: &Expected<'_>, now: i64) -> Resul
     Ok(())
 }
 
-fn read_claims(
-    claims: Registered,
-    groups_claim: Option<&Member<OneOrMany>>,
-) -> Result<Claims, Refused> {
+/// The Groups claim as the payload has it: its member (none when the
+/// payload has no member of that name) and its name.
+#[derive(Clone, Copy)]
+struct ClaimFound<'a> {
+    member: Option<&'a Member<Option<OneOrMany>>>,
+    name: &'a str,
+}
+
+/// The claims of a token that holds; `found` is the Groups claim, none
+/// when it is not read ([`GroupsClaim::NotRead`]).
+fn read_claims(claims: Registered, found: Option<ClaimFound<'_>>) -> Result<Claims, Refused> {
     let sub = claims
         .sub
         .is()
         .and_then(|s| UserId::new(s).ok())
         .ok_or(Refused::Invalid("its sub is missing, empty or too long"))?;
+    // A `null` claim is as no claim.
+    let groups_claim = found.as_ref().and_then(|found| found.member);
+    let claim = match groups_claim {
+        Some(Member::Is(Some(read))) => Some(read),
+        Some(Member::Is(None) | Member::Absent | Member::Other(_)) | None => None,
+    };
+    // A claim not read has no state of its own: the directory's answer
+    // gives it (crate::oidc::directory::Told).
+    let state = match &found {
+        Some(found) => groups_read(&claims, groups_claim, found.name),
+        None => GroupsRead::Absent,
+    };
+    let verified = match claims.email_verified {
+        Member::Absent => Verified::Unsaid,
+        Member::Is(true) => Verified::Yes,
+        // `false`, and anything that is not `true` (a text, a number): not
+        // checked (chosen by the agent: only a plain `true` or no member at
+        // all binds).
+        Member::Is(false) | Member::Other(_) => Verified::No,
+    };
     Ok(Claims {
         sub,
         name: short_text(claims.name),
         email: short_text(claims.email),
-        groups: groups(groups_claim)?,
+        groups: match state {
+            GroupsRead::Read => groups(claim)?,
+            // `asked` and `refused` are the directory's, never a claim's.
+            GroupsRead::Elsewhere
+            | GroupsRead::Unreadable
+            | GroupsRead::Absent
+            | GroupsRead::Asked
+            | GroupsRead::Refused => Vec::new(),
+        },
+        groups_read: state,
+        verified,
     })
+}
+
+/// How the Groups claim reads (blackbox/CONTRACT.md, "Group information
+/// that is missing is said"): `read` when it is one string or an array of
+/// strings; else `elsewhere` when the token says they are not in it
+/// (`_claim_names` has the claim's name, or `hasgroups` is `true`); else
+/// `unreadable` when the claim is there in another shape; else `absent` (a
+/// `null` claim is as none).
+fn groups_read(
+    claims: &Registered,
+    groups_claim: Option<&Member<Option<OneOrMany>>>,
+    claim_name: &str,
+) -> GroupsRead {
+    let there = match groups_claim {
+        Some(Member::Is(Some(OneOrMany::One(_)))) => return GroupsRead::Read,
+        Some(Member::Is(Some(OneOrMany::Many(all)))) => {
+            if all.iter().all(|entry| entry.is().is_some()) {
+                return GroupsRead::Read;
+            }
+            true
+        }
+        Some(Member::Other(_)) => true,
+        Some(Member::Is(None) | Member::Absent) | None => false,
+    };
+    let named_elsewhere = claims
+        .claim_names
+        .is()
+        .is_some_and(|names| names.contains_key(claim_name));
+    if named_elsewhere || claims.hasgroups.is() == Some(&true) {
+        GroupsRead::Elsewhere
+    } else if there {
+        GroupsRead::Unreadable
+    } else {
+        GroupsRead::Absent
+    }
 }
 
 /// The Groups claim read: an array of strings, or one string (one Group);
@@ -444,17 +555,17 @@ fn read_claims(
 /// dropped, repeats kept once, in order; more than [`MAX_GROUPS`] once
 /// repeats are dropped, or one longer than [`MAX_CLAIM_BYTES`], and the
 /// token is not taken.
-fn groups(claim: Option<&Member<OneOrMany>>) -> Result<Vec<String>, Refused> {
+fn groups(claim: Option<&OneOrMany>) -> Result<Vec<String>, Refused> {
     let entries: Vec<&str> = match claim {
-        Some(Member::Is(OneOrMany::One(one))) => vec![one.as_str()],
-        Some(Member::Is(OneOrMany::Many(all))) => {
+        Some(OneOrMany::One(one)) => vec![one.as_str()],
+        Some(OneOrMany::Many(all)) => {
             let strings: Option<Vec<&str>> = all
                 .iter()
                 .map(|entry| entry.is().map(String::as_str))
                 .collect();
             strings.unwrap_or_default()
         }
-        Some(Member::Other(_) | Member::Absent) | None => Vec::new(),
+        None => Vec::new(),
     };
     let mut kept: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -479,9 +590,13 @@ fn groups(claim: Option<&Member<OneOrMany>>) -> Result<Vec<String>, Refused> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CLOCK_SKEW, Claims, Expected, Keys, Refused, Registered, check_claims, verify};
+    use super::{
+        CLOCK_SKEW, Claims, Expected, GroupsClaim, Keys, MAX_CLAIM_BYTES, MAX_GROUPS, Refused,
+        Registered, check_claims, verify,
+    };
     use crate::credentials::secret::Secret;
     use crate::open::read;
+    use crate::user::GroupsRead;
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use ring::rand::SystemRandom;
@@ -518,7 +633,7 @@ mod tests {
         let expected = Expected {
             issuer: "https://issuer",
             client_id: "client",
-            groups_claim: "groups",
+            groups_claim: GroupsClaim::Read("groups"),
             nonce: None,
         };
         check_claims(claims, &expected, now)
@@ -638,7 +753,7 @@ mod tests {
         let expected = Expected {
             issuer: "https://issuer",
             client_id: "client",
-            groups_claim: "groups",
+            groups_claim: GroupsClaim::Read("groups"),
             nonce: Some(&sent),
         };
         let why = "its nonce is not the one sent";
@@ -685,7 +800,7 @@ mod tests {
         let expected = Expected {
             issuer: "https://issuer",
             client_id: "client",
-            groups_claim,
+            groups_claim: GroupsClaim::Read(groups_claim),
             nonce: None,
         };
         let (keys, token) = signed(&payload);
@@ -694,6 +809,34 @@ mod tests {
 
     fn payload(extra: Value) -> Value {
         Value::Object(claims_map(extra))
+    }
+
+    #[test]
+    fn a_claim_that_is_not_read_has_no_bound_and_no_state() {
+        let expected = Expected {
+            issuer: "https://issuer",
+            client_id: "client",
+            groups_claim: GroupsClaim::NotRead,
+            nonce: None,
+        };
+        // Past every bound of a claim that is read: too many Groups, one too
+        // long, and the overage marker; none of it counts when it is not read.
+        let many: Vec<String> = (0..=MAX_GROUPS).map(|n| format!("g{n}")).collect();
+        for claim in [
+            json!(many),
+            json!(["x".repeat(MAX_CLAIM_BYTES + 1)]),
+            json!(5),
+            json!(null),
+        ] {
+            let (keys, token) = signed(&payload(
+                json!({ "sub": "u1", "groups": claim, "hasgroups": true }),
+            ));
+            let got = verify(&token, &keys, &expected, NOW).expect("taken");
+            assert_eq!(got.groups, Vec::<String>::new());
+            assert_eq!(got.groups_read, GroupsRead::Absent);
+        }
+        // Read, the same claim of too many Groups fails the sign-in.
+        assert!(read_of(payload(json!({ "sub": "u1", "groups": many })), "groups").is_err());
     }
 
     #[test]
@@ -778,7 +921,7 @@ mod tests {
             let expected = Expected {
                 issuer: "https://issuer",
                 client_id: "client",
-                groups_claim: "groups",
+                groups_claim: GroupsClaim::Read("groups"),
                 nonce: None,
             };
             assert_eq!(
@@ -793,7 +936,7 @@ mod tests {
         Expected {
             issuer: "https://issuer",
             client_id: "client",
-            groups_claim: "groups",
+            groups_claim: GroupsClaim::Read("groups"),
             nonce: None,
         }
     }
@@ -1004,7 +1147,7 @@ mod tests {
         let expected = Expected {
             issuer: "https://issuer",
             client_id: "client",
-            groups_claim: "groups",
+            groups_claim: GroupsClaim::Read("groups"),
             nonce: None,
         };
         assert!(verify(&token, &keys, &expected, NOW).is_ok());

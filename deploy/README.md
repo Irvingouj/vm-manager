@@ -100,7 +100,7 @@ Each login's password is given in the environment: `VIBE_RESOURCE_READ_PASSWORD`
 
 A pull lists the tables the Resource's read login or write login holds a privilege on; a table neither reaches is not in the definition the Builder builds against. `vibe pull` says how many are hidden, and `vibe check` and `vibe deploy` fail to type-check code that uses one.
 
-A Group is given access with `vibe admin grant <resource> --group <group> --access <level>`, or on the Dashboard's page of the Resource. `vibe admin revoke` takes a Grant away at once in every Application. `vibe admin grants` lists who can reach what.
+A Group, a person or everyone is given access with `vibe admin grant <resource> --group <group> --access <level>` (or `--user <id>`, `--email <address>`, `--everyone`), or on the Dashboard's page of the Resource; `write` to everyone is confirmed by a person, who types the Resource's name. `vibe admin revoke` takes a Grant away at once in every Application. `vibe admin grants` lists who can reach what.
 
 ## 5. The setup credential
 
@@ -120,7 +120,7 @@ At your identity provider, register a client for the platform (an OpenID Connect
 - the person's Groups in the ID token, in the claim `groups` (another claim can be given with `--groups-claim`);
 - the ID token signed with `RS256` or `ES256`.
 
-Note the issuer, the client id and the client secret, and choose the Group whose members are Platform administrators.
+Note the issuer, the client id and the client secret, and choose who the first Platform administrators are: people by their email address (`--administrator-email`) or user id (`--administrator-user`), or a Group of the identity provider (`--administrator-group`), each as often as needed.
 
 ## 7. Connect OIDC
 
@@ -132,10 +132,12 @@ read -rs VIBE_OIDC_CLIENT_SECRET && export VIBE_OIDC_CLIENT_SECRET
 vibe admin connect-oidc --domain vibe.example.com \
     --issuer https://idp.example.com \
     --client-id vibe \
-    --administrators-group vibe-administrators
+    --administrator-email you@example.com
 ```
 
 The two `read` lines ask for the setup credential and the client secret without showing them or keeping them in the shell's history. With `VIBE_HTTPS_PORT` other than 443, add `--port <the port>`; while the domain is not in DNS yet, `--resolve <the machine's address>` connects there in its place.
+
+Those named are the administrators' list. An address nobody has signed in with yet is kept until its person signs in with it (when the identity provider vouches for it); the tool's `vibe admin administrators` shows the list and changes it, and when nobody on it can sign in any more, `docker compose exec vibe vibe setup administrator --email <address>` adds one back (with your own Postgres it also runs anywhere `VIBE_DATABASE_URL` reaches the platform database, as `vibe setup` does).
 
 The platform asks the identity provider for its configuration before it takes the connection; when it cannot use it, the command says why and nothing is changed. When it is taken, `curl https://api.vibe.example.com/v1/installation` says `"sign_in":"oidc"`.
 
@@ -148,7 +150,7 @@ vibe sign-in --domain vibe.example.com
 vibe whoami
 ```
 
-An Application can be shared with someone by their email address once that person has signed in here once; before that the platform refuses (`unknown-email`, and the Dashboard says nobody who signed in here has that email address).
+An Application can be shared with someone by their email address, and a Grant given to that person by their address, before they have signed in here: the entry is kept pending, and becomes theirs at their first sign-in with that address (when the identity provider vouches for it).
 
 ### When a sign-in fails
 

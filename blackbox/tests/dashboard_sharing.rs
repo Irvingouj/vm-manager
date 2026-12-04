@@ -525,24 +525,48 @@ fn not_found_and_not_a_contributor_are_refused_as_the_api_refuses_them() {
 }
 
 #[test]
-fn an_email_nobody_signed_in_with_is_422_unknown_email() {
+fn an_email_nobody_is_known_by_is_shared_with_pending_and_the_page_marks_it() {
+    // Red now: `422` `unknown-email` (CONTRACT.md, "A Grant is given to a
+    // person, a Group or everyone: The Dashboard: An Application's page").
     let vm = with_board();
     let dashboard = Dashboard::new(&vm, &alice());
     let address = "bob@example.test";
-    let page = assert_refused(
-        dashboard.share(APP, "email", address),
+    assert_changed(
+        &dashboard.share(APP, "email", address),
         &dashboard.url("/"),
-        422,
-        "unknown-email",
         APP,
+        "shared",
         "an email with the stand-in, which keeps no record of people",
     );
-    assert_refusal_words(
-        &page,
-        &[&[address], &["user id", "user ID"]],
-        "unknown-email names the address as given and says to use the person's user id",
+    assert_eq!(shared_with(&vm), strings(&[&format!("email:{address}")]));
+    assert_cannot_open(&vm, &bob(), APP, "bob, whose address is pending");
+    let page = dashboard.page(&format!("/applications/{APP}"), 200, "board's page");
+    let root = page.root();
+    let pending: Vec<_> = root
+        .with_attr_value("data-vm-shared", "email")
+        .into_iter()
+        .filter(|e| e.attr("data-vm-id") == Some(address))
+        .collect();
+    assert!(
+        matches!(pending.as_slice(), [e] if e.has("data-vm-pending")),
+        "one `data-vm-shared=\"email\"` with `data-vm-id` {address} and `data-vm-pending` on it\n{}",
+        page.describe()
     );
-    assert!(shared_with(&vm).is_empty());
+    // "saying that the person is not signed in here yet" (CONTRACT.md, "An
+    // Application's page"): the words, loosely.
+    let said = pending
+        .first()
+        .map(|e| e.text().to_lowercase())
+        .unwrap_or_default();
+    assert!(
+        said.contains("not signed in") || said.contains("has not signed in"),
+        "the pending entry says that the person is not signed in here yet, got {said:?}\n{}",
+        page.describe()
+    );
+    assert!(
+        !page.body_text().contains("unknown-email"),
+        "no page says `unknown-email`"
+    );
 }
 
 #[test]

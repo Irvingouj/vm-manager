@@ -245,6 +245,23 @@ impl Machine {
         self.run_with_env(args, &[])
     }
 
+    /// Runs `vibe <args>` on this machine with its standard input and
+    /// standard error on a terminal, `typed` typed at it
+    /// ([`crate::terminal`]); the [`Run`]'s `stderr` is what the terminal
+    /// showed.
+    pub fn run_on_terminal(&self, args: &[&str], typed: &crate::terminal::Typed) -> Run {
+        let command = self.command(args, &[], None);
+        let began = Instant::now();
+        let finished = crate::terminal::run_on_terminal(command, typed, TOOL_TIMEOUT);
+        Run {
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            code: finished.status.and_then(|s| s.code()),
+            stdout: finished.stdout,
+            stderr: finished.stderr,
+            elapsed: began.elapsed(),
+        }
+    }
+
     /// Runs `vibe <args>` on this machine with these environment variables
     /// added.
     pub fn run_with_env(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
@@ -493,6 +510,15 @@ pub fn assert_wrong_command_line(run: &Run) {
 /// takes.
 pub fn refs(args: &[String]) -> Vec<&str> {
     args.iter().map(String::as_str).collect()
+}
+
+/// An installation with [`crate::scenario::RESOURCE`] registered and a
+/// machine whose tool is signed in as [`crate::people::administrator`].
+pub fn administrator_beside_resource() -> (crate::scenario::Scenario, Machine) {
+    let s = crate::scenario::Scenario::start();
+    s.register(crate::scenario::RESOURCE);
+    let machine = signed_in_as(&s.vm, &crate::people::administrator());
+    (s, machine)
 }
 
 /// A tool of a machine of its own, signed in to `vibe` as this User.

@@ -57,8 +57,9 @@ pub(super) async fn record_of<C: Prepared>(
     let rows = client
         .query(
             "SELECT e.list, e.kind, e.name AS entry_name, u.name AS person_name,
-                        u.email AS person_email, e.added_by, e.added_at FROM application_entries e
+                        u.email AS person_email, dg.display_name AS group_name, e.added_by, e.added_at FROM application_entries e
                   LEFT JOIN users u ON e.kind = 'user' AND u.id = e.name
+                  LEFT JOIN directory_groups dg ON e.kind = 'group' AND dg.group_id = e.name
                   WHERE e.application_id = $1 ORDER BY e.id",
             &[&id],
         )
@@ -128,49 +129,6 @@ pub(super) fn disabled_of(since: Option<Timestamp>, by: Option<String>) -> Optio
     })
 }
 
-/// An entry from the columns `kind`, `entry_name`, `person_name` (the
-/// person's name), `person_email`, `added_by` and `added_at`.
-impl FromRow for Entry {
-    type Error = DbError;
-
-    fn from_row(row: &Row) -> Result<Self, DbError> {
-        let kind: EntryKind = column(row, "kind")?;
-        Ok(Self {
-            named: Named::of_stored(kind, column(row, "entry_name")?),
-            name: column(row, "person_name")?,
-            email: column(row, "person_email")?,
-            added_by: column(row, "added_by")?,
-            added_at: column(row, "added_at")?,
-        })
-    }
-}
-
-/// Who the platform knows by an email (the one found is `Named::User`, or `Named::OddUser` when a stored id breaks the rule, as written).
-pub(super) enum Person {
-    One(Named),
-    Nobody,
-    Several,
-}
-
-/// The person whose email, as last read at their sign-in, is `email`,
-/// letter case ignored (by the index on `lower(email)`); at most two read.
-pub(super) async fn person_of<C: Prepared>(client: &C, email: &str) -> Result<Person, DbError> {
-    let rows = client
-        .query(
-            "SELECT id FROM users WHERE lower(email) = lower($1) ORDER BY id LIMIT 2",
-            &[&email],
-        )
-        .await?;
-    Ok(match rows.as_slice() {
-        [] => Person::Nobody,
-        [one] => Person::One(Named::of_stored(
-            EntryKind::User,
-            column::<String>(one, "id")?,
-        )),
-        _ => Person::Several,
-    })
-}
-
 /// The kinds and the names of `entries`, as two arrays for `unnest`.
 fn arrays(entries: &[Named]) -> (Vec<EntryKind>, Vec<&str>) {
     (
@@ -198,11 +156,14 @@ pub(super) async fn removed_from<C: Prepared>(
                  gone AS (
                     DELETE FROM application_entries e USING asked
                     WHERE e.application_id = $1 AND e.list = $2
-                      AND e.kind = asked.kind AND e.name = asked.name
+                      AND e.kind = asked.kind
+                      AND (e.name = asked.name
+                           OR (e.kind = 'email' AND lower(e.name) = lower(asked.name)))
                     RETURNING e.id, e.kind, e.name, e.added_by, e.added_at
                  )
                  SELECT g.kind, g.name AS entry_name, u.name AS person_name,
-                        u.email AS person_email, g.added_by, g.added_at FROM gone g LEFT JOIN users u ON g.kind = 'user' AND u.id = g.name
+                        u.email AS person_email, dg.display_name AS group_name, g.added_by, g.added_at FROM gone g LEFT JOIN users u ON g.kind = 'user' AND u.id = g.name
+                  LEFT JOIN directory_groups dg ON g.kind = 'group' AND dg.group_id = g.name
                   ORDER BY g.id",
             &[&id, &list, &kinds, &names],
         )
@@ -232,11 +193,14 @@ pub(super) async fn added_to<C: Prepared>(
                     SELECT $1, $2, t.kind, t.name, $5
                     FROM unnest($3::text[], $4::text[]) WITH ORDINALITY AS t (kind, name, n)
                     ORDER BY t.n
-                    ON CONFLICT (application_id, kind, name, list) DO NOTHING
+                    -- An entry there already keeps its row: the same
+                    -- entry, or an address there in another letter case.
+                    ON CONFLICT DO NOTHING
                     RETURNING id, kind, name, added_by, added_at
                  )
                  SELECT a.kind, a.name AS entry_name, u.name AS person_name,
-                        u.email AS person_email, a.added_by, a.added_at FROM added a LEFT JOIN users u ON a.kind = 'user' AND u.id = a.name
+                        u.email AS person_email, dg.display_name AS group_name, a.added_by, a.added_at FROM added a LEFT JOIN users u ON a.kind = 'user' AND u.id = a.name
+                  LEFT JOIN directory_groups dg ON a.kind = 'group' AND dg.group_id = a.name
                   ORDER BY a.id",
             &[&id, &list, &kinds, &names, &by],
         )

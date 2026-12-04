@@ -13,20 +13,24 @@
 //! (`browser_harness.rs`).
 
 use blackbox::admin_pages::{
-    APPLICATIONS, INSTALLATION, OLD_GROUP, OLD_RESOURCE, OPERATION_LOG, RESOURCES, SECTIONS,
-    SITE_RESOURCE, changed_target, disable_target, prepare_site, resource_target,
-    revoke_page_target, start_aged,
+    APPLICATIONS, FOUR_KINDS_RESOURCE, GROUPS, INSTALLATION, OLD_GROUP, OLD_RESOURCE,
+    OPERATION_LOG, RESOURCES, SECTIONS, SITE_RESOURCE, changed_target, disable_target,
+    everyone_write_target, four_kinds_of_grant, group_target, platform_group_named, prepare_site,
+    remove_group_target, resource_target, revoke_page_target, start_aged,
 };
 use blackbox::dev::Dev;
+use blackbox::directory::{DirGroup, Reply};
 use blackbox::firefox::{self, Firefox, Options, no_wider_than};
 use blackbox::local::{Local, local_project};
+use blackbox::oidc::Person;
+use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sessions::{ADA, GRACE, ada, ada_administrator, grace};
 use blackbox::tool::Machine;
 use blackbox::tool_sign_ins::{OPEN_TIMEOUT, tool_address_in};
 use blackbox::wait::poll_until;
 use blackbox::walks::{
-    Site, choose_at_provider, click_to_another_page, on_site, share_by_form, sign_in_to_dashboard,
-    submit_button_of,
+    DirectoryKind, Site, choose_at_provider, click_to_another_page, on_site, share_by_form,
+    sign_in_to_dashboard, submit_button_of,
 };
 
 /// The width of a phone's window, in CSS pixels.
@@ -90,10 +94,31 @@ fn the_platforms_pages_are_no_wider_than_a_window_320_css_pixels_wide() {
         "one Application's page as a Contributor sees it",
     );
 
+    // An address nobody signed in with is kept pending (CONTRACT.md, "A
+    // Grant is given to a person, a Group or everyone: The Dashboard"):
+    // a long one on the page at 320 pixels.
     share_by_form(
         &mut browser,
         "email",
         "nobody-with-a-rather-long-address-here@example.test",
+    );
+    assert!(
+        browser
+            .find("[data-vm-shared=\"email\"][data-vm-pending]")
+            .is_some(),
+        "expected the pending address on the Application's page\n{}",
+        browser.describe()
+    );
+    assert_narrow(
+        &mut browser,
+        "one Application's page with a long address shared with pending",
+    );
+
+    // A value no address could be: the refusal's page (`malformed`).
+    share_by_form(
+        &mut browser,
+        "email",
+        "not-an-address-but-a-rather-long-value-typed-here",
     );
     assert!(
         browser.find("[data-vm-error]").is_some(),
@@ -288,7 +313,7 @@ fn the_pages_of_platform_administrators_are_no_wider_than_a_window_320_css_pixel
     // value at once), the form sent by its button.
     browser.navigate(&site.dashboard(&resource_target(SITE_RESOURCE)));
     let set = browser.script(
-        "const f = document.querySelector('form[data-vm-form=\"grant\"] input[name=\"group\"]'); f.value = arguments[0]; return f.value.length;",
+        "const f = document.querySelector('form[data-vm-form=\"grant\"] input[name=\"who\"]'); f.value = arguments[0]; return f.value.length;",
         &[serde_json::json!("g".repeat(257))],
     );
     assert_eq!(
@@ -299,11 +324,103 @@ fn the_pages_of_platform_administrators_are_no_wider_than_a_window_320_css_pixel
     let button = submit_button_of(&mut browser, "form[data-vm-form=\"grant\"]");
     click_to_another_page(&mut browser, &button);
     assert!(
-        browser.find("[data-vm-field-error=\"group\"]").is_some(),
+        browser.find("[data-vm-field-error=\"who\"]").is_some(),
         "expected the Resource's page with a field error\n{}",
         browser.describe()
     );
     assert_narrow(&mut browser, "a Resource's page with a field error");
+
+    // CONTRACT.md, "A Grant is given to a person, a Group or everyone: The
+    // Dashboard": the Resource's page with the four kinds of Grant (a long
+    // user id and a long pending address, neither with a place to break)
+    // and the page that asks for the name, with and without its field
+    // error.
+    let long_user = format!("00u-{}", "longuserid".repeat(20));
+    let long_address = format!("{}@example.test", "pendingperson".repeat(12));
+    four_kinds_of_grant(
+        &site,
+        &credential,
+        &prepared.db,
+        &long_group(),
+        &long_user,
+        &long_address,
+    );
+    browser.navigate(&site.dashboard(&resource_target(FOUR_KINDS_RESOURCE)));
+    for css in [
+        "[data-vm-holder=\"everyone\"][data-vm-grant]".to_owned(),
+        format!("[data-vm-holder=\"user\"][data-vm-grant=\"{long_user}\"]"),
+        format!("[data-vm-holder=\"email\"][data-vm-grant=\"{long_address}\"]"),
+    ] {
+        assert!(
+            browser.find(&css).is_some(),
+            "the four kinds of Grant: expected `{css}`\n{}",
+            browser.describe()
+        );
+    }
+    assert_narrow(
+        &mut browser,
+        "a Resource's page with the four kinds of Grant, a long user id and a long pending address",
+    );
+    browser.navigate(&site.dashboard(&everyone_write_target(FOUR_KINDS_RESOURCE)));
+    assert!(
+        browser
+            .find("form[data-vm-form=\"everyone-write\"]")
+            .is_some(),
+        "expected the page that asks for the name\n{}",
+        browser.describe()
+    );
+    assert_narrow(&mut browser, "the page that asks for the Resource's name");
+    let field = browser.the("form[data-vm-form=\"everyone-write\"] input[name=\"confirm\"]");
+    browser.type_into(&field, &"not-the-name".repeat(10));
+    let button = submit_button_of(&mut browser, "form[data-vm-form=\"everyone-write\"]");
+    click_to_another_page(&mut browser, &button);
+    assert!(
+        browser.find("[data-vm-field-error=\"confirm\"]").is_some(),
+        "expected the page that asks for the name with its field error\n{}",
+        browser.describe()
+    );
+    assert_narrow(
+        &mut browser,
+        "the page that asks for the Resource's name, with its field error",
+    );
+
+    // CONTRACT.md, "Groups of the platform: The Dashboard": the list, a
+    // Group's page with members and what names it, and the page that asks
+    // before a Group is removed, a Group of 256 bytes with no place to
+    // break and a long user id among its members.
+    let longest_platform_group = "p".repeat(256);
+    platform_group_named(
+        &site,
+        &credential,
+        &longest_platform_group,
+        &[long_user.as_str()],
+        FOUR_KINDS_RESOURCE,
+    );
+    for (target, css, page) in [
+        (
+            GROUPS.to_owned(),
+            "[data-vm-group] a[data-vm-details]",
+            "the Groups of the platform",
+        ),
+        (
+            group_target(&longest_platform_group),
+            "[data-vm-named-by]",
+            "a Group of the platform's page with members and what names it",
+        ),
+        (
+            remove_group_target(&longest_platform_group),
+            "form[data-vm-form=\"remove-group\"]",
+            "the page that asks before a Group of the platform is removed",
+        ),
+    ] {
+        browser.navigate(&site.dashboard(&target));
+        assert!(
+            browser.find(css).is_some(),
+            "{page}: expected `{css}`\n{}",
+            browser.describe()
+        );
+        assert_narrow(&mut browser, page);
+    }
 
     browser.navigate(&site.dashboard(OPERATION_LOG));
     let summaries = browser.find_all("[data-vm-entry] details summary");
@@ -346,12 +463,13 @@ fn admin_at_320() -> (Site, Firefox) {
 }
 
 /// Each section's name as the contract gives it.
-const SECTION_NAMES: [(&str, &str); 5] = [
+const SECTION_NAMES: [(&str, &str); 6] = [
     ("applications", "Applications"),
     ("operation-log", "Operation log"),
     ("resources", "Resources"),
     ("outbound", "Outbound"),
     ("installation", "Installation"),
+    ("groups", "Groups"),
 ];
 
 #[test]
@@ -402,7 +520,11 @@ return { height: r.height, links };",
             "{at}: the sections' `nav` is {height} CSS pixels high, at most 64"
         );
         let links = measured["links"].as_array().cloned().unwrap_or_default();
-        assert_eq!(links.len(), 5, "{at}: five links: {links:?}");
+        assert_eq!(
+            links.len(),
+            SECTION_NAMES.len(),
+            "{at}: a link for each section: {links:?}"
+        );
         let tops: Vec<f64> = links
             .iter()
             .map(|l| l["top"].as_f64().unwrap_or(0.0))
@@ -528,4 +650,102 @@ fn the_local_runs_test_user_page_is_no_wider_than_a_window_320_css_pixels_wide()
     assert_narrow(&mut browser, "the local run's test-User page");
     drop(browser);
     dev.stop("INT").expect_code(0);
+}
+
+#[test]
+fn the_installation_and_the_groups_with_a_directory_are_no_wider_than_a_window_320_css_pixels_wide()
+{
+    // Red now: the pages say nothing of a directory (CONTRACT.md, "Asking
+    // the directory for a person's Groups"): no `data-vm-directory-refused`,
+    // no `data-vm-group-id`.
+    firefox::required();
+    let long_id = format!("{}-{}", "f".repeat(36), "0".repeat(36));
+    let long_name = "Incident responders of the platform team ".repeat(4);
+    for kind in [DirectoryKind::Entra, DirectoryKind::Google] {
+        let site = Site::start_with_directory(
+            &[
+                ada_administrator(),
+                Person::new("narrow-refused")
+                    .email("narrow-refused@example.test")
+                    .groups_claim(None)
+                    .claim("hasgroups", serde_json::json!(true)),
+                Person::new("narrow-member")
+                    .email("narrow-member@example.test")
+                    .groups_claim(None)
+                    .claim("hasgroups", serde_json::json!(true)),
+            ],
+            &[],
+            kind,
+        );
+        let directory = site.directory.as_ref().expect("the site's directory");
+        match kind {
+            DirectoryKind::Entra => {
+                directory
+                    .graph()
+                    .reply("narrow-refused", Reply::Status(403));
+                directory.graph().reply(
+                    "narrow-member",
+                    Reply::objects(&[DirGroup::group(&long_id, &long_name)]),
+                );
+            }
+            DirectoryKind::Google => {
+                let (google, _) = directory.google();
+                // Google is asked at every sign-in (CONTRACT.md, "How each
+                // directory is asked"): Ada's Groups, the administrators'
+                // among them, come from it and not from her token's claim.
+                google.reply(
+                    "ada@example.test",
+                    Reply::objects(&[DirGroup::google(
+                        ADMINISTRATORS,
+                        "Platform administrators",
+                        "platform-admins@example.test",
+                    )]),
+                );
+                google.reply("narrow-refused@example.test", Reply::Status(403));
+                google.reply(
+                    "narrow-member@example.test",
+                    Reply::objects(&[DirGroup::google(
+                        &long_id,
+                        &long_name,
+                        "incident-responders@example.test",
+                    )]),
+                );
+            }
+        }
+        site.credential_for("narrow-refused");
+        site.credential_for("narrow-member");
+        let mut browser = site.browser(&[]);
+        browser.narrow(NARROW);
+        sign_in_to_dashboard(&mut browser, &site, ADA);
+        browser.navigate(&site.dashboard(INSTALLATION));
+        assert!(
+            browser.find("[data-vm-directory-refused]").is_some(),
+            "{kind:?}: the installation says the refusal\n{}",
+            browser.describe()
+        );
+        if kind == DirectoryKind::Google {
+            let (_, key) = directory.google();
+            let text = browser.source();
+            assert!(
+                text.contains(key.client_email()) && text.contains(key.key_id()),
+                "the key's address and id on the installation's page"
+            );
+        }
+        assert_narrow(
+            &mut browser,
+            &format!("the installation with {kind:?} connected and somebody refused"),
+        );
+        browser.navigate(&site.dashboard(GROUPS));
+        assert!(
+            browser
+                .find(&format!("[data-vm-group-id=\"{long_id}\"]"))
+                .is_some(),
+            "{kind:?}: the directory's Group listed\n{}",
+            browser.describe()
+        );
+        assert_narrow(
+            &mut browser,
+            &format!("the Groups with a long directory Group of {kind:?}"),
+        );
+    }
 }

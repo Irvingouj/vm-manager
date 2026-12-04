@@ -28,7 +28,7 @@ Run them from this folder. Each has `--help` and `--json` (one JSON object on st
 | `vibe whoami` | who the Builder is signed in as, and their Groups |
 | `vibe applications` | the Applications the Builder contributes to, and those shared with them |
 | `vibe show <name>` | the Application: its address, serving Version, Contributors and whom it is shared with |
-| `vibe share <name> --user <id>` | lets people open it (`--email <address>`, `--group <Group>`, `--everyone`; each as often as needed) |
+| `vibe share <name> --user <id>` | lets people open it (`--email <address>`, `--group <Group>` for a Group of the company's directory, `--platform-group <Group>` for one a Platform administrator keeps on the platform, `--everyone`; each as often as needed) |
 | `vibe unshare <name> --user <id>` | stops sharing it with them (the same options) |
 | `vibe contributors add <name> --user <id>` | makes people or a Group Contributors, who can deploy it and change who sees it (`vibe contributors remove` takes them off) |
 | `vibe resources` | every company Resource, the Builder's access to it, and whom to ask |
@@ -107,7 +107,7 @@ To debug, read `vibe logs <name>`: one entry for each request the code handled, 
 
 ## Telling the Builder who can see the Application
 
-A deployed Application is visible to its Contributors only until it is shared. Its Contributors (at first, whoever deployed it first) open it, deploy it and decide who else sees it. `vibe share <name>` shares it with people (`--user <id>`, or `--email <address>` for someone who has signed in here), Groups (`--group <Group>`) or everyone who can sign in; `vibe unshare <name>` takes that back; `vibe contributors add <name>` makes someone a Contributor; `vibe show <name>` shows both lists.
+A deployed Application is visible to its Contributors only until it is shared. Its Contributors (at first, whoever deployed it first) open it, deploy it and decide who else sees it. `vibe share <name>` shares it with people (`--user <id>`, or `--email <address>`, also for someone who has not signed in here yet: they open it from their first sign-in with that address, when the identity provider vouches for it), Groups (`--group <Group>` for the directory's, `--platform-group <Group>` for the platform's own) or everyone who can sign in; `vibe unshare <name>` takes that back; `vibe contributors add <name>` makes someone a Contributor; `vibe show <name>` shows both lists.
 
 After a deploy or a share, tell the Builder who can see the Application from the tool's own output (the deploy's or the share's, which names each person, Group or everyone who can see it now), never from your own guess; if the tool did not say, tell the Builder you do not know yet rather than assume their team can see it. Share only with whom the Builder asked for, by the ids, addresses or Groups they gave.
 

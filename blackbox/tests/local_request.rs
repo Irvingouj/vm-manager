@@ -16,6 +16,7 @@
 //! pulled by dana, whose Group holds a Grant on it.
 
 use blackbox::deploy::{commit_all, deploy, init_repository};
+use blackbox::holders::directory_group;
 use blackbox::local::{
     APP, BUILDER, Board, DEVOPS, FAILURE, LOADING_LINE, Local, OUTSIDER, Requested, TEXT_BODY,
     dev_json, local_project, write_dev_json,
@@ -32,6 +33,9 @@ fn no_grant(user: &str, held: Option<&str>) -> Value {
         "user": user,
         "needed": "read",
         "held": held,
+        // The local run's test Users file names Groups only: the Builder's
+        // own Grant is a Group of one, `builder`.
+        "through": held.map(|_| directory_group(BUILDER)),
         "contact": CONTACT,
     })
 }

@@ -94,7 +94,7 @@ use crate::storage::{Directory, Files, Location};
 
 use self::connection::sealed;
 use self::read_back::GrantOfResource;
-use self::resource::{Database, Granted, Grants, Reach, ReportedOnce, Texts, unserved};
+use self::resource::{Database, Grants, Reach, ReportedOnce, Texts, unserved};
 
 words! {
     /// The kinds of Resource there are, as the manifest, the API, the
@@ -164,6 +164,7 @@ pub(crate) type StoredLevel = crate::words::Stored<AccessLevel>;
 mod check;
 mod connection;
 mod grants;
+mod holders;
 mod read_back;
 mod register;
 mod resource;
@@ -252,12 +253,14 @@ const WRITE_TURN_WAIT: Duration = Duration::from_secs(10);
 /// Platform administrators see and stop: Bounds and costs".
 pub const WRITE_ROW_WAIT: Duration = Duration::from_secs(10);
 
-/// What setting or revoking a Grant changed: `was` is the level the Group
-/// held just before, `None` for none.
+/// What setting or revoking a Grant changed: `was` is the level the
+/// holder held just before, `None` for none; `holder` is who holds it (an
+/// address the platform knows one person by is that person).
 #[derive(Debug, PartialEq, Eq)]
 pub struct GrantChange {
     pub changed: bool,
     pub was: Option<AccessLevel>,
+    pub holder: Named,
 }
 
 /// What writing a Grant came to.
@@ -265,9 +268,14 @@ pub struct GrantChange {
 pub enum GrantWritten {
     /// The write is certainly made (or certainly changed nothing).
     Written(GrantChange),
-    /// A Grant for a Group that held none, on a Resource that holds
+    /// A Grant for a holder that held none, on a Resource that holds
     /// [`MAX_GRANTS`]: nothing was written.
     TooMany,
+    /// More than one person is known by the address: nothing was written.
+    AmbiguousEmail(String),
+    /// A Group of the platform named that is not there: nothing was
+    /// written.
+    UnknownGroup(Named),
     NoSuchResource,
     /// The program is still finding the Resource out: nothing was sent.
     Unknown,
@@ -282,20 +290,28 @@ enum WrittenGrant {
         was: Option<AccessLevel>,
         revision: i64,
         granted_at: Timestamp,
+        holder: Named,
     },
     Unchanged {
         was: Option<AccessLevel>,
+        holder: Named,
     },
     Revoked {
         was: Option<AccessLevel>,
         revision: i64,
+        holder: Named,
     },
     TooMany,
+    AmbiguousEmail(String),
     NoSuchResource,
+    UnknownGroup(Named),
 }
 
 pub use crate::resource_name::{Group, NotAGroup, NotAResourceName, ResourceName};
 pub use crate::user::fits_text;
+use crate::who::{Asked, EntryKind, Named, People, Resolved, resolved_to_add};
+pub use grants::{Confirmation, Confirmed, GrantGone, GrantWrite, confirmation};
+use holders::Holders;
 
 /// Whether a Resource of `kind` takes `level`: a Storage Resource has
 /// read and write only (blackbox/CONTRACT.md, "Storage: Grants on it").
@@ -331,6 +347,10 @@ pub struct Resources {
     /// The readings of what memory does not know (Applications and
     /// Grants), shared with crate::registry: at most [`READ_BACKS`].
     reading_back: Arc<Semaphore>,
+    /// Who is in each Group of the platform (crate::administrators follows
+    /// it): what a Grant held by one is decided with, taken at each
+    /// decision.
+    groups: Arc<crate::platform_groups::GroupsMemory>,
 }
 
 /// The most readings of what memory does not know (an Application, a
@@ -367,6 +387,13 @@ macro_rules! RESOURCE_COLUMNS {
 pub(super) use RESOURCE_COLUMNS;
 
 impl Resources {
+    /// The Groups of the platform as memory knows them now: taken at
+    /// each decision, so that a change of members holds for the later
+    /// operations of a request in flight.
+    pub fn membership(&self) -> crate::platform_groups::Membership {
+        self.groups.now()
+    }
+
     /// Reads every Resource and Grant from the platform database. Each
     /// Resource's pool uses `limits`; each Storage Resource's directory is
     /// opened on `files`.
@@ -384,6 +411,7 @@ impl Resources {
         reading_back: Arc<Semaphore>,
         files: Arc<Files>,
         root: Option<Arc<crate::storage::Root>>,
+        groups: Arc<crate::platform_groups::GroupsMemory>,
     ) -> Result<Self, DbError> {
         let (locked, resources, grants) = database
             .pool()
@@ -409,7 +437,7 @@ impl Resources {
                     .await?;
                 let grants = transaction
                     .query(
-                        "SELECT g.resource_id, g.group_name, g.access, g.revision,
+                        "SELECT g.resource_id, g.kind, g.name, g.access, g.revision,
                                     g.granted_by, g.granted_at
                                FROM grants g",
                         &[],
@@ -433,13 +461,14 @@ impl Resources {
             forgotten: AtomicU64::new(0),
             unknown: AtomicUsize::new(0),
             reading_back,
+            groups,
         };
-        let mut read: BTreeMap<i64, BTreeMap<Group, Granted>> = BTreeMap::new();
+        let mut read: BTreeMap<i64, Holders> = BTreeMap::new();
         for row in &grants {
             let GrantOfResource { resource, grant } = GrantOfResource::from_row(row)?;
             read.entry(resource)
                 .or_default()
-                .insert(grant.group, grant.granted);
+                .insert(grant.holder, grant.granted);
         }
         let mut unknown = Vec::new();
         let mut all = BTreeMap::new();
@@ -557,7 +586,7 @@ impl Resources {
             created_by,
             created_at,
             grants: RwLock::new(Grants::Known {
-                grants: BTreeMap::new(),
+                grants: Holders::default(),
                 revision: grants_revision,
             }),
             writes: tokio::sync::Mutex::new(()),
@@ -571,6 +600,75 @@ impl Resources {
     /// The Resource `name`, if one is registered. From memory.
     pub fn get(&self, name: &str) -> Option<Arc<Resource>> {
         self.all.read().get(name).map(Arc::clone)
+    }
+
+    /// The name and email of each person among `holders`, as the platform
+    /// last read them, and the name of each directory Group among them
+    /// (crate::who::People::of): a query each, none when no holder is one.
+    pub async fn people<'a>(
+        &self,
+        holders: impl Iterator<Item = &'a Named> + Send,
+    ) -> Result<People, DbError> {
+        // No person or directory Group among them: no connection is taken,
+        // so a Resource whose Grants name only Groups of the platform,
+        // addresses or everyone is answered from memory while the platform
+        // database cannot be reached.
+        let named: Vec<&Named> = holders
+            .filter(|named| named.is_person() || named.stored_kind() == EntryKind::Group)
+            .collect();
+        if named.is_empty() {
+            return Ok(People::default());
+        }
+        let any_person = named.iter().any(|named| named.is_person());
+        let read = self
+            .database
+            .pool()
+            .run(async |client: &mut Client| People::of(&*client, named.into_iter()).await)
+            .await;
+        match read {
+            Ok(people) => Ok(people),
+            // Only directory Groups: their names are not known now, and the
+            // Grants are answered from memory all the same (each name null).
+            Err(_) if !any_person => Ok(People::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The same, for an answer to a change that has committed: a failure
+    /// of the read answers the holders without a person's name or email
+    /// (each null, as for a person not known), not a `503` for a change
+    /// that took effect.
+    pub async fn people_after_commit<'a>(
+        &self,
+        holders: impl Iterator<Item = &'a Named> + Send,
+    ) -> People {
+        self.people(holders).await.unwrap_or_default()
+    }
+
+    /// What `asked` names, an address resolved to the one person known by
+    /// it, else kept pending (`who::resolved_to_add`): one indexed read.
+    pub async fn resolved(&self, asked: Asked) -> Result<Resolved, DbError> {
+        // Only an address is looked up: a holder named outright needs no
+        // connection (and is answered while the database cannot be reached).
+        let asked = match asked {
+            Asked::Entry(named) => return Ok(Resolved::Named(named)),
+            email @ Asked::Email(_) => email,
+        };
+        self.database
+            .pool()
+            .run(async |client: &mut Client| resolved_to_add(&*client, asked).await)
+            .await
+    }
+
+    /// The Resource whose row's id is `id`, from memory: a pass over the
+    /// Resources (at most [`MAX_RESOURCES`]), for a binding at a sign-in
+    /// only, never a request.
+    fn by_id(&self, id: i64) -> Option<Arc<Resource>> {
+        self.all
+            .read()
+            .values()
+            .find(|resource| resource.id == id)
+            .map(Arc::clone)
     }
 
     /// The directories of the Storage Resources registered, for the check
@@ -722,7 +820,7 @@ mod tests {
         assert!(!reading_wins(&unknown, 7, 2));
         assert!(!reading_wins(&unknown, 8, 4));
         let known = Grants::Known {
-            grants: BTreeMap::new(),
+            grants: Holders::default(),
             revision: 9,
         };
         assert!(!reading_wins(&known, 7, 4));

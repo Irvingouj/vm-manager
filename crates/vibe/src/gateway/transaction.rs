@@ -392,6 +392,7 @@ impl Opened {
             statement: Some(operation.word()),
             transaction,
             host: None,
+            through: self.target.through(),
         }
     }
 

@@ -43,7 +43,7 @@ use super::path::{DashboardPath, DashboardPattern};
 use crate::calendar::{Civil, Timestamp};
 use crate::registry::{Declaration, Declared, MAX_SHARED_WITH, Named};
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Place, Role, own_headers, retry_after};
-use crate::user::User;
+use crate::user::{GroupsNotice, User};
 
 type Answer = Response<Full<Bytes>>;
 
@@ -97,6 +97,7 @@ pub(crate) struct PersonKind<'a> {
 /// A person, a Group or everyone, as a page shows them.
 pub(crate) struct Person<'a> {
     named: &'a Named,
+    /// A person's name, or a directory Group's.
     name: Option<&'a str>,
     email: Option<&'a str>,
     /// A person the platform has never seen: it keeps a record of people
@@ -130,6 +131,13 @@ impl<'a> Person<'a> {
         self.unseen
     }
 
+    /// Whether the person's element carries `data-vm-pending`: an address
+    /// nobody has signed in with yet (one stored that is no address has no
+    /// effect, and is not pending).
+    pub(super) fn is_pending(&self) -> bool {
+        matches!(self.named, Named::Pending(_))
+    }
+
     /// `user`, `group` or `everyone`, and the id or the Group.
     pub(super) fn kind(&self) -> PersonKind<'a> {
         match self.named {
@@ -152,6 +160,19 @@ impl<'a> Person<'a> {
             Named::OddGroup(group) => PersonKind {
                 kind: "group",
                 id: Some(group.as_str()),
+            },
+            Named::PlatformGroup(group) => PersonKind {
+                kind: crate::who::EntryKind::PlatformGroup.word(),
+                id: Some(group.as_str()),
+            },
+            Named::OddPlatformGroup(group) => PersonKind {
+                kind: crate::who::EntryKind::PlatformGroup.word(),
+                id: Some(group.as_str()),
+            },
+            // An address nobody has signed in with, kept pending.
+            Named::Pending(_) | Named::OddPending(_) => PersonKind {
+                kind: crate::who::EntryKind::Email.word(),
+                id: Some(self.named.stored_name()),
             },
         }
     }
@@ -190,27 +211,66 @@ impl<'a> Person<'a> {
                     }
                 }
             },
+            // A directory Group: its name when the platform was told one,
+            // its id beneath it (or the id alone), in the element that
+            // carries the id.
             Named::Group(group) => html! {
                 (theme::icon(Icon::Group, "The Group"))
-                span.lines { span.name { (group) } }
+                span.lines data-vm-group-id=(group) {
+                    @if let Some(name) = self.name {
+                        span.name { (name) }
+                        span.more { code.id { (group) } }
+                    } @else {
+                        span.name { (group) }
+                    }
+                }
             },
             Named::OddUser(id) => html! {
                 (theme::icon(Icon::Person, "A person:"))
                 span.lines {
                     span.name { code.id.as-name { (id) } }
-                    span.unseen { (Icon::Warn.svg()) "has no effect: not a user id" }
+                    span.unseen data-vm-no-effect { (Icon::Warn.svg()) "has no effect: not a user id" }
                 }
             },
             Named::OddGroup(group) => html! {
                 (theme::icon(Icon::Group, "The Group"))
                 span.lines {
                     span.name { (group) }
-                    span.unseen { (Icon::Warn.svg()) "has no effect: not a Group's name" }
+                    span.unseen data-vm-no-effect { (Icon::Warn.svg()) "has no effect: not a Group's name" }
+                }
+            },
+            Named::PlatformGroup(group) => html! {
+                (theme::icon(Icon::Group, "A Group of the platform:"))
+                span.lines {
+                    span.name { (group) }
+                    (platform_mark())
+                }
+            },
+            Named::OddPlatformGroup(group) => html! {
+                (theme::icon(Icon::Group, "A Group of the platform:"))
+                span.lines {
+                    span.name { (group) }
+                    (platform_mark())
+                    span.unseen data-vm-no-effect { (Icon::Warn.svg()) "has no effect: not a Group's name" }
                 }
             },
             Named::Everyone => html! {
                 (Icon::Everyone.svg())
                 span.lines { span.name { "Everyone who can sign in here" } }
+            },
+            Named::Pending(address) => html! {
+                (theme::icon(Icon::Person, "A person:"))
+                span.lines {
+                    span.name { (address.as_str()) }
+                    span.unseen { (Icon::Pending.svg()) "has not signed in yet" }
+                }
+            },
+            Named::OddPending(written) => html! {
+                (theme::icon(Icon::Person, "A person:"))
+                span.lines {
+                    span.name { (written) }
+                    span.unseen data-vm-no-effect { (Icon::Warn.svg()) "has no effect: not an email address" }
+                }
             },
         }
     }
@@ -224,7 +284,18 @@ impl<'a> Person<'a> {
             Named::Everyone => "everyone".to_owned(),
             Named::OddUser(id) => id.clone(),
             Named::OddGroup(group) => format!("the Group {group}"),
+            Named::PlatformGroup(group) => format!("the Group of the platform {group}"),
+            Named::OddPlatformGroup(group) => format!("the Group of the platform {group}"),
+            Named::Pending(_) | Named::OddPending(_) => self.named.stored_name().to_owned(),
         }
+    }
+}
+
+/// The mark of a Group of the platform beside its name, in words a screen
+/// reader says too: the platform keeps it, not the company's directory.
+pub(super) fn platform_mark() -> Markup {
+    html! {
+        span.pill data-vm-platform-group { "kept on the platform" }
     }
 }
 
@@ -284,8 +355,9 @@ pub(crate) enum Refusal {
     NotFound,
     NotAContributor,
     Malformed(String),
-    UnknownEmail(String),
     AmbiguousEmail(String),
+    /// No Group of the platform has this name.
+    UnknownGroup(String),
     TooMany,
     LastContributor,
     Unavailable,
@@ -365,6 +437,29 @@ pub(crate) fn list(
         .partition(|b| b.relation == Relation::Contributor);
     let main = html! {
         h1.page-title { "Your Applications" }
+        @match viewer.user.groups_read.notice() {
+            GroupsNotice::None => {}
+            GroupsNotice::NotRead => {
+                (theme::notice(
+                    Mark::Warn,
+                    NoticeAttrs {
+                        groups_notice: Some(viewer.user.groups_read.word()),
+                        ..NoticeAttrs::default()
+                    },
+                    "Your company's sign-in has Groups for you that the platform could not read, so what a Group would give you is not yours here. Ask a Platform administrator.",
+                ))
+            }
+            GroupsNotice::Refused => {
+                (theme::notice(
+                    Mark::Warn,
+                    NoticeAttrs {
+                        groups_notice: Some(viewer.user.groups_read.word()),
+                        ..NoticeAttrs::default()
+                    },
+                    "Your company's directory would not tell the platform your Groups, so what a Group from it would give you is not yours here. Ask a Platform administrator.",
+                ))
+            }
+        }
         @for (heading, group) in [("You contribute to", mine), ("Shared with you", shared)] {
             @if !group.is_empty() {
                 section.group {
@@ -865,7 +960,7 @@ pub(crate) fn application(
             ul.rows {
                 @for person in &block.contributors {
                     @let PersonKind { kind, id } = person.kind();
-                    li data-vm-contributor=(kind) data-vm-id=(id.unwrap_or_default()) data-vm-unseen[person.is_unseen()] {
+                    li data-vm-contributor=(kind) data-vm-id=(id.unwrap_or_default()) data-vm-unseen[person.is_unseen()] data-vm-pending[person.is_pending()] {
                         span.who-is { (person.row()) }
                     }
                 }
@@ -885,7 +980,7 @@ pub(crate) fn application(
                     ul.rows {
                         @for person in entries {
                             @let PersonKind { kind, id } = person.kind();
-                            li data-vm-shared=(kind) data-vm-id=[id] data-vm-unseen[person.is_unseen()] {
+                            li data-vm-shared=(kind) data-vm-id=[id] data-vm-unseen[person.is_unseen()] data-vm-pending[person.is_pending()] {
                                 span.who-is { (person.row()) }
                                 @if contributor {
                                     form data-vm-form="unshare" method="post" action=(action) {
@@ -918,7 +1013,8 @@ pub(crate) fn application(
                             select id="kind" name="kind" {
                                 option value="email" { "a person, by email address" }
                                 option value="user" { "a person, by user id" }
-                                option value="group" { "a Group" }
+                                option value="group" { "a Group from the directory" }
+                                option value="platform-group" { "a Group of the platform" }
                                 option value="everyone" { "everyone who can sign in" }
                             }
                             (theme::chevron())
@@ -1020,20 +1116,24 @@ pub(crate) fn refused(viewer: &Viewer<'_>, application: &str, refusal: &Refusal)
             "malformed",
             html! { (problem) " Fill in the form again." },
         ),
-        Refusal::UnknownEmail(email) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "unknown-email",
-            html! {
-                "Nobody who signed in here has the email address " code { (email) }
-                ". Share with the person's user id instead (they see it when they sign in to the Dashboard), or ask them to sign in here once."
-            },
-        ),
         Refusal::AmbiguousEmail(email) => (
             StatusCode::CONFLICT,
             "ambiguous-email",
             html! {
                 "More than one person who signed in here has the email address " code { (email) }
                 ". Share with the user id of the one you mean instead."
+            },
+        ),
+        Refusal::UnknownGroup(group) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unknown-group",
+            html! {
+                "No Group of the platform is named " code { (group) }
+                ": Platform administrators make them"
+                @if viewer.admin {
+                    " on " a href=(DashboardPattern::AdminGroups.word()) { "the Groups page" }
+                }
+                ". A Group from the company's directory is chosen as \"A Group from the directory\"."
             },
         ),
         Refusal::TooMany => (
@@ -1062,7 +1162,11 @@ pub(crate) fn refused(viewer: &Viewer<'_>, application: &str, refusal: &Refusal)
     };
     let main = html! {
         (theme::state_title(Mark::Error, Icon::Cross, "Not changed"))
-        p.said data-vm-error=(reason) role="alert" { (words) }
+        // An unknown Group of the platform is what was typed in the form's
+        // field of whom, so the words are that field's error too.
+        p.said data-vm-error=(reason)
+            data-vm-field-error=[matches!(refusal, Refusal::UnknownGroup(_)).then_some("who")]
+            role="alert" { (words) }
         div.actions {
             a.btn.primary data-vm-back href=(DashboardPath::Application(application)) {
                 (Icon::Back.svg())

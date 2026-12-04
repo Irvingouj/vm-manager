@@ -46,6 +46,24 @@
 //! does not answer is [`Current::Unavailable`] for every request, and the
 //! session stays.
 //!
+//! **A renewal the provider or the directory does not answer** is not
+//! tried again at once. When it ends, what was renewed (a session or a
+//! tool credential) is marked ([`Renewal::not_answered`]); until the
+//! `Retry-After` of a `503` has passed (crate::theme::RETRY_AFTER_WAIT,
+//! 10 seconds) every request of it is [`Current::Unavailable`] at once,
+//! nobody asked. The first request after that begins the next renewal: the
+//! provider asked for a new token with the refresh token (the one it gave
+//! last, when it answered), then, where the connection asks one, the
+//! directory, both within that renewal's one [`RENEWAL_LIMIT`]. So while
+//! either does not answer, a session in use asks the provider at most once
+//! in each renewal's time and ten seconds, whatever the number of its
+//! requests; at most [`MAX_RENEWALS`] renewals run at once (past them a
+//! request is `503` at once). The marks are at most [`MAX_UNANSWERED`]: a
+//! mark goes at the first request after its time, at any new mark (every
+//! mark whose time has passed is dropped then), and when a renewal of it
+//! is answered; with that many held, a new one is not kept. A renewal
+//! that was answered leaves nothing behind.
+//!
 //! **Tool credentials from a sign-in** (crate::oidc::tool) are renewed the
 //! same way, by the same tasks under the same bound ([`Subject::Tool`]):
 //! their own refresh token, sealed with their digest as the associated
@@ -71,16 +89,25 @@ use tokio::time::Instant;
 use tokio_postgres::Row;
 
 use super::connection::Live;
+use super::directory::{self, Asked, DirectoryRefused, NamedGroup, Stopped, Told};
 use super::provider::Problem;
+use super::settings::DEFAULT_GROUPS_CLAIM;
 use super::token::Claims;
+use crate::administrators::Administrators;
 use crate::calendar::{Interval, Timestamp, whole_seconds};
 use crate::credentials::seal::Sealer;
 use crate::credentials::secret::Secret;
 use crate::log;
+use crate::platform_db::Prepared;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
 use crate::registry::ApplicationName;
+use crate::registry::{BoundLists, Registry};
+use crate::resources::Resources;
+use crate::theme::RETRY_AFTER_WAIT;
+use crate::throttle::Throttle;
 use crate::tool_credentials::end_by_digest;
-use crate::user::{ProviderGroup, User, UserId};
+use crate::user::{GroupsRead, ProviderGroup, User, UserId};
+use crate::who::{Bound, SignedInPerson, When, bind_at_sign_in};
 
 /// The most sessions a User holds.
 pub const MAX_SESSIONS: i64 = 20;
@@ -108,6 +135,11 @@ pub const RENEWAL_WAIT: Duration = Duration::from_secs(11);
 /// connections would leave none for anyone else, the signed-out included.
 /// A quarter leaves three quarters answered at once meanwhile.
 pub const MAX_RENEWALS: usize = 256;
+
+/// The most renewals that were not answered remembered at once, each until
+/// its [`RETRY_AFTER_WAIT`] has passed: a subject and a mark, about a
+/// hundred bytes each, so at most about 1.6 MB.
+pub const MAX_UNANSWERED: usize = 16_384;
 
 /// A session found by a cookie.
 pub struct Found {
@@ -156,12 +188,54 @@ pub enum Subject {
 struct Renewal {
     database: Arc<PlatformDatabase>,
     live: Arc<Live>,
+    /// The lists a sign-in or a renewal may bind a pending address in.
+    lists: Arc<PendingLists>,
     sealer: Sealer,
     renewal: Duration,
     /// The renewals under way, by what is renewed: where each one's
     /// outcome comes. At most [`MAX_RENEWALS`]; an entry goes when its task
     /// ends, however it ends ([`Entry`]).
     under_way: Mutex<HashMap<Subject, watch::Receiver<Option<Outcome>>>>,
+    /// The renewals the provider or the directory did not answer, by what
+    /// was renewed: when each ended. At most [`MAX_UNANSWERED`]; a mark
+    /// goes when its [`RETRY_AFTER_WAIT`] has passed ([`Renewal::held`],
+    /// [`Renewal::not_answered`]) or when a renewal of it was answered.
+    unanswered: Mutex<HashMap<Subject, Throttle>>,
+}
+
+impl Renewal {
+    /// Whether a renewal of `subject` that was not answered ended less than
+    /// [`RETRY_AFTER_WAIT`] ago: then it is not tried again yet. A mark
+    /// whose time has passed is dropped here.
+    fn held(&self, subject: Subject) -> bool {
+        let mut unanswered = self.unanswered.lock();
+        match unanswered.get(&subject) {
+            Some(mark) if !mark.is_due(RETRY_AFTER_WAIT) => true,
+            Some(_) => {
+                unanswered.remove(&subject);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Marks `subject`'s renewal as not answered now. The marks whose time
+    /// has passed are dropped first; when [`MAX_UNANSWERED`] are still
+    /// held, this one is not kept (that subject's next request renews at
+    /// once, as before this mark existed).
+    fn not_answered(&self, subject: Subject) {
+        let mut unanswered = self.unanswered.lock();
+        unanswered.retain(|_, mark| !mark.is_due(RETRY_AFTER_WAIT));
+        if unanswered.len() < MAX_UNANSWERED || unanswered.contains_key(&subject) {
+            unanswered.entry(subject).or_default().mark();
+        }
+    }
+
+    /// A renewal of `subject` was answered (renewed, or ended): nothing of
+    /// it is left.
+    fn answered(&self, subject: Subject) {
+        self.unanswered.lock().remove(&subject);
+    }
 }
 
 /// A task's entry in [`Renewal::under_way`], removed when the task ends
@@ -186,7 +260,8 @@ pub struct Sessions {
     tasks: Mutex<JoinSet<()>>,
 }
 
-/// A session by the columns `id`, `user_id`, `groups` and `due`.
+/// A session by the columns `id`, `user_id`, `groups`, `groups_read` and
+/// `due`.
 impl FromRow for Found {
     type Error = DbError;
 
@@ -197,7 +272,8 @@ impl FromRow for Found {
                 UserId::from_owned(column(row, "user_id")?)
                     .map_err(|_| DbError::unexpected("a stored user id"))?,
                 ProviderGroup::all(column(row, "groups")?),
-            ),
+            )
+            .read_as(column(row, "groups_read")?),
             due: column(row, "due")?,
         })
     }
@@ -219,7 +295,7 @@ impl FromRow for TakenCode {
 }
 
 /// What a renewal reads of a session or a tool credential: `user_id`,
-/// `groups`, `due`, `refresh_token` and `digest`.
+/// `groups`, `groups_read`, `due`, `refresh_token` and `digest`.
 impl FromRow for RenewalState {
     type Error = DbError;
 
@@ -230,7 +306,8 @@ impl FromRow for RenewalState {
                 UserId::from_owned(column(row, "user_id")?)
                     .map_err(|_| DbError::unexpected("a stored user id"))?,
                 ProviderGroup::all(column(row, "groups")?),
-            ),
+            )
+            .read_as(column(row, "groups_read")?),
             due: column(row, "due")?,
             refresh_token: column(row, "refresh_token")?,
             digest: <[u8; 32]>::try_from(digest.as_slice())
@@ -246,21 +323,57 @@ pub struct UserRecord {
     email: Option<String>,
     first_sign_in: Timestamp,
     groups: Vec<String>,
+    groups_read: GroupsRead,
     id: String,
     name: Option<String>,
+    /// The Groups of the platform the User is a member of now, by name:
+    /// from memory, not from the row.
+    platform_groups: Vec<String>,
     session_renewed: Timestamp,
     session_started: Timestamp,
+    /// `groups` with their names, in their order.
+    directory_groups: Vec<NamedGroup>,
+}
+
+impl UserRecord {
+    /// The User's id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// With the Groups of the platform the User is a member of now.
+    #[must_use]
+    pub fn with_platform_groups(self, platform_groups: Vec<String>) -> Self {
+        Self {
+            platform_groups,
+            ..self
+        }
+    }
 }
 
 impl FromRow for UserRecord {
     type Error = DbError;
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
+        let groups: Vec<String> = column(row, "groups")?;
+        let names: Vec<Option<String>> = column(row, "group_names")?;
+        // Copied once a read of `/me`: at most 1,000 short ids.
+        let directory_groups = groups
+            .iter()
+            .zip(names.into_iter().chain(std::iter::repeat(None)))
+            .map(|(group, display_name)| NamedGroup {
+                group: crate::resource_name::Group::from_stored(group.clone()),
+                display_name,
+            })
+            .collect();
         Ok(Self {
             id: column(row, "id")?,
             name: column(row, "name")?,
             email: column(row, "email")?,
-            groups: column(row, "groups")?,
+            directory_groups,
+            groups,
+            groups_read: column(row, "groups_read")?,
+            platform_groups: Vec::new(),
             first_sign_in: column(row, "first_sign_in")?,
             session_started: column(row, "session_started")?,
             session_renewed: column(row, "session_renewed")?,
@@ -272,6 +385,7 @@ impl Sessions {
     pub fn new(
         database: Arc<PlatformDatabase>,
         live: Arc<Live>,
+        lists: Arc<PendingLists>,
         sealer: Sealer,
         renewal: Duration,
         lifetime: Duration,
@@ -280,9 +394,11 @@ impl Sessions {
             renewal: Arc::new(Renewal {
                 database: Arc::clone(&database),
                 live,
+                lists,
                 sealer,
                 renewal: whole_seconds(renewal),
                 under_way: Mutex::new(HashMap::new()),
+                unanswered: Mutex::new(HashMap::new()),
             }),
             database,
             lifetime: whole_seconds(lifetime),
@@ -310,6 +426,7 @@ impl Sessions {
         &self,
         digest: &[u8; 32],
         claims: &Claims,
+        told: &Told,
         refresh_token: Option<&Secret>,
     ) -> Result<i64, DbError> {
         let sealed = match refresh_token {
@@ -322,32 +439,34 @@ impl Sessions {
             None => None,
         };
         let lifetime = Interval(self.lifetime);
-        self.database
+        let claim = self.renewal.claim_name();
+        let mut binding: Option<Binding> = None;
+        let made = self
+            .database
             .pool()
             .run(async |client: &mut Client| {
                 // The User's row, made or updated first, is locked to the
-                // end: two sign-ins of one User take turns.
+                // end: two sign-ins of one User take turns. A pending
+                // address of any list is bound in the same transaction, so
+                // the session holds what it was given from its first
+                // request.
                 let transaction = client.transaction().await?;
-                transaction
-                    .execute(
-                        "INSERT INTO users (id, name, email) VALUES ($1, $2, $3)
-                         ON CONFLICT (id) DO UPDATE
-                             SET name = excluded.name, email = excluded.email, updated_at = now()",
-                        &[&claims.sub.as_str(), &claims.name, &claims.email],
-                    )
-                    .await?;
+                binding =
+                    Some(person_signed_in(&transaction, claims, told, When::SignIn, &claim).await?);
                 transaction
                     .execute("DELETE FROM sessions WHERE ends_at <= now()", &[])
                     .await?;
                 let row = transaction
                     .query_one(
-                        "INSERT INTO sessions (digest, user_id, groups, refresh_token, ends_at)
-                         VALUES ($1, $2, $3, $4, now() + $5::interval)
+                        "INSERT INTO sessions (digest, user_id, groups, groups_read, refresh_token,
+                                               ends_at)
+                         VALUES ($1, $2, $3, $4, $5, now() + $6::interval)
                          RETURNING id",
                         &[
                             &digest.as_slice(),
                             &claims.sub.as_str(),
                             &claims.groups,
+                            &claims.groups_read,
                             &sealed,
                             &lifetime,
                         ],
@@ -362,10 +481,49 @@ impl Sessions {
                     )
                     .await?;
                 transaction.commit().await?;
-                row.try_get("id")
+                row.try_get::<_, i64>("id")
                     .map_err(|_| DbError::unexpected("a session's id"))
             })
-            .await
+            .await;
+        self.renewal
+            .lists
+            .settle(binding, made.as_ref().map(|_| ()));
+        if made.is_ok() {
+            keep_told(&self.database, told).await;
+        }
+        made
+    }
+
+    /// The directory Groups a sign-in of the tool was told of, kept with
+    /// their names once its transaction committed ([`keep_seen`]).
+    pub(super) async fn keep_seen(&self, told: &Told) {
+        keep_told(&self.database, told).await;
+    }
+
+    /// The person's record written at a sign-in in `client`'s transaction,
+    /// for a sign-in of the tool (crate::oidc::tool), as [`Self::begin`]
+    /// writes it, with what it bound.
+    pub(super) async fn person_signed_in<C: Prepared>(
+        &self,
+        client: &C,
+        claims: &Claims,
+        told: &Told,
+    ) -> Result<Binding, DbError> {
+        person_signed_in(
+            client,
+            claims,
+            told,
+            When::SignIn,
+            &self.renewal.claim_name(),
+        )
+        .await
+    }
+
+    /// The transaction of a binding came to `outcome`: what it bound is put
+    /// in each list's memory, or forgotten there when the outcome is not
+    /// known ([`PendingLists::settle`]).
+    pub(super) fn settle(&self, binding: Option<Binding>, outcome: Result<(), &DbError>) {
+        self.renewal.lists.settle(binding, outcome);
     }
 
     /// The platform session of a cookie, if it has not ended.
@@ -377,7 +535,7 @@ impl Sessions {
             .run(async |client: &mut Client| {
                 client
                     .query_opt(
-                        "SELECT id, user_id, groups,
+                        "SELECT id, user_id, groups, groups_read,
                                 renewed_at + $2::interval <= now() AS due
                          FROM sessions WHERE digest = $1 AND ends_at > now()",
                         &[&digest.as_slice(), &renewal],
@@ -403,7 +561,7 @@ impl Sessions {
             .run(async |client: &mut Client| {
                 client
                     .query_opt(
-                        "SELECT s.id, s.user_id, s.groups,
+                        "SELECT s.id, s.user_id, s.groups, s.groups_read,
                                 s.renewed_at + $3::interval <= now() AS due
                          FROM application_sessions a JOIN sessions s ON s.id = a.session_id
                          WHERE a.digest = $1 AND a.application = $2 AND s.ends_at > now()",
@@ -450,6 +608,12 @@ impl Sessions {
     /// The outcome of the renewal: the one under way, or one begun now (see
     /// the module's text).
     async fn renew(&self, subject: Subject) -> Outcome {
+        // Within the wait of a renewal that was not answered nobody is
+        // asked: the request is unavailable, its Groups never used past
+        // their time.
+        if self.renewal.held(subject) {
+            return Outcome::Unavailable;
+        }
         let (mut outcome, start) = {
             let mut under_way = self.renewal.under_way.lock();
             if let Some(outcome) = under_way.get(&subject) {
@@ -471,6 +635,10 @@ impl Sessions {
             while tasks.try_join_next().is_some() {}
             tasks.spawn(async move {
                 let came = entry.renewal.run(subject).await;
+                match came {
+                    Outcome::User(_) | Outcome::None => entry.renewal.answered(subject),
+                    Outcome::Unavailable => {}
+                }
                 sender.send_replace(Some(came));
                 // The entry goes after the outcome is sent: a request that
                 // comes later reads the session anew.
@@ -609,7 +777,12 @@ impl Sessions {
             .run(async |client: &mut Client| {
                 client
                     .query_opt(
-                        "SELECT u.id, u.name, u.email, s.groups, u.first_sign_in AS first_sign_in, s.started_at AS session_started, s.renewed_at AS session_renewed FROM sessions s JOIN users u ON u.id = s.user_id
+                        "SELECT u.id, u.name, u.email, s.groups, s.groups_read, u.first_sign_in AS first_sign_in, s.started_at AS session_started, s.renewed_at AS session_renewed,
+                                ARRAY(SELECT d.display_name
+                                      FROM unnest(s.groups) WITH ORDINALITY AS g (id, n)
+                                      LEFT JOIN directory_groups d ON d.group_id = g.id
+                                      ORDER BY g.n) AS group_names
+                         FROM sessions s JOIN users u ON u.id = s.user_id
                               WHERE s.id = $1 AND s.ends_at > now()",
                         &[&session],
                     )
@@ -650,10 +823,13 @@ impl Renewal {
         let Some(connected) = self.live.get() else {
             return Outcome::Unavailable;
         };
-        let tokens = match connected.provider.refresh(&token, deadline).await {
+        let mut tokens = match connected.provider.refresh(&token, deadline).await {
             Ok(tokens) if tokens.claims.sub.as_str() == state.user.id.as_str() => tokens,
             Ok(_) => return self.end_at_renewal(session, "another-sub").await,
-            Err(Problem::Unanswered(_)) => return Outcome::Unavailable,
+            Err(Problem::Unanswered(_)) => {
+                self.not_answered(session);
+                return Outcome::Unavailable;
+            }
             Err(Problem::Refused) => return self.end_at_renewal(session, "refused").await,
             Err(Problem::NoIdToken) => return self.end_at_renewal(session, "no-id-token").await,
             Err(Problem::Invalid(_)) => {
@@ -667,11 +843,49 @@ impl Renewal {
             },
             None => None,
         };
-        match self.renewed(session, &tokens.claims, sealed).await {
-            Ok(true) => Outcome::User(User::new(
-                tokens.claims.sub,
-                ProviderGroup::all(tokens.claims.groups),
-            )),
+        // Where the Groups were read from the token until now: the
+        // directory, when the connection asks one, by the renewal's
+        // deadline.
+        let asked = match &connected.directory {
+            Some(directory) => {
+                directory
+                    .ask(&tokens.claims, tokens.access_token.as_ref(), deadline)
+                    .await
+            }
+            None => Asked::NotAsked,
+        };
+        let told = match Told::of(asked, &mut tokens.claims) {
+            Ok(told) => told,
+            Err(Stopped::NotAnswered(_)) => {
+                // The provider renewed: its new refresh token is kept, and
+                // the session stays due, its Groups not used past their
+                // time.
+                if let Err(error) = self.keep_refresh_token(session, sealed).await {
+                    log_database(&error);
+                }
+                self.not_answered(session);
+                return Outcome::Unavailable;
+            }
+            Err(Stopped::Invalid(_)) => {
+                return self
+                    .end_at_renewal(session, "invalid-directory-groups")
+                    .await;
+            }
+        };
+        // The claim's name of the connection that was asked, not of one
+        // put in use meanwhile.
+        let claim = &connected.settings.groups_claim;
+        match self
+            .renewed(session, claim, &tokens.claims, &told, sealed)
+            .await
+        {
+            Ok(true) => {
+                let state = tokens.claims.groups_read;
+                Outcome::User(
+                    User::new(tokens.claims.sub, ProviderGroup::all(tokens.claims.groups))
+                        .read_as(state),
+                )
+            }
             Ok(false) => Outcome::None,
             Err(error) => {
                 log_database(&error);
@@ -711,7 +925,7 @@ impl Renewal {
             .run(async |client: &mut Client| match subject {
                 Subject::Session(session) => client
                     .query_opt(
-                        "SELECT user_id, groups,
+                        "SELECT user_id, groups, groups_read,
                                     renewed_at + $2::interval <= now() AS due,
                                     refresh_token, digest
                              FROM sessions WHERE id = $1 AND ends_at > now()",
@@ -721,7 +935,7 @@ impl Renewal {
                     .map_err(DbError::from),
                 Subject::Tool(digest) => client
                     .query_opt(
-                        "SELECT user_id, groups,
+                        "SELECT user_id, groups, groups_read,
                                     renewed_at + $2::interval <= now() AS due,
                                     refresh_token, digest
                              FROM tool_credentials
@@ -737,14 +951,55 @@ impl Renewal {
     }
 
     /// Records a renewal; `false` when the session or the tool credential
-    /// ended meanwhile.
+    /// ended meanwhile. A pending address the renewal brings is bound in
+    /// the same transaction, and each list's memory settled.
+    /// A new refresh token kept, the renewal not recorded: the session
+    /// stays due.
+    async fn keep_refresh_token(
+        &self,
+        subject: Subject,
+        refresh_token: Option<Vec<u8>>,
+    ) -> Result<(), DbError> {
+        if refresh_token.is_none() {
+            return Ok(());
+        }
+        self.database
+            .pool()
+            .run(async |client: &mut Client| {
+                match subject {
+                    Subject::Session(session) => {
+                        client
+                            .execute(
+                                "UPDATE sessions SET refresh_token = $2 WHERE id = $1",
+                                &[&session, &refresh_token],
+                            )
+                            .await?
+                    }
+                    Subject::Tool(digest) => {
+                        client
+                            .execute(
+                                "UPDATE tool_credentials SET refresh_token = $2 WHERE digest = $1",
+                                &[&digest.as_slice(), &refresh_token],
+                            )
+                            .await?
+                    }
+                };
+                Ok(())
+            })
+            .await
+    }
+
     async fn renewed(
         &self,
         subject: Subject,
+        claim: &str,
         claims: &Claims,
+        told: &Told,
         refresh_token: Option<Vec<u8>>,
     ) -> Result<bool, DbError> {
-        self.database
+        let mut binding: Option<Binding> = None;
+        let renewed = self
+            .database
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
@@ -753,10 +1008,15 @@ impl Renewal {
                         transaction
                             .execute(
                                 "UPDATE sessions
-                             SET groups = $2, renewed_at = now(),
+                             SET groups = $2, groups_read = $4, renewed_at = now(),
                                  refresh_token = coalesce($3, refresh_token)
                              WHERE id = $1 AND ends_at > now()",
-                                &[&session, &claims.groups, &refresh_token],
+                                &[
+                                    &session,
+                                    &claims.groups,
+                                    &refresh_token,
+                                    &claims.groups_read,
+                                ],
                             )
                             .await?
                     }
@@ -764,24 +1024,257 @@ impl Renewal {
                         transaction
                             .execute(
                                 "UPDATE tool_credentials
-                             SET groups = $2, renewed_at = now(),
+                             SET groups = $2, groups_read = $4, renewed_at = now(),
                                  refresh_token = coalesce($3, refresh_token)
                              WHERE digest = $1 AND expires_at > now()",
-                                &[&digest.as_slice(), &claims.groups, &refresh_token],
+                                &[
+                                    &digest.as_slice(),
+                                    &claims.groups,
+                                    &refresh_token,
+                                    &claims.groups_read,
+                                ],
                             )
                             .await?
                     }
                 };
-                transaction
-                    .execute(
-                        "UPDATE users SET name = $2, email = $3, updated_at = now() WHERE id = $1",
-                        &[&claims.sub.as_str(), &claims.name, &claims.email],
-                    )
-                    .await?;
+                if updated == 1 {
+                    let bound =
+                        person_signed_in(&transaction, claims, told, When::Renewal, claim).await?;
+                    // A request waits for a renewal only so long
+                    // (`RENEWAL_WAIT`) and may be answered before this
+                    // commit's outcome: from here the lists it bound are
+                    // not decided by what memory held.
+                    self.lists.on_its_way(&bound);
+                    binding = Some(bound);
+                }
                 transaction.commit().await?;
                 Ok(updated == 1)
             })
-            .await
+            .await;
+        self.lists.settle(binding, renewed.as_ref().map(|_| ()));
+        if matches!(renewed, Ok(true)) {
+            keep_told(&self.database, told).await;
+        }
+        renewed
+    }
+
+    /// The name of the Groups claim of the connection in use, for the
+    /// `groups-not-read` record.
+    fn claim_name(&self) -> String {
+        // Copied once a sign-in or renewal, a short name.
+        self.live.get().map_or_else(
+            || DEFAULT_GROUPS_CLAIM.to_owned(),
+            |connected| connected.settings.groups_claim.clone(),
+        )
+    }
+}
+
+/// The person's record at a sign-in or a renewal, in `client`'s
+/// transaction: made or brought up to date (name, address, the state of
+/// their Groups), `groups-not-read` written when the Groups were not read
+/// (at a renewal only when the state changed), and every pending entry of
+/// their address bound to them, in every list (crate::who), with the
+/// lists of the Applications it changed read again in the same
+/// transaction. What the binding made, for each list's memory once the
+/// transaction's outcome is known.
+async fn person_signed_in<C: Prepared>(
+    client: &C,
+    claims: &Claims,
+    told: &Told,
+    when: When,
+    claim: &str,
+) -> Result<Binding, DbError> {
+    let state = claims.groups_read;
+    let refusal = told.refusal();
+    let refused_status = refusal.map(|r| i32::from(r.status));
+    let refused_code = refusal.map(|r| r.code.as_str());
+    let changed = match when {
+        When::SignIn => {
+            client
+                .execute(
+                    "INSERT INTO users (id, name, email, groups_read, email_verified,
+                                        directory_refused_status, directory_refused_code)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)
+                     ON CONFLICT (id) DO UPDATE
+                         SET name = excluded.name, email = excluded.email,
+                             groups_read = excluded.groups_read,
+                             email_verified = excluded.email_verified,
+                             directory_refused_status = excluded.directory_refused_status,
+                             directory_refused_code = excluded.directory_refused_code,
+                             updated_at = now()",
+                    &[
+                        &claims.sub.as_str(),
+                        &claims.name,
+                        &claims.email,
+                        &state,
+                        &claims.verified,
+                        &refused_status,
+                        &refused_code,
+                    ],
+                )
+                .await?;
+            true
+        }
+        When::Renewal => {
+            let before = client
+                .query_opt(
+                    "SELECT groups_read FROM users WHERE id = $1 FOR UPDATE",
+                    &[&claims.sub.as_str()],
+                )
+                .await?;
+            let before: Option<GroupsRead> = match &before {
+                Some(row) => column(row, "groups_read")?,
+                None => None,
+            };
+            client
+                .execute(
+                    "UPDATE users SET name = $2, email = $3, groups_read = $4,
+                         email_verified = $5, directory_refused_status = $6,
+                         directory_refused_code = $7, updated_at = now()
+                     WHERE id = $1",
+                    &[
+                        &claims.sub.as_str(),
+                        &claims.name,
+                        &claims.email,
+                        &state,
+                        &claims.verified,
+                        &refused_status,
+                        &refused_code,
+                    ],
+                )
+                .await?;
+            before != Some(state)
+        }
+    };
+    if changed {
+        match state {
+            GroupsRead::Elsewhere | GroupsRead::Unreadable | GroupsRead::Absent => {
+                log::report(&GroupsNotRead {
+                    user: claims.sub.as_str(),
+                    state,
+                    claim,
+                });
+            }
+            GroupsRead::Refused => {
+                if let Some(refusal) = refusal {
+                    log::report(&DirectoryRefused {
+                        user: claims.sub.as_str(),
+                        kind: refusal.kind,
+                        status: refusal.status,
+                        error: &refusal.code,
+                    });
+                }
+            }
+            GroupsRead::Read | GroupsRead::Asked => {}
+        }
+    }
+    let bound = bind_at_sign_in(
+        client,
+        &SignedInPerson {
+            user: &claims.sub,
+            email: claims.email.as_deref(),
+            verified: claims.verified,
+        },
+        when,
+    )
+    .await?;
+    let lists = Registry::lists_bound(client, &bound.applications).await?;
+    Ok(Binding {
+        // Copied once a sign-in that binds.
+        person: claims.sub.clone(),
+        bound,
+        lists,
+    })
+}
+
+/// The lists a sign-in binds a pending address in, each with the memory
+/// that holds it (blackbox/CONTRACT.md, "Naming a person by their address,
+/// in every list": binding).
+pub struct PendingLists {
+    pub administrators: Arc<Administrators>,
+    pub resources: Arc<Resources>,
+    pub registry: Arc<Registry>,
+}
+
+/// What a binding wrote in its transaction, kept until its commit's answer:
+/// whom it bound to, what it bound, and the lists of the Applications it
+/// changed as the transaction left them.
+pub(super) struct Binding {
+    person: UserId,
+    bound: Bound,
+    lists: BoundLists,
+}
+
+impl PendingLists {
+    /// A binding written and not yet committed, whose request may be
+    /// answered before its commit's outcome (a renewal): the administrators'
+    /// list and the Groups of the platform it bound are unknown from now
+    /// until [`Self::settle`] installs what it bound or the follower reads
+    /// them again, so that nobody is decided by what memory held meanwhile.
+    pub(super) fn on_its_way(&self, binding: &Binding) {
+        if binding.bound.groups.is_some() {
+            self.administrators.groups_lost();
+        }
+        if binding.bound.administrators.is_some() {
+            self.administrators.lost();
+        }
+    }
+
+    /// Settles each list's memory after the transaction of `binding` came
+    /// to `outcome`. Committed: what it bound is put in memory before the
+    /// sign-in is answered, so the session it makes is served by it from
+    /// its first request. Not known (an error after the binding was
+    /// written: the commit may have landed): memory never holds what it
+    /// bound; the Resources and the Applications it bound on are forgotten
+    /// at once and read back at their next request, and the administrators'
+    /// list and the Groups of the platform it bound are unknown until the
+    /// follower has read them again. Nothing to do when nothing was bound.
+    pub(super) fn settle(&self, binding: Option<Binding>, outcome: Result<(), &DbError>) {
+        let Some(binding) = binding else {
+            return;
+        };
+        if binding.bound.is_empty() {
+            return;
+        }
+        match outcome {
+            Ok(()) => {
+                // Committed: the bindings are said now, and only now.
+                binding.bound.report(&binding.person);
+                if let Some(groups) = &binding.bound.groups {
+                    self.administrators.groups_bound(groups);
+                }
+                if let Some(administrators) = binding.bound.administrators {
+                    self.administrators.bound(administrators);
+                }
+                self.resources.bound(&binding.person, &binding.bound.grants);
+                self.registry.bound(binding.lists);
+            }
+            // Not known whether the commit landed: no `pending-email-bound`
+            // is said. The sign-in's own failure record says what failed; a
+            // binding that did land is then not recorded in the log (the
+            // lists, read back, show it).
+            Err(_) => {
+                if binding.bound.groups.is_some() {
+                    self.administrators.groups_lost();
+                }
+                // The list may name the person now: unknown, not `403` on
+                // a guess, until the follower has read it again.
+                if binding.bound.administrators.is_some() {
+                    self.administrators.lost();
+                }
+                self.resources.binding_lost(&binding.bound.grants);
+                self.registry.binding_lost(&binding.lists);
+            }
+        }
+    }
+}
+
+/// The directory Groups `told` brought, kept with their names right after
+/// the transaction that wrote the person ([`directory::keep_seen`]): a
+/// failure is logged, and the sign-in or the renewal stands.
+async fn keep_told(database: &PlatformDatabase, told: &Told) {
+    if let Err(error) = directory::keep_seen(database, told).await {
+        log_database(&error);
     }
 }
 
@@ -822,6 +1315,17 @@ log::record_type! {
 log::record_type! {
     /// A tool credential was ended at its renewal.
     ToolCredentialEnded = "tool-credential-ended", Info { reason: &'static str }
+}
+
+log::record_type! {
+    /// A sign-in or a renewal read no Groups of the person, and why: at
+    /// each sign-in whose state is not `read`, at a renewal only when the
+    /// state changed.
+    GroupsNotRead<'a> = "groups-not-read", Warn {
+        user: &'a str,
+        state: GroupsRead,
+        claim: &'a str,
+    }
 }
 
 log::record_type! {

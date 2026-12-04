@@ -75,6 +75,8 @@ export type RefusalDetail = ({
     readonly user: string;
     readonly needed: AccessLevel;
     readonly held: AccessLevel | null;
+    /** The Grant that gives `held`: the person's own, a Group's or everyone's; null when `held` is. */
+    readonly through: GrantHolder | null;
     readonly contact: string;
 } | {
     readonly reason: "grants-unknown";
@@ -101,6 +103,16 @@ export type RefusalDetail = ({
  | ({
     readonly reason: "address-not-allowed";
 } & OutboundDetail);
+/** Who holds the Grant that decides a `no-grant`: the person, a Group, or everyone. */
+export type GrantHolder = {
+    readonly user: string;
+} | {
+    readonly group: string;
+    /** A Group from the company's directory, or one of the platform's own. */
+    readonly source: "directory" | "platform";
+} | {
+    readonly everyone: true;
+};
 /** What every failure of an operation has besides its `kind`; the host may say more. */
 export interface FailureCommon {
     readonly message?: string;

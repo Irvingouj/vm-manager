@@ -25,14 +25,17 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::answer::{ErrorBody, NoExtras, RefusalReason};
 use crate::calendar::{Day, Timestamp};
 use crate::open::Open;
 pub(crate) use crate::own_db::Recorded;
-use crate::registry::{ApplicationName, DeclaredAccess, Entry, Named, VersionRecord};
-use crate::resources::{Group, Logins, ResourceKind, ResourceName, Warning};
+use crate::registry::{ApplicationName, DeclaredAccess, VersionRecord};
+use crate::resource_name::Group;
+use crate::resources::{Logins, ResourceKind, ResourceName, Warning};
+use crate::user::UserId;
+use crate::who::HolderView;
 use authz::AccessLevel;
 
 /// The members a refusal has beside `reason` and `message`, by what it is
@@ -49,10 +52,16 @@ pub(crate) enum Extras<'a> {
     LoginFailed(LoginFailed),
     /// `no-grant`.
     NoGrant(NoGrant),
-    /// `unknown-email` and `ambiguous-email`.
+    /// `ambiguous-email`.
     Email(EmailEntry),
+    /// `confirmation-needed`.
+    Confirmation(ConfirmationAsked),
     /// `last-contributor` and `too-many`.
     Entries(Listed<'a>),
+    /// `unknown-group`: the entry that named it.
+    UnknownGroup(EntryNamed<'a>),
+    /// `last-contributor` of a Group's removal: the Applications.
+    Applications(Applications<'a>),
     /// No members beside `reason` and `message`.
     Nothing(NoExtras),
 }
@@ -68,9 +77,8 @@ impl Extras<'static> {
             Some(RefusalReason::MigrationRefused) => rest.to().map(Self::MigrationRefused),
             Some(RefusalReason::LoginFailed) => rest.to().map(Self::LoginFailed),
             Some(RefusalReason::NoGrant) => rest.to().map(Self::NoGrant),
-            Some(RefusalReason::UnknownEmail | RefusalReason::AmbiguousEmail) => {
-                rest.to().map(Self::Email)
-            }
+            Some(RefusalReason::AmbiguousEmail) => rest.to().map(Self::Email),
+            Some(RefusalReason::ConfirmationNeeded) => rest.to().map(Self::Confirmation),
             Some(RefusalReason::LastContributor | RefusalReason::TooMany) => {
                 rest.to().map(Self::Entries)
             }
@@ -114,6 +122,20 @@ impl From<RefusalBody> for Refusal {
             extras,
         }
     }
+}
+
+/// `unknown-group`: the entry that names a Group of the platform that is
+/// not there.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct EntryNamed<'a> {
+    pub entry: crate::who::NamedView<'a>,
+}
+
+/// `last-contributor` of the removal of a Group: the Applications it would
+/// leave with no Contributor, by name.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct Applications<'a> {
+    pub applications: Vec<&'a str>,
 }
 
 /// `migration-failed`: the migration, the SQLSTATE and the database's own
@@ -162,7 +184,18 @@ pub(crate) struct NoGrant {
     pub contact: String,
 }
 
-/// `unknown-email` and `ambiguous-email`: the entry the change named.
+/// `confirmation-needed`: the Resource, the text a person types to confirm
+/// (its name), and the whole address of the Dashboard's page that asks.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ConfirmationAsked {
+    /// Always written; `None` only where a reader found none.
+    pub resource: Option<ResourceName>,
+    pub confirm: String,
+    pub page: String,
+}
+
+/// `ambiguous-email`: the entry the change named.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct EmailEntry {
@@ -182,78 +215,9 @@ pub(crate) struct Listed<'a> {
     pub entries: Vec<EntryView<'a>>,
 }
 
-/// What an entry names: `user`, `group` or `everyone: true`, one of them.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct NamedView<'a> {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<Cow<'a, str>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<Cow<'a, str>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub everyone: Option<bool>,
-}
-
-impl<'a> NamedView<'a> {
-    pub(super) fn of(named: &'a Named) -> Self {
-        let (user, group, everyone) = match named {
-            Named::User(id) => (Some(Cow::Borrowed(id.as_str())), None, None),
-            Named::Group(group) => (None, Some(Cow::Borrowed(group.as_str())), None),
-            Named::Everyone => (None, None, Some(true)),
-            Named::OddUser(id) => (Some(Cow::Borrowed(id.as_str())), None, None),
-            Named::OddGroup(group) => (None, Some(Cow::Borrowed(group.as_str())), None),
-        };
-        Self {
-            user,
-            group,
-            everyone,
-        }
-    }
-}
-
-/// A member that is absent, null or text, told apart: `None` when it is
-/// absent (it is not written), `Some(None)` when it is null.
-fn present<'de, 'a, D>(deserializer: D) -> Result<Option<Option<Cow<'a, str>>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer).map(|text| Some(text.map(Cow::Owned)))
-}
-
-/// An entry of a list as the API answers it: what it names; a person's
-/// `name` and `email` (each null when not known); who added it and when.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct EntryView<'a> {
-    #[serde(flatten)]
-    pub named: NamedView<'a>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
-    pub name: Option<Option<Cow<'a, str>>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
-    pub email: Option<Option<Cow<'a, str>>>,
-    pub added_by: Cow<'a, str>,
-    pub added_at: Timestamp,
-}
-
-impl<'a> EntryView<'a> {
-    pub(super) fn of(entry: &'a Entry) -> Self {
-        let person = matches!(entry.named, Named::User(_) | Named::OddUser(_));
-        let text = |text: &'a Option<String>| text.as_deref().map(Cow::Borrowed);
-        Self {
-            named: NamedView::of(&entry.named),
-            name: person.then(|| text(&entry.name)),
-            email: person.then(|| text(&entry.email)),
-            added_by: Cow::Borrowed(&entry.added_by),
-            added_at: entry.added_at,
-        }
-    }
-}
+/// An entry of a list as the API answers it, and what it names: the one
+/// writer of an entry is `who`'s.
+pub(crate) use crate::who::EntryView;
 
 /// A disable in force, as the API answers it.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -531,7 +495,8 @@ pub(crate) struct AdminLocation {
 /// One Grant as a Platform administrator's answer lists it.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AdminGrant {
-    pub group: String,
+    #[serde(flatten)]
+    pub holder: HolderView<'static>,
     pub access: AccessLevel,
     pub granted_by: Option<String>,
     pub granted_at: Option<Timestamp>,
@@ -610,10 +575,12 @@ pub(crate) struct LocationChangedView<'a> {
     pub message: Cow<'a, str>,
 }
 
-/// One Grant in `GET /v1/resources/<name>/grants`.
+/// One Grant in `GET /v1/resources/<name>/grants`: who holds it (a person
+/// with their `name` and `email`), its level, who set it last and when.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GrantView<'a> {
-    pub group: Cow<'a, str>,
+    #[serde(flatten)]
+    pub holder: HolderView<'a>,
     pub access: AccessLevel,
     pub granted_by: Option<Cow<'a, str>>,
     pub granted_at: Option<Timestamp>,
@@ -626,22 +593,24 @@ pub(crate) struct GrantsView<'a> {
     pub grants_more: usize,
 }
 
-/// The answer of giving a Group a Grant.
+/// The answer of giving a holder a Grant.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GrantSet<'a> {
     pub resource: Cow<'a, ResourceName>,
-    pub group: Cow<'a, Group>,
+    #[serde(flatten)]
+    pub holder: HolderView<'a>,
     pub access: AccessLevel,
     pub changed: bool,
-    /// What the Group held before; null for nothing.
+    /// What the holder held before; null for nothing.
     pub was: Option<AccessLevel>,
 }
 
-/// The answer of revoking a Group's Grant.
+/// The answer of revoking a holder's Grant.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GrantRevoked<'a> {
     pub resource: Cow<'a, ResourceName>,
-    pub group: Cow<'a, Group>,
+    #[serde(flatten)]
+    pub holder: HolderView<'a>,
     pub changed: bool,
     pub was: Option<AccessLevel>,
 }
@@ -656,10 +625,11 @@ pub(crate) struct GroupGrantView {
     pub granted_at: Option<Timestamp>,
 }
 
-/// `GET /v1/admin/grants?group=<group>`.
+/// `GET /v1/admin/grants?<who>`: the holder, and its Grants.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct GroupGrantsView<'a> {
-    pub group: Cow<'a, Group>,
+pub(crate) struct HolderGrantsView<'a> {
+    #[serde(flatten)]
+    pub holder: HolderView<'a>,
     pub grants: Vec<GroupGrantView>,
 }
 
@@ -797,8 +767,21 @@ pub(crate) struct LoginsBody {
 /// The body of `POST /v1/resources/<name>/grants`.
 #[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct GrantBody<'a> {
-    pub group: &'a Group,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<&'a Group>,
+    /// Beside `group`: `platform` for a Group of the platform.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::who::Source>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<&'a UserId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub everyone: Option<bool>,
     pub access: AccessLevel,
+    /// The Resource's name typed again, for `write` to everyone only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<&'a str>,
 }
 
 /// The body of `POST /v1/applications`.
@@ -828,19 +811,12 @@ pub(crate) struct MigrationBody<'a> {
     pub sql: &'a str,
 }
 
-words! {
-    /// How a person names an entry of a list (a person by email or by user
-    /// id, a Group, everyone): the Dashboard's sharing form's `kind`, and
-    /// the tool's flags (`--email`, `--user`, `--group`, `--everyone`, each
-    /// the clap argument's id). The members of [`EntryBody`] are the same
-    /// words.
-    ShareKind {
-        Email => "email",
-        User => "user",
-        Group => "group",
-        Everyone => "everyone",
-    }
-}
+/// How a person names an entry of a list (a person by email or by user id,
+/// a Group, everyone): the Dashboard's sharing form's `kind`, and the tool's
+/// flags (`--email`, `--user`, `--group`, `--everyone`, each the clap
+/// argument's id). The members of [`EntryBody`] are the same words. It is
+/// the one set of a list's entries, `who::EntryKind`.
+pub(crate) use crate::who::EntryKind as ShareKind;
 
 /// An entry of a change of a list as the tool sends it: exactly one of a
 /// person by id, by email, a Group, or everyone.
@@ -852,6 +828,22 @@ pub(crate) enum EntryBody {
     Group(String),
     /// Always `true`: the sharing of an Application with everyone.
     Everyone(bool),
+    /// A Group of the platform: `{ "group": <name>, "source": "platform" }`.
+    #[serde(untagged)]
+    PlatformGroup {
+        group: String,
+        source: crate::who::Source,
+    },
+}
+
+impl EntryBody {
+    /// The Group of the platform `name`.
+    pub(crate) fn platform_group(name: &str) -> Self {
+        Self::PlatformGroup {
+            group: name.to_owned(),
+            source: crate::who::Source::Platform,
+        }
+    }
 }
 
 /// The body of `POST /v1/applications/<name>/contributors` and `.../sharing`
@@ -1084,21 +1076,20 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_or_ambiguous_email_names_the_entry() {
-        for reason in ["unknown-email", "ambiguous-email"] {
-            let wire = round_trip(reason, || {
-                Extras::Email(EmailEntry {
-                    entry: EmailOnly {
-                        email: "a@b.test".into(),
-                    },
-                })
-            });
-            assert_eq!(
-                wire,
-                json!({"error": {"reason": reason, "message": "a sentence",
-                    "entry": {"email": "a@b.test"}}})
-            );
-        }
+    fn an_ambiguous_email_names_the_entry() {
+        let reason = "ambiguous-email";
+        let wire = round_trip(reason, || {
+            Extras::Email(EmailEntry {
+                entry: EmailOnly {
+                    email: "a@b.test".into(),
+                },
+            })
+        });
+        assert_eq!(
+            wire,
+            json!({"error": {"reason": reason, "message": "a sentence",
+                "entry": {"email": "a@b.test"}}})
+        );
     }
 
     #[test]
@@ -1131,22 +1122,28 @@ mod entry_tests {
 
     use serde_json::json;
 
-    use super::{EntryView, NamedView, present};
+    use super::EntryView;
     use crate::answer::{ErrorBody, ErrorWords};
     use crate::api::wire::{Extras, Listed, Refusal};
+    use crate::who::{NamedView, present};
 
     fn entry(
         name: Option<Option<&'static str>>,
         email: Option<Option<&'static str>>,
     ) -> EntryView<'static> {
         EntryView {
-            named: NamedView {
-                user: Some(Cow::Owned("u1".into())),
-                group: None,
-                everyone: None,
+            holder: crate::who::HolderView {
+                named: NamedView {
+                    user: Some(Cow::Owned("u1".into())),
+                    group: None,
+                    source: None,
+                    everyone: None,
+                    pending: None,
+                },
+                name: name.map(|n| n.map(Cow::Borrowed)),
+                email: email.map(|n| n.map(Cow::Borrowed)),
+                display_name: None,
             },
-            name: name.map(|n| n.map(Cow::Borrowed)),
-            email: email.map(|n| n.map(Cow::Borrowed)),
             added_by: Cow::Borrowed("u0"),
             added_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
         }
@@ -1242,17 +1239,23 @@ mod view_tests {
     use crate::api::forms::{
         ChangeIn, CreateIn, GoBackIn, NewApplication, OfContributors, OfSharing, read_version,
     };
-    use crate::registry::{Asked, List};
+    use crate::registry::{Asked, List, Named};
+    use crate::who::NamedView;
 
     fn entry() -> EntryView<'static> {
         EntryView {
-            named: NamedView {
-                user: Some(Cow::Owned("u1".into())),
-                group: None,
-                everyone: None,
+            holder: crate::who::HolderView {
+                named: NamedView {
+                    user: Some(Cow::Owned("u1".into())),
+                    group: None,
+                    source: None,
+                    everyone: None,
+                    pending: None,
+                },
+                name: Some(Some(Cow::Borrowed("Ada"))),
+                email: Some(None),
+                display_name: None,
             },
-            name: Some(Some(Cow::Borrowed("Ada"))),
-            email: Some(None),
             added_by: Cow::Borrowed("u0"),
             added_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
         }
@@ -1852,21 +1855,36 @@ mod view_tests {
             AccessLevel::Read,
             AccessLevel::Write,
         ] {
-            let devs = Group::from("devs");
+            let devs = Group::new("devs").expect("a Group");
             let body = GrantBody {
-                group: &devs,
+                group: Some(&devs),
+                user: None,
+                email: None,
+                everyone: None,
+                source: None,
                 access,
+                confirm: None,
             };
             assert_eq!(
                 serde_json::to_value(&body).expect("written"),
                 json!({"group": "devs", "access": access.word()})
             );
-            let GrantAsked { group, level } = ApiJson::<GrantIn>::parse(&text_of(&body))
+            let GrantAsked {
+                holder,
+                level,
+                confirm,
+            } = ApiJson::<GrantIn>::parse(&text_of(&body))
                 .expect("taken")
                 .into_grant()
                 .expect("taken");
-            assert_eq!(group.as_str(), "devs");
+            assert_eq!(
+                holder,
+                crate::who::Asked::Entry(crate::who::Named::Group(crate::resources::Group::from(
+                    "devs"
+                )))
+            );
             assert_eq!(level, access);
+            assert_eq!(confirm, None);
         }
     }
 
@@ -1974,7 +1992,7 @@ mod view_tests {
                 directory: "/srv".into(),
             }),
             grants: vec![AdminGrant {
-                group: "devs".into(),
+                holder: group_holder("devs"),
                 access: AccessLevel::Write,
                 granted_by: None,
                 granted_at: None,
@@ -2007,8 +2025,8 @@ mod view_tests {
             "contact": "c", "created_by": "u0", "created_at": "2026-01-01T00:00:00.000000Z", "usable": false,
             "problem": "no-secret-key", "logins": null,
             "location": {"backend": "directory", "directory": "/srv"},
-            "grants": [{"group": "devs", "access": "write", "granted_by": null,
-                "granted_at": null}], "grants_more": 3})
+            "grants": [{"group": "devs", "source": "directory", "access": "write",
+                "granted_by": null, "granted_at": null}], "grants_more": 3})
     }
 
     #[test]
@@ -2035,45 +2053,61 @@ mod view_tests {
         assert!(serde_json::from_value::<AdminResourceView>(missing).is_err());
     }
 
+    /// The Group `group` as a holder.
+    fn group_holder(group: &str) -> HolderView<'static> {
+        HolderView {
+            named: crate::who::NamedView {
+                user: None,
+                group: Some(Cow::Owned(group.to_owned())),
+                source: Some(crate::who::Source::Directory),
+                everyone: None,
+                pending: None,
+            },
+            name: None,
+            email: None,
+            display_name: None,
+        }
+    }
+
     #[test]
     fn the_grant_remove_location_and_structure_views_name_their_members() {
         round_trip(
             &GrantsView {
                 grants: vec![GrantView {
-                    group: Cow::Owned("devs".into()),
+                    holder: group_holder("devs"),
                     access: AccessLevel::Read,
                     granted_by: Some(Cow::Borrowed("u0")),
                     granted_at: None,
                 }],
                 grants_more: 0,
             },
-            json!({"grants": [{"group": "devs", "access": "read", "granted_by": "u0",
-                "granted_at": null}], "grants_more": 0}),
+            json!({"grants": [{"group": "devs", "source": "directory", "access": "read",
+                "granted_by": "u0", "granted_at": null}], "grants_more": 0}),
         );
         round_trip(
             &GrantSet {
                 resource: Cow::Owned("orders".into()),
-                group: Cow::Owned("devs".into()),
+                holder: group_holder("devs"),
                 access: AccessLevel::Write,
                 changed: true,
                 was: None,
             },
-            json!({"resource": "orders", "group": "devs", "access": "write",
-                "changed": true, "was": null}),
+            json!({"resource": "orders", "group": "devs", "source": "directory",
+                "access": "write", "changed": true, "was": null}),
         );
         round_trip(
             &GrantRevoked {
                 resource: Cow::Owned("orders".into()),
-                group: Cow::Owned("devs".into()),
+                holder: group_holder("devs"),
                 changed: true,
                 was: Some(AccessLevel::Structure),
             },
-            json!({"resource": "orders", "group": "devs", "changed": true,
-                "was": "structure"}),
+            json!({"resource": "orders", "group": "devs", "source": "directory",
+                "changed": true, "was": "structure"}),
         );
         round_trip(
-            &GroupGrantsView {
-                group: Cow::Owned("devs".into()),
+            &HolderGrantsView {
+                holder: group_holder("devs"),
                 grants: vec![GroupGrantView {
                     resource: "orders".into(),
                     kind: ResourceKind::Storage,
@@ -2082,7 +2116,7 @@ mod view_tests {
                     granted_at: None,
                 }],
             },
-            json!({"group": "devs", "grants": [{"resource": "orders", "kind": "storage",
+            json!({"group": "devs", "source": "directory", "grants": [{"resource": "orders", "kind": "storage",
                 "access": "read", "granted_by": null, "granted_at": null}]}),
         );
         round_trip(

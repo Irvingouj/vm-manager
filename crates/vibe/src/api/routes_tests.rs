@@ -263,8 +263,9 @@ async fn a_refusal_at_the_gate_carries_the_json_content_type_but_the_plain_401_i
 /// Grants, `disable` and `enable`) need the platform's parts for that, and
 /// are held by black-box tests (`blackbox/tests/api_*.rs`, `resources_*.rs`);
 /// what is answered before the lookup is tested below.
-const PLAIN: [(&str, &str); 13] = [
+const PLAIN: [(&str, &str); 15] = [
     ("/v1/applications", "GET, POST"),
+    ("/v1/administrators", "GET, POST"),
     ("/v1/admin/applications", "GET"),
     ("/v1/admin/resources", "GET"),
     ("/v1/admin/resources/orders", "GET"),
@@ -277,6 +278,7 @@ const PLAIN: [(&str, &str); 13] = [
     ("/v1/outbound-hosts", "GET"),
     ("/v1/outbound-hosts/api.example.com", "PUT, DELETE"),
     ("/v1/admin/resources/a", "GET"),
+    ("/v1/directory-groups", "GET"),
 ];
 
 #[tokio::test]
@@ -328,7 +330,7 @@ struct Policy {
     others: Who,
 }
 
-const POLICY: [Policy; 30] = {
+const POLICY: [Policy; 35] = {
     use Who::{Admin, Anyone, SetupOrAdmin, User};
     [
         Policy {
@@ -454,6 +456,36 @@ const POLICY: [Policy; 30] = {
         Policy {
             uri: "/v1/operation-log",
             pattern: "/v1/operation-log",
+            taken: &[("GET", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/administrators",
+            pattern: "/v1/administrators",
+            taken: &[("GET", Admin), ("POST", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/groups",
+            pattern: "/v1/groups",
+            taken: &[("GET", User), ("POST", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/groups/crew",
+            pattern: "/v1/groups/{name}",
+            taken: &[("GET", Admin), ("POST", Admin), ("DELETE", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/groups/crew/members",
+            pattern: "/v1/groups/{name}/members",
+            taken: &[("POST", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/directory-groups",
+            pattern: "/v1/directory-groups",
             taken: &[("GET", Admin)],
             others: Admin,
         },

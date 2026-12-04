@@ -32,7 +32,10 @@
     reason = "test code: a failed expectation is a failing test"
 )]
 
-use authz::{AccessLevel, Actor, Decision, Grant, Question, Reason, decide};
+use authz::{AccessLevel, Actor, Decision, Grant, Holder, Question, Reason, decide};
+
+/// The id of the User the questions are asked for.
+const USER: &str = "u";
 
 const ACTORS: [Actor; 2] = [Actor::User, Actor::Application];
 
@@ -49,16 +52,19 @@ const LEVELS: [AccessLevel; 3] = [
 const UNIVERSE: [&str; 4] = ["ops", "OPS", "ops ", "оps"];
 
 /// The contract's order, stated on its own terms: no request refuses
-/// first; the own database is then allowed to either actor; the
-/// Application acting on a Resource is refused; then the first row of the
-/// table that applies refuses; a User holds the highest level any of their
-/// Groups is granted, Groups compared byte for byte.
-fn rule(q: &Question<'_>) -> Decision {
+/// first; the own database is then allowed to either actor, through no
+/// Grant; the Application acting on a Resource is refused; then the first
+/// row of the table that applies refuses. A Grant reaches the User when it
+/// is held by them (their id exactly), by one of their Groups (compared byte
+/// for byte), or by everyone; they hold the highest level of those; the one
+/// that decides is the person's own before a Group's, the Group first in
+/// byte order before another, a Group's before everyone's.
+fn rule<'a>(q: &Question<'a>) -> Decision<'a> {
     if !q.request_in_flight {
         return Decision::Refuse(Reason::NoRequest);
     }
     if q.own_database {
-        return Decision::Allow;
+        return Decision::Allow { through: None };
     }
     if q.actor == Actor::Application {
         return Decision::Refuse(Reason::NotOwnDatabase);
@@ -75,23 +81,65 @@ fn rule(q: &Question<'_>) -> Decision {
             needed: q.needed,
         });
     }
-    let mut held: Option<AccessLevel> = None;
-    for grant in q.grants {
-        let mine = q
-            .groups
-            .iter()
-            .any(|g| g.as_bytes() == grant.group.as_bytes());
-        if mine && held.is_none_or(|h| grant.level > h) {
-            held = Some(grant.level);
-        }
-    }
+    let (held, through) = deciding(q);
     match held {
-        Some(level) if level >= q.needed => Decision::Allow,
+        Some(level) if level >= q.needed => Decision::Allow { through },
         _ => Decision::Refuse(Reason::NoGrant {
             held,
+            through,
             needed: q.needed,
         }),
     }
+}
+
+/// Whether a Grant held by `holder` reaches the User of `q`.
+fn reaches(q: &Question<'_>, holder: Holder<'_>) -> bool {
+    match holder {
+        Holder::User(id) => id.as_bytes() == q.user.as_bytes(),
+        Holder::Group(group) => q.groups.iter().any(|g| g.as_bytes() == group.as_bytes()),
+        // CONTRACT.md, "Groups of the platform: The lower seam": by
+        // `platform_groups` only.
+        Holder::PlatformGroup(group) => q
+            .platform_groups
+            .iter()
+            .any(|g| g.as_bytes() == group.as_bytes()),
+        Holder::Everyone => true,
+    }
+}
+
+/// The rank of a holder among Grants of one level: lower decides first;
+/// Groups by name, the directory's first of two of one name.
+fn rank(holder: Holder<'_>) -> (u8, Vec<u8>, u8) {
+    match holder {
+        Holder::User(_) => (0, Vec::new(), 0),
+        Holder::Group(group) => (1, group.as_bytes().to_vec(), 0),
+        Holder::PlatformGroup(group) => (1, group.as_bytes().to_vec(), 1),
+        Holder::Everyone => (2, Vec::new(), 0),
+    }
+}
+
+/// The highest level the Grants that reach the User give, and the Grant
+/// that decides.
+fn deciding<'a>(q: &Question<'a>) -> (Option<AccessLevel>, Option<Holder<'a>>) {
+    let mut best: Option<Grant<'a>> = None;
+    for grant in q.grants.iter().filter(|g| reaches(q, g.holder)) {
+        let better = match best {
+            None => true,
+            Some(b) => {
+                grant.level > b.level
+                    || (grant.level == b.level && rank(grant.holder) < rank(b.holder))
+            }
+        };
+        if better {
+            best = Some(*grant);
+        }
+    }
+    (best.map(|g| g.level), best.map(|g| g.holder))
+}
+
+/// Whether the decision lets the operation run.
+fn allows(decision: &Decision<'_>) -> bool {
+    matches!(decision, Decision::Allow { .. })
 }
 
 /// Every list of length 0 to `max_len` drawn from `items`, repeats allowed.
@@ -113,12 +161,20 @@ fn lists<T: Copy>(items: &[T], max_len: usize) -> Vec<Vec<T>> {
     all
 }
 
+/// Every Grant the exhaustive tests draw from: each Group of [`UNIVERSE`],
+/// the User's own id, another id, an id that is the text of a Group, and
+/// everyone, at each level.
 fn all_grants() -> Vec<Grant<'static>> {
-    UNIVERSE
-        .iter()
-        .flat_map(|group| {
+    let holders = UNIVERSE.iter().map(|group| Holder::Group(group)).chain([
+        Holder::User(USER),
+        Holder::User("v"),
+        Holder::User("ops"),
+        Holder::Everyone,
+    ]);
+    holders
+        .flat_map(|holder| {
             LEVELS.iter().map(move |level| Grant {
-                group,
+                holder,
                 level: *level,
             })
         })
@@ -151,8 +207,10 @@ fn for_every_question(mut check: impl FnMut(&Question<'_>)) -> usize {
                                     let q = Question {
                                         request_in_flight,
                                         actor,
+                                        user: USER,
                                         own_database,
                                         groups,
+                                        platform_groups: &[],
                                         declared,
                                         registered,
                                         grants,
@@ -212,8 +270,8 @@ fn every_kind_of_answer_occurs_in_the_exhaustive_space() {
     let mut seen = std::collections::BTreeSet::new();
     for_every_question(|q| {
         let kind = match rule(q) {
-            Decision::Allow if q.own_database => "allow, own database",
-            Decision::Allow => "allow",
+            Decision::Allow { .. } if q.own_database => "allow, own database",
+            Decision::Allow { .. } => "allow",
             Decision::Refuse(Reason::NoRequest) => "no-request",
             Decision::Refuse(Reason::NotOwnDatabase) => "not-own-database",
             Decision::Refuse(Reason::NotDeclared) => "not-declared",
@@ -236,8 +294,10 @@ fn allowed<'a>(groups: &'a [&'a str], grants: &'a [Grant<'a>]) -> Question<'a> {
     Question {
         request_in_flight: true,
         actor: Actor::User,
+        user: USER,
         own_database: false,
         groups,
+        platform_groups: &[],
         declared: Some(AccessLevel::Read),
         registered: true,
         grants,
@@ -246,14 +306,14 @@ fn allowed<'a>(groups: &'a [&'a str], grants: &'a [Grant<'a>]) -> Question<'a> {
 }
 
 const OPS_READ: [Grant<'static>; 1] = [Grant {
-    group: "ops",
+    holder: Holder::Group("ops"),
     level: AccessLevel::Read,
 }];
 
 #[test]
 fn a_user_in_a_granted_group_with_the_resource_declared_and_registered_is_allowed() {
     let q = allowed(&["ops"], &OPS_READ);
-    assert_eq!(decide(&q), Decision::Allow, "{}", describe(&q));
+    assert!(allows(&decide(&q)), "{}", describe(&q));
 }
 
 #[test]
@@ -272,8 +332,10 @@ fn row_no_request_with_no_request_in_flight_whatever_else_holds() {
     let q = Question {
         request_in_flight: false,
         actor: Actor::User,
+        user: USER,
         own_database: false,
         groups: &[],
+        platform_groups: &[],
         declared: None,
         registered: false,
         grants: &[],
@@ -293,8 +355,10 @@ fn on_own_database(actor: Actor, needed: AccessLevel) -> Question<'static> {
     Question {
         request_in_flight: true,
         actor,
+        user: USER,
         own_database: true,
         groups: &[],
+        platform_groups: &[],
         declared: None,
         registered: false,
         grants: &[],
@@ -338,7 +402,7 @@ fn row_no_request_comes_first_also_on_the_own_database_and_for_the_application()
 fn row_own_database_the_user_is_allowed_with_nothing_declared_registered_or_granted() {
     for needed in LEVELS {
         let q = on_own_database(Actor::User, needed);
-        assert_eq!(decide(&q), Decision::Allow, "{}", describe(&q));
+        assert!(allows(&decide(&q)), "{}", describe(&q));
     }
 }
 
@@ -346,7 +410,7 @@ fn row_own_database_the_user_is_allowed_with_nothing_declared_registered_or_gran
 fn row_own_database_the_application_is_allowed_with_nothing_declared_registered_or_granted() {
     for needed in LEVELS {
         let q = on_own_database(Actor::Application, needed);
-        assert_eq!(decide(&q), Decision::Allow, "{}", describe(&q));
+        assert!(allows(&decide(&q)), "{}", describe(&q));
     }
 }
 
@@ -355,7 +419,7 @@ fn row_own_database_what_would_refuse_on_a_resource_does_not_matter_there() {
     // Every refusal of the table below, turned to the own database: a
     // Resource not declared, declared lower, not registered, no Grant.
     let structure_only = [Grant {
-        group: "ops",
+        holder: Holder::Group("ops"),
         level: AccessLevel::Structure,
     }];
     let variants = [
@@ -379,9 +443,8 @@ fn row_own_database_what_would_refuse_on_a_resource_does_not_matter_there() {
     for actor in ACTORS {
         for variant in variants {
             let on_resource = Question { actor, ..variant };
-            assert_ne!(
-                decide(&on_resource),
-                Decision::Allow,
+            assert!(
+                !allows(&decide(&on_resource)),
                 "a check on the test itself: refused on a Resource: {}",
                 describe(&on_resource)
             );
@@ -389,7 +452,7 @@ fn row_own_database_what_would_refuse_on_a_resource_does_not_matter_there() {
                 own_database: true,
                 ..on_resource
             };
-            assert_eq!(decide(&q), Decision::Allow, "{}", describe(&q));
+            assert!(allows(&decide(&q)), "{}", describe(&q));
         }
     }
 }
@@ -398,7 +461,7 @@ fn row_own_database_what_would_refuse_on_a_resource_does_not_matter_there() {
 fn row_not_own_database_for_the_application_on_a_resource_whatever_is_declared_and_granted() {
     // Declared at write, registered, the User granted write: still refused.
     let ops_write = [Grant {
-        group: "ops",
+        holder: Holder::Group("ops"),
         level: AccessLevel::Write,
     }];
     for needed in LEVELS {
@@ -460,7 +523,7 @@ fn the_user_on_a_resource_is_decided_by_the_table_as_before() {
     let q = allowed(&["ops"], &OPS_READ);
     assert_eq!(q.actor, Actor::User);
     assert!(!q.own_database);
-    assert_eq!(decide(&q), Decision::Allow, "{}", describe(&q));
+    assert!(allows(&decide(&q)), "{}", describe(&q));
     let q = Question {
         declared: None,
         ..allowed(&["ops"], &OPS_READ)
@@ -534,7 +597,7 @@ fn row_declared_lower_carries_the_declared_and_the_needed_level() {
         ..allowed(
             &["ops"],
             &[Grant {
-                group: "ops",
+                holder: Holder::Group("ops"),
                 level: AccessLevel::Write,
             }],
         )
@@ -573,7 +636,7 @@ fn a_declared_level_above_the_needed_one_is_enough() {
         declared: Some(AccessLevel::Write),
         ..allowed(&["ops"], &OPS_READ)
     };
-    assert_eq!(decide(&q), Decision::Allow, "{}", describe(&q));
+    assert!(allows(&decide(&q)), "{}", describe(&q));
 }
 
 #[test]
@@ -583,6 +646,7 @@ fn row_no_grant_for_a_user_in_no_group_holds_nothing() {
         decide(&q),
         Decision::Refuse(Reason::NoGrant {
             held: None,
+            through: None,
             needed: AccessLevel::Read
         }),
         "{}",
@@ -597,6 +661,7 @@ fn row_no_grant_for_a_user_whose_groups_hold_no_grant() {
         decide(&q),
         Decision::Refuse(Reason::NoGrant {
             held: None,
+            through: None,
             needed: AccessLevel::Read
         }),
         "{}",
@@ -611,6 +676,7 @@ fn row_no_grant_for_a_resource_with_no_grants_at_all() {
         decide(&q),
         Decision::Refuse(Reason::NoGrant {
             held: None,
+            through: None,
             needed: AccessLevel::Read
         }),
         "{}",
@@ -623,7 +689,7 @@ fn row_no_grant_for_a_user_whose_only_grant_is_structure_says_it_is_held() {
     let q = allowed(
         &["ops"],
         &[Grant {
-            group: "ops",
+            holder: Holder::Group("ops"),
             level: AccessLevel::Structure,
         }],
     );
@@ -631,6 +697,7 @@ fn row_no_grant_for_a_user_whose_only_grant_is_structure_says_it_is_held() {
         decide(&q),
         Decision::Refuse(Reason::NoGrant {
             held: Some(AccessLevel::Structure),
+            through: Some(Holder::Group("ops")),
             needed: AccessLevel::Read
         }),
         "{}",
@@ -642,11 +709,11 @@ fn row_no_grant_for_a_user_whose_only_grant_is_structure_says_it_is_held() {
 fn no_grant_reports_the_highest_level_held_below_the_one_needed() {
     let grants = [
         Grant {
-            group: "a",
+            holder: Holder::Group("a"),
             level: AccessLevel::Structure,
         },
         Grant {
-            group: "b",
+            holder: Holder::Group("b"),
             level: AccessLevel::Read,
         },
     ];
@@ -659,6 +726,7 @@ fn no_grant_reports_the_highest_level_held_below_the_one_needed() {
         decide(&q),
         Decision::Refuse(Reason::NoGrant {
             held: Some(AccessLevel::Read),
+            through: Some(Holder::Group("b")),
             needed: AccessLevel::Write
         }),
         "{}",
@@ -670,21 +738,21 @@ fn no_grant_reports_the_highest_level_held_below_the_one_needed() {
 fn a_user_in_several_groups_holds_the_highest_level_any_of_them_is_granted() {
     let grants = [
         Grant {
-            group: "a",
+            holder: Holder::Group("a"),
             level: AccessLevel::Structure,
         },
         Grant {
-            group: "b",
+            holder: Holder::Group("b"),
             level: AccessLevel::Write,
         },
         Grant {
-            group: "c",
+            holder: Holder::Group("c"),
             level: AccessLevel::Read,
         },
     ];
     for groups in [&["a", "b"][..], &["b", "a"], &["c", "a"], &["x", "a", "c"]] {
         let q = allowed(groups, &grants);
-        assert_eq!(decide(&q), Decision::Allow, "{}", describe(&q));
+        assert!(allows(&decide(&q)), "{}", describe(&q));
     }
     // `write` includes `read` and `structure`.
     for needed in LEVELS {
@@ -693,7 +761,7 @@ fn a_user_in_several_groups_holds_the_highest_level_any_of_them_is_granted() {
             needed,
             ..allowed(&["b"], &grants)
         };
-        assert_eq!(decide(&q), Decision::Allow, "{}", describe(&q));
+        assert!(allows(&decide(&q)), "{}", describe(&q));
     }
 }
 
@@ -701,18 +769,18 @@ fn a_user_in_several_groups_holds_the_highest_level_any_of_them_is_granted() {
 fn the_order_of_grants_does_not_matter_for_the_highest_level() {
     let low_first = [
         Grant {
-            group: "ops",
+            holder: Holder::Group("ops"),
             level: AccessLevel::Structure,
         },
         Grant {
-            group: "ops",
+            holder: Holder::Group("ops"),
             level: AccessLevel::Read,
         },
     ];
     let high_first = [low_first[1], low_first[0]];
     for grants in [&low_first[..], &high_first[..]] {
         let q = allowed(&["ops"], grants);
-        assert_eq!(decide(&q), Decision::Allow, "{}", describe(&q));
+        assert!(allows(&decide(&q)), "{}", describe(&q));
     }
 }
 
@@ -738,6 +806,7 @@ fn groups_are_compared_exactly() {
             decide(&q),
             Decision::Refuse(Reason::NoGrant {
                 held: None,
+                through: None,
                 needed: AccessLevel::Read
             }),
             "a User in {group:?} holds no Grant given to \"ops\": {}",
@@ -749,7 +818,7 @@ fn groups_are_compared_exactly() {
 #[test]
 fn a_grant_to_a_look_alike_group_does_not_reach_the_real_one() {
     let grants = [Grant {
-        group: "оps",
+        holder: Holder::Group("оps"),
         level: AccessLevel::Write,
     }];
     let q = allowed(&["ops"], &grants);
@@ -757,6 +826,7 @@ fn a_grant_to_a_look_alike_group_does_not_reach_the_real_one() {
         decide(&q),
         Decision::Refuse(Reason::NoGrant {
             held: None,
+            through: None,
             needed: AccessLevel::Read
         }),
         "{}",
@@ -768,7 +838,7 @@ fn a_grant_to_a_look_alike_group_does_not_reach_the_real_one() {
 fn repeated_groups_and_repeated_grants_change_nothing() {
     let grants = [OPS_READ[0], OPS_READ[0]];
     let q = allowed(&["ops", "ops", "ops"], &grants);
-    assert_eq!(decide(&q), Decision::Allow, "{}", describe(&q));
+    assert!(allows(&decide(&q)), "{}", describe(&q));
 }
 
 // --- Properties -------------------------------------------------------------
@@ -778,7 +848,7 @@ fn more_groups_never_turn_an_allow_into_a_refuse() {
     let mut allows_checked = 0_usize;
     let mut broken = Vec::new();
     for_every_question(|q| {
-        if decide(q) != Decision::Allow {
+        if !allows(&decide(q)) {
             return;
         }
         for extra in UNIVERSE.iter().chain(["unrelated"].iter()) {
@@ -789,7 +859,7 @@ fn more_groups_never_turn_an_allow_into_a_refuse() {
                 ..*q
             };
             allows_checked += 1;
-            if decide(&bigger) != Decision::Allow && broken.len() < 5 {
+            if !allows(&decide(&bigger)) && broken.len() < 5 {
                 broken.push(format!("{} -> {:?}", describe(&bigger), decide(&bigger)));
             }
         }
@@ -811,7 +881,7 @@ fn more_grants_never_turn_an_allow_into_a_refuse() {
     let mut broken = Vec::new();
     let extras = all_grants();
     for_every_question(|q| {
-        if decide(q) != Decision::Allow {
+        if !allows(&decide(q)) {
             return;
         }
         for extra in &extras {
@@ -822,7 +892,7 @@ fn more_grants_never_turn_an_allow_into_a_refuse() {
                 ..*q
             };
             allows_checked += 1;
-            if decide(&bigger) != Decision::Allow && broken.len() < 5 {
+            if !allows(&decide(&bigger)) && broken.len() < 5 {
                 broken.push(format!("{} -> {:?}", describe(&bigger), decide(&bigger)));
             }
         }
@@ -845,7 +915,7 @@ fn raising_the_level_needed_never_turns_a_refuse_into_an_allow() {
     let mut broken = Vec::new();
     for_every_question(|q| {
         let here = decide(q);
-        if here == Decision::Allow {
+        if allows(&here) {
             allows_seen += 1;
             return;
         }
@@ -855,7 +925,7 @@ fn raising_the_level_needed_never_turns_a_refuse_into_an_allow() {
                 ..*q
             };
             refuses_raised += 1;
-            if decide(&raised) == Decision::Allow && broken.len() < 5 {
+            if allows(&decide(&raised)) && broken.len() < 5 {
                 broken.push(format!(
                     "{} was {here:?}, needing {higher:?} is Allow",
                     describe(q)
@@ -877,9 +947,10 @@ fn raising_the_level_needed_never_turns_a_refuse_into_an_allow() {
 #[test]
 fn nothing_but_the_inputs_the_contract_names_affects_the_answer() {
     // The answer depends on `request_in_flight`, `declared`, `registered`,
-    // `needed` and the Grants of the User's own Groups, and on nothing else:
-    // not the Grants of other Groups, not Groups that hold no Grant, not the
-    // order or repetition of either list.
+    // `needed` and the Grants that reach the User (their own, their Groups',
+    // everyone's), and on nothing else: not the Grants of other people or
+    // Groups, not Groups that hold no Grant, not the order or repetition of
+    // either list.
     let mut kinds = std::collections::BTreeSet::new();
     let mut broken = Vec::new();
     for_every_question(|q| {
@@ -889,13 +960,17 @@ fn nothing_but_the_inputs_the_contract_names_affects_the_answer() {
             .grants
             .iter()
             .copied()
-            .filter(|g| q.groups.contains(&g.group))
+            .filter(|g| reaches(q, g.holder))
             .collect();
         let granted_groups: Vec<&str> = q
             .groups
             .iter()
             .copied()
-            .filter(|g| q.grants.iter().any(|grant| grant.group == *g))
+            .filter(|g| {
+                q.grants
+                    .iter()
+                    .any(|grant| grant.holder == Holder::Group(g))
+            })
             .collect();
         let mut reversed_groups: Vec<&str> = q.groups.to_vec();
         reversed_groups.reverse();
@@ -905,7 +980,7 @@ fn nothing_but_the_inputs_the_contract_names_affects_the_answer() {
         doubled_groups.extend_from_slice(q.groups);
         let variants = [
             (
-                "only the Grants of the User's own Groups",
+                "only the Grants that reach the User",
                 Question {
                     grants: &own_grants,
                     ..*q
@@ -972,7 +1047,7 @@ fn on_the_own_database_nothing_but_the_request_in_flight_matters() {
         }
         let want = if q.request_in_flight {
             allowed_seen += 1;
-            Decision::Allow
+            Decision::Allow { through: None }
         } else {
             refused_seen += 1;
             Decision::Refuse(Reason::NoRequest)
@@ -1016,7 +1091,7 @@ fn acting_as_the_application_on_a_resource_is_never_allowed() {
     });
     let mut user_allowed = 0_usize;
     for_every_question(|q| {
-        if !q.own_database && q.actor == Actor::User && decide(q) == Decision::Allow {
+        if !q.own_database && q.actor == Actor::User && allows(&decide(q)) {
             user_allowed += 1;
         }
     });
@@ -1051,7 +1126,7 @@ fn the_actor_changes_nothing_on_the_own_database_and_only_refuses_on_a_resource(
         let wrong = if q.own_database {
             user != application
         } else {
-            application == Decision::Allow
+            allows(&application)
         };
         if wrong && broken.len() < 5 {
             broken.push(format!(

@@ -1,3 +1,4 @@
+use crate::platform_groups::{Membership, Reach};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -50,13 +51,16 @@ pub const MAX_SHARED_WITH: i64 = 1000;
 /// most 1,100 names (100 Contributors and 1,000 shared with) of at most
 /// 256 bytes each, so a few hundred kilobytes per Application at worst.
 /// Deciding costs a lookup for the User's id and one for each of their
-/// Groups, whatever the length of the lists.
+/// Groups, whatever the length of the lists, and one look-up of membership
+/// for each Group of the platform the lists name.
 #[derive(Debug, Default)]
 pub struct Lists {
     /// The Application's `lists_generation` this was read at.
     pub(super) generation: i64,
     pub(super) users: HashSet<UserId>,
     pub(super) groups: HashSet<Group>,
+    /// The Groups of the platform named.
+    pub(super) platform_groups: Vec<Group>,
     pub(super) everyone: bool,
 }
 
@@ -83,17 +87,41 @@ impl Lists {
             Named::Group(group) => {
                 self.groups.insert(group.clone());
             }
+            Named::PlatformGroup(group) => {
+                if !self.platform_groups.contains(group) {
+                    self.platform_groups.push(group.clone());
+                }
+            }
             Named::Everyone => self.everyone = true,
-            Named::OddUser(_) | Named::OddGroup(_) => {}
+            Named::Pending(_)
+            | Named::OddUser(_)
+            | Named::OddGroup(_)
+            | Named::OddPlatformGroup(_)
+            | Named::OddPending(_) => {}
         }
     }
 
-    /// Whether they name `user`: their id, one of their Groups, or
-    /// everyone.
-    fn open_to(&self, user: &User) -> bool {
-        self.everyone
+    /// Whether they name `user`: their id, one of their Groups from the
+    /// directory, a Group of the platform `membership` says they are in,
+    /// or everyone; unknown when only a Group of the platform whose members
+    /// memory does not know could.
+    fn open_to(&self, user: &User, membership: &Membership) -> Reach {
+        if self.everyone
             || self.users.contains(user.id.as_str())
             || user.groups.iter().any(|g| self.groups.contains(g.as_str()))
+        {
+            return Reach::In;
+        }
+        let mut reach = Reach::Out;
+        let person = membership.person(user.id.as_str());
+        for group in &self.platform_groups {
+            match person.reach(group) {
+                Reach::In => return Reach::In,
+                Reach::Unknown => reach = Reach::Unknown,
+                Reach::Out => {}
+            }
+        }
+        reach
     }
 }
 
@@ -113,9 +141,11 @@ pub struct Kept {
 }
 
 impl Kept {
-    /// Whether `user` may open it: a Contributor, or shared with them.
-    pub fn opens(&self, user: &User) -> bool {
-        self.lists.open_to(user)
+    /// Whether `user` may open it: a Contributor, or shared with them;
+    /// unknown while it hangs on the members of a Group of the platform
+    /// memory does not know.
+    pub fn opens(&self, user: &User, membership: &Membership) -> Reach {
+        self.lists.open_to(user, membership)
     }
 
     /// The Version that serves it, if one does.
@@ -243,99 +273,7 @@ impl List {
     }
 }
 
-words! {
-    /// What kind of name an entry holds, as `application_entries.kind`
-    /// stores it.
-    EntryKind {
-        User => "user",
-        Group => "group",
-        Everyone => "everyone",
-    }
-}
-
-sql_words!(EntryKind, "an entry of a list of an unknown kind");
-
-/// What an entry of a list names.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Named {
-    /// A person, by their user id.
-    User(UserId),
-    /// A Group.
-    Group(Group),
-    /// Every User who can sign in (shared with only).
-    Everyone,
-    /// A stored person's id that fails the rule of a `UserId`, as written.
-    /// No write of the program stores one; if a row has one (edited by
-    /// hand), it is listed as the text it is, as before the types, and
-    /// it names nobody.
-    OddUser(String),
-    /// A stored Group that fails the rule of a `Group`, as written; it
-    /// names no Group of anyone.
-    OddGroup(String),
-}
-
-impl Named {
-    /// The kind and the name as stored.
-    pub(super) fn stored_kind(&self) -> EntryKind {
-        match self {
-            Self::User(_) | Self::OddUser(_) => EntryKind::User,
-            Self::Group(_) | Self::OddGroup(_) => EntryKind::Group,
-            Self::Everyone => EntryKind::Everyone,
-        }
-    }
-
-    /// The name as stored: empty for everyone.
-    pub(super) fn stored_name(&self) -> &str {
-        match self {
-            Self::User(id) => id.as_str(),
-            Self::Group(group) => group.as_str(),
-            Self::OddUser(text) | Self::OddGroup(text) => text,
-            Self::Everyone => "",
-        }
-    }
-
-    /// The entry a row stores. A stored name that fails its type's rule is
-    /// carried as written (`OddUser`, `OddGroup`): the listing does not fail
-    /// whole, and it matches nobody.
-    pub(super) fn of_stored(kind: EntryKind, name: String) -> Self {
-        match kind {
-            // The rule is checked on the text first, so that a text that
-            // fails keeps its own buffer; the copy of a valid one is once
-            // per entry read (at most 1,100 a list read, never a request).
-            EntryKind::User => match UserId::new(&name) {
-                Ok(id) => Self::User(id),
-                Err(_) => Self::OddUser(name),
-            },
-            EntryKind::Group => match Group::new(&name) {
-                Ok(group) => Self::Group(group),
-                Err(_) => Self::OddGroup(name),
-            },
-            EntryKind::Everyone => Self::Everyone,
-        }
-    }
-
-    /// Whether it names `user` (them, one of their Groups, or everyone).
-    pub fn names(&self, user: &User) -> bool {
-        match self {
-            Self::User(id) => id.as_str() == user.id.as_str(),
-            Self::Group(group) => group.includes(user),
-            Self::Everyone => true,
-            Self::OddUser(_) | Self::OddGroup(_) => false,
-        }
-    }
-}
-
-/// An entry of one of an Application's lists, as kept.
-#[derive(Debug)]
-pub struct Entry {
-    pub named: Named,
-    /// A person's name and email as last read at their sign-in; `None` for
-    /// someone who never signed in here, and for a Group or everyone.
-    pub name: Option<String>,
-    pub email: Option<String>,
-    pub added_by: String,
-    pub added_at: Timestamp,
-}
+pub use crate::who::{Entry, EntryKind, Named};
 
 /// An Application as the registry reports it.
 #[derive(Debug)]
@@ -366,15 +304,41 @@ pub struct Disabled {
 }
 
 impl ApplicationRecord {
-    /// Whether `user` is one of its Contributors (by their id or a Group).
-    pub fn is_contributor(&self, user: &User) -> bool {
-        self.contributors.iter().any(|e| e.named.names(user))
+    /// Whether `user` is one of its Contributors (by their id or a Group
+    /// of either source): [`Reach::Unknown`] when only an entry naming a
+    /// Group of the platform whose members memory does not know could say.
+    pub fn contributes(&self, user: &User, membership: &Membership) -> Reach {
+        reach_of(self.contributors.iter(), user, membership)
     }
 
-    /// Whether `user` can open it: a Contributor, or shared with them.
-    pub fn can_open(&self, user: &User) -> bool {
-        self.is_contributor(user) || self.shared_with.iter().any(|e| e.named.names(user))
+    /// Whether `user` can open it: a Contributor, or shared with them;
+    /// unknown as [`ApplicationRecord::contributes`] is.
+    pub fn opens_to(&self, user: &User, membership: &Membership) -> Reach {
+        reach_of(
+            self.contributors.iter().chain(self.shared_with.iter()),
+            user,
+            membership,
+        )
     }
+}
+
+/// Whether one of `entries` names `user`: [`Reach::In`] as soon as one
+/// does, else unknown when one hangs on members memory does not know.
+fn reach_of<'a>(
+    entries: impl Iterator<Item = &'a Entry>,
+    user: &User,
+    membership: &Membership,
+) -> Reach {
+    let mut reach = Reach::Out;
+    let person = membership.person(user.id.as_str());
+    for entry in entries {
+        match entry.named.reach(user, person) {
+            Reach::In => return Reach::In,
+            Reach::Unknown => reach = Reach::Unknown,
+            Reach::Out => {}
+        }
+    }
+    reach
 }
 
 /// An Application as a list of them shows it.
@@ -456,26 +420,33 @@ pub enum Switch {
 pub enum Standing {
     /// On its list of Contributors.
     Contributor,
-    /// Not a Contributor, and it is shared with them. No reader asks for it
-    /// today; it is kept because the three are the truth of the row.
-    Opens,
-    /// Neither.
-    Neither,
+    /// Not on it.
+    NotAContributor,
+    /// No entry names them by themselves, a Group from the directory or
+    /// everyone, and one names a Group of the platform whose members memory
+    /// does not know now: not decided (`503`).
+    GroupsUnknown,
 }
 
 impl Standing {
-    pub fn is_contributor(self) -> bool {
-        self == Self::Contributor
+    /// Whether they are a Contributor; [`GroupsUnknown`] when that is not
+    /// decided now.
+    pub fn is_contributor(self) -> Result<bool, GroupsUnknown> {
+        match self {
+            Self::Contributor => Ok(true),
+            Self::NotAContributor => Ok(false),
+            Self::GroupsUnknown => Err(GroupsUnknown),
+        }
     }
 }
 
-/// What is asked to be added or removed: an entry, or a person by the
-/// email the platform last read of them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Asked {
-    Entry(Named),
-    Email(String),
-}
+/// A decision that names a Group of the platform while memory does not know
+/// its members (crate::platform_groups): the API's `503` `unavailable`.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("the members of the Groups of the platform are not known now")]
+pub struct GroupsUnknown;
+
+pub use crate::who::Asked;
 
 /// A change of one list: made whole or not at all.
 #[derive(Debug)]
@@ -497,8 +468,9 @@ pub enum Changed {
     },
     NoSuchApplication,
     NotAContributor,
-    /// Nobody who signed in here has this email.
-    UnknownEmail(String),
+    /// Whether the one asking is a Contributor names a Group of the
+    /// platform whose members memory does not know now.
+    GroupsUnknown,
     /// More than one person has it.
     AmbiguousEmail(String),
     /// The same person in `add` and in `remove`, once the emails are
@@ -508,6 +480,8 @@ pub enum Changed {
     LastContributor(Vec<Entry>),
     /// The list would pass its bound: the entries it added.
     TooMany(Vec<Entry>),
+    /// A Group of the platform named that is not there.
+    UnknownGroup(Named),
 }
 
 /// A Version as the registry reports it; the bundle itself is not in it.
@@ -694,6 +668,9 @@ pub enum Sent {
     Sent(VersionRecord),
     NoSuchApplication,
     NotAContributor,
+    /// Whether the sender is a Contributor names a Group of the platform
+    /// whose members memory does not know now.
+    GroupsUnknown,
     /// Its migrations do not continue the previous Version's.
     Diverged,
     /// A migration failed in the database; nothing was applied or recorded.
@@ -865,8 +842,20 @@ mod lists_tests {
             UserId::new("ada").expect("a user id"),
             vec![ProviderGroup::from("")],
         );
-        assert!(!odd_user.names(&user));
-        assert!(!odd_group.names(&user));
+        assert_eq!(
+            odd_user.reach(
+                &user,
+                crate::platform_groups::Membership::none().person("u")
+            ),
+            Reach::Out
+        );
+        assert_eq!(
+            odd_group.reach(
+                &user,
+                crate::platform_groups::Membership::none().person("u")
+            ),
+            Reach::Out
+        );
         let mut lists = Lists::default();
         lists.add(&odd_user);
         assert!(lists.users.is_empty() && lists.groups.is_empty());
@@ -888,16 +877,21 @@ mod lists_tests {
     /// answer is the same as a scan's, with 1,100 names in the lists.
     #[test]
     fn a_list_names_a_user_by_id_by_group_or_everyone() {
+        use crate::platform_groups::{Membership, Reach};
+        let none = Membership::none();
         let mut lists = Lists::default();
         for n in 0..1000 {
             lists.add(&Named::User(format!("user-{n}").as_str().into()));
         }
         lists.add(&Named::Group("builders".into()));
-        assert!(lists.open_to(&user("user-999", &[])));
-        assert!(!lists.open_to(&user("user-1000", &[])));
-        assert!(lists.open_to(&user("someone", &["x", "builders"])));
-        assert!(!lists.open_to(&user("someone", &["x"])));
+        assert_eq!(lists.open_to(&user("user-999", &[]), &none), Reach::In);
+        assert_eq!(lists.open_to(&user("user-1000", &[]), &none), Reach::Out);
+        assert_eq!(
+            lists.open_to(&user("someone", &["x", "builders"]), &none),
+            Reach::In
+        );
+        assert_eq!(lists.open_to(&user("someone", &["x"]), &none), Reach::Out);
         lists.add(&Named::Everyone);
-        assert!(lists.open_to(&user("anyone", &[])));
+        assert_eq!(lists.open_to(&user("anyone", &[]), &none), Reach::In);
     }
 }

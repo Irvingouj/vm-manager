@@ -14,7 +14,7 @@
 // still refused or failed as the host said.
 
 import { MINT, PlatformError } from "./errors.js";
-import type { FailureDetail, RefusalDetail, StructureChange } from "./types.js";
+import type { FailureDetail, GrantHolder, RefusalDetail, StructureChange } from "./types.js";
 import { hasOwn, isList, memberOf } from "./values.js";
 import {
   accessLevelOf,
@@ -291,6 +291,28 @@ function optionalText(record: Readonly<Record<string, unknown>>, name: string): 
   return value === undefined ? undefined : text(value, `the refusal member ${name}`);
 }
 
+/**
+ * The member `through` of a `no-grant`: null, or an object with exactly one
+ * member, `user` (a text) or `everyone` (`true`), or exactly the two members
+ * `group` (a text) and `source` (`directory` or `platform`); anything else is
+ * `unreadable()`.
+ */
+function holder(value: unknown): GrantHolder | null {
+  if (value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) throw unreadable("the refusal member through is not an object or null");
+  const members = Object.keys(value);
+  if (hasOwn(value, "group")) {
+    if (members.length !== 2 || !hasOwn(value, "source")) throw unreadable("the refusal member through names a group without exactly its source beside it");
+    const source = memberOf(value, "source");
+    if (source !== "directory" && source !== "platform") throw unreadable("the member source of through is neither directory nor platform");
+    return Object.freeze({ group: text(memberOf(value, "group"), "the member group of through"), source });
+  }
+  if (members.length !== 1) throw unreadable("the refusal member through has not exactly one member");
+  if (hasOwn(value, "user")) return Object.freeze({ user: text(memberOf(value, "user"), "the member user of through") });
+  if (hasOwn(value, "everyone") && memberOf(value, "everyone") === true) return Object.freeze({ everyone: true as const });
+  throw unreadable("the refusal member through names no user, group or everyone");
+}
+
 /** An Access level member. */
 function level(record: Readonly<Record<string, unknown>>, name: string): AccessLevel {
   const found = accessLevelOf(record[name]);
@@ -355,16 +377,23 @@ function refusalDetailOf(reason: ReturnType<typeof refusalReasonOf>, refusal: Re
     }
     case "declared-lower":
       return { ...refusal, reason, resource: resource(), declared: level(refusal, "declared"), needed: level(refusal, "needed") };
-    case "no-grant":
+    case "no-grant": {
+      const held = refusal["held"] === null ? null : level(refusal, "held");
+      const through = holder(refusal["through"]);
+      // A Grant held is held through someone, and none is held through
+      // nobody: the two are null together or there together.
+      if ((held === null) !== (through === null)) throw unreadable("the refusal members held and through are not both null or both there");
       return {
         ...refusal,
         reason,
         resource: resource(),
         user: text(refusal["user"], "the refusal member user"),
         needed: level(refusal, "needed"),
-        held: refusal["held"] === null ? null : level(refusal, "held"),
+        held,
+        through,
         contact: text(refusal["contact"], "the refusal member contact"),
       };
+    }
     case "log-unavailable": {
       const named = optionalText(refusal, "resource");
       return { ...refusal, reason, ...(named === undefined ? {} : { resource: named }), ...maybeOutbound(refusal) };

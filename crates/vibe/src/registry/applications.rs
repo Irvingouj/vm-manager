@@ -10,13 +10,14 @@ use crate::platform_db::{DbError, FromRow, all, column};
 use crate::user::User;
 
 use super::Registry;
-use super::rows::{Key, Person, added_to, number_of, person_of, record_of, removed_from};
+use super::rows::{Key, added_to, number_of, record_of, removed_from};
 use super::types::ApplicationName;
 use super::types::{
-    ApplicationRecord, Asked, Change, Changed, Created, EntryKind, List, ListedApplication,
+    ApplicationRecord, Change, Changed, Created, EntryKind, GroupsUnknown, List, ListedApplication,
     Listing, Lists, ListsWrittenBy, LostWrite, Named, ShownApplication, ShownPerson, Standing,
     StoredDeclaration,
 };
+use crate::who::{Asked, Resolved, resolved_to_add, unknown_group};
 
 impl FromRow for ListedApplication {
     type Error = DbError;
@@ -80,23 +81,22 @@ impl FromRow for Standing {
     type Error = DbError;
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
-        let contributor: bool = column(row, "contributor")?;
-        let can_open: bool = column(row, "can_open")?;
-        Ok(if contributor {
-            Self::Contributor
-        } else if can_open {
-            Self::Opens
-        } else {
-            Self::Neither
+        // The column `is_contributor!` makes: null while it names a Group
+        // of the platform whose members memory does not know.
+        Ok(match column::<Option<bool>>(row, "is_contributor")? {
+            Some(true) => Self::Contributor,
+            Some(false) => Self::NotAContributor,
+            None => Self::GroupsUnknown,
         })
     }
 }
 
 /// An Application's `id` and whether the User asking is a Contributor of it
-/// (`is_contributor`).
+/// (`is_contributor`; [`Standing::GroupsUnknown`] while that names a Group
+/// of the platform memory does not know).
 struct Locked {
     id: i64,
-    contributor: bool,
+    contributor: Standing,
 }
 
 impl FromRow for Locked {
@@ -105,7 +105,7 @@ impl FromRow for Locked {
     fn from_row(row: &Row) -> Result<Self, DbError> {
         Ok(Self {
             id: column(row, "id")?,
-            contributor: column(row, "is_contributor")?,
+            contributor: Standing::from_row(row)?,
         })
     }
 }
@@ -209,12 +209,18 @@ impl Registry {
     /// The Applications `user` is a Contributor of or can open, each once,
     /// by name (compared byte by byte, whatever the database's collation);
     /// with [`Listing::Paged`], those they are a Contributor of first, and
-    /// one page of them. One query.
+    /// one page of them. One query, with the Groups of the platform `user`
+    /// is in as memory holds them; [`GroupsUnknown`], before any query,
+    /// while memory does not know them (any Application's entries may name
+    /// one).
     pub async fn listed_for(
         &self,
         user: &User,
         listing: Listing,
-    ) -> Result<Vec<ListedApplication>, DbError> {
+    ) -> Result<Result<Vec<ListedApplication>, GroupsUnknown>, DbError> {
+        let Some(platform) = self.membership().groups_of(user.id.as_str()) else {
+            return Ok(Err(GroupsUnknown));
+        };
         let (contributors_first, limit, offset) = match listing {
             Listing::All => (false, None, 0_i64),
             Listing::Paged { limit, offset } => (true, Some(limit), offset),
@@ -228,20 +234,27 @@ impl Registry {
                         concat!(
                             "SELECT name, description, serving_version, contributor, disabled_since FROM (
                                SELECT a.name, a.description, a.serving_version, a.disabled_at AS disabled_since, ",
-                            is_contributor!("a.id", "$1", "$2"),
+                            is_contributor!("a.id", "$1", "$2", "$6"),
                             " AS contributor FROM applications a
                               WHERE a.id IN (SELECT e.application_id FROM application_entries e
                                              WHERE ",
-                            names_person!("$1", "$2"),
+                            names_person!("$1", "$2", "$6"),
                             ")) l ORDER BY $5 AND contributor DESC, name COLLATE \"C\" LIMIT $3 OFFSET $4"
                         ),
-                        &[&user.id.as_str(), &user.groups, &limit, &offset, &contributors_first],
+                        &[
+                            &user.id.as_str(),
+                            &user.groups,
+                            &limit,
+                            &offset,
+                            &contributors_first,
+                            &platform,
+                        ],
                     )
                     .await
                     .map_err(DbError::from)
             })
             .await?;
-        all(&rows)
+        all(&rows).map(Ok)
     }
 
     /// What the Dashboard shows of each of the Applications `names` besides
@@ -295,12 +308,14 @@ impl Registry {
     }
 
     /// What `user` may do with `name`; `None` when there is no such
-    /// Application. One query.
+    /// Application. One query, with the Groups of the platform `user` is in
+    /// as memory holds them.
     pub async fn standing(
         &self,
         name: &ApplicationName,
         user: &User,
     ) -> Result<Option<Standing>, DbError> {
+        let platform = self.membership().groups_of(user.id.as_str());
         let row = self
             .database
             .pool()
@@ -309,12 +324,10 @@ impl Registry {
                     .query_opt(
                         concat!(
                             "SELECT ",
-                            is_contributor!("a.id", "$2", "$3"),
-                            " AS contributor, ",
-                            can_open!("a.id", "$2", "$3"),
-                            " AS can_open FROM applications a WHERE a.name = $1"
+                            is_contributor!("a.id", "$2", "$3", "$4"),
+                            " AS is_contributor FROM applications a WHERE a.name = $1"
                         ),
-                        &[&name.as_str(), &user.id.as_str(), &user.groups],
+                        &[&name.as_str(), &user.id.as_str(), &user.groups, &platform],
                     )
                     .await
                     .map_err(DbError::from)
@@ -339,39 +352,65 @@ impl Registry {
         let list = change.list;
         let bound = change.list.bound();
         let contributors = change.list == List::Contributors;
+        let platform = self.membership().groups_of(by.id.as_str());
         let changed = self
             .database
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
+                // A Group of the platform named, added or taken away alike,
+                // is there, and stays there until this commits: asked before the Application's lock,
+                // as a removal of the Group takes the Group's row first.
+                let unknown = unknown_group(
+                    &transaction,
+                    change
+            .add
+            .iter()
+            .chain(&change.remove)
+            .filter_map(|asked| match asked {
+                        Asked::Entry(named) => Some(named),
+                        Asked::Email(_) => None,
+                    }),
+                )
+                .await?;
                 let found = transaction
                     .query_opt(
                         concat!(
                             "SELECT a.id, ",
-                            is_contributor!("a.id", "$2", "$3"),
+                            is_contributor!("a.id", "$2", "$3", "$4"),
                             " AS is_contributor FROM applications a WHERE a.name = $1 FOR UPDATE OF a"
                         ),
-                        &[&name.as_str(), &by.id.as_str(), &by.groups],
+                        &[&name.as_str(), &by.id.as_str(), &by.groups, &platform],
                     )
                     .await?;
                 let Some(found) = found else {
                     return Ok(Changed::NoSuchApplication);
                 };
                 let Locked { id, contributor } = Locked::from_row(&found)?;
-                if !contributor {
-                    return Ok(Changed::NotAContributor);
+                match contributor {
+                    Standing::Contributor => {}
+                    Standing::NotAContributor => return Ok(Changed::NotAContributor),
+                    Standing::GroupsUnknown => return Ok(Changed::GroupsUnknown),
                 }
+                if let Some(unknown) = unknown {
+                    return Ok(Changed::UnknownGroup(unknown));
+                }
+                // An address is the person known by it; nobody, it is kept
+                // pending (added) or names the pending entry (removed).
                 let mut resolved: [Vec<Named>; 2] = [Vec::new(), Vec::new()];
                 for (asked, into) in [change.add, change.remove].into_iter().zip(&mut resolved) {
                     into.reserve(asked.len());
                     for one in asked {
-                        match one {
-                            Asked::Entry(named) => into.push(named),
-                            Asked::Email(email) => match person_of(&transaction, &email).await? {
-                                Person::One(named) => into.push(named),
-                                Person::Nobody => return Ok(Changed::UnknownEmail(email)),
-                                Person::Several => return Ok(Changed::AmbiguousEmail(email)),
-                            },
+                        match resolved_to_add(&transaction, one).await? {
+                            Resolved::Named(named) => into.push(named),
+                            Resolved::Ambiguous(email) => {
+                                return Ok(Changed::AmbiguousEmail(email));
+                            }
+                            Resolved::NotAnAddress => {
+                                return Err(DbError::unexpected(
+                                    "an address no reader lets through",
+                                ));
+                            }
                         }
                     }
                 }
@@ -383,9 +422,13 @@ impl Registry {
                 if let Some(at) = add.iter().position(|a| remove.contains(a)) {
                     return Ok(Changed::SameInBoth(match add.swap_remove(at) {
                         Named::User(name) => name.into_string(),
-                        Named::Group(name) => name.into_string(),
+                        Named::Group(name) | Named::PlatformGroup(name) => name.into_string(),
+                        Named::Pending(address) => address.into_string(),
                         Named::Everyone => "everyone".to_owned(),
-                        Named::OddUser(name) | Named::OddGroup(name) => name,
+                        Named::OddUser(name)
+                        | Named::OddGroup(name)
+                        | Named::OddPlatformGroup(name)
+                        | Named::OddPending(name) => name,
                     }));
                 }
                 let removed = removed_from(&transaction, id, list, &remove).await?;
@@ -444,6 +487,62 @@ impl Registry {
                 self.after_lost(name, LostWrite::OfExisting);
                 Err(error)
             }
+        }
+    }
+}
+
+/// The lists of the Applications a binding at a sign-in changed
+/// (crate::who), as its transaction left them: put into memory once it is
+/// committed ([`Registry::bound`]), or the Applications forgotten when its
+/// commit's answer is lost ([`Registry::binding_lost`]).
+#[derive(Debug, Default)]
+pub struct BoundLists(Vec<ListsOf>);
+
+/// One Application's lists, by its name.
+#[derive(Debug)]
+struct ListsOf {
+    name: ApplicationName,
+    lists: Lists,
+}
+
+impl Registry {
+    /// The lists of the Applications whose ids are `ids`, read on `client`
+    /// (the binding's transaction, to see what it changed): two queries
+    /// each, for each Application a binding changed.
+    pub async fn lists_bound<C: crate::platform_db::Prepared>(
+        client: &C,
+        ids: &[i64],
+    ) -> Result<BoundLists, DbError> {
+        let mut read = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(record) = record_of(client, Key::Id(*id)).await? else {
+                continue;
+            };
+            let Ok(name) = ApplicationName::shaped(&record.name) else {
+                continue;
+            };
+            read.push(ListsOf {
+                lists: Lists::of(&record),
+                name,
+            });
+        }
+        Ok(BoundLists(read))
+    }
+
+    /// Puts into memory what a committed binding left the lists, over a
+    /// lower generation, as a change of them does.
+    pub fn bound(&self, lists: BoundLists) {
+        for ListsOf { name, lists } in lists.0 {
+            self.install_lists(&name, lists, ListsWrittenBy::Change);
+        }
+    }
+
+    /// A binding whose commit's answer was lost: each Application it
+    /// changed is forgotten at once and read back at its next request, as
+    /// after any change whose answer is lost.
+    pub fn binding_lost(&self, lists: &BoundLists) {
+        for ListsOf { name, .. } in &lists.0 {
+            self.after_lost(name, LostWrite::OfExisting);
         }
     }
 }

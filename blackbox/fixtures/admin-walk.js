@@ -7,6 +7,9 @@
 //   /query?resource=<name> runs `select 1 as one` on that Resource with the
 //                          host's `query` and answers JSON of what the host
 //                          said (an Operation log entry of this Application)
+//   /write?resource=<name> the same through the host's `execute`, which
+//                          needs `write` (CONTRACT.md, "A Grant is given to
+//                          a person, a Group or everyone: A browser walk")
 //   /form?action=<url>     an HTML page with one form, method POST, to
 //                          <url>, and one button "Send": a page of an
 //                          Application posting to another origin
@@ -37,11 +40,12 @@ globalThis.default = {
       });
     }
 
-    if (url.pathname === "/query") {
+    if (url.pathname === "/query" || url.pathname === "/write") {
       const resource = url.searchParams.get("resource");
+      const operation = url.pathname === "/write" ? "execute" : "query";
       let answer;
       try {
-        answer = await env.VM.invoke("query", { resource, sql: "select 1 as one" });
+        answer = await env.VM.invoke(operation, { resource, sql: "select 1 as one" });
       } catch (e) {
         answer = { threw: String((e && e.message) || e) };
       }

@@ -104,6 +104,13 @@ pub struct Person {
     /// The value of the Groups claim exactly as written into the ID token;
     /// `None` leaves the claim out.
     pub groups: Option<Value>,
+    /// `email_verified` as written into the ID token; `None` leaves the
+    /// claim out.
+    pub email_verified: Option<bool>,
+    /// More claims written into the ID token as they are, after every
+    /// other (so one of them may stand in place of a claim above):
+    /// `_claim_names`, `hasgroups`, say.
+    pub claims: Map<String, Value>,
     /// Refused at the token endpoint (`invalid_grant`) from now on.
     pub disabled: bool,
 }
@@ -117,6 +124,8 @@ impl Person {
             name: None,
             email: None,
             groups: Some(json!([])),
+            email_verified: None,
+            claims: Map::new(),
             disabled: false,
         }
     }
@@ -145,6 +154,21 @@ impl Person {
     #[must_use]
     pub fn groups_claim(mut self, value: Option<Value>) -> Self {
         self.groups = value;
+        self
+    }
+
+    /// `email_verified` written into the ID token with this value.
+    #[must_use]
+    pub fn email_verified(mut self, verified: bool) -> Self {
+        self.email_verified = Some(verified);
+        self
+    }
+
+    /// One more claim written into the ID token as it is (`_claim_names`,
+    /// `hasgroups`, ...).
+    #[must_use]
+    pub fn claim(mut self, name: &str, value: Value) -> Self {
+        self.claims.insert(name.to_owned(), value);
         self
     }
 }
@@ -360,6 +384,9 @@ struct State {
     other_clients: Vec<String>,
     own_secret_revoked: bool,
     parked: usize,
+    /// Each access token the token endpoint gave, and whose it is (its
+    /// `sub`): what [`AccessTokens`] answers the directories' stand-ins.
+    access_tokens: HashMap<String, String>,
 }
 
 struct Keys {
@@ -494,6 +521,7 @@ impl Provider {
             other_clients: Vec::new(),
             own_secret_revoked: false,
             parked: 0,
+            access_tokens: HashMap::new(),
         };
         let plain = format!("http://127.0.0.1:{}", address.port());
         let shared = Arc::new(Shared {
@@ -553,6 +581,31 @@ impl Provider {
     /// issued from now on.
     pub fn set_groups(&self, sub: &str, groups: &[&str]) {
         self.with_person(sub, |p| p.groups = Some(json!(groups)));
+    }
+
+    /// Changes a person's Groups claim to this value, whatever its shape
+    /// (`None` leaves it out), for the tokens issued from now on.
+    pub fn set_groups_claim(&self, sub: &str, value: Option<Value>) {
+        self.with_person(sub, |p| p.groups = value);
+    }
+
+    /// Changes a person's `email_verified` (`None` leaves it out) for the
+    /// tokens issued from now on.
+    pub fn set_email_verified(&self, sub: &str, verified: Option<bool>) {
+        self.with_person(sub, |p| p.email_verified = verified);
+    }
+
+    /// Sets one more claim of a person's (`None` takes it away) for the
+    /// tokens issued from now on.
+    pub fn set_claim(&self, sub: &str, name: &str, value: Option<Value>) {
+        self.with_person(sub, |p| match value {
+            Some(value) => {
+                p.claims.insert(name.to_owned(), value);
+            }
+            None => {
+                p.claims.remove(name);
+            }
+        });
     }
 
     /// Changes a person's name for the tokens issued from now on.
@@ -733,6 +786,15 @@ impl Provider {
         self.shared.lock().refresh_issued.clone()
     }
 
+    /// Whose each access token this provider gave is, for a stand-in of a
+    /// directory that is asked with the person's own access token
+    /// (`crate::directory::Graph`).
+    pub fn access_tokens(&self) -> AccessTokens {
+        AccessTokens {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     /// The people as they are now.
     pub fn person(&self, sub: &str) -> Person {
         self.shared
@@ -741,6 +803,45 @@ impl Provider {
             .get(sub)
             .cloned()
             .unwrap_or_else(|| panic!("the identity provider has no person {sub:?}"))
+    }
+}
+
+/// The access tokens a [`Provider`] gave, each mapped to the person (`sub`)
+/// it was given for. Cheap to clone; it keeps the provider's state alive,
+/// not its thread.
+#[derive(Clone)]
+pub struct AccessTokens {
+    shared: Arc<Shared>,
+}
+
+impl AccessTokens {
+    /// The `sub` of the person this access token was given for, if this
+    /// provider gave it.
+    pub fn owner(&self, token: &str) -> Option<String> {
+        self.shared.lock().access_tokens.get(token).cloned()
+    }
+
+    /// Makes an access token for `sub` as the token endpoint would, without
+    /// a sign-in: for the stand-ins' own tests, which ask a directory
+    /// directly.
+    /// Kept to [`MAX_ISSUED`] as the token endpoint keeps them: past it the
+    /// test fails, since a token the provider does not know would be no
+    /// token of this provider's.
+    pub fn give(&self, sub: &str) -> String {
+        let token = self.shared.random();
+        let mut state = self.shared.lock();
+        assert!(
+            state.access_tokens.len() < MAX_ISSUED,
+            "the identity provider keeps at most {MAX_ISSUED} access tokens"
+        );
+        state.access_tokens.insert(token.clone(), sub.to_owned());
+        token
+    }
+}
+
+impl fmt::Debug for AccessTokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AccessTokens(<hidden>)")
     }
 }
 
@@ -754,11 +855,17 @@ impl Drop for Provider {
 }
 
 fn rsa_key(file: &str) -> RsaKeyPair {
-    let path = crate::program::manifest_dir()
-        .join("fixtures")
-        .join("oidc")
-        .join(file);
-    let pem = std::fs::read_to_string(&path)
+    rsa_key_at(
+        &crate::program::manifest_dir()
+            .join("fixtures")
+            .join("oidc")
+            .join(file),
+    )
+}
+
+/// The RSA key (PKCS#8, PEM) in this file.
+pub(crate) fn rsa_key_at(path: &std::path::Path) -> RsaKeyPair {
+    let pem = std::fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("cannot read the provider's key {}: {e}", path.display()));
     let body: String = pem
         .lines()
@@ -829,30 +936,31 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
     }
 }
 
-/// A request as read off the wire.
-struct Incoming {
-    method: String,
-    target: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+/// A request as read off the wire (also by the directories' stand-ins,
+/// `crate::directory`).
+pub(crate) struct Incoming {
+    pub(crate) method: String,
+    pub(crate) target: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl Incoming {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         find(&self.headers, name)
     }
 }
 
 /// An answer to write.
-struct Answer {
-    status: u16,
-    content_type: &'static str,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+pub(crate) struct Answer {
+    pub(crate) status: u16,
+    pub(crate) content_type: &'static str,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl Answer {
-    fn json(status: u16, value: &Value) -> Self {
+    pub(crate) fn json(status: u16, value: &Value) -> Self {
         Self {
             status,
             content_type: "application/json",
@@ -913,7 +1021,7 @@ fn serve_connection(mut stream: TcpStream, shared: &Shared) {
     write_answer(&mut stream, &answer);
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<Incoming> {
+pub(crate) fn read_request(stream: &mut TcpStream) -> Option<Incoming> {
     let mut raw = Vec::new();
     let mut chunk = [0_u8; 16 * 1024];
     let head_end = loop {
@@ -979,7 +1087,7 @@ fn position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn write_answer(stream: &mut TcpStream, answer: &Answer) {
+pub(crate) fn write_answer(stream: &mut TcpStream, answer: &Answer) {
     let reason = match answer.status {
         200 => "OK",
         302 => "Found",
@@ -1118,7 +1226,7 @@ fn configuration(shared: &Shared) -> Answer {
     Answer::json(200, &body)
 }
 
-fn rsa_jwk(key: &RsaKeyPair, kid: &str) -> Value {
+pub(crate) fn rsa_jwk(key: &RsaKeyPair, kid: &str) -> Value {
     let components: ring::rsa::PublicKeyComponents<Vec<u8>> = key.public().into();
     json!({
         "kty": "RSA",
@@ -1452,6 +1560,9 @@ fn token(recorded: &mut Recorded, shared: &Shared) -> Answer {
     let access_token = shared.random();
     keep_issued(&mut state, &id_token);
     keep_issued(&mut state, &access_token);
+    if state.access_tokens.len() < MAX_ISSUED {
+        state.access_tokens.insert(access_token.clone(), person.sub);
+    }
     let mut body = json!({
         "access_token": access_token,
         "token_type": "Bearer",
@@ -1547,8 +1658,14 @@ fn id_token(
     if let Some(email) = &person.email {
         claims.insert("email".to_owned(), json!(email));
     }
+    if let Some(verified) = person.email_verified {
+        claims.insert("email_verified".to_owned(), json!(verified));
+    }
     if let Some(groups) = &person.groups {
         claims.insert(state.groups_claim.clone(), groups.clone());
+    }
+    for (name, value) in &person.claims {
+        claims.insert(name.clone(), value.clone());
     }
     let claims = Value::Object(claims);
     match fault {
@@ -1590,12 +1707,17 @@ fn signing_input(header: &Value, claims: &Value) -> String {
 }
 
 fn sign_rsa(shared: &Shared, key: &RsaKeyPair, kid: &str, claims: &Value) -> String {
+    rs256_jwt(key, &shared.rng, kid, claims)
+}
+
+/// A JWT of these claims signed RS256 with `key`, its header naming `kid`.
+pub(crate) fn rs256_jwt(key: &RsaKeyPair, rng: &SystemRandom, kid: &str, claims: &Value) -> String {
     let header = json!({ "alg": "RS256", "typ": "JWT", "kid": kid });
     let input = signing_input(&header, claims);
     let mut signature = vec![0_u8; key.public().modulus_len()];
     key.sign(
         &signature::RSA_PKCS1_SHA256,
-        &shared.rng,
+        rng,
         input.as_bytes(),
         &mut signature,
     )

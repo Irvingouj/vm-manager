@@ -56,6 +56,11 @@ words! {
         Location => "/v1/resources/{name}/location",
         OutboundHosts => "/v1/outbound-hosts",
         OutboundHost => "/v1/outbound-hosts/{entry}",
+        Administrators => "/v1/administrators",
+        Groups => "/v1/groups",
+        Group => "/v1/groups/{name}",
+        GroupMembers => "/v1/groups/{name}/members",
+        DirectoryGroups => "/v1/directory-groups",
     }
 }
 
@@ -98,6 +103,15 @@ pub(crate) enum ApiPath<'a> {
     Location(&'a str),
     OutboundHosts,
     OutboundHost(&'a str),
+    Administrators,
+    /// The Groups of the platform, listed or one made.
+    Groups,
+    /// A Group of the platform, by name.
+    Group(&'a str),
+    /// Its members, changed.
+    GroupMembers(&'a str),
+    /// The directory Groups the platform was told of.
+    DirectoryGroups,
 }
 
 impl ApiPath<'_> {
@@ -134,6 +148,11 @@ impl ApiPath<'_> {
             Self::Location(_) => ApiPattern::Location,
             Self::OutboundHosts => ApiPattern::OutboundHosts,
             Self::OutboundHost(_) => ApiPattern::OutboundHost,
+            Self::Administrators => ApiPattern::Administrators,
+            Self::Groups => ApiPattern::Groups,
+            Self::Group(_) => ApiPattern::Group,
+            Self::GroupMembers(_) => ApiPattern::GroupMembers,
+            Self::DirectoryGroups => ApiPattern::DirectoryGroups,
         }
     }
 
@@ -199,7 +218,9 @@ impl fmt::Display for ApiPath<'_> {
             | Self::Structure(a)
             | Self::Connection(a)
             | Self::Location(a)
-            | Self::OutboundHost(a) => (Some(a), None),
+            | Self::OutboundHost(a)
+            | Self::Group(a)
+            | Self::GroupMembers(a) => (Some(a), None),
             Self::Version(a, n) => {
                 number = n.to_string();
                 (Some(a), Some(number.as_str()))
@@ -217,7 +238,10 @@ impl fmt::Display for ApiPath<'_> {
             | Self::AdminGrants
             | Self::OperationLog
             | Self::Resources
-            | Self::OutboundHosts => (None, None),
+            | Self::OutboundHosts
+            | Self::Administrators
+            | Self::Groups
+            | Self::DirectoryGroups => (None, None),
         };
         let mut parts = [first, second].into_iter().flatten();
         let mut rest = self.pattern().word();
@@ -267,10 +291,31 @@ pub(crate) mod shape {
         pub(crate) after: Option<A>,
     }
 
-    /// `GET /v1/admin/grants`: `?group`.
+    /// Who holds a Grant, as a query names them: exactly one of `?group`
+    /// (with `?source=platform` for a Group of the platform), `?user`,
+    /// `?email` and `?everyone=true`. `GET /v1/admin/grants` and
+    /// `DELETE /v1/resources/<name>/grants`.
     #[derive(Debug, Deserialize, Serialize)]
-    pub(crate) struct GroupQuery<G> {
-        pub(crate) group: G,
+    pub(crate) struct HolderQuery<T> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) group: Option<T>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) user: Option<T>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) email: Option<T>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) everyone: Option<T>,
+        /// Beside `group`: `directory` (as when absent) or `platform`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) source: Option<T>,
+    }
+
+    /// `GET /v1/directory-groups`: `?q`, the text a Group's name, address or
+    /// id holds.
+    #[derive(Debug, Deserialize, Serialize)]
+    pub(crate) struct DirectoryGroupsQuery<Q> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) q: Option<Q>,
     }
 
     /// Two queries written as one, for what the server reads as two types
@@ -294,7 +339,7 @@ mod tests {
     use axum::routing::get;
     use tower::ServiceExt;
 
-    use super::shape::{GroupQuery, Joined, LimitQuery, LogsQuery, PageQuery};
+    use super::shape::{HolderQuery, Joined, LimitQuery, LogsQuery, PageQuery};
     use super::{ApiPath, ApiPattern, ApiTarget};
     use crate::route_table;
 
@@ -337,6 +382,11 @@ mod tests {
             ApiPath::Location(name),
             ApiPath::OutboundHosts,
             ApiPath::OutboundHost(name),
+            ApiPath::Administrators,
+            ApiPath::Groups,
+            ApiPath::Group(name),
+            ApiPath::GroupMembers(name),
+            ApiPath::DirectoryGroups,
         ]
     }
 
@@ -450,7 +500,10 @@ mod tests {
                     | ApiPath::AdminGrants
                     | ApiPath::OperationLog
                     | ApiPath::Resources
-                    | ApiPath::OutboundHosts => String::new(),
+                    | ApiPath::OutboundHosts
+                    | ApiPath::Administrators
+                    | ApiPath::Groups
+                    | ApiPath::DirectoryGroups => String::new(),
                     _ => format!("name={}", encoded(name)),
                 };
                 assert_eq!(captures, expected, "{sent}");
@@ -510,7 +563,13 @@ mod tests {
                 .map(ApiTarget::as_str),
             Some("/v1/applications/shop/versions?limit=3")
         );
-        let group = GroupQuery { group: "a b/c" };
+        let group = HolderQuery {
+            group: Some("a b/c"),
+            user: None,
+            email: None,
+            everyone: None,
+            source: None,
+        };
         assert_eq!(
             ApiPath::AdminGrants
                 .with_query(&group)
@@ -520,7 +579,13 @@ mod tests {
             Some("/v1/admin/grants?group=a+b%2Fc")
         );
         let joined = Joined {
-            first: GroupQuery { group: "g" },
+            first: HolderQuery {
+                group: Some("g"),
+                user: None,
+                email: None,
+                everyone: None,
+                source: None,
+            },
             second: LimitQuery { limit: Some(2u8) },
         };
         assert_eq!(

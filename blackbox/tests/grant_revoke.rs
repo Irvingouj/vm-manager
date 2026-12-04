@@ -66,11 +66,18 @@ fn a_revoke_answers_changed_and_what_the_group_held_and_touches_nothing_else() {
     answer.expect_status(200);
     assert_eq!(
         answer.json(),
-        json!({ "resource": RESOURCE, "group": "crew", "changed": true, "was": "write" })
+        json!({ "resource": RESOURCE, "group": "crew", "source": "directory", "display_name": null, "changed": true, "was": "write" })
     );
     assert_eq!(
         member_names(&answer.json()),
-        ["changed", "group", "resource", "was"]
+        [
+            "changed",
+            "display_name",
+            "group",
+            "resource",
+            "source",
+            "was"
+        ]
     );
     assert_eq!(
         held(&s, RESOURCE),
@@ -102,7 +109,7 @@ fn a_group_that_held_none_is_200_with_changed_false_and_was_null_and_so_is_askin
     let s = Scenario::start();
     s.register(RESOURCE);
     s.grant(RESOURCE, "ops", "read");
-    let none = json!({ "resource": RESOURCE, "group": "nobody", "changed": false, "was": null });
+    let none = json!({ "resource": RESOURCE, "group": "nobody", "source": "directory", "display_name": null, "changed": false, "was": null });
     let first = revoke(&s.admin(), RESOURCE, "nobody");
     first.expect_status(200);
     assert_eq!(first.json(), none);
@@ -113,7 +120,7 @@ fn a_group_that_held_none_is_200_with_changed_false_and_was_null_and_so_is_askin
     again.expect_status(200);
     assert_eq!(
         again.json(),
-        json!({ "resource": RESOURCE, "group": "ops", "changed": false, "was": null })
+        json!({ "resource": RESOURCE, "group": "ops", "source": "directory", "display_name": null, "changed": false, "was": null })
     );
     assert_eq!(held(&s, RESOURCE), []);
 }
@@ -227,7 +234,7 @@ fn a_group_with_slash_space_plus_percent_or_non_ascii_letters_is_revoked_by_its_
         answer.expect_status(200);
         assert_eq!(
             answer.json(),
-            json!({ "resource": RESOURCE, "group": group, "changed": true, "was": "read" }),
+            json!({ "resource": RESOURCE, "group": group, "source": "directory", "display_name": null, "changed": true, "was": "read" }),
             "revoking {group:?} by its percent-encoded name"
         );
         remaining.retain(|g| g != group);
@@ -266,7 +273,7 @@ fn a_grant_given_again_after_a_revoke_is_a_new_grant() {
     again.expect_status(200);
     assert_eq!(
         again.json(),
-        json!({ "resource": RESOURCE, "group": "ops", "access": "read", "changed": true, "was": null }),
+        json!({ "resource": RESOURCE, "group": "ops", "source": "directory", "display_name": null, "access": "read", "changed": true, "was": null }),
         "a Grant given again after a revoke has no earlier level"
     );
     let now = s.admin().list_grants(RESOURCE).json()["grants"][0].clone();
@@ -288,13 +295,13 @@ fn a_storage_resources_grant_is_revoked_the_same() {
     answer.expect_status(200);
     assert_eq!(
         answer.json(),
-        json!({ "resource": MARKETING, "group": FILE_READERS, "changed": true, "was": "read" })
+        json!({ "resource": MARKETING, "group": FILE_READERS, "source": "directory", "display_name": null, "changed": true, "was": "read" })
     );
     let (_, after) = s.one(&reader, VIEWER, &get(MARKETING, "none.txt"));
     assert_refusal(
         &after,
         "no-grant",
-        &json!({ "resource": MARKETING, "user": "rena", "needed": "read", "held": null, "contact": FILES_CONTACT }),
+        &json!({ "resource": MARKETING, "user": "rena", "needed": "read", "held": null, "through": null, "contact": FILES_CONTACT }),
         "a get after its Group's Grant was revoked",
     );
     let again = revoke(&s.admin(), MARKETING, FILE_READERS);
@@ -358,7 +365,7 @@ fn the_log_has_grant_revoked_when_something_changed_and_nothing_when_nothing_did
     assert_eq!(
         member_names(record),
         [
-            "by", "event", "group", "request", "resource", "time_ms", "was"
+            "by", "event", "group", "request", "resource", "source", "time_ms", "was"
         ],
         "{record}"
     );

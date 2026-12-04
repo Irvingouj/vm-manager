@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -15,6 +14,7 @@ use crate::storage::directory::HeldPath;
 
 use super::connection::Connection;
 use super::connection::sealed;
+use super::holders::Holders;
 use super::read_back::resource_unknown;
 use super::resource::{
     Database, Grants, NewReach, NewResource, PULLS_AT_ONCE, Reach, ReportedOnce, Resource, Texts,
@@ -203,7 +203,7 @@ impl Resources {
             }),
             created_by: by.to_owned(),
             grants: RwLock::new(Grants::Known {
-                grants: BTreeMap::new(),
+                grants: Holders::default(),
                 revision: 0,
             }),
             writes: tokio::sync::Mutex::new(()),

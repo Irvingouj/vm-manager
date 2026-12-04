@@ -74,13 +74,101 @@ pub struct Site {
     // The front first: it ends before the program it stands before.
     pub front: Option<Front>,
     pub at: Installation,
+    /// The directory's stand-in, when the site was connected with one
+    /// ([`Site::start_with_directory`]): after the program, which asks it.
+    pub directory: Option<SiteDirectory>,
     pub authority: Authority,
     // After the program: the files of its own TLS are here.
     pub files: Files,
     ca_file: PathBuf,
 }
 
+/// Which directory a site is connected with (CONTRACT.md, "Asking the
+/// directory for a person's Groups").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectoryKind {
+    /// Microsoft Entra ID, `ask` `when-elsewhere`.
+    Entra,
+    /// Google Workspace, with [`crate::directory::GoogleKey::main`].
+    Google,
+}
+
+/// The stand-in of a site's directory.
+pub enum SiteDirectory {
+    Entra(crate::directory::Graph),
+    /// The stand-in, the key, and the folder that holds the key's file for
+    /// the tool (a site is connected again when it is started again).
+    Google(
+        crate::directory::Google,
+        crate::directory::GoogleKey,
+        crate::tool::Machine,
+    ),
+}
+
+impl SiteDirectory {
+    /// The Graph stand-in; fails for another directory.
+    pub fn graph(&self) -> &crate::directory::Graph {
+        match self {
+            Self::Entra(graph) => graph,
+            Self::Google(..) => panic!("the site's directory is Google's"),
+        }
+    }
+
+    /// The Google stand-in and its key; fails for another directory.
+    pub fn google(&self) -> (&crate::directory::Google, &crate::directory::GoogleKey) {
+        match self {
+            Self::Google(google, key, _) => (google, key),
+            Self::Entra(_) => panic!("the site's directory is Entra's"),
+        }
+    }
+}
+
+/// The connection to `provider` (the walks' administrators' Group) with
+/// this directory, and its stand-in.
+fn connection_for(
+    provider: &Provider,
+    kind: Option<DirectoryKind>,
+) -> (crate::connection::Connection, Option<SiteDirectory>) {
+    use crate::connection::{Connection, Directory};
+    let connection = Connection::to(provider);
+    match kind {
+        None => (connection, None),
+        Some(DirectoryKind::Entra) => {
+            let graph = crate::directory::Graph::start(&provider.access_tokens());
+            (
+                connection.directory(Directory::entra(None, &graph.endpoint())),
+                Some(SiteDirectory::Entra(graph)),
+            )
+        }
+        Some(DirectoryKind::Google) => {
+            let key = crate::directory::GoogleKey::main();
+            let google = crate::directory::Google::start(&key);
+            let holder = crate::tool::Machine::new();
+            let directory = crate::directory::google_directory(&key, &google, &holder, None);
+            (
+                connection.directory(directory),
+                Some(SiteDirectory::Google(google, key, holder)),
+            )
+        }
+    }
+}
+
 impl Site {
+    /// As [`Site::start_with`], OIDC connected with this directory and its
+    /// stand-in ([`Site::directory`]).
+    pub fn start_with_directory(people: &[Person], more: &[&str], kind: DirectoryKind) -> Self {
+        Self::start_inner(people, more, false, Some(kind))
+    }
+
+    /// As [`Site::start_restartable`], connected with this directory.
+    pub fn start_restartable_with_directory(
+        people: &[Person],
+        more: &[&str],
+        kind: Option<DirectoryKind>,
+    ) -> Self {
+        Self::start_inner(people, more, true, kind)
+    }
+
     /// These people at the provider, the program started with
     /// `--public-scheme https --public-port <the front's port>` and an
     /// installation's key, OIDC connected, and the front serving.
@@ -91,7 +179,7 @@ impl Site {
     /// As [`Site::start`], with more arguments of `vibe serve`
     /// (`--session-renewal 3`, say).
     pub fn start_with(people: &[Person], more: &[&str]) -> Self {
-        Self::start_inner(people, more, false)
+        Self::start_inner(people, more, false, None)
     }
 
     /// As [`Site::start_with`], the program listening on an address the
@@ -100,10 +188,15 @@ impl Site {
     /// program holds in memory to be read again from the platform
     /// database, after the test changed it by hand).
     pub fn start_restartable(people: &[Person], more: &[&str]) -> Self {
-        Self::start_inner(people, more, true)
+        Self::start_inner(people, more, true, None)
     }
 
-    fn start_inner(people: &[Person], more: &[&str], fixed: bool) -> Self {
+    fn start_inner(
+        people: &[Person],
+        more: &[&str],
+        fixed: bool,
+        kind: Option<DirectoryKind>,
+    ) -> Self {
         let bound = Bound::new();
         let port = bound.port().to_string();
         let mut options = VmOptions::new()
@@ -115,7 +208,9 @@ impl Site {
                 .unwrap_or_else(|e| panic!("cannot find a free port: {e}"));
             options = options.listen(std::net::SocketAddr::from(([127, 0, 0, 1], chosen)));
         }
-        let at = Installation::from(Provider::start(people), &options);
+        let provider = Provider::start(people);
+        let (connection, directory) = connection_for(&provider, kind);
+        let at = Installation::connected(provider, &options, &connection);
         let authority = Authority::new("Harness authority of the walks");
         let identity = authority.issue(&[&api_name(), &format!("*.{DOMAIN}")]);
         let front = bound.tls(&identity, at.vm.address());
@@ -124,6 +219,7 @@ impl Site {
         Self {
             front: Some(front),
             at,
+            directory,
             authority,
             files,
             ca_file,
@@ -139,6 +235,7 @@ impl Site {
         let Self {
             front,
             at,
+            directory,
             authority,
             files,
             ca_file,
@@ -146,6 +243,7 @@ impl Site {
         Self {
             front,
             at: at.restarted(),
+            directory,
             authority,
             files,
             ca_file,
@@ -184,6 +282,7 @@ impl Site {
         Self {
             front: None,
             at,
+            directory: None,
             authority,
             files,
             ca_file,

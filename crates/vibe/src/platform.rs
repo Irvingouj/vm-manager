@@ -62,6 +62,11 @@ pub struct Platform {
     /// storage root. Its threads are ended by [`Files::stop`], which the
     /// caller calls as it stops.
     pub storage: Arc<Storage>,
+    /// Who is a Platform administrator, followed from the platform
+    /// database.
+    pub administrators: Arc<crate::administrators::Administrators>,
+    /// The task that follows the list: owned here; dropping it ends it.
+    pub administrators_follower: crate::administrators::Follower,
 }
 
 impl Platform {
@@ -142,14 +147,18 @@ impl Platform {
         if let Some(vault) = &vault {
             vault.seal_old(&database).await;
         }
-        let unreadable = |e: platform_db::DbError| {
-            OpenError::of(
-                &e,
-                format!(
-                    "cannot read the Applications and Resources from the platform database \"{}\": {e}",
-                    address.database()
-                ),
-            )
+        // Each part read names what it could not read: an operator whose
+        // start fails on the administrators' list is pointed at that list.
+        let unreadable = |what: &'static str| {
+            move |e: platform_db::DbError| {
+                OpenError::of(
+                    &e,
+                    format!(
+                        "cannot read {what} from the platform database \"{}\": {e}",
+                        address.database()
+                    ),
+                )
+            }
         };
         let started = tokio::time::timeout(start, async {
             let own = Arc::new(
@@ -159,17 +168,26 @@ impl Platform {
                     vault.as_ref().map(Arc::clone),
                 )
                 .await
-                .map_err(unreadable)?,
+                .map_err(unreadable("the Applications' own databases"))?,
             );
+            // The administrators' list and the Groups of the platform first:
+            // the Applications and the Resources decide with the Groups.
+            let administrators = crate::administrators::Administrators::load(Arc::clone(&database))
+                .await
+                .map_err(unreadable(
+                    "the administrators' list and the Groups of the platform",
+                ))?;
+            let groups = Arc::clone(administrators.administrators.groups());
             // One bound on readings of what memory does not know, for both.
             let read_backs = crate::resources::read_backs();
             let registry = Registry::load(
                 Arc::clone(&database),
                 Arc::clone(&own),
                 Arc::clone(&read_backs),
+                Arc::clone(&groups),
             )
             .await
-            .map_err(unreadable)?;
+            .map_err(unreadable("the Applications"))?;
             let resources = Resources::load(
                 Arc::clone(&database),
                 vault.as_ref().map(Arc::clone),
@@ -177,19 +195,30 @@ impl Platform {
                 read_backs,
                 Arc::clone(&files),
                 root.as_ref().map(Arc::clone),
+                groups,
             )
             .await
-            .map_err(unreadable)?;
+            .map_err(unreadable("the Resources and their Grants"))?;
             let outbound = Outbound::load(Arc::clone(&database))
                 .await
-                .map_err(unreadable)?;
+                .map_err(unreadable("the list of the hosts Applications may call"))?;
             let cursors = storage::cursor::Sealer::from_database(&database)
                 .await
-                .map_err(unreadable)?;
-            Ok::<_, OpenError>((own, registry, resources, outbound, cursors))
+                .map_err(unreadable("the key of the listing cursors"))?;
+            Ok::<_, OpenError>((own, registry, resources, outbound, cursors, administrators))
         })
         .await;
-        let (own, registry, resources, outbound, cursors) = match started {
+        let (
+            own,
+            registry,
+            resources,
+            outbound,
+            cursors,
+            crate::administrators::Loaded {
+                administrators,
+                follower: administrators_follower,
+            },
+        ) = match started {
             Ok(started) => started?,
             Err(_) => return Err(not_ready()),
         };
@@ -243,6 +272,8 @@ impl Platform {
             usage,
             usage_writer,
             storage,
+            administrators,
+            administrators_follower,
         })
     }
 }

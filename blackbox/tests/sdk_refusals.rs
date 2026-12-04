@@ -112,7 +112,7 @@ fn a_select_through_drizzle_by_a_user_without_a_grant_rejects_with_refused_no_gr
             "resource": RESOURCE,
             "user": "nobody",
             "needed": "read",
-            "held": null,
+            "held": null, "through": null,
             "contact": CONTACT,
         }),
         "no-grant",
@@ -123,6 +123,65 @@ fn a_select_through_drizzle_by_a_user_without_a_grant_rejects_with_refused_no_gr
     );
     assert_refused_entry(
         &sdk, &response, "nobody", RESOURCE, "user", "query", "no-grant",
+    );
+}
+
+/// CONTRACT.md, "A Grant is given to a person, a Group or everyone: Who
+/// is allowed": the refusal Application code catches names the Grant that
+/// decides in `through`, here the person's own `structure`.
+#[test]
+fn a_refusal_caught_by_application_code_names_the_grant_that_decides_in_through() {
+    let sdk = Sdk::board();
+    blackbox::holders::set_ok(
+        &sdk.scenario.admin(),
+        RESOURCE,
+        &blackbox::holders::Holder::user("nobody"),
+        "structure",
+    );
+    let (response, body) = sdk.get_ok(&nobody().in_groups(&["no-access"]), "/refuse/no-grant");
+    assert_refused(
+        &body["caught"],
+        &json!({
+            "reason": "no-grant",
+            "resource": RESOURCE,
+            "user": "nobody",
+            "needed": "read",
+            "held": "structure",
+            "through": { "user": "nobody" },
+            "contact": CONTACT,
+        }),
+        "no-grant through the person's own Grant",
+    );
+    assert_refused_entry(
+        &sdk, &response, "nobody", RESOURCE, "user", "query", "no-grant",
+    );
+}
+
+/// CONTRACT.md, "Groups of the platform: What changes in earlier
+/// sections": `through` naming a Group has its `source`, in the refusal
+/// Application code catches.
+#[test]
+fn a_refusal_caught_by_application_code_names_a_deciding_group_with_its_source() {
+    let sdk = Sdk::board();
+    blackbox::holders::set_ok(
+        &sdk.scenario.admin(),
+        RESOURCE,
+        &blackbox::holders::Holder::group("lookers"),
+        "structure",
+    );
+    let (_, body) = sdk.get_ok(&nobody().in_groups(&["lookers"]), "/refuse/no-grant");
+    assert_refused(
+        &body["caught"],
+        &json!({
+            "reason": "no-grant",
+            "resource": RESOURCE,
+            "user": "nobody",
+            "needed": "read",
+            "held": "structure",
+            "through": { "group": "lookers", "source": "directory" },
+            "contact": CONTACT,
+        }),
+        "no-grant through a Group from the directory",
     );
 }
 
@@ -232,7 +291,7 @@ fn a_refusal_that_escapes_fetch_is_a_403_with_the_refusal_and_the_fix() {
             "resource": RESOURCE,
             "user": "nobody",
             "needed": "read",
-            "held": null,
+            "held": null, "through": null,
             "contact": CONTACT,
         }),
         "expected the refusal as the host gave it, got {body}"

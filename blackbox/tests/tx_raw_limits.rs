@@ -17,6 +17,7 @@ use std::thread;
 use std::time::Duration;
 
 use blackbox::Response;
+use blackbox::holders::directory_group;
 use blackbox::people::{walt, wanda};
 use blackbox::scenario::{
     CONTACT, READERS, RESOURCE, WRITERS, assert_limit, assert_refusal, lines,
@@ -172,7 +173,7 @@ fn a_grant_lowered_between_two_statements_of_a_transaction_refuses_the_second() 
     assert_refusal(
         &answers[3],
         "no-grant",
-        &json!({ "resource": RESOURCE, "user": "walt", "needed": "write", "held": "read", "contact": CONTACT }),
+        &json!({ "resource": RESOURCE, "user": "walt", "needed": "write", "held": "read", "through": directory_group(WRITERS), "contact": CONTACT }),
         "a statement of the transaction after the Grant was lowered to read",
     );
     assert_eq!(
@@ -223,7 +224,7 @@ fn assert_query_refused_for_write(t: &Txs, response: &Response, answers: &[Value
     assert_refusal(
         &answers[3],
         "no-grant",
-        &json!({ "resource": RESOURCE, "user": "walt", "needed": "write", "held": "read", "contact": CONTACT }),
+        &json!({ "resource": RESOURCE, "user": "walt", "needed": "write", "held": "read", "through": directory_group(WRITERS), "contact": CONTACT }),
         context,
     );
     let entries = t.entries_of(response);

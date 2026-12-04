@@ -183,8 +183,8 @@ pub enum Unchecked {
     Refused,
 }
 
-/// A presented credential that is alive, by the columns `user_id`, `groups`
-/// and `due`.
+/// A presented credential that is alive, by the columns `user_id`, `groups`,
+/// `groups_read` and `due`.
 impl FromRow for Found {
     type Error = DbError;
 
@@ -194,7 +194,8 @@ impl FromRow for Found {
                 UserId::from_owned(column(row, "user_id")?)
                     .map_err(|_| DbError::unexpected("a stored user id"))?,
                 ProviderGroup::all(column(row, "groups")?),
-            ),
+            )
+            .read_as(column(row, "groups_read")?),
             due: column(row, "due")?,
         })
     }
@@ -316,8 +317,9 @@ impl ToolCredentials {
                 let row = transaction
                     .query_one(
                         "INSERT INTO tool_credentials
-                                 (digest, user_id, groups, expires_at, refresh_token, from_sign_in)
-                             VALUES ($1, $2, $3, now() + $4::interval, $5, $6)
+                                 (digest, user_id, groups, expires_at, refresh_token, from_sign_in,
+                                  groups_read)
+                             VALUES ($1, $2, $3, now() + $4::interval, $5, $6, $7)
                              RETURNING expires_at",
                         &[
                             &digest.0.as_slice(),
@@ -326,6 +328,7 @@ impl ToolCredentials {
                             &lifetime,
                             &sealed,
                             &sign_in.is_some(),
+                            &user.groups_read,
                         ],
                     )
                     .await?;
@@ -368,7 +371,7 @@ impl ToolCredentials {
             .run(async |client: &mut Client| {
                 client
                     .query_opt(
-                        "SELECT user_id, groups,
+                        "SELECT user_id, groups, groups_read,
                                 from_sign_in
                                 AND renewed_at + $2::interval <= now() AS due
                          FROM tool_credentials

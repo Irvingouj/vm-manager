@@ -132,6 +132,34 @@ pub fn store_any<T: Zeroize + Serialize, S: Serializer>(
     }
 }
 
+/// `serialize_with` for a member that holds a JSON text kept hidden (a
+/// service account's key file, sent once in the tool's request), written as
+/// that JSON and not as a string, beside `skip_serializing_if =
+/// "Option::is_none"`. The text is checked to be JSON first, on the text
+/// itself, so a copy is made only of a text that is; the copy `RawValue`
+/// needs is wiped once written.
+pub fn store_json<S: Serializer>(
+    secret: &Option<&HiddenText>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match secret {
+        Some(secret) => {
+            // No copy is made of a text that is not JSON: a copy given to
+            // `RawValue` and refused would be dropped unwiped.
+            if crate::open::read_str::<serde::de::IgnoredAny>(secret.0.as_str()).is_err() {
+                return Err(serde::ser::Error::custom("the hidden text is not JSON"));
+            }
+            let raw = serde_json::value::RawValue::from_string(String::clone(&secret.0))
+                .map_err(|_| serde::ser::Error::custom("the hidden text is not JSON"))?;
+            let written = raw.serialize(serializer);
+            let mut copy = String::from(Box::<str>::from(raw));
+            copy.zeroize();
+            written
+        }
+        None => serializer.serialize_none(),
+    }
+}
+
 /// Whether two byte strings are equal, in a time that does not depend on
 /// where they differ (their lengths are not secret). The one comparison of
 /// secrets in the program: `subtle`'s `ConstantTimeEq`, because

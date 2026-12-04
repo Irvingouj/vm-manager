@@ -52,13 +52,16 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use blackbox::admin_pages::{
-    APPLICATIONS as ADMIN_APPLICATIONS, Aged, INSTALLATION, OLD_GROUP, OLD_RESOURCE, OPERATION_LOG,
-    PreparedSite, RESOURCES, SITE_DISABLED, SITE_RESOURCE, changed_target, disable_target,
-    grant_form, prepare_site, resource_target, revoke_page_target, start_aged,
+    APPLICATIONS as ADMIN_APPLICATIONS, Aged, FOUR_KINDS_RESOURCE, GROUPS, INSTALLATION, OLD_GROUP,
+    OLD_RESOURCE, OPERATION_LOG, PLATFORM_GROUP, PreparedSite, RESOURCES, SITE_DISABLED,
+    SITE_RESOURCE, changed_target, disable_target, everyone_write_target, four_kinds_of_grant,
+    grant_form, group_target, platform_group_named, prepare_site, remove_group_target,
+    resource_target, revoke_page_target, start_aged_with,
 };
 use blackbox::browser::url;
 use blackbox::dashboard::{Page, oidc_post};
 use blackbox::dev::Dev;
+use blackbox::directory::{DirGroup, Reply, elsewhere};
 use blackbox::firefox::{self, Firefox, Options, Scheme};
 use blackbox::local::{Local, local_project};
 use blackbox::look::{
@@ -69,6 +72,7 @@ use blackbox::page::Document;
 use blackbox::sessions::{ADA, GRACE, ada_administrator, grace};
 use blackbox::tool::Machine;
 use blackbox::tool_sign_ins::{BrowserCommand, Challenge, Decision, OPEN_TIMEOUT};
+use blackbox::walks::DirectoryKind;
 use blackbox::walks::{
     Site, choose_at_provider, click_to_another_page, names_of, on_site, share_by_form,
     sign_in_to_dashboard, submit_button_of,
@@ -77,6 +81,12 @@ use serde_json::{Value, json};
 
 /// The width of a phone's window, in CSS pixels.
 const NARROW: u32 = 320;
+
+/// A person the directory refuses, one it answers, and the directory Group
+/// it answers with.
+const LOOK_REFUSED: &str = "look-refused";
+const LOOK_MEMBER: &str = "look-member";
+const LOOK_GROUP_ID: &str = "8f1e2d3c-0000-4000-8000-000000000001";
 
 /// The window every other measure is taken in.
 const WIDE: (u32, u32) = (1280, 900);
@@ -87,11 +97,19 @@ const APPLICATIONS: [&str; 2] = ["board", "notes"];
 /// The Application of the local run.
 const LOCAL_APPLICATION: &str = "lookboard";
 
-/// An address the platform does not know: sharing with it is refused.
+/// An address nobody signed in with: sharing with it keeps it pending
+/// (CONTRACT.md, "A Grant is given to a person, a Group or everyone:
+/// Naming a person by their address, in every list").
 const NOBODY: &str = "nobody-the-platform-knows@example.test";
+
+/// A value no address could be: sharing with it is refused `malformed`
+/// (CONTRACT.md, "Contributors and sharing: The Dashboard's forms": "a
+/// `value` the API would not take").
+const NOT_AN_ADDRESS: &str = "not-an-address";
 
 const LIST: &str = "the Dashboard's list with Applications in it";
 const DETAILS: &str = "one Application's page as a Contributor sees it";
+const PENDING: &str = "one Application's page with an address shared with pending";
 const REFUSAL: &str = "a page of refusal";
 const SIGN_OUT: &str = "the sign-out page";
 const TOOL_SIGN_IN: &str = "the tool's sign-in page";
@@ -102,18 +120,29 @@ const ADMIN_DETAILS: &str =
 const CONFIRM: &str = "the page that confirms a disable";
 const LOG: &str = "the Operation log with entries of each outcome, a <details> opened";
 const LOG_MALFORMED: &str = "the Operation log with a malformed filter";
-const INSTALLATION_PAGE: &str = "the installation with OIDC connected";
+const INSTALLATION_PAGE: &str =
+    "the installation with OIDC connected, Entra its directory and somebody refused by it";
 const RESOURCES_PAGE: &str = "the Resources with Grants, one of them not usable";
 const RESOURCE_PAGE: &str = "a Resource's page with Grants, one not recorded, and its form";
 const RESOURCE_ERROR: &str = "a Resource's page with a field error";
 const RESOURCE_NOTICE: &str = "a Resource's page with a notice";
 const REVOKE_CONFIRM: &str = "the page that confirms a revoke";
+const FOUR_KINDS: &str =
+    "a Resource's page with the four kinds of Grant, everyone's at write and a pending address";
+const ASK_NAME: &str = "the page that asks for the Resource's name before write to everyone";
+const ASK_NAME_ERROR: &str = "the page that asks for the Resource's name, with its field error";
+/// A wrong name typed on the page that asks for it.
+const WRONG_NAME: &str = "not-the-name";
 const NOT_ADMIN: &str = "the refusal page of someone who is not a Platform administrator";
+const GROUPS_PAGE: &str = "the Groups of the platform and the directory's Groups seen";
+const GROUP_PAGE: &str = "a Group of the platform's page with members and what names it";
+const REMOVE_GROUP: &str = "the page that asks before a Group of the platform is removed";
 
 /// The pages, in the order each browser visits them.
-const PAGES: [&str; 18] = [
+const PAGES: [&str; 25] = [
     LIST,
     DETAILS,
+    PENDING,
     REFUSAL,
     ADMIN_LIST,
     ADMIN_DETAILS,
@@ -126,6 +155,12 @@ const PAGES: [&str; 18] = [
     RESOURCE_ERROR,
     RESOURCE_NOTICE,
     REVOKE_CONFIRM,
+    FOUR_KINDS,
+    ASK_NAME,
+    ASK_NAME_ERROR,
+    GROUPS_PAGE,
+    GROUP_PAGE,
+    REMOVE_GROUP,
     SIGN_OUT,
     TOOL_SIGN_IN,
     TEST_USER,
@@ -209,7 +244,32 @@ fn run_walk() -> Walk {
         tool_page: Err("not read".to_owned()),
     };
     let (site, _prepared, _aged) = match caught(|| {
-        let (site, aged): (Site, Aged) = start_aged(&[ada_administrator(), grace()], ADA);
+        // CONTRACT.md, "Asking the directory for a person's Groups": the
+        // site asks Entra's stand-in; one person is refused by it and one
+        // is answered with a directory Group, so that the installation's
+        // page says the refusal and the Groups section lists that Group.
+        let (site, aged): (Site, Aged) = start_aged_with(
+            &[
+                ada_administrator(),
+                grace(),
+                elsewhere(LOOK_REFUSED),
+                elsewhere(LOOK_MEMBER),
+            ],
+            ADA,
+            Some(DirectoryKind::Entra),
+        );
+        let graph = site
+            .directory
+            .as_ref()
+            .map(|d| d.graph())
+            .expect("the site's directory");
+        graph.reply(LOOK_REFUSED, Reply::Status(403));
+        graph.reply(
+            LOOK_MEMBER,
+            Reply::objects(&[DirGroup::group(LOOK_GROUP_ID, "Incident responders")]),
+        );
+        site.credential_for(LOOK_REFUSED);
+        site.credential_for(LOOK_MEMBER);
         site.application_of(ADA, APPLICATIONS[0], Some("The incident board"));
         site.application_of(ADA, APPLICATIONS[1], None);
         // Grace signs in once, so that Ada can share with her by email.
@@ -221,6 +281,23 @@ fn run_walk() -> Walk {
             "expected Grace on the Dashboard"
         );
         let prepared: PreparedSite = prepare_site(&site, ADA, GRACE);
+        four_kinds_of_grant(
+            &site,
+            &prepared.credential,
+            &prepared.db,
+            "sre",
+            GRACE,
+            "pending-person@example.test",
+        );
+        // CONTRACT.md, "Groups of the platform: The Dashboard": a Group of
+        // the platform with members, named by a Grant.
+        platform_group_named(
+            &site,
+            &prepared.credential,
+            PLATFORM_GROUP,
+            &[GRACE],
+            FOUR_KINDS_RESOURCE,
+        );
         (site, prepared, aged)
     }) {
         Ok(site) => site,
@@ -295,6 +372,14 @@ fn walk_in(scheme: Scheme, site: &Site, dev: &Dev<'_>, looks: &mut Vec<Look>) {
     looks.push(look(&mut browser, scheme, DETAILS));
 
     share_by_form(&mut browser, "email", NOBODY);
+    expect_on_page(
+        &mut browser,
+        "[data-vm-shared=\"email\"][data-vm-pending]",
+        PENDING,
+    );
+    looks.push(look(&mut browser, scheme, PENDING));
+
+    share_by_form(&mut browser, "email", NOT_AN_ADDRESS);
     expect_on_page(&mut browser, "[data-vm-error]", REFUSAL);
     looks.push(look(&mut browser, scheme, REFUSAL));
 
@@ -376,6 +461,7 @@ fn walk_admin_pages(browser: &mut Firefox, scheme: Scheme, site: &Site, looks: &
 
     browser.navigate(&site.dashboard(INSTALLATION));
     expect_on_page(browser, "[data-vm-issuer]", INSTALLATION_PAGE);
+    expect_on_page(browser, "[data-vm-directory-refused]", INSTALLATION_PAGE);
     looks.push(look(browser, scheme, INSTALLATION_PAGE));
 
     browser.navigate(&site.dashboard(RESOURCES));
@@ -407,7 +493,7 @@ fn walk_admin_pages(browser: &mut Firefox, scheme: Scheme, site: &Site, looks: &
 
     // A field error: a Group of 257 bytes typed (the script sets the field's
     // value at once), the form sent by its button.
-    let group_field = "form[data-vm-form=\"grant\"] input[name=\"group\"]";
+    let group_field = "form[data-vm-form=\"grant\"] input[name=\"who\"]";
     let set = browser.script(
         "const f = document.querySelector(arguments[0]); f.value = arguments[1]; return f.value.length;",
         &[json!(group_field), json!("g".repeat(257))],
@@ -419,7 +505,7 @@ fn walk_admin_pages(browser: &mut Firefox, scheme: Scheme, site: &Site, looks: &
     );
     let button = submit_button_of(browser, "form[data-vm-form=\"grant\"]");
     click_to_another_page(browser, &button);
-    expect_on_page(browser, "[data-vm-field-error=\"group\"]", RESOURCE_ERROR);
+    expect_on_page(browser, "[data-vm-field-error=\"who\"]", RESOURCE_ERROR);
     looks.push(look(browser, scheme, RESOURCE_ERROR));
 
     browser.navigate(&site.dashboard(&changed_target(OLD_RESOURCE, "granted", OLD_GROUP)));
@@ -429,6 +515,65 @@ fn walk_admin_pages(browser: &mut Firefox, scheme: Scheme, site: &Site, looks: &
     browser.navigate(&site.dashboard(&revoke_page_target(OLD_RESOURCE, OLD_GROUP)));
     expect_on_page(browser, "form[data-vm-form=\"revoke\"]", REVOKE_CONFIRM);
     looks.push(look(browser, scheme, REVOKE_CONFIRM));
+
+    // CONTRACT.md, "A Grant is given to a person, a Group or everyone: The
+    // Dashboard": the Resource's page with the four kinds of Grant and the
+    // page that asks for the name, with and without its field error.
+    browser.navigate(&site.dashboard(&resource_target(FOUR_KINDS_RESOURCE)));
+    for css in [
+        "[data-vm-holder=\"everyone\"][data-vm-grant]",
+        "[data-vm-holder=\"group\"][data-vm-grant]",
+        "[data-vm-holder=\"user\"][data-vm-grant]",
+        "[data-vm-holder=\"email\"][data-vm-grant]",
+        "[data-vm-pending]",
+    ] {
+        expect_on_page(browser, css, FOUR_KINDS);
+    }
+    looks.push(look(browser, scheme, FOUR_KINDS));
+
+    browser.navigate(&site.dashboard(&everyone_write_target(FOUR_KINDS_RESOURCE)));
+    expect_on_page(browser, "form[data-vm-form=\"everyone-write\"]", ASK_NAME);
+    looks.push(look(browser, scheme, ASK_NAME));
+
+    let field = browser.the("form[data-vm-form=\"everyone-write\"] input[name=\"confirm\"]");
+    browser.type_into(&field, WRONG_NAME);
+    let button = submit_button_of(browser, "form[data-vm-form=\"everyone-write\"]");
+    click_to_another_page(browser, &button);
+    expect_on_page(browser, "[data-vm-field-error=\"confirm\"]", ASK_NAME_ERROR);
+    looks.push(look(browser, scheme, ASK_NAME_ERROR));
+
+    // CONTRACT.md, "Groups of the platform: The Dashboard": the list, a
+    // Group's page with members and what names it, and the page that asks
+    // before a Group is removed.
+    browser.navigate(&site.dashboard(GROUPS));
+    expect_on_page(
+        browser,
+        &format!("[data-vm-group=\"{PLATFORM_GROUP}\"] a[data-vm-details]"),
+        GROUPS_PAGE,
+    );
+    expect_on_page(browser, "form[data-vm-form=\"group\"]", GROUPS_PAGE);
+    expect_on_page(
+        browser,
+        &format!("[data-vm-group-id=\"{LOOK_GROUP_ID}\"]"),
+        GROUPS_PAGE,
+    );
+    looks.push(look(browser, scheme, GROUPS_PAGE));
+
+    browser.navigate(&site.dashboard(&group_target(PLATFORM_GROUP)));
+    for css in [
+        "[data-vm-member=\"user\"]",
+        "[data-vm-member=\"email\"]",
+        "[data-vm-named-by]",
+        "form[data-vm-form=\"member\"]",
+        "a[data-vm-remove-group]",
+    ] {
+        expect_on_page(browser, css, GROUP_PAGE);
+    }
+    looks.push(look(browser, scheme, GROUP_PAGE));
+
+    browser.navigate(&site.dashboard(&remove_group_target(PLATFORM_GROUP)));
+    expect_on_page(browser, "form[data-vm-form=\"remove-group\"]", REMOVE_GROUP);
+    looks.push(look(browser, scheme, REMOVE_GROUP));
 }
 
 /// The tool's sign-in page without a port (it asks for the check code), as
@@ -525,10 +670,24 @@ fn policies(site: &Site, dev: &Dev<'_>) -> Vec<(&'static str, Option<String>)> {
         "expected the Application shared with Grace\n{}",
         shared.describe()
     );
-    let details = Page::read(browser.open(&details_url).response, details_url, DETAILS);
+    let details = Page::read(
+        browser.open(&details_url).response,
+        details_url.clone(),
+        DETAILS,
+    );
     found.push((DETAILS, policy_of(&details.response)));
 
     let (action, body) = details.share_submission("email", NOBODY);
+    let pending = oidc_post(&mut browser, &details, &action, &body);
+    assert!(
+        pending.status == 303,
+        "expected the address kept pending\n{}",
+        pending.describe()
+    );
+    let details = Page::read(browser.open(&details_url).response, details_url, PENDING);
+    found.push((PENDING, policy_of(&details.response)));
+
+    let (action, body) = details.share_submission("email", NOT_AN_ADDRESS);
     let refused = oidc_post(&mut browser, &details, &action, &body);
     assert!(
         refused.text().contains("data-vm-error"),
@@ -551,6 +710,11 @@ fn policies(site: &Site, dev: &Dev<'_>) -> Vec<(&'static str, Option<String>)> {
             changed_target(OLD_RESOURCE, "granted", OLD_GROUP),
         ),
         (REVOKE_CONFIRM, revoke_page_target(OLD_RESOURCE, OLD_GROUP)),
+        (FOUR_KINDS, resource_target(FOUR_KINDS_RESOURCE)),
+        (ASK_NAME, everyone_write_target(FOUR_KINDS_RESOURCE)),
+        (GROUPS_PAGE, GROUPS.to_owned()),
+        (GROUP_PAGE, group_target(PLATFORM_GROUP)),
+        (REMOVE_GROUP, remove_group_target(PLATFORM_GROUP)),
     ] {
         let answer = browser.open(&url(&site.dashboard(&target))).response;
         found.push((page, policy_of(&answer)));
@@ -567,7 +731,11 @@ fn policies(site: &Site, dev: &Dev<'_>) -> Vec<(&'static str, Option<String>)> {
         &mut browser,
         &resource,
         &action,
-        &form.body(&[("group", &"g".repeat(257)), ("access", "read")]),
+        &form.body(&[
+            ("kind", "group"),
+            ("who", &"g".repeat(257)),
+            ("access", "read"),
+        ]),
     );
     assert_eq!(
         not_taken.status,
@@ -576,6 +744,26 @@ fn policies(site: &Site, dev: &Dev<'_>) -> Vec<(&'static str, Option<String>)> {
         not_taken.describe()
     );
     found.push((RESOURCE_ERROR, policy_of(&not_taken)));
+    let ask_url = url(&site.dashboard(&everyone_write_target(FOUR_KINDS_RESOURCE)));
+    let ask = Page::read(browser.open(&ask_url).response, ask_url, ASK_NAME);
+    let forms = ask.forms_of("everyone-write");
+    let form = forms
+        .first()
+        .unwrap_or_else(|| panic!("expected {ASK_NAME}\n{}", ask.describe()));
+    let action = ask.action_of(form);
+    let wrong = oidc_post(
+        &mut browser,
+        &ask,
+        &action,
+        &form.body(&[("confirm", WRONG_NAME)]),
+    );
+    assert_eq!(
+        wrong.status,
+        400,
+        "expected a field error\n{}",
+        wrong.describe()
+    );
+    found.push((ASK_NAME_ERROR, policy_of(&wrong)));
     let mut grace_browser = site.at.browser_as(GRACE);
     let steps = grace_browser.navigate(&url(&site.dashboard(ADMIN_APPLICATIONS)));
     found.push((NOT_ADMIN, policy_of(&steps.last().unwrap().response)));

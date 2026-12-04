@@ -439,7 +439,7 @@ fn another_method_on_the_resources_paths_is_405_with_allow() {
     }
     for (method, target, wanted) in cases {
         let response = if method == "POST" {
-            dashboard.post_form(&target, "group=sre&access=read")
+            dashboard.post_form(&target, "kind=group&who=sre&access=read")
         } else {
             dashboard.navigation(method, &target).send()
         };
@@ -521,7 +521,7 @@ fn with_the_platform_database_stopped_the_resources_paths_are_503_with_retry_aft
     let dashboard = Dashboard::new(&s.vm, &administrator());
     dashboard.page(&resource_target("devops"), 200, "before the stop");
     let grant = dashboard
-        .form_request(&grants_target("devops"), "group=crew&access=read")
+        .form_request(&grants_target("devops"), "kind=group&who=crew&access=read")
         .timeout(Duration::from_secs(40));
     let revoke = dashboard
         .form_request(&revoke_target("devops"), "group=sre")

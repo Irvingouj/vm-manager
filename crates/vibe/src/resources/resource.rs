@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -16,9 +15,11 @@ use crate::storage::{Directory, Location};
 use crate::throttle::Throttle;
 
 use super::connection::{Connection, HeldPools, Pools};
+use super::holders::{HeldBy, Holders};
 use super::read_back::ReachRead;
 use super::register::StoredTexts;
-use super::{Group, PendingLocation, ResourceKind, ResourceName, Resources};
+use super::{PendingLocation, ResourceKind, ResourceName, Resources};
+use crate::who::{HolderView, Named};
 
 /// A Resource being registered.
 #[derive(Debug)]
@@ -93,7 +94,7 @@ pub(super) struct Unserved {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Granted {
+pub(crate) struct Granted {
     pub(super) level: AccessLevel,
     pub(super) revision: i64,
     /// The Platform administrator whose write last changed it, and when
@@ -109,23 +110,23 @@ pub struct GrantsPage {
     pub more: usize,
 }
 
-/// One Grant as the API shows it: its Group, level, who set it last and
+/// One Grant as the API shows it: its holder, level, who set it last and
 /// when.
 #[derive(Clone, Debug)]
 pub struct GrantEntry {
-    pub group: Group,
+    pub holder: Named,
     pub level: AccessLevel,
     pub granted_by: Option<Arc<str>>,
     pub granted_at: Option<Timestamp>,
 }
 
 impl GrantEntry {
-    fn of(group: &Group, granted: &Granted) -> Self {
+    fn of(held: &HeldBy<'_>) -> Self {
         Self {
-            group: group.to_owned(),
-            level: granted.level,
-            granted_by: granted.granted_by.as_ref().map(Arc::clone),
-            granted_at: granted.granted_at,
+            holder: held.named(),
+            level: held.granted.level,
+            granted_by: held.granted.granted_by.as_ref().map(Arc::clone),
+            granted_at: held.granted.granted_at,
         }
     }
 }
@@ -133,13 +134,10 @@ impl GrantEntry {
 /// What memory holds of a Resource's Grants.
 #[derive(Debug)]
 pub(super) enum Grants {
-    /// By Group, and the Resource's counter after the last write of them
+    /// By holder, and the Resource's counter after the last write of them
     /// memory saw: the row's `grants_revision`, raised by every write of
     /// its Grants, a revoke included.
-    Known {
-        grants: BTreeMap<Group, Granted>,
-        revision: i64,
-    },
+    Known { grants: Holders, revision: i64 },
     /// Forgotten: a write of a Grant whose answer was lost may still land.
     /// `seen` is the highest revision of the Resource's counter memory
     /// held or a write reported since; `epoch` tells a read-back begun
@@ -150,6 +148,72 @@ pub(super) enum Grants {
     /// write or a read-back that still holds it cannot bring it back into
     /// [`Resources::unknown`].
     LetGo,
+}
+
+/// What [`Grants::install`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub(super) enum Install {
+    /// Taken, or memory already had it or a later Grant of the holder, or
+    /// memory does not know the Grants.
+    Taken,
+    /// A write of the Resource at a later revision was put in memory
+    /// first, and memory has no Grant of the holder at this revision or
+    /// later: that write may have removed what this one granted (a removal
+    /// of the Group, a binding, which take no write turn), so nothing is
+    /// put in, and the Resource must be forgotten and read back.
+    Overtaken,
+}
+
+impl Grants {
+    /// Takes what a write committed: `granted` for `holder` unless memory
+    /// already has a later revision for it, and the Resource's counter
+    /// `revision`; over forgotten Grants it only raises `seen`, since a
+    /// lost write may have gone further. Every write of a Resource's Grants
+    /// takes its revision under the Resource's row lock, so a revision
+    /// below the counter memory holds, for a holder memory has no Grant of,
+    /// is a write that a later one overtook on its way to memory.
+    pub(super) fn install(&mut self, holder: &Named, granted: Granted, revision: i64) -> Install {
+        match self {
+            Self::Known {
+                grants,
+                revision: known,
+            } => {
+                match grants.get_mut(holder) {
+                    Some(current) if current.revision >= granted.revision => {}
+                    Some(current) => *current = granted,
+                    None if granted.revision < *known => return Install::Overtaken,
+                    None => grants.insert(holder.clone(), granted),
+                }
+                *known = (*known).max(revision);
+            }
+            Self::Unknown { seen, .. } => *seen = (*seen).max(revision),
+            Self::LetGo => {}
+        }
+        Install::Taken
+    }
+
+    /// Takes what a revoke (or a binding) committed: `holder`'s Grant is
+    /// gone unless memory holds a later one for it, and the Resource's
+    /// counter is `revision`; over forgotten Grants it only raises `seen`.
+    pub(super) fn uninstall(&mut self, holder: &Named, revision: i64) {
+        match self {
+            Self::Known {
+                grants,
+                revision: known,
+            } => {
+                if grants
+                    .get(holder)
+                    .is_some_and(|current| current.revision < revision)
+                {
+                    grants.remove(holder);
+                }
+                *known = (*known).max(revision);
+            }
+            Self::Unknown { seen, .. } => *seen = (*seen).max(revision),
+            Self::LetGo => {}
+        }
+    }
 }
 
 /// A registered Resource. Its public face is what every signed-in User may
@@ -487,24 +551,39 @@ impl Resource {
         self.pulls.try_acquire().ok()
     }
 
-    /// Runs `decide` with the Grants on this Resource, as the Authorization
-    /// decision takes them; `None`, without running it, while memory does
-    /// not know them.
-    pub fn with_grants<T>(&self, decide: impl FnOnce(&[authz::Grant<'_>]) -> T) -> Option<T> {
+    /// Runs `decide` with the Grants on this Resource that reach the User
+    /// `user` in `groups` and, by `membership`, in the Groups of the
+    /// platform (their own, their Groups' of both kinds, everyone's: one
+    /// look-up each, [`Holders::reaching`]), as the Authorization decision
+    /// takes them, and the names of the Groups of the platform among them
+    /// (the decision's `platform_groups`); `None`, without running it,
+    /// while memory does not know them, or does not know the members of a
+    /// Group of the platform that holds one. Two allocations, of at most
+    /// two more than their Groups and the Groups of the platform holding a
+    /// Grant here.
+    pub fn with_grants<T>(
+        &self,
+        user: &str,
+        groups: &[&str],
+        membership: &crate::platform_groups::Membership,
+        decide: impl FnOnce(&[authz::Grant<'_>], &[&str]) -> T,
+    ) -> Option<T> {
         let grants = self.grants.read();
         let grants = match &*grants {
             Grants::Known { grants, .. } => grants,
-            Grants::LetGo => return Some(decide(&[])),
+            Grants::LetGo => return Some(decide(&[], &[])),
             Grants::Unknown { .. } => return None,
         };
-        let list: Vec<authz::Grant<'_>> = grants
-            .iter()
-            .map(|(group, granted)| authz::Grant {
-                group: group.as_str(),
-                level: granted.level,
-            })
-            .collect();
-        Some(decide(&list))
+        let platform_count = grants.platform_group_count();
+        let mut reaching = Vec::with_capacity(
+            groups
+                .len()
+                .saturating_add(2)
+                .saturating_add(platform_count),
+        );
+        let mut platform = Vec::with_capacity(platform_count);
+        grants.reaching(user, groups, membership, &mut reaching, &mut platform)?;
+        Some(decide(&reaching, &platform))
     }
 
     /// Whether memory knows the Grants on this Resource now.
@@ -512,15 +591,15 @@ impl Resource {
         matches!(*self.grants.read(), Grants::Known { .. } | Grants::LetGo)
     }
 
-    /// At most `limit` Grants, by Group in byte order, and how many more;
-    /// only that many are copied. `None` while memory does not know them.
+    /// At most `limit` Grants, in the API's order, and how many more; only
+    /// that many are copied. `None` while memory does not know them.
     pub fn grants_page(&self, limit: usize) -> Option<GrantsPage> {
         let grants = self.grants.read();
         match &*grants {
             Grants::Known { grants, .. } => {
                 let mut page: Vec<GrantEntry> = Vec::with_capacity(limit.min(grants.len()));
-                for (group, granted) in grants.iter().take(limit) {
-                    page.push(GrantEntry::of(group, granted));
+                for held in grants.each().take(limit) {
+                    page.push(GrantEntry::of(&held));
                 }
                 let more = grants.len().saturating_sub(page.len());
                 Some(GrantsPage {
@@ -536,76 +615,37 @@ impl Resource {
         }
     }
 
-    /// Each Grant, by Group; `None` while memory does not know them.
+    /// Each Grant, in the API's order; `None` while memory does not know
+    /// them.
     pub fn grants(&self) -> Option<Vec<GrantEntry>> {
-        // Copied out so that the lock is not held while the answer is
-        // written.
-        match &*self.grants.read() {
-            Grants::Known { grants, .. } => Some(
-                grants
-                    .iter()
-                    .map(|(g, granted)| GrantEntry::of(g, granted))
-                    .collect(),
-            ),
-            Grants::LetGo => Some(Vec::new()),
-            Grants::Unknown { .. } => None,
-        }
+        self.grants_page(usize::MAX).map(|page| page.entries)
     }
 
-    /// The Grant `group` holds, if any; `None` while memory does not know
+    /// The Grant `holder` holds, if any; `None` while memory does not know
     /// them.
-    pub fn grant_named(&self, group: &Group) -> Option<Option<GrantEntry>> {
+    pub fn grant_named(&self, holder: &Named) -> Option<Option<GrantEntry>> {
         match &*self.grants.read() {
-            Grants::Known { grants, .. } => Some(
-                grants
-                    .get(group.as_str())
-                    .map(|granted| GrantEntry::of(group, granted)),
-            ),
+            Grants::Known { grants, .. } => Some(grants.get(holder).map(|granted| GrantEntry {
+                holder: holder.clone(),
+                level: granted.level,
+                granted_by: granted.granted_by.as_ref().map(Arc::clone),
+                granted_at: granted.granted_at,
+            })),
             Grants::LetGo => Some(None),
             Grants::Unknown { .. } => None,
         }
     }
 
-    /// Takes what a write committed: `level` for `group` unless memory
-    /// already has a later revision for it, and the Resource's counter
-    /// `revision`; over forgotten Grants it only raises `seen`, since a
-    /// lost write may have gone further.
-    pub(super) fn install(&self, group: &Group, granted: Granted, revision: i64) {
-        let mut grants = self.grants.write();
-        match &mut *grants {
-            Grants::Known {
-                grants,
-                revision: known,
-            } => {
-                match grants.get_mut(group.as_str()) {
-                    Some(current) if current.revision >= granted.revision => {}
-                    Some(current) => *current = granted,
-                    None => {
-                        grants.insert(group.clone(), granted);
-                    }
-                }
-                *known = (*known).max(revision);
-            }
-            Grants::Unknown { seen, .. } => *seen = (*seen).max(revision),
-            Grants::LetGo => {}
-        }
+    /// Takes what a write committed ([`Grants::install`]). An install that
+    /// a later write of the Resource overtook is [`Install::Overtaken`]:
+    /// the caller forgets the Resource, to be read back.
+    pub(super) fn install(&self, holder: &Named, granted: Granted, revision: i64) -> Install {
+        self.grants.write().install(holder, granted, revision)
     }
 
-    /// Takes what a revoke committed: `group` is gone, and the Resource's
-    /// counter is `revision`; over forgotten Grants it only raises `seen`.
-    pub(super) fn uninstall(&self, group: &Group, revision: i64) {
-        let mut grants = self.grants.write();
-        match &mut *grants {
-            Grants::Known {
-                grants,
-                revision: known,
-            } => {
-                grants.remove(group.as_str());
-                *known = (*known).max(revision);
-            }
-            Grants::Unknown { seen, .. } => *seen = (*seen).max(revision),
-            Grants::LetGo => {}
-        }
+    /// Takes what a revoke (or a binding) committed ([`Grants::uninstall`]).
+    pub(super) fn uninstall(&self, holder: &Named, revision: i64) {
+        self.grants.write().uninstall(holder, revision);
     }
 
     /// The Resource's counter as memory last saw it, 0 when it knows none.
@@ -662,7 +702,7 @@ impl Resource {
     /// `unknown` is one less when they become known, under the same lock.
     pub(super) fn install_read(
         &self,
-        read: BTreeMap<Group, Granted>,
+        read: Holders,
         texts: StoredTexts,
         reach: Option<ReachRead>,
         revision: i64,
@@ -758,7 +798,7 @@ impl Drop for Unsettled<'_> {
 pub(super) struct GrantUnsettled<'a> {
     resources: &'a Resources,
     resource: &'a Resource,
-    group: &'a Group,
+    holder: &'a Named,
     /// `set` or `revoke`.
     asked: &'static str,
     access: Option<AccessLevel>,
@@ -770,7 +810,7 @@ impl<'a> GrantUnsettled<'a> {
     pub(super) fn new(
         resources: &'a Resources,
         resource: &'a Resource,
-        group: &'a Group,
+        holder: &'a Named,
         asked: &'static str,
         access: Option<AccessLevel>,
         by: Option<&'a str>,
@@ -778,7 +818,7 @@ impl<'a> GrantUnsettled<'a> {
         Self {
             resources,
             resource,
-            group,
+            holder,
             asked,
             access,
             by,
@@ -806,7 +846,7 @@ impl Drop for GrantUnsettled<'_> {
             self.resources.write_failed(self.resource);
             log::report(&GrantUnsettledRecord {
                 resource: &self.resource.name,
-                group: self.group,
+                holder: HolderView::bare(self.holder),
                 asked: self.asked,
                 access: self.access,
                 by: self.by,
@@ -844,10 +884,79 @@ log::record_type! {
     /// A Grant's write ended without an answer: what it came to is not known.
     GrantUnsettledRecord<'a> = "grant-unsettled", Warn {
         resource: &'a ResourceName,
-        group: &'a Group,
+        #[serde(flatten)]
+        holder: HolderView<'a>,
         asked: &'static str,
         access: Option<AccessLevel>,
         by: Option<&'a str>,
+    }
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::{Granted, Grants, Install};
+    use crate::resource_name::Group;
+    use crate::resources::holders::Holders;
+    use crate::who::Named;
+    use authz::AccessLevel;
+
+    fn granted(revision: i64) -> Granted {
+        Granted {
+            level: AccessLevel::Read,
+            revision,
+            granted_by: None,
+            granted_at: None,
+        }
+    }
+
+    #[test]
+    fn an_install_that_a_later_removal_overtook_puts_nothing_back() {
+        let group = Named::PlatformGroup(Group::new("crew").unwrap());
+        let mut grants = Grants::Known {
+            grants: Holders::default(),
+            revision: 0,
+        };
+        // The removal of the Group commits r2 and reaches memory first: it
+        // finds no Grant of the Group, and raises the counter.
+        grants.uninstall(&group, 2);
+        // The Grant set at r1, before the removal, reaches memory after.
+        assert_eq!(grants.install(&group, granted(1), 1), Install::Overtaken);
+        let Grants::Known {
+            grants: held,
+            revision,
+        } = &grants
+        else {
+            panic!("known");
+        };
+        assert!(held.get(&group).is_none(), "nothing put back");
+        assert_eq!(*revision, 2);
+    }
+
+    #[test]
+    fn an_install_that_a_later_binding_overtook_puts_nothing_back() {
+        let pending = Named::of_stored(crate::who::EntryKind::Email, "p@x.test".to_owned());
+        let mut grants = Grants::Known {
+            grants: Holders::default(),
+            revision: 0,
+        };
+        // A binding of the address commits r2 (it takes the pending Grant
+        // away) and reaches memory before the set of that pending Grant, r1.
+        grants.uninstall(&pending, 2);
+        assert_eq!(grants.install(&pending, granted(1), 1), Install::Overtaken);
+        // In order, the set is taken and the binding takes it away.
+        let mut grants = Grants::Known {
+            grants: Holders::default(),
+            revision: 0,
+        };
+        assert_eq!(grants.install(&pending, granted(1), 1), Install::Taken);
+        grants.uninstall(&pending, 2);
+        let Grants::Known { grants: held, .. } = &grants else {
+            panic!("known");
+        };
+        assert!(held.get(&pending).is_none());
+        // A later Grant of a holder memory has is taken over an earlier one.
+        assert_eq!(grants.install(&pending, granted(3), 3), Install::Taken);
+        assert_eq!(grants.install(&pending, granted(2), 2), Install::Taken);
     }
 }
 

@@ -529,11 +529,15 @@ pub fn not_served(problem: &str) -> crate::sealed::Sealed {
 /// fails. With `expected` 0 it waits half a second and then reads, so that
 /// a record that is late is still seen.
 pub fn records_waited(vm: &crate::vm::Vm, event: &str, expected: usize) -> Vec<Value> {
-    if expected == 0 {
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    // With 0 expected, half a second of looks, ended early by a record that
+    // should not be there (the caller then fails on it).
+    let within = if expected == 0 {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(5)
+    };
     poll_until(
-        Duration::from_secs(5),
+        within,
         Duration::from_millis(50),
         || {
             vm.records()
@@ -541,7 +545,7 @@ pub fn records_waited(vm: &crate::vm::Vm, event: &str, expected: usize) -> Vec<V
                 .filter(|r| r["event"] == event)
                 .collect::<Vec<Value>>()
         },
-        |found| found.len() >= expected,
+        |found| found.len() >= expected.max(1),
     )
 }
 
@@ -657,9 +661,12 @@ pub fn member_names(value: &Value) -> Vec<String> {
 }
 
 /// A list of Grants as `GET /v1/resources/<name>/grants` answers them
-/// (`{ group, access, granted_by, granted_at }`), as the earlier stage's
-/// `{ group, access }`: fails unless each entry has exactly those four
-/// members.
+/// (`{ group, display_name, source, access, granted_by, granted_at }`), as the earlier
+/// stage's `{ group, access }`: fails unless each entry has exactly those
+/// six members and its Group is one from the directory (CONTRACT.md,
+/// "Groups of the platform: A Group has a source": every answered entry
+/// that names a Group has `source`; every Group of the earlier stages is
+/// the directory's).
 pub fn without_who_and_when(grants: &Value) -> Value {
     let entries = grants
         .as_array()
@@ -670,9 +677,14 @@ pub fn without_who_and_when(grants: &Value) -> Value {
             .map(|entry| {
                 assert_eq!(
                     member_names(entry),
-                    ["access", "granted_at", "granted_by", "group"],
-                    "expected each Grant to say who set it and when, beside its Group and level, got {entry}"
+                    ["access", "display_name", "granted_at", "granted_by", "group", "source"],
+                    "expected each Grant to say who set it and when, beside its Group, the Group's name, source and level, got {entry}"
                 );
+                assert!(
+                    entry["display_name"].is_null() || entry["display_name"].is_string(),
+                    "a directory Group's `display_name` is text or null: {entry}"
+                );
+                assert_eq!(entry["source"], "directory", "a Group from the directory: {entry}");
                 json!({ "group": entry["group"], "access": entry["access"] })
             })
             .collect(),
@@ -680,12 +692,17 @@ pub fn without_who_and_when(grants: &Value) -> Value {
 }
 
 /// The answer of `POST .../grants` as the earlier stage gave it
-/// (`{ resource, group, access }`): fails unless it also has `changed` and
-/// `was`, and takes them away.
+/// (`{ resource, group, access }`): fails unless it also has `changed`,
+/// `was` and `"source": "directory"` (CONTRACT.md, "Groups of the
+/// platform"), and takes them away.
 pub fn without_changed_and_was(answer: &Value) -> Value {
     assert!(
         answer.get("changed").is_some() && answer.get("was").is_some(),
         "expected the answer of a Grant set to say `changed` and `was`, got {answer}"
+    );
+    assert_eq!(
+        answer["source"], "directory",
+        "expected the Group's source beside it, got {answer}"
     );
     json!({
         "resource": answer["resource"],

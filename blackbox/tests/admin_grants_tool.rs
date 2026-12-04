@@ -17,16 +17,13 @@ use blackbox::resources::{fill_grants, forget_who_and_when, grants_of_group, rev
 use blackbox::scenario::{RESOURCE, Scenario};
 use blackbox::sql::Sql;
 use blackbox::storage::{MARKETING, Storage};
-use blackbox::tool::{Machine, Run, signed_in_as};
+use blackbox::tool::{Machine, Run, administrator_beside_resource, signed_in_as};
 use blackbox::wait;
 use blackbox::{Vm, VmOptions};
 use serde_json::{Value, json};
 
 fn world() -> (Scenario, Machine) {
-    let s = Scenario::start();
-    s.register(RESOURCE);
-    let machine = signed_in_as(&s.vm, &administrator());
-    (s, machine)
+    administrator_beside_resource()
 }
 
 fn flat(words: &str) -> String {
@@ -277,7 +274,7 @@ fn grant_prints_the_apis_answer_with_json() {
     .ok_json();
     assert_eq!(
         new,
-        json!({ "resource": RESOURCE, "group": "ops", "access": "read", "changed": true, "was": null })
+        json!({ "resource": RESOURCE, "group": "ops", "source": "directory", "display_name": null, "access": "read", "changed": true, "was": null })
     );
     let changed = admin_run(
         &machine,
@@ -287,7 +284,7 @@ fn grant_prints_the_apis_answer_with_json() {
     .ok_json();
     assert_eq!(
         changed,
-        json!({ "resource": RESOURCE, "group": "ops", "access": "write", "changed": true, "was": "read" })
+        json!({ "resource": RESOURCE, "group": "ops", "source": "directory", "display_name": null, "access": "write", "changed": true, "was": "read" })
     );
     let same = admin_run(
         &machine,
@@ -297,7 +294,7 @@ fn grant_prints_the_apis_answer_with_json() {
     .ok_json();
     assert_eq!(
         same,
-        json!({ "resource": RESOURCE, "group": "ops", "access": "write", "changed": false, "was": "write" })
+        json!({ "resource": RESOURCE, "group": "ops", "source": "directory", "display_name": null, "access": "write", "changed": false, "was": "write" })
     );
     // The Group is the Group the API holds.
     assert_eq!(
@@ -381,7 +378,7 @@ fn revoke_prints_the_apis_answer_and_in_words_what_it_held() {
     let json_run = admin_run(&machine, &["revoke", RESOURCE, "--group", "dev"], Json).ok_json();
     assert_eq!(
         json_run,
-        json!({ "resource": RESOURCE, "group": "dev", "changed": true, "was": "read" })
+        json!({ "resource": RESOURCE, "group": "dev", "source": "directory", "display_name": null, "changed": true, "was": "read" })
     );
     let words = admin_run(&machine, &["revoke", RESOURCE, "--group", "ops"], Words).ok_text();
     let lower = flat(&words);
@@ -406,7 +403,7 @@ fn revoke_prints_the_apis_answer_and_in_words_what_it_held() {
     let none_json = admin_run(&machine, &["revoke", RESOURCE, "--group", "ops"], Json).ok_json();
     assert_eq!(
         none_json,
-        json!({ "resource": RESOURCE, "group": "ops", "changed": false, "was": null })
+        json!({ "resource": RESOURCE, "group": "ops", "source": "directory", "display_name": null, "changed": false, "was": null })
     );
 }
 
@@ -429,7 +426,7 @@ fn a_group_with_a_slash_and_a_space_is_revoked_through_the_tool_and_no_other() {
         let answer = admin_run(&machine, &["revoke", RESOURCE, "--group", group], Json).ok_json();
         assert_eq!(
             answer,
-            json!({ "resource": RESOURCE, "group": group, "changed": true, "was": "read" }),
+            json!({ "resource": RESOURCE, "group": group, "source": "directory", "display_name": null, "changed": true, "was": "read" }),
             "revoking {group:?}"
         );
     }
@@ -454,20 +451,25 @@ fn grants_of_a_resource_prints_the_apis_answer_and_a_line_for_each_grant() {
     let today = utc_day(&platform_sql(&s.vm), 0);
     let words = admin_run(&machine, &["grants", "--resource", RESOURCE], Words).ok_text();
     let lines: Vec<String> = words.lines().map(flat_line).collect();
+    // CONTRACT.md, "Groups of the platform: The tool": in every listing a
+    // Group is printed with its source.
     let line_of = |group: &str| -> &String {
         lines
             .iter()
-            .find(|l| l.starts_with(&format!("{group} ")))
+            .find(|l| l.starts_with(&format!("group {group} (directory) ")))
             .unwrap_or_else(|| panic!("expected a line for {group:?}\n{words}"))
     };
     assert_eq!(
         *line_of("auditors"),
-        format!("auditors read set by other-admin on {today}"),
+        format!("group auditors (directory) read set by other-admin on {today}"),
         "{words}"
     );
     assert_eq!(
         *line_of("ops"),
-        format!("ops write set by {} on {today}", administrator().id),
+        format!(
+            "group ops (directory) write set by {} on {today}",
+            administrator().id
+        ),
         "{words}"
     );
     // One line for each Grant, none for anything else that holds a Group's
@@ -499,9 +501,9 @@ fn an_old_grant_is_not_recorded_in_words() {
     let old = words
         .lines()
         .map(flat_line)
-        .find(|l| l.starts_with("old "))
+        .find(|l| l.starts_with("group old (directory) "))
         .unwrap_or_else(|| panic!("expected a line for `old`\n{words}"));
-    assert_eq!(old, "old read not recorded", "{words}");
+    assert_eq!(old, "group old (directory) read not recorded", "{words}");
     let by_group = admin_run(&machine, &["grants", "--group", "alsoold"], Words).ok_text();
     let line = by_group
         .lines()
@@ -566,10 +568,13 @@ fn the_empty_lists_say_so_and_name_the_command_that_gives_one() {
         "expected the words to say that the Group holds none, and the command that gives one\n{words}"
     );
     let json_run = admin_run(&machine, &["grants", "--group", "nobody"], Json).ok_json();
-    assert_eq!(json_run, json!({ "group": "nobody", "grants": [] }));
+    assert_eq!(
+        json_run,
+        json!({ "group": "nobody", "source": "directory", "display_name": null, "grants": [] })
+    );
     assert_eq!(
         grants_of_group(&s.admin(), "nobody").json(),
-        json!({ "group": "nobody", "grants": [] })
+        json!({ "group": "nobody", "source": "directory", "display_name": null, "grants": [] })
     );
 }
 
