@@ -668,6 +668,15 @@ pub fn setup_fetch(
 #[cfg(feature = "invoke")]
 const MAX_INLINE_CALLS: u32 = 16;
 
+/// The most calls of the host a request has made and not been answered
+/// (vendor/VENDORED.md, patch 60; chosen by the agent): above the 1,024 the
+/// host holds under way (`calls`) and the 10,000 a request makes in all by
+/// default (`request-operations`), so that it is met only by code that
+/// makes more than 16,384 calls in one turn without awaiting one, which are
+/// past those bounds already.
+#[cfg(feature = "invoke")]
+const MAX_UNANSWERED_CALLS: usize = 16_384;
+
 /// The JS helpers a `fetch` body goes through, whose bytes the native ops take
 /// as they are. An embedder that serves `fetch` itself installs them all the
 /// same: the platform's own `fetch` (`__vm_fetch`) calls
@@ -776,19 +785,31 @@ fn setup_invoke(scope: &mut v8::PinScope) {
                 return;
             };
 
-            let binding = match serde_v8::from_v8_any::<String>(scope, args.get(0)) {
-                Ok(value) => value,
-                Err(error) => {
-                    return throw_argument(scope, &error, "invoke: the binding name is not a string");
-                }
+            // Patched (vendor/VENDORED.md, patch 63): the binding's name and
+            // the command are names, read to their 1 KiB as the other names
+            // are (patch 35), before the arguments are looked at: a longer
+            // one, or one that is not a string, throws a `TypeError` and
+            // nothing more of it is copied.
+            let Some(binding) = crate::v8_helpers::name_arg(scope, &args, 0) else {
+                return;
             };
 
-            let command = match serde_v8::from_v8_any::<String>(scope, args.get(1)) {
-                Ok(value) => value,
-                Err(error) => {
-                    return throw_argument(scope, &error, "invoke: the command is not a string");
-                }
+            let Some(command) = crate::v8_helpers::name_arg(scope, &args, 1) else {
+                return;
             };
+
+            // Patched (vendor/VENDORED.md, patch 60): at most
+            // `MAX_UNANSWERED_CALLS` calls whose answer the code has not been
+            // given; past it the call throws a `RangeError` and nothing of it
+            // is kept or sent. Each call not answered holds a callback here
+            // and, unless settled inline, one message for the scheduler.
+            if state.callbacks.borrow().len() >= MAX_UNANSWERED_CALLS {
+                crate::v8_helpers::throw_range_error(
+                    scope,
+                    "a request has at most 16,384 calls of the host not yet answered; this one would be one more",
+                );
+                return;
+            }
 
             let Some((resolve_fn, reject_fn)) = resolve_reject(scope, args.get(3), args.get(4))
             else {

@@ -373,3 +373,20 @@ pub fn postgres_version(db: &OwnDatabase) -> String {
         .value("SHOW server_version")
         .unwrap_or_default()
 }
+
+/// One `execute` of a statement that changes many rows, waiting up to
+/// [`LONG_REQUEST`] for its answer; returns when it was answered.
+pub fn execute_long(own: &Own, application: &str, sql: &str) -> Instant {
+    let (_, answers) = own.run_body(
+        &crate::people::alice(),
+        application,
+        &json!({ "calls": [crate::own_database::own_execute("user", sql)] }),
+        LONG_REQUEST,
+    );
+    let answered = Instant::now();
+    crate::own_database::assert_ok(
+        &answers[0],
+        &format!("the harness's own check: {sql} as the user"),
+    );
+    answered
+}

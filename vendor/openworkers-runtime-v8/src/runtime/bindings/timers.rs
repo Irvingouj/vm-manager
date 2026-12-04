@@ -1,26 +1,42 @@
 use super::super::SchedulerMessage;
+use super::super::timer_table::{self, TimerTable};
 use super::state::TimerState;
+use crate::v8_helpers::throw_range_error;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use v8;
 
-// Native timer functions using glue_v8 macro with Fast API
+// Native timer functions using glue_v8 macro.
 //
-// These functions use primitive types (u64) and Fast API with state.
-// State is passed via FunctionTemplate data (External containing Rc<TimerState>).
+// Patched (vendor/VENDORED.md, patch 60): a set and a clear change the
+// request's one table of timers (`TimerTable`) here, inside the code's call,
+// and send nothing; the scheduler reads the table. A set that would make one
+// more than `timer_table::MAX_TIMERS` pending throws a `RangeError` and sets
+// nothing, so the two that set are not `fast` (a fast call cannot throw).
 
-#[glue_v8::method(fast, state = Rc<TimerState>)]
-fn native_schedule_timeout(state: &Rc<TimerState>, id: u64, delay: u64) {
-    let _ = state
-        .scheduler_tx
-        .send(SchedulerMessage::ScheduleTimeout(id, delay));
+/// Sets timer `id` in the table, or throws the `RangeError` of the bound.
+fn set_timer(scope: &mut v8::PinScope, state: &TimerState, id: u64, delay: u64, every: bool) {
+    let delay = Duration::from_millis(delay);
+    if state.timers.set(id, delay, every.then_some(delay)).is_err() {
+        throw_range_error(scope, timer_table::FULL_MESSAGE);
+    }
 }
 
-#[glue_v8::method(fast, state = Rc<TimerState>)]
-fn native_schedule_interval(state: &Rc<TimerState>, id: u64, interval: u64) {
-    let _ = state
-        .scheduler_tx
-        .send(SchedulerMessage::ScheduleInterval(id, interval));
+#[glue_v8::method(state = Rc<TimerState>)]
+fn native_schedule_timeout(scope: &mut v8::PinScope, state: &Rc<TimerState>, id: u64, delay: u64) {
+    set_timer(scope, state, id, delay, false);
+}
+
+#[glue_v8::method(state = Rc<TimerState>)]
+fn native_schedule_interval(
+    scope: &mut v8::PinScope,
+    state: &Rc<TimerState>,
+    id: u64,
+    interval: u64,
+) {
+    set_timer(scope, state, id, interval, true);
 }
 
 /// Waits for room in a stream the guest made, then fires timer `id`.
@@ -31,8 +47,16 @@ fn native_schedule_interval(state: &Rc<TimerState>, id: u64, interval: u64) {
 /// stream) would cut a body the host is sending. A call naming any other
 /// stream throws, and nothing is waited on or closed. Not `fast`: the
 /// refusal has to throw into the guest, and a fast call cannot.
+///
+/// Patched (vendor/VENDORED.md, patch 60): one wait at a time for each
+/// stream. A second while one is under way throws a `RangeError` and sends
+/// nothing, so the waits that can be queued are at most one for each stream
+/// the request made (16,384, patch 8). Neither the runtime's pump nor the
+/// platform's ever waits twice on one stream: each stream has one writer,
+/// which waits, then writes.
 #[glue_v8::method(state = Rc<TimerState>)]
 fn native_schedule_writable(
+    scope: &mut v8::PinScope,
     state: &Rc<TimerState>,
     id: u64,
     stream_id: u64,
@@ -42,26 +66,37 @@ fn native_schedule_writable(
             "waiting for room in stream {stream_id}: it is not a stream this Application made with __responseStreamCreate in this request"
         ));
     }
+    if !state.timers.begin_writable(stream_id) {
+        throw_range_error(
+            scope,
+            &format!("waiting for room in stream {stream_id}: a wait for it is under way"),
+        );
+        return Ok(());
+    }
     let _ = state
         .scheduler_tx
         .send(SchedulerMessage::ScheduleWritable(id, stream_id));
     Ok(())
 }
 
+/// Takes timer `id` out of the table, if it is pending; nothing otherwise
+/// (patch 60).
 #[glue_v8::method(fast, state = Rc<TimerState>)]
 fn native_clear_timer(state: &Rc<TimerState>, id: u64) {
-    let _ = state.scheduler_tx.send(SchedulerMessage::ClearTimer(id));
+    state.timers.clear(id);
 }
 
 pub fn setup_timers(
     scope: &mut v8::PinScope,
     scheduler_tx: mpsc::UnboundedSender<SchedulerMessage>,
     manager: std::sync::Arc<super::super::stream_manager::StreamManager>,
+    timers: Arc<TimerTable>,
 ) {
     // Create state for timer functions
     let state = Rc::new(TimerState {
         scheduler_tx: scheduler_tx.clone(),
         manager,
+        timers,
     });
 
     // Keeps the Rc alive for the context; the templates below only borrow it.

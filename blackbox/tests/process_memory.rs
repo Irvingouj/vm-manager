@@ -92,6 +92,15 @@ fn code_that_fills_webassembly_memory_without_end_is_ended_at_the_limit_of_its_e
         "expected /wasm to be ended with the fixed `500`, got\n{}",
         response.describe()
     );
+    // "Limits per request: Memory that stays the engine process's": each
+    // request under way is answered the fixed `500` with `x-vm-limit:
+    // memory`. Passes now; pins the promise: (run 2026-12-04, r7).
+    assert_eq!(
+        response.header("x-vm-limit"),
+        Some("memory"),
+        "expected /wasm's `500` to say `x-vm-limit: memory`, got\n{}",
+        response.describe()
+    );
 
     let ended = wait_for_ended(&vm, APP, 1, Duration::from_secs(10));
     let record = &ended[0];
@@ -258,7 +267,7 @@ fn eight_requests_filling_webassembly_memory_at_once_never_take_the_process_past
                             .as_user(&User::new(&format!("mallory-{n}")))
                             .timeout(Duration::from_secs(60))
                             .try_send()
-                            .map(|r| r.status)
+                            .map(|r| (r.status, r.header("x-vm-limit").map(str::to_owned)))
                     })
                 })
                 .collect();
@@ -272,17 +281,23 @@ fn eight_requests_filling_webassembly_memory_at_once_never_take_the_process_past
         .iter()
         .enumerate()
         .filter_map(|(n, a)| match a {
-            Ok(500) => None,
-            Ok(status) => Some(format!("request {n}: status {status}")),
+            Ok((500, Some(limit))) if limit == "memory" => None,
+            Ok((status, limit)) => Some(format!(
+                "request {n}: status {status}, x-vm-limit {limit:?}"
+            )),
             Err(e) => Some(format!(
                 "request {n}: no answer: {}",
                 e.chars().take(100).collect::<String>()
             )),
         })
         .collect();
+    // "Limits per request: Memory that stays the engine process's": every
+    // request under way in the process is answered the fixed `500` with
+    // `x-vm-limit: memory`. Passes now; pins the promise: (run 2026-12-04,
+    // r7).
     assert!(
         wrong.is_empty(),
-        "expected each of the 8 requests at once to /wasm to be answered the fixed `500`, these were not:\n{}",
+        "expected each of the 8 requests at once to /wasm to be answered the fixed `500` with `x-vm-limit: memory`, these were not:\n{}",
         wrong.join("\n")
     );
 
@@ -313,4 +328,13 @@ fn eight_requests_filling_webassembly_memory_at_once_never_take_the_process_past
     if let Some(problem) = serves_again_problem(&vm, APP, OTHER) {
         panic!("expected the program to serve on after the limit ended the process: {problem}");
     }
+    // The Application's next request is served in a fresh process. Passes
+    // now; pins the promise: (run 2026-12-04, r7).
+    let started = processes_started(&vm, APP);
+    assert!(
+        started
+            .last()
+            .is_some_and(|last| *last != u64::from(process)),
+        "expected a fresh process to serve the next request, got {started:?}"
+    );
 }

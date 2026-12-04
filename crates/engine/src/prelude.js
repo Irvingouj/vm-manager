@@ -53,15 +53,26 @@ const __vm_platform_glue_5c1e = (function (global) {
   const later = function (callback) {
     apply(promiseThen, apply(promiseResolve, PromiseCtor, []), [callback]);
   };
+  // An error's text is handed to the host with no more than the 16,384
+  // bytes of an `uncaught` record and a character (CONTRACT.md, "Limits per
+  // request": an error of 16 MiB has its record, cut): 16,385 UTF-16 units
+  // are at least 16,385 bytes, so a text past the bound still reads past
+  // it, and the host cuts it and says so. Without it a text past the 8 MiB
+  // of a call's arguments reached the host as nothing.
+  const UNCAUGHT_UNITS = 16385;
+  const stringSlice = String.prototype.slice;
+  const bounded = function (text) {
+    return text.length > UNCAUGHT_UNITS ? apply(stringSlice, text, [0, UNCAUGHT_UNITS]) : text;
+  };
   const describe = function (error) {
     try {
       if (error !== null && typeof error === 'object') {
         const stack = error.stack;
         if (typeof stack === 'string' && stack.length > 0) {
-          return stack;
+          return bounded(stack);
         }
       }
-      return StringCtor(error);
+      return bounded(StringCtor(error));
     } catch (e) {
       return 'a thrown value that cannot be shown';
     }

@@ -6,6 +6,7 @@ pub(crate) mod dispatch;
 pub(crate) use dispatch::Guest;
 pub(crate) use dispatch::call_guest;
 pub mod scheduler;
+pub mod timer_table;
 pub mod stream_manager;
 pub mod text_encoding;
 

@@ -63,6 +63,139 @@
 //   GET /throw                    throws
 //   GET /reject                   rejects
 //   GET /not-a-response           answers what is no Response
+//
+// What the engine process holds for a request beside its memory (stage D;
+// `e` below is { name, message } of an error, the message's first 300
+// characters):
+//
+//   GET /timers-bound?n=N&ms=M    N setTimeouts of M ms (default 10,001 of
+//                                 50); { set, first: e | null, again: e |
+//                                 null (one more at once), fired, twice
+//                                 (callbacks run twice), refusedFired
+//                                 (callbacks of refused ones run), after: e |
+//                                 null (one more once all have fired) }
+//   GET /timers-give-back         10,000 timeouts of 60 s, then: one more (`full`);
+//                                 one cleared and one more (`afterClear`); an
+//                                 interval (`intervalWhenFull`); all cleared;
+//                                 9,999 timeouts and an interval of 10 ms:
+//                                 one more (`fullWithInterval`), after five
+//                                 ticks one more (`stillFull`), the interval
+//                                 cleared and one more (`afterIntervalCleared`);
+//                                 all cleared; 9,999 timeouts and one of
+//                                 20 ms: one more (`fullBeforeFire`), once it
+//                                 fired one more (`afterFire`); all cleared,
+//                                 then 10,000 again (`setAgain`). Each e | null
+//   GET /timers-native-set?n=N&ms=M&kind=K&leave=L
+//                                 calls the runtime's own
+//                                 __nativeScheduleTimeout (K `interval`:
+//                                 __nativeScheduleInterval) N times with ids
+//                                 of its own (1e9 + i) and M ms (default
+//                                 60,000), going on past a throw; clears
+//                                 those set unless L is 1; { set, thrown,
+//                                 first: e | null }
+//   GET /timers-set-clear?n=N&how=H
+//                                 sets a timeout of 60 s and clears it, N
+//                                 times in one turn: H `glue` setTimeout and
+//                                 clearTimeout, H `native` the runtime's own
+//                                 natives with ids of its own; then a timeout
+//                                 of 10 ms awaited; { n, thrown, first,
+//                                 firedAfter }
+//   GET /timers-clear-none?n=N&how=H
+//                                 one timeout that fired and one cleared, then
+//                                 N clears in one turn of ids that are no
+//                                 timer (never given, the fired one, the
+//                                 cleared one, in turn); then a timeout of
+//                                 10 ms awaited; { n, thrown, first,
+//                                 firedAfter }
+//   GET /timers-plain             timeouts of 30, 10 and 20 ms; an interval of
+//                                 5 ms cleared after 100 ms; an interval that
+//                                 clears itself at its third tick; a timeout
+//                                 that clears itself; then 10,000 timeouts of
+//                                 0 to 49 ms at once; { order, counts,
+//                                 ticksAtClear, ticksAfter, selfTicks,
+//                                 selfTimeout, fired }
+//   GET /stream-reads?n=N&id=I    N calls of the runtime's own
+//                                 __nativeStreamRead(I, callback) in one turn
+//                                 (I default 987654321, no stream); then 300
+//                                 ms; { n, threw, first, got: { error, done,
+//                                 value, other } } (how the callbacks were
+//                                 called)
+//   POST /stream-read-twice?n=N   reads the request's body's own stream once
+//                                 by __nativeStreamRead, then N more times in
+//                                 the same turn; { stream: <type of its id>,
+//                                 first: { error, done, bytes } | { threw },
+//                                 threw, firstThrown, got }
+//   GET /stream-ends?streams=S&times=T&mib=M&what=W&chunk=C
+//                                 makes S streams of its own
+//                                 (__responseStreamCreate) and gives each T
+//                                 times: W `error` an error of M MiB
+//                                 (__responseStreamError); W `end` an end
+//                                 (__responseStreamEnd); W `chunk` an end,
+//                                 then a chunk of C bytes
+//                                 (__responseStreamWrite, default 65,536);
+//                                 then cancels them; { streams, returned,
+//                                 threw, first }
+//   GET /stream-errored?bytes=B   answers a ReadableStream of its own that
+//                                 gives one chunk of `a`s and then errors
+//                                 with an Error whose message is B `e`s
+//   GET /console-native?mib=M&times=T&level=L
+//                                 hands one line of M MiB of `a` to the
+//                                 runtime's own __console_log(L, line)
+//                                 (default level 5, as console.log), T times;
+//                                 { times }
+//   GET /reject-long?before=K     the handler's promise rejects with an Error
+//                                 whose message is K `a`s
+//   GET /binding-name?binding=B&command=C&times=T
+//                                 calls the runtime's own
+//                                 __nativeBindingInvoke(B, C, {}, ...) T
+//                                 times (default 1): B, C a text, or
+//                                 `len:<n>` for n `b`s (B default `VM`, C
+//                                 default `whoami`); { count, distinct:
+//                                 [ outcome ] } where an outcome is { threw:
+//                                 e } | { resolved: a } | { rejected: e,
+//                                 refused: a | null } | { pending: true }
+//                                 (none in 5 s), `a` an answer as { ok,
+//                                 kind (its error's), reason (its
+//                                 refusal's) }
+//   GET /interval-zero?times=T   an interval of 0 ms counting its ticks; once it
+//                                 has ticked T times (default 100) it is
+//                                 cleared; 50 ms later { atClear, after }
+//   GET /interval-zero-forever    an interval of 0 ms never cleared; never answers
+//   GET /timer-same-id            sets a timeout of 60 s (setTimeout), sets it
+//                                 again twice under its id by the native
+//                                 (60 s), then 9,999 others by the native and
+//                                 one more (`fillers`, `past`: e | null);
+//                                 clears those, sets the id again by the
+//                                 native at 20 ms and waits 300 ms; { fillers,
+//                                 past, runs, firedAfterMs, setAfter (how many
+//                                 of 10,000 could be set then) }
+//   GET /read-in-turn?kind=K      K `own`: a stream of its own
+//                                 (__responseStreamCreate) given the chunks
+//                                 `one`, `two`, `three` and its end; K `body`:
+//                                 the request's body. Read by
+//                                 __nativeStreamRead, each read asked when
+//                                 the one before was answered; { texts, end:
+//                                 "done" | <error> | "threw: .." }
+//   GET /calls-at-once?n=N&op=O   N calls of O (default `whoami`) in one turn,
+//                                 none awaited; then all awaited, then one
+//                                 more awaited; { made, threwAt (index of the
+//                                 first that threw), threw, threwError,
+//                                 counts (answers by kind), rejected (by
+//                                 error name), rejectedAt (index of the
+//                                 first rejected), after }
+//   GET /hostile-all?steps=S      prints `hostile started`, then does each step
+//                                 of S (comma-separated; default all) with a
+//                                 host call between pieces so that the engine
+//                                 thread serves other requests meanwhile:
+//                                 `timers` a million timers set by the native
+//                                 (10,000 are), `setclear` a million set and
+//                                 cleared, `clearnone` a million ids that are
+//                                 no timers cleared, `reads` a million reads
+//                                 of a stream that is not there, `errors` an
+//                                 error of 32 MiB given 17 times to each of
+//                                 16 streams, `console` a line of 32 MiB
+//                                 handed to __console_log a thousand times;
+//                                 { steps: { <step>: { thrown } } }
 
 const MIB = 1024 * 1024;
 
@@ -78,6 +211,589 @@ const kindOf = (answer) => {
   if (answer && answer.error) return `error:${answer.error.kind}:${answer.error.limit || ""}`;
   if (answer && answer.refused) return `refused:${answer.refused.refusal && answer.refused.refusal.reason}`;
   return "other";
+};
+
+// ---- Stage D: what the engine process holds for a request ----------------
+
+const errorOf = (e) => ({
+  name: String((e && e.name) || typeof e),
+  message: String((e && e.message) || e).slice(0, 300),
+});
+const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// A host call: while it is under way the engine thread serves others.
+const yieldToHost = () => env.VM.invoke("whoami", {});
+// Tries `make` (which sets a timer and answers its id); the id goes to
+// `into` when it was set. Answers null, or the error.
+const trySet = (make, into) => {
+  try {
+    into.push(make());
+    return null;
+  } catch (e) {
+    return errorOf(e);
+  }
+};
+const LONG = 60000;
+const noop = () => {};
+const clearAll = (ids) => {
+  for (const id of ids.splice(0)) clearTimeout(id);
+};
+
+const readKinds = () => ({ error: 0, done: 0, value: 0, other: 0 });
+const readCallback = (got) => (r) => {
+  if (!r) got.other++;
+  else if (r.error) got.error++;
+  else if (r.done) got.done++;
+  else if (r.value) got.value++;
+  else got.other++;
+};
+
+const nativeSetMany = (n, ms, kind, leave) => {
+  const schedule = kind === "interval" ? globalThis.__nativeScheduleInterval : globalThis.__nativeScheduleTimeout;
+  const ids = [];
+  let thrown = 0;
+  let first = null;
+  for (let i = 0; i < n; i++) {
+    try {
+      schedule(1e9 + i, ms);
+      ids.push(1e9 + i);
+    } catch (e) {
+      thrown++;
+      if (!first) first = errorOf(e);
+    }
+  }
+  const set = ids.length;
+  if (!leave) for (const id of ids) globalThis.__nativeClearTimer(id);
+  return { set, thrown, first };
+};
+
+const setClearMany = (n, how, from = 0) => {
+  let thrown = 0;
+  let first = null;
+  for (let i = from; i < from + n; i++) {
+    try {
+      if (how === "native") {
+        globalThis.__nativeScheduleTimeout(3e9 + i, LONG);
+        globalThis.__nativeClearTimer(3e9 + i);
+      } else {
+        clearTimeout(setTimeout(noop, LONG));
+      }
+    } catch (e) {
+      thrown++;
+      if (!first) first = errorOf(e);
+    }
+  }
+  return { thrown, first };
+};
+
+const clearNoneMany = (n, how, fired, cleared, from = 0) => {
+  const clear = how === "native" ? globalThis.__nativeClearTimer : clearTimeout;
+  let thrown = 0;
+  let first = null;
+  for (let i = from; i < from + n; i++) {
+    const id = i % 3 === 0 ? 2e9 + i : i % 3 === 1 ? fired : cleared;
+    try {
+      clear(id);
+    } catch (e) {
+      thrown++;
+      if (!first) first = errorOf(e);
+    }
+  }
+  return { thrown, first };
+};
+
+const readsMany = (n, id, got) => {
+  let threw = 0;
+  let first = null;
+  // One callback for every read: the code's heap does not grow with them.
+  const callback = readCallback(got);
+  for (let i = 0; i < n; i++) {
+    try {
+      globalThis.__nativeStreamRead(id, callback);
+    } catch (e) {
+      threw++;
+      if (!first) first = errorOf(e);
+    }
+  }
+  return { threw, first };
+};
+
+// Gives each stream `times` of `what`; answers what the calls did.
+const streamEnds = (ids, times, what, text, chunk) => {
+  let returned = 0;
+  let threw = 0;
+  let first = null;
+  const call = (f) => {
+    try {
+      const r = f();
+      if (r && typeof r.then === "function") r.then(noop, noop);
+      returned++;
+    } catch (e) {
+      threw++;
+      if (!first) first = errorOf(e);
+    }
+  };
+  for (const id of ids) {
+    if (what === "chunk") call(() => globalThis.__responseStreamEnd(id));
+    for (let t = 0; t < times; t++) {
+      if (what === "error") call(() => globalThis.__responseStreamError(id, text));
+      else if (what === "end") call(() => globalThis.__responseStreamEnd(id));
+      else call(() => globalThis.__responseStreamWrite(id, chunk));
+    }
+  }
+  return { returned, threw, first };
+};
+
+const cancelAll = (ids) => {
+  for (const id of ids) {
+    try {
+      globalThis.__nativeStreamCancel(id);
+    } catch (_) {
+      // gone already
+    }
+  }
+};
+
+// What an answer of the host is, without the names it repeats: { ok }
+// (whether it has one), { kind } of its error, { reason } of its refusal.
+const answerOf = (v) => ({
+  ok: !!(v && v.ok !== undefined),
+  kind: (v && v.error && v.error.kind) || null,
+  reason: (v && v.refused && v.refused.refusal && v.refused.refusal.reason) || null,
+});
+
+const bindingOutcome = (binding, command) =>
+  new Promise((resolve) => {
+    let guard = null;
+    const settle = (outcome) => {
+      if (guard !== null) clearTimeout(guard);
+      resolve(outcome);
+    };
+    try {
+      globalThis.__nativeBindingInvoke(
+        binding,
+        command,
+        {},
+        (v) => settle({ resolved: answerOf(v) }),
+        (e) => settle({ rejected: errorOf(e), refused: e && e.refused ? answerOf({ refused: e.refused }) : null }),
+      );
+      guard = setTimeout(() => resolve({ pending: true }), 5000);
+    } catch (e) {
+      settle({ threw: errorOf(e) });
+    }
+  });
+
+const runtimeQueues = async (path, p, n, request) => {
+  switch (path) {
+    case "/timers-bound": {
+      const total = n("n", 10001);
+      const ms = n("ms", 50);
+      let set = 0;
+      let fired = 0;
+      let twice = 0;
+      let refusedFired = 0;
+      let first = null;
+      const seen = new Set();
+      const refused = new Set();
+      let allFired;
+      const done = new Promise((resolve) => (allFired = resolve));
+      for (let i = 0; i < total; i++) {
+        try {
+          setTimeout(() => {
+            if (refused.has(i)) refusedFired++;
+            if (seen.has(i)) twice++;
+            seen.add(i);
+            fired++;
+            if (fired === set) allFired();
+          }, ms);
+          set++;
+        } catch (e) {
+          refused.add(i);
+          if (!first) first = errorOf(e);
+        }
+      }
+      const stray = [];
+      const again = trySet(() => setTimeout(noop, LONG), stray);
+      if (set > 0) await done;
+      clearAll(stray);
+      const after = trySet(() => setTimeout(noop, 1), stray);
+      await waitMs(100);
+      return Response.json({ set, first, again, fired, twice, refusedFired, after });
+    }
+    case "/timers-give-back": {
+      const ids = [];
+      const out = {};
+      for (let i = 0; i < 10000; i++) ids.push(setTimeout(noop, LONG));
+      out.full = trySet(() => setTimeout(noop, LONG), ids);
+      clearTimeout(ids.shift());
+      out.afterClear = trySet(() => setTimeout(noop, LONG), ids);
+      out.intervalWhenFull = trySet(() => setInterval(noop, LONG), ids);
+      clearAll(ids);
+      for (let i = 0; i < 9999; i++) ids.push(setTimeout(noop, LONG));
+      let ticks = 0;
+      let ticked;
+      const fiveTicks = new Promise((resolve) => (ticked = resolve));
+      const interval = setInterval(() => {
+        ticks++;
+        if (ticks === 5) ticked();
+      }, 10);
+      out.fullWithInterval = trySet(() => setTimeout(noop, LONG), ids);
+      await fiveTicks;
+      out.stillFull = trySet(() => setTimeout(noop, LONG), ids);
+      clearInterval(interval);
+      out.afterIntervalCleared = trySet(() => setTimeout(noop, LONG), ids);
+      clearAll(ids);
+      for (let i = 0; i < 9999; i++) ids.push(setTimeout(noop, LONG));
+      let shortFired;
+      const short = new Promise((resolve) => (shortFired = resolve));
+      setTimeout(() => shortFired(), 20);
+      out.fullBeforeFire = trySet(() => setTimeout(noop, LONG), ids);
+      await short;
+      out.afterFire = trySet(() => setTimeout(noop, LONG), ids);
+      clearAll(ids);
+      let setAgain = 0;
+      out.setAgain = null;
+      for (let i = 0; i < 10000 && out.setAgain === null; i++) {
+        out.setAgain = trySet(() => setTimeout(noop, LONG), ids);
+        if (out.setAgain === null) setAgain++;
+      }
+      out.setAgainCount = setAgain;
+      clearAll(ids);
+      return Response.json(out);
+    }
+    case "/timers-native-set":
+      return Response.json(nativeSetMany(n("n"), n("ms", LONG), p.get("kind") || "timeout", p.get("leave") === "1"));
+    case "/timers-set-clear": {
+      const out = setClearMany(n("n"), p.get("how") || "glue");
+      let firedAfter = false;
+      await new Promise((resolve) => setTimeout(() => resolve((firedAfter = true)), 10));
+      return Response.json({ n: n("n"), ...out, firedAfter });
+    }
+    case "/timers-clear-none": {
+      const fired = await new Promise((resolve) => {
+        const id = setTimeout(() => resolve(id), 1);
+      });
+      const cleared = setTimeout(noop, LONG);
+      clearTimeout(cleared);
+      const out = clearNoneMany(n("n"), p.get("how") || "glue", fired, cleared);
+      let firedAfter = false;
+      await new Promise((resolve) => setTimeout(() => resolve((firedAfter = true)), 10));
+      return Response.json({ n: n("n"), ...out, firedAfter });
+    }
+    case "/timers-plain": {
+      const order = [];
+      const counts = {};
+      const fire = (label) => {
+        order.push(label);
+        counts[label] = (counts[label] || 0) + 1;
+      };
+      setTimeout(() => fire("t30"), 30);
+      setTimeout(() => fire("t10"), 10);
+      setTimeout(() => fire("t20"), 20);
+      let ticks = 0;
+      const interval = setInterval(() => ticks++, 5);
+      let selfTicks = 0;
+      const self = setInterval(() => {
+        selfTicks++;
+        if (selfTicks === 3) clearInterval(self);
+      }, 5);
+      let selfTimeout = 0;
+      const own = setTimeout(() => {
+        selfTimeout++;
+        clearTimeout(own);
+      }, 5);
+      await waitMs(100);
+      const ticksAtClear = ticks;
+      clearInterval(interval);
+      await waitMs(100);
+      const ticksAfter = ticks;
+      let fired = 0;
+      let all;
+      const allFired = new Promise((resolve) => (all = resolve));
+      for (let i = 0; i < 10000; i++) {
+        setTimeout(() => {
+          fired++;
+          if (fired === 10000) all();
+        }, i % 50);
+      }
+      await allFired;
+      await waitMs(50);
+      return Response.json({ order, counts, ticksAtClear, ticksAfter, selfTicks, selfTimeout, fired });
+    }
+    case "/stream-reads": {
+      const got = readKinds();
+      const out = readsMany(n("n"), Number(p.get("id") || 987654321), got);
+      await waitMs(300);
+      return Response.json({ n: n("n"), ...out, got });
+    }
+    case "/stream-read-twice": {
+      const id = request.body && request.body._nativeStreamId;
+      let first = null;
+      let firstDone;
+      const firstSettled = new Promise((resolve) => (firstDone = resolve));
+      try {
+        globalThis.__nativeStreamRead(id, (r) => {
+          first = r
+            ? { error: r.error ? String(r.error).slice(0, 300) : null, done: !!r.done, bytes: r.value ? r.value.length : null }
+            : { other: true };
+          firstDone();
+        });
+      } catch (e) {
+        first = { threw: errorOf(e) };
+        firstDone();
+      }
+      const got = readKinds();
+      const out = readsMany(n("n", 1), id, got);
+      await Promise.race([firstSettled, waitMs(5000)]);
+      await waitMs(300);
+      return Response.json({ stream: typeof id, first, threw: out.threw, firstThrown: out.first, got });
+    }
+    case "/stream-ends": {
+      const ids = [];
+      for (let s = 0; s < n("streams", 16); s++) ids.push(globalThis.__responseStreamCreate());
+      const what = p.get("what") || "error";
+      const text = what === "error" ? "e".repeat(n("mib", 32) * MIB) : null;
+      const chunk = what === "chunk" ? new Uint8Array(n("chunk", 65536)) : null;
+      const out = streamEnds(ids, n("times", 17), what, text, chunk);
+      cancelAll(ids);
+      return Response.json({ streams: ids.length, ...out });
+    }
+    case "/stream-errored": {
+      const errorText = "e".repeat(n("bytes", 10));
+      let given = false;
+      return new Response(
+        new ReadableStream({
+          pull(controller) {
+            if (!given) {
+              given = true;
+              controller.enqueue(new TextEncoder().encode("a".repeat(1000)));
+              return;
+            }
+            controller.error(new Error(errorText));
+          },
+        }),
+      );
+    }
+    case "/console-native": {
+      const line = "a".repeat(n("mib", 32) * MIB);
+      const level = n("level", 5);
+      for (let i = 0; i < n("times", 1); i++) globalThis.__console_log(level, line);
+      return Response.json({ times: n("times", 1) });
+    }
+    case "/reject-long":
+      return Promise.reject(new Error("a".repeat(n("before"))));
+    case "/binding-name": {
+      const make = (spec, fallback) => {
+        const text = spec === null ? fallback : spec;
+        return text.startsWith("len:") ? "b".repeat(Number(text.slice(4))) : text;
+      };
+      const binding = make(p.get("binding"), "VM");
+      const command = make(p.get("command"), "whoami");
+      const distinct = new Map();
+      const times = n("times", 1);
+      for (let i = 0; i < times; i++) {
+        const outcome = await bindingOutcome(binding, command);
+        distinct.set(JSON.stringify(outcome), outcome);
+      }
+      return Response.json({ count: times, distinct: [...distinct.values()] });
+    }
+    case "/interval-zero": {
+      const times = n("times", 100);
+      let count = 0;
+      let reached;
+      const enough = new Promise((resolve) => (reached = resolve));
+      const id = setInterval(() => {
+        count++;
+        if (count === times) reached();
+      }, 0);
+      await enough;
+      clearInterval(id);
+      const atClear = count;
+      await waitMs(50);
+      return Response.json({ atClear, after: count });
+    }
+    case "/interval-zero-forever": {
+      let count = 0;
+      setInterval(() => count++, 0);
+      return new Promise(() => {});
+    }
+    case "/timer-same-id": {
+      let runs = 0;
+      let started = 0;
+      let firedAfterMs = null;
+      const id = setTimeout(() => {
+        runs++;
+        firedAfterMs = Date.now() - started;
+      }, LONG);
+      globalThis.__nativeScheduleTimeout(id, LONG);
+      globalThis.__nativeScheduleTimeout(id, LONG);
+      const fillers = [];
+      let past = null;
+      for (let i = 0; i < 9999; i++) {
+        try {
+          globalThis.__nativeScheduleTimeout(6e9 + i, LONG);
+          fillers.push(6e9 + i);
+        } catch (e) {
+          past = errorOf(e);
+          break;
+        }
+      }
+      try {
+        globalThis.__nativeScheduleTimeout(7e9, LONG);
+        fillers.push(7e9);
+      } catch (e) {
+        past = past || errorOf(e);
+      }
+      const filled = fillers.length;
+      for (const f of fillers.splice(0)) globalThis.__nativeClearTimer(f);
+      started = Date.now();
+      globalThis.__nativeScheduleTimeout(id, 20);
+      await waitMs(300);
+      let setAfter = 0;
+      for (let i = 0; i < 10000; i++) {
+        try {
+          globalThis.__nativeScheduleTimeout(8e9 + i, LONG);
+          fillers.push(8e9 + i);
+          setAfter++;
+        } catch (_) {
+          break;
+        }
+      }
+      for (const f of fillers.splice(0)) globalThis.__nativeClearTimer(f);
+      return Response.json({ fillers: filled, past, runs, firedAfterMs, setAfter });
+    }
+    case "/read-in-turn": {
+      const kind = p.get("kind") || "own";
+      let id;
+      if (kind === "own") {
+        id = globalThis.__responseStreamCreate();
+        for (const t of ["one", "two", "three"]) {
+          const w = globalThis.__responseStreamWrite(id, new TextEncoder().encode(t));
+          if (w && typeof w.then === "function") await w;
+        }
+        globalThis.__responseStreamEnd(id);
+      } else {
+        id = request.body && request.body._nativeStreamId;
+      }
+      const texts = [];
+      let end = null;
+      for (let i = 0; i < 100 && end === null; i++) {
+        let r;
+        try {
+          r = await new Promise((resolve) => globalThis.__nativeStreamRead(id, resolve));
+        } catch (e) {
+          end = "threw: " + errorOf(e).message;
+          break;
+        }
+        if (!r) end = "nothing";
+        else if (r.error) end = String(r.error).slice(0, 300);
+        else if (r.done) end = "done";
+        else texts.push(new TextDecoder().decode(r.value));
+      }
+      return Response.json({ texts, end });
+    }
+    case "/calls-at-once": {
+      const op = p.get("op") || "whoami";
+      const promises = [];
+      let threwAt = null;
+      let threw = 0;
+      let threwError = null;
+      for (let i = 0; i < n("n"); i++) {
+        try {
+          promises.push(env.VM.invoke(op, {}));
+        } catch (e) {
+          if (threwAt === null) {
+            threwAt = i;
+            threwError = errorOf(e);
+          }
+          threw++;
+        }
+      }
+      const made = promises.length;
+      const counts = {};
+      const rejected = {};
+      const settled = await Promise.allSettled(promises);
+      let rejectedAt = null;
+      for (const [i, s] of settled.entries()) {
+        if (s.status === "rejected" && rejectedAt === null) rejectedAt = i;
+        if (s.status === "fulfilled") {
+          const kind = kindOf(s.value);
+          counts[kind] = (counts[kind] || 0) + 1;
+        } else {
+          const name = (s.reason && s.reason.name) || "?";
+          rejected[name] = (rejected[name] || 0) + 1;
+        }
+      }
+      let after;
+      try {
+        after = kindOf(await env.VM.invoke(op, {}));
+      } catch (e) {
+        after = "threw " + errorOf(e).name;
+      }
+      return Response.json({ made, threwAt, threw, threwError, counts, rejected, rejectedAt, after });
+    }
+    case "/hostile-all": {
+      const all = ["timers", "setclear", "clearnone", "reads", "errors", "console"];
+      const steps = (p.get("steps") || all.join(",")).split(",");
+      console.log("hostile started");
+      const out = {};
+      const PIECE = 10000;
+      for (const step of steps) {
+        let thrown = 0;
+        if (step === "timers") {
+          const set = [];
+          for (let i = 0; i < 1000000; i++) {
+            try {
+              globalThis.__nativeScheduleTimeout(4e9 + i, LONG);
+              set.push(4e9 + i);
+            } catch (_) {
+              thrown++;
+            }
+            if (i % PIECE === PIECE - 1) await yieldToHost();
+          }
+          for (const id of set) globalThis.__nativeClearTimer(id);
+          out[step] = { thrown, set: set.length };
+        } else if (step === "setclear") {
+          for (let i = 0; i < 1000000; i += PIECE) {
+            thrown += setClearMany(PIECE, "native", i).thrown;
+            await yieldToHost();
+          }
+          out[step] = { thrown };
+        } else if (step === "clearnone") {
+          for (let i = 0; i < 1000000; i += PIECE) {
+            thrown += clearNoneMany(PIECE, "native", 5e9, 5e9 + 1, i).thrown;
+            await yieldToHost();
+          }
+          out[step] = { thrown };
+        } else if (step === "reads") {
+          const got = readKinds();
+          for (let i = 0; i < 1000000; i += PIECE) {
+            thrown += readsMany(PIECE, 987654321, got).threw;
+            await yieldToHost();
+          }
+          out[step] = { thrown, got };
+        } else if (step === "errors") {
+          const ids = [];
+          for (let s = 0; s < 16; s++) ids.push(globalThis.__responseStreamCreate());
+          const text = "e".repeat(32 * MIB);
+          for (const id of ids) {
+            thrown += streamEnds([id], 17, "error", text, null).threw;
+            await yieldToHost();
+          }
+          cancelAll(ids);
+          out[step] = { thrown };
+        } else if (step === "console") {
+          const line = "a".repeat(32 * MIB);
+          for (let i = 0; i < 1000; i++) {
+            globalThis.__console_log(5, line);
+            if (i % 10 === 9) await yieldToHost();
+          }
+          out[step] = { thrown };
+        }
+      }
+      return Response.json({ steps: out });
+    }
+  }
+  return undefined;
 };
 
 globalThis.default = {
@@ -257,6 +973,8 @@ globalThis.default = {
       case "/not-a-response":
         return { not: "a response" };
     }
+    const queued = await runtimeQueues(url.pathname, p, n, request);
+    if (queued !== undefined) return queued;
     return Response.json({ error: "no such route" }, { status: 404 });
   },
 };

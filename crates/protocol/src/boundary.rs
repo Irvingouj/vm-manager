@@ -688,12 +688,15 @@ impl Cut {
 }
 
 /// Cuts `text` to at most `bound` bytes at a character's boundary: the one
-/// cut of a printed line, an uncaught error and a load's error.
+/// cut of a printed line, an uncaught error and a load's error. What it cuts
+/// off is given back (the text's capacity shrinks to its length), so no text
+/// travels on with the allocation of the longer one it was.
 pub fn cut_line(text: &mut String, bound: usize) -> Cut {
     if text.len() <= bound {
         return Cut::Whole;
     }
     text.truncate(text.floor_char_boundary(bound));
+    text.shrink_to_fit();
     Cut::Cut
 }
 

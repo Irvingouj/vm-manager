@@ -141,6 +141,15 @@ pub struct StreamManager {
     /// seen here and nowhere else, and the loop it has to reach is otherwise
     /// waiting on a channel that no one will write to again.
     waker: Arc<AtomicWaker>,
+    /// Streams with a read the code asked (`__nativeStreamRead`) and that
+    /// has not been answered (vendor/VENDORED.md, patch 61): at most one for
+    /// each stream, so at most one for each stream the request has open.
+    guest_reads: Arc<Mutex<HashSet<StreamId>>>,
+    /// Streams written through `try_write_chunk` that were given their
+    /// terminal chunk, an end or an error (patch 62): a stream ends once, and
+    /// nothing more is queued for it. Bounded by the streams that exist: an
+    /// id leaves with its stream.
+    ended: Arc<Mutex<HashSet<StreamId>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,6 +313,8 @@ impl StreamManager {
             next_id: Arc::new(Mutex::new(1)),
             high_water_mark,
             waker: Arc::new(AtomicWaker::new()),
+            guest_reads: Arc::new(Mutex::new(HashSet::new())),
+            ended: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -369,18 +380,36 @@ impl StreamManager {
     /// Data stops at the high water mark, so the slot beyond it stays free for
     /// `Done` and `Error`. A caller that cannot wait for the consumer, like the
     /// JavaScript side of a response body, can always end the stream it wrote.
+    ///
+    /// Patched (vendor/VENDORED.md, patch 62): a stream ends once. After its
+    /// end or its error has been taken, every further chunk, end or error is
+    /// refused here and queued nowhere, so the one slot the terminal chunk
+    /// has is used once and the channel holds at most its high water mark of
+    /// data and one terminal chunk.
     pub fn try_write_chunk(&self, stream_id: StreamId, chunk: StreamChunk) -> Result<(), String> {
         let mut senders = self.senders.lock().unwrap();
 
         if let Some(tx) = senders.get(&stream_id) {
             let terminal = matches!(chunk, StreamChunk::Done | StreamChunk::Error(_));
 
+            if self.has_ended(stream_id) {
+                return Err(format!("Stream {stream_id} has ended"));
+            }
+
             if !terminal && tx.capacity() <= 1 {
                 return Err("Stream buffer full (backpressure)".to_string());
             }
 
             match tx.try_send(chunk) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    if terminal {
+                        self.ended
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(stream_id);
+                    }
+                    Ok(())
+                }
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     Err("Stream buffer full (backpressure)".to_string())
                 }
@@ -394,6 +423,70 @@ impl StreamManager {
         } else {
             Err(format!("Stream {} not found", stream_id))
         }
+    }
+
+    /// Whether `stream_id` was given its end or its error through
+    /// [`StreamManager::try_write_chunk`] (patch 62).
+    pub fn has_ended(&self, stream_id: StreamId) -> bool {
+        self.ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&stream_id)
+    }
+
+    /// Begins a read the code asked of `stream_id` (patch 61), deciding
+    /// where it is asked whether it may be: not while a read of the stream
+    /// is under way, and only of a stream the request has open (its
+    /// receiver here to be read, or a call's claim on it that the read
+    /// waits for, as [`StreamManager::read_chunk`] reads it). A stream that
+    /// its producer ended still has its receiver here, with the end in it,
+    /// so a read of it gets that end; one the code cancelled, or the
+    /// response took, is not open.
+    pub fn begin_guest_read(&self, stream_id: StreamId) -> Result<(), &'static str> {
+        // The stream's state is read first, then the reads under way, so that
+        // no lock is held over `engine_handoffs` (which `clear` takes first).
+        let open = {
+            let _state = self
+                .engine_handoffs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let claimed = self
+                .call_claims
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&stream_id);
+            claimed
+                || (!self
+                    .taken
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(&stream_id)
+                    && self
+                        .receivers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .contains_key(&stream_id))
+        };
+        if !open {
+            return Err("it is not a stream this request has open");
+        }
+        if !self
+            .guest_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(stream_id)
+        {
+            return Err("a read of this stream is under way");
+        }
+        Ok(())
+    }
+
+    /// The read of `stream_id` the code asked was answered (patch 61).
+    pub fn end_guest_read(&self, stream_id: StreamId) {
+        self.guest_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&stream_id);
     }
 
     /// Read the next chunk from a stream (async, called from scheduler)
@@ -1009,6 +1102,10 @@ impl StreamManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&stream_id);
+        self.ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&stream_id);
 
         self.waker.wake();
     }
@@ -1047,6 +1144,14 @@ impl StreamManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.reads_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.guest_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.ended
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();

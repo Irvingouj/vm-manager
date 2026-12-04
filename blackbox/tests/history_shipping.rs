@@ -34,8 +34,9 @@ use blackbox::history::{
 use blackbox::history_op::{changes_of, history_call};
 use blackbox::history_shipping::{
     BATCH_BYTES, BATCH_ROWS, Blocker, LONG_REQUEST, LockedHistory, assert_no_duplicates, batches,
-    count_now, inserted_title, install_transactions, max_id_now, postgres_version, records_holding,
-    report_path, run_steps, titled_like, titles_not_once, wait_count, wait_for_record_within,
+    count_now, execute_long, inserted_title, install_transactions, max_id_now, postgres_version,
+    records_holding, report_path, run_steps, titled_like, titles_not_once, wait_count,
+    wait_for_record_within,
 };
 use blackbox::own_database::{Migration, Own, OwnDatabase, assert_ok, literal, own_execute};
 use blackbox::people::{alice, bob};
@@ -64,23 +65,6 @@ fn execute_in_app(
 /// One `execute` in [`APP`].
 fn execute_ok(own: &Own, user: &User, actor: &str, sql: &str) -> (String, Value) {
     execute_in_app(own, user, APP, actor, sql)
-}
-
-/// One `execute` of a statement that changes many rows, waiting up to
-/// [`LONG_REQUEST`] for its answer; returns when it was answered.
-fn execute_long(own: &Own, application: &str, sql: &str) -> Instant {
-    let (_, answers) = own.run_body(
-        &alice(),
-        application,
-        &json!({ "calls": [own_execute("user", sql)] }),
-        LONG_REQUEST,
-    );
-    let answered = Instant::now();
-    assert_ok(
-        &answers[0],
-        &format!("the harness's own check: {sql} as the user"),
-    );
-    answered
 }
 
 /// Fails unless, once `vm.outbox` is empty (everything committed shipped,

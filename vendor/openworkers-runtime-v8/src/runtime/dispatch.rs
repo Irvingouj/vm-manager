@@ -23,6 +23,7 @@ use super::callback_handlers;
 use super::dispatch_binding_callbacks;
 use super::dispatch_ws_event;
 use super::stream_manager::StreamManager;
+use super::timer_table::TimerTable;
 
 type Callbacks = Rc<RefCell<HashMap<CallbackId, v8::Global<v8::Function>>>>;
 type WebSocketCallbacks = Rc<RefCell<HashMap<WebSocketId, v8::Global<v8::Function>>>>;
@@ -58,9 +59,15 @@ pub(crate) fn call_guest(
         return Guest::Returned;
     };
 
+    // Read to its bound (vendor/VENDORED.md, patch 63): the code's error
+    // is never copied whole for a line of the runtime's log.
     let text = tc
         .message()
-        .map(|m| m.get(&tc).to_rust_string_lossy(&tc))
+        .map(|m| {
+            let text = m.get(&tc);
+            crate::v8_helpers::read_to(&tc, text, crate::v8_helpers::ERROR_TEXT_BYTES)
+                .within(crate::v8_helpers::ERROR_TEXT_BYTES)
+        })
         .unwrap_or_else(|| "unknown exception".to_string());
     tracing::warn!("guest callback threw: {text}");
 
@@ -74,6 +81,8 @@ pub(crate) struct Tables<'a> {
     pub stream: &'a Callbacks,
     pub ws_event: &'a WebSocketCallbacks,
     pub stream_manager: &'a Arc<StreamManager>,
+    /// The request's timers (vendor/VENDORED.md, patch 60)
+    pub timers: &'a Arc<TimerTable>,
 }
 
 /// Answer one message, inside a scope whose context is already entered.
@@ -83,19 +92,21 @@ pub(crate) fn dispatch(
     msg: CallbackMessage,
 ) {
     match msg {
-        CallbackMessage::ExecuteTimeout(callback_id)
-        | CallbackMessage::ExecuteInterval(callback_id) => {
-            let context = scope.get_current_context();
-            let global = context.global(scope);
-            let key = v8::String::new(scope, "__executeTimer").unwrap();
-
-            if let Some(execute_fn_val) = global.get(scope, key.into())
-                && execute_fn_val.is_function()
-            {
-                let execute_fn: v8::Local<v8::Function> = execute_fn_val.try_into().unwrap();
-                let id_val = v8::Number::new(scope, callback_id as f64);
-                call_guest(scope, execute_fn, &[id_val.into()]);
+        // Patched (vendor/VENDORED.md, patch 60): a timer's message runs
+        // its callback only if the table still holds the timer it was sent
+        // for; a timeout leaves the table here, before its callback runs, so
+        // the callback (and what it resolves) finds its place given back.
+        CallbackMessage::ExecuteTimeout(callback_id, generation)
+        | CallbackMessage::ExecuteInterval(callback_id, generation) => {
+            if tables.timers.run(callback_id, generation) {
+                execute_timer(scope, callback_id);
             }
+        }
+
+        // A wait for room ends here, so the writer may wait again.
+        CallbackMessage::ExecuteWritable(callback_id, stream_id) => {
+            tables.timers.end_writable(stream_id);
+            execute_timer(scope, callback_id);
         }
 
         // A fetch settles once, so the side that does not answer is dropped with it.
@@ -144,6 +155,9 @@ pub(crate) fn dispatch(
         }
 
         CallbackMessage::StreamChunk(callback_id, stream_id, chunk) => {
+            // The read is answered: the next read of the stream may be asked
+            // (vendor/VENDORED.md, patch 61).
+            tables.stream_manager.end_guest_read(stream_id);
             let callback = tables.stream.borrow_mut().remove(&callback_id);
 
             if let Some(callback) = callback {
@@ -286,6 +300,21 @@ pub(crate) fn dispatch(
         CallbackMessage::WebSocketEvent(ws_id, incoming) => {
             dispatch_ws_event(scope, tables.ws_event, ws_id, incoming);
         }
+    }
+}
+
+/// Runs the glue's `__executeTimer(id)`, which calls the timer's callback.
+fn execute_timer(scope: &mut v8::ContextScope<v8::HandleScope>, callback_id: CallbackId) {
+    let context = scope.get_current_context();
+    let global = context.global(scope);
+    let key = v8::String::new(scope, "__executeTimer").unwrap();
+
+    if let Some(execute_fn_val) = global.get(scope, key.into())
+        && execute_fn_val.is_function()
+    {
+        let execute_fn: v8::Local<v8::Function> = execute_fn_val.try_into().unwrap();
+        let id_val = v8::Number::new(scope, callback_id as f64);
+        call_guest(scope, execute_fn, &[id_val.into()]);
     }
 }
 

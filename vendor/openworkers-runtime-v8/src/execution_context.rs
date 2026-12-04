@@ -178,6 +178,8 @@ impl ExecutionContext {
         let (scheduler_tx, scheduler_rx) = mpsc::unbounded_channel();
         let (callback_tx, callback_rx) = mpsc::unbounded_channel();
         let callback_notify = Arc::new(Notify::new());
+        // The request's one table of timers (vendor/VENDORED.md, patch 60)
+        let timers = Arc::new(crate::runtime::timer_table::TimerTable::new());
 
         let fetch_callbacks = Rc::new(RefCell::new(HashMap::new()));
         let fetch_error_callbacks = Rc::new(RefCell::new(HashMap::new()));
@@ -240,7 +242,12 @@ impl ExecutionContext {
             // Always setup native bindings (not in snapshot)
             bindings::setup_console(scope, log_callback.clone());
             bindings::setup_performance(scope);
-            bindings::setup_timers(scope, scheduler_tx.clone(), stream_manager.clone());
+            bindings::setup_timers(
+                scope,
+                scheduler_tx.clone(),
+                stream_manager.clone(),
+                Arc::clone(&timers),
+            );
             bindings::setup_fetch_helpers(scope); // Must be before setup_fetch
             bindings::setup_fetch(
                 scope,
@@ -353,6 +360,7 @@ impl ExecutionContext {
         let event_loop_callback_notify = callback_notify.clone();
         let cancel = CancellationToken::new();
         let event_loop_cancel = cancel.clone();
+        let event_loop_timers = Arc::clone(&timers);
 
         let event_loop_handle = tokio::spawn(async move {
             crate::runtime::run_event_loop(
@@ -362,6 +370,7 @@ impl ExecutionContext {
                 event_loop_stream_manager,
                 ops,
                 event_loop_cancel,
+                event_loop_timers,
             )
             .await;
         });
@@ -381,6 +390,7 @@ impl ExecutionContext {
             next_callback_id,
             fetch_response_tx,
             stream_manager,
+            timers,
             event_loop_handle,
             cancel,
             #[cfg(feature = "invoke")]
@@ -491,7 +501,7 @@ impl ExecutionContext {
                         let msg = tc_scope
                             .exception()
                             .and_then(|e| e.to_string(&tc_scope))
-                            .map(|s| s.to_rust_string_lossy(&tc_scope))
+                            .map(|s| error_text(&tc_scope, s))
                             .unwrap_or_else(|| "Unknown compile error".to_string());
                         // Patched (vendor/VENDORED.md, Patch 55): where the
                         // compiler stopped, as a frame of a stack, marked as
@@ -521,19 +531,7 @@ impl ExecutionContext {
                         // Patched (vendor/VENDORED.md): the error's stack when
                         // it has one, so the host can say where the script
                         // failed while loading; its text otherwise.
-                        let stack = tc_scope
-                            .stack_trace()
-                            .and_then(|s| s.to_string(&tc_scope))
-                            .map(|s| s.to_rust_string_lossy(&tc_scope))
-                            .filter(|s| !s.is_empty());
-                        let msg = stack.unwrap_or_else(|| {
-                            tc_scope
-                                .exception()
-                                .and_then(|e| e.to_string(&tc_scope))
-                                .map(|s| s.to_rust_string_lossy(&tc_scope))
-                                .unwrap_or_else(|| "Unknown runtime error".to_string())
-                        });
-                        Err(TerminationReason::Exception(msg))
+                        Err(TerminationReason::Exception(load_error(&tc_scope)))
                     }
                 }
             }
@@ -572,7 +570,7 @@ impl ExecutionContext {
                     let msg = tc_scope
                         .exception()
                         .and_then(|e| e.to_string(&tc_scope))
-                        .map(|s| s.to_rust_string_lossy(&tc_scope))
+                        .map(|s| error_text(&tc_scope, s))
                         .unwrap_or_else(|| "Failed to compile with code cache".to_string());
                     TerminationReason::Exception(msg)
                 })?;
@@ -587,19 +585,7 @@ impl ExecutionContext {
                         // Patched (vendor/VENDORED.md): the error's stack when
                         // it has one, so the host can say where the script
                         // failed while loading; its text otherwise.
-                        let stack = tc_scope
-                            .stack_trace()
-                            .and_then(|s| s.to_string(&tc_scope))
-                            .map(|s| s.to_rust_string_lossy(&tc_scope))
-                            .filter(|s| !s.is_empty());
-                        let msg = stack.unwrap_or_else(|| {
-                            tc_scope
-                                .exception()
-                                .and_then(|e| e.to_string(&tc_scope))
-                                .map(|s| s.to_rust_string_lossy(&tc_scope))
-                                .unwrap_or_else(|| "Unknown runtime error".to_string())
-                        });
-                        Err(TerminationReason::Exception(msg))
+                        Err(TerminationReason::Exception(load_error(&tc_scope)))
                     }
                 }
             }
@@ -735,6 +721,7 @@ impl ExecutionContext {
             stream: &self.request.stream_callbacks,
             ws_event: &self.request.ws_event_callbacks,
             stream_manager: &self.request.stream_manager,
+            timers: &self.request.timers,
         };
 
         let mut isolate = self.isolate();
@@ -780,7 +767,7 @@ impl ExecutionContext {
             if let Some(exception) = tc_scope.exception() {
                 let exception_string = exception
                     .to_string(&tc_scope)
-                    .map(|s| s.to_rust_string_lossy(&tc_scope))
+                    .map(|s| error_text(&tc_scope, s))
                     .unwrap_or_else(|| "Unknown exception".to_string());
                 tracing::warn!(
                     "Exception during microtask processing: {}",
@@ -1634,7 +1621,8 @@ impl ExecutionContext {
                 Some(_) => Ok(()),
                 None => Err(tc_scope
                     .exception()
-                    .map(|exception| exception.to_rust_string_lossy(&tc_scope))
+                    .and_then(|exception| exception.to_string(&tc_scope))
+                    .map(|text| error_text(&tc_scope, text))
                     .unwrap_or_else(|| "the execution was terminated".to_string())),
             }
         };
@@ -1686,9 +1674,11 @@ impl ExecutionContext {
         // (patch 53): the callbacks it registered and the answers that came.
         let first_event = std::mem::replace(&mut self.fresh, false);
 
-        // 4. Drain stale callbacks (timers/fetch from previous request)
+        // 4. Drain stale callbacks (timers/fetch from previous request), and
+        // forget the previous request's timers (patch 60)
         if !first_event {
             while self.request.callback_rx.try_recv().is_ok() {}
+            self.request.timers.reset();
         }
 
         // 5. Reset fetch_response_tx
@@ -1722,3 +1712,61 @@ impl ExecutionContext {
 }
 
 // ExecutionContext is tested through execute_pinned, in tests/.
+
+/// The text of the error a script's load threw: its stack when it has one,
+/// its text otherwise, read to [`crate::v8_helpers::ERROR_TEXT_BYTES`] and a
+/// character. A stack longer than that has its frames past what was read
+/// (they follow the message), so its frames are read from its end, and the
+/// place V8's message object says it was thrown (a line and a column) after
+/// them, behind [`crate::v8_helpers::FRAMES_PAST_BOUND`] (vendor/VENDORED.md,
+/// patch 63): the host finds the place of the throw in the bundle there.
+fn load_error(tc_scope: &v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>) -> String {
+    use crate::v8_helpers::{ERROR_TEXT_BYTES, FRAMES_PAST_BOUND, read_tail, read_to};
+    let stack = tc_scope
+        .stack_trace()
+        .and_then(|s| s.to_string(tc_scope))
+        .filter(|s| s.length() > 0);
+    let Some(stack) = stack else {
+        // No stack, so no frame to read: a text past the bound still ends
+        // with the mark, so that the last mark is always the runtime's.
+        let Some(read) = tc_scope
+            .exception()
+            .and_then(|e| e.to_string(tc_scope))
+            .map(|s| read_to(tc_scope, s, ERROR_TEXT_BYTES))
+        else {
+            return "Unknown runtime error".to_string();
+        };
+        let mut text = read.text;
+        if read.past {
+            text.push_str(FRAMES_PAST_BOUND);
+        }
+        return text;
+    };
+    let read = read_to(tc_scope, stack, ERROR_TEXT_BYTES);
+    if !read.past {
+        return read.text;
+    }
+    let mut text = read.text;
+    text.push_str(FRAMES_PAST_BOUND);
+    let tail = read_tail(tc_scope, stack, ERROR_TEXT_BYTES);
+    for frame in tail.lines().filter(|line| line.trim_start().starts_with("at ")) {
+        text.push('\n');
+        text.push_str(frame);
+    }
+    if let Some(message) = tc_scope.message()
+        && let Some(line) = message.get_line_number(tc_scope)
+    {
+        let column = message.get_start_column().saturating_add(1);
+        text.push_str(&format!("\n    at <anonymous>:{line}:{column}"));
+    }
+    text
+}
+
+/// An error's text (its stack, its message, what `toString` made of it), read
+/// out of the isolate to the bound of an `uncaught` record and the character
+/// after it (vendor/VENDORED.md, patch 63): the host cuts it there and says
+/// that it was cut. Every place the runtime reads the text of an exception
+/// reads it with this, so a thrown error of 16 MiB is never copied whole.
+pub(crate) fn error_text(scope: &v8::Isolate, text: v8::Local<v8::String>) -> String {
+    crate::v8_helpers::read_to(scope, text, crate::v8_helpers::ERROR_TEXT_BYTES).text
+}

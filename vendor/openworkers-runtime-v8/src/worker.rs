@@ -337,13 +337,19 @@ pub(crate) fn evaluate_in_context(
 
     let script_obj = v8::Script::compile(&tc, code_str, None).ok_or_else(|| {
         tc.exception()
-            .and_then(|e| e.to_string(&tc).map(|s| s.to_rust_string_lossy(&tc)))
+            .and_then(|e| {
+                e.to_string(&tc)
+                    .map(|s| crate::execution_context::error_text(&tc, s))
+            })
             .unwrap_or_else(|| "Compile error".to_string())
     })?;
 
     script_obj.run(&tc).ok_or_else(|| {
         tc.exception()
-            .and_then(|e| e.to_string(&tc).map(|s| s.to_rust_string_lossy(&tc)))
+            .and_then(|e| {
+                e.to_string(&tc)
+                    .map(|s| crate::execution_context::error_text(&tc, s))
+            })
             .unwrap_or_else(|| "Runtime error".to_string())
     })?;
 

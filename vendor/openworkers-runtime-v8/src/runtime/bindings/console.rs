@@ -16,7 +16,7 @@ pub fn log_callback_from_ops(ops: &OperationsHandle) -> LogCallback {
 }
 
 /// Native console log function
-/// Args: level (i32), message (String)
+/// Args: level (i32), message (a string)
 ///
 /// Bypasses the scheduler and calls the log callback directly.
 /// This is necessary because the scheduler runs via spawn_local on the same
@@ -24,8 +24,26 @@ pub fn log_callback_from_ops(ops: &OperationsHandle) -> LogCallback {
 /// the scheduler never gets a chance to process Log messages before the
 /// worker terminates. By calling the callback directly, logs are guaranteed
 /// to be sent before the worker completes.
+///
+/// Patched (vendor/VENDORED.md, patch 63): the line is read out of the
+/// isolate here, to the 65,536 bytes of a printed line and the one character
+/// after them (`v8_helpers::read_to`), whoever calls this native: a line of
+/// 32 MiB costs the copy of the bound, never of the line. The host cuts it
+/// at the bound and says that it was cut (`boundary::cut_line`).
 #[glue_v8::method(state = Rc<ConsoleState>)]
-fn console_log(_scope: &mut v8::PinScope, state: &Rc<ConsoleState>, level: i32, message: String) {
+fn console_log(
+    scope: &mut v8::PinScope,
+    state: &Rc<ConsoleState>,
+    level: i32,
+    message: v8::Local<v8::Value>,
+) {
+    let Some(line) =
+        crate::v8_helpers::read_value_to(scope, message, crate::v8_helpers::PRINTED_TEXT_BYTES)
+    else {
+        crate::v8_helpers::throw_type_error(scope, "a printed line must be a string");
+        return;
+    };
+    let message = line.text;
     let log_level = match level {
         0 => LogLevel::Error,
         1 => LogLevel::Warn,
@@ -59,15 +77,10 @@ pub fn setup_console(scope: &mut v8::PinScope, log_callback: LogCallback) {
     exec_js!(
         scope,
         r#"
-        // Patched (vendor/VENDORED.md, patch 59): a line reaches the host
-        // with no more than 65,537 UTF-16 units of it, so that a long line
-        // is not copied out of the isolate whole; the host cuts it at its
-        // bound in bytes (the engine's `boundary::PRINTED_BYTES`, 65,536)
-        // and says that it was cut.
-        function __bounded(line) {
-            return line.length > 65537 ? line.slice(0, 65537) : line;
-        }
-
+        // A line is read out of the isolate to its bound by the native
+        // itself (vendor/VENDORED.md, patch 63, which replaced patch 59's
+        // cut here): one mechanism, in the host, that the code's own call
+        // of __console_log meets as well.
         function __formatArg(a) {
             if (a instanceof Error) {
                 return a.stack || (a.name + ': ' + a.message);
@@ -86,22 +99,22 @@ pub fn setup_console(scope: &mut v8::PinScope, log_callback: LogCallback) {
 
         globalThis.console = {
             log: function(...args) {
-                __console_log(5, __bounded(args.map(__formatArg).join(' ')));
+                __console_log(5, args.map(__formatArg).join(' '));
             },
             info: function(...args) {
-                __console_log(2, __bounded(args.map(__formatArg).join(' ')));
+                __console_log(2, args.map(__formatArg).join(' '));
             },
             warn: function(...args) {
-                __console_log(1, __bounded(args.map(__formatArg).join(' ')));
+                __console_log(1, args.map(__formatArg).join(' '));
             },
             error: function(...args) {
-                __console_log(0, __bounded(args.map(__formatArg).join(' ')));
+                __console_log(0, args.map(__formatArg).join(' '));
             },
             debug: function(...args) {
-                __console_log(3, __bounded(args.map(__formatArg).join(' ')));
+                __console_log(3, args.map(__formatArg).join(' '));
             },
             trace: function(...args) {
-                __console_log(4, __bounded(args.map(__formatArg).join(' ')));
+                __console_log(4, args.map(__formatArg).join(' '));
             }
         };
     "#

@@ -31,6 +31,7 @@ use vibe_protocol::boundary::{
     HeaderText, LoadEnd, LoadError, PoolLimits, RequestBody, SubmitError, SubmitFailure,
     VERSION_LOAD_WAIT, VendorChunk, VersionCode, VersionKey,
 };
+use vibe_protocol::task::OwnedTask;
 
 /// Whether a request was told to stop: what its serving task watches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -418,6 +419,51 @@ pub struct LocalEngine {
     versions: Arc<Mutex<VersionTable>>,
     version_loader: Arc<Semaphore>,
     limits: PoolLimits,
+    give_back: GiveBack,
+}
+
+/// The most often the engine process gives the memory its requests freed
+/// back to the system, and so the longest after a request's end before it
+/// does (blackbox/CONTRACT.md, "The engine process gives back what its
+/// requests freed": within 10 seconds; the number chosen by the agent).
+const GIVE_BACK_EVERY: Duration = Duration::from_secs(5);
+
+/// Gives the memory the engine threads' requests freed back to the system
+/// (vendor/VENDORED.md, patch 64): after a request has ended, at most once a
+/// [`GIVE_BACK_EVERY`], never while no request has ended since the last time
+/// (a `Notify` keeps one permit for any number of ends). The call blocks
+/// while it walks the allocator's arenas, so it runs on the runtime's
+/// blocking pool, not on an engine thread nor on the thread that carries
+/// the wire. The task is the engine's: it ends with it.
+struct GiveBack {
+    ended: Arc<tokio::sync::Notify>,
+    _giving: OwnedTask,
+}
+
+impl GiveBack {
+    fn start() -> Self {
+        let ended = Arc::new(tokio::sync::Notify::new());
+        let told = Arc::clone(&ended);
+        let giving = OwnedTask::spawn(async move {
+            // An interval paces it: its first tick is at once, each later
+            // one a period after the one before, or at once when that is
+            // past (`Delay`), so two calls are never nearer than a period.
+            let mut pace = tokio::time::interval(GIVE_BACK_EVERY);
+            pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                told.notified().await;
+                pace.tick().await;
+                let _gave = tokio::task::spawn_blocking(
+                    openworkers_runtime_v8::memory::give_back_freed_memory,
+                )
+                .await;
+            }
+        });
+        Self {
+            ended,
+            _giving: giving,
+        }
+    }
 }
 
 /// How long the start of the engine waits for each thread's runtime to be
@@ -454,12 +500,14 @@ impl LocalEngine {
             versions: Arc::new(Mutex::new(VersionTable::new())),
             version_loader: Arc::new(Semaphore::new(1)),
             limits,
+            give_back: GiveBack::start(),
         };
         for index in 0..engine.limits.threads.get() {
             // The queue holds at most `queue_per_thread` waiting requests.
             let (sender, receiver) = mpsc::channel(engine.limits.queue_per_thread.max(1));
             let thread_engine = Arc::new(ThreadEngine {
                 limits: engine.limits.clone(),
+                ended: Arc::clone(&engine.give_back.ended),
             });
             let (finished, done) = oneshot::channel::<()>();
             let (ready, made) = oneshot::channel::<std::io::Result<()>>();
@@ -659,6 +707,8 @@ impl EngineInterface for LocalEngine {
 /// One set of engine threads, shared between their request futures.
 struct ThreadEngine {
     limits: PoolLimits,
+    /// Told when a request ends ([`GiveBack`]).
+    ended: Arc<tokio::sync::Notify>,
 }
 
 impl ThreadEngine {
@@ -713,6 +763,8 @@ impl ThreadEngine {
             completion.finish(outcome);
         }
         drop(permit);
+        // What the request freed is given back to the system soon after.
+        self.ended.notify_one();
     }
 
     async fn serve_request(&self, job: Job) -> EngineEnd {

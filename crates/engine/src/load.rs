@@ -6,6 +6,8 @@
 use openworkers_core::TerminationReason;
 use vibe_protocol::boundary::{LoadLimit, NotLoaded, Place, Thrown, UNCAUGHT_BYTES};
 
+use openworkers_runtime_v8::v8_helpers::FRAMES_PAST_BOUND;
+
 use crate::glue;
 
 /// What the runtime ends the text of a script that did not compile with
@@ -66,11 +68,28 @@ pub(crate) fn not_loaded(reason: &TerminationReason, bundle: Bundle) -> NotLoade
     }
 }
 
+/// The text the runtime read of an error, and the frames it put after a
+/// stack longer than [`UNCAUGHT_BYTES`] (vendor/VENDORED.md, patch 63): such
+/// a stack was read to that bound and a character, so its frames were not in
+/// what was read, and the runtime read them from the stack's end, with the
+/// place V8's message object gives last. Only the last mark counts, and only
+/// past the bound, where the code's own text cannot reach.
+fn read_back(text: &str) -> (&str, Option<&str>) {
+    if text.len() <= UNCAUGHT_BYTES {
+        return (text, None);
+    }
+    match text.rsplit_once(FRAMES_PAST_BOUND) {
+        Some((error, frames)) => (error, Some(frames)),
+        None => (text, None),
+    }
+}
+
 /// What a load that threw `text` (the error's stack, or its text) ended with.
 fn thrown(text: &str, bundle: Bundle) -> NotLoaded {
     if text == glue::NO_HANDLER {
         return NotLoaded::NoHandler;
     }
+    let (text, frames_past) = read_back(text);
     if let Some(compiled) = text.strip_suffix(COMPILING) {
         let at = compiled
             .lines()
@@ -82,9 +101,11 @@ fn thrown(text: &str, bundle: Bundle) -> NotLoaded {
             place: at,
         });
     }
-    let at = text
-        .lines()
-        .skip(1)
+    let frames = match frames_past {
+        Some(frames) => frames.lines().skip(1),
+        None => text.lines().skip(1),
+    };
+    let at = frames
         .filter_map(frame_place)
         .find_map(|at| bundle.place(at.line, at.column));
     let thrown = Thrown {
@@ -141,17 +162,24 @@ const PLATFORM: &str = "platform code";
 /// and in a request's `uncaught` alike: `text` (the runtime's, or what the
 /// prelude reported) with the frames of the bundle's first line given the
 /// bundle's columns, a frame in the platform's own code saying
-/// [`PLATFORM`], the compiler's mark not shown. Not cut: a request's error
-/// is kept whole in the program's `uncaught` record and cut where an entry
-/// of the logs is made; a load's is cut by [`refused_error`].
+/// [`PLATFORM`], the compiler's mark not shown. Not cut here: the caller
+/// cuts it at [`UNCAUGHT_BYTES`]. A text longer than that was read out of
+/// the engine to that bound and a character (vendor/VENDORED.md, patch 63):
+/// its last line is cut short, and is kept as it was written, since a frame
+/// cut short names no place.
 pub(crate) fn shown(text: &str, bundle: Bundle) -> String {
+    let (text, _) = read_back(text);
     let text = text.strip_suffix(COMPILING).unwrap_or(text);
+    let last_cut =
+        (text.len() > UNCAUGHT_BYTES).then(|| text.split('\n').count().saturating_sub(1));
     let mut out = String::with_capacity(text.len());
     for (n, line) in text.split('\n').enumerate() {
         if n > 0 {
             out.push('\n');
         }
-        let framed = (n > 0).then(|| frame_place(line)).flatten();
+        let framed = (n > 0 && last_cut != Some(n))
+            .then(|| frame_place(line))
+            .flatten();
         let Some(at) = framed else {
             out.push_str(line);
             continue;

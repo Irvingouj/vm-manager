@@ -8,6 +8,12 @@ use tokio::sync::mpsc;
 use v8;
 
 /// Native stream read - reads a chunk from a native stream
+///
+/// Patched (vendor/VENDORED.md, patch 61): the read is refused here, where
+/// it is asked, when the stream is not one the request has open or a read
+/// of it is under way: a `TypeError` is thrown and nothing is kept (no
+/// callback, no message, no task). So the reads waiting are at most one for
+/// each open stream.
 #[glue_v8::method(state = Rc<StreamState>)]
 fn native_stream_read(
     scope: &mut v8::PinScope,
@@ -15,6 +21,11 @@ fn native_stream_read(
     stream_id: u64,
     resolve: v8::Local<v8::Function>,
 ) {
+    if let Err(why) = state.manager.begin_guest_read(stream_id) {
+        crate::v8_helpers::throw_type_error(scope, &format!("reading stream {stream_id}: {why}"));
+        return;
+    }
+
     let resolve_global = v8::Global::new(scope.as_ref(), resolve);
 
     // Generate callback ID
@@ -43,13 +54,15 @@ fn native_stream_read(
 /// through a scheduler message: the guest may cancel its body and give it
 /// back in the same handler, and the response takes its stream before the
 /// scheduler would get to a message (vendor/VENDORED.md, patch 12).
+///
+/// Patched (vendor/VENDORED.md, patch 60): only here. The message the
+/// scheduler was also sent did the same `cancel_stream` again, which a
+/// cancel already done makes nothing of, and a million cancels in a turn
+/// were a million messages.
 #[glue_v8::method(state = Rc<StreamState>)]
 fn native_stream_cancel(scope: &mut v8::PinScope, state: &Rc<StreamState>, stream_id: u64) {
     let _ = scope;
     state.manager.cancel_stream(stream_id);
-    let _ = state
-        .scheduler_tx
-        .send(SchedulerMessage::StreamCancel(stream_id));
 }
 
 /// Setup native streaming operations
@@ -201,6 +214,11 @@ fn response_stream_write(
     // patch 12): writing to the request's body (a host-fed stream) would put
     // bytes the client never sent into a body the host sends back.
     only_guest_stream(state, stream_id, "a chunk written to the host")?;
+    // A stream ends once (patch 62): a chunk after its end or its error is
+    // not taken, and not copied.
+    if state.manager.has_ended(stream_id) {
+        return Ok(false);
+    }
     let len = chunk.byte_length();
     // A chunk the guest writes to the host is at most 64 KiB
     // (vendor/VENDORED.md, patch 7): a larger one is refused, an error thrown
@@ -224,20 +242,23 @@ fn response_stream_write(
 }
 
 /// End a response stream
+///
+/// Answers whether the end was taken (patch 62): an end after the stream's
+/// end or its error is not, and nothing is queued for it.
 #[glue_v8::method(state = Rc<ResponseStreamState>)]
 fn response_stream_end(
     scope: &mut v8::PinScope,
     state: &Rc<ResponseStreamState>,
     stream_id: u64,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let _ = scope;
     // Ending a host-fed stream from the guest would cut the request's own
     // body short (vendor/VENDORED.md, patch 12).
     only_guest_stream(state, stream_id, "ending a response stream")?;
-    let _ = state
+    Ok(state
         .manager
-        .try_write_chunk(stream_id, stream_manager::StreamChunk::Done);
-    Ok(())
+        .try_write_chunk(stream_id, stream_manager::StreamChunk::Done)
+        .is_ok())
 }
 
 /// Fail a response stream
@@ -245,22 +266,39 @@ fn response_stream_end(
 /// A guest that errors its own body has produced a truncated response, so the
 /// host has to receive an error rather than the clean end `response_stream_end`
 /// would write.
+///
+/// Patched (vendor/VENDORED.md, patch 62): a stream ends once, so an error
+/// after its end or its error is not taken (the answer is `false`) and its
+/// text is not read; the text of the one taken is read out of the isolate
+/// to at most `STREAM_ERROR_BYTES` (16,384), cut at a character's boundary
+/// (`v8_helpers::read_to`, patch 63).
 #[glue_v8::method(state = Rc<ResponseStreamState>)]
 fn response_stream_error(
     scope: &mut v8::PinScope,
     state: &Rc<ResponseStreamState>,
     stream_id: u64,
-    message: String,
-) -> Result<(), String> {
-    let _ = scope;
+    message: v8::Local<v8::Value>,
+) -> Result<bool, String> {
     // Failing a host-fed stream from the guest would fail the request's own
     // body (vendor/VENDORED.md, patch 12).
     only_guest_stream(state, stream_id, "failing a response stream")?;
-    let _ = state
+    if state.manager.has_ended(stream_id) {
+        return Ok(false);
+    }
+    let Some(text) = crate::v8_helpers::read_value_to(scope, message, STREAM_ERROR_BYTES) else {
+        return Err("failing a response stream: the message must be a string".to_owned());
+    };
+    let message = text.within(STREAM_ERROR_BYTES);
+    Ok(state
         .manager
-        .try_write_chunk(stream_id, stream_manager::StreamChunk::Error(message));
-    Ok(())
+        .try_write_chunk(stream_id, stream_manager::StreamChunk::Error(message))
+        .is_ok())
 }
+
+/// The most bytes of a stream's error the host keeps (blackbox/CONTRACT.md,
+/// "Limits per request": "The text of a stream's error is read to at most
+/// 16,384 bytes").
+pub const STREAM_ERROR_BYTES: usize = crate::v8_helpers::ERROR_TEXT_BYTES;
 
 /// Check if a response stream is closed
 #[glue_v8::method(state = Rc<ResponseStreamState>)]

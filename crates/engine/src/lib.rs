@@ -24,3 +24,14 @@ const _: () = assert!(
     vibe_protocol::boundary::OUT_OF_MEMORY_EXIT_CODE
         == openworkers_runtime_v8::security::OUT_OF_MEMORY_EXIT_CODE
 );
+
+// The runtime reads a printed line and an error's text out of the engine to
+// the bounds the program's records keep (vendor/VENDORED.md, patch 63): the
+// same numbers, held here at compile time.
+const _: () = assert!(
+    vibe_protocol::boundary::PRINTED_BYTES
+        == openworkers_runtime_v8::v8_helpers::PRINTED_TEXT_BYTES
+);
+const _: () = assert!(
+    vibe_protocol::boundary::UNCAUGHT_BYTES == openworkers_runtime_v8::v8_helpers::ERROR_TEXT_BYTES
+);

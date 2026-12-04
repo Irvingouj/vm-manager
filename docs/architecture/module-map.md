@@ -38,7 +38,7 @@ The compiler holds that boundary; `blackbox/tests/structure_crates.rs` holds it 
 - `glue`: the glue an Application's script is wrapped in (`prelude.js`, then the script, then the line that hands it to the runtime; for a load, the line that looks for the handler as a request does, `load_script`).
 - `load`: what the load of a bundle ended with (blackbox/CONTRACT.md, "A Version is made only of a bundle that loads"), read from what the runtime said: the reason (`boundary::NotLoaded`), the error with its stack's lines the bundle's, and where in the bundle it is (the prelude's columns taken off the first line, the epilogue's line left out); and how an error of the Application's code is shown, in a load's refusal and in a request's `uncaught` alike (`shown`: the bundle's columns on its first line, `platform code` for a frame of the platform's code). Before `host`, which shows the errors the prelude reports through it.
 - `host`: the host side of the natives Application code calls, as the vendored runtime's `OperationsHandler`: a call is put to the program (`boundary::Program`).
-- `local`: `LocalEngine`, the vendored runtime's worker threads and their bounded queues, the Versions installed, the bound on what one request's calls hold.
+- `local`: `LocalEngine`, the vendored runtime's worker threads and their bounded queues, the Versions installed, the bound on what one request's calls hold, and the giving back of what requests freed (`GiveBack`, at most once in 5 s after a request's end).
 - `child`: the engine process: its two channels on standard input and output, the engine process's side of the wire, `run` and `EngineProcessError`.
 <!-- engine-order:end -->
 

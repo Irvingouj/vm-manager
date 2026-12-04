@@ -72,6 +72,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -1042,7 +1043,12 @@ impl PlatformGateway {
             parsed: statement::Parsed::none(),
             refusal,
             transaction: None,
-            history: Some(Box::new(read)),
+            history: Some(Box::new(HistoryWork {
+                read,
+                began: tokio::time::Instant::now(),
+                entry: None,
+                shipped: None,
+            })),
             _held: held,
             log: Arc::clone(&self.log),
             own: Arc::clone(&self.own),
@@ -1052,7 +1058,55 @@ impl PlatformGateway {
             return self.refused_unawaited(work);
         }
         let refused = work.refusal.as_ref().map(|r| r.reason);
-        self.dispatch(work, refused, Work::run)
+        if work.refusal.is_some() {
+            return self.dispatch(work, refused, Work::run);
+        }
+        // An allowed read waits for the shipment first, holding no place of
+        // the operations (blackbox/CONTRACT.md, "A read of `history` that
+        // waits for a shipment holds no place while it waits"), then asks
+        // for its place as every operation does.
+        // Its entry is written before it waits and completed by its task;
+        // a read that gets no place has its entry completed here.
+        let ran = Arc::new(AtomicBool::new(false));
+        let running = Arc::clone(&ran);
+        let placed = self.placed_then(move |work: Work| {
+            running.store(true, Ordering::SeqCst);
+            work.run()
+        });
+        let mut work = work;
+        Decision::pending(refused, async move {
+            let Some(id) = work.begin_history().await else {
+                return Said::refusal(&Refusal::log_unavailable(None));
+            };
+            work.wait_for_shipment().await;
+            let log = Arc::clone(&work.log);
+            let in_flight = Arc::clone(&work.in_flight);
+            let activity = work.activity;
+            let answer = placed(work).await;
+            if !ran.load(Ordering::SeqCst) {
+                let end = transaction::RequestEnd {
+                    in_flight: &in_flight,
+                    activity,
+                };
+                let unavailable = Failed::unavailable();
+                let error = if end.has_ended() {
+                    transaction::ended_reason(&in_flight).word()
+                } else {
+                    unavailable.entry_word()
+                };
+                let ending = Ending {
+                    outcome: oplog::Outcome::Failed,
+                    error: Some(error),
+                    rows: None,
+                    duration: None,
+                    began_nothing: false,
+                };
+                if let Err(error) = log.finish(id, &ending).await {
+                    On::Own.unlogged(&in_flight, &error);
+                }
+            }
+            answer
+        })
     }
 
     /// The Authorization decision for an operation needing `needed` on
@@ -1278,24 +1332,55 @@ impl PlatformGateway {
         F: FnOnce(W) -> Fut + Send + 'static,
         Fut: Future<Output = Said> + Send + 'static,
     {
+        Decision::pending(refused, self.placed_then(task)(work))
+    }
+
+    /// What [`PlatformGateway::dispatch`] answers with, for a `work` given
+    /// later: its place asked for (its Application's share, then the
+    /// program's), then `task` run on it in a task of its own.
+    fn placed_then<W, F, Fut>(
+        &self,
+        task: F,
+    ) -> impl FnOnce(W) -> Pin<Box<dyn Future<Output = Said> + Send>> + Send + 'static
+    where
+        W: Dispatched,
+        F: FnOnce(W) -> Fut + Send + 'static,
+        Fut: Future<Output = Said> + Send + 'static,
+    {
         let operations = Arc::clone(&self.operations);
-        // A refusal `grants-unknown`: once it is answered, its task reads
-        // the Resource's Grants back, so that the operations after it are
-        // decided by the Grants the database has once the write is
-        // settled.
-        let read_back = match (work.refusal(), work.on()) {
-            (
-                Some(refusal),
-                On::Resource {
-                    resource: Some(resource),
-                    ..
-                },
-            ) if refusal.reason == GRANTS_UNKNOWN => {
-                Some((Arc::clone(&self.resources), Arc::clone(resource)))
-            }
-            _ => None,
-        };
-        let answer = async move {
+        let resources = Arc::clone(&self.resources);
+        move |work: W| {
+            // A refusal `grants-unknown`: once it is answered, its task reads
+            // the Resource's Grants back, so that the operations after it are
+            // decided by the Grants the database has once the write is
+            // settled.
+            let read_back = match (work.refusal(), work.on()) {
+                (
+                    Some(refusal),
+                    On::Resource {
+                        resource: Some(resource),
+                        ..
+                    },
+                ) if refusal.reason == GRANTS_UNKNOWN => Some((resources, Arc::clone(resource))),
+                _ => None,
+            };
+            Box::pin(Self::placed(operations, work, read_back, task))
+        }
+    }
+
+    /// `task` on `work` once its place is taken; see [`PlatformGateway::placed_then`].
+    async fn placed<W, F, Fut>(
+        operations: Arc<Operations>,
+        work: W,
+        read_back: Option<(Arc<Resources>, Arc<Resource>)>,
+        task: F,
+    ) -> Said
+    where
+        W: Dispatched,
+        F: FnOnce(W) -> Fut + Send + 'static,
+        Fut: Future<Output = Said> + Send + 'static,
+    {
+        {
             let permits = Arc::clone(&operations.permits);
             let deadline = tokio::time::Instant::now() + PERMIT_WAIT;
             // The places first: a call that finds them free takes them,
@@ -1359,8 +1444,7 @@ impl PlatformGateway {
                 Ok(Ok(answer)) => answer,
                 Ok(Err(_)) | Err(_) => Failed::unavailable().into(),
             }
-        };
-        Decision::pending(refused, answer)
+        }
     }
 }
 
@@ -1673,6 +1757,21 @@ impl On {
     }
 }
 
+/// A `history`: what it reads, when its time began, and how its wait for
+/// the shipment ended.
+struct HistoryWork {
+    read: HistoryRead,
+    /// When it was decided: its wait for the shipment, its wait for a place
+    /// and its statements count to [`HISTORY_TIME`] from here.
+    began: tokio::time::Instant,
+    /// Its Operation log entry, begun when it was decided, before it waits
+    /// ([`Work::begin_history`]); `None` until then.
+    entry: Option<i64>,
+    /// How the wait for the shipment ended, before its place was asked for
+    /// ([`Work::wait_for_shipment`]); `None` until then.
+    shipped: Option<Result<(), Failure>>,
+}
+
 /// One `query` or `execute`, decided, to be logged and run.
 struct Work {
     kind: Kind,
@@ -1691,7 +1790,7 @@ struct Work {
     /// by its id; `None` outside one.
     transaction: Option<Arc<str>>,
     /// What a `history` reads; `None` for every other operation.
-    history: Option<Box<HistoryRead>>,
+    history: Option<Box<HistoryWork>>,
     /// The call's place among what its request and the program hold of
     /// calls not yet answered (blackbox/CONTRACT.md, "A host call's
     /// arguments are bounded"): read by no one, only held — given back
@@ -1728,7 +1827,49 @@ impl Work {
         }
     }
 
-    async fn run(self) -> Said {
+    /// A `history`'s Operation log entry, begun before it waits for the
+    /// shipment (so it is there, `unfinished`, while the read is held up):
+    /// its id, or `None` when the log could not be written (said in the
+    /// program's log).
+    async fn begin_history(&mut self) -> Option<i64> {
+        let id = match self.log.begin(&self.entry()).await {
+            Ok(id) => id,
+            Err(error) => {
+                self.target.unlogged(&self.in_flight, &error);
+                return None;
+            }
+        };
+        if let Some(history) = self.history.as_mut() {
+            history.entry = Some(id);
+        }
+        Some(id)
+    }
+
+    /// A `history`'s wait for the shipment, holding no place of the
+    /// operations; given up with its request, as its statements are.
+    async fn wait_for_shipment(&mut self) {
+        let Self {
+            history,
+            own,
+            in_flight,
+            activity,
+            ..
+        } = self;
+        let Some(history) = history.as_mut() else {
+            return;
+        };
+        let end = transaction::RequestEnd {
+            in_flight,
+            activity: *activity,
+        };
+        let deadline = history.began + HISTORY_TIME;
+        history.shipped = Some(
+            own.wait_for_shipment(&in_flight.application, deadline, &end)
+                .await,
+        );
+    }
+
+    async fn run(mut self) -> Said {
         if let Some(refusal) = &self.refusal {
             if let Err(error) = self.log.refused(&self.entry(), refusal.reason).await {
                 self.target.unlogged(&self.in_flight, &error);
@@ -1792,8 +1933,8 @@ impl Work {
                 }
             }
         };
-        if let Some(read) = &self.history {
-            return self.read_history(&pool, read).await;
+        if let Some(history) = self.history.take() {
+            return self.read_history(&pool, *history).await;
         }
         if let Err(refused) = check::check_parsed(&self.parsed) {
             return self.failed_unsent(Failed::statement(&refused)).await;
@@ -1873,17 +2014,21 @@ impl Work {
         transaction::ended_answer(reason)
     }
 
-    /// `history`, allowed: its entry written before anything is read, the
-    /// read ([`OwnDatabases::read_history`]) within [`HISTORY_TIME`],
-    /// shipment included, and the entry completed with the number of
-    /// changes answered.
-    async fn read_history(&self, pool: &Pool, read: &HistoryRead) -> Said {
-        let id = match self.log.begin(&self.entry()).await {
-            Ok(id) => id,
-            Err(error) => {
-                self.target.unlogged(&self.in_flight, &error);
-                return Said::refusal(&Refusal::log_unavailable(None));
-            }
+    /// `history`, allowed, its place taken once the shipment it waited for
+    /// was made: its entry written before anything is read, the read
+    /// ([`OwnDatabases::read_history`]) within what is left of
+    /// [`HISTORY_TIME`], and the entry completed with the number of changes
+    /// answered.
+    async fn read_history(&self, pool: &Pool, history: HistoryWork) -> Said {
+        let HistoryWork {
+            read,
+            began,
+            entry,
+            shipped,
+        } = history;
+        // Begun when it was decided ([`Work::begin_history`]).
+        let Some(id) = entry else {
+            return Said::refusal(&Refusal::log_unavailable(None));
         };
         let label = Label {
             user: &self.in_flight.user.id,
@@ -1891,26 +2036,32 @@ impl Work {
             request: &self.in_flight.request,
             actor: Some(self.actor.into()),
         };
-        let started = tokio::time::Instant::now();
-        let deadline = started + HISTORY_TIME;
+        let started = began;
+        let deadline = began + HISTORY_TIME;
         // Given up with its request, as a statement is (the same signal).
         let end = transaction::RequestEnd {
             in_flight: &self.in_flight,
             activity: self.activity,
         };
-        let read = tokio::time::timeout_at(
-            deadline,
-            self.own.read_history(
-                &self.in_flight.application,
-                pool,
-                read,
-                label,
+        let read = match shipped {
+            Some(Ok(())) => tokio::time::timeout_at(
                 deadline,
-                &end,
-            ),
-        )
-        .await
-        .unwrap_or(Err(Failure::Limit(crate::executor::Limit::Time)));
+                self.own.read_history(
+                    &self.in_flight.application,
+                    pool,
+                    &read,
+                    label,
+                    deadline,
+                    &end,
+                ),
+            )
+            .await
+            .unwrap_or(Err(Failure::Limit(crate::executor::Limit::Time))),
+            Some(Err(failure)) => Err(failure),
+            // Not reached: an allowed read waits for the shipment before
+            // its place is asked for.
+            None => Err(Failure::Unavailable),
+        };
         if read.is_err() && end.has_ended() {
             return self
                 .given_up(id, transaction::ended_reason(&self.in_flight))

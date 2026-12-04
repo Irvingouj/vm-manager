@@ -824,9 +824,13 @@ pub fn read_response_object(
     }
 
     if tc.exception().is_some() {
+        // Read to its bound (vendor/VENDORED.md, patch 63)
         let text = tc
             .message()
-            .map(|message| message.get(&tc).to_rust_string_lossy(&tc))
+            .map(|message| {
+                let text = message.get(&tc);
+                crate::execution_context::error_text(&tc, text)
+            })
             .unwrap_or_else(|| "unknown exception".to_string());
 
         return Err(format!("the answer could not be read: {text}"));

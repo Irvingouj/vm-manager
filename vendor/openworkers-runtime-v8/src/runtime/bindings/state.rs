@@ -18,6 +18,8 @@ pub struct TimerState {
     /// the guest made, refused here inside the guest's call
     /// (vendor/VENDORED.md, patch 12).
     pub manager: std::sync::Arc<super::super::stream_manager::StreamManager>,
+    /// The request's one table of timers (vendor/VENDORED.md, patch 60)
+    pub timers: Arc<super::super::timer_table::TimerTable>,
 }
 
 /// State for console logging (bypasses scheduler, uses direct callback)

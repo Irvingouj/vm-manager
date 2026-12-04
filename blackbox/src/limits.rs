@@ -302,6 +302,16 @@ impl Limited {
         answer.json()["answer"].clone()
     }
 
+    /// The `printed` records of the request `response` answers.
+    pub fn printed_of(&self, response: &Response) -> Vec<Value> {
+        self.vm()
+            .records_of(response)
+            .printed()
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
     /// Fails unless the next request to [`APP`] and one to [`OTHER`] are
     /// served.
     pub fn assert_still_served(&self) {
