@@ -377,6 +377,9 @@ pub struct OwnDatabases {
     /// `<p>`, which begins every own database's and role's name.
     prefix: String,
     limits: executor::Limits,
+    /// The installation's limits, which each runtime pool's statements take
+    /// theirs from.
+    current: Arc<crate::limits::Current>,
     /// Every ready own database, by Application: one entry per Application
     /// that has had a Version, as the registry holds one serving Version
     /// per Application. Held only for a lookup or an insert, never across
@@ -423,6 +426,7 @@ impl OwnDatabases {
         platform: Arc<PlatformDatabase>,
         address: &DatabaseAddress,
         vault: Option<Arc<Vault>>,
+        current: Arc<crate::limits::Current>,
     ) -> Result<Self, DbError> {
         let rows = platform
             .pool()
@@ -502,6 +506,7 @@ impl OwnDatabases {
                 size: RUNTIME_POOL_SIZE,
                 ..executor::Limits::default()
             },
+            current,
             known: RwLock::new(known),
             unusable: RwLock::new(unusable),
             forgotten: Mutex::new(HashMap::new()),
@@ -978,6 +983,7 @@ impl OwnDatabases {
                 Levels::Both,
                 target,
                 self.limits.clone(),
+                Arc::clone(&self.current),
             )
             .with_identity_key(identity),
         );

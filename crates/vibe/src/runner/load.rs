@@ -14,9 +14,9 @@ use std::time::Duration;
 
 use crate::app_logs::{Phase, UNCAUGHT_BYTES};
 use crate::boundary::{
-    self, Code, EngineEnd, EngineLimits, EngineMessage, EngineRequest, LoadEnd, LoadLimit,
-    LoadReason, NotLoaded, ProcessEnd, RequestBody as BoundaryBody, RequestHead, RequestMethod,
-    SubmitError, VersionCode, VersionKey,
+    self, Code, EngineEnd, EngineMessage, EngineRequest, LoadEnd, LoadLimit, LoadReason, NotLoaded,
+    ProcessEnd, RequestBody as BoundaryBody, RequestHead, RequestMethod, SubmitError, VersionCode,
+    VersionKey,
 };
 use crate::gateway::Transactions;
 use crate::load::{LoadFuture, Loader, Loading, Refusal};
@@ -54,8 +54,12 @@ impl RequestRunner {
         bundle: &str,
     ) -> Loading {
         let taken = tokio::time::Instant::now();
+        // `request-time`, `request-cpu` and `request-memory` as they are set
+        // at this moment (blackbox/CONTRACT.md, "Limits per request: The
+        // limits").
+        let set = self.current.now();
         let limit = taken
-            .checked_add(self.limits.deadline)
+            .checked_add(set.request_time())
             .unwrap_or_else(tokio::time::Instant::now);
         let number = self.loads.fetch_add(1, Ordering::Relaxed);
         let key = VersionKey {
@@ -80,7 +84,7 @@ impl RequestRunner {
             fetches: crate::outbound::Turns::default(),
             ends: std::sync::OnceLock::new(),
         });
-        let loading = self.load_in(&in_flight, key, bundle, limit).await;
+        let loading = self.load_in(&in_flight, key, bundle, limit, set).await;
         end_request(&in_flight);
         loading
     }
@@ -91,6 +95,7 @@ impl RequestRunner {
         key: VersionKey,
         bundle: &str,
         limit: tokio::time::Instant,
+        set: crate::limits::LimitSet,
     ) -> Loading {
         let head = RequestHead {
             request: in_flight.request.to_string(),
@@ -102,12 +107,7 @@ impl RequestRunner {
             headers: Vec::new(),
             has_body: false,
             content_length: None,
-            limits: EngineLimits {
-                deadline: self.limits.deadline,
-                cpu: self.limits.cpu,
-                heap_max_mb: self.limits.heap_max_mb,
-                max_body_bytes: self.limits.max_body_bytes,
-            },
+            limits: super::engine_limits(set),
         };
         let program: Arc<dyn boundary::Program> = Arc::new(RequestProgram::for_load(
             Arc::clone(in_flight),
@@ -187,7 +187,9 @@ impl RequestRunner {
                 EngineMessage::Ended(EngineEnd::ProcessEnded(ProcessEnd::Fault)) => {
                     return self.refused(in_flight, NotLoaded::NotFinished(LoadLimit::Fault));
                 }
-                EngineMessage::Ended(EngineEnd::Failed | EngineEnd::Answered(_)) => {
+                EngineMessage::Ended(
+                    EngineEnd::Failed | EngineEnd::Answered(_) | EngineEnd::Limit(_),
+                ) => {
                     return self.refused(in_flight, NotLoaded::NotFinished(LoadLimit::Fault));
                 }
             }
@@ -351,7 +353,7 @@ mod tests {
         let gateway: Arc<dyn Gateway> = Arc::clone(&seen) as Arc<dyn Gateway>;
         let runner = RequestRunner {
             engine: Arc::clone(&engine) as Arc<dyn Engine>,
-            limits: super::super::Limits::for_one_load(),
+            current: crate::limits::Current::fixed(crate::limits::LimitSet::DEFAULTS),
             gateway,
             program_slots: Arc::new(Semaphore::new(1)),
             program_tasks: Mutex::new(Vec::new()),

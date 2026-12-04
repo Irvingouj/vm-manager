@@ -88,8 +88,10 @@
 //   GET /whoami            ctx.user().
 //   GET /flood?url=&n=&pad=&settle=
 //       n calls made in a loop, none awaited, each with a header of `pad`
-//       bytes; then every one awaited (or, with `settle` ms, only that long):
-//       { resolved, refused: { reason: n }, failed: { kind: n }, pending }.
+//       bytes; then every one awaited (or, with `settle` ms, only that long;
+//       or, with `still` ms, until the number not yet answered has not
+//       changed for that long): { resolved, refused: { reason: n },
+//       failed: { kind: n }, pending }.
 //   GET /hold-then-read?url=&ms=
 //       the answer's headers, then nothing for `ms`, then the body read:
 //       { status, readFailed?, length }.
@@ -101,6 +103,23 @@
 const enc = new TextEncoder();
 const message = (e) => String((e && e.message) || e);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Resolves once `count()` has not changed for `still` ms (looked at every
+// 50 ms): the calls that are answered at all have been.
+const untilStill = async (count, still) => {
+  let last = count();
+  let since = Date.now();
+  for (;;) {
+    await sleep(50);
+    const now = count();
+    if (now !== last) {
+      last = now;
+      since = Date.now();
+    } else if (Date.now() - since >= still) {
+      return;
+    }
+  }
+};
 
 const json = (value, status = 200) =>
   new Response(JSON.stringify(value), {
@@ -864,6 +883,7 @@ globalThis.default = {
           );
         }
         if (q("settle")) await Promise.race([Promise.all(calls), sleep(Number(q("settle")))]);
+        else if (q("still")) await Promise.race([Promise.all(calls), untilStill(() => settled, Number(q("still")))]);
         else await Promise.all(calls);
         counts.pending = n - settled;
         return json(counts);
@@ -1064,6 +1084,7 @@ globalThis.default = {
           );
         }
         if (q("settle")) await Promise.race([Promise.all(calls), sleep(Number(q("settle")))]);
+        else if (q("still")) await Promise.race([Promise.all(calls), untilStill(() => settled, Number(q("still")))]);
         else await Promise.all(calls);
         return json({ counts, pending: n - settled });
       }

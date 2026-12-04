@@ -261,6 +261,10 @@ struct EntryWords {
     status: u64,
     printed: Vec<PrintedWords>,
     uncaught: Vec<String>,
+    /// The limits the request reached (an installation from before them
+    /// has none).
+    #[serde(default)]
+    limits: Vec<crate::app_logs::LimitRecord>,
     truncated: bool,
     dropped_before: u64,
 }
@@ -313,6 +317,26 @@ fn entry_words(entry: &Open, text: &mut String) {
     }
     for error in &entry.uncaught {
         lines(text, "  uncaught: ", "      ", error);
+    }
+    for record in &entry.limits {
+        writeln!(text, "  {}", limit_words(record)).ok();
+    }
+}
+
+/// A record of `limits` in words: `limit: rows (query), 3 times`.
+pub(super) fn limit_words(record: &crate::app_logs::LimitRecord) -> String {
+    let times = if record.times == 1 {
+        "once".to_owned()
+    } else {
+        format!("{} times", record.times)
+    };
+    match record.operation {
+        Some(operation) => format!(
+            "limit: {} ({}), {times}",
+            record.limit.word(),
+            operation.word()
+        ),
+        None => format!("limit: {}, {times}", record.limit.word()),
     }
 }
 

@@ -184,8 +184,14 @@ async fn load_here(manifest: &Manifest, bundle: &str, who: &Who) -> Result<Loadi
         Vec::new(),
     );
     let gateway: Arc<dyn Gateway> = Arc::new(NoRequestGateway);
-    let runner = RequestRunner::start(&runner::Limits::for_one_load(), &gateway)
-        .map_err(|error| failed(&format!("cannot start an engine process ({error})")))?;
+    // The `load` check runs under the defaults (blackbox/CONTRACT.md,
+    // "Limits per request: The local run").
+    let runner = RequestRunner::start(
+        &runner::Limits::for_one_load(),
+        crate::limits::Current::fixed(crate::limits::LimitSet::DEFAULTS),
+        &gateway,
+    )
+    .map_err(|error| failed(&format!("cannot start an engine process ({error})")))?;
     let loading = runner.load_bundle(&name, &user, bundle).await;
     runner.stop(STOP_WAIT).await;
     Ok(loading)

@@ -151,6 +151,18 @@ Options:
   -h, --help  Print help
 ```
 
+### `vibe limits`
+
+```text
+The limits of every request here (its time, CPU, memory, calls, response and statements), each with its unit and default, and who set it
+
+Usage: vibe limits [OPTIONS]
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
 
 ## Running it on your computer
 
@@ -567,6 +579,7 @@ Commands:
   enable            Enable a disabled Application: it is served again by the Version that serves now
   operation-log     Read the Operation log, newest page first, filtered
   outbound          Allow Applications to call a host, or stop allowing it: add, remove
+  limits            Set a limit of every request, or put it back to its default: set, reset
   resources         Every Resource of the installation, a page at a time, or one by name: its logins (never their values), whether it is served, its Grants and its place
   resource          Register a Resource, replace its logins, or change its description, owner and contact
   grant             Give a person, a Group or everyone signed in access to a Resource, or change its level
@@ -804,6 +817,53 @@ Usage: vibe admin outbound remove [OPTIONS] <HOST>
 
 Arguments:
   <HOST>  The entry: a name, a name with a port, a wildcard (`*.example.com`), or an address (`203.0.113.7`, `[2001:db8::7]`), each with or without a port
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+### `vibe admin limits`
+
+```text
+Set a limit of every request, or put it back to its default: set, reset
+
+Usage: vibe admin limits <COMMAND>
+
+Commands:
+  set    Set a limit: from the next request on, in every Application, nothing deployed again
+  reset  Put a limit back to its default: from the next request on
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+### `vibe admin limits set`
+
+```text
+Set a limit: from the next request on, in every Application, nothing deployed again
+
+Usage: vibe admin limits set [OPTIONS] <NAME> <VALUE>
+
+Arguments:
+  <NAME>   The limit's name, as `vibe limits` lists them
+  <VALUE>  The whole number, in the limit's unit
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+### `vibe admin limits reset`
+
+```text
+Put a limit back to its default: from the next request on
+
+Usage: vibe admin limits reset [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  The limit's name, as `vibe limits` lists them
 
 Options:
       --json  Print exactly one JSON object on standard output
@@ -1169,6 +1229,7 @@ Commands:
   resources     Every registered Resource: its description, your Access level, and whom to ask
   groups        The Groups of the platform, by name, with their descriptions: the Groups Platform administrators keep here, which can be named where access is given
   outbound      The hosts Applications may call, as the Platform administrators listed them, and who added each
+  limits        The limits of every request here (its time, CPU, memory, calls, response and statements), each with its unit and default, and who set it
   applications  The Applications you contribute to and those shared with you: name, description, address, and which is which
   show          An Application: its address, serving Version, Contributors and whom it is shared with
   share         Share the Application: let people, Groups or everyone signed in open it (--user, --email, --group, --everyone; each as often as needed)

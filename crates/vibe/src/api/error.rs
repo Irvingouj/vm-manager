@@ -363,6 +363,9 @@ pub(crate) enum ApiError {
     /// `404`: no such Version.
     #[error("no such Version")]
     NoVersion,
+    /// `404`: no limit of this name.
+    #[error("no such limit")]
+    NoLimit,
     /// `409`: the stand-in sign-in is on, which cannot be with OIDC.
     #[error("the stand-in sign-in is on")]
     StandInSignIn,
@@ -614,7 +617,8 @@ impl ApiError {
             | Self::NoApplication
             | Self::NoResource
             | Self::NoGroup
-            | Self::NoVersion => StatusCode::NOT_FOUND,
+            | Self::NoVersion
+            | Self::NoLimit => StatusCode::NOT_FOUND,
             Self::StandInSignIn
             | Self::NoSecretKey(_)
             | Self::SignInNotConfirmed
@@ -681,7 +685,8 @@ impl ApiError {
             | Self::NoApplication
             | Self::NoResource
             | Self::NoGroup
-            | Self::NoVersion => RefusalReason::NotFound,
+            | Self::NoVersion
+            | Self::NoLimit => RefusalReason::NotFound,
             Self::StandInSignIn => RefusalReason::StandInSignIn,
             Self::NoSecretKey(_) => RefusalReason::NoSecretKey,
             Self::SignInNotConfirmed => RefusalReason::SignInNotConfirmed,
@@ -751,7 +756,7 @@ impl ApiError {
             ),
             Self::NoToolCredential => "this request was not signed in with a tool credential, so there is none to end: send it with the credential in `Authorization: Bearer`".to_owned(),
             Self::OidcNotConnected => "OIDC is not connected: a Platform administrator connects it with `vibe admin connect-oidc`".to_owned(),
-            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/resources/<name>/location, /v1/outbound-hosts, /v1/outbound-hosts/<entry>, /v1/operation-log, /v1/administrators, /v1/groups, /v1/groups/<name>, /v1/groups/<name>/members and /v1/directory-groups".to_owned(),
+            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/resources/<name>/location, /v1/outbound-hosts, /v1/outbound-hosts/<entry>, /v1/operation-log, /v1/administrators, /v1/groups, /v1/groups/<name>, /v1/groups/<name>/members, /v1/directory-groups, /v1/limits and /v1/limits/<name>".to_owned(),
             Self::NoVersion => "no such Version: list the Application's Versions at /v1/applications/<name>/versions".to_owned(),
             Self::StandInSignIn => "this installation was started with --stand-in-sign-in, which cannot be on together with OIDC: start it without the stand-in to connect OIDC".to_owned(),
             Self::NoSecretKey(Sealing::Oidc) => "this installation was started without an installation's key (VIBE_SECRET_KEY), so it can keep no client secret: start it with one, then connect OIDC".to_owned(),
@@ -832,6 +837,10 @@ impl ApiError {
                 named.stored_name()
             ),
             Self::NoGroup => "no such Group of the platform: `vibe groups` lists them".to_owned(),
+            Self::NoLimit => format!(
+                "no such limit: the limits are {}",
+                crate::limits::LimitName::listed()
+            ),
             Self::TooManyMembers(added) => format!(
                 "adding {} would give the Group more than {} members: remove some in the same request; nothing was changed",
                 described(added),

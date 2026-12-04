@@ -827,6 +827,21 @@ impl OperationsHandler for EngineHostOps {
         let mut args = Open::from(args);
         let activity = self.activity();
         let (decision, hold) = call_decision(call_args::take(), &self.call_bounds);
+        // Every call of the code's own counts while the request is in flight,
+        // after the bounds of a call's arguments and of the calls not yet
+        // answered (blackbox/CONTRACT.md, "One request's calls, in all"): one
+        // past the request's count is answered `operations` before anything
+        // else about it, unless one of those bounds answers it first.
+        let (decision, hold) = if binding != boundary::PLATFORM_BINDING && activity.is_in_flight() {
+            match (self.call_bounds.count_made(), decision) {
+                (Some(word), CallDecision::Size(_) | CallDecision::Missing) => {
+                    (CallDecision::WouldRefuse(word.to_owned()), None)
+                }
+                (_, decision) => (decision, hold),
+            }
+        } else {
+            (decision, hold)
+        };
         let platform_call = (binding == boundary::PLATFORM_BINDING)
             .then(|| PlatformCall::of(name))
             .flatten();

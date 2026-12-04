@@ -28,8 +28,8 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use super::oid;
 use super::{
-    Failure, Finish, IdentityKey, Isolation, Label, LabelActor, Level, Limit, Limits, Param, Rows,
-    Target, Values, identity,
+    Failure, Finish, IdentityKey, Isolation, Label, LabelActor, Level, Limit, Param, Rows,
+    RunLimits, Target, Values, identity,
 };
 use crate::open::Open;
 
@@ -441,7 +441,7 @@ impl Connection {
     /// host then signs the identity over that key ([`IdentityKey::attach`])
     /// and sends it as `vm.ctx`, as a parameter, together with the
     /// Application's statement. Nothing of the keys is sent.
-    pub(super) async fn operate(&mut self, operation: &Operation<'_>, limits: &Limits) -> Run {
+    pub(super) async fn operate(&mut self, operation: &Operation<'_>, limits: &RunLimits) -> Run {
         let mut out = BytesMut::new();
         let host_left = match (operation.key, operation.label.actor) {
             (Some(key), Some(actor)) => {
@@ -561,7 +561,7 @@ impl Connection {
         sent: Instant,
         deadline: Instant,
         heard: Heard,
-        limits: &Limits,
+        limits: &RunLimits,
     ) -> Answered {
         let mut answered = heard == Heard::Something;
         loop {
@@ -733,7 +733,7 @@ impl Connection {
     pub(super) async fn statement(
         &mut self,
         statement: &Statement<'_>,
-        limits: &Limits,
+        limits: &RunLimits,
         cap: Instant,
     ) -> Run {
         let mut out = BytesMut::new();
@@ -1198,7 +1198,7 @@ struct Reading {
 impl Reading {
     /// `host_left`: the statements of the host's own still to be answered
     /// before the Application's.
-    fn new(limits: &Limits, host_left: u8, values: Values) -> Self {
+    fn new(limits: &RunLimits, host_left: u8, values: Values) -> Self {
         Self {
             host_left,
             columns: None,

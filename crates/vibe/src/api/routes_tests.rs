@@ -263,7 +263,7 @@ async fn a_refusal_at_the_gate_carries_the_json_content_type_but_the_plain_401_i
 /// Grants, `disable` and `enable`) need the platform's parts for that, and
 /// are held by black-box tests (`blackbox/tests/api_*.rs`, `resources_*.rs`);
 /// what is answered before the lookup is tested below.
-const PLAIN: [(&str, &str); 15] = [
+const PLAIN: [(&str, &str); 17] = [
     ("/v1/applications", "GET, POST"),
     ("/v1/administrators", "GET, POST"),
     ("/v1/admin/applications", "GET"),
@@ -279,6 +279,8 @@ const PLAIN: [(&str, &str); 15] = [
     ("/v1/outbound-hosts/api.example.com", "PUT, DELETE"),
     ("/v1/admin/resources/a", "GET"),
     ("/v1/directory-groups", "GET"),
+    ("/v1/limits", "GET"),
+    ("/v1/limits/request-time", "PUT, DELETE"),
 ];
 
 #[tokio::test]
@@ -330,7 +332,7 @@ struct Policy {
     others: Who,
 }
 
-const POLICY: [Policy; 35] = {
+const POLICY: [Policy; 37] = {
     use Who::{Admin, Anyone, SetupOrAdmin, User};
     [
         Policy {
@@ -540,6 +542,18 @@ const POLICY: [Policy; 35] = {
         Policy {
             uri: "/v1/outbound-hosts/api.example.com",
             pattern: "/v1/outbound-hosts/{entry}",
+            taken: &[("PUT", Admin), ("DELETE", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/limits",
+            pattern: "/v1/limits",
+            taken: &[("GET", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/limits/request-time",
+            pattern: "/v1/limits/{name}",
             taken: &[("PUT", Admin), ("DELETE", Admin)],
             others: Admin,
         },

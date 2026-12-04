@@ -6,9 +6,10 @@
 //! `headers` whose inner map it replaced, a header whose value is an array of
 //! length `2**32 - 1`, a million headers, a status that is an object whose
 //! conversion throws. An answer has at most 100 headers and 64 KiB of them
-//! together; one past either, and one the host cannot read as an answer,
-//! fails the request as code that throws does: the fixed `500`, the reason in
-//! the program's log (an `uncaught` record), nothing else.
+//! together; one past either is the `500` of a request ended at the limit
+//! `response-headers` ("Limits per request"); one the host cannot read as an
+//! answer fails the request as code that throws does: the fixed `500`, the
+//! reason in the program's log (an `uncaught` record), nothing else.
 //!
 //! Each case: the fixed `500` (the body and the content type a request whose
 //! code throws gets) within 5 seconds, an `uncaught` record, the program's
@@ -61,6 +62,12 @@ fn reference(vm: &Vm) -> (Vec<u8>, Option<String>) {
     )
 }
 
+/// The expected answer of a case ended at `response-headers` ("Limits per
+/// request: A request ended at a limit"): `500`, `x-vm-limit:
+/// response-headers`, `text/plain`, a body of 1 to 200 bytes (its words are
+/// not promised).
+const ENDED_AT_HEADERS: u16 = 1500;
+
 /// Which headers of a case's answer count for the test.
 type Check = fn(&Response) -> Option<String>;
 
@@ -94,6 +101,8 @@ fn go(cases: &[(&str, u16, Check)]) {
                 // what is held is that the program serves on and the log has no panic.
                 let allowed = if *expected == 0 {
                     r.status == 200 || r.status == 500
+                } else if *expected == ENDED_AT_HEADERS {
+                    r.status == 500
                 } else {
                     r.status == *expected
                 };
@@ -104,7 +113,29 @@ fn go(cases: &[(&str, u16, Check)]) {
                         r.text().chars().take(80).collect::<String>()
                     ));
                 }
-                if *expected == 500 {
+                if *expected == ENDED_AT_HEADERS {
+                    if r.header("x-vm-limit") != Some("response-headers") {
+                        why.push(format!(
+                            "expected `x-vm-limit: response-headers`, got {:?}",
+                            r.header("x-vm-limit")
+                        ));
+                    }
+                    if !r
+                        .header("content-type")
+                        .is_some_and(|t| t.starts_with("text/plain"))
+                    {
+                        why.push(format!(
+                            "expected `text/plain`, got {:?}",
+                            r.header("content-type")
+                        ));
+                    }
+                    if !(1..=200).contains(&r.body().len()) {
+                        why.push(format!(
+                            "expected a body of 1 to 200 bytes, got {}",
+                            r.body().len()
+                        ));
+                    }
+                } else if *expected == 500 {
                     if r.body() != reference_answer.0.as_slice() {
                         why.push(format!(
                             "the body is not the fixed 500's: {:?}",
@@ -168,12 +199,15 @@ fn go(cases: &[(&str, u16, Check)]) {
 #[test]
 fn a_header_map_the_code_replaced_with_hostile_contents_is_the_fixed_500_not_the_end_of_the_program()
  {
+    // An answer of more headers than 100 or 64 KiB of them, however the code
+    // made it, is ended at `response-headers` ("Limits per request"); one the
+    // host cannot read as an answer is the fixed `500`.
     // `headers._map` holding an array of length 2**32 - 1, a million entries, and a
     // plain object answer with 100,000 headers (whether a plain object is taken
     // as an answer is not known to the author: either way it is the fixed 500).
     go(&[
-        ("map-array", 500, no_check),
-        ("map-million", 500, no_check),
+        ("map-array", ENDED_AT_HEADERS, no_check),
+        ("map-million", ENDED_AT_HEADERS, no_check),
         ("plain-100000", 500, no_check),
         // A Response given an own `_inferredHeaders`: an array of length 2**32 - 1
         // or of a million short strings, alone and with the header it names holding
@@ -181,11 +215,11 @@ fn a_header_map_the_code_replaced_with_hostile_contents_is_the_fixed_500_not_the
         // element, memory grows without bound, and the rig ends the program at 768 MiB.
         // 200,000 keys that each turn into "content-type": one header, not many.
         // Worst case while red: about 200 MB copied by the host (under the cap).
-        ("content-type-many", 500, no_check),
+        ("content-type-many", ENDED_AT_HEADERS, no_check),
         ("inferred-sparse", 500, no_check),
-        ("inferred-sparse-map", 500, no_check),
+        ("inferred-sparse-map", ENDED_AT_HEADERS, no_check),
         ("inferred-strings", 500, no_check),
-        ("inferred-strings-map", 500, no_check),
+        ("inferred-strings-map", ENDED_AT_HEADERS, no_check),
     ]);
 }
 
@@ -217,11 +251,14 @@ fn the_size_arrives_whole(r: &Response) -> Option<String> {
 }
 
 #[test]
-fn more_than_100_headers_or_more_than_64_kib_of_them_is_the_fixed_500_and_just_inside_arrives() {
+fn more_than_100_headers_or_more_than_64_kib_of_them_is_ended_at_response_headers_and_just_inside_arrives()
+ {
+    // "Limits per request": such a request is the `500` of a request ended
+    // at a limit, `x-vm-limit: response-headers`.
     go(&[
-        ("h101", 500, no_check),
+        ("h101", ENDED_AT_HEADERS, no_check),
         ("h100", 200, every_header_arrives),
-        ("size-over", 500, no_check),
+        ("size-over", ENDED_AT_HEADERS, no_check),
         ("size-inside", 200, the_size_arrives_whole),
     ]);
 }

@@ -95,7 +95,7 @@ pub use calls::{Guard, Took};
 pub use calls::{ProgramCalls, RequestCalls, WORD_BYTES, WORD_CALLS, WORD_PROGRAM};
 pub use fetch::FetchDecision;
 pub use transaction::{CAP, PER_REQUEST, Transactions};
-pub use wire::{Failed, Refusal, Said};
+pub use wire::{Failed, Refusal, Said, limit_answered};
 
 use args::{Args, Begin, Call, HistoryAsked, Target, read_end, read_history};
 pub use vocabulary::LimitWord;
@@ -412,6 +412,10 @@ pub struct Decision {
     /// Whether the answer needed no work: said by the kind of the decision,
     /// never by how far the work has got when somebody looks.
     pub ready: Ready,
+    /// The operation as its Operation log entry names it, when the call's
+    /// name does not say it (an `sql` call is a `query` or an `execute` by
+    /// its statement): what a Logs entry's `limits` names.
+    pub operation: Option<Operation>,
 }
 
 /// Whether a decision's answer needs work.
@@ -443,6 +447,15 @@ impl Decision {
             refused,
             answer: Box::pin(std::future::ready(said.into_boundary())),
             ready: Ready::AtOnce,
+            operation: None,
+        }
+    }
+
+    /// The same decision, of `operation` as the Operation log names it.
+    fn of_operation(self, operation: Operation) -> Self {
+        Self {
+            operation: Some(operation),
+            ..self
         }
     }
 
@@ -463,6 +476,7 @@ impl Decision {
             refused,
             answer: Box::pin(async move { answer.await.into_boundary() }),
             ready: Ready::Later,
+            operation: None,
         }
     }
 
@@ -704,7 +718,9 @@ impl PlatformGateway {
         });
         let target = match call.target {
             Target::Tx(_) => {
-                return self.in_transaction(kind, in_flight, activity, call, parsed, held);
+                return self
+                    .in_transaction(kind, in_flight, activity, call, parsed, held)
+                    .of_operation(kind.operation());
             }
             target => target,
         };
@@ -721,6 +737,7 @@ impl PlatformGateway {
         }
         let refused = work.refusal.as_ref().map(|r| r.reason);
         self.dispatch(work, refused, Work::run)
+            .of_operation(kind.operation())
     }
 
     /// `query` or `execute` with `tx`: in the transaction `id` of the

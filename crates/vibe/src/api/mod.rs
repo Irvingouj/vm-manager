@@ -62,6 +62,7 @@ mod extract;
 mod forms;
 mod groups;
 mod inputs;
+mod limits;
 mod outbound;
 mod queries;
 mod resources;
@@ -77,7 +78,7 @@ pub(crate) use applications::ListChanged;
 pub(crate) use error::{ApiError, Unidentified};
 use extract::{Administrators, Anyone, ApiRoute, Finished, SetupOrAdministrators, Then, Users};
 pub(crate) use extract::{Caller, Callers, RequestId};
-pub(crate) use forms::{DescribeIn, GroupIn};
+pub(crate) use forms::{DescribeIn, GroupIn, LimitIn};
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
 pub(crate) use inputs::group_segment;
 pub(crate) use queries::{
@@ -130,6 +131,8 @@ pub struct Api {
     resources: Arc<Resources>,
     /// The one list of hosts Applications may call, from memory.
     outbound: Arc<crate::outbound::Outbound>,
+    /// The installation's limits, from memory.
+    limits: Arc<crate::limits::Installation>,
     /// The storage root and the file threads, for registering a Storage
     /// Resource.
     storage: Arc<Storage>,
@@ -200,6 +203,7 @@ impl Api {
         registry: Arc<Registry>,
         resources: Arc<Resources>,
         outbound: Arc<crate::outbound::Outbound>,
+        limits: Arc<crate::limits::Installation>,
         storage: Arc<Storage>,
         log: Arc<OperationLog>,
         logs: Arc<Logs>,
@@ -218,6 +222,7 @@ impl Api {
             registry,
             resources,
             outbound,
+            limits,
             storage,
             log,
             logs,
@@ -619,6 +624,19 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
         &route()
             .put(Administrators, outbound::add::<H>)
             .delete(Administrators, outbound::remove::<H>)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::Limits,
+        &route().get(Users, limits::list::<H>).finish(),
+    );
+    table.register(
+        ApiPattern::Limit,
+        &route()
+            .small()
+            .administrators()
+            .put(Administrators, limits::set::<H>)
+            .delete(Administrators, limits::put_back::<H>)
             .finish(),
     );
     let router = table

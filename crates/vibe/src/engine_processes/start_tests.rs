@@ -675,8 +675,9 @@ fn request(id: &str) -> EngineRequest {
             limits: EngineLimits {
                 deadline: Duration::from_secs(30),
                 cpu: Duration::from_secs(2),
-                heap_max_mb: 64,
+                memory_mib: 64,
                 max_body_bytes: 64 * 1024 * 1024,
+                operations: 10_000,
             },
         },
         body: RequestBody::None,

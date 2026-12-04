@@ -49,6 +49,9 @@ pub const REQUEST_CALLS: u64 = 1024;
 pub const REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 pub const WORD_CALLS: &str = "calls";
 pub const WORD_BYTES: &str = "arguments";
+/// The word of a call past the request's count of calls in all
+/// (`request-operations`).
+pub const WORD_OPERATIONS: &str = "operations";
 /// The kind of the failure the engine answers when it cannot give the code a
 /// body an answer names.
 pub const WORD_UNAVAILABLE: &str = "unavailable";
@@ -322,14 +325,27 @@ pub struct VersionCode {
     pub code: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// What one request (or one load) may use, taken by the program when the
+/// code is given it (blackbox/CONTRACT.md, "Limits per request"): numbers
+/// only, nothing of the program's machine.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct EngineLimits {
-    /// The longest the request may take, waitUntil work included.
+    /// The longest the request may take, waitUntil work included
+    /// (`request-time`).
     pub deadline: Duration,
-    /// The CPU time the request may use.
+    /// The CPU time the request may use (`request-cpu`).
     pub cpu: Duration,
-    pub heap_max_mb: usize,
+    /// The heap of the request's code, and apart from it its buffers
+    /// (`ArrayBuffer`s, typed arrays, what a native answers), may each hold
+    /// this many mebibytes (`request-memory`): the isolate's heap bound and
+    /// its buffer allocator's bound are both made from it.
+    pub memory_mib: usize,
+    /// The largest response body the code may make (`response-size`).
     pub max_body_bytes: usize,
+    /// How many calls the request's code may make to the host, in all
+    /// (`request-operations`); the one past it and every later one is
+    /// answered `limit` `operations`.
+    pub operations: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -533,6 +549,9 @@ pub struct EngineAnswer {
 pub enum EngineEnd {
     Answered(EngineAnswer),
     Failed,
+    /// The engine ended the request at a limit (blackbox/CONTRACT.md, "A
+    /// request ended at a limit: what the User is answered").
+    Limit(EndLimit),
     Stopped {
         given: bool,
     },
@@ -635,6 +654,19 @@ words! {
         Threw => "load-threw",
         NotFinished => "load-not-finished",
         NoHandler => "load-no-handler",
+    }
+}
+
+words! {
+    /// The limit a request was ended at: the word of `x-vm-limit`, of the
+    /// `request` record's `limit` and of a Logs entry's record of the
+    /// request's own end.
+    EndLimit {
+        Cpu => "cpu",
+        Time => "time",
+        Memory => "memory",
+        ResponseSize => "response-size",
+        ResponseHeaders => "response-headers",
     }
 }
 

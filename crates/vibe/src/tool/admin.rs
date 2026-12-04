@@ -112,6 +112,9 @@ pub enum AdminCommand {
     /// Allow Applications to call a host, or stop allowing it: add,
     /// remove.
     Outbound(super::outbound::OutboundAdminArgs),
+    /// Set a limit of every request, or put it back to its default: set,
+    /// reset.
+    Limits(super::limits::LimitsAdminArgs),
     /// Every Resource of the installation, a page at a time, or one by
     /// name: its logins (never their values), whether it is served, its
     /// Grants and its place.
@@ -668,6 +671,7 @@ impl AdminArgs {
                 super::outbound::OutboundAdminCommand::Add(args) => args.output.json,
                 super::outbound::OutboundAdminCommand::Remove(args) => args.output.json,
             },
+            AdminCommand::Limits(args) => args.json(),
             AdminCommand::Resources(args) => args.output.json,
             AdminCommand::Resource(args) => match &args.command {
                 ResourceCommand::Register(args) => args.output.json,
@@ -700,6 +704,10 @@ pub async fn admin(args: &AdminArgs) -> Result<Done, Ending> {
             super::outbound::OutboundAdminCommand::Remove(args) => {
                 super::outbound::change(super::outbound::Change::Remove, args).await
             }
+        },
+        AdminCommand::Limits(args) => match &args.command {
+            super::limits::LimitsAdminCommand::Set(args) => super::limits::set(args).await,
+            super::limits::LimitsAdminCommand::Reset(args) => super::limits::reset(args).await,
         },
         AdminCommand::Resources(args) => resources(args).await,
         AdminCommand::Resource(args) => match &args.command {

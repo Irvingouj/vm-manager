@@ -442,6 +442,35 @@ enum Detail {
     },
 }
 
+/// What the reader of an answer takes of a `limit` failure: `{ error: {
+/// kind, limit } }`, all a `limit` failure has ([`Failed::limit`]); an answer
+/// with any other member is no limit's and reads as none.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnsweredFailure {
+    error: FailureRead,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FailureRead {
+    kind: FailureKind,
+    limit: Option<LimitWord>,
+}
+
+/// The limit an answer to Application code names, when it is `{ error: {
+/// kind: "limit", limit } }`: read as a type; any other answer (rows
+/// included) is refused at its first member, not copied.
+#[must_use]
+pub fn limit_answered(answer: &Open) -> Option<LimitWord> {
+    let read = answer.to::<AnsweredFailure>().ok()?;
+    if read.error.kind == FailureKind::Limit {
+        read.error.limit
+    } else {
+        None
+    }
+}
+
 /// Why a `fetch` could not reach the host.
 pub use super::vocabulary::ReachWord as Why;
 

@@ -4647,3 +4647,140 @@ A bundle that does not load is refused with `422`, nothing changed: no Version i
 - **A bundle that loads at the deploy and not in a request** (it reads the time, or what a request alone has) is still the fixed `500` then.
 - **A handler that fails for every request** is a Version: the load calls no handler.
 - **The installation shows the bundle's lines**, not the project's: the source map stays on the Builder's machine.
+
+## Limits per request (ticket: Limits per request)
+
+What one request may use has a number, each number has a default, and a Platform administrator changes it while the installation runs. A request that passes a limit is ended, or the call that passed it is refused, the User is told which limit it was, and the Application's logs say so. This chapter is built in stages; "Still to come in this ticket" at its end lists what the later stages add, and the ticket is closed when that list is empty.
+
+It builds on "What the log records per request" (the fixed `500`), "What an Application is handed", "Operations on a shared database" (a statement's limits), "A host call's arguments are bounded: The bounds", "Logs, on the platform's API", "Outbound calls: The list" (a list an administrator writes while the program runs) and "A write whose answer is lost".
+
+### The limits
+
+One set for the installation (ADR 0042), kept in the platform database. Each is a whole number in its unit:
+
+| `name` | Bounds | `unit` | Default | Least | Most |
+|---|---|---|---|---|---|
+| `request-time` | how long a request may take from the moment its code is given it, work it left with `waitUntil` included | `seconds` | 30 | 1 | 300 |
+| `request-cpu` | the CPU time a request's code may use | `milliseconds` | 2,000 | 50 | 60,000 |
+| `request-memory` | the heap of a request's code, and, counted apart, its buffers (`ArrayBuffer`s, typed arrays, what a native answers): each may hold this much ("No argument and no native of the runtime lets an Application stop the program" says what happens at the buffers' bound: a buffer the code makes past it ends the request, a native's answer that would pass it throws a `RangeError`) | `mebibytes` | 64 | 16 | 512 |
+| `request-operations` | how many calls a request may make to the host, in all ("One request's calls, in all", below) | `calls` | 10,000 | 1 | 1,000,000 |
+| `response-size` | a response body the code makes or has begun to read ("What an Application is handed": not a body the host itself sends) | `mebibytes` | 8 | 1 | 64 |
+| `statement-time` | how long one statement may run | `seconds` | 10 | 1 | 300 |
+| `statement-rows` | the rows one statement may answer | `rows` | 10,000 | 1 | 1,000,000 |
+| `statement-size` | the bytes of one statement's result, counted as they arrive | `mebibytes` | 8 | 1 | 64 |
+
+- The defaults are the numbers the earlier sections state, and with nothing set everything is as they say. Where an earlier section says one of these numbers (30 seconds, 2 seconds of CPU, 64 MiB, 8 MiB of a response, 10 seconds, 10,000 rows, 8 MiB of a result), it now means the limit as it is set.
+- The least and the most are chosen by the agent: the least is what a request that does nothing still needs, the most what one engine process (2 GiB) and one program can carry. They are the same for every installation and nobody sets them.
+- **The heap may pass `request-memory` by up to 32 MiB while the request is being ended** (chosen by the agent): the engine needs room to stop code that has filled its heap, and code that goes on allocating while it is stopped ends its engine process once that room is used ("Each Application's code runs in a process of its own": the Application's requests under way are answered `500` with `x-vm-limit: memory`, the next one starts a new process). With less room a heap filled in small pieces ended the whole engine process, and the next request waited for a new one (`503`): so it was before this ticket.
+- **A limit bounds what it names and nothing else.** A statement inside a transaction is still cut at what is left of the transaction's 10 seconds, whatever `statement-time` is. A response body larger than the request's buffers may hold ends the request at `request-memory` before `response-size` is looked at. A load at a deploy ("A Version is made only of a bundle that loads") runs under `request-time`, `request-cpu` and `request-memory` as they are set at that moment. The time of a Storage operation, of an outbound call, of a `history` read, and every bound on what is under way at once are not limits of this table and stay fixed.
+- **No SQL changes a statement's limit**, as before ("Operations on a shared database"): the three are the host's, counted and timed by the program, whatever the limit is set to and whatever settings Application SQL changes.
+
+### Reading and setting them
+
+- `GET /v1/limits`, by **anyone signed in** (a Builder's Coding agent reads it to know what an Application may use here): `200` with every limit, in the table's order:
+
+```json
+{ "limits": [
+    { "name": "request-time", "value": 60, "default": 30, "unit": "seconds", "least": 1, "most": 300,
+      "set_by": "<user id>", "set_at": "<RFC 3339>" },
+    { "name": "request-cpu", "value": 2000, "default": 2000, "unit": "milliseconds", "least": 50, "most": 60000,
+      "set_by": null, "set_at": null } ] }
+```
+
+  `value` is what holds now. `set_by` and `set_at` are null for a limit nobody set (or that was put back): its `value` is its `default`.
+- `PUT /v1/limits/<name>`, by a Platform administrator, with the body `{ "value": <whole number> }`: `200` with that limit's object and `"changed": true`; the value it already had: the same with `"changed": false`, `set_by` and `set_at` as they were. A limit set to the number that is its default is set (it has a `set_by`), not put back.
+- `DELETE /v1/limits/<name>`, by a Platform administrator: the limit is put back to its default. `200` with the limit's object (`set_by` and `set_at` null) and `"changed": true`, or false when nobody had set it.
+- Refused: not signed in `401`; not a Platform administrator `403` `not-an-administrator`, for `PUT` and `DELETE` and for any other method on `/v1/limits/<name>`, before anything else is looked at (the path is an administrators' path, as `/v1/outbound-hosts/<entry>` is); a `<name>` that is no limit's, the empty one included, `404` `not-found`; a body that is not that object (another member, no `value`, a `value` that is no whole number: a fraction, a text, a number written with an exponent or a sign) or a `value` under the limit's least or over its most, `400` `malformed`, the message saying the limit's range and unit; any other method `405`. `/v1/limits` itself takes `GET` only.
+- The program's log has `{"event":"limit-set","limit":"<name>","value":<n>,"by":"<user id>"}` and `{"event":"limit-put-back","limit":"<name>","by":"<user id>"}` for a change, and none when nothing changed.
+- **A change holds for every request whose code is given it after the change's `200`**, in every Application, with nothing deployed again and no restart: its time, its CPU, its memory, its count of calls and its response. A request under way keeps what held when it began: a lowered limit does not cut it and a raised one gives it nothing. A statement takes the three statement limits as they are when it begins, in a request under way too.
+- **The program holds the limits**: a request and a statement read no database for them and wait for none (a plain request to the template's Application took the same time before and after this ticket, a median of 8.6 ms in a debug build over five runs of 200 requests each: measured by the implementation agent, `impl47a/logs/measure-*.log`). With the platform database out of reach the limits are what they were, and `GET /v1/limits` still answers.
+- Each of the three requests is bounded as the administrators' requests are (10 seconds in the platform database, then `503` `unavailable`), and "A write whose answer is lost" holds for the two writes: one answered `503` may or may not have been made. Until the program has read the limits back from the platform database (by itself, again and again until it has an answer; within 5 seconds of the database answering again, with nothing sent again and no restart), the limit is what it was before that write, never a third number; from then on it is what the table holds. A write sent again after it was made answers `changed` false.
+- A row of the table the program cannot read as a limit (a name that is no limit's, a value outside the range: written by another hand, or by a program with other limits) sets nothing: that limit is its default, the program starts all the same, and its log has `{"event":"limit-unreadable"}` for the row, without the row's text.
+
+### The tool
+
+```
+vibe limits [--json]
+vibe admin limits set <name> <value> [--json]
+vibe admin limits reset <name> [--json]
+```
+
+- All three need a sign-in (`4`) and keep "The tool: Every command". `vibe limits` prints the limits: with `--json` the API's answer; in words one line a limit (its name, its value with the unit, and either that it is the default or what the default is and who set it when). `vibe --help` names it; `vibe admin --help` names `limits`.
+- `set` and `reset` print the API's answer with `--json`; in words what the limit is now (or already was) and that it holds from the next request on. A `<name>` that is no limit's and a `<value>` that is no whole number are the tool's own exit code `2` before anything is asked, the message naming the limits; a value outside the range is the API's refusal, shown as every refusal is. `not-an-administrator`: exit code `3`.
+
+### The Dashboard
+
+- The installation's page (`GET /admin/installation`) shows the limits, with OIDC and with the stand-in: an element `data-vm-limits` holding one element for each limit, in the table's order, `data-vm-limit="<name>"` with `data-vm-value="<the number>"` and `data-vm-default="<the number>"`; its text says the value with its unit, and, for a limit that is set, who set it and when. Words say that a limit is changed with the tool, `vibe admin limits set`. It is read-only: no form.
+
+### A request ended at a limit: what the User is answered
+
+A request the platform ends at a limit is still answered `500`, `text/plain`, between 1 and 200 bytes, holding neither an error's message nor a stack. From this ticket on that answer says which limit:
+
+| The request | `x-vm-limit` |
+|---|---|
+| used more CPU time than `request-cpu` | `cpu` |
+| took longer than `request-time` | `time` |
+| filled its heap (in small pieces: that request alone is ended), made a buffer past what its buffers may hold, or was under way in an engine process that ended for memory (a heap filled in one piece, the process's own 2 GiB: every request under way in it) | `memory` |
+| answered a body larger than `response-size` | `response-size` |
+| answered more than 100 headers or more than 64 KiB of them | `response-headers` |
+
+- The response carries the header `x-vm-limit` with that word, and its body is a sentence for a person that names the same limit and says that the Application was stopped by the platform, and that the people who build it find the request in its logs by the id in `x-vm-request-id`. The body's words are not promised; the header's are. The body never holds a limit's number.
+- A request that failed for anything else (the code threw, rejected, answered what is no `Response`, failed while loading; its engine process ended with a fault) is answered the fixed `500` as before, with no `x-vm-limit`, and so is every response the Application's own code made, whatever header it set: `x-vm-limit` set by the code is not sent.
+- The `request` record of the program's log has, for such a request, a member `limit` with the same word, and no such member otherwise. Its `uncaught` record is written as before.
+- The next request to the same Application, and one to another, is served as before ("No argument and no native of the runtime lets an Application stop the program").
+- The same in the local run (`vibe dev`, `vibe request`).
+
+### One request's calls, in all
+
+- **Every call a request's code makes to the host counts**, awaited or not, from the moment it is made, whatever it is answered (a refusal, a `limit`, an operation the host does not know): `request-operations`, 10,000 unless set. The call that would be one more than the limit, and every later call of that request, is answered `{ error: { kind: "limit", limit: "operations" } }`.
+- It is decided where the three bounds of "A host call's arguments are bounded: The bounds" are, after them (a call past one of those is answered as that section says, and counts), at once and before anything else about the call: nothing of the operation runs, the call has **no Operation log entry**, and the program's log has its `host-call` record, `refused` with the reason `limit`. The Operation log is the record of what was decided about a Resource; a call refused for the request's own bound reached none, and a request could otherwise write an entry for each of a million calls.
+- **It does not end the request** (the default until the product owner answers the issue "Limits per request: who sets them, and what a User sees"): the code may catch the answer and go on; it makes no further call. So "a request may make any number of calls one after another" ("The bounds") now ends at this limit.
+- A load makes no call and has no count. Calls made by what a request left behind after it ended are refused as before, with no request in flight.
+- Through the SDK the answer is the error any other `limit` is, its `limit` `"operations"` (a word the SDK's types list from this ticket on; a project built with an SDK from before reads it as an answer it does not know, an error all the same).
+
+### What the logs say
+
+- **An entry of the Application's logs ("Logs, on the platform's API") has a member `limits`**: the limits the request reached, an array that is empty for most requests:
+
+```json
+"limits": [ { "limit": "rows", "operation": "query", "times": 3 },
+            { "limit": "operations", "operation": null, "times": 41 },
+            { "limit": "cpu", "operation": null, "times": 1 } ]
+```
+
+  - One record for each answer `{ error: { kind: "limit", limit } }` the host gave the request's code while the request was under way, and one for the request's own end at a limit. Records with the same `limit` and `operation` are one, `times` saying how many; they are in the order each was first reached.
+  - `limit` is the answer's word (`time`, `rows`, `bytes`, `transactions`, `redirects`, `headers`, `arguments`, `calls`, `operations`), or, for the request's own end, the word of `x-vm-limit`. `operation` is the operation's name as its Operation log entry has it (`query`, `execute`, `begin`, `fetch`, a Storage operation's name), and null for the request's own end and for a bound of the request's calls (`arguments`, `calls`, `operations`: the bound is the request's, whatever was called, and a name the code made up is never kept).
+  - At most 32 records; what comes after is not kept and the entry's `truncated` is true. (Through what the platform serves today a request reaches fewer pairs than that: the bound is there for the operations to come, and is tested below the seam.)
+  - A limit reached by what the request left behind after it ended is in no entry, as what it prints is in none.
+- `vibe logs` in words says each record in a line of its entry (the limit, the operation when there is one, how many times); with `--json` it is the API's answer.
+- **An operation that reached a limit has its Operation log entry as before** (`failed`, with the limit's word as `error`: "Operations on a shared database", "Transactions", "Outbound calls", "Storage"); the bounds of a request's calls have none (above).
+- An `unavailable` answer (the program's or an Application's share was full) is not a limit of the request and is not in `limits`; the program's log has its `share-full` record as before.
+
+### The local run
+
+- `vibe dev` and `vibe request` run with the defaults, or with what the project's `vibe.dev.json` says: `"limits": { "<name>": <value>, ... }` (optional; the names, ranges and units of the table), so that a Builder runs the project under the limits of the installation it is for (`vibe limits` prints them). A file whose `limits` is not that shape, names no limit or gives a value outside the range: `test-users-file`, as any other fault of the file.
+- Everything else is the same: `x-vm-limit`, the count of calls, and what the logs say: `vibe request` prints the request's `limits` beside `printed` and `uncaught` ("What it prints": with `--json` a member `limits`, the array an entry of the Application's logs has; in words a line for each record, after the uncaught errors).
+- `vibe pull` does not write `limits`, and `vibe check` and `vibe deploy` say nothing of them, but for the `load` check, which runs under the defaults.
+
+### The instruction file
+
+- The template's `AGENTS.md` says in a few lines: that a request has limits, that `vibe limits` prints them for the installation, what an Application's code sees at each (`kind: "limit"` with its word for a call; the request ended for CPU, time, memory or the response's size), and that the logs' `limits` say which was reached.
+
+### What changes in earlier sections
+
+- "What the log records per request": the fixed `500` has `x-vm-limit` when the platform ended the request at a limit; the `request` record may have `limit`.
+- "What an Application is handed": the response body's 8 MiB is `response-size`.
+- "Operations on a shared database": the three limits of a statement are `statement-time`, `statement-rows` and `statement-size`.
+- "A host call's arguments are bounded: The bounds": a request's calls one after another end at `request-operations`.
+- "Logs, on the platform's API": an entry has `limits`; `truncated` is also true when `limits` was cut.
+- "The Dashboard for Platform administrators: The installation": the limits.
+- "The platform's API": `/v1/limits` and `/v1/limits/<name>`.
+
+### Still to come in this ticket
+
+Each is a later stage of this chapter, written here before it is built:
+
+- A statement outside a transaction that its request left running is cancelled when the request ends, and a statement that ignores its cancel is ended after a grace; the races between a request's end and its calls' answers, tested below the seam.
+- The answer when the program has no room for one more request (`503`, `retry-after`), an Application's share of that room and of the database operations under way; a bound on what the program holds of results at once (which is what makes a `statement-size` above its default safe to set: until then the program may hold 256 results of that size).
+- A bound on a printed line and an uncaught error in the program's log; a response body refused before it is copied.
+- The runtime's own queues (timers, cleared timers, stream reads, the scheduler's channels) and the memory the engine does not count.

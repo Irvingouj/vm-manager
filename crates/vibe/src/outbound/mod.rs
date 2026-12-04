@@ -63,12 +63,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::platform_db::Client;
-use parking_lot::{Mutex, RwLock};
-use tokio::sync::mpsc;
+use parking_lot::RwLock;
 
 use crate::calendar::Timestamp;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, Statement, all, column, sql};
-use crate::task::OwnedTask;
+use crate::read_back::{Read, ReadBack, ReadsBack};
 
 /// The most entries the list holds, enforced where it is written.
 pub const MOST: usize = 1000;
@@ -192,7 +191,7 @@ pub struct Outbound {
     /// The one read-back of the table, started by the first write whose
     /// outcome is unknown; owned here and ended when this is dropped, before the
     /// fields below (a field is dropped in the order it is declared).
-    read_back: Mutex<ReadBack>,
+    read_back: ReadBack,
     database: Arc<PlatformDatabase>,
     /// One writer at a time: the rows and the memory change in the order
     /// the writes are answered, never one before another. A write holds it
@@ -236,20 +235,6 @@ impl Drop for Unsettled<'_> {
     }
 }
 
-/// The read-back of the table after a write whose outcome is unknown: the
-/// request already made of it, and the task that serves every request.
-#[derive(Default)]
-struct ReadBack {
-    /// The task that reads the table back ends with what owns it (rule 6:
-    /// every spawned task has an owner that ends it). Declared first: it
-    /// is aborted before `ask` is dropped.
-    task: Option<OwnedTask>,
-    /// A request is waiting, or one will be sent: `try_send` on a full
-    /// channel leaves one there, which the task reads once its attempt is
-    /// over.
-    ask: Option<mpsc::Sender<()>>,
-}
-
 impl Outbound {
     /// Reads every entry from the platform database into memory. Its
     /// answer is what calls are decided against from now on. A row that is
@@ -264,7 +249,7 @@ impl Outbound {
             database,
             turn: tokio::sync::Mutex::new(()),
             list: RwLock::new(list),
-            read_back: Mutex::new(ReadBack::default()),
+            read_back: ReadBack::default(),
         })
     }
 
@@ -422,54 +407,18 @@ impl Outbound {
         self.list.write().insert(kept);
     }
 
-    /// Starts the one read-back task if it is not started yet. Called on
-    /// entering `add` and `remove` (inside the runtime), so that asking for
-    /// a read-back never spawns: a guard dropped anywhere only signals. The
-    /// task's handle is held in `read_back.task`, and ended when the
-    /// [`Outbound`] is dropped.
+    /// Starts the one read-back task of the table (crate::read_back) if it
+    /// is not started yet. Called on entering `add` and `remove` (inside the
+    /// runtime), so that asking for a read-back never spawns.
     fn ensure_read_back(self: &Arc<Self>) {
-        let mut read_back = self.read_back.lock();
-        if read_back.task.is_none() {
-            let (ask, mut asked) = mpsc::channel(1);
-            let this = Arc::downgrade(self);
-            read_back.task = Some(OwnedTask::spawn(async move {
-                while asked.recv().await.is_some() {
-                    loop {
-                        let Some(outbound) = this.upgrade() else {
-                            return;
-                        };
-                        let read = outbound.reload().await.is_ok();
-                        // Neither the task nor a pause holds the list.
-                        drop(outbound);
-                        if read {
-                            break;
-                        }
-                        tokio::time::sleep(RELOAD_PAUSE).await;
-                    }
-                }
-            }));
-            read_back.ask = Some(ask);
-        }
+        self.read_back.ensure(self, RELOAD_PAUSE);
     }
 
-    /// Asks the one read-back task to read the whole table into memory.
-    /// Asked again while it runs, the task reads once more after the
-    /// attempt under way: a call to this made after an entry was forgotten
-    /// is served by a read that starts after that (the read-back takes the
-    /// turn too). It only signals (a channel of one): it spawns nothing and
-    /// may be called from a `Drop` in any context.
+    /// Asks for the whole table to be read into memory (crate::read_back):
+    /// a call made after an entry was forgotten is served by a read that
+    /// starts after that (the read-back takes the turn too).
     fn read_back_later(&self) {
-        let read_back = self.read_back.lock();
-        if let Some(ask) = &read_back.ask {
-            // A full channel already holds a request the task reads after
-            // its attempt under way, which began after the last forget.
-            match ask.try_send(()) {
-                Ok(()) => {}
-                Err(_) => {
-                    // A request is waiting already: it is served next.
-                }
-            }
-        }
+        self.read_back.later();
     }
 
     /// One attempt at reading the whole table into memory, under the turn
@@ -561,6 +510,15 @@ impl Outbound {
                 Ok(removed)
             })
             .await
+    }
+}
+
+impl ReadsBack for Outbound {
+    async fn read_back(&self) -> Read {
+        match self.reload().await {
+            Ok(()) => Read::Done,
+            Err(_) => Read::Again,
+        }
     }
 }
 

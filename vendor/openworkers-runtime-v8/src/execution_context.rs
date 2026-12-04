@@ -34,10 +34,6 @@ use openworkers_core::{
     Script, TerminationReason, WebSocketId, WorkerCode,
 };
 
-/// The CPU floor of the top level of a script: a large bundle needs more to
-/// parse and start than a request gets
-const LOAD_CPU_TIME_MS: u64 = 400;
-
 /// A disposable execution context for running a worker script
 ///
 /// This includes:
@@ -315,11 +311,9 @@ impl ExecutionContext {
             load,
             limits.max_wall_clock_time_ms,
         );
-        let load_cpu_ms = match limits.max_cpu_time_ms {
-            0 => 0,
-            request_ms => request_ms.max(LOAD_CPU_TIME_MS),
-        };
-        let cpu = CpuEnforcer::new(Arc::clone(&pooled.turn), load, load_cpu_ms);
+        // The request's own CPU limit, with no floor of its own (patch 57):
+        // the installation sets it, and a load at a deploy runs under it
+        let cpu = CpuEnforcer::new(Arc::clone(&pooled.turn), load, limits.max_cpu_time_ms);
 
         if cpu.as_ref().is_some_and(CpuEnforcer::was_terminated) {
             return Err(TerminationReason::CpuTimeLimit);

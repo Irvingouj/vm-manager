@@ -319,6 +319,9 @@ pub(super) struct Live {
     pub ingress: Ingress,
     /// The file threads: ended by [`Live::close`].
     storage: Arc<Storage>,
+    /// The limits requests run under: the file's, taken again by each
+    /// bring-up (a rebuild of `vibe dev` included).
+    limits: Arc<crate::limits::Installation>,
 }
 
 /// The local Storage's root, from the project's path (passed as a path), the
@@ -365,12 +368,14 @@ impl Live {
         // "Outbound calls: The local run"): `outbound` of the file, which
         // the command read and checked already; a file that is not there
         // has none.
-        let (hosts, private) = {
+        // And its limits (blackbox/CONTRACT.md, "Limits per request: The
+        // local run"): `limits` of the file, the defaults without.
+        let (hosts, private, set) = {
             let path = project.to_path_buf();
             let command = who.command;
             match off_thread(move || test_users::read(&path, command)).await {
-                Some(Ok(Some(file))) => (file.outbound_hosts, file.outbound_private),
-                _ => (Vec::new(), Vec::new()),
+                Some(Ok(Some(file))) => (file.outbound_hosts, file.outbound_private, file.limits),
+                _ => (Vec::new(), Vec::new(), crate::limits::LimitSet::DEFAULTS),
             }
         };
         let private_ranges =
@@ -417,6 +422,7 @@ impl Live {
             // The local run has no other process that changes the list:
             // nothing to follow, and the task ends here.
             administrators_follower: _,
+            limits,
         } = Platform::open(
             &pg.platform_address(),
             Limits {
@@ -438,6 +444,9 @@ impl Live {
         )
         .await
         .map_err(|error| open_failed(error, who.command))?;
+        // The local run's limits are the file's, held in memory only: the
+        // local platform database's table is not written.
+        limits.hold_for_local_run(set);
         // The list a local call is decided with: the project's hosts, put
         // into the local platform database as an administrator's would be.
         // Whatever an earlier run of the project left there and the file no
@@ -498,6 +507,7 @@ impl Live {
                 Arc::clone(&registry),
                 Arc::clone(&resources),
                 outbound,
+                Arc::clone(&limits),
                 Arc::clone(&storage),
                 Arc::clone(&log),
                 Arc::clone(&logs),
@@ -536,6 +546,7 @@ impl Live {
             gateway,
             ingress,
             storage,
+            limits,
         })
     }
 
@@ -555,7 +566,10 @@ impl Live {
             gateway,
             ingress,
             storage,
+            limits,
         } = self;
+        // Held by the API too, which goes below: nothing to end.
+        drop(limits);
         let Ingress {
             runner, logs, api, ..
         } = ingress;
@@ -811,6 +825,10 @@ pub(super) async fn bring_up(
     start: Start,
 ) -> Result<Brought, Ending> {
     let who = base.who;
+    // The file's limits, read again with the file (blackbox/CONTRACT.md,
+    // "Limits per request: The local run"): a `vibe.dev.json` changed while
+    // `vibe dev` runs holds from its next rebuild on.
+    live.limits.hold_for_local_run(file.limits);
     let cx = Cx::new(base.project, base.own, who);
     let mut said = Said::default();
 
@@ -1322,6 +1340,8 @@ pub(super) struct Served {
     pub operations: Vec<LoggedEntry>,
     pub printed: Open,
     pub uncaught: Open,
+    /// The limits the request reached, as its entry of the Logs has them.
+    pub limits: Vec<app_logs::LimitRecord>,
     /// `records-incomplete`, for each part that did not come in time.
     pub warnings: Vec<Notice>,
     /// Whether the Application's code was given it.
@@ -1493,6 +1513,9 @@ pub(super) async fn serve_and_collect(
     Ok(Served {
         printed: part("printed"),
         uncaught: part("uncaught"),
+        limits: part("limits")
+            .to::<Vec<app_logs::LimitRecord>>()
+            .unwrap_or_default(),
         parts,
         body,
         request_id,

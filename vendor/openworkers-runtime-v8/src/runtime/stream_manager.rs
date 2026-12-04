@@ -73,6 +73,9 @@ pub struct StreamManager {
     first_reads: Arc<Mutex<HashMap<StreamId, watch::Sender<bool>>>>,
     /// The response's body, when it was a host-fed stream: see [`HostResponse`].
     host_response: Arc<Mutex<Option<HostResponse>>>,
+    /// The answer's headers passed their bound (patch 56): the host answers
+    /// the request as ended at that limit.
+    answer_headers_past: Arc<std::sync::atomic::AtomicBool>,
     /// Streams of the guest's own made towards the host in this context
     /// (patch 8): at most [`MAX_GUEST_STREAMS`], and the only ids the
     /// guest's own response natives may write to (patch 12).
@@ -275,6 +278,7 @@ impl StreamManager {
             host_fed: Arc::new(Mutex::new(HashMap::new())),
             first_reads: Arc::new(Mutex::new(HashMap::new())),
             host_response: Arc::new(Mutex::new(None)),
+            answer_headers_past: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             guest_streams: Arc::new(Mutex::new(HashSet::new())),
             guest_open: Arc::new(Mutex::new(Vec::new())),
             call_claims: Arc::new(Mutex::new(HashMap::new())),
@@ -1341,6 +1345,18 @@ impl StreamManager {
     }
 
     /// The response's body, when it was a host-fed stream (patch 6).
+    /// Marks that the answer's headers passed their bound (patch 56).
+    pub fn note_answer_headers_past(&self) {
+        self.answer_headers_past
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the answer's headers passed their bound (patch 56).
+    pub fn answer_headers_past(&self) -> bool {
+        self.answer_headers_past
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn host_response(&self) -> Option<HostResponse> {
         *self.host_response.lock().unwrap()
     }

@@ -21,6 +21,8 @@ The code does not run in a browser: there is no `window`, `document`, `localStor
 
 An Application, all its requests together, has at most 128 file bodies open at once and 64 outbound calls under way at once, and at most 64 MiB in the arguments of calls not yet answered. A file operation or a `fetch` past its number waits about 5 seconds and then fails `unavailable`; a call whose arguments would pass the 64 MiB fails `unavailable` at once. When that happens while the Application is busy, the code holds too much open: read a body to its end or `cancel()` it, and do not keep bodies or answers open longer than the work needs.
 
+Every request has limits, the installation's: its time, its CPU, its memory, how many calls it makes to the platform, its response's size, and each statement's time, rows and size; `vibe limits` prints them with their units. A call past a limit rejects with a `PlatformError` whose `code` is `limit` and whose `detail.limit` names it (`rows`, `bytes`, `operations`, ...). A request that runs past its CPU, its time, its memory or its response size is ended: the person gets a `500` with `x-vm-limit` saying which. Each entry of `vibe logs` has `limits`, the limits the request reached: keep the work of a request under them, and tell the Builder when a limit is too low for what the Application must do.
+
 ## Commands
 
 Run them from this folder. Each has `--help` and `--json` (one JSON object on standard output); the exit code says how it ended: `0` done, `1` failed, `2` wrong command line, `3` refused or waiting for a person, `4` not signed in.
@@ -35,6 +37,7 @@ Run them from this folder. Each has `--help` and `--json` (one JSON object on st
 | `vibe contributors add <name> --user <id>` | makes people or a Group Contributors, who can deploy it and change who sees it (`vibe contributors remove` takes them off) |
 | `vibe resources` | every company Resource, the Builder's access to it, and whom to ask |
 | `vibe outbound` | the hosts Applications may call, and who allowed each |
+| `vibe limits` | what one request may use here: its time, CPU, memory, calls, response size and statements |
 | `vibe pull <name>` | writes `resources/<name>/` with that Resource's tables |
 | `vibe generate` | writes the next migration from `src/db/schema.ts` into `migrations/`; stops before one that destroys data |
 | `vibe check` | checks the Manifest, the Resources, the migrations and the types, and loads the built Application once (`load`) |

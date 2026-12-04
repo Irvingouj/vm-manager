@@ -21,7 +21,7 @@ cmd() {
   sec "Making an Application"
   for c in new check generate; do cmd "$c"; done
   sec "Resources"
-  for c in resources pull outbound; do cmd "$c"; done
+  for c in resources pull outbound limits; do cmd "$c"; done
   sec "Running it on your computer"
   cmd dev; cmd request; cmd local
   for c in operation-log change-history reset; do cmd local "$c"; done
@@ -36,6 +36,7 @@ cmd() {
   cmd admin administrators; cmd admin administrators add; cmd admin administrators remove
   for c in applications disable enable operation-log; do cmd admin "$c"; done
   cmd admin outbound; cmd admin outbound add; cmd admin outbound remove
+  cmd admin limits; cmd admin limits set; cmd admin limits reset
   cmd admin resources; cmd admin resource
   for c in register logins edit location remove; do cmd admin resource "$c"; done
   for c in grant revoke grants; do cmd admin "$c"; done

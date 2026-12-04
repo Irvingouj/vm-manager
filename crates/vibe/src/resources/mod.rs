@@ -326,6 +326,9 @@ pub struct Resources {
     /// it, and then no database Resource is served.
     vault: Option<Arc<Vault>>,
     limits: executor::Limits,
+    /// The installation's limits, which each pool's statements take theirs
+    /// from.
+    current: Arc<crate::limits::Current>,
     /// The file threads Storage Resources' directories are opened on.
     files: Arc<Files>,
     /// The storage root the program was started with, from which each
@@ -404,10 +407,15 @@ impl Resources {
     /// Resources and the Grants. The Grants of a Resource whose row was
     /// skipped are held as not known: a write of them was on its way. So a
     /// waiting write keeps neither the start nor the other Resources back.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parts the Resources are held with, each named, made once at start"
+    )]
     pub async fn load(
         database: Arc<PlatformDatabase>,
         vault: Option<Arc<Vault>>,
         limits: executor::Limits,
+        current: Arc<crate::limits::Current>,
         reading_back: Arc<Semaphore>,
         files: Arc<Files>,
         root: Option<Arc<crate::storage::Root>>,
@@ -455,6 +463,7 @@ impl Resources {
             database,
             vault,
             limits,
+            current,
             files,
             root,
             all: RwLock::new(BTreeMap::new()),
@@ -560,7 +569,7 @@ impl Resources {
                             // Copied once, as the Resource is loaded: the
                             // logins memory holds beside the pools.
                             let kept = connection.clone();
-                            let pools = connection.into_pools(&name, &self.limits);
+                            let pools = connection.into_pools(&name, &self.limits, &self.current);
                             Reach::Database(RwLock::new(Database::Served {
                                 pools,
                                 connection: kept,

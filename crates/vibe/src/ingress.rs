@@ -65,7 +65,9 @@ use tokio_postgres::error::SqlState;
 use crate::api::Api;
 use crate::app_logs::{Collected, Logs};
 use crate::body_streams::REQUEST_BODY_FAILED;
-use crate::boundary::{Asked, AskedChannel, BodyAsked, BodyMessage, HeaderText, RequestMethod};
+use crate::boundary::{
+    Asked, AskedChannel, BodyAsked, BodyMessage, EndLimit, HeaderText, RequestMethod,
+};
 use crate::cookies;
 use crate::gateway::Transactions;
 use crate::log;
@@ -87,6 +89,44 @@ use crate::user::User;
 
 /// The header that names a request, in every answer and every record.
 pub const REQUEST_ID_HEADER: &str = "x-vm-request-id";
+
+/// The header that names the limit a request was ended at: written by the
+/// platform only, on its fixed `500` (an Application's own is dropped with
+/// every `x-vm-` header it sets).
+pub const LIMIT_HEADER: HeaderName = HeaderName::from_static("x-vm-limit");
+
+/// Marks, in a response's extensions (never sent), the limit the platform
+/// ended the request at: the `request` record's `limit` (crate::hosts).
+#[derive(Clone, Copy, Debug)]
+pub struct LimitReached(pub EndLimit);
+
+/// The page of a request ended at a limit: its sentence for a person names
+/// the limit and where the request is found, never the limit's number.
+#[derive(Clone, Copy, Debug)]
+pub struct LimitPage(pub EndLimit);
+
+impl LimitPage {
+    /// The body of the fixed `500` for this limit (at most 200 bytes).
+    pub fn sentence(self) -> &'static str {
+        match self.0 {
+            EndLimit::Cpu => {
+                "The platform stopped the Application: this request used more CPU time than its limit allows. Its developers can find it in the Application's logs by the ID in the x-vm-request-id header.\n"
+            }
+            EndLimit::Time => {
+                "The platform stopped the Application: this request ran longer than its time limit allows. Its developers can find it in the Application's logs by the ID in the x-vm-request-id header.\n"
+            }
+            EndLimit::Memory => {
+                "The platform stopped the Application: this request used more memory than its limit allows. Its developers can find it in the Application's logs by the ID in the x-vm-request-id header.\n"
+            }
+            EndLimit::ResponseSize => {
+                "The platform stopped the Application: this request made a response body larger than its limit allows. Its developers can find it in the Application's logs by the ID in the x-vm-request-id header.\n"
+            }
+            EndLimit::ResponseHeaders => {
+                "The platform stopped the Application: this request made more response headers than its limit allows. Its developers can find it in the Application's logs by the ID in the x-vm-request-id header.\n"
+            }
+        }
+    }
+}
 
 /// Marks, in a response's extensions (never sent), an answer to a request
 /// the Application's code was given: for the local run's lines of what it
@@ -622,7 +662,10 @@ impl Ingress {
         let body_failed = pump.as_ref().and_then(Pump::ended);
         let ran = matches!(
             outcome,
-            Outcome::Answered(_) | Outcome::Failed | Outcome::Stopped { given: true }
+            Outcome::Answered(_)
+                | Outcome::Failed
+                | Outcome::Limit(_)
+                | Outcome::Stopped { given: true }
         );
         // Disabled while it was in flight, whatever its code did: answered
         // as a disabled Application is, unless its answer had begun to go.
@@ -735,6 +778,19 @@ impl Ingress {
                 "The Application failed. The reason is in the program's log.\n",
             )
             .map(Sent::from),
+            (Outcome::Limit(limit), None) => {
+                // The fixed `500`, saying which limit (CONTRACT.md, "A
+                // request ended at a limit"): the header's word is the
+                // engine's, the sentence the page's, with no number.
+                let page = LimitPage(limit);
+                let mut response =
+                    own(StatusCode::INTERNAL_SERVER_ERROR, page.sentence()).map(Sent::from);
+                response
+                    .headers_mut()
+                    .insert(LIMIT_HEADER, HeaderValue::from_static(limit.word()));
+                response.extensions_mut().insert(LimitReached(limit));
+                response
+            }
             (Outcome::Busy, None) => own(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Busy: try again shortly.\n",
@@ -1289,5 +1345,21 @@ mod read_body_tests {
             "{said:?}"
         );
         assert_eq!(end, Some(BodyEnd::Gone));
+    }
+}
+
+#[cfg(test)]
+mod limit_page_tests {
+    use super::{EndLimit, LimitPage};
+
+    #[test]
+    fn each_sentence_is_short_names_no_number_and_points_to_the_request_id() {
+        for limit in EndLimit::ALL {
+            let sentence = LimitPage(*limit).sentence();
+            assert!(sentence.len() <= 200, "{limit:?}: {} bytes", sentence.len());
+            assert!(!sentence.chars().any(|c| c.is_ascii_digit()), "{sentence}");
+            assert!(sentence.starts_with("The platform stopped the Application"));
+            assert!(sentence.contains("x-vm-request-id header"), "{sentence}");
+        }
     }
 }

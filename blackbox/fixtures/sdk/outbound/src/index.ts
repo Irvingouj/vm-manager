@@ -7,6 +7,10 @@
 //   GET /caught?url=    the call's rejection described: { isRefused, isFailed,
 //                       name, refusal, fix, kind, detail } (or { status })
 //   GET /escape?url=    the call not caught
+//   GET /caught-twice?url=
+//                       two calls of `fetch`, each caught; the second's
+//                       rejection described as /caught describes it
+//                       (blackbox/tests/limits_sdk.rs)
 import { defineApp, PlatformError } from "@vm/sdk";
 import manifest from "../manifest.ts";
 
@@ -15,8 +19,10 @@ export default defineApp(manifest, {
     const url = new URL(request.url);
     const target = url.searchParams.get("url") ?? "";
     switch (url.pathname) {
-      case "/caught": {
+      case "/caught":
+      case "/caught-twice": {
         try {
+          if (url.pathname === "/caught-twice") await fetch(target).catch(() => null);
           const answer = await fetch(target);
           return Response.json({ status: answer.status, text: await answer.text() });
         } catch (e) {

@@ -28,6 +28,10 @@
 //! - [`outbound`]: the one list of hosts Applications may call, held in
 //!   memory in step with the platform database, and the ranges the
 //!   operator of the machine may open for those calls.
+//! - [`limits`]: what one request may use (blackbox/CONTRACT.md, "Limits
+//!   per request"): the table of the eight limits, the installation's set
+//!   held in memory in step with the platform database, and what a request
+//!   and a statement take of it.
 //! - [`executor`]: the Database executor: bounded pools of connections to
 //!   shared databases and the limits of one statement.
 //! - [`statement`]: a statement without its values, for the Operation log.
@@ -106,6 +110,7 @@ pub mod host_port;
 pub mod hosts;
 pub mod http_drive;
 pub mod ingress;
+pub mod limits;
 pub mod load;
 pub mod log;
 pub mod migration_text;
@@ -124,6 +129,7 @@ pub mod platform_db;
 pub mod platform_groups;
 pub mod query;
 pub mod random;
+pub mod read_back;
 pub mod registry;
 pub mod resource_name;
 pub mod resources;

@@ -35,6 +35,8 @@ pub(super) enum Rejected {
         "{name} is the tool's own: Host, Content-Length and every x-vm- header are set by vibe request"
     )]
     HeaderIsTheTools { name: String },
+    #[error("not a limit: the limits are {}", crate::limits::LimitName::listed())]
+    NotALimit,
 }
 
 #[cfg(test)]

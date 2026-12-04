@@ -262,6 +262,21 @@ fn response_stream_id(
 pub const MAX_ANSWER_HEADERS: usize = 100;
 pub const MAX_ANSWER_HEADER_BYTES: usize = 64 * 1024;
 
+/// Why an answer's headers were not taken (vendor/VENDORED.md, patch 56):
+/// past the bound, which the host is told by a mark of its own
+/// ([`crate::runtime::stream_manager::StreamManager::answer_headers_past`]),
+/// or not readable.
+enum AnswerHeaders {
+    Past(String),
+    Unreadable(String),
+}
+
+impl From<String> for AnswerHeaders {
+    fn from(text: String) -> Self {
+        Self::Unreadable(text)
+    }
+}
+
 /// The one header name the surface adds on the code's behalf: the content type
 /// it infers from the body. Only this name, and only with one short string as
 /// its value, may be sent without counting (blackbox/CONTRACT.md, "The answer
@@ -287,15 +302,15 @@ impl HeaderBudget {
         name: v8::Local<v8::String>,
         value: v8::Local<v8::String>,
         counted: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), AnswerHeaders> {
         let name_len = name.utf8_length(scope);
         let value_len = value.utf8_length(scope);
 
         if counted {
             if self.headers.len() + 1 > MAX_ANSWER_HEADERS {
-                return Err(format!(
+                return Err(AnswerHeaders::Past(format!(
                     "the answer has more than {MAX_ANSWER_HEADERS} headers"
-                ));
+                )));
             }
 
             let held = self
@@ -304,9 +319,9 @@ impl HeaderBudget {
                 .saturating_add(value_len);
 
             if held > MAX_ANSWER_HEADER_BYTES {
-                return Err(format!(
+                return Err(AnswerHeaders::Past(format!(
                     "the answer's headers are more than {MAX_ANSWER_HEADER_BYTES} bytes (this one: a name of {name_len} bytes and a value of {value_len})"
-                ));
+                )));
             }
 
             self.bytes = held;
@@ -401,14 +416,14 @@ fn inferred_header<'s>(
 fn extract_headers(
     scope: &mut v8::PinScope,
     resp_obj: v8::Local<v8::Object>,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<Vec<(String, String)>, AnswerHeaders> {
     let unreadable = |what: &str| format!("the answer's {what} could not be read");
 
     let inferred = inferred_header(scope, resp_obj)?;
 
     let headers_key = v8::String::new(scope, "headers").unwrap();
     let Some(headers_val) = resp_obj.get(scope, headers_key.into()) else {
-        return Err(unreadable("headers"));
+        return Err(unreadable("headers").into());
     };
 
     if headers_val.is_null_or_undefined() {
@@ -416,14 +431,14 @@ fn extract_headers(
     }
 
     let Some(headers_obj) = headers_val.to_object(scope) else {
-        return Err(unreadable("headers"));
+        return Err(unreadable("headers").into());
     };
 
     // Check if this is a Headers instance (has _map)
     let map_key = v8::String::new(scope, "_map").unwrap();
 
     let Some(map_val) = headers_obj.get(scope, map_key.into()) else {
-        return Err(unreadable("headers"));
+        return Err(unreadable("headers").into());
     };
 
     if let Ok(map_obj) = v8::Local::<v8::Map>::try_from(map_val) {
@@ -440,13 +455,13 @@ fn extract_headers(
 
         while at + 1 < len {
             let Some(key_val) = entries.get_index(scope, at) else {
-                return Err(unreadable("header name"));
+                return Err(unreadable("header name").into());
             };
             let Some(val_val) = entries.get_index(scope, at + 1) else {
-                return Err(unreadable("header value"));
+                return Err(unreadable("header value").into());
             };
             let Some(key_str) = key_val.to_string(scope) else {
-                return Err(unreadable("header name"));
+                return Err(unreadable("header name").into());
             };
             // The surface's inferred content type: the one header that is sent
             // without counting, when its key is a string, its value is one
@@ -461,16 +476,16 @@ fn extract_headers(
                 // and none of them uncounted: a value's elements are the code's.
                 for j in 0..arr.length() {
                     let Some(elem) = arr.get_index(scope, j) else {
-                        return Err(unreadable("header value"));
+                        return Err(unreadable("header value").into());
                     };
                     let Some(elem_str) = elem.to_string(scope) else {
-                        return Err(unreadable("header value"));
+                        return Err(unreadable("header value").into());
                     };
                     budget.push(scope, key_str, elem_str, true)?;
                 }
             } else {
                 let Some(val_str) = val_val.to_string(scope) else {
-                    return Err(unreadable("header value"));
+                    return Err(unreadable("header value").into());
                 };
                 // One short string may go uncounted, once; anything else
                 // counts.
@@ -494,22 +509,22 @@ fn extract_headers(
 
     // Plain object - use property iteration
     let Some(props) = headers_obj.get_own_property_names(scope, Default::default()) else {
-        return Err(unreadable("headers"));
+        return Err(unreadable("headers").into());
     };
     let mut budget = HeaderBudget::default();
 
     for at in 0..props.length() {
         let Some(key_val) = props.get_index(scope, at) else {
-            return Err(unreadable("header name"));
+            return Err(unreadable("header name").into());
         };
         let Some(key_str) = key_val.to_string(scope) else {
-            return Err(unreadable("header name"));
+            return Err(unreadable("header name").into());
         };
         let Some(val) = headers_obj.get(scope, key_val) else {
-            return Err(unreadable("header value"));
+            return Err(unreadable("header value").into());
         };
         let Some(val_str) = val.to_string(scope) else {
-            return Err(unreadable("header value"));
+            return Err(unreadable("header value").into());
         };
         budget.push(scope, key_str, val_str, true)?;
     }
@@ -883,7 +898,16 @@ fn read_answer(
 
     // Extract headers (handles both Headers instance and plain object), with
     // the answer's bound.
-    let headers = extract_headers(scope, resp_obj)?;
+    let headers = match extract_headers(scope, resp_obj) {
+        Ok(headers) => headers,
+        Err(AnswerHeaders::Past(text)) => {
+            // Patch 56: the host learns that the answer passed the bound from
+            // this mark, not from the text.
+            stream_manager.note_answer_headers_past();
+            return Err(text);
+        }
+        Err(AnswerHeaders::Unreadable(text)) => return Err(text),
+    };
 
     // Determine body type: streaming or buffered
     let body = if let Some(stream_id) = response_stream_id {

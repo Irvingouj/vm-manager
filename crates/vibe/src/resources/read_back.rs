@@ -328,7 +328,10 @@ impl Resources {
                     return None;
                 }
                 // Copied once, for a Resource whose logins changed.
-                let pools = connection.clone().into_pools(&resource.name, &self.limits);
+                let pools =
+                    connection
+                        .clone()
+                        .into_pools(&resource.name, &self.limits, &self.current);
                 Some(ReachRead::Database(Database::Served { pools, connection }))
             }
             None => Some(ReachRead::Database(unserved(NotServed::DoesNotOpen)?)),
