@@ -14,11 +14,14 @@ export interface Structures {
     readonly shared?: Readonly<Record<string, Schema>> | undefined;
 }
 /**
- * The handler the platform runs: `app` is what `defineApp` gave (anything
- * with `fetch(request, ctx)`), `structures` the own database's schema and
- * each shared database's schema with its relations, by Resource name.
+ * The handler the platform runs: `app` is what `defineApp` gave,
+ * `structures` the own database's schema and each shared database's schema
+ * with its relations, by Resource name. Anything else (a number, a plain
+ * object, a function) registers no handler: `undefined`, which the load of
+ * the bundle refuses as `load-no-handler` (blackbox/CONTRACT.md, "A Version
+ * is made only of a bundle that loads: The SDK").
  */
 export declare function serve(app: unknown, structures?: Structures): Readonly<{
     fetch(request: Request, raw: RawContext): Promise<unknown>;
-}>;
+}> | undefined;
 export {};

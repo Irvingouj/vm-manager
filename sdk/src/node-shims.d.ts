@@ -10,6 +10,29 @@ declare module "node:fs" {
   export function statSync(path: string): { isDirectory(): boolean };
   export function readdirSync(path: string): string[];
   export function readFileSync(path: string, encoding: "utf8"): string;
+  export function writeFileSync(path: string, text: string): void;
+}
+
+declare module "node:module" {
+  /** A source map's origin of a place of the generated code, every number from 1; empty when the map has none. */
+  export interface SourceOrigin {
+    readonly fileName?: string;
+    readonly lineNumber?: number;
+    readonly columnNumber?: number;
+  }
+  /** The mapping at or before a place of the generated code, every number from 0; empty when the map has none. */
+  export interface SourceEntry {
+    readonly generatedLine?: number;
+    readonly generatedColumn?: number;
+    readonly originalSource?: string;
+    readonly originalLine?: number;
+    readonly originalColumn?: number;
+  }
+  export class SourceMap {
+    constructor(payload: unknown);
+    findOrigin(lineNumber: number, columnNumber: number): SourceOrigin;
+    findEntry(lineOffset: number, columnOffset: number): SourceEntry;
+  }
 }
 
 declare module "node:path" {

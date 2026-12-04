@@ -35,7 +35,8 @@ The compiler holds that boundary; `blackbox/tests/structure_crates.rs` holds it 
 ## The order of `vibe-engine`
 
 <!-- engine-order:begin -->
-- `glue`: the glue an Application's script is wrapped in (`prelude.js`, then the script, then the line that hands it to the runtime).
+- `glue`: the glue an Application's script is wrapped in (`prelude.js`, then the script, then the line that hands it to the runtime; for a load, the line that looks for the handler as a request does, `load_script`).
+- `load`: what the load of a bundle ended with (blackbox/CONTRACT.md, "A Version is made only of a bundle that loads"), read from what the runtime said: the reason (`boundary::NotLoaded`), the error with its stack's lines the bundle's, and where in the bundle it is (the prelude's columns taken off the first line, the epilogue's line left out); and how an error of the Application's code is shown, in a load's refusal and in a request's `uncaught` alike (`shown`: the bundle's columns on its first line, `platform code` for a frame of the platform's code). Before `host`, which shows the errors the prelude reports through it.
 - `host`: the host side of the natives Application code calls, as the vendored runtime's `OperationsHandler`: a call is put to the program (`boundary::Program`).
 - `local`: `LocalEngine`, the vendored runtime's worker threads and their bounded queues, the Versions installed, the bound on what one request's calls hold.
 - `child`: the engine process: its two channels on standard input and output, the engine process's side of the wire, `run` and `EngineProcessError`.
@@ -95,6 +96,7 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `who`: who a list names, the one entry of every list (`Named`: a user id, a Group, everyone, an address pending until its person signs in; `Entry` as kept, with who added it and when), its one reader from JSON (`EntryIn`), its one writer (`EntryView`), the one resolution of an address against the people who signed in (`person_of`), and the one binding of a pending address at a sign-in or renewal (`bind_at_sign_in`).
 - `administrators`: the administrators' list (ADR 0025), the database's, followed in memory: who is a Platform administrator (`Administrators::standing`, one function of the list, the User and the stand-in's Group), a change of the list (`apply`), and the task that reads the list's generation again every second.
 - `answer`: an answer of the API, and the one shape of an error's body.
+- `load`: the load of a bundle with no request (blackbox/CONTRACT.md, "A Version is made only of a bundle that loads"): its one result (`Loading`: loaded, refused, cannot load now), the refusal's sentence and its members as JSON (`LoadMembers`, which the API writes and the tool reads), and `Loader`, through which the registry asks the runner for a load.
 - `credentials`: the installation's key and what it seals.
 - `executor`: the Database executor: bounded pools to shared databases, the limits of one statement.
 - `oplog`: the Operation log.
@@ -110,8 +112,8 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `groups`: the Groups of the platform as Platform administrators keep them: made, described, their members changed and removed with every entry that names them, each in one transaction, and put in the memories that decide by them (`platform_groups`, `administrators`, `resources`, `registry`) once committed.
 - `sent`: the body a response sends.
 - `app_logs`: Logs: what Applications printed and did not catch.
-- `gateway`: where every operation from Application code enters the host, and is decided.
-- `runner`: the Request runner.
+- `gateway`: where every operation from Application code enters the host, and is decided; `NoRequestGateway`, which refuses every operation `no-request`, for the load on the Builder's machine.
+- `runner`: the Request runner, and the load of a bundle with no request (`load.rs`: `RequestRunner::load_bundle`, the one place a bundle is loaded, which the registry asks through `load::Loader` and the tool calls for `vibe check`).
 - `oidc`: OIDC sign-in and sessions.
 - `api`: the platform's API at `api.<domain>`. Every route is a handler registered once in `api::routes` through `ApiRoute` (`api/mod.rs`); `extract.rs` is the gate and the extractors, `inputs.rs` the path and query extractors, `queries.rs` the query types, `forms.rs` the body types, `error.rs` the refusals, `wire.rs` the shared views, and `applications.rs`, `resources.rs`, `admin.rs`, `outbound.rs`, `credentials.rs` a family of handlers each. There is no hand router (`route.rs`) and no hand query reader in `api/`: the query is read by the top-level `query.rs`, the one reader of both surfaces.
 - `platform`: the parts put together, for `vibe serve` and the local run alike.

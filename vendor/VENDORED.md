@@ -784,3 +784,13 @@ marks it `taken`, or let it go). A write, an end or an error of the code's own
 stream given to a call is how the code feeds that body, and stays allowed; an
 id that is not the code's own is refused as before (patch 12); a second take
 finds no receiver. Held by `blackbox/tests/storage_stream_taken.rs`.
+
+### Patch 55: a script that does not compile says where the compiler stopped
+
+CONTRACT.md, "A Version is made only of a bundle that loads: The refusal": `load-syntax-error` has the `line` and `column` where the compiler stopped, and is told apart from a top level that threw. `evaluate_script` answered a compile failure with `TerminationReason::Exception("SyntaxError: <message>")` and nothing of where, and in the same variant as an error thrown while the script ran (`TerminationReason` is `openworkers-core`'s, not vendored, so no variant of its own is added).
+
+| File | Change |
+|---|---|
+| `src/execution_context.rs` (`evaluate_script`, `WorkerCode::JavaScript`) | On a compile failure the text is the exception's own (`SyntaxError: ...`, not prefixed twice), then the place of the `TryCatch`'s message as a frame of a stack, `\n    at <anonymous>:<line>:<column> (compiling)` (the column from 1), or ` (compiling)` alone when V8 gives no message. The engine (`crates/engine/src/load.rs`) reads the place, and reads ` (compiling)` at the end as "the script did not compile". A script that throws an object whose own `stack` ends so is taken for one that did not compile: it can only refuse its own bundle. |
+
+Held by `blackbox/tests/load_refused.rs` (`each_reason_is_422_with_its_members_and_nothing_changes`: text that is not JavaScript and an `export` statement are `load-syntax-error`) and the engine's unit tests of `load.rs`.

@@ -12,6 +12,7 @@
 mod child;
 mod glue;
 mod host;
+mod load;
 mod local;
 
 pub use child::{EngineProcessError, run};

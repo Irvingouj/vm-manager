@@ -4,6 +4,7 @@
 //! cancellation. The engine knows only the messages in `boundary`.
 
 mod host;
+mod load;
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -17,8 +18,8 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use crate::app_logs::{Collected, Phase};
 use crate::body_streams::BodyStreams;
 use crate::boundary::{
-    self, AskedSignal, ConsoleLevel, EngineAnswerBody, EngineEnd, EngineLimits, EngineMessage,
-    EngineRequest, HeaderText, LoadError, LoadWord, PoolLimits, PrintPhase,
+    self, AskedSignal, Code, ConsoleLevel, EngineAnswerBody, EngineEnd, EngineLimits,
+    EngineMessage, EngineRequest, HeaderText, LoadError, LoadWord, PoolLimits, PrintPhase,
     RequestBody as BoundaryBody, RequestHead, RequestMethod, SubmitError, VersionCode, VersionKey,
 };
 use crate::engine_processes::ProcessEngine;
@@ -157,6 +158,20 @@ impl Default for Limits {
     }
 }
 
+impl Limits {
+    /// The limits of a request for a runner that makes one load and nothing
+    /// else (`vibe check`'s `load`): one engine thread, which runs the one
+    /// load, in the one engine process of the one Application.
+    pub fn for_one_load() -> Self {
+        Self {
+            threads: NonZeroUsize::MIN,
+            requests_per_thread: 1,
+            queue_per_thread: 1,
+            ..Self::default()
+        }
+    }
+}
+
 pub struct RequestRunner {
     engine: Arc<dyn boundary::Engine>,
     limits: Limits,
@@ -165,6 +180,8 @@ pub struct RequestRunner {
     /// The task of each request under way (bounded by `program_slots`): the
     /// ended ones are let go as another is added.
     program_tasks: Mutex<Vec<OwnedTask>>,
+    /// The number of the next load of a bundle (`load.rs`): its code's key.
+    loads: std::sync::atomic::AtomicU64,
 }
 
 impl RequestRunner {
@@ -194,6 +211,7 @@ impl RequestRunner {
             gateway: Arc::clone(gateway),
             program_slots: Arc::new(Semaphore::new(program_capacity)),
             program_tasks: Mutex::new(Vec::new()),
+            loads: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -240,7 +258,7 @@ impl RequestRunner {
         // The name's `Arc` is shared, not copied.
         let version = VersionKey {
             application: serving.application.clone(),
-            version: serving.version,
+            version: Code::Version(serving.version),
         };
 
         let streams = Arc::new(BodyStreams::new());
@@ -557,7 +575,10 @@ impl RequestTask {
                     if stop_deadline.is_some() {
                         let stopped_given = match ended {
                             EngineEnd::Stopped { given } => given,
-                            EngineEnd::Answered(_) | EngineEnd::Failed => true,
+                            EngineEnd::Answered(_)
+                            | EngineEnd::Failed
+                            | EngineEnd::Loaded(_)
+                            | EngineEnd::ProcessEnded(_) => true,
                         };
                         end_guard.finish(None);
                         return Outcome::Stopped {
@@ -614,7 +635,9 @@ log::record_type! {
 log::record_type! {
     /// An error the Application's code did not catch.
     UncaughtRecord<'a> = "uncaught", Error {
-        request: &'a str,
+        /// None for a load with no request ("A Version is made only of a
+        /// bundle that loads").
+        request: Option<&'a str>,
         application: &'a str,
         user: &'a str,
         error: &'a str,
@@ -696,7 +719,7 @@ fn record_printed(in_flight: &InFlight, level: ConsoleLevel, message: String, ph
 
 fn record_uncaught(in_flight: &InFlight, reason: &str) {
     log::report(&UncaughtRecord {
-        request: &in_flight.request,
+        request: Some(&in_flight.request),
         application: &in_flight.application,
         user: in_flight.user.id.as_str(),
         error: reason,
@@ -776,7 +799,8 @@ fn outcome(ended: EngineEnd, in_flight: &InFlight, program: &RequestProgram) -> 
                 response_stream,
             }
         }
-        EngineEnd::Failed => Concluded {
+        // A load's end never answers a request.
+        EngineEnd::Failed | EngineEnd::Loaded(_) | EngineEnd::ProcessEnded(_) => Concluded {
             outcome: Outcome::Failed,
             response_stream: None,
         },

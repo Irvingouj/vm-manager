@@ -16,6 +16,14 @@ import { ARRAY_TYPES, TYPE_BOOL, TYPE_FLOAT4, TYPE_FLOAT8, TYPE_INT2, TYPE_INT4,
 export const hasOwn = (object, key) => object !== null && typeof object === "object" && Object.hasOwn(object, key);
 /** The member `name` of `value` when it is an object, else undefined. */
 export const memberOf = (value, name) => value !== null && typeof value === "object" ? Reflect.get(value, name) : undefined;
+/**
+ * The mark `defineApp` puts on what it gives, which `serve` looks for: a
+ * default export without it registers no handler (blackbox/CONTRACT.md, "A
+ * Version is made only of a bundle that loads: The SDK").
+ */
+export const APP_MARK = Symbol.for("vm.sdk.app");
+/** Whether `value` is what `defineApp` gives. */
+export const isApp = (value) => value !== null && typeof value === "object" && Object.getOwnPropertySymbols(value).includes(APP_MARK);
 /** `Array.isArray`, as a guard for a list of unknown things (not of `any`). */
 export const isList = (value) => Array.isArray(value);
 // ---------------------------------------------------------------- parameters

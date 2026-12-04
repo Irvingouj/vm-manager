@@ -37,7 +37,7 @@ Run them from this folder. Each has `--help` and `--json` (one JSON object on st
 | `vibe outbound` | the hosts Applications may call, and who allowed each |
 | `vibe pull <name>` | writes `resources/<name>/` with that Resource's tables |
 | `vibe generate` | writes the next migration from `src/db/schema.ts` into `migrations/`; stops before one that destroys data |
-| `vibe check` | checks the Manifest, the Resources, the migrations and the types |
+| `vibe check` | checks the Manifest, the Resources, the migrations and the types, and loads the built Application once (`load`) |
 | `vibe deploy` | checks the committed project again, builds it and puts it live as the Application's next Version |
 | `vibe versions <name>` | the Application's Versions: commit, when, by whom, and which one serves |
 | `vibe go-back <name>` | serves the Version before the serving one again, at once (`--to <n>` for an earlier one) |
@@ -55,7 +55,7 @@ If a command says you are not signed in, run the `vibe sign-in` command its mess
 1. **Look for an existing Application first.** Run `vibe applications`. If one already does what the Builder asks, tell them its name and address and ask whether they still want a new one. If one comes close, say so before building.
 2. **Find the data.** Run `vibe resources` and choose Resources by their description. Pull each one you need with `vibe pull <name>` and read its `resources/<name>/schema.ts` to learn the tables. Declare it in `manifest.ts`, at `"read"` unless the Application must change rows there.
 3. **Keep the Application's own data in its own database.** Anything the Application records itself (notes, acknowledgements, preferences) goes in `src/db/schema.ts`; after each change to it, run `vibe generate`. You cannot add tables or columns to a shared Resource; store the extra data in the own database and relate it in code (there are no joins across databases).
-4. **Write the handlers**, run `vibe check` until it ends with `0`, and commit. `vibe check` reports every problem at once, each with its fix; it also warns about access and mentions pulled Resources the Manifest does not declare. Read the warnings out to the Builder.
+4. **Write the handlers**, run `vibe check` until it ends with `0`, and commit. `vibe check` reports every problem at once, each with its fix; it also warns about access and mentions pulled Resources the Manifest does not declare. Read the warnings out to the Builder. Its fifth check, `load`, builds the Application and runs the top level of `src/index.ts` once, with no request (no handler is called, and every call to a Resource and every `fetch` fails there): code that throws or never ends at the top level, a name the platform does not have (`WebSocket`, `localStorage`), or a `src/index.ts` that does not `export default defineApp(manifest, { fetch })` is a problem with its file and line. The installation turns such an Application away at the deploy too, and it never becomes a Version.
 5. **Deploy** with `vibe deploy`, once `vibe check` passes and everything is committed. The first deploy creates the Application; each deploy puts it live at its address as a new Version, at once (see "Deploying" below).
 
 ## Access belongs to people: a refusal for a missing Grant is not a bug

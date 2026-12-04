@@ -162,9 +162,19 @@ pub struct Registry {
     /// Who is in each Group of the platform (crate::administrators follows
     /// it): what an opening is decided with, taken at each request.
     groups: Arc<crate::platform_groups::GroupsMemory>,
+    /// What loads a bundle sent to be a Version (the runner, given once it is
+    /// started: `Platform::open`). Until then a Version cannot be loaded, and
+    /// is not made ("A Version is never made unchecked").
+    loader: std::sync::OnceLock<Arc<dyn crate::load::Loader>>,
 }
 
 impl Registry {
+    /// Gives the registry what loads a bundle sent to be a Version; the
+    /// first one given stays.
+    pub fn use_loader(&self, loader: Arc<dyn crate::load::Loader>) {
+        drop(self.loader.set(loader));
+    }
+
     /// The Groups of the platform as memory knows them now.
     pub fn membership(&self) -> crate::platform_groups::Membership {
         self.groups.now()
@@ -268,6 +278,7 @@ impl Registry {
             reading_back,
             stops: Mutex::new(HashMap::new()),
             groups,
+            loader: std::sync::OnceLock::new(),
         })
     }
 

@@ -62,6 +62,9 @@ pub struct EngineHostOps {
     /// The tasks that move a body between the two sides, ended with the
     /// request's handler.
     fillers: Mutex<Vec<OwnedTask>>,
+    /// The bundle's lines in the script, to show an error the prelude
+    /// reports as the bundle's (`crate::load::shown`).
+    bundle: Option<crate::load::Bundle>,
 }
 
 /// Whether a call body's bytes are moved to the program side through a
@@ -102,7 +105,15 @@ impl EngineHostOps {
             streams: OnceLock::new(),
             stream_map: Arc::new(Mutex::new(HashMap::new())),
             fillers: Mutex::new(Vec::new()),
+            bundle: None,
         }
+    }
+
+    /// The handler of a run of `bundle`, whose errors are shown as the
+    /// bundle's.
+    pub(crate) fn of_bundle(mut self, bundle: crate::load::Bundle) -> Self {
+        self.bundle = Some(bundle);
+        self
     }
 
     pub fn set_stream_manager(&self, streams: Arc<StreamManager>) {
@@ -835,6 +846,10 @@ impl OperationsHandler for EngineHostOps {
             self.failed.store(true, Ordering::SeqCst);
             let reason = object_of::<UncaughtArgs>(&args)
                 .error
+                .map(|error| match self.bundle {
+                    Some(bundle) => crate::load::shown(&error, bundle),
+                    None => error,
+                })
                 .unwrap_or_else(|| "a thrown value that cannot be shown".to_owned());
             let host = self;
             return Box::pin(async move {

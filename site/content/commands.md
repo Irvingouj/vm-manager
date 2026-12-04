@@ -80,7 +80,7 @@ Options:
 ### `vibe check`
 
 ```text
-Check whether the project will deploy: its Manifest, its Resources, its migrations and its types, every problem with its fix
+Check whether the project will deploy: its Manifest, its Resources, its migrations, its types and whether it loads, every problem with its fix
 
 Usage: vibe check [OPTIONS]
 
@@ -1176,7 +1176,7 @@ Commands:
   contributors  Change who maintains the Application: vibe contributors add|remove
   pull          Pull a Resource's structure into the project, as a typed Drizzle definition (resources/<name>/schema.ts) and its link (resources/<name>/index.ts)
   new           Make a new project from the template: an Application that answers one page, ready for npm install and vibe check
-  check         Check whether the project will deploy: its Manifest, its Resources, its migrations and its types, every problem with its fix
+  check         Check whether the project will deploy: its Manifest, its Resources, its migrations, its types and whether it loads, every problem with its fix
   generate      Generate the next migration from src/db/schema.ts into migrations/, stopping before one that destroys data
   deploy        Deploy the project: build it on this machine from its last commit, check it, and send it as the Application's new Version, which goes live at its address
   versions      The Application's Versions: each one's commit, when and by whom it was deployed, and which one serves

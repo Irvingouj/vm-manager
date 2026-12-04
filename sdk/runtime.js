@@ -14,7 +14,7 @@ import { PgProxyTransaction, PgRemoteDatabase, PgRemoteSession } from "drizzle-o
 import { PlatformError } from "./errors.js";
 import { NOT_SHARED, readHistory } from "./history.js";
 import { storageHandle } from "./storage.js";
-import { decodeRows, encodeParam, hasOwn, memberOf, rowsAsObjects } from "./values.js";
+import { decodeRows, encodeParam, hasOwn, isApp, memberOf, rowsAsObjects } from "./values.js";
 import { AccessLevelWords, OperationActorWords } from "./vocabulary.js";
 import { beginOf, rejectionOf, settle, tableOf } from "./wire.js";
 const freeze = Object.freeze;
@@ -276,11 +276,16 @@ function wrapFetch() {
     });
 }
 /**
- * The handler the platform runs: `app` is what `defineApp` gave (anything
- * with `fetch(request, ctx)`), `structures` the own database's schema and
- * each shared database's schema with its relations, by Resource name.
+ * The handler the platform runs: `app` is what `defineApp` gave,
+ * `structures` the own database's schema and each shared database's schema
+ * with its relations, by Resource name. Anything else (a number, a plain
+ * object, a function) registers no handler: `undefined`, which the load of
+ * the bundle refuses as `load-no-handler` (blackbox/CONTRACT.md, "A Version
+ * is made only of a bundle that loads: The SDK").
  */
 export function serve(app, structures) {
+    if (!isApp(app))
+        return undefined;
     wrapFetch();
     // What manifest.ts declares, read once: a transaction through a handle
     // declared at `read` is begun read-only.
@@ -293,7 +298,7 @@ export function serve(app, structures) {
     return freeze({
         async fetch(request, raw) {
             const handler = memberOf(app, "fetch");
-            if (app === null || typeof app !== "object" || typeof handler !== "function") {
+            if (typeof handler !== "function") {
                 throw new Error("src/index.ts must export default defineApp(manifest, { fetch(request, ctx) { ... } })");
             }
             try {

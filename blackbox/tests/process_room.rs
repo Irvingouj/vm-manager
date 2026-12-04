@@ -33,6 +33,10 @@
 //! waits four minutes; neither belongs in the other's run. One program of
 //! this file at a time.
 //!
+//! A Version sent starts its Application's process, so the 65th install
+//! already ends one for `room`: the test counts only the `room` ends after
+//! the 63 are held.
+//!
 //! The rig ends the program and its engine processes at 5,632 MiB (64 idle
 //! engine processes are bounded at 128 MiB each by the contract's cost, the
 //! 65 Applications' requests wait on a timer and hold little more), under
@@ -42,7 +46,7 @@
 //! the harness ends the program and its engine processes whatever the test
 //! did, and the test's own threads stop sending when it ends.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use blackbox::engine_process::{self as engine, running_engines};
@@ -92,10 +96,13 @@ fn hold(vm: &Vm, application: &str, user: &User, after: Duration, stop: &AtomicB
     pause(after, stop);
     while !stop.load(Ordering::Relaxed) {
         drop(
-            vm.request(application, &format!("/wait?ms={HOLD_MS}"))
-                .as_user(user)
-                .timeout(Duration::from_secs(40))
-                .try_send(),
+            vm.request(
+                application,
+                &format!("/wait?ms={HOLD_MS}&say=held-{application}"),
+            )
+            .as_user(user)
+            .timeout(Duration::from_secs(40))
+            .try_send(),
         );
     }
 }
@@ -175,6 +182,12 @@ fn two_applications_taking_turns_at_the_last_place_are_each_answered_every_time(
     let right = &names[HELD + 1];
 
     let stop = AtomicBool::new(false);
+    // Where the program's log stood once the 63 were held: a Version sent
+    // starts its Application's process ("Started when first asked for"), so
+    // the 65 installs, and the held requests' first starts, make `room`
+    // ends of their own before the two take turns; only those after are
+    // this test's.
+    let mark = AtomicUsize::new(0);
     let outcome: Result<Vec<Turn>, String> = std::thread::scope(|scope| {
         let _stop = StopOnDrop(&stop);
         for name in held_names {
@@ -185,20 +198,35 @@ fn two_applications_taking_turns_at_the_last_place_are_each_answered_every_time(
             }
         }
 
-        // All 63 have a process, and so a request in flight, before the
-        // two at the last place begin.
-        let running = wait::poll_until(
+        // All 63 have a request in flight, given to the code (each has
+        // printed `waiting held-<name>`), before the two at the last place
+        // begin. Not counted by processes: a Version sent starts one, so
+        // about 64 run before any holder's request is in flight.
+        let held = |vm: &Vm| -> usize {
+            let records = vm.records();
+            held_names
+                .iter()
+                .filter(|name| {
+                    let said = format!("waiting held-{name}");
+                    records
+                        .iter()
+                        .any(|r| event(r) == "printed" && r["message"] == said.as_str())
+                })
+                .count()
+        };
+        let in_flight = wait::poll_until(
             Duration::from_secs(120),
             Duration::from_millis(100),
-            || running_engines(&vm).len(),
-            |running| *running >= HELD,
+            || held(&vm),
+            |n| *n >= HELD,
         );
-        if running < HELD {
+        if in_flight < HELD {
             return Err(format!(
-                "expected {HELD} engine processes for the {HELD} Applications held busy within 120 seconds, found {}",
-                running_engines(&vm).len()
+                "expected each of the {HELD} Applications held busy to have a request in flight within 120 seconds, {in_flight} had"
             ));
         }
+        // Every `room` end the holders' first requests made is before this.
+        mark.store(vm.records().len(), Ordering::Relaxed);
 
         let drivers: Vec<_> = [left, right]
             .into_iter()
@@ -270,6 +298,7 @@ fn two_applications_taking_turns_at_the_last_place_are_each_answered_every_time(
     );
     let rooms: Vec<&serde_json::Value> = records
         .iter()
+        .skip(mark.load(Ordering::Relaxed))
         .filter(|r| event(r) == engine::ENDED && r["reason"] == "room")
         .collect();
     assert!(

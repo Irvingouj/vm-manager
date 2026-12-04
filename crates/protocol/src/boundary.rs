@@ -299,7 +299,21 @@ pub async fn send_engine_event(
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VersionKey {
     pub application: ApplicationName,
-    pub version: u64,
+    pub version: Code,
+}
+
+/// Which code of an Application a [`VersionKey`] names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Code {
+    /// A Version, by its number: its requests run it.
+    Version(u64),
+    /// A bundle sent to be made a Version, loaded once with no request
+    /// (blackbox/CONTRACT.md, "A Version is made only of a bundle that
+    /// loads"), by a number the program gives each load. A run of it is the
+    /// load: its top level is run and the handler looked for, no handler is
+    /// called, and it ends with [`EngineEnd::Loaded`]. The engine forgets it
+    /// when that run ends.
+    Load(u64),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -519,7 +533,120 @@ pub struct EngineAnswer {
 pub enum EngineEnd {
     Answered(EngineAnswer),
     Failed,
-    Stopped { given: bool },
+    Stopped {
+        given: bool,
+    },
+    /// How the load of a bundle ended (the run of a [`Code::Load`]).
+    Loaded(LoadEnd),
+    /// The engine process ended under the run, and how (said by the
+    /// program's side, which sees the process end; a request takes it as
+    /// [`EngineEnd::Failed`], a load as the limit it was ended at).
+    ProcessEnded(ProcessEnd),
+}
+
+/// How an engine process ended under a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProcessEnd {
+    /// Out of memory.
+    Memory,
+    /// Otherwise.
+    Fault,
+}
+
+/// How the load of a bundle ended.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum LoadEnd {
+    /// The top level ran to its end and a request would find the handler.
+    Loaded,
+    NotLoaded(NotLoaded),
+}
+
+/// Why a bundle did not load (blackbox/CONTRACT.md, "A Version is made only
+/// of a bundle that loads: The refusal").
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum NotLoaded {
+    /// The runtime could not compile the bundle as a classic script.
+    SyntaxError(Thrown),
+    /// The top level threw a `ReferenceError` for a name not defined: the
+    /// name, when the error's message gives it.
+    NotDefined {
+        thrown: Thrown,
+        name: Option<String>,
+    },
+    /// The top level threw anything else (the handler's getters included).
+    Threw(Thrown),
+    /// The load was ended at a limit.
+    NotFinished(LoadLimit),
+    /// The top level ran to its end and a request would find no handler.
+    NoHandler,
+}
+
+impl NotLoaded {
+    /// The reason the refusal says (rule 12).
+    pub fn reason(&self) -> LoadReason {
+        match self {
+            Self::SyntaxError(_) => LoadReason::SyntaxError,
+            Self::NotDefined { .. } => LoadReason::NotDefined,
+            Self::Threw(_) => LoadReason::Threw,
+            Self::NotFinished(_) => LoadReason::NotFinished,
+            Self::NoHandler => LoadReason::NoHandler,
+        }
+    }
+
+    /// What was thrown, for the reasons that have it.
+    pub fn thrown(&self) -> Option<&Thrown> {
+        match self {
+            Self::SyntaxError(thrown) | Self::Threw(thrown) | Self::NotDefined { thrown, .. } => {
+                Some(thrown)
+            }
+            Self::NotFinished(_) | Self::NoHandler => None,
+        }
+    }
+}
+
+/// The longest an uncaught error's text is kept: in an entry of the
+/// Application's logs and in a refused load's `error` (blackbox/CONTRACT.md:
+/// 16,384 bytes, cut at a character boundary). The engine cuts a load's
+/// error by it, and the program an entry's.
+pub const UNCAUGHT_BYTES: usize = 16_384;
+
+/// An error of the load: its text as an Application's log shows an uncaught
+/// one (the stack's lines the bundle's), at most [`UNCAUGHT_BYTES`], and
+/// where in the bundle it is.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Thrown {
+    pub error: String,
+    /// None when the runtime cannot say.
+    pub place: Option<Place>,
+}
+
+/// A place in a bundle: its line and its column, from 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    pub line: u64,
+    pub column: u64,
+}
+
+words! {
+    /// Why a bundle did not load, as the refusal says it.
+    LoadReason {
+        SyntaxError => "load-syntax-error",
+        NotDefined => "load-not-defined",
+        Threw => "load-threw",
+        NotFinished => "load-not-finished",
+        NoHandler => "load-no-handler",
+    }
+}
+
+words! {
+    /// The limit a load was ended at: `fault` when its engine process ended
+    /// otherwise while it loaded.
+    LoadLimit {
+        Cpu => "cpu",
+        Time => "time",
+        Memory => "memory",
+        Fault => "fault",
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

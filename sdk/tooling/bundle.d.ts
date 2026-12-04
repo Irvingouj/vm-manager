@@ -35,8 +35,13 @@ export declare function entrySource(project: string): string;
 /**
  * Builds the project in `project`. Answers `{ bundle }` (the script's text)
  * or `{ error }` (`{ reason: "build-failed", message, errors: [{ file, line, message }] }`).
- * `minify` is for measuring; the tooling's command does not minify.
+ * `minify` is for measuring; the tooling's command does not minify. With
+ * `map`, the bundle's source map is written to that file (blackbox/CONTRACT.md,
+ * "A Version is made only of a bundle that loads: The SDK"): the bundle is
+ * the same text, with no comment that names the map, and its `sources` are
+ * the project's files relative to the project.
  */
-export declare function bundleProject(project: string, { minify }?: {
+export declare function bundleProject(project: string, { minify, map }?: {
     minify?: boolean;
+    map?: string;
 }): Promise<BundleResult>;

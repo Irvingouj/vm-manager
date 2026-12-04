@@ -140,7 +140,7 @@ pub struct Ingress {
     pub public: Public,
     /// Tool credentials: a sign-in on the API only.
     pub credentials: Arc<ToolCredentials>,
-    pub runner: RequestRunner,
+    pub runner: Arc<RequestRunner>,
     /// Where each request the Application's code was given gets its log
     /// entry, handed over without waiting.
     pub logs: Arc<Logs>,

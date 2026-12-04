@@ -300,7 +300,7 @@ impl RequestSlot {
     }
 
     /// The request is lost with its process, which said why.
-    fn fail(&self, text: &'static str) {
+    fn fail(&self, text: &'static str, how: crate::boundary::ProcessEnd) {
         if self.is_terminal() {
             return;
         }
@@ -310,7 +310,7 @@ impl RequestSlot {
                 reason: text.to_owned(),
             });
         }
-        self.end(EngineMessage::Ended(EngineEnd::Failed));
+        self.end(EngineMessage::Ended(EngineEnd::ProcessEnded(how)));
     }
 }
 
@@ -1129,7 +1129,14 @@ impl Manager {
         let lost = slots.iter().filter(|slot| !slot.is_terminal()).count();
         for slot in slots {
             match end.lost() {
-                Some(text) => slot.fail(text),
+                Some(text) => slot.fail(
+                    text,
+                    if end == End::Memory {
+                        crate::boundary::ProcessEnd::Memory
+                    } else {
+                        crate::boundary::ProcessEnd::Fault
+                    },
+                ),
                 None => slot.end(EngineMessage::Ended(EngineEnd::Failed)),
             }
         }

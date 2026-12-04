@@ -62,6 +62,8 @@ pub(crate) enum Extras<'a> {
     UnknownGroup(EntryNamed<'a>),
     /// `last-contributor` of a Group's removal: the Applications.
     Applications(Applications<'a>),
+    /// A bundle that does not load: the members of its reason.
+    Load(crate::load::LoadMembers),
     /// No members beside `reason` and `message`.
     Nothing(NoExtras),
 }
@@ -82,7 +84,14 @@ impl Extras<'static> {
             Some(RefusalReason::LastContributor | RefusalReason::TooMany) => {
                 rest.to().map(Self::Entries)
             }
-            _ => return Self::Nothing(NoExtras {}),
+            Some(other) => {
+                return match crate::load::load_reason(other) {
+                    Some(load) => crate::load::LoadMembers::read(load, rest)
+                        .map_or(Self::Nothing(NoExtras {}), Self::Load),
+                    None => Self::Nothing(NoExtras {}),
+                };
+            }
+            None => return Self::Nothing(NoExtras {}),
         };
         read.unwrap_or(Self::Nothing(NoExtras {}))
     }

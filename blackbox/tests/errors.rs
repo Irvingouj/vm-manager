@@ -3,16 +3,24 @@
 //! program goes on serving (CONTRACT.md, "Responses the program itself
 //! gives", "What the log records per request").
 
+use blackbox::load::LoadsThenFails;
 use blackbox::people::{alice, bob};
 use blackbox::records::{application_of, user_of};
 use blackbox::{Response, Vm};
 
 fn vm() -> Vm {
-    Vm::with_stand_in(&[
-        ("errors", "errors.js"),
-        ("broken", "throws-at-load.js"),
-        ("honest", "honest.js"),
-    ])
+    Vm::with_stand_in(&[("errors", "errors.js"), ("honest", "honest.js")])
+}
+
+/// [`vm`] with `broken`, a Version that loaded at the deploy and throws at
+/// load in every request after a moment ([`LoadsThenFails`]): a bundle that
+/// does not load at all is refused at the deploy now (CONTRACT.md, "A
+/// Version is made only of a bundle that loads": "What changes in earlier
+/// sections").
+fn vm_with_broken() -> Vm {
+    let vm = vm();
+    LoadsThenFails::new().install(&vm, "broken");
+    vm
 }
 
 /// The words of a failure that must never reach the User: the marker in
@@ -150,7 +158,7 @@ fn an_answer_that_is_not_a_response_gives_the_fixed_500_and_an_uncaught_record()
 
 #[test]
 fn a_throw_while_loading_gives_the_fixed_500_and_an_uncaught_record_with_message_and_stack() {
-    let vm = vm();
+    let vm = vm_with_broken();
     assert_failure_is_caught(
         &vm,
         "broken",
@@ -171,7 +179,7 @@ fn a_throw_while_loading_gives_the_fixed_500_and_an_uncaught_record_with_message
 
 #[test]
 fn the_500_body_is_the_same_whatever_failed() {
-    let vm = vm();
+    let vm = vm_with_broken();
     let bodies: Vec<(&str, Vec<u8>)> = [
         ("errors", "/throw"),
         ("errors", "/async-throw"),

@@ -26,10 +26,10 @@ use tokio::task::JoinSet;
 use crate::host::{EngineHostOps, event_deadline};
 use vibe_protocol::boundary::send_engine_event;
 use vibe_protocol::boundary::{
-    self, BodyMessage, Engine as EngineInterface, EngineAnswer, EngineAnswerBody, EngineEnd,
+    self, BodyMessage, Code, Engine as EngineInterface, EngineAnswer, EngineAnswerBody, EngineEnd,
     EngineEventReceiver, EngineEventSender, EngineFuture, EngineMessage, EngineRequest, HeaderText,
-    LoadError, PoolLimits, RequestBody, SubmitError, SubmitFailure, VERSION_LOAD_WAIT, VendorChunk,
-    VersionCode, VersionKey,
+    LoadEnd, LoadError, PoolLimits, RequestBody, SubmitError, SubmitFailure, VERSION_LOAD_WAIT,
+    VendorChunk, VersionCode, VersionKey,
 };
 
 /// Whether a request was told to stop: what its serving task watches.
@@ -170,6 +170,8 @@ const MOST_VERSIONS: usize = 64;
 
 struct VersionEntry {
     script: Arc<str>,
+    /// The code's lines in the script, for a load's places.
+    bundle: crate::load::Bundle,
     last_used: u64,
     in_flight: usize,
 }
@@ -219,11 +221,21 @@ impl VersionTable {
         if self.entries.len() < MOST_VERSIONS {
             return Room::Made;
         }
-        let victim = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.in_flight == 0)
+        // The code of a load whose run never came (the program side found
+        // the process busy, or its time ran out after the code was given)
+        // has no lease, so nothing else removes it: an idle load's code is
+        // the first to go, before any Version's, and the table's bound holds
+        // it meanwhile. A load whose code goes before its run is given it
+        // again, within its limit (`runner::load`).
+        let idle = || {
+            self.entries
+                .iter()
+                .filter(|(_, entry)| entry.in_flight == 0)
+        };
+        let victim = idle()
+            .filter(|(key, _)| matches!(key.version, Code::Load(_)))
             .min_by_key(|(_, entry)| entry.last_used)
+            .or_else(|| idle().min_by_key(|(_, entry)| entry.last_used))
             .map(|(key, _)| key.clone());
         if victim.is_some_and(|key| self.entries.remove(&key).is_some()) {
             Room::Made
@@ -237,6 +249,7 @@ struct VersionLease {
     table: Arc<Mutex<VersionTable>>,
     key: VersionKey,
     script: Arc<str>,
+    bundle: crate::load::Bundle,
 }
 
 impl Drop for VersionLease {
@@ -244,6 +257,11 @@ impl Drop for VersionLease {
         let mut table = self.table.lock();
         if let Some(entry) = table.entries.get_mut(&self.key) {
             entry.in_flight = entry.in_flight.saturating_sub(1);
+        }
+        // A load's code is run once: forgotten when its run ends (one whose
+        // run never came is the first evicted: `VersionTable::make_room`).
+        if matches!(self.key.version, Code::Load(_)) {
+            table.entries.remove(&self.key);
         }
         table
             .changed
@@ -262,6 +280,7 @@ fn reserve_version(table: &Arc<Mutex<VersionTable>>, key: &VersionKey) -> Option
         table: Arc::clone(table),
         key: key.clone(),
         script: Arc::clone(&entry.script),
+        bundle: entry.bundle,
     })
 }
 
@@ -490,7 +509,11 @@ impl EngineInterface for LocalEngine {
 
             // Build the script outside the Version-table lock. The load
             // semaphore makes room for only one pending Version at a time.
-            let script: Arc<str> = Arc::from(crate::glue::script(&code.code));
+            let script: Arc<str> = Arc::from(match code.key.version {
+                Code::Version(_) => crate::glue::script(&code.code),
+                Code::Load(_) => crate::glue::load_script(&code.code),
+            });
+            let bundle = crate::load::Bundle::of(&code.code);
             let mut versions = self.versions.lock();
             if versions.touch(&code.key) == Held::Yes {
                 return Ok(());
@@ -504,6 +527,7 @@ impl EngineInterface for LocalEngine {
                 code.key,
                 VersionEntry {
                     script,
+                    bundle,
                     last_used,
                     in_flight: 0,
                 },
@@ -687,6 +711,8 @@ impl ThreadEngine {
         }
 
         let script = Arc::clone(&job.version.script);
+        let bundle = job.version.bundle;
+        let load = matches!(job.version.key.version, Code::Load(_));
 
         let events = job.events.clone();
         let program = Arc::clone(&job.program);
@@ -703,14 +729,17 @@ impl ThreadEngine {
             // The runtime owns its OperationsHandler independently of the
             // request future, so the small identity fields are copied into
             // the handler rather than borrowing through V8 callbacks.
-            let host = Arc::new(EngineHostOps::new(
-                head,
-                Arc::clone(&job.program),
-                job.events.clone(),
-                Arc::clone(&job.call_bounds),
-                program_request_stream,
-                ends,
-            ));
+            let host = Arc::new(
+                EngineHostOps::new(
+                    head,
+                    Arc::clone(&job.program),
+                    job.events.clone(),
+                    Arc::clone(&job.call_bounds),
+                    program_request_stream,
+                    ends,
+                )
+                .of_bundle(bundle),
+            );
             let limits = RuntimeLimits {
                 heap_max_mb: head.limits.heap_max_mb,
                 max_cpu_time_ms: whole_millis(head.limits.cpu),
@@ -746,11 +775,31 @@ impl ThreadEngine {
             .await
             {
                 Ok(worker) => worker,
+                Err(reason) if load => {
+                    host.end();
+                    return EngineEnd::Loaded(LoadEnd::NotLoaded(crate::load::not_loaded(
+                        &reason, bundle,
+                    )));
+                }
                 Err(reason) => {
-                    host.uncaught(&describe(&reason)).await;
+                    host.uncaught(&describe(&reason, bundle)).await;
                     return EngineEnd::Failed;
                 }
             };
+            if load {
+                // The top level ran to its end and the handler was found
+                // (the load's epilogue): no request is made of it.
+                host.end();
+                drop(worker);
+                if host.output_failed() {
+                    return EngineEnd::Loaded(LoadEnd::NotLoaded(
+                        vibe_protocol::boundary::NotLoaded::NotFinished(
+                            vibe_protocol::boundary::LoadLimit::Fault,
+                        ),
+                    ));
+                }
+                return EngineEnd::Loaded(LoadEnd::Loaded);
+            }
 
             let (request, body_bridge) = match http_request(job.request.body, &job.request.head) {
                 Some(request) => request,
@@ -810,7 +859,7 @@ impl ThreadEngine {
             match (ran, answer) {
                 (_, Ok(answer)) => EngineEnd::Answered(answer),
                 (Err(reason), Err(_)) => {
-                    host.uncaught(&describe(&reason)).await;
+                    host.uncaught(&describe(&reason, bundle)).await;
                     EngineEnd::Failed
                 }
                 (Ok(()), Err(error)) => {
@@ -826,6 +875,11 @@ impl ThreadEngine {
             }
             result = tokio::time::timeout(deadline, run) => match result {
                 Ok(ended) => ended,
+                Err(_) if load => EngineEnd::Loaded(LoadEnd::NotLoaded(
+                    vibe_protocol::boundary::NotLoaded::NotFinished(
+                        vibe_protocol::boundary::LoadLimit::Time,
+                    ),
+                )),
                 Err(_) => {
                     uncaught(
                         &events,
@@ -949,9 +1003,11 @@ async fn uncaught(events: &EngineEventSender, reason: &str) {
     .await;
 }
 
-fn describe(reason: &TerminationReason) -> String {
+/// What a request's `uncaught` says of how the runtime ended it: a thrown
+/// error shown as a load's refusal shows it (`crate::load::shown`).
+fn describe(reason: &TerminationReason, bundle: crate::load::Bundle) -> String {
     match reason {
-        TerminationReason::Exception(message) => message.clone(),
+        TerminationReason::Exception(message) => crate::load::shown(message, bundle),
         TerminationReason::CpuTimeLimit => "the request used more CPU time than it may".to_owned(),
         TerminationReason::WallClockTimeout => "the request took longer than it may".to_owned(),
         TerminationReason::MemoryLimit => "the request used more memory than it may".to_owned(),
@@ -1039,4 +1095,46 @@ async fn collect(
 #[must_use]
 pub fn has_startup_snapshot() -> bool {
     openworkers_runtime_v8::platform::get_snapshot().is_some()
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+    use vibe_protocol::application_name::ApplicationName;
+
+    fn key(code: Code) -> VersionKey {
+        VersionKey {
+            application: ApplicationName::shaped("table").expect("a name"),
+            version: code,
+        }
+    }
+
+    fn entry(last_used: u64) -> VersionEntry {
+        VersionEntry {
+            script: Arc::from("x"),
+            bundle: crate::load::Bundle::of("x"),
+            last_used,
+            in_flight: 0,
+        }
+    }
+
+    #[test]
+    fn a_full_table_evicts_an_idle_load_s_code_before_any_version_s() {
+        let mut table = VersionTable::new();
+        for n in 0..MOST_VERSIONS - 1 {
+            let n = u64::try_from(n).expect("small");
+            table.entries.insert(key(Code::Version(n)), entry(n));
+        }
+        // The newest entry, a load whose run never came.
+        table.entries.insert(key(Code::Load(7)), entry(1_000));
+        assert_eq!(table.make_room(), Room::Made);
+        assert!(!table.entries.contains_key(&key(Code::Load(7))));
+        assert!(table.entries.contains_key(&key(Code::Version(0))));
+        // With no load's code, the oldest idle Version's goes.
+        table
+            .entries
+            .insert(key(Code::Version(1_000)), entry(1_000));
+        assert_eq!(table.make_room(), Room::Made);
+        assert!(!table.entries.contains_key(&key(Code::Version(0))));
+    }
 }

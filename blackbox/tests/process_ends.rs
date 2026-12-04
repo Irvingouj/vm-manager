@@ -32,7 +32,7 @@ use blackbox::engine_process::{
 use blackbox::memory_cap::locked;
 use blackbox::natives::gone_within;
 use blackbox::people::alice;
-use blackbox::{Vm, VmOptions, wait};
+use blackbox::{Vm, VmOptions, fixture_bundle, wait};
 
 fn get(vm: &Vm, application: &str, path: &str) {
     vm.request(application, path)
@@ -294,48 +294,53 @@ const MOST: usize = 64;
 /// Red now: no engine process, so the wait for the first started record
 /// fails.
 ///
-/// 65 Applications each asked once in turn (nothing in flight meanwhile). The
-/// rig caps the program and its engine processes at 5,120 MiB. Worst case
-/// while red: none (it fails at the first wait for a record, before more
-/// than one request). When green: up to 64 idle engine processes, each
-/// bounded at 128 MiB by the contract's cost (the measurement decides how
-/// much that is in all); the driving session runs this file alone with a
-/// larger scope. About a minute and a half; it must finish within the
-/// 2 minutes after which the first Application would be idle anyway, but it
-/// asserts only rooms, so an idle end first is told apart in its message.
+/// 65 Applications, each given its Version in turn (nothing in flight
+/// meanwhile): a Version sent starts the Application's engine process,
+/// since its bundle is loaded in it ("Started when first asked for"), and
+/// the 65th needs a place, so its load ends the process idle for longest
+/// (`room`), as a request does ("At most 64 at once"). The rig caps the
+/// program and its engine processes at 5,120 MiB. Worst case while red:
+/// none (it fails at the first wait for a record, before more than one
+/// request). When green: up to 64 idle engine processes, each bounded at
+/// 128 MiB by the contract's cost (the measurement decides how much that is
+/// in all); the driving session runs this file alone with a larger scope.
+/// About a minute and a half; it must finish within the 2 minutes after
+/// which the first Application would be idle anyway, but it asserts only
+/// rooms, so an idle end first is told apart in its message.
 #[test]
 fn the_65th_application_asked_for_ends_the_engine_process_idle_for_longest() {
     let _lock = locked();
     let names: Vec<String> = (0..=MOST).map(|n| format!("app-{n:02}")).collect();
-    let options = names.iter().fold(
+    // The first 64 installed at the start, in order: each Version sent
+    // starts its process.
+    let options = names.iter().take(MOST).fold(
         VmOptions::new().stand_in_sign_in().memory_cap_mib(5120),
         |options, name| options.application(name, "engine-process.js"),
     );
     let vm = Vm::start(&options);
-
-    for (n, name) in names.iter().take(MOST).enumerate() {
-        get(&vm, name, "/plain");
-        if n == 0 {
-            wait_for_started(&vm, name, 1);
-        }
-        let there = running_engines(&vm).len();
-        assert_eq!(
-            there,
-            n + 1,
-            "expected {} engine processes after {} Applications were asked once each, found {there}",
-            n + 1,
-            n + 1
-        );
+    for name in names.iter().take(MOST) {
+        wait_for_started(&vm, name, 1);
     }
+    let there = running_engines(&vm).len();
+    assert_eq!(
+        there, MOST,
+        "expected {MOST} engine processes after {MOST} Versions were sent, found {there}"
+    );
     assert!(
         ended_of(&vm, &names[0]).is_empty(),
-        "expected nothing to end while the 64 are not full (the first Application's process ended before the 65th was asked: the test took too long, or it was ended idle)"
+        "expected nothing to end while the 64 are not full (the first Application's process ended before the 65th was sent: the test took too long, or it was ended idle)"
     );
 
-    // The 65th.
+    // The 65th: its Version is sent, and its load needs a place.
     let last = &names[MOST];
-    get(&vm, last, "/plain");
+    vm.install(last, &fixture_bundle("engine-process.js"));
     wait_for_started(&vm, last, 1);
+    get(&vm, last, "/plain");
+    assert_eq!(
+        processes_started(&vm, last).len(),
+        1,
+        "expected the request to the 65th to be served by the process its Version started"
+    );
     assert!(
         running_engines(&vm).len() <= MOST,
         "expected never more than {MOST} engine processes at once, found {}",

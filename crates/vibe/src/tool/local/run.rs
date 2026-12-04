@@ -847,7 +847,16 @@ pub(super) async fn bring_up(
     said.notes.append(&mut found.notes);
 
     progress.set(Stage::Building);
-    let bundle = deploy::bundle(&cx, packages, who).await?;
+    // The bundle's source map stays in the run's own folder, to place a
+    // load's refusal in the project (blackbox/CONTRACT.md, "A Version is
+    // made only of a bundle that loads: The local run").
+    let map = crate::tool::load::source_map(packages, cx.own);
+    let bundle = match deploy::bundled(&cx, packages, map.as_deref(), who).await? {
+        deploy::Bundled::Built(bundle) => bundle,
+        deploy::Bundled::BuildFailed { said, errors } => {
+            return Err(deploy::build_failed(said.as_deref(), errors, who));
+        }
+    };
     let migrations = {
         let who = *who;
         // Copied: the read owns its path on its own thread; once a
@@ -894,7 +903,13 @@ pub(super) async fn bring_up(
         ));
     };
     progress.set(Stage::Version);
-    let (number, mut applied) = local_version(live, &application, &manifest, version, who).await?;
+    let mapper = crate::tool::load::Mapper {
+        cx: &cx,
+        tooling: &packages.tooling,
+        map: map.as_deref(),
+    };
+    let (number, mut applied) =
+        local_version(live, &application, &manifest, version, who, &mapper).await?;
 
     progress.set(Stage::Rows);
     let loaded = rows::load(
@@ -1122,6 +1137,7 @@ async fn local_version(
     manifest: &check::Manifest,
     version: NewVersion,
     who: &Who,
+    mapper: &crate::tool::load::Mapper<'_>,
 ) -> Result<(u64, Vec<String>), Ending> {
     let name = who.command;
     let failed =
@@ -1226,7 +1242,15 @@ async fn local_version(
         Sent::OwnDatabaseUnavailable { step, cause } => {
             Err(own_database_unavailable(step, cause, name))
         }
-        Sent::Busy
+        Sent::NotLoaded(refusal) => Err(crate::tool::load::refused(
+            mapper,
+            refusal.reason(),
+            &refusal.message(),
+            &refusal.members(),
+        )
+        .await),
+        Sent::LoadUnavailable
+        | Sent::Busy
         | Sent::NoSuchApplication
         | Sent::NotAContributor
         | Sent::GroupsUnknown

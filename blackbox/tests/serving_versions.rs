@@ -237,74 +237,59 @@ fn under_steady_traffic_no_request_sent_after_a_201_is_served_by_an_older_versio
 }
 
 #[test]
-fn a_bundle_that_throws_at_load_is_still_a_version_and_its_requests_get_the_fixed_500() {
+fn a_bundle_that_throws_at_load_is_refused_and_makes_no_version() {
+    // Red now: it is Version 1 and its requests get the fixed 500
+    // (CONTRACT.md, "A Version is made only of a bundle that loads": this
+    // test said the opposite before).
     let vm = vm();
-    vm.install("errors", &fixture_bundle("errors.js"));
     let api = vm.api_as(&alice());
-    let version = api.create_with_bundle("broken", &fixture_bundle("throws-at-load.js"));
+    api.create_application("broken").expect_status(201);
+    let refused = api.send_bundle("broken", &fixture_bundle("throws-at-load.js"));
+    blackbox::assert_api_error(&refused, 422, "load-threw");
+    assert_eq!(api.versions("broken"), Vec::<serde_json::Value>::new());
     assert_eq!(
-        version["number"], 1,
-        "expected the failing bundle to be Version 1: {version}"
+        api.application("broken")["serving_version"],
+        serde_json::Value::Null
     );
-    assert_eq!(api.versions("broken"), vec![version]);
-    assert_eq!(api.application("broken")["serving_version"], 1);
-
-    let response = vm.get_as(&bob().in_groups(&["staff"]), "broken", "/");
-    response.expect_status(500);
-    let fixed = vm.get_as(&bob().in_groups(&["staff"]), "errors", "/throw");
-    fixed.expect_status(500);
-    assert_eq!(
-        response.text(),
-        fixed.text(),
-        "expected the program's fixed 500 body for a bundle that fails at load"
-    );
-    let records = vm.records_of(&response);
-    assert_eq!(
-        records.request["version"], 1,
-        "version in {}",
-        records.request
-    );
-    assert_eq!(records.request["application"], "broken");
-    assert_eq!(
-        records.uncaught().len(),
-        1,
-        "expected one `uncaught` record: {:?}",
-        records.all
-    );
-
     api.send_bundle("broken", &marked_bundle("fixed"))
         .expect_status(201);
     assert_served_by(
         &vm,
-        &vm.get_as(&bob().in_groups(&["staff"]), "broken", "/"),
+        // alice made it and shares it with nobody: she opens it.
+        &vm.get_as(&alice(), "broken", "/"),
         "broken",
         "fixed",
-        2,
+        1,
     );
 }
 
 #[test]
-fn a_bundle_that_is_not_javascript_is_still_a_version_and_its_requests_get_the_fixed_500() {
+fn a_bundle_that_is_not_javascript_or_has_no_handler_is_refused_and_makes_no_version() {
+    // Red now: each is Version 1 and its requests get the fixed 500.
     let vm = vm();
     let api = vm.api_as(&alice());
-    for (n, bundle) in [
-        "this is not JavaScript {",
-        "",
-        "export default { fetch() { return new Response('a module, not a classic script'); } };",
+    for (n, (bundle, reason)) in [
+        ("this is not JavaScript {", "load-syntax-error"),
+        ("", "load-no-handler"),
+        (
+            "export default { fetch() { return new Response('a module, not a classic script'); } };",
+            "load-syntax-error",
+        ),
     ]
     .iter()
     .enumerate()
     {
         let name = format!("not-a-script-{n}");
-        let version = api.create_with_bundle(&name, bundle);
-        assert_eq!(version["number"], 1, "in {version}");
-        let response = vm.get_as(&bob().in_groups(&["staff"]), &name, "/");
+        api.create_application(&name).expect_status(201);
+        let refused = api.send_bundle(&name, bundle);
+        blackbox::assert_api_error(&refused, 422, reason);
         assert_eq!(
-            response.status,
-            500,
-            "expected the fixed 500 for the bundle {bundle:?}, got\n{}",
-            response.describe()
+            api.versions(&name),
+            Vec::<serde_json::Value>::new(),
+            "{bundle:?}: no Version"
         );
-        assert_eq!(vm.records_of(&response).request["version"], 1);
+        let sent = api.send_bundle(&name, &marked_bundle("good"));
+        sent.expect_status(201);
+        assert_eq!(sent.json()["number"], 1, "{bundle:?}: no number used up");
     }
 }

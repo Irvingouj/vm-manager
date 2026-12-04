@@ -27,7 +27,7 @@ use blackbox::connection::{SecretKey, put_oidc, setup_credential};
 use blackbox::engine_process::{
     self as engine, Needle, command_line_holds, engine_of, engines, environment_holds,
     environment_names, executable_of, open_files, parent_of, processes_started, search_memory,
-    started_of, wait_for_ended, wait_for_started,
+    signal_engine, started_of, wait_for_ended, wait_for_started,
 };
 use blackbox::logs::{from_to, go_back};
 use blackbox::memory_cap::locked;
@@ -109,30 +109,39 @@ fn key_needles(key: &SecretKey) -> Vec<Needle> {
 
 // ---- Started when first asked for ---------------------------------------
 
-/// Red now: no `application-process-started` record is ever written, and the
-/// program has no child.
+/// An engine process is started by the first request to its Application or
+/// by a Version sent ("Started when first asked for": from "A Version is
+/// made only of a bundle that loads" a Version sent starts one too, since
+/// its bundle is loaded in it), and by nothing else: not by the start of the
+/// program, not by an Application made with no Version, not by a second
+/// request.
 #[test]
 fn an_engine_process_is_started_by_the_first_request_to_its_application_and_by_nothing_else() {
     let _lock = locked();
-    let vm = start();
+    let vm = Vm::start(&options());
 
     assert!(
         vm.records().iter().all(|r| event(r) != engine::STARTED),
-        "expected no `{}` record before any request",
+        "expected no `{}` record before any Version is sent or request made",
         engine::STARTED
     );
     assert_eq!(
         engines(&vm),
         Vec::<u32>::new(),
-        "expected the program to have no engine process before any request"
+        "expected the program to have no engine process before any Version is sent or request made"
     );
 
-    first_request(&vm);
+    // An Application with no Version: nothing to load, no process.
+    let api = vm.api_as(&installer());
+    api.create_application(QUIET).expect_status(201);
+
+    // A Version sent starts the Application's process.
+    vm.install(APP, &fixture_bundle("engine-process.js"));
     let started = wait_for_started(&vm, APP, 1);
     assert_eq!(
         started.len(),
         1,
-        "expected one engine process for {APP:?} after its first request, got {started:?}"
+        "expected one engine process for {APP:?} after its Version was sent, got {started:?}"
     );
     let pid = engine_of(&vm, APP);
     assert_eq!(
@@ -145,29 +154,32 @@ fn an_engine_process_is_started_by_the_first_request_to_its_application_and_by_n
         "expected the engine process to run the program's own executable"
     );
 
-    // More requests start no other; an Application nobody asked for has none.
-    for _ in 0..3 {
+    // Requests to an Application whose process is running start no other.
+    for _ in 0..4 {
         first_request(&vm);
     }
     assert_eq!(
         processes_started(&vm, APP),
         started,
-        "expected later requests to be served by the same process, with no other started"
+        "expected requests to be served by the process the Version started, with no other started"
     );
     assert!(
-        started_of(&vm, QUIET).is_empty() && started_of(&vm, OTHER).is_empty(),
-        "expected no engine process for an Application nobody asked for"
+        started_of(&vm, QUIET).is_empty(),
+        "expected no engine process for an Application with no Version nobody asked for"
     );
     assert_eq!(
         engines(&vm),
         vec![pid],
-        "expected exactly one engine process for the one Application asked for"
+        "expected exactly one engine process, of the one Application given a Version"
     );
 
-    // Asking for another Application starts one of its own.
+    // Another Application's Version starts one of its own; its request
+    // starts no second.
+    vm.install(OTHER, &fixture_bundle("honest.js"));
+    let other = wait_for_started(&vm, OTHER, 1);
     let honest = vm.request(OTHER, "/hello").as_user(&alice()).send();
     honest.expect_status(200);
-    let other = wait_for_started(&vm, OTHER, 1);
+    assert_eq!(processes_started(&vm, OTHER), other);
     assert_eq!(other.len(), 1);
     assert_ne!(
         other.first(),
@@ -177,10 +189,11 @@ fn an_engine_process_is_started_by_the_first_request_to_its_application_and_by_n
     assert_eq!(engines(&vm).len(), 2);
 }
 
-/// Red now: the refusals are as they are today (and no process exists, so
-/// those assertions hold while red); what turns it red is the control at the
-/// end: the one request given to the code must start exactly one engine
-/// process, and there is no `application-process-started` record to wait for.
+/// A request answered before the code is given (not signed in, not shared,
+/// disabled, `405`, `413`) starts no process. The installs' Versions start
+/// one each, so the test ends `fresh`'s first (`SIGKILL`) and counts the
+/// starts from there: the refused requests start none, and the control, one
+/// request given to the code, starts exactly one.
 #[test]
 fn a_request_answered_before_the_code_is_given_starts_no_process() {
     let _lock = locked();
@@ -192,6 +205,21 @@ fn a_request_answered_before_the_code_is_given_starts_no_process() {
     );
     create_unshared(&vm, &owner(), "private", "engine-process.js");
     admin::disable_ok(&vm, "frozen");
+    let applications = ["fresh", "private", "frozen"];
+    for application in applications {
+        wait_for_started(&vm, application, 1);
+    }
+    // `fresh` with no process: its Version's process ended from outside.
+    let fresh = engine_of(&vm, "fresh");
+    signal_engine(&vm, fresh, "KILL");
+    wait_for_ended(&vm, "fresh", 1, Duration::from_secs(10));
+    // Past the 250 ms wait after a first early fall ("An Application that
+    // falls again and again"), so that the control is not `503`.
+    std::thread::sleep(Duration::from_millis(600));
+    let before: Vec<Vec<u64>> = applications
+        .iter()
+        .map(|a| processes_started(&vm, a))
+        .collect();
 
     // Not signed in.
     let unsigned = vm.request("fresh", "/plain").send();
@@ -240,26 +268,24 @@ fn a_request_answered_before_the_code_is_given_starts_no_process() {
         Err(e) => panic!("expected `413` for a stated length over the bound, got no answer: {e}"),
     }
 
-    for application in ["fresh", "private", "frozen"] {
-        assert!(
-            started_of(&vm, application).is_empty(),
-            "expected no engine process for a request answered before the code is given ({application:?})"
-        );
-    }
+    let after: Vec<Vec<u64>> = applications
+        .iter()
+        .map(|a| processes_started(&vm, a))
+        .collect();
     assert_eq!(
-        engines(&vm),
-        Vec::<u32>::new(),
-        "expected no engine process at all after requests refused before the code is given"
+        before, after,
+        "expected no engine process started by a request answered before the code is given"
     );
 
-    // The control: a request that is given to the code starts one.
-    first_request(&vm);
+    // The control: a request given to the code of `fresh`, which has no
+    // process, starts exactly one.
+    let answered = vm.request("fresh", "/plain").as_user(&alice()).send();
+    answered.expect_status(200);
     assert_eq!(
-        wait_for_started(&vm, APP, 1).len(),
-        1,
+        wait_for_started(&vm, "fresh", 2).len(),
+        2,
         "expected the one request given to the code to start one engine process"
     );
-    assert_eq!(engines(&vm).len(), 1);
 }
 
 // ---- One for all its Versions -------------------------------------------

@@ -205,7 +205,9 @@ fn a_tool_credential_signs_in_to_every_request_of_the_api() {
     assert_eq!(created.json()["created_by"], "alice");
     bearer(&s.vm, "/v1/applications/board/versions", &credential)
         .method("POST")
-        .json(&version_body("globalThis.default = {};"))
+        .json(&version_body(
+            "globalThis.default = { fetch() { return new Response(\"ok\"); } };",
+        ))
         .send()
         .expect_status(201);
     bearer(&s.vm, "/v1/applications/board", &credential)

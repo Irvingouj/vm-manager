@@ -1,7 +1,7 @@
 //! `vibe check [--project <directory>] [--timeout <seconds>] [--json]`
 //! (blackbox/CONTRACT.md, "Checking a project").
 //!
-//! Its pieces (the registry, the packages, each of the four checks and the
+//! Its pieces (the registry, the packages, each of the five checks and the
 //! report) are also `vibe deploy`'s, which runs them in its own order: their
 //! problems are worded as the check's whichever command runs them, and
 //! their endings name the command that runs them.
@@ -9,7 +9,7 @@
 //! What is looked at first, in order: the command line (clap: `2`), the
 //! project (`not-a-project`), the sign-in (the kept credential, then the
 //! installation's list of Resources: `4`), `node` (`node-missing`) and the
-//! packages (`not-installed`). Then the four checks, one after the other,
+//! packages (`not-installed`). Then the five checks, one after the other,
 //! each reporting every problem it finds: `manifest` (the SDK's tooling),
 //! `resources` (left out when the Manifest cannot be read), `migrations`
 //! (`drizzle-kit generate` against a copy of `migrations/`, which the
@@ -136,6 +136,7 @@ pub(super) enum Stage {
     Resources,
     Migrations,
     Types,
+    Load,
 }
 
 impl Stage {
@@ -150,6 +151,7 @@ impl Stage {
                 "the migrations check (drizzle-kit generate loading src/db/schema.ts)"
             }
             Self::Types => "the types check (tsc on the project)",
+            Self::Load => "the load check (building the project and loading its bundle)",
         }
     }
 }
@@ -255,9 +257,33 @@ pub(super) struct Packages {
     /// Whether the project's SDK has the declarations of the globals
     /// (`globals.d.ts` beside its `tooling/`).
     declarations: Declarations,
+    /// Whether the project's SDK maps a bundle's places to the project's.
+    pub places: Places,
 }
 
-/// What the four checks found.
+/// Whether a project's SDK maps the places of a refused load to the
+/// project's (blackbox/CONTRACT.md, "A Version is made only of a bundle that
+/// loads: The SDK"): seen once from its files, `tooling/positions.js` beside
+/// the tooling. An SDK from before that ticket refuses `bundle --map` and has
+/// no `positions`, so it is asked for neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Places {
+    /// It makes a source map with the bundle and maps places through it.
+    InProject,
+    /// It is from before that: the bundle's places only.
+    BundleOnly,
+}
+
+/// How to put the SDK this program carries in a project whose SDK is
+/// older: the one text for it, in every note and problem that says so.
+pub(super) fn newer_sdk_words() -> String {
+    let tarball = super::template::tarball_path();
+    format!(
+        "To put it in the project: run vibe new in another folder, copy the {tarball} it writes into this project's .vibe/packages/, and run npm install ./{tarball} (by its path, which names it in package.json as \"@vm/sdk\": \"file:{tarball}\" and installs it even where the old one had the same name)."
+    )
+}
+
+/// What the five checks found.
 #[derive(Default)]
 pub(super) struct Found {
     pub problems: Vec<Notice>,
@@ -307,7 +333,22 @@ async fn checked(project: &Path, own: &Path, stage: &Cell<Stage>) -> Result<Done
     migrations(&cx, &packages, &mut found, &WHO).await?;
     stage.set(Stage::Types);
     types(&cx, &packages, &mut found, &WHO).await?;
+    if let Some(manifest) = &manifest
+        && !manifest_has_problems(&found)
+    {
+        stage.set(Stage::Load);
+        super::load::check(&cx, &packages, manifest, &mut found, &WHO).await?;
+    }
     report(found, "")
+}
+
+/// Whether the `manifest` check found a problem: the `load` check is left
+/// out then (the project cannot be built without its Manifest).
+pub(super) fn manifest_has_problems(found: &Found) -> bool {
+    found
+        .problems
+        .iter()
+        .any(|problem| problem.check.as_deref() == Some("manifest"))
 }
 
 /// `message` as words: the tool's own, with the project's and the
@@ -354,6 +395,10 @@ pub(super) fn report(found: Found, preface: &str) -> Result<Done, Ending> {
                     words(message_of(item))
                 )),
                 None => text.push_str(&format!("  - {reason}: {}\n", words(message_of(item)))),
+            }
+            // Escaped where it was made.
+            for line in item.said.iter().flat_map(|said| said.lines()) {
+                text.push_str(&format!("    {line}\n"));
             }
         }
     }
@@ -414,12 +459,18 @@ pub(super) fn packages(project: &Path, who: &Who) -> Result<Packages, Ending> {
         .parent()
         .and_then(Path::parent)
         .is_some_and(|sdk| sdk.join("globals.d.ts").is_file());
+    let places = if tooling.with_file_name("positions.js").is_file() {
+        Places::InProject
+    } else {
+        Places::BundleOnly
+    };
     Ok(Packages {
         declarations: if has_globals {
             Declarations::InSdk
         } else {
             Declarations::NotInSdk
         },
+        places,
         tooling,
         tsc: super::project_tools::tsc(project, who)?,
         drizzle_kit: super::project_tools::drizzle_kit(project, who)?,
@@ -1085,12 +1136,10 @@ fn browser_note(browser: &BTreeSet<String>, declarations: Declarations, found: &
     let lines = "In tsconfig.json, make \"lib\" [\"ES2022\"] and add \"types\": [\"@vm/sdk/globals\"], then run vibe check again; if this note is still given then, a source file names the library itself in a triple-slash \"reference lib\" line at its top: remove that line";
     let message = match declarations {
         Declarations::InSdk => format!("{first} {lines}"),
-        Declarations::NotInSdk => {
-            let tarball = super::template::tarball_path();
-            format!(
-                "{first} The project's SDK (@vm/sdk) is from before the declarations of what the platform serves, and the SDK this vibe carries has them. To put it in the project: run vibe new in another folder, copy the {tarball} it writes into this project's .vibe/packages/, and run npm install ./{tarball} (by its path, which names it in package.json as \"@vm/sdk\": \"file:{tarball}\" and installs it even where the old one had the same name). Then: {lines}"
-            )
-        }
+        Declarations::NotInSdk => format!(
+            "{first} The project's SDK (@vm/sdk) is from before the declarations of what the platform serves, and the SDK this vibe carries has them. {} Then: {lines}",
+            newer_sdk_words()
+        ),
     };
     found.notes.push(
         Notice::note(NoteReason::BrowserTypes, message)

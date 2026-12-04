@@ -1,10 +1,11 @@
 //! The checks of `vibe check` at deploy, the bundle, and the size of what is
 //! sent (CONTRACT.md, "Deploying: The command", step 6 and what follows
 //! step 8; "What the installation may answer"). A problem of any of the
-//! four checks ends the deploy exactly as it ends the check: exit code `1`,
+//! five checks ends the deploy exactly as it ends the check: exit code `1`,
 //! `check-failed`, the same report, and nothing sent. A project that does
-//! not bundle is `build-failed` with the tooling's `errors`; a Version over
-//! 16 MiB is `too-large`.
+//! not bundle is a problem `build-failed` of the check `load`, one for each
+//! of the tooling's `errors` ("the bundle that the `load` check of step 6
+//! built"); a Version over 16 MiB is `too-large`.
 
 use std::fs;
 
@@ -254,7 +255,7 @@ fn a_project_checked_as_a_browser_is_deployed_with_the_same_note_as_the_check() 
 }
 
 #[test]
-fn a_project_that_type_checks_and_does_not_bundle_is_build_failed() {
+fn a_project_that_type_checks_and_does_not_bundle_is_check_failed_with_build_failed_of_load() {
     let (scenario, machine) = ready();
     let project = deploy_project("deploy-build-failed", "unbuilt-board");
     project.write("src/nowhere.d.ts", NOWHERE_DTS);
@@ -262,15 +263,23 @@ fn a_project_that_type_checks_and_does_not_bundle_is_build_failed() {
     commit_all(&project.dir, "imports what is nowhere");
     let before = project_tree(&project.dir);
     let run = deploy(&machine, &project.dir, &[]);
-    let message = run.json_error(1, "build-failed");
-    let errors = run.json()["error"]["errors"].clone();
+    let report = Report::failed(&run);
+    let failed = report.problems_for("build-failed");
     assert!(
-        errors.as_array().is_some_and(|e| !e.is_empty()),
-        "expected the tooling's `errors` beside the reason\n{}",
+        !failed.is_empty(),
+        "expected problems `build-failed`, one for each of the tooling's errors\n{}",
         run.describe()
     );
+    for problem in &failed {
+        assert_eq!(problem["check"], "load", "{problem}");
+        for member in ["file", "line", "column"] {
+            assert!(problem.get(member).is_some(), "`{member}` in {problem}");
+        }
+    }
     assert!(
-        errors.to_string().contains("vm-harness-nowhere") || message.contains("vm-harness-nowhere"),
+        failed
+            .iter()
+            .any(|p| p.to_string().contains("vm-harness-nowhere")),
         "expected the tooling's error naming what it could not resolve\n{}",
         run.describe()
     );

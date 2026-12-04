@@ -400,6 +400,79 @@ export default defineApp(manifest, {
   fs.rmSync(project, { recursive: true, force: true });
 }
 
+// 5b. The load of a bundle (blackbox/CONTRACT.md, "A Version is made only of
+// a bundle that loads: The SDK"): `serve` registers no handler for what
+// `defineApp` did not give, the bundle with its source map is the same text
+// as without, and `positions` maps the bundle's places to the project's.
+{
+  const { serve } = await import("./runtime.js");
+  const { defineApp, defineManifest } = await import("./index.js");
+  for (const [what, value] of [["a number", 42], ["a plain object", { fetch() {} }], ["a function", () => {}], ["null", null]]) {
+    if (serve(value) !== undefined) problems.push(`serve: ${what} as the default export registers a handler`);
+  }
+  if (typeof serve(defineApp(defineManifest({ resources: {} }), { fetch: () => new Response("x") }))?.fetch !== "function") {
+    problems.push("serve: what defineApp gives registers no handler");
+  }
+  const { mapPositions } = await import("./tooling/positions.js");
+  const mapped = fs.mkdtempSync(path.join(here, ".check-map-"));
+  try {
+    fs.mkdirSync(path.join(mapped, "src", "lib"), { recursive: true });
+    fs.writeFileSync(path.join(mapped, "src", "lib", "boom.ts"), 'export function boom(): void {\n  throw new Error("BOOM");\n}\n');
+    fs.writeFileSync(
+      path.join(mapped, "src", "index.ts"),
+      'import { defineApp, defineManifest } from "@vm/sdk";\nimport { boom } from "./lib/boom.ts";\nboom();\nexport default defineApp(defineManifest({ resources: {} }), { fetch: () => new Response("x") });\n',
+    );
+    const mapFile = path.join(os.tmpdir(), `vm-check-map-${process.pid}.json`);
+    try {
+      const plain = await bundleProject(mapped);
+      const withMap = await bundleProject(mapped, { map: mapFile });
+      if ("error" in plain || "error" in withMap) {
+        problems.push("bundle --map: the check's own project does not build");
+      } else {
+        if (plain.bundle !== withMap.bundle) problems.push("bundle --map: the bundle is not the same text as without the map");
+        const lines = withMap.bundle.split("\n");
+        const line = lines.findIndex((text) => text.includes('throw new Error("BOOM")')) + 1;
+        const column = (lines[line - 1] ?? "").indexOf("new Error") + 1;
+        const found = mapPositions(fs.readFileSync(mapFile, "utf8"), {
+          line,
+          column,
+          error: `Error: BOOM\n    at boom (<anonymous>:${line}:${column})\n    at <anonymous>:1:1`,
+        });
+        if (found.file !== "src/lib/boom.ts" || found.line !== 2 || found.column !== 9) {
+          problems.push(`positions: the throw is at ${found.file}:${found.line}:${found.column}, not src/lib/boom.ts:2:9`);
+        }
+        if (!found.error?.includes("at boom (src/lib/boom.ts:2:9)")) {
+          problems.push(`positions: the stack does not name the project's file: ${found.error}`);
+        }
+        // The first line is the error's own message, kept as it is even when
+        // it looks like a frame; only the stack's frames are rewritten.
+        const message = `Error: see <anonymous>:${line}:${column}`;
+        const kept = mapPositions(fs.readFileSync(mapFile, "utf8"), {
+          line,
+          column,
+          error: `${message}\n    at boom (<anonymous>:${line}:${column})`,
+        });
+        if (kept.error?.split("\n")[0] !== message) {
+          problems.push(`positions: the error's first line is rewritten: ${kept.error}`);
+        }
+        if (!kept.error?.includes("at boom (src/lib/boom.ts:2:9)")) {
+          problems.push(`positions: a frame after a first line that names a place is not rewritten: ${kept.error}`);
+        }
+        // A place with no mapping on its own line of the bundle (past the
+        // last line) is not mapped, never to a place before it.
+        const past = mapPositions(fs.readFileSync(mapFile, "utf8"), { line: lines.length + 5, column: 1, error: null });
+        if (past.file !== null || past.line !== null || past.column !== null) {
+          problems.push(`positions: a place past the bundle's mappings is mapped to ${past.file}:${past.line}:${past.column}`);
+        }
+      }
+    } finally {
+      fs.rmSync(mapFile, { force: true });
+    }
+  } finally {
+    fs.rmSync(mapped, { recursive: true, force: true });
+  }
+}
+
 // 6. What the host's own writers make (sdk/wire-samples.json, written by
 // crates/vibe/src/gateway/wire_samples.rs, which a host test holds to them)
 // is read by wire.js: every sample parses, a refusal's code is its reason, a

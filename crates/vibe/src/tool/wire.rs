@@ -41,6 +41,10 @@ pub(super) struct Notice {
     pub message: String,
     #[serde(flatten)]
     pub more: Rest,
+    /// Lines that a report in words writes under the message (escaped where
+    /// they hold the project's text), never in its JSON.
+    #[serde(skip)]
+    pub said: Option<String>,
 }
 
 words! {
@@ -80,7 +84,17 @@ impl Notice {
             reason: reason.to_owned(),
             message: message.into(),
             more: Rest::new(),
+            said: None,
         }
+    }
+
+    /// The members of `members`, a type that writes a JSON object, beside
+    /// those already there.
+    pub(super) fn with_all(mut self, members: &impl Serialize) -> Self {
+        if let Ok(Ok(read)) = Open::from_typed(members).map(|open| open.to::<Rest>()) {
+            self.more.extend(read);
+        }
+        self
     }
 
     /// That `check` found it.

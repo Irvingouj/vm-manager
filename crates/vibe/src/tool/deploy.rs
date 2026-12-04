@@ -2,7 +2,7 @@
 //! <seconds>] [--json]` (blackbox/CONTRACT.md, "Deploying").
 //!
 //! Made of what the other commands have: `vibe check`'s sign-in, packages and
-//! four checks ([`check`]), `vibe pull` ([`Pull`]), `vibe generate`'s data loss
+//! five checks ([`check`]), `vibe pull` ([`Pull`]), `vibe generate`'s data loss
 //! ([`data_loss`]) and journal ([`drizzle`]), the own folder, the time and
 //! the signals ([`project_tools`]), and `git` run as the project's tools are
 //! ([`Cx::git`]).
@@ -16,7 +16,7 @@
 //! its latest Version's migrations; each
 //! declared Resource that is registered and pulled, pulled again (a
 //! changed structure written into `resources/<name>/`, the only files the
-//! deploy writes in the project); the four checks; data loss (only when the
+//! deploy writes in the project); the five checks (the last of which builds the bundle it sends); data loss (only when the
 //! Application has a Version); the latest Version's migrations against the
 //! project's (`migrations-diverged`); the bundle. The latest Version, not
 //! the serving one: after going back they differ, and the latest's
@@ -152,7 +152,6 @@ enum Stage {
     Application,
     Pulling,
     ReadingMigrations,
-    Bundling,
 }
 
 impl Stage {
@@ -163,7 +162,6 @@ impl Stage {
             Self::Application => "asking the installation for the Application",
             Self::Pulling => "pulling the declared Resources' structures again",
             Self::ReadingMigrations => "reading the migrations of migrations/",
-            Self::Bundling => "bundling the Application (the SDK's tooling running esbuild)",
         }
     }
 }
@@ -210,8 +208,9 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
             ),
         )),
     };
-    // Nothing writes in the own folder any more.
-    drop(own);
+    // The own folder is kept until the sending ends: it holds the bundle's
+    // source map, which places an installation's refusal of the load in the
+    // project.
     let ready = prepared?;
     // Its own ends are the requests'; this one is above them, so that only
     // a signal ends the sending here.
@@ -233,6 +232,7 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
             &format!("vibe deploy was interrupted ({signal}) while sending the Version"),
         )),
     };
+    drop(own);
     sent.map_err(|ending| {
         if created.get() == Origin::Created {
             created_stays(ending, &ready.name)
@@ -307,6 +307,13 @@ struct Ready {
     pulled: Vec<PulledResource>,
     warnings: Vec<Notice>,
     notes: Vec<Notice>,
+    /// Where the bundle's places are mapped to the project's: the project,
+    /// the command's own folder, the SDK's tooling and the source map.
+    project: PathBuf,
+    own: PathBuf,
+    tooling: PathBuf,
+    /// None when the project's SDK makes no source map.
+    map: Option<PathBuf>,
 }
 
 /// A Resource of a deploy's pull and the files it changed.
@@ -419,6 +426,14 @@ async fn prepared(
     check::migrations(&cx, &packages, &mut found, &WHO).await?;
     stage.set(Stage::Check(check::Stage::Types));
     check::types(&cx, &packages, &mut found, &WHO).await?;
+    // The `load` check builds the bundle this deploy sends: once.
+    let built = match &manifest {
+        Some(manifest) if !check::manifest_has_problems(&found) => {
+            stage.set(Stage::Check(check::Stage::Load));
+            super::load::check(&cx, &packages, manifest, &mut found, &WHO).await?
+        }
+        _ => None,
+    };
 
     let mut structures = BTreeMap::new();
     let mut pulled = Vec::new();
@@ -527,10 +542,16 @@ async fn prepared(
         continues(latest, &migrations)?;
     }
 
-    stage.set(Stage::Bundling);
-    let bundle = bundle(&cx, &packages, &WHO).await?;
+    let Some(built) = built else {
+        // A project that does not build is a problem of the check's.
+        return Err(tool_failed(
+            "vibe deploy",
+            "built no bundle and found no problem",
+            &WHO,
+        ));
+    };
     let body = body(
-        &bundle,
+        &built.bundle,
         &manifest,
         &git_commit,
         &migrations,
@@ -551,6 +572,10 @@ async fn prepared(
         pulled,
         warnings: found.warnings,
         notes: found.notes,
+        project: project.to_path_buf(),
+        own: own.to_path_buf(),
+        tooling: packages.tooling,
+        map: built.map,
     })
 }
 
@@ -1188,19 +1213,63 @@ fn continues(latest: &[Recorded], migrations: &[ProjectMigration]) -> Result<(),
     Ok(())
 }
 
-/// The bundle: the SDK's tooling's `bundle`, kept to [`MAX_VERSION_BYTES`].
-pub(super) async fn bundle(
+/// What the SDK's tooling made of the project: the bundle, or the errors
+/// that kept it from building.
+pub(super) enum Bundled {
+    /// The bundle, at most [`MAX_VERSION_BYTES`].
+    Built(String),
+    /// esbuild could not bundle it: its words and its errors (at most
+    /// [`MAX_BUILD_ERRORS`]).
+    BuildFailed {
+        said: Option<String>,
+        errors: Vec<Open>,
+    },
+}
+
+/// The ending of a project that does not build.
+pub(super) fn build_failed(said: Option<&str>, errors: Vec<Open>, who: &Who) -> Ending {
+    let said = said.unwrap_or("The project does not build");
+    // A deploy checked the types and sends nothing; the local run
+    // builds what is there, committed or not.
+    let next = if who.command == WHO.command {
+        "It type-checks, and esbuild cannot bundle it: correct what the errors name (an import of a package that is not installed, or of one that runs only on Node), commit, then run vibe deploy again; nothing was sent".to_owned()
+    } else {
+        format!(
+            "esbuild cannot bundle it: correct what the errors name (an import of a package that is not installed, or of one that runs only on Node), then run {} again",
+            who.command
+        )
+    };
+    let message = format!("{said}. {next}");
+    detailed(
+        Exit::Failed,
+        "build-failed",
+        &message,
+        BuildFailed { errors },
+        format!("{}\n", Theirs::from(message.as_str())),
+    )
+}
+
+/// The SDK's tooling's `bundle`, with the bundle's source map written to
+/// `map` when one is given (on the Builder's machine, never sent:
+/// blackbox/CONTRACT.md, "A Version is made only of a bundle that loads").
+pub(super) async fn bundled(
     cx: &Cx<'_>,
     packages: &check::Packages,
+    map: Option<&Path>,
     who: &Who,
-) -> Result<String, Ending> {
+) -> Result<Bundled, Ending> {
+    let mut args = vec![
+        packages.tooling.as_os_str(),
+        OsStr::new("bundle"),
+        cx.project.as_os_str(),
+    ];
+    if let Some(map) = map {
+        args.push(OsStr::new("--map"));
+        args.push(map.as_os_str());
+    }
     let ran = cx
         .run(
-            &[
-                packages.tooling.as_os_str(),
-                OsStr::new("bundle"),
-                cx.project.as_os_str(),
-            ],
+            &args,
             KeptOutput::up_to(MAX_VERSION_BYTES),
             KeptOutput::up_to(TEXT_BYTES),
         )
@@ -1208,13 +1277,15 @@ pub(super) async fn bundle(
         .map_err(|error| tool_failed("node", &format!("cannot be started ({error})"), who))?;
     match ran.status.code() {
         Some(0) if ran.out.over => Err(too_large(who)),
-        Some(0) => String::from_utf8(ran.out.into_bytes()).map_err(|_| {
-            tool_failed(
-                "the SDK's tooling (bundle)",
-                "wrote a bundle that is not UTF-8",
-                who,
-            )
-        }),
+        Some(0) => String::from_utf8(ran.out.into_bytes())
+            .map(Bundled::Built)
+            .map_err(|_| {
+                tool_failed(
+                    "the SDK's tooling (bundle)",
+                    "wrote a bundle that is not UTF-8",
+                    who,
+                )
+            }),
         Some(2) => {
             let answer: Option<BundleAnswer> = Open::read(ran.out.bytes())
                 .ok()
@@ -1231,28 +1302,10 @@ pub(super) async fn bundle(
             };
             let mut errors = error.errors;
             errors.truncate(MAX_BUILD_ERRORS);
-            let said = error
-                .message
-                .as_deref()
-                .unwrap_or("The project does not build");
-            // A deploy checked the types and sends nothing; the local run
-            // builds what is there, committed or not.
-            let next = if who.command == WHO.command {
-                "It type-checks, and esbuild cannot bundle it: correct what the errors name (an import of a package that is not installed, or of one that runs only on Node), commit, then run vibe deploy again; nothing was sent".to_owned()
-            } else {
-                format!(
-                    "esbuild cannot bundle it: correct what the errors name (an import of a package that is not installed, or of one that runs only on Node), then run {} again",
-                    who.command
-                )
-            };
-            let message = format!("{said}. {next}");
-            Err(detailed(
-                Exit::Failed,
-                "build-failed",
-                &message,
-                BuildFailed { errors },
-                format!("{}\n", Theirs::from(message.as_str())),
-            ))
+            Ok(Bundled::BuildFailed {
+                said: error.message,
+                errors,
+            })
         }
         _ => Err(tool_failed(
             "the SDK's tooling (bundle)",
@@ -1396,6 +1449,12 @@ async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
     match reply.status {
         StatusCode::CREATED => creating.set(Origin::Existing),
         StatusCode::UNAUTHORIZED => return Err(sign_in_expired(kept)),
+        StatusCode::UNPROCESSABLE_ENTITY => {
+            if let Some(ending) = load_refused(ready, &reply).await {
+                return Err(ending);
+            }
+            return Err(refused(kept, &reply, serving));
+        }
         _ => return Err(refused(kept, &reply, serving)),
     }
     let Some(sent) = reply
@@ -1412,6 +1471,23 @@ async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
         ));
     };
     deployed(ready, application, created, sent.number)
+}
+
+/// The installation's refusal of the bundle's load, placed in the project;
+/// none when the answer is no such refusal.
+async fn load_refused(ready: &Ready, reply: &client::Reply) -> Option<Ending> {
+    let refusal = refusal(reply)?;
+    let Extras::Load(members) = &refusal.extras else {
+        return None;
+    };
+    let reason = RefusalReason::of(&refusal.reason).and_then(crate::load::load_reason)?;
+    let cx = Cx::new(&ready.project, &ready.own, &WHO);
+    let mapper = super::load::Mapper {
+        cx: &cx,
+        tooling: &ready.tooling,
+        map: ready.map.as_deref(),
+    };
+    Some(super::load::refused(&mapper, reason, &refusal.message, members).await)
 }
 
 /// What the installation answered instead of the Version.

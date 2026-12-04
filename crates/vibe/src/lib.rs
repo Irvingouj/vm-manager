@@ -106,6 +106,7 @@ pub mod host_port;
 pub mod hosts;
 pub mod http_drive;
 pub mod ingress;
+pub mod load;
 pub mod log;
 pub mod migration_text;
 pub mod oidc;

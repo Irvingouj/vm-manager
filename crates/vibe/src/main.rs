@@ -120,7 +120,8 @@ enum Command {
     /// one page, ready for npm install and vibe check.
     New(tool::NewArgs),
     /// Check whether the project will deploy: its Manifest, its Resources,
-    /// its migrations and its types, every problem with its fix.
+    /// its migrations, its types and whether it loads, every problem with
+    /// its fix.
     Check(tool::CheckArgs),
     /// Generate the next migration from src/db/schema.ts into migrations/,
     /// stopping before one that destroys data.
