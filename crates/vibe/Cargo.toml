@@ -44,6 +44,7 @@ getrandom.workspace = true
 pg_query.workspace = true
 postgres-protocol.workspace = true
 sha2.workspace = true
+httpdate.workspace = true
 tokio-postgres.workspace = true
 tokio.workspace = true
 socket2.workspace = true

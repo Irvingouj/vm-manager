@@ -225,6 +225,7 @@ export interface WireInfo {
   readonly size: number;
   readonly contentType: string;
   readonly lastModified: string;
+  readonly etag: string;
 }
 
 /** The metadata `storage.head`, `.put` and each file of `.list` answer. */
@@ -234,11 +235,19 @@ export function infoOf(value: unknown): WireInfo {
     size: num(memberOf(value, "size"), "the file member size"),
     contentType: text(memberOf(value, "content_type"), "the file member content_type"),
     lastModified: text(memberOf(value, "last_modified"), "the file member last_modified"),
+    etag: text(memberOf(value, "etag"), "the file member etag"),
   };
 }
 
-/** A file the host opened: its metadata and the stream it feeds. */
+/** A file the host opened: its metadata, the bytes it holds, and the stream it feeds. */
 export interface WireFile extends WireInfo {
+  readonly range: { readonly offset: number; readonly length: number };
+  /**
+   * Said only of a range given as a request's `Range` header, which the host
+   * may have ignored: whether it read that range (`part`, also the whole
+   * file asked for as one) or the whole file (`whole`).
+   */
+  readonly taking: "whole" | "part" | undefined;
   readonly body: ReadableStream<Uint8Array>;
 }
 
@@ -255,7 +264,28 @@ function isStream(value: unknown): value is ReadableStream<Uint8Array> {
 export function fileOf(value: unknown): WireFile {
   const body = memberOf(value, "body");
   if (!isStream(body)) throw unreadable("a file's body is not a stream");
-  return { ...infoOf(value), body };
+  const range = memberOf(value, "range");
+  const taking = memberOf(value, "taking");
+  if (taking !== undefined && taking !== "whole" && taking !== "part") throw unreadable("the file member taking is not one of the host's words");
+  return {
+    ...infoOf(value),
+    range: { offset: num(memberOf(range, "offset"), "the range member offset"), length: num(memberOf(range, "length"), "the range member length") },
+    taking,
+    body,
+  };
+}
+
+/** A file whose condition did not hold: its metadata, and which condition. */
+export interface WireUnserved extends WireInfo {
+  readonly notServed: "not-modified" | "precondition-failed";
+}
+
+/** What `storage.get` answers when `not_served` is there, or undefined when it is not. */
+export function unservedOf(value: unknown): WireUnserved | undefined {
+  const said = memberOf(value, "not_served");
+  if (said === undefined) return undefined;
+  if (said !== "not-modified" && said !== "precondition-failed") throw unreadable("the file member not_served is not one of the host's words");
+  return { ...infoOf(value), notServed: said };
 }
 
 /** A page of `storage.list`: files, folders, and where the next page starts. */
@@ -469,6 +499,8 @@ function failureDetailOf(kind: NonNullable<ReturnType<typeof failureKindOf>>, er
       if (reason === undefined) throw unreadable("a statement failure has a reason that is not one of the host's words");
       return { ...common, kind, reason };
     }
+    case "range-not-satisfiable":
+      return { ...common, kind, size: num(error["size"], "the failure member size") };
     case "invalid-key":
       const rule = keyRuleOf(error["rule"]);
       if (rule === undefined) throw unreadable("an invalid-key failure has a rule that is not one of the host's words");

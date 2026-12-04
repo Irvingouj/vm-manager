@@ -56,6 +56,7 @@ words! {
         Malformed => "malformed",
         NoTransaction => "no-transaction",
         NotReachable => "not-reachable",
+        RangeNotSatisfiable => "range-not-satisfiable",
         ReadOnlyResource => "read-only-resource",
         Redirect => "redirect",
         Statement => "statement",

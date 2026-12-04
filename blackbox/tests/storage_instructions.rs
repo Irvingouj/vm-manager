@@ -61,3 +61,35 @@ fn agents_md_says_a_files_body_is_a_stream_and_how_a_download_and_an_upload_are_
         text.lines().count()
     );
 }
+
+#[test]
+fn agents_md_says_how_a_players_range_request_is_answered() {
+    // CONTRACT.md, "Storage: The instruction file": `serve` answers a
+    // browser's `<audio>` and `<video>`, and `get` takes a range.
+    let machine = Machine::new();
+    let dir = machine.root().join("storage-range-notes");
+    new_project(&machine, "storage-range-notes", &dir);
+    let text = std::fs::read_to_string(dir.join("AGENTS.md")).unwrap();
+    let flat = squashed(&text);
+    for (words, why) in [
+        (
+            ".serve(request, key)",
+            "a player's `Range` request is answered by `serve(request, key)`",
+        ),
+        ("Range", "and it is `Range` that it answers"),
+        (
+            "{ range",
+            "part of a file is read with `get(key, { range })`",
+        ),
+    ] {
+        assert!(
+            flat.contains(words),
+            "expected AGENTS.md to have {words:?} ({why})\n{text}"
+        );
+    }
+    assert!(
+        text.lines().count() <= 120,
+        "expected at most 120 lines, got {}",
+        text.lines().count()
+    );
+}

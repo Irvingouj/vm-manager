@@ -27,12 +27,14 @@ use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, IntoDeserializer};
 use serde_json::Number;
 
+use crate::calendar::Timestamp;
 use crate::executor::{Isolation, Param, Values};
+use crate::http_read::{Conditions, HeaderTexts, Members, RangeAsk};
 use crate::open::{ObjectOnly, Open};
 use crate::own_db::{HistoryKey, HistoryRead};
 use crate::platform_db::IDENTIFIER_BYTES;
 use crate::storage::cursor::Sealer;
-use crate::storage::{DEFAULT_PAGE, Delimiter, PAGE, Position, is_content_type};
+use crate::storage::{DEFAULT_PAGE, Delimiter, PAGE, Position, Reading, is_content_type};
 
 /// What Application code passed an operation, as the engine's boundary hands
 /// it over (an [`Open`]): the one type the readers below take, each reading
@@ -92,6 +94,8 @@ listed! {
         StorageLimit,
         CursorType,
         CursorBad,
+        Range,
+        OnlyIf,
     }
 }
 
@@ -144,7 +148,7 @@ impl Problem {
             }
             Self::Before => "`before` must be a change's id: a string of decimal digits",
             Self::StorageShape => {
-                "the arguments must be an object: { resource, as, key, body, content_type } or, for storage.list, { resource, as, prefix, delimiter, limit, cursor }, with no other member"
+                "the arguments must be an object: { resource, as, key, body, content_type } or, for storage.get, { resource, as, key, range, only_if } or, for storage.list, { resource, as, prefix, delimiter, limit, cursor }, with no other member"
             }
             Self::StorageResource => {
                 "`resource` must be the name of a Storage Resource, as a string"
@@ -168,6 +172,12 @@ impl Problem {
             }
             Self::Prefix => "`prefix` must be a string, or not given",
             Self::Delimiter => "`delimiter` must be \"/\", or not given",
+            Self::Range => {
+                "`range` must be exactly one of { offset, length } (at least one), { suffix } or { header }: whole non-negative integers a JavaScript number holds exactly, and a header's text of at most 4 KiB"
+            }
+            Self::OnlyIf => {
+                "`only_if` must be some of { etag_matches, etag_does_not_match, uploaded_before, uploaded_after } (the times as RFC 3339) or { headers } with some of { if_match, if_none_match, if_modified_since, if_unmodified_since, if_range }, each a header's text of at most 4 KiB"
+            }
             Self::CursorType => "`cursor` must be a cursor a list answered, as a string",
             Self::CursorBad => {
                 "`cursor` must be a cursor a list of this Resource with this prefix and delimiter answered"
@@ -797,6 +807,255 @@ struct KeyWireArgs {
     key: Given<String>,
 }
 
+/// The most a header's text is: 4 KiB.
+const HEADER_BYTES: usize = 4096;
+
+/// The most a JavaScript number holds as a whole number exactly: 2^53 - 1.
+const MOST_EXACT: u64 = (1 << 53) - 1;
+
+/// A whole non-negative integer a JavaScript number holds exactly.
+#[derive(Deserialize)]
+#[serde(try_from = "u64")]
+struct Exact(u64);
+
+/// A number past what a JavaScript number holds exactly.
+#[derive(Debug, thiserror::Error)]
+#[error("more than a JavaScript number holds exactly")]
+struct TooLarge;
+
+impl TryFrom<u64> for Exact {
+    type Error = TooLarge;
+
+    fn try_from(n: u64) -> Result<Self, TooLarge> {
+        if n > MOST_EXACT {
+            return Err(TooLarge);
+        }
+        Ok(Self(n))
+    }
+}
+
+/// A header's text, of at most [`HEADER_BYTES`].
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
+struct HeaderText(String);
+
+/// A header's text of more than [`HEADER_BYTES`].
+#[derive(Debug, thiserror::Error)]
+#[error("a header's text is at most 4 KiB")]
+struct TooLong;
+
+impl TryFrom<String> for HeaderText {
+    type Error = TooLong;
+
+    fn try_from(text: String) -> Result<Self, TooLong> {
+        if text.len() > HEADER_BYTES {
+            return Err(TooLong);
+        }
+        Ok(Self(text))
+    }
+}
+
+/// A time as RFC 3339 text.
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
+struct RfcTime(Timestamp);
+
+/// A text that is no time.
+#[derive(Debug, thiserror::Error)]
+#[error("not a time as RFC 3339 text")]
+struct NotATime;
+
+impl TryFrom<String> for RfcTime {
+    type Error = NotATime;
+
+    fn try_from(text: String) -> Result<Self, NotATime> {
+        Timestamp::parse(&text).map(Self).ok_or(NotATime)
+    }
+}
+
+member!(exact_member, Exact, Problem::Range);
+member!(range_header_member, HeaderText, Problem::Range);
+member!(range_wire_member, ObjectOnly<RangeWire>, Problem::Range);
+member!(etag_member, String, Problem::OnlyIf);
+member!(rfc_member, RfcTime, Problem::OnlyIf);
+member!(header_member, HeaderText, Problem::OnlyIf);
+member!(only_if_wire_member, ObjectOnly<OnlyIfWire>, Problem::OnlyIf);
+member!(
+    headers_wire_member,
+    ObjectOnly<HeadersWire>,
+    Problem::OnlyIf
+);
+
+/// `range`: one of its three forms.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RangeWire {
+    #[serde(default, deserialize_with = "exact_member")]
+    offset: Given<Exact>,
+    #[serde(default, deserialize_with = "exact_member")]
+    length: Given<Exact>,
+    #[serde(default, deserialize_with = "exact_member")]
+    suffix: Given<Exact>,
+    #[serde(default, deserialize_with = "range_header_member")]
+    header: Given<HeaderText>,
+}
+
+impl RangeWire {
+    fn ask(self) -> Result<RangeAsk, Problem> {
+        let offset = got(self.offset).map_err(|m| m.0)?.map(|n| n.0);
+        let length = got(self.length).map_err(|m| m.0)?.map(|n| n.0);
+        let suffix = got(self.suffix).map_err(|m| m.0)?.map(|n| n.0);
+        let header = got(self.header).map_err(|m| m.0)?.map(|text| text.0);
+        match (offset, length, suffix, header) {
+            (offset, length, None, None) if offset.is_some() || length.is_some() => {
+                Ok(RangeAsk::Explicit { offset, length })
+            }
+            (None, None, Some(suffix), None) => Ok(RangeAsk::Suffix(suffix)),
+            (None, None, None, Some(header)) => Ok(RangeAsk::of_header(Some(&header))),
+            _ => Err(Problem::Range),
+        }
+    }
+}
+
+fn range_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<RangeAsk>, D::Error> {
+    Ok(Some(match range_wire_member(d)? {
+        Some(Ok(wire)) => wire.0.ask(),
+        Some(Err(problem)) => Err(problem),
+        None => Err(Problem::Range),
+    }))
+}
+
+/// `only_if` as the four members, or `headers`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OnlyIfWire {
+    #[serde(default, deserialize_with = "etag_member")]
+    etag_matches: Given<String>,
+    #[serde(default, deserialize_with = "etag_member")]
+    etag_does_not_match: Given<String>,
+    #[serde(default, deserialize_with = "rfc_member")]
+    uploaded_before: Given<RfcTime>,
+    #[serde(default, deserialize_with = "rfc_member")]
+    uploaded_after: Given<RfcTime>,
+    #[serde(default, deserialize_with = "headers_wire_member")]
+    headers: Given<ObjectOnly<HeadersWire>>,
+}
+
+/// `only_if.headers`: the five header texts. The members are named as the
+/// raw interface names them; the Rust names say what each is a text of.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeadersWire {
+    #[serde(default, deserialize_with = "header_member")]
+    if_match: Given<HeaderText>,
+    #[serde(default, deserialize_with = "header_member")]
+    if_none_match: Given<HeaderText>,
+    #[serde(
+        rename = "if_modified_since",
+        default,
+        deserialize_with = "header_member"
+    )]
+    if_modified: Given<HeaderText>,
+    #[serde(
+        rename = "if_unmodified_since",
+        default,
+        deserialize_with = "header_member"
+    )]
+    if_unmodified: Given<HeaderText>,
+    #[serde(default, deserialize_with = "header_member")]
+    if_range: Given<HeaderText>,
+}
+
+impl HeadersWire {
+    fn conditions(self) -> Result<Conditions, Problem> {
+        let text = |given: Given<HeaderText>| {
+            got(given)
+                .map_err(|malformed| malformed.0)
+                .map(|text| text.map(|text| text.0))
+        };
+        let (if_match, if_none_match) = (text(self.if_match)?, text(self.if_none_match)?);
+        let (if_modified, if_unmodified) = (text(self.if_modified)?, text(self.if_unmodified)?);
+        let if_range = text(self.if_range)?;
+        let texts = [
+            &if_match,
+            &if_none_match,
+            &if_modified,
+            &if_unmodified,
+            &if_range,
+        ];
+        if texts.iter().all(|text| text.is_none()) {
+            return Err(Problem::OnlyIf);
+        }
+        Ok(Conditions::of_headers(&HeaderTexts {
+            if_match: if_match.as_deref(),
+            if_none_match: if_none_match.as_deref(),
+            if_changed: if_modified.as_deref(),
+            if_unchanged: if_unmodified.as_deref(),
+            if_range: if_range.as_deref(),
+        }))
+    }
+}
+
+impl OnlyIfWire {
+    fn conditions(self) -> Result<Conditions, Problem> {
+        let problem = |malformed: Malformed| malformed.0;
+        let etag_matches = got(self.etag_matches).map_err(problem)?;
+        let etag_does_not_match = got(self.etag_does_not_match).map_err(problem)?;
+        let uploaded_before = got(self.uploaded_before).map_err(problem)?.map(|t| t.0);
+        let uploaded_after = got(self.uploaded_after).map_err(problem)?.map(|t| t.0);
+        let headers = got(self.headers).map_err(problem)?;
+        match headers {
+            Some(headers)
+                if etag_matches.is_none()
+                    && etag_does_not_match.is_none()
+                    && uploaded_before.is_none()
+                    && uploaded_after.is_none() =>
+            {
+                headers.0.conditions()
+            }
+            None if etag_matches.is_some()
+                || etag_does_not_match.is_some()
+                || uploaded_before.is_some()
+                || uploaded_after.is_some() =>
+            {
+                Ok(Conditions::of_members(&Members {
+                    etag_matches: etag_matches.as_deref(),
+                    etag_does_not_match: etag_does_not_match.as_deref(),
+                    uploaded_before,
+                    uploaded_after,
+                }))
+            }
+            _ => Err(Problem::OnlyIf),
+        }
+    }
+}
+
+fn only_if_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<Conditions>, D::Error> {
+    Ok(Some(match only_if_wire_member(d)? {
+        Some(Ok(wire)) => wire.0.conditions(),
+        Some(Err(problem)) => Err(problem),
+        None => Err(Problem::OnlyIf),
+    }))
+}
+
+/// `get`: a key, and what of it to read, on what condition.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetWireArgs {
+    #[serde(default, deserialize_with = "storage_resource")]
+    resource: Given<String>,
+    #[serde(rename = "own", default, deserialize_with = "storage_own")]
+    _own: Given<()>,
+    #[serde(rename = "as", default, deserialize_with = "actor_member")]
+    actor: Given<authz::Actor>,
+    #[serde(rename = "key", default, deserialize_with = "key_member")]
+    file: Given<String>,
+    #[serde(default, deserialize_with = "range_member")]
+    range: Given<RangeAsk>,
+    #[serde(default, deserialize_with = "only_if_member")]
+    only_if: Given<Conditions>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PutWireArgs {
@@ -837,16 +1096,20 @@ struct ListWireArgs {
 /// are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
-    /// head, get, delete.
+    /// head, delete.
     Key,
+    /// get: a key, a range, a condition.
+    Get,
     Put,
     List,
 }
 
 /// What a Storage operation asks, its arguments read.
 pub enum Asked {
-    /// head, get, delete.
+    /// head, delete.
     Key(String),
+    /// get.
+    Get { file: String, reading: Reading },
     Put {
         key: String,
         body: PutBody,
@@ -881,6 +1144,26 @@ pub fn read_storage(shape: Shape, args: Args, cursors: &Sealer) -> Result<Storag
                 resource: resource.ok_or(Malformed(Problem::StorageResource))?,
                 actor: actor.unwrap_or(authz::Actor::User),
                 asked: Asked::Key(key.ok_or(Malformed(Problem::FileKey))?),
+            })
+        }
+        Shape::Get => {
+            let wire: GetWireArgs = read(args.0, Problem::StorageShape)?;
+            let resource = got(wire.resource)?;
+            got(wire._own)?;
+            let actor = got(wire.actor)?;
+            let file = got(wire.file)?;
+            let range = got(wire.range)?;
+            let conditions = got(wire.only_if)?;
+            Ok(StorageArgs {
+                resource: resource.ok_or(Malformed(Problem::StorageResource))?,
+                actor: actor.unwrap_or(authz::Actor::User),
+                asked: Asked::Get {
+                    file: file.ok_or(Malformed(Problem::FileKey))?,
+                    reading: Reading {
+                        range,
+                        conditions: conditions.unwrap_or_default(),
+                    },
+                },
             })
         }
         Shape::Put => {
@@ -1003,7 +1286,9 @@ mod tests {
                 | Problem::Delimiter
                 | Problem::StorageLimit
                 | Problem::CursorType
-                | Problem::CursorBad => (),
+                | Problem::CursorBad
+                | Problem::Range
+                | Problem::OnlyIf => (),
             };
         }
         let mut sentences: Vec<&str> = Problem::ALL.iter().map(|p| p.words()).collect();
@@ -1216,6 +1501,98 @@ mod tests {
 
     fn storage(shape: Shape, args: Value) -> Option<Problem> {
         problem(read_storage(shape, Args::of(args), &Sealer::new(&[0; 32])))
+    }
+
+    #[test]
+    fn a_get_takes_a_range_and_a_condition_strictly() {
+        let get = |more: Value| {
+            let mut args = json!({ "resource": "r", "key": "k" });
+            if let (Some(args), Some(more)) = (args.as_object_mut(), more.as_object()) {
+                args.extend(more.clone());
+            }
+            storage(Shape::Get, args)
+        };
+        for good in [
+            json!({}),
+            json!({ "range": { "offset": 1, "length": 2 } }),
+            json!({ "range": { "offset": 1 } }),
+            json!({ "range": { "length": 2 } }),
+            json!({ "range": { "suffix": 0 } }),
+            json!({ "range": { "header": "bytes=0-1" } }),
+            json!({ "range": { "header": "" } }),
+            json!({ "range": { "offset": 9_007_199_254_740_991_u64 } }),
+            json!({ "only_if": { "etag_matches": "e" } }),
+            json!({ "only_if": { "uploaded_before": "2026-12-04T10:15:30Z", "uploaded_after": "2026-12-01T00:00:00Z" } }),
+            json!({ "only_if": { "headers": { "if_range": "\"e\"" } } }),
+            json!({ "range": { "header": "bytes=0-1" }, "only_if": { "headers": { "if_none_match": "*" } } }),
+        ] {
+            assert_eq!(get(good.clone()), None, "{good}");
+        }
+        let long = "a".repeat(4097);
+        for (bad, problem) in [
+            (json!({ "range": {} }), Problem::Range),
+            (json!({ "range": null }), Problem::Range),
+            (json!({ "range": "bytes=0-1" }), Problem::Range),
+            (json!({ "range": [1, 2] }), Problem::Range),
+            (json!({ "range": { "offset": -1 } }), Problem::Range),
+            (json!({ "range": { "offset": 1.5 } }), Problem::Range),
+            (json!({ "range": { "offset": "1" } }), Problem::Range),
+            (
+                json!({ "range": { "offset": 9_007_199_254_740_992_u64 } }),
+                Problem::Range,
+            ),
+            (
+                json!({ "range": { "suffix": 1, "offset": 1 } }),
+                Problem::Range,
+            ),
+            (
+                json!({ "range": { "suffix": 1, "header": "x" } }),
+                Problem::Range,
+            ),
+            (
+                json!({ "range": { "offset": 1, "whence": 1 } }),
+                Problem::Range,
+            ),
+            (json!({ "range": { "header": &long } }), Problem::Range),
+            (json!({ "range": { "header": 5 } }), Problem::Range),
+            (json!({ "only_if": {} }), Problem::OnlyIf),
+            (json!({ "only_if": null }), Problem::OnlyIf),
+            (json!({ "only_if": { "etag_matches": 1 } }), Problem::OnlyIf),
+            (
+                json!({ "only_if": { "etag_matches": null } }),
+                Problem::OnlyIf,
+            ),
+            (
+                json!({ "only_if": { "uploaded_before": "yesterday" } }),
+                Problem::OnlyIf,
+            ),
+            (json!({ "only_if": { "headers": {} } }), Problem::OnlyIf),
+            (
+                json!({ "only_if": { "headers": { "if_match": long } } }),
+                Problem::OnlyIf,
+            ),
+            (
+                json!({ "only_if": { "headers": { "if_match": "x" }, "etag_matches": "e" } }),
+                Problem::OnlyIf,
+            ),
+            (
+                json!({ "only_if": { "headers": { "range": "x" } } }),
+                Problem::OnlyIf,
+            ),
+            (json!({ "only_if": { "ifMatch": "x" } }), Problem::OnlyIf),
+        ] {
+            assert_eq!(get(bad.clone()), Some(problem), "{bad}");
+        }
+        // Only a get takes them.
+        for shape in [Shape::Key, Shape::List] {
+            assert_eq!(
+                storage(
+                    shape,
+                    json!({ "resource": "r", "key": "k", "range": { "offset": 1 } })
+                ),
+                Some(Problem::StorageShape)
+            );
+        }
     }
 
     #[test]

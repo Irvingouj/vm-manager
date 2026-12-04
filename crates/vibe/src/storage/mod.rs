@@ -92,14 +92,116 @@ pub struct Metadata {
     pub content_type: String,
     /// The time of the file's last change, to the second.
     pub modified: crate::calendar::Timestamp,
+    /// The file's entity tag, a strong validator (see [`etag_of`]): at
+    /// most [`ETAG_CHARACTERS`] characters of `[0-9a-f]`.
+    pub etag: String,
+}
+
+/// The most characters an entity tag has.
+pub const ETAG_CHARACTERS: usize = 32;
+
+/// A file's entity tag: lowercase hex of the first 16 bytes of the SHA-256
+/// of the file's inode number, its modification time (seconds and
+/// nanoseconds) and its size, each a fixed-width big-endian number, in that
+/// order (chosen by the agent; blackbox/CONTRACT.md, "Reading part of a
+/// file, and reading on a condition"). A put lands a new file by rename, so
+/// every put gives a new inode and a new tag; a file changed in place has a
+/// new one once its size or its modification time changed. It is no hash of
+/// the bytes.
+#[must_use]
+pub fn etag_of(inode: u64, changed: i64, changed_nanos: u32, size: u64) -> String {
+    let mut parts = Vec::with_capacity(28);
+    parts.extend_from_slice(&inode.to_be_bytes());
+    parts.extend_from_slice(&changed.to_be_bytes());
+    parts.extend_from_slice(&changed_nanos.to_be_bytes());
+    parts.extend_from_slice(&size.to_be_bytes());
+    let mut tag = crate::hex::sha256(&parts);
+    tag.truncate(ETAG_CHARACTERS);
+    tag
+}
+
+/// What a get is asked: the range to read and the conditions to read on, as
+/// the host took them from the arguments. Decided by the backend against the
+/// file it has opened ([`Reading::decide`], `crate::http_read`), so that a
+/// read that is not to be served opens nothing for reading.
+#[derive(Clone, Debug, Default)]
+pub struct Reading {
+    pub range: Option<crate::http_read::RangeAsk>,
+    pub conditions: crate::http_read::Conditions,
+}
+
+/// Where the range of a read came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeFrom {
+    /// A request's `Range` header, which a server may ignore: the answer
+    /// then says whether the range was read (a `206`) or the whole file.
+    Header,
+    /// An explicit range, which is always read as asked.
+    Explicit,
+    /// None was asked.
+    Nothing,
+}
+
+impl Reading {
+    /// Where the range comes from.
+    #[must_use]
+    pub fn range_from(&self) -> RangeFrom {
+        match &self.range {
+            Some(crate::http_read::RangeAsk::Header(_)) => RangeFrom::Header,
+            Some(_) => RangeFrom::Explicit,
+            None => RangeFrom::Nothing,
+        }
+    }
+
+    /// What is to be done with the file whose metadata is `metadata`.
+    #[must_use]
+    pub fn decide(&self, metadata: &Metadata) -> crate::http_read::Verdict {
+        crate::http_read::decide(
+            &self.conditions,
+            self.range.as_ref(),
+            &crate::http_read::Representation {
+                size: metadata.size,
+                etag: &metadata.etag,
+                last_modified: metadata.modified,
+            },
+        )
+    }
 }
 
 /// A file opened by a get, as the host reads its bytes: its metadata,
 /// and a [`Reader`] the host feeds the code's stream from. The reader is
-/// the file as it was when it was opened.
+/// the file as it was when it was opened, and gives the bytes of `span`
+/// only.
 pub struct Opened {
     pub metadata: Metadata,
     pub reader: Arc<dyn Reader>,
+    /// Whether the read is the whole file or a range of it.
+    pub taking: crate::http_read::Taking,
+    /// The bytes the reader gives: all of the file, or the range.
+    pub span: crate::http_read::Span,
+    /// Where the range asked came from.
+    pub range_from: RangeFrom,
+}
+
+/// What a get came to once the file was found.
+#[derive(Debug)]
+pub enum Got {
+    /// The file is open for reading.
+    Opened(Opened),
+    /// A condition did not hold: the file is not opened for reading.
+    NotServed(Metadata, NotServed),
+    /// The range starts past the end of the file: its metadata.
+    NotSatisfiable(Metadata),
+}
+
+words! {
+    /// Which condition held a read back (`not_served`).
+    NotServed {
+        /// `etag_does_not_match` or `uploaded_after` did not hold.
+        NotModified => "not-modified",
+        /// `etag_matches` or `uploaded_before` did not hold.
+        PreconditionFailed => "precondition-failed",
+    }
 }
 
 impl std::fmt::Debug for Opened {
@@ -116,7 +218,7 @@ impl std::fmt::Debug for Opened {
 pub enum Read {
     /// The next bytes: at most [`CHUNK`].
     Chunk(Bytes),
-    /// The body's end, after exactly the size the file was opened with.
+    /// The body's end, after exactly the length asked for.
     End,
     /// The body failed — the file was found shorter while it was read,
     /// or could not be read: the stream the code reads fails with
@@ -294,16 +396,20 @@ pub trait Backend: Send + Sync {
         application: &'a ApplicationName,
     ) -> Op<'a, Option<Metadata>>;
 
-    /// The file opened — its metadata and a [`Reader`] of its bytes, the
-    /// file as it was when it was opened, ending after exactly `size`
-    /// bytes — or `None`. A file larger than [`FILE_BYTES`] is not opened
-    /// ([`Failure::Bytes`]); its `head` still answers.
+    /// The file opened — its metadata and a [`Reader`] of the bytes asked
+    /// for (`reading`'s range, or all of them), the file as it was when it
+    /// was opened — or `None`. The conditions and the range are decided
+    /// against the file found ([`Reading::decide`]): a read that is not to
+    /// be served opens nothing for reading ([`Got::NotServed`],
+    /// [`Got::NotSatisfiable`]). A file larger than [`FILE_BYTES`] is not
+    /// opened ([`Failure::Bytes`]); its `head` still answers.
     fn get<'a>(
         &'a self,
         key: Key,
+        reading: Reading,
         until: Until,
         application: &'a ApplicationName,
-    ) -> Op<'a, Option<Opened>>;
+    ) -> Op<'a, Option<Got>>;
 
     /// Creates the file or replaces it whole, atomically; `content_type`
     /// kept when given. The body is written to the staging file as it
@@ -424,4 +530,41 @@ pub struct Storage {
     pub open: Arc<Open>,
     pub cursors: cursor::Sealer,
     pub root: Option<Arc<Root>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_etag_is_32_lowercase_hex_characters_of_the_four_numbers() {
+        let tag = etag_of(7, 1_700_000_000, 5, 1234);
+        assert_eq!(tag.len(), ETAG_CHARACTERS);
+        assert!(
+            tag.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert_eq!(tag, etag_of(7, 1_700_000_000, 5, 1234));
+        // Each of the four changes it.
+        for other in [
+            etag_of(8, 1_700_000_000, 5, 1234),
+            etag_of(7, 1_700_000_001, 5, 1234),
+            etag_of(7, 1_700_000_000, 6, 1234),
+            etag_of(7, 1_700_000_000, 5, 1235),
+        ] {
+            assert_ne!(tag, other);
+        }
+        // The first 16 bytes of the SHA-256 of 28 bytes, big-endian, in
+        // order: the same text as hashing them by hand.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&7_u64.to_be_bytes());
+        bytes.extend_from_slice(&1_700_000_000_i64.to_be_bytes());
+        bytes.extend_from_slice(&5_u32.to_be_bytes());
+        bytes.extend_from_slice(&1234_u64.to_be_bytes());
+        assert_eq!(bytes.len(), 28);
+        assert_eq!(
+            tag,
+            crate::hex::sha256(&bytes).get(..32).unwrap_or_default()
+        );
+    }
 }

@@ -21,7 +21,7 @@ export declare const RefusalReasonWords: {
 /** The member of `REFUSAL_REASONS` that `word` is, or undefined. */
 export declare function refusalReasonOf(word: unknown): RefusalReason | undefined;
 /** What kind an operation's failure is. */
-export declare const FAILURE_KINDS: readonly ["body-failed", "body-not-replayable", "database", "full", "invalid-key", "key-conflict", "limit", "malformed", "no-transaction", "not-reachable", "read-only-resource", "redirect", "statement", "transaction-aborted", "unavailable", "unreachable"];
+export declare const FAILURE_KINDS: readonly ["body-failed", "body-not-replayable", "database", "full", "invalid-key", "key-conflict", "limit", "malformed", "no-transaction", "not-reachable", "range-not-satisfiable", "read-only-resource", "redirect", "statement", "transaction-aborted", "unavailable", "unreachable"];
 export type FailureKind = (typeof FAILURE_KINDS)[number];
 /** Each member of `FAILURE_KINDS` by name. */
 export declare const FailureKindWords: {
@@ -35,6 +35,7 @@ export declare const FailureKindWords: {
     readonly malformed: "malformed";
     readonly noTransaction: "no-transaction";
     readonly notReachable: "not-reachable";
+    readonly rangeNotSatisfiable: "range-not-satisfiable";
     readonly readOnlyResource: "read-only-resource";
     readonly redirect: "redirect";
     readonly statement: "statement";

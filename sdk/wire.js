@@ -165,6 +165,7 @@ export function infoOf(value) {
         size: num(memberOf(value, "size"), "the file member size"),
         contentType: text(memberOf(value, "content_type"), "the file member content_type"),
         lastModified: text(memberOf(value, "last_modified"), "the file member last_modified"),
+        etag: text(memberOf(value, "etag"), "the file member etag"),
     };
 }
 /**
@@ -180,7 +181,25 @@ export function fileOf(value) {
     const body = memberOf(value, "body");
     if (!isStream(body))
         throw unreadable("a file's body is not a stream");
-    return { ...infoOf(value), body };
+    const range = memberOf(value, "range");
+    const taking = memberOf(value, "taking");
+    if (taking !== undefined && taking !== "whole" && taking !== "part")
+        throw unreadable("the file member taking is not one of the host's words");
+    return {
+        ...infoOf(value),
+        range: { offset: num(memberOf(range, "offset"), "the range member offset"), length: num(memberOf(range, "length"), "the range member length") },
+        taking,
+        body,
+    };
+}
+/** What `storage.get` answers when `not_served` is there, or undefined when it is not. */
+export function unservedOf(value) {
+    const said = memberOf(value, "not_served");
+    if (said === undefined)
+        return undefined;
+    if (said !== "not-modified" && said !== "precondition-failed")
+        throw unreadable("the file member not_served is not one of the host's words");
+    return { ...infoOf(value), notServed: said };
 }
 /** The `ok` of `storage.list`. */
 export function listOf(value) {
@@ -385,6 +404,8 @@ function failureDetailOf(kind, error) {
                 throw unreadable("a statement failure has a reason that is not one of the host's words");
             return { ...common, kind, reason };
         }
+        case "range-not-satisfiable":
+            return { ...common, kind, size: num(error["size"], "the failure member size") };
         case "invalid-key":
             const rule = keyRuleOf(error["rule"]);
             if (rule === undefined)

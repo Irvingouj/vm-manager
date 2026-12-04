@@ -187,6 +187,7 @@ answers! {
     Info<'_> => "infos",
     Option<Info<'_>> => "heads",
     Opened<'_> => "files",
+    Unserved<'_> => "unserved",
     Listed<'_> => "listed",
     Fetched<'_> => "fetches",
 }
@@ -256,6 +257,8 @@ pub struct Info<'a> {
     pub size: u64,
     pub content_type: &'a str,
     pub last_modified: Seconds,
+    /// The file's entity tag (`storage::etag_of`).
+    pub etag: &'a str,
 }
 
 /// What the glue turns into the `ReadableStream` the id names.
@@ -265,12 +268,42 @@ pub struct Stream {
     pub stream: u64,
 }
 
+/// The bytes a get's body holds.
+#[derive(Serialize)]
+pub struct ByteRange {
+    pub offset: u64,
+    pub length: u64,
+}
+
+words! {
+    /// Whether a get read the whole file or a range of it: a range asked
+    /// and ignored (not read, or its `If-Range` did not match) is `whole`,
+    /// and the whole file asked for by `bytes=0-` is `part`.
+    Extent {
+        Whole => "whole",
+        Part => "part",
+    }
+}
+
 /// The `ok` of `storage.get` that opened a file.
 #[derive(Serialize)]
 pub struct Opened<'a> {
     #[serde(flatten)]
     pub info: Info<'a>,
+    pub range: ByteRange,
+    /// Only for a range that came from a request's `Range` header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taking: Option<Extent>,
     pub body: Stream,
+}
+
+/// The `ok` of `storage.get` whose condition did not hold: the file's
+/// metadata and which condition, with no body and no range.
+#[derive(Serialize)]
+pub struct Unserved<'a> {
+    #[serde(flatten)]
+    pub info: Info<'a>,
+    pub not_served: crate::storage::NotServed,
 }
 
 /// The `ok` of `storage.list`.
@@ -347,6 +380,7 @@ fn sample_info() -> Info<'static> {
         size: 1234,
         content_type: "application/pdf",
         last_modified: Seconds(crate::calendar::Timestamp::from_unix_seconds(1_700_000_000)),
+        etag: "0123456789abcdef0123456789abcdef",
     }
 }
 
@@ -367,10 +401,60 @@ impl Answer for Option<Info<'_>> {
 impl Answer for Opened<'_> {
     #[cfg(test)]
     fn samples() -> Vec<Said> {
-        vec![Said::ok(&Opened {
-            info: sample_info(),
-            body: Stream { stream: 7 },
-        })]
+        vec![
+            Said::ok(&Opened {
+                info: sample_info(),
+                range: ByteRange {
+                    offset: 0,
+                    length: 1234,
+                },
+                taking: None,
+                body: Stream { stream: 7 },
+            }),
+            Said::ok(&Opened {
+                info: sample_info(),
+                range: ByteRange {
+                    offset: 100,
+                    length: 50,
+                },
+                taking: None,
+                body: Stream { stream: 8 },
+            }),
+            Said::ok(&Opened {
+                info: sample_info(),
+                range: ByteRange {
+                    offset: 100,
+                    length: 50,
+                },
+                taking: Some(Extent::Part),
+                body: Stream { stream: 9 },
+            }),
+            Said::ok(&Opened {
+                info: sample_info(),
+                range: ByteRange {
+                    offset: 0,
+                    length: 1234,
+                },
+                taking: Some(Extent::Whole),
+                body: Stream { stream: 10 },
+            }),
+        ]
+    }
+}
+
+impl Answer for Unserved<'_> {
+    #[cfg(test)]
+    fn samples() -> Vec<Said> {
+        use crate::storage::NotServed;
+        [NotServed::NotModified, NotServed::PreconditionFailed]
+            .into_iter()
+            .map(|not_served| {
+                Said::ok(&Unserved {
+                    info: sample_info(),
+                    not_served,
+                })
+            })
+            .collect()
     }
 }
 
@@ -468,6 +552,11 @@ enum Detail {
     },
     Unreachable {
         why: ReachWord,
+    },
+    /// A range past the end: the file's whole size.
+    Size {
+        size: u64,
+        message: &'static str,
     },
 }
 
@@ -614,6 +703,18 @@ impl Failed {
         Self {
             kind: FailureKind::NotReachable,
             detail: Detail::NotReachable { reason: why },
+        }
+    }
+
+    /// A `get`'s range starts past the end of a file of `size` bytes.
+    #[must_use]
+    pub fn range_not_satisfiable(size: u64) -> Self {
+        Self {
+            kind: FailureKind::RangeNotSatisfiable,
+            detail: Detail::Size {
+                size,
+                message: "the range starts at or past the end of the file: `size` says how many bytes it has",
+            },
         }
     }
 

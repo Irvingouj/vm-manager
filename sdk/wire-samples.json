@@ -60,6 +60,11 @@
       "kind": "body-not-replayable"
     },
     {
+      "kind": "range-not-satisfiable",
+      "message": "the range starts at or past the end of the file: `size` says how many bytes it has",
+      "size": 1234
+    },
+    {
       "kind": "invalid-key",
       "message": "a key must not be empty",
       "rule": "empty"
@@ -229,15 +234,65 @@
         "$stream": 7
       },
       "content_type": "application/pdf",
+      "etag": "0123456789abcdef0123456789abcdef",
       "key": "reports/q3.pdf",
       "last_modified": "2023-11-14T22:13:20Z",
+      "range": {
+        "length": 1234,
+        "offset": 0
+      },
       "size": 1234
+    },
+    {
+      "body": {
+        "$stream": 8
+      },
+      "content_type": "application/pdf",
+      "etag": "0123456789abcdef0123456789abcdef",
+      "key": "reports/q3.pdf",
+      "last_modified": "2023-11-14T22:13:20Z",
+      "range": {
+        "length": 50,
+        "offset": 100
+      },
+      "size": 1234
+    },
+    {
+      "body": {
+        "$stream": 9
+      },
+      "content_type": "application/pdf",
+      "etag": "0123456789abcdef0123456789abcdef",
+      "key": "reports/q3.pdf",
+      "last_modified": "2023-11-14T22:13:20Z",
+      "range": {
+        "length": 50,
+        "offset": 100
+      },
+      "size": 1234,
+      "taking": "part"
+    },
+    {
+      "body": {
+        "$stream": 10
+      },
+      "content_type": "application/pdf",
+      "etag": "0123456789abcdef0123456789abcdef",
+      "key": "reports/q3.pdf",
+      "last_modified": "2023-11-14T22:13:20Z",
+      "range": {
+        "length": 1234,
+        "offset": 0
+      },
+      "size": 1234,
+      "taking": "whole"
     }
   ],
   "heads": [
     {
       "ok": {
         "content_type": "application/pdf",
+        "etag": "0123456789abcdef0123456789abcdef",
         "key": "reports/q3.pdf",
         "last_modified": "2023-11-14T22:13:20Z",
         "size": 1234
@@ -479,6 +534,7 @@
   "infos": [
     {
       "content_type": "application/pdf",
+      "etag": "0123456789abcdef0123456789abcdef",
       "key": "reports/q3.pdf",
       "last_modified": "2023-11-14T22:13:20Z",
       "size": 1234
@@ -491,6 +547,7 @@
         "files": [
           {
             "content_type": "application/pdf",
+            "etag": "0123456789abcdef0123456789abcdef",
             "key": "reports/q3.pdf",
             "last_modified": "2023-11-14T22:13:20Z",
             "size": 1234
@@ -1094,6 +1151,87 @@
       "args": {
         "as": "user",
         "key": "reports/q3.pdf",
+        "range": {
+          "length": 50,
+          "offset": 100
+        },
+        "resource": "marketing"
+      },
+      "operation": "storage.get"
+    },
+    {
+      "args": {
+        "as": "user",
+        "key": "reports/q3.pdf",
+        "range": {
+          "suffix": 500
+        },
+        "resource": "marketing"
+      },
+      "operation": "storage.get"
+    },
+    {
+      "args": {
+        "as": "user",
+        "key": "reports/q3.pdf",
+        "range": {
+          "header": "bytes=100-149"
+        },
+        "resource": "marketing"
+      },
+      "operation": "storage.get"
+    },
+    {
+      "args": {
+        "as": "user",
+        "key": "reports/q3.pdf",
+        "only_if": {
+          "etag_does_not_match": "fedcba9876543210fedcba9876543210",
+          "etag_matches": "0123456789abcdef0123456789abcdef",
+          "uploaded_after": "2026-12-01T00:00:00Z",
+          "uploaded_before": "2026-12-04T10:15:30Z"
+        },
+        "resource": "marketing"
+      },
+      "operation": "storage.get"
+    },
+    {
+      "args": {
+        "as": "user",
+        "key": "reports/q3.pdf",
+        "only_if": {
+          "headers": {
+            "if_match": "\"a\"",
+            "if_modified_since": "Sun, 06 Nov 1994 08:49:37 GMT",
+            "if_none_match": "\"b\"",
+            "if_range": "\"a\"",
+            "if_unmodified_since": "Sun, 06 Nov 1994 08:49:37 GMT"
+          }
+        },
+        "resource": "marketing"
+      },
+      "operation": "storage.get"
+    },
+    {
+      "args": {
+        "as": "user",
+        "key": "reports/q3.pdf",
+        "only_if": {
+          "headers": {
+            "if_range": "\"a\""
+          }
+        },
+        "range": {
+          "header": "bytes=0-99"
+        },
+        "resource": "marketing"
+      },
+      "operation": "storage.get"
+    },
+    {
+      "args": {
+        "as": "user",
+        "key": "reports/q3.pdf",
         "resource": "marketing"
       },
       "operation": "storage.delete"
@@ -1172,6 +1310,24 @@
         "rows_affected": 3,
         "types": []
       }
+    }
+  ],
+  "unserved": [
+    {
+      "content_type": "application/pdf",
+      "etag": "0123456789abcdef0123456789abcdef",
+      "key": "reports/q3.pdf",
+      "last_modified": "2023-11-14T22:13:20Z",
+      "not_served": "not-modified",
+      "size": 1234
+    },
+    {
+      "content_type": "application/pdf",
+      "etag": "0123456789abcdef0123456789abcdef",
+      "key": "reports/q3.pdf",
+      "last_modified": "2023-11-14T22:13:20Z",
+      "not_served": "precondition-failed",
+      "size": 1234
     }
   ],
   "whoami": [

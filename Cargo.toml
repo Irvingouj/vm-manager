@@ -60,6 +60,7 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 # (it pulls a regex engine), no `ansi`.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 sha2 = "0.10"
+httpdate = "1"
 # The operating system's randomness, for tool credentials. Already in the
 # tree through uuid.
 getrandom = "0.4"

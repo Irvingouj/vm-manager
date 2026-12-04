@@ -139,6 +139,7 @@ mod tests {
             Failed::transaction_aborted(),
             Failed::redirect(),
             Failed::body_not_replayable(),
+            Failed::range_not_satisfiable(1234),
         ]);
         all.extend(
             [
@@ -298,6 +299,40 @@ mod tests {
             history(json!({ "key": { "id": "1" }, "before": "5" })),
             file("storage.head", json!({ "key": "reports/q3.pdf" })),
             file("storage.get", json!({ "key": "reports/q3.pdf" })),
+            file(
+                "storage.get",
+                json!({ "key": "reports/q3.pdf", "range": { "offset": 100, "length": 50 } }),
+            ),
+            file(
+                "storage.get",
+                json!({ "key": "reports/q3.pdf", "range": { "suffix": 500 } }),
+            ),
+            file(
+                "storage.get",
+                json!({ "key": "reports/q3.pdf", "range": { "header": "bytes=100-149" } }),
+            ),
+            file(
+                "storage.get",
+                json!({ "key": "reports/q3.pdf", "only_if": {
+                    "etag_matches": "0123456789abcdef0123456789abcdef",
+                    "etag_does_not_match": "fedcba9876543210fedcba9876543210",
+                    "uploaded_before": "2026-12-04T10:15:30Z",
+                    "uploaded_after": "2026-12-01T00:00:00Z" } }),
+            ),
+            file(
+                "storage.get",
+                json!({ "key": "reports/q3.pdf", "only_if": { "headers": {
+                    "if_match": "\"a\"", "if_none_match": "\"b\"",
+                    "if_modified_since": "Sun, 06 Nov 1994 08:49:37 GMT",
+                    "if_unmodified_since": "Sun, 06 Nov 1994 08:49:37 GMT",
+                    "if_range": "\"a\"" } } }),
+            ),
+            file(
+                "storage.get",
+                json!({ "key": "reports/q3.pdf",
+                    "range": { "header": "bytes=0-99" },
+                    "only_if": { "headers": { "if_range": "\"a\"" } } }),
+            ),
             file("storage.delete", json!({ "key": "reports/q3.pdf" })),
             file(
                 "storage.put",
@@ -324,6 +359,7 @@ mod tests {
                     "history" => read_history(&read).is_ok(),
                     "storage.put" => read_storage(Shape::Put, read, &sealer).is_ok(),
                     "storage.list" => read_storage(Shape::List, read, &sealer).is_ok(),
+                    "storage.get" => read_storage(Shape::Get, read, &sealer).is_ok(),
                     _ => read_storage(Shape::Key, read, &sealer).is_ok(),
                 };
                 assert!(taken, "the host does not take {operation} {args}");
@@ -363,6 +399,7 @@ mod tests {
             size: 1234,
             content_type: "application/pdf".into(),
             modified: crate::calendar::Timestamp::from_unix_seconds(1_700_000_000),
+            etag: "0123456789abcdef0123456789abcdef".into(),
         };
         let page = |files: Vec<Metadata>, folders: Vec<String>, cursor: Option<&str>| {
             wire_of(
@@ -382,7 +419,7 @@ mod tests {
         // metadata ones as the bare `ok` the SDK reads.
         let mut answered: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
         for (key, saids) in every_answer() {
-            let bare = matches!(key, "infos" | "files");
+            let bare = matches!(key, "infos" | "files" | "unserved");
             answered.insert(
                 key,
                 saids
@@ -406,6 +443,7 @@ mod tests {
             "infos": of("infos"),
             "heads": of("heads"),
             "files": of("files"),
+            "unserved": of("unserved"),
             "lists": [
                 page(vec![metadata()], vec!["reports/old/".into()], Some("sealed-cursor")),
                 page(vec![], vec![], None),

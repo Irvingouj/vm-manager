@@ -260,6 +260,7 @@ pub mod shared_database;
 pub mod sharing;
 pub mod sql;
 pub mod storage;
+pub mod storage_range;
 pub mod storage_tool;
 pub mod structure;
 pub mod terminal;

@@ -141,6 +141,75 @@ fn a_local_storage_is_made_by_the_first_run_and_reported_with_the_operations_lik
 }
 
 #[test]
+fn a_ranged_get_and_serve_answer_in_the_local_storage_as_an_installation_does() {
+    // CONTRACT.md, "Storage: Reading part of a file, and reading on a
+    // condition": the local run does all of it on `.vibe/local/storage/`.
+    let files = Files::start("files-ranged", true);
+    let put = files.request("/put?key=run/range.txt", BUILDER, &[]);
+    assert_eq!(put["status"], json!(200), "{put}");
+    // "stored by the local run": bytes 7 and 8 are "by".
+    let ranged = files.request("/range?key=run/range.txt&offset=7&length=2", BUILDER, &[]);
+    assert_eq!(ranged["status"], json!(200), "{ranged}");
+    let file = app_body(&ranged)["file"].clone();
+    assert_eq!(file["text"], json!("by"), "{file}");
+    assert_eq!(file["size"], json!(23), "{file}");
+    assert_eq!(file["range"], json!({ "offset": 7, "length": 2 }), "{file}");
+    let etag = file["etag"].as_str().unwrap_or_default().to_owned();
+    assert!(!etag.is_empty() && etag.len() <= 64, "{file}");
+    assert_eq!(file["httpEtag"], json!(format!("\"{etag}\"")), "{file}");
+    let operations = ranged["operations"].as_array().cloned().unwrap_or_default();
+    assert_eq!(operations.len(), 1, "{ranged}");
+    assert_eq!(
+        operations[0]["statement"],
+        json!("get \"run/range.txt\" range 7 2"),
+        "expected the entry to say the range read: {}",
+        operations[0]
+    );
+
+    // A player's request, through `serve`.
+    let served = files.request(
+        "/serve?key=run/range.txt",
+        BUILDER,
+        &["--header", "range: bytes=7-8"],
+    );
+    assert_eq!(served["status"], json!(206), "{served}");
+    assert_eq!(served["body"], json!("by"), "{served}");
+    assert_eq!(
+        served["headers"]["content-range"],
+        json!(["bytes 7-8/23"]),
+        "{served}"
+    );
+    assert_eq!(
+        served["headers"]["accept-ranges"],
+        json!(["bytes"]),
+        "{served}"
+    );
+    assert_eq!(
+        served["headers"]["etag"],
+        json!([format!("\"{etag}\"")]),
+        "the same file has the same etag: {served}"
+    );
+    // A conditional request answers 304 and an unsatisfiable range 416.
+    let not_modified = files.request(
+        "/serve?key=run/range.txt",
+        BUILDER,
+        &["--header", &format!("if-none-match: \"{etag}\"")],
+    );
+    assert_eq!(not_modified["status"], json!(304), "{not_modified}");
+    let unsatisfiable = files.request(
+        "/serve?key=run/range.txt",
+        BUILDER,
+        &["--header", "range: bytes=999-"],
+    );
+    assert_eq!(unsatisfiable["status"], json!(416), "{unsatisfiable}");
+    assert_eq!(
+        unsatisfiable["headers"]["content-range"],
+        json!(["bytes */23"]),
+        "{unsatisfiable}"
+    );
+}
+
+#[test]
 fn the_grants_of_vibe_dev_json_decide_each_run() {
     let files = Files::start("grants-board", true);
     // The Builder, whose Grant the pull copied, can write.
