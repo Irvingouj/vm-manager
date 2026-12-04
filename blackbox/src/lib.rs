@@ -32,7 +32,9 @@
 //! - [`sdk`] is what the tests of the SDK share: its tooling, the fixture
 //!   projects under `fixtures/sdk/` built with it, and the Applications
 //!   installed from them;
-//! - [`transactions`] is what the raw tests of transactions share;
+//! - [`transactions`] is what the raw tests of transactions share, and
+//!   [`operations_share`] what those of an Application's share of the
+//!   operations under way share;
 //! - [`sdk_history`] is what the tests of reading the Change history
 //!   through the SDK share;
 //! - [`out_of_reach`] is what the tests of keeping the platform's part of
@@ -232,6 +234,7 @@ pub mod lost_answer;
 pub mod memory_cap;
 pub mod natives;
 pub mod oidc;
+pub mod operations_share;
 pub mod out_of_reach;
 pub mod outbound;
 pub mod outbound_surface;

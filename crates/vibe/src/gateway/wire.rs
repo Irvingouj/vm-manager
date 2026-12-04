@@ -18,7 +18,9 @@
 
 use serde::Serialize;
 
+use crate::boundary::Permit;
 use crate::open::Open;
+use crate::shares::Holding;
 
 use authz::AccessLevel;
 
@@ -36,9 +38,15 @@ log::record_type! {
     AnswerNotWritten = "answer-not-written", Error {}
 }
 
-/// An answer made for Application code, kept as what the boundary wants.
+/// An answer made for Application code, kept as what the boundary wants,
+/// and what the program holds for it until it has been handed to the
+/// engine process: a result's place among the results held
+/// (blackbox/CONTRACT.md, "What the program holds of results at once").
 #[derive(Debug)]
-pub struct Said(Open);
+pub struct Said {
+    value: Open,
+    held: Option<Holding>,
+}
 
 impl Said {
     /// What a shape writes. A shape of this file always writes (nothing in
@@ -47,10 +55,10 @@ impl Said {
     /// `unreadable`.
     fn of<T: Serialize>(shape: &T) -> Self {
         match Open::from_typed(shape) {
-            Ok(value) => Self(value),
+            Ok(value) => Self::bare(value),
             Err(_) => {
                 log::report(&AnswerNotWritten {});
-                Self(Open::default())
+                Self::bare(Open::default())
             }
         }
     }
@@ -78,7 +86,7 @@ impl Said {
 
     fn built(body: Open) -> Self {
         // Moved in, not serialised again.
-        Self(Open::one_member("ok", body))
+        Self::bare(Open::one_member("ok", body))
     }
 
     /// `{ ok: {} }`.
@@ -116,12 +124,33 @@ impl Said {
         })
     }
 
-    /// The value the engine's boundary takes: the one place.
+    fn bare(value: Open) -> Self {
+        Self { value, held: None }
+    }
+
+    /// The same answer, holding `held` until it has been handed over.
     #[must_use]
-    pub fn into_boundary(self) -> Open {
-        self.0
+    pub fn holding(self, held: Holding) -> Self {
+        Self {
+            held: Some(held),
+            ..self
+        }
+    }
+
+    /// The value the engine's boundary takes, and what is held for it
+    /// until it has been handed over: the one place.
+    #[must_use]
+    pub fn into_boundary(self) -> Given {
+        Given {
+            answer: self.value,
+            held: self.held.map(Permit::new),
+        }
     }
 }
+
+/// An answer as the boundary takes it: the value, and what the program
+/// holds for it until it is written to the engine process.
+pub use crate::boundary::Given;
 
 /// What `Said::ok` takes: an answer of this file, and no other shape. A new
 /// one is made here, with the samples the SDK's reader of it is held to
@@ -891,6 +920,6 @@ impl Refusal {
     /// receives it.
     #[must_use]
     pub fn to_wire(&self) -> Open {
-        Said::refusal(self).into_boundary()
+        Said::refusal(self).into_boundary().answer
     }
 }

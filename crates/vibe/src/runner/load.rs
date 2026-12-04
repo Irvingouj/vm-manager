@@ -166,13 +166,19 @@ impl RequestRunner {
             }
             match event {
                 EngineMessage::Given | EngineMessage::Uncaught { .. } => {}
-                EngineMessage::Printed { level, message, .. } => {
+                EngineMessage::Printed {
+                    level,
+                    message,
+                    cut,
+                    ..
+                } => {
                     log::report(&PrintedRecord {
                         request: None,
                         application: &in_flight.application,
                         user: None,
                         level,
                         message: &message,
+                        truncated: cut,
                     });
                     in_flight.collected.printed(level, message, Phase::Loading);
                 }
@@ -202,13 +208,13 @@ impl RequestRunner {
         | NotLoaded::Threw(thrown)
         | NotLoaded::NotDefined { thrown, .. } = &mut not_loaded
         {
-            let end = thrown.error.floor_char_boundary(UNCAUGHT_BYTES);
-            thrown.error.truncate(end);
+            let cut = crate::boundary::cut_line(&mut thrown.error, UNCAUGHT_BYTES);
             log::report(&UncaughtRecord {
                 request: None,
                 application: &in_flight.application,
                 user: in_flight.user.id.as_str(),
                 error: &thrown.error,
+                truncated: cut,
             });
         }
         log::report(&VersionNotLoaded {
@@ -295,7 +301,7 @@ mod tests {
                     permit: None,
                 };
                 let answered = program.invoke_said(call, Vec::new()).await;
-                self.answers.lock().push(answered.answer);
+                self.answers.lock().push(answered.answer.answer);
                 let (sender, events) = mpsc::channel(1);
                 sender
                     .try_send(EngineMessage::Ended(EngineEnd::Loaded(LoadEnd::Loaded)))
@@ -356,6 +362,7 @@ mod tests {
             current: crate::limits::Current::fixed(crate::limits::LimitSet::DEFAULTS),
             gateway,
             program_slots: Arc::new(Semaphore::new(1)),
+            request_shares: crate::shares::Places::new(1),
             program_tasks: Mutex::new(Vec::new()),
             loads: std::sync::atomic::AtomicU64::new(0),
         };

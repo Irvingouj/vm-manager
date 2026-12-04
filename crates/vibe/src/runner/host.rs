@@ -10,8 +10,8 @@ use tokio::sync::{mpsc, watch};
 use crate::body_streams::{self, BodyStreams};
 use crate::boundary::{
     self, Activity, Admission, BindingCall, BodyFate, BodyHandoff, BodyMarkerKind, BodyMessage,
-    BodyReceiver, CallAnswer, CallBody, CallDecision, CallHead, FetchCall, HostCall, Permit,
-    Program, ProgramFuture,
+    BodyReceiver, CallAnswer, CallBody, CallDecision, CallHead, FetchCall, Given, HeldAnswer,
+    HostCall, Permit, Program, ProgramFuture,
 };
 use crate::gateway::{
     Admit, Decision, Failed, FetchDecision, Gateway, Guard, LIMIT, LimitWord, Ready, Refusal, Said,
@@ -273,7 +273,8 @@ impl RequestProgram {
                 refused, answer, ..
             }) => {
                 self.host_call(self.activity(head), &head.operation, refused);
-                Err(answer.await)
+                // A refusal holds nothing.
+                Err(answer.await.answer)
             }
         }
     }
@@ -325,10 +326,11 @@ impl RequestProgram {
         }
     }
 
-    async fn invoke_call(&self, call: BindingCall, bodies: Vec<CallBody>) -> CallAnswer {
+    async fn invoke_call(&self, call: BindingCall, bodies: Vec<CallBody>) -> HeldAnswer {
         let count = bodies.len();
         // Answered before any body was asked for: each is handed back.
-        let never_asked = |answer| CallAnswer::with_every(answer, count, BodyFate::HandedBack);
+        let never_asked =
+            |answer| HeldAnswer::bare(CallAnswer::with_every(answer, count, BodyFate::HandedBack));
         let BindingCall {
             head,
             mut args,
@@ -369,10 +371,11 @@ impl RequestProgram {
                 decide.done();
                 drop(body_locks);
                 self.forget_idle_body_locks();
-                return CallAnswer {
-                    answer: self.noted(&head, answer.await, Some(Operation::Fetch)),
+                // An outbound call's answer holds nothing of the results.
+                return HeldAnswer::bare(CallAnswer {
+                    answer: self.noted(&head, answer.await.answer, Some(Operation::Fetch)),
                     bodies,
-                };
+                });
             }
             Settled::Sized(size) => size,
         };
@@ -424,9 +427,15 @@ impl RequestProgram {
         decide.done();
         drop(body_locks);
         self.forget_idle_body_locks();
-        CallAnswer {
-            answer: self.noted(&head, answer.await, operation),
-            bodies,
+        let Given { answer, held } = answer.await;
+        // What is held for the answer (a result's place) goes with it to the
+        // engine process's writer, and is given back after the write.
+        HeldAnswer {
+            answer: CallAnswer {
+                answer: self.noted(&head, answer, operation),
+                bodies,
+            },
+            held,
         }
     }
 
@@ -764,14 +773,14 @@ impl Program for RequestProgram {
     }
 
     fn invoke<'a>(&'a self, call: BindingCall, bodies: Vec<CallBody>) -> ProgramFuture<'a, Open> {
-        Box::pin(async move { self.invoke_call(call, bodies).await.answer })
+        Box::pin(async move { self.invoke_call(call, bodies).await.answer.answer })
     }
 
     fn invoke_said<'a>(
         &'a self,
         call: BindingCall,
         bodies: Vec<CallBody>,
-    ) -> ProgramFuture<'a, CallAnswer> {
+    ) -> ProgramFuture<'a, HeldAnswer> {
         Box::pin(self.invoke_call(call, bodies))
     }
 
@@ -998,7 +1007,7 @@ fn replace_marker(args: &mut Open, marker: BodyMarkerKind, stream: u64) {
 
 /// `{ error: { kind: "limit", limit } }`: a bound refused the call.
 fn limit(word: LimitWord) -> Open {
-    Said::failure(&Failed::limit(word)).into_boundary()
+    Said::failure(&Failed::limit(word)).into_boundary().answer
 }
 
 /// The operation a call names, as its Operation log entry names it: `fetch`

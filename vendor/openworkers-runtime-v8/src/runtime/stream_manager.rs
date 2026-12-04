@@ -76,6 +76,12 @@ pub struct StreamManager {
     /// The answer's headers passed their bound (patch 56): the host answers
     /// the request as ended at that limit.
     answer_headers_past: Arc<std::sync::atomic::AtomicBool>,
+    /// The most bytes a body the code made whole may have (patch 59): the
+    /// request's `response-size`, set by the host; none until then.
+    answer_body_bound: Arc<std::sync::atomic::AtomicUsize>,
+    /// A body the code made whole passed `answer_body_bound` and was
+    /// refused before it was copied (patch 59).
+    answer_body_past: Arc<std::sync::atomic::AtomicBool>,
     /// Streams of the guest's own made towards the host in this context
     /// (patch 8): at most [`MAX_GUEST_STREAMS`], and the only ids the
     /// guest's own response natives may write to (patch 12).
@@ -279,6 +285,8 @@ impl StreamManager {
             first_reads: Arc::new(Mutex::new(HashMap::new())),
             host_response: Arc::new(Mutex::new(None)),
             answer_headers_past: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            answer_body_bound: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+            answer_body_past: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             guest_streams: Arc::new(Mutex::new(HashSet::new())),
             guest_open: Arc::new(Mutex::new(Vec::new())),
             call_claims: Arc::new(Mutex::new(HashMap::new())),
@@ -1354,6 +1362,31 @@ impl StreamManager {
     /// Whether the answer's headers passed their bound (patch 56).
     pub fn answer_headers_past(&self) -> bool {
         self.answer_headers_past
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Sets the most bytes a body the code made whole may have: past it,
+    /// the answer is refused before its body is copied (patch 59).
+    pub fn set_answer_body_bound(&self, bound: usize) {
+        self.answer_body_bound
+            .store(bound, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The bound [`StreamManager::set_answer_body_bound`] set (patch 59).
+    pub fn answer_body_bound(&self) -> usize {
+        self.answer_body_bound
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Marks that a body the code made whole passed its bound (patch 59).
+    pub fn note_answer_body_past(&self) {
+        self.answer_body_past
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a body the code made whole passed its bound (patch 59).
+    pub fn answer_body_past(&self) -> bool {
+        self.answer_body_past
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 

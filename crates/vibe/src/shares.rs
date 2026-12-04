@@ -23,6 +23,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use parking_lot::Mutex;
@@ -48,6 +49,12 @@ words! {
         OutboundCalls => "outbound-calls",
         /// Bytes in the arguments of host calls not yet answered.
         CallArguments => "call-arguments",
+        /// Requests given to an Application's code and not yet ended.
+        Requests => "requests",
+        /// Operations under way on databases and Storage Resources.
+        Operations => "operations",
+        /// Bytes of statements' results held until answered.
+        Results => "results",
     }
 }
 
@@ -59,16 +66,22 @@ impl Kind {
             Self::FileJobs => 1,
             Self::OutboundCalls => 2,
             Self::CallArguments => 3,
+            Self::Requests => 4,
+            Self::Operations => 5,
+            Self::Results => 6,
         }
     }
 }
+
+/// How many kinds there are: one map of [`Said`] each.
+const KINDS: usize = Kind::ALL.len();
 
 /// When each (Application, kind) pair was last written: one map for each
 /// kind, looked up by the Application without allocating, and the number of
 /// pairs remembered in all.
 #[derive(Debug)]
 struct Said {
-    by_kind: [HashMap<ApplicationName, Instant>; 4],
+    by_kind: [HashMap<ApplicationName, Instant>; KINDS],
     len: usize,
 }
 
@@ -406,6 +419,136 @@ impl Bytes {
     #[cfg(test)]
     pub(crate) fn entries(&self) -> usize {
         self.held.len()
+    }
+}
+
+/// A bound of bytes the program holds and each Application's share of it,
+/// in one structure behind one lock, so that an amount is refused for one
+/// or the other and nothing is taken and given back meanwhile: the
+/// arguments of host calls not yet answered
+/// ([`crate::gateway::ProgramCalls`]) and the results of statements held
+/// until answered. A refusal for the share writes its `share-full` record
+/// (outside the lock); one for the program's bound writes none.
+#[derive(Debug)]
+pub struct Budget {
+    program_cap: u64,
+    held: Mutex<HeldBytes>,
+    mentions: Arc<Mentions>,
+    kind: Kind,
+}
+
+/// The program's bytes and the bytes each Application holds.
+#[derive(Debug)]
+struct HeldBytes {
+    program: u64,
+    applications: Bytes,
+}
+
+/// Which bound refused an amount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Full {
+    /// The Application's share.
+    #[error("the Application's share is full")]
+    Share,
+    /// The program's bound.
+    #[error("the program's bound is reached")]
+    Program,
+}
+
+impl Budget {
+    /// `program_cap` bytes for the program, `share_cap` of them for each
+    /// Application (exactly that is taken), refusals of the share said as
+    /// `kind`.
+    pub fn new(program_cap: u64, share_cap: u64, mentions: Arc<Mentions>, kind: Kind) -> Self {
+        Self {
+            program_cap,
+            held: Mutex::new(HeldBytes {
+                program: 0,
+                applications: Bytes::new(share_cap),
+            }),
+            mentions,
+            kind,
+        }
+    }
+
+    /// Takes `size` bytes of `application`'s share and then of the
+    /// program's; `Err` says which had no room. Both are decided under the
+    /// one lock.
+    pub fn take(&self, application: &ApplicationName, size: u64) -> Result<(), Full> {
+        let refusal = {
+            let mut held = self.held.lock();
+            if !held.applications.would_take(application, size) {
+                Some(Full::Share)
+            } else if held.program.saturating_add(size) > self.program_cap {
+                Some(Full::Program)
+            } else {
+                held.program = held.program.saturating_add(size);
+                held.applications.take(application, size);
+                None
+            }
+        };
+        match refusal {
+            None => Ok(()),
+            Some(Full::Share) => {
+                self.mentions.record(application, self.kind);
+                Err(Full::Share)
+            }
+            Some(Full::Program) => Err(Full::Program),
+        }
+    }
+
+    /// Gives `size` bytes of `application` back: the program's and its
+    /// share's.
+    pub fn give_back(&self, application: &ApplicationName, size: u64) {
+        let mut held = self.held.lock();
+        held.program = held.program.saturating_sub(size);
+        held.applications.give_back(application, size);
+    }
+}
+
+/// What one operation holds of a [`Budget`], growing as its bytes arrive,
+/// given back whole when dropped: one place of release, whichever way the
+/// operation ended.
+#[derive(Debug)]
+pub struct Holding {
+    budget: Arc<Budget>,
+    application: ApplicationName,
+    /// Grown by the one reader of the result (through a shared reference,
+    /// as the statement it is counted for is), given back on drop.
+    bytes: AtomicU64,
+}
+
+impl Holding {
+    /// Nothing held yet, of `application`'s share of `budget`.
+    pub fn new(budget: &Arc<Budget>, application: &ApplicationName) -> Self {
+        Self {
+            budget: Arc::clone(budget),
+            // The name's `Arc` is shared, not copied.
+            application: application.clone(),
+            bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// Holds `size` bytes more; `Err` when they would pass the share or
+    /// the program's bound, and then nothing more is held.
+    /// The bytes held now.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn grow(&self, size: u64) -> Result<(), Full> {
+        self.budget.take(&self.application, size)?;
+        self.bytes.fetch_add(size, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        let bytes = *self.bytes.get_mut();
+        if bytes > 0 {
+            self.budget.give_back(&self.application, bytes);
+        }
     }
 }
 

@@ -59,7 +59,7 @@ use vibe_protocol::boundary::{
 };
 use vibe_protocol::open::Open;
 use vibe_protocol::wire::{
-    self, Control, Event, Frame, FrameReader, MAX_CONTROL_BYTES, MAX_FRAME_BYTES, Message, Opened,
+    self, Control, Frame, FrameReader, MAX_CONTROL_BYTES, MAX_FRAME_BYTES, Message, Opened,
     PROTOCOL_VERSION, Part, Reply, Route,
 };
 
@@ -600,15 +600,16 @@ async fn events_of(
     };
     let (sender, mut said) = mpsc::channel(16);
     script.open.lock().insert(id, sender);
-    let given = Event::split(EngineMessage::Given);
-    if sink.put(&given, Part::More, deadline).await.is_err() {
+    if wire::put_event(&mut sink, EngineMessage::Given, Part::More, deadline)
+        .await
+        .is_err()
+    {
         return;
     }
     while let Some(message) = said.recv().await {
         let last = matches!(message, EngineMessage::Ended(_));
         let part = if last { Part::Last } else { Part::More };
-        if sink
-            .put(&Event::split(message), part, deadline)
+        if wire::put_event(&mut sink, message, part, deadline)
             .await
             .is_err()
             || last

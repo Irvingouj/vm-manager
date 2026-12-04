@@ -447,7 +447,9 @@ async fn run(
     deadline: Instant,
     stop: &impl GiveUp,
 ) -> Result<Rows, Failure> {
-    held.run_until(sql.sql(), &params, values, deadline, stop)
+    // A history's rows are bounded by the read's own limits ("Reading: the
+    // operation `history`"), not counted among the results held.
+    held.run_until(sql.sql(), &params, values, deadline, None, stop)
         .await
         .map_err(|_| Failure::Unavailable)?
         .result

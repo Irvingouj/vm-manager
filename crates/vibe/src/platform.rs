@@ -273,14 +273,15 @@ impl Platform {
             Arc::clone(&outbound),
             outbound_private,
             itself,
-            mentions,
+            Arc::clone(&mentions),
             tokio::runtime::Handle::current(),
         ));
         let as_gateway: Arc<dyn Gateway> = Arc::clone(&gateway) as Arc<dyn Gateway>;
         let runner = Arc::new(
-            RequestRunner::start(&runner, Arc::clone(limits.current()), &as_gateway).map_err(
-                |e| OpenError::new(None, format!("cannot start the engine threads: {e}")),
-            )?,
+            RequestRunner::start(&runner, Arc::clone(limits.current()), &as_gateway, mentions)
+                .map_err(|e| {
+                    OpenError::new(None, format!("cannot start the engine threads: {e}"))
+                })?,
         );
         // A Version is made only of a bundle that loads, loaded by the runner.
         registry.use_loader(Arc::clone(&runner) as Arc<dyn crate::load::Loader>);

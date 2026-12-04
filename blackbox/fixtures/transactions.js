@@ -11,8 +11,13 @@
 //   { "op": "<operation>", "args": { ... },
 //     "save": "<name>",       keep answer.ok.tx under <name>
 //     "saveRow": "<name>",    keep answer.ok.rows[0][0] under <name>
-//     "padParam": <n> }       pass `params: [<n> times "a">]` (made here,
+//     "padParam": <n>,        pass `params: [<n> times "a">]` (made here,
 //                             so that the test sends no such body)
+//     "summed": true }        answer { ok: { rows: <count>, chars: <the
+//                             length of every text cell together>, first:
+//                             <char code of the first cell's first
+//                             character>, last: <of its last> } } in place
+//                             of the rows (a large result is not sent back)
 //   { "sleep": <ms> }         wait, with no statement running
 //   { "together": [ <step>, ... ] }
 //                             every inner step made before any is awaited;
@@ -106,7 +111,21 @@ async function run(step, kept) {
   }
   const args = substitute(step.args, kept);
   if (step.padParam !== undefined) args.params = ["a".repeat(Number(step.padParam))];
-  const answer = await invoke(step.op, args);
+  const raw = await invoke(step.op, args);
+  let answer = raw;
+  if (step.summed && raw && raw.ok && Array.isArray(raw.ok.rows)) {
+    let chars = 0;
+    for (const row of raw.ok.rows) for (const cell of row) if (typeof cell === "string") chars += cell.length;
+    const cell = raw.ok.rows[0] && typeof raw.ok.rows[0][0] === "string" ? raw.ok.rows[0][0] : "";
+    answer = {
+      ok: {
+        rows: raw.ok.rows.length,
+        chars,
+        first: cell.length ? cell.charCodeAt(0) : null,
+        last: cell.length ? cell.charCodeAt(cell.length - 1) : null,
+      },
+    };
+  }
   if (step.save && answer && answer.ok && answer.ok.tx !== undefined) {
     kept[step.save] = answer.ok.tx;
   }

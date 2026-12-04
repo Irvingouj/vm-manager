@@ -795,11 +795,9 @@ impl Ingress {
                 response.extensions_mut().insert(LimitReached(limit));
                 response
             }
-            (Outcome::Busy, None) => own(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Busy: try again shortly.\n",
-            )
-            .map(Sent::from),
+            // The busy answer, one for every want of room (the program's,
+            // the Application's share, its engine process's) and for the
+            // wait before a process that fell starts again.
             (Outcome::RetryAfter(seconds), None) => {
                 let mut response = own(
                     StatusCode::SERVICE_UNAVAILABLE,

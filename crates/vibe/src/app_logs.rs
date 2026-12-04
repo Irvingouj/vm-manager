@@ -260,8 +260,10 @@ impl Collected {
         });
     }
 
-    /// An uncaught error of the request, kept within the bounds.
-    pub fn uncaught(&self, error: &str) {
+    /// An uncaught error of the request, kept within the bounds; `cut`
+    /// says whether its engine process cut it already (at the same 16,384
+    /// bytes: the entry is truncated then too).
+    pub fn uncaught(&self, error: &str, cut: crate::boundary::Cut) {
         let mut kept = self.lock();
         if kept.taken {
             return;
@@ -271,7 +273,7 @@ impl Collected {
             return;
         }
         let end = error.floor_char_boundary(UNCAUGHT_BYTES);
-        if end < error.len() {
+        if end < error.len() || !cut.is_whole() {
             kept.cut();
         }
         // Copied: the error is the caller's, and the entry outlives it. At

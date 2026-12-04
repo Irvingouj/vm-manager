@@ -469,6 +469,7 @@ async fn statement(pool: &Pool, in_flight: &InFlight) -> Result<(), Cancelled> {
         &[] as &[Param],
         Values::Typed,
         label(in_flight),
+        None,
         &end,
     )
     .await
@@ -711,8 +712,14 @@ async fn a_statement_in_a_transaction_is_cancelled_at_the_moment_its_request_end
     };
     let cap = Instant::now() + Duration::from_secs(10);
     let answer = {
-        let mut under_way =
-            std::pin::pin!(held.run_until("select pg_sleep(20)", &[], Values::Typed, cap, &end));
+        let mut under_way = std::pin::pin!(held.run_until(
+            "select pg_sleep(20)",
+            &[],
+            Values::Typed,
+            cap,
+            None,
+            &end
+        ));
         let seen = tokio::select! {
             seen = database.next(Duration::from_secs(5)) => seen,
             _ = &mut under_way => panic!("the statement ended before its request did"),

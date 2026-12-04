@@ -116,6 +116,7 @@ use crate::registry::ApplicationName;
 use crate::resources::ResourceKind;
 use crate::resources::{Resource, Resources, read_back_deadline};
 use crate::runner::InFlight;
+use crate::shares::{Budget, Holding, Place, Places};
 use crate::statement;
 use crate::version_number::VersionNumber;
 use crate::who::NamedView;
@@ -404,7 +405,7 @@ fn hand_over(
 
 /// What Application code will receive: the value the engine's boundary takes
 /// (this is the gateway's one exit for an answer, with [`Said::into_boundary`]).
-pub type Answer = Pin<Box<dyn Future<Output = Open> + Send>>;
+pub type Answer = Pin<Box<dyn Future<Output = crate::boundary::Given> + Send>>;
 
 /// What the gateway decided about one call.
 pub struct Decision {
@@ -603,8 +604,14 @@ impl Gateway for NoRequestGateway {
 /// Operations under way at once; past it an operation waits to start.
 pub const OPERATIONS_AT_ONCE: usize = 256;
 
-/// How long an operation waits to start when [`OPERATIONS_AT_ONCE`] are
-/// under way; then it is answered `{ error: { kind: "unavailable" } }`.
+/// One Application's share of [`OPERATIONS_AT_ONCE`] (blackbox/CONTRACT.md,
+/// "Limits per request: An Application's share of the operations under
+/// way").
+pub const OPERATIONS_SHARE: usize = 64;
+
+/// How long an operation waits to start when its Application's share or
+/// [`OPERATIONS_AT_ONCE`] are under way, both waits together; then it is
+/// answered `{ error: { kind: "unavailable" } }`.
 pub const PERMIT_WAIT: Duration = Duration::from_secs(5);
 
 /// The longest a `history` read may take, the shipment before it included
@@ -638,6 +645,15 @@ struct Operations {
     /// [`OPERATIONS_AT_ONCE`] running, each holding a permit.
     tasks: Mutex<JoinSet<()>>,
     permits: Arc<Semaphore>,
+    /// Each Application's share of the permits, asked for before them.
+    shares: Places,
+}
+
+/// An operation's place: its Application's share and the program's, given
+/// back together when its work and its entry are done.
+struct OperationPlace {
+    _program: tokio::sync::OwnedSemaphorePermit,
+    _share: Place,
 }
 
 impl Operations {
@@ -663,7 +679,50 @@ pub struct PlatformGateway {
     /// (blackbox/CONTRACT.md, "A host call's arguments are bounded"): the
     /// program's 256 MiB and each Application's share.
     held: Arc<ProgramCalls>,
+    /// The bytes of results held until answered (blackbox/CONTRACT.md,
+    /// "What the program holds of results at once"): the program's 256 MiB
+    /// and each Application's 64 MiB.
+    results: Arc<Budget>,
 }
+
+/// What of a message to the engine process a result's rows may take as
+/// JSON: the boundary's bound on a message less room for the rest of the
+/// answer (its columns, its counts) and the frame's head.
+const ROWS_IN_A_MESSAGE: usize = vibe_protocol::wire::MAX_FRAME_BYTES - 1024 * 1024;
+
+/// JSON writes a byte of a result as at most this many (a control
+/// character as `\u00XX`); a cell's and a row's own bytes on the wire (their
+/// lengths) cover the quotes, commas and brackets around them.
+const JSON_PER_BYTE: u64 = 6;
+
+/// `outcome`, a result whose answer would pass one message to the engine
+/// process made a result past `statement-size` (blackbox/CONTRACT.md,
+/// "What the program holds of results at once": `limit` `bytes`, its entry
+/// `failed` `bytes`): asked before the entry is completed, so the two say
+/// the same, and before anything is written, so the exchange is not
+/// broken. The rows are written to nowhere, and only when the bytes that
+/// arrived could make an answer that large.
+fn within_message(outcome: Outcome, results: &Holding) -> Outcome {
+    let Ok(rows) = &outcome.result else {
+        return outcome;
+    };
+    let room = u64::try_from(ROWS_IN_A_MESSAGE).unwrap_or(u64::MAX);
+    if results.bytes().saturating_mul(JSON_PER_BYTE) <= room
+        || vibe_protocol::wire::json_fits(&rows.rows, ROWS_IN_A_MESSAGE)
+    {
+        return outcome;
+    }
+    Outcome {
+        result: Err(Failure::Limit(crate::executor::Limit::Bytes)),
+        ..outcome
+    }
+}
+
+/// The most bytes of results the program holds at once.
+pub const RESULTS_HELD: u64 = 256 * 1024 * 1024;
+
+/// Of them, the most one Application holds; exactly that is taken.
+pub const RESULTS_SHARE: u64 = 64 * 1024 * 1024;
 
 impl PlatformGateway {
     /// `runtime` is where operations run: the program's own, where the
@@ -700,8 +759,19 @@ impl PlatformGateway {
                 runtime,
                 tasks: Mutex::new(JoinSet::new()),
                 permits: Arc::new(Semaphore::new(OPERATIONS_AT_ONCE)),
+                shares: Places::shared(
+                    OPERATIONS_SHARE,
+                    Arc::clone(&mentions),
+                    crate::shares::Kind::Operations,
+                ),
             }),
-            held: Arc::new(ProgramCalls::new(mentions)),
+            held: Arc::new(ProgramCalls::new(Arc::clone(&mentions))),
+            results: Arc::new(Budget::new(
+                RESULTS_HELD,
+                RESULTS_SHARE,
+                mentions,
+                crate::shares::Kind::Results,
+            )),
         }
     }
 
@@ -853,6 +923,7 @@ impl PlatformGateway {
             _held: held,
             log: Arc::clone(&self.log),
             own: Arc::clone(&self.own),
+            results: Arc::clone(&self.results),
         };
         if activity.has_ended() {
             return self.refused_unawaited(work);
@@ -975,6 +1046,7 @@ impl PlatformGateway {
             _held: held,
             log: Arc::clone(&self.log),
             own: Arc::clone(&self.own),
+            results: Arc::clone(&self.results),
         };
         if activity.has_ended() {
             return self.refused_unawaited(work);
@@ -1193,6 +1265,7 @@ impl PlatformGateway {
             _held: held,
             log: Arc::clone(&self.log),
             own: Arc::clone(&self.own),
+            results: Arc::clone(&self.results),
         }
     }
 
@@ -1224,24 +1297,52 @@ impl PlatformGateway {
         };
         let answer = async move {
             let permits = Arc::clone(&operations.permits);
-            // The place first: a call that finds one free takes it, even
-            // when its request is just over, so that every call the program
-            // can serve has its entry. Only while it waits does its
+            let deadline = tokio::time::Instant::now() + PERMIT_WAIT;
+            // The places first: a call that finds them free takes them,
+            // even when its request is just over, so that every call the
+            // program can serve has its entry. Only while it waits does its
             // request's end stop the wait, and then it is as a call that
-            // found no place in `PERMIT_WAIT`.
-            let ended = async {
-                match work.ended_by() {
-                    Some(end) => end.given_up().await,
-                    None => std::future::pending().await,
-                }
-            };
-            let waited = tokio::select! {
-                biased;
-                waited = tokio::time::timeout(PERMIT_WAIT, permits.acquire_owned()) => Some(waited),
-                _ = ended => None,
-            };
-            let Some(Ok(Ok(permit))) = waited else {
-                return work.busy();
+            // found no place in `PERMIT_WAIT`. Its Application's share is
+            // asked for first, holding none of the program's meanwhile.
+            let placed: Result<OperationPlace, Said> = async {
+                let ended = async {
+                    match work.ended_by() {
+                        Some(end) => end.given_up().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let mut ended = std::pin::pin!(ended);
+                let application = work.application();
+                let share = tokio::select! {
+                    biased;
+                    share = operations.shares.place(application, deadline) => share,
+                    _ = &mut ended => {
+                        operations.shares.refused(application);
+                        None
+                    }
+                };
+                // Refused for the share: its `share-full` is written, and
+                // no `operations-busy`.
+                let Some(share) = share else {
+                    return Err(work.not_run());
+                };
+                let waited = tokio::select! {
+                    biased;
+                    waited = tokio::time::timeout_at(deadline, permits.acquire_owned()) => Some(waited),
+                    _ = &mut ended => None,
+                };
+                let Some(Ok(Ok(program))) = waited else {
+                    return Err(work.busy());
+                };
+                Ok(OperationPlace {
+                    _program: program,
+                    _share: share,
+                })
+            }
+            .await;
+            let permit = match placed {
+                Ok(permit) => permit,
+                Err(said) => return said,
             };
             let (reply, answer) = oneshot::channel();
             operations.spawn(async move {
@@ -1452,8 +1553,13 @@ trait Dispatched: Send + Sync + 'static {
     fn refusal(&self) -> Option<&Refusal>;
     fn on(&self) -> &On;
     /// Too many operations under way: a refused one is still refused, an
-    /// allowed one is not run.
+    /// allowed one is not run; the program's log says `operations-busy`.
     fn busy(&self) -> Said;
+    /// What an operation that is not run is answered: a refused one is
+    /// still refused, an allowed one `unavailable`.
+    fn not_run(&self) -> Said;
+    /// The Application whose share the operation takes.
+    fn application(&self) -> &ApplicationName;
     /// The end that stops the wait for a place among
     /// [`OPERATIONS_AT_ONCE`] (blackbox/CONTRACT.md, "A call that is still
     /// waiting when its request ends stops waiting at once"): a database
@@ -1476,6 +1582,17 @@ impl Dispatched for Work {
 
     fn busy(&self) -> Said {
         Work::busy(self)
+    }
+
+    fn not_run(&self) -> Said {
+        match &self.refusal {
+            Some(refusal) => Said::refusal(refusal),
+            None => Failed::unavailable().into(),
+        }
+    }
+
+    fn application(&self) -> &ApplicationName {
+        &self.in_flight.application
     }
 
     fn ended_by(&self) -> Option<transaction::RequestEnd<'_>> {
@@ -1583,6 +1700,9 @@ struct Work {
     _held: Option<Guard>,
     log: Arc<OperationLog>,
     own: Arc<OwnDatabases>,
+    /// What the program holds of results, which this statement's result
+    /// counts against as it arrives.
+    results: Arc<Budget>,
 }
 
 impl Work {
@@ -1702,11 +1822,23 @@ impl Work {
             in_flight: &self.in_flight,
             activity: self.activity,
         };
+        // The result's place among what the program holds of results: it
+        // grows as the rows arrive and travels with the answer until that
+        // is written to the engine process.
+        let results = Holding::new(&self.results, &self.in_flight.application);
         let ran = pool
-            .run_until(level, &self.sql, &self.params, self.values, label, &end)
+            .run_until(
+                level,
+                &self.sql,
+                &self.params,
+                self.values,
+                label,
+                Some(&results),
+                &end,
+            )
             .await;
         let outcome = match ran {
-            Ok(outcome) => outcome,
+            Ok(outcome) => within_message(outcome, &results),
             Err(reason) => return self.given_up(id, reason).await,
         };
         // What a write committed on the own database is shipped to the
@@ -1719,7 +1851,7 @@ impl Work {
         if let Err(error) = self.log.finish(id, &ending).await {
             self.target.unlogged(&self.in_flight, &error);
         }
-        self.answer_of(outcome)
+        self.answer_of(outcome).holding(results)
     }
 
     /// An operation given up for `reason` (its request ended, or its
@@ -1853,11 +1985,31 @@ impl Work {
             return (Failed::no_transaction().into(), after);
         }
         let written = Verbatim::as_written(&self.sql);
+        let results = Holding::new(&self.results, &self.in_flight.application);
         let ran = held
-            .run_until(written.sql(), &self.params, self.values, cap, &end)
+            .run_until(
+                written.sql(),
+                &self.params,
+                self.values,
+                cap,
+                Some(&results),
+                &end,
+            )
             .await;
         let outcome = match ran {
-            Ok(outcome) => outcome,
+            Ok(outcome) => {
+                let outcome = within_message(outcome, &results);
+                // A result too large for one message ends its transaction
+                // as a result past `statement-size` does: rolled back, its
+                // connection closed.
+                if matches!(
+                    outcome.result,
+                    Err(Failure::Limit(crate::executor::Limit::Bytes))
+                ) {
+                    held.close();
+                }
+                outcome
+            }
             Err(reason) => {
                 // The request ended while the statement ran: the executor
                 // cancelled it (and ended it from outside past the grace),
@@ -1887,7 +2039,7 @@ impl Work {
                 _ => FailureKind::Unavailable.word(),
             })
         };
-        (self.answer_of(outcome), after)
+        (self.answer_of(outcome).holding(results), after)
     }
 
     /// How the operation's entry is completed, from its outcome.
@@ -1962,10 +2114,7 @@ impl Work {
                 own_database: self.target.name().is_none(),
             },
         });
-        match &self.refusal {
-            Some(refusal) => Said::refusal(refusal),
-            None => Failed::unavailable().into(),
-        }
+        Dispatched::not_run(self)
     }
 }
 

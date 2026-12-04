@@ -194,7 +194,9 @@ pub(crate) fn shown(text: &str, bundle: Bundle) -> String {
 /// leaves the engine process.
 fn refused_error(text: &str, bundle: Bundle) -> String {
     let mut error = shown(text, bundle);
-    error.truncate(error.floor_char_boundary(UNCAUGHT_BYTES));
+    // The one cut of a line's text (the record of a load says no
+    // `truncated`: its `error` is the refusal's).
+    vibe_protocol::boundary::cut_line(&mut error, UNCAUGHT_BYTES);
     error
 }
 
