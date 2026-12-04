@@ -119,6 +119,49 @@ fn tsconfig_is_strict_with_the_own_structure_path_and_the_three_includes() {
 }
 
 #[test]
+fn tsconfig_types_the_project_against_what_the_platform_serves_not_a_browser() {
+    // Red now: `lib` is ["ES2022", "DOM", "DOM.Iterable"] and there is no
+    // `types` (CONTRACT.md, "A project is type-checked against what the
+    // platform serves: The declarations": `"lib": ["ES2022"]` and the
+    // SDK's declarations the only ambient ones beside it).
+    let (_machine, dir) = made();
+    let config = read_json(&dir, "tsconfig.json");
+    let options = &config["compilerOptions"];
+    let lib: Vec<String> = options["lib"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected `lib` as an array, got {config}"))
+        .iter()
+        .map(|l| l.as_str().unwrap_or_default().to_lowercase())
+        .collect();
+    let browser: Vec<&String> = lib
+        .iter()
+        .filter(|l| l.contains("dom") || l.contains("webworker"))
+        .collect();
+    assert!(
+        browser.is_empty(),
+        "expected no browser library in `lib`, got {browser:?} in {config}"
+    );
+    assert_eq!(lib, ["es2022"], "expected `lib` ES2022 alone, got {config}");
+    let types: Vec<&str> = options["types"]
+        .as_array()
+        .unwrap_or_else(|| {
+            panic!("expected `types` as an array, the SDK's declarations, got {config}")
+        })
+        .iter()
+        .map(|t| {
+            t.as_str().unwrap_or_else(|| {
+                panic!("expected every entry of `types` a string, got {t} in {config}")
+            })
+        })
+        .collect();
+    assert_eq!(
+        types,
+        ["@vm/sdk/globals"],
+        "expected the SDK's declarations of the globals to be the only ambient ones, got {config}"
+    );
+}
+
+#[test]
 fn gitignore_ignores_node_modules_and_the_tools_folder_but_its_packages() {
     let (_machine, dir) = made();
     // The machine's own git, in the test's own environment (its `HOME`
@@ -344,6 +387,50 @@ fn agents_md_carries_the_three_corrections() {
             .iter()
             .any(|p| p.contains("vibe.dev.json") && p.contains("outsider")),
         "expected one paragraph of AGENTS.md to name both vibe.dev.json and outsider\n{text}"
+    );
+}
+
+#[test]
+fn agents_md_says_the_code_runs_in_no_browser_and_what_does_not_type_check_is_not_there() {
+    // Red now: the template's AGENTS.md says nothing of it (CONTRACT.md, "A
+    // project is type-checked against what the platform serves: The
+    // template's instructions": one sentence).
+    let text = agents_md();
+    // The two statements, as loosely as still tells them from a mere
+    // mention: "browser" with a negation ("not", "no", "never", "n't")
+    // among the 30 characters before it; and "type-check" (or "type check")
+    // with a saying that something is absent ("not there", "isn't there",
+    // "does not exist", "doesn't exist", "not available", "isn't
+    // available") in the same paragraph.
+    let negated_browser = |lower: &str| {
+        let pieces: Vec<&str> = lower.split("browser").collect();
+        let before_each = pieces.len().saturating_sub(1);
+        pieces.iter().take(before_each).any(|piece| {
+            let mut tail: Vec<char> = piece.chars().rev().take(30).collect();
+            tail.reverse();
+            let before: String = tail.into_iter().collect();
+            [" not ", " no ", "never ", "n't "]
+                .iter()
+                .any(|n| before.contains(n))
+        })
+    };
+    let absent = [
+        "not there",
+        "isn't there",
+        "does not exist",
+        "doesn't exist",
+        "not available",
+        "isn't available",
+    ];
+    let said = paragraphs(&text).into_iter().any(|p| {
+        let lower = format!(" {}", squashed(&p).to_lowercase());
+        negated_browser(&lower)
+            && (lower.contains("type-check") || lower.contains("type check"))
+            && absent.iter().any(|a| lower.contains(a))
+    });
+    assert!(
+        said,
+        "expected a paragraph of AGENTS.md saying that the code does not run in a browser and that what does not type-check is not there\n{text}"
     );
 }
 

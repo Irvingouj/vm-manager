@@ -1,0 +1,7 @@
+[
+  {
+    "type": "Transferable",
+    "members": ["OffscreenCanvas", "ImageBitmap", "MessagePort", "MediaSourceHandle", "AudioData", "VideoFrame", "RTCDataChannel", "ReadableStream", "WritableStream", "TransformStream"],
+    "reason": "structuredClone's transfer list holds what the running program transfers: the platform serves no canvas, image bitmap, message port, media source, audio or video frame, nor RTC data channel, so none of them can be transferred, and its structuredClone does not transfer a stream (a ReadableStream or WritableStream comes back as no stream, a TransformStream throws); ArrayBuffer stays"
+  }
+]

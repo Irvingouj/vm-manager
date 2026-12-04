@@ -1,0 +1,222 @@
+[
+  {
+    "name": "AsyncContext",
+    "reason": "not promised: a proposal of the language (TC39 stage 2) the runtime has early"
+  },
+  {
+    "name": "AsyncDisposableStack",
+    "reason": "not promised: a built-in of the language later than ES2022 (explicit resource management), which a project's lib does not declare"
+  },
+  {
+    "name": "AsyncLocalStorage",
+    "reason": "not promised: Node's API, which the runtime has beside the standard ones"
+  },
+  {
+    "name": "Atomics",
+    "reason": "ES2022 declares it and the runtime lacks it: shared memory is not served"
+  },
+  {
+    "name": "DisposableStack",
+    "reason": "not promised: a built-in of the language later than ES2022 (explicit resource management), which a project's lib does not declare"
+  },
+  {
+    "name": "Float16Array",
+    "reason": "not promised: a built-in of the language later than ES2022, which a project's lib does not declare"
+  },
+  {
+    "name": "Iterator",
+    "reason": "not promised: a built-in of the language later than ES2022 (iterator helpers), which a project's lib does not declare"
+  },
+  {
+    "name": "MessageChannel",
+    "reason": "not promised: messaging between contexts, which an Application does not have"
+  },
+  {
+    "name": "MessageEvent",
+    "reason": "not promised: messaging between contexts, which an Application does not have"
+  },
+  {
+    "name": "MessagePort",
+    "reason": "not promised: messaging between contexts, which an Application does not have"
+  },
+  {
+    "name": "SharedArrayBuffer",
+    "reason": "ES2022 declares it and the runtime lacks it: shared memory is not served"
+  },
+  {
+    "name": "SuppressedError",
+    "reason": "not promised: a built-in of the language later than ES2022 (explicit resource management), which a project's lib does not declare"
+  },
+  {
+    "name": "Temporal",
+    "reason": "not promised: a proposal of the language the runtime has early"
+  },
+  {
+    "name": "WebAssembly",
+    "reason": "not promised: compiling and running WebAssembly in an Application is not part of what the platform offers"
+  },
+  {
+    "name": "__algorithmName",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__bindingCall",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__bufferBody",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__coerceDelay",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__console_log",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__createCryptoKey",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__createNativeStream",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__encodeFetchBody",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__executeTimer",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__formatArg",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__hashName",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__inSettingFrame",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__intervalIds",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__nativeBindingInvoke",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__nativeClearTimer",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__nativeScheduleInterval",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__nativeScheduleTimeout",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__nativeScheduleWritable",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__nativeStreamCancel",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__nativeStreamRead",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__nextTimerId",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__normalizeFetchInput",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__ow",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__responseFromMeta",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__responseStreamCreate",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__responseStreamEnd",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__responseStreamError",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__responseStreamIsClosed",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__responseStreamWrite",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__serializeFormData",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "__timerCallbacks",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
+    "name": "addEventListener",
+    "reason": "not promised: events of the global scope; an Application answers through its handler"
+  },
+  {
+    "name": "default",
+    "reason": "the handler's slot: the Application's module puts its handler there"
+  },
+  {
+    "name": "env",
+    "reason": "not promised: the runtime's own bindings object, not for Application code"
+  },
+  {
+    "name": "global",
+    "reason": "not promised: Node's other name of globalThis; use globalThis"
+  },
+  {
+    "name": "navigator",
+    "reason": "not promised: a browser's object; the runtime has only navigator.userAgent"
+  },
+  {
+    "name": "onerror",
+    "reason": "not promised: events of the global scope; an Application answers through its handler"
+  },
+  {
+    "name": "onrejectionhandled",
+    "reason": "not promised: events of the global scope; an Application answers through its handler"
+  },
+  {
+    "name": "onunhandledrejection",
+    "reason": "not promised: events of the global scope; an Application answers through its handler"
+  },
+  {
+    "name": "removeEventListener",
+    "reason": "not promised: events of the global scope; an Application answers through its handler"
+  },
+  {
+    "name": "self",
+    "reason": "not promised: a worker's other name of globalThis; use globalThis"
+  }
+]

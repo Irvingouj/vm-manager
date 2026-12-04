@@ -13,6 +13,9 @@
       "types": "./runtime.d.ts",
       "default": "./runtime.js"
     },
+    "./globals": {
+      "types": "./globals.d.ts"
+    },
     "./package.json": "./package.json"
   },
   "types": "./index.d.ts",
@@ -39,7 +42,17 @@
     "tooling/main.js",
     "tooling/main.d.ts",
     "tooling/manifest.js",
-    "tooling/manifest.d.ts"
+    "tooling/manifest.d.ts",
+    "globals.d.ts",
+    "globals-kept-out.json",
+    "tooling/globals.js",
+    "tooling/globals.d.ts",
+    "tooling/globals-served.json",
+    "tooling/globals-by-hand.d.ts",
+    "tooling/globals-edits.js",
+    "tooling/globals-edits.d.ts",
+    "tooling/globals-members-omitted.json",
+    "tooling/globals-narrowed.json"
   ],
   "scripts": {
     "build": "node build.js",

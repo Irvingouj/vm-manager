@@ -66,13 +66,17 @@ for (const [file, text] of emitted) {
 }
 // What is in sdk/ and sdk/tooling/ as JavaScript or declarations and is not
 // what the compiler emitted is a file left behind, or written by hand.
-const OWN = new Set(["check.js", "build.js", "check-own-structure.d.ts"]);
+// globals.d.ts is made by the tooling (`globals --declarations`, held by
+// blackbox/tests/structure_facts.rs), globals-by-hand.d.ts is its hand part.
+const OWN = new Set(["check.js", "build.js", "check-own-structure.d.ts", "globals.d.ts"]);
+const OWN_TOOLING = new Set(["globals-by-hand.d.ts"]);
 for (const folder of [here, path.join(here, "tooling")]) {
   if (!fs.existsSync(folder)) continue;
   for (const name of fs.readdirSync(folder)) {
     const file = path.join(folder, name);
     if (!/\.(js|d\.ts)$/.test(name) || !fs.statSync(file).isFile()) continue;
-    if (!emitted.has(file) && !(folder === here && OWN.has(name))) {
+    const own = folder === here ? OWN.has(name) : OWN_TOOLING.has(name);
+    if (!emitted.has(file) && !own) {
       problems.push(`${path.relative(here, file)} is not what tsc emits from src/: a stale or hand-written file; remove it`);
     }
   }
@@ -250,15 +254,27 @@ if (table.projects !== undefined) problems.push("boundaries.json: `projects` is 
   }
 }
 
-// 4. The declarations compile with nothing skipped, and the modules load.
-const declared = ts.createProgram([path.join(here, "index.d.ts"), path.join(here, "runtime.d.ts")], {
+// 4. The declarations compile with nothing skipped, against what a project
+// has (ES2022 and the globals the platform serves, globals.d.ts: no
+// browser), and the modules load. globals.d.ts also compiles alone.
+const alone = ts.createProgram([path.join(here, "globals.d.ts")], {
+  strict: true,
+  noEmit: true,
+  skipLibCheck: false,
+  exactOptionalPropertyTypes: true,
+  target: ts.ScriptTarget.ES2022,
+  lib: ["lib.es2022.d.ts"],
+  types: [],
+});
+for (const d of ts.getPreEmitDiagnostics(alone)) problems.push(`globals.d.ts alone: ${say(d)}`);
+const declared = ts.createProgram([path.join(here, "globals.d.ts"), path.join(here, "index.d.ts"), path.join(here, "runtime.d.ts")], {
   strict: true,
   noEmit: true,
   skipLibCheck: false,
   target: ts.ScriptTarget.ES2022,
   module: ts.ModuleKind.ESNext,
   moduleResolution: ts.ModuleResolutionKind.Bundler,
-  lib: ["lib.es2022.d.ts", "lib.dom.d.ts"],
+  lib: ["lib.es2022.d.ts"],
   types: [],
   // An own structure of no tables stands in for a project's src/db/schema.ts.
   paths: { "@vm/own-structure": [path.join(here, "check-own-structure.d.ts")] },
@@ -271,6 +287,50 @@ await import("./index.js");
 await import("./runtime.js");
 await import("./tooling/manifest.js");
 const { bundleProject } = await import("./tooling/bundle.js");
+
+// 4b. Leaving out members (tooling/globals-edits.js), on a small library of
+// its own: a base of `extends` goes only when every member it brings,
+// through its own bases too, is left out. `Shown` extends `Middle`, which
+// extends `Root`; leaving out `middle` alone keeps `Middle` (its base
+// `Root` brings `root`, which is kept), so `middle` cannot be left out and
+// the script refuses; leaving out `middle` and `root` drops `Middle`.
+// Counting a base's direct members only dropped `Middle` in the first case
+// and took `root` with it, without a word.
+{
+  const { omitMembers } = await import("./tooling/globals-edits.js");
+  const library = [
+    "interface Root { root(): void }",
+    "interface Middle extends Root { middle(): void }",
+    "interface Shown extends Middle { own(): void }",
+    "declare var shown: Shown;",
+  ].join("\n");
+  const kept = (omitted) => {
+    const source = ts.createSourceFile("lib.check.d.ts", library, ts.ScriptTarget.ES2022, true);
+    const byName = new Map();
+    source.statements.forEach((statement, order) => {
+      const named = ts.isVariableStatement(statement) ? statement.declarationList.declarations[0]?.name : statement.name;
+      if (named === undefined || !ts.isIdentifier(named)) return;
+      const entry = byName.get(named.text) ?? { types: [], values: [] };
+      (ts.isVariableStatement(statement) ? entry.values : entry.types).push({ statement, source, order });
+      byName.set(named.text, entry);
+    });
+    const file = path.join(os.tmpdir(), `vm-check-omitted-${process.pid}.json`);
+    fs.writeFileSync(file, JSON.stringify(omitted.map((member) => ({ of: "shown", member, reason: "a check" }))));
+    try {
+      omitMembers(byName, file);
+    } catch {
+      return "refused";
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
+    const shown = byName.get("Shown").types[0].statement;
+    return (shown.heritageClauses ?? []).flatMap((clause) => clause.types.map((base) => base.expression.getText(source)));
+  };
+  const one = kept(["middle"]);
+  if (one !== "refused") problems.push(`globals-edits, a base whose own base keeps members: leaving out middle alone is not refused (Shown extends [${one}])`);
+  const both = kept(["middle", "root"]);
+  if (both.length !== 0) problems.push(`globals-edits, a base all of whose members (its base's too) are left out: Shown extends [${both}], not nothing`);
+}
 
 // 5. A bundle, evaluated: the platform's own words are what a deployed
 // Application sees. A throwaway project beside this file (so that it finds

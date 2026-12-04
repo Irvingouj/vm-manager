@@ -86,8 +86,8 @@ use super::pull::{By, FileState, Pull};
 use super::sharing::{entry_words, visible_to_words};
 use super::theirs::Theirs;
 use super::wire::{
-    BuildFailed, DataLossMigrations, MigrationLoss, Notice, UncommittedChanges, VisibleTo,
-    error_done,
+    BuildFailed, DataLossMigrations, MigrationLoss, NoteReason, Notice, UncommittedChanges,
+    VisibleTo, error_done,
 };
 use super::{
     Done, Ending, Exit, Output, call, get_signed_in, not_success, project_of, read_kept, refusal,
@@ -487,7 +487,7 @@ async fn prepared(
             )
         };
         found.notes.push(
-            Notice::new("structure-updated", said)
+            Notice::note(NoteReason::StructureUpdated, said)
                 .with("resource", name)
                 .with("files", files),
         );

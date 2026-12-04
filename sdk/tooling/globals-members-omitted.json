@@ -1,0 +1,372 @@
+[
+  {
+    "of": "Event",
+    "member": "cancelBubble",
+    "reason": "the runtime's Event lacks it: events here are not dispatched through a tree, and the legacy members are not served"
+  },
+  {
+    "of": "Event",
+    "member": "isTrusted",
+    "reason": "the runtime's Event lacks it: events here are not dispatched through a tree, and the legacy members are not served"
+  },
+  {
+    "of": "Event",
+    "member": "returnValue",
+    "reason": "the runtime's Event lacks it: events here are not dispatched through a tree, and the legacy members are not served"
+  },
+  {
+    "of": "Event",
+    "member": "srcElement",
+    "reason": "the runtime's Event lacks it: events here are not dispatched through a tree, and the legacy members are not served"
+  },
+  {
+    "of": "Event",
+    "member": "composedPath",
+    "reason": "the runtime's Event lacks it: events here are not dispatched through a tree, and the legacy members are not served"
+  },
+  {
+    "of": "Event",
+    "member": "initEvent",
+    "reason": "the runtime's Event lacks it: events here are not dispatched through a tree, and the legacy members are not served"
+  },
+  {
+    "of": "Event",
+    "member": "NONE",
+    "reason": "the runtime's Event lacks it: events here are not dispatched through a tree, and the legacy members are not served"
+  },
+  {
+    "of": "Event",
+    "member": "CAPTURING_PHASE",
+    "reason": "the runtime's Event lacks it: events here are not dispatched through a tree, and the legacy members are not served"
+  },
+  {
+    "of": "Event",
+    "member": "AT_TARGET",
+    "reason": "the runtime's Event lacks it: events here are not dispatched through a tree, and the legacy members are not served"
+  },
+  {
+    "of": "Event",
+    "member": "BUBBLING_PHASE",
+    "reason": "the runtime's Event lacks it: events here are not dispatched through a tree, and the legacy members are not served"
+  },
+  {
+    "of": "CustomEvent",
+    "member": "initCustomEvent",
+    "reason": "the runtime's CustomEvent lacks this legacy initialiser"
+  },
+  {
+    "of": "DOMException",
+    "member": "code",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "INDEX_SIZE_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "DOMSTRING_SIZE_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "HIERARCHY_REQUEST_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "WRONG_DOCUMENT_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "INVALID_CHARACTER_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "NO_DATA_ALLOWED_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "NO_MODIFICATION_ALLOWED_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "NOT_FOUND_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "NOT_SUPPORTED_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "INUSE_ATTRIBUTE_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "INVALID_STATE_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "SYNTAX_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "INVALID_MODIFICATION_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "NAMESPACE_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "INVALID_ACCESS_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "VALIDATION_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "TYPE_MISMATCH_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "SECURITY_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "NETWORK_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "ABORT_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "URL_MISMATCH_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "QUOTA_EXCEEDED_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "TIMEOUT_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "INVALID_NODE_TYPE_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "DOMException",
+    "member": "DATA_CLONE_ERR",
+    "reason": "the runtime's DOMException has no legacy numeric codes: compare its name"
+  },
+  {
+    "of": "File",
+    "member": "webkitRelativePath",
+    "reason": "the runtime's File lacks it: it is a browser's file picker's"
+  },
+  {
+    "of": "Request",
+    "member": "destination",
+    "reason": "the runtime's Request lacks it"
+  },
+  {
+    "of": "Request",
+    "member": "referrerPolicy",
+    "reason": "the runtime's Request lacks it"
+  },
+  {
+    "of": "URL",
+    "member": "createObjectURL",
+    "reason": "the runtime has no object URLs: there is no page to load one"
+  },
+  {
+    "of": "URL",
+    "member": "revokeObjectURL",
+    "reason": "the runtime has no object URLs: there is no page to load one"
+  },
+  {
+    "of": "WritableStreamDefaultController",
+    "member": "signal",
+    "reason": "the runtime's WritableStreamDefaultController lacks it"
+  },
+  {
+    "of": "console",
+    "member": "assert",
+    "reason": "the runtime's console lacks it: log, info, warn, error, debug and trace are served"
+  },
+  {
+    "of": "console",
+    "member": "clear",
+    "reason": "the runtime's console lacks it: log, info, warn, error, debug and trace are served"
+  },
+  {
+    "of": "console",
+    "member": "count",
+    "reason": "the runtime's console lacks it: log, info, warn, error, debug and trace are served"
+  },
+  {
+    "of": "console",
+    "member": "countReset",
+    "reason": "the runtime's console lacks it: log, info, warn, error, debug and trace are served"
+  },
+  {
+    "of": "console",
+    "member": "dir",
+    "reason": "the runtime's console lacks it: log, info, warn, error, debug and trace are served"
+  },
+  {
+    "of": "console",
+    "member": "dirxml",
+    "reason": "the runtime's console lacks it: log, info, warn, error, debug and trace are served"
+  },
+  {
+    "of": "console",
+    "member": "group",
+    "reason": "the runtime's console lacks it: log, info, warn, error, debug and trace are served"
+  },
+  {
+    "of": "console",
+    "member": "groupCollapsed",
+    "reason": "the runtime's console lacks it: log, info, warn, error, debug and trace are served"
+  },
+  {
+    "of": "console",
+    "member": "groupEnd",
+    "reason": "the runtime's console lacks it: log, info, warn, error, debug and trace are served"
+  },
+  {
+    "of": "console",
+    "member": "table",
+    "reason": "the runtime's console lacks it: log, info, warn, error, debug and trace are served"
+  },
+  {
+    "of": "console",
+    "member": "time",
+    "reason": "the runtime's console lacks it: log, info, warn, error, debug and trace are served"
+  },
+  {
+    "of": "console",
+    "member": "timeEnd",
+    "reason": "the runtime's console lacks it: log, info, warn, error, debug and trace are served"
+  },
+  {
+    "of": "console",
+    "member": "timeLog",
+    "reason": "the runtime's console lacks it: log, info, warn, error, debug and trace are served"
+  },
+  {
+    "of": "console",
+    "member": "timeStamp",
+    "reason": "the runtime's console lacks it: log, info, warn, error, debug and trace are served"
+  },
+  {
+    "of": "performance",
+    "member": "clearMarks",
+    "reason": "the runtime's performance has now() and timeOrigin only"
+  },
+  {
+    "of": "performance",
+    "member": "clearMeasures",
+    "reason": "the runtime's performance has now() and timeOrigin only"
+  },
+  {
+    "of": "performance",
+    "member": "clearResourceTimings",
+    "reason": "the runtime's performance has now() and timeOrigin only"
+  },
+  {
+    "of": "performance",
+    "member": "getEntries",
+    "reason": "the runtime's performance has now() and timeOrigin only"
+  },
+  {
+    "of": "performance",
+    "member": "getEntriesByName",
+    "reason": "the runtime's performance has now() and timeOrigin only"
+  },
+  {
+    "of": "performance",
+    "member": "getEntriesByType",
+    "reason": "the runtime's performance has now() and timeOrigin only"
+  },
+  {
+    "of": "performance",
+    "member": "mark",
+    "reason": "the runtime's performance has now() and timeOrigin only"
+  },
+  {
+    "of": "performance",
+    "member": "measure",
+    "reason": "the runtime's performance has now() and timeOrigin only"
+  },
+  {
+    "of": "performance",
+    "member": "setResourceTimingBufferSize",
+    "reason": "the runtime's performance has now() and timeOrigin only"
+  },
+  {
+    "of": "performance",
+    "member": "toJSON",
+    "reason": "the runtime's performance has now() and timeOrigin only"
+  },
+  {
+    "of": "performance",
+    "member": "addEventListener",
+    "reason": "the runtime's performance has now() and timeOrigin only"
+  },
+  {
+    "of": "performance",
+    "member": "removeEventListener",
+    "reason": "the runtime's performance has now() and timeOrigin only"
+  },
+  {
+    "of": "performance",
+    "member": "dispatchEvent",
+    "reason": "the runtime's performance has now() and timeOrigin only"
+  },
+  {
+    "of": "performance",
+    "member": "onresourcetimingbufferfull",
+    "reason": "the runtime's performance has now() and timeOrigin only"
+  },
+  {
+    "of": "crypto.subtle",
+    "member": "deriveKey",
+    "reason": "the runtime's SubtleCrypto lacks it: deriveBits, then importKey, derives a key"
+  },
+  {
+    "of": "crypto.subtle",
+    "member": "unwrapKey",
+    "reason": "the runtime's SubtleCrypto lacks it: deriveBits, then importKey, derives a key"
+  },
+  {
+    "of": "crypto.subtle",
+    "member": "wrapKey",
+    "reason": "the runtime's SubtleCrypto lacks it: deriveBits, then importKey, derives a key"
+  }
+]

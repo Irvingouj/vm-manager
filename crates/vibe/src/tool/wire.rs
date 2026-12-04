@@ -43,7 +43,36 @@ pub(super) struct Notice {
     pub more: Rest,
 }
 
+words! {
+    /// The reason of a note of a check (`notes`): what it tells, which is
+    /// not a problem and not a warning.
+    NoteReason {
+        /// A pulled Resource that the Manifest does not declare.
+        PulledNotDeclared => "pulled-not-declared",
+        /// A deploy updated a pulled structure that changed.
+        StructureUpdated => "structure-updated",
+        /// The project is type-checked against a browser's types.
+        BrowserTypes => "browser-types",
+    }
+}
+
+words! {
+    /// Of the note `browser-types`: whether the project's SDK has the
+    /// declarations of the globals (`globals.d.ts`) its two lines name.
+    Declarations {
+        /// It has them.
+        InSdk => "in-sdk",
+        /// It is from before them.
+        NotInSdk => "not-in-sdk",
+    }
+}
+
 impl Notice {
+    /// A note, with its `reason` and `message`.
+    pub(super) fn note(reason: NoteReason, message: impl Into<String>) -> Self {
+        Self::new(reason.word(), message)
+    }
+
     /// An item with its `reason` and `message`.
     pub(super) fn new(reason: &str, message: impl Into<String>) -> Self {
         Self {

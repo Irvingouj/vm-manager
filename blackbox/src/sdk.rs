@@ -673,13 +673,18 @@ impl Drop for TempProject {
     }
 }
 
-/// The `tsconfig.json` CONTRACT.md gives a project.
+/// The `tsconfig.json` CONTRACT.md gives a project: checked against what
+/// the platform serves (`lib` ES2022 and the SDK's declarations of the
+/// globals, no browser: "A project is type-checked against what the
+/// platform serves"), so that the projects the tests write get no
+/// `browser-types` note.
 pub const TSCONFIG: &str = r#"{
   "compilerOptions": {
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "lib": ["ES2022"],
+    "types": ["@vm/sdk/globals"],
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
