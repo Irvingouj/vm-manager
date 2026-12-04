@@ -134,6 +134,10 @@
     },
     {
       "kind": "limit",
+      "limit": "operations"
+    },
+    {
+      "kind": "limit",
       "limit": "redirects"
     },
     {

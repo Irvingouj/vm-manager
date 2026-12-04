@@ -120,8 +120,9 @@ pub(super) struct Pull<'a> {
 pub(super) enum Kind {
     /// `vibe pull`: every file written when its content changed, and the
     /// Builder's own Grant copied into the test Users file, read before
-    /// (`None` when it is not there).
-    Pull(Option<TestUsersFile>),
+    /// (`None` when it is not there). Boxed: the file holds the limits of
+    /// the local run, many times the size of a deploy's variant.
+    Pull(Option<Box<TestUsersFile>>),
     /// A deploy's: the stand-in written only with a changed definition,
     /// the test Users file never touched.
     Deploy,
@@ -220,7 +221,7 @@ impl<'a> Pull<'a> {
         let kind = if by == By::Deploy {
             Kind::Deploy
         } else {
-            Kind::Pull(test_users::read(project, command)?)
+            Kind::Pull(test_users::read(project, command)?.map(Box::new))
         };
         Ok(Self {
             project,
@@ -320,7 +321,7 @@ impl<'a> Pull<'a> {
             ));
         }
         let test_users = match kind {
-            Kind::Pull(Some(file)) => Some(file),
+            Kind::Pull(Some(file)) => Some(*file),
             Kind::Pull(None) => Some(test_users::as_new()?),
             Kind::Deploy => None,
         };
@@ -424,7 +425,7 @@ impl<'a> Pull<'a> {
             ));
         };
         let test_users = match kind {
-            Kind::Pull(Some(file)) => Some(file),
+            Kind::Pull(Some(file)) => Some(*file),
             Kind::Pull(None) => Some(test_users::as_new()?),
             Kind::Deploy => None,
         };

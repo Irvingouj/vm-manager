@@ -823,6 +823,27 @@ pub const STEPS: &[Step] = &[
         CREATE INDEX directory_groups_by_name ON directory_groups (lower(display_name), group_id);
     ",
     },
+    Step {
+        number: 24,
+        name: "the limits of a request, and what an entry of the logs says of them",
+        sql: "
+        -- The installation's limits (crate::limits; blackbox/CONTRACT.md,
+        -- \"Limits per request\"; ADR 0042): one row for each limit that is
+        -- set, a limit with no row is at its default. The program writes
+        -- all four columns. It reads a row whose name is no limit's, or
+        -- whose value is outside its range, as nothing (its log says so).
+        CREATE TABLE limits (
+            name text PRIMARY KEY,
+            value bigint NOT NULL,
+            set_by text NOT NULL,
+            set_at timestamptz NOT NULL
+        );
+        -- The limits a request reached (blackbox/CONTRACT.md, \"Limits per
+        -- request: What the logs say\"), stored as `printed` is; an entry
+        -- written before this step reads as none.
+        ALTER TABLE log_entries ADD COLUMN limits jsonb NOT NULL DEFAULT '[]'::jsonb;
+    ",
+    },
 ];
 
 /// The advisory lock every step's transaction takes first: "vm steps".

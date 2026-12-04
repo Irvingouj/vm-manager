@@ -36,9 +36,10 @@ pub const ENTRY_PROMISED: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(50);
 
 /// The fields of an entry, sorted.
-pub const ENTRY_KEYS: [&str; 12] = [
+pub const ENTRY_KEYS: [&str; 13] = [
     "dropped_before",
     "id",
+    "limits",
     "method",
     "path",
     "printed",
@@ -262,7 +263,7 @@ pub fn page(api: &Api<'_>, application: &str, query: &str) -> Page {
 /// (never null: every entry is a request's), `version` and `status`
 /// numbers, `printed` a list of
 /// `{ level, message }`, `uncaught` a list of text, `truncated` a boolean,
-/// `dropped_before` a number.
+/// `dropped_before` a number, `limits` a list.
 pub fn assert_entry_shape(entry: &Value) {
     let mut keys: Vec<&str> = entry
         .as_object()
@@ -274,6 +275,10 @@ pub fn assert_entry_shape(entry: &Value) {
         "expected an entry to have exactly the contract's fields, got {entry}"
     );
     assert!(entry["id"].is_string(), "expected `id` text in {entry}");
+    assert!(
+        entry["limits"].is_array(),
+        "expected `limits` a list in {entry}"
+    );
     assert!(
         entry["time"]
             .as_str()

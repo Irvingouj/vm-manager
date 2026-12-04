@@ -794,3 +794,34 @@ CONTRACT.md, "A Version is made only of a bundle that loads: The refusal": `load
 | `src/execution_context.rs` (`evaluate_script`, `WorkerCode::JavaScript`) | On a compile failure the text is the exception's own (`SyntaxError: ...`, not prefixed twice), then the place of the `TryCatch`'s message as a frame of a stack, `\n    at <anonymous>:<line>:<column> (compiling)` (the column from 1), or ` (compiling)` alone when V8 gives no message. The engine (`crates/engine/src/load.rs`) reads the place, and reads ` (compiling)` at the end as "the script did not compile". A script that throws an object whose own `stack` ends so is taken for one that did not compile: it can only refuse its own bundle. |
 
 Held by `blackbox/tests/load_refused.rs` (`each_reason_is_422_with_its_members_and_nothing_changes`: text that is not JavaScript and an `export` statement are `load-syntax-error`) and the engine's unit tests of `load.rs`.
+
+### Patch 56: a response with too many headers says so
+
+CONTRACT.md, "Limits per request: A request ended at a limit": a request whose answer has more than 100 headers or more than 64 KiB of them is answered with `x-vm-limit: response-headers`, told apart from an answer that is not a `Response`. `extract_headers` refused both with one `String`, so the engine could not tell the bound from an unreadable answer without reading the text.
+
+| File | Change |
+|---|---|
+| `src/execution_helpers.rs` (`AnswerHeaders`, `HeaderBudget::push`, `extract_headers`, `read_answer`) | `extract_headers` refuses with `AnswerHeaders::Past` when the count or the bytes pass the budget and `AnswerHeaders::Unreadable` for any other fault (a `From<String>` keeps the other refusals as they were); on `Past`, `read_answer` marks the request's `StreamManager` before it refuses the answer as before. |
+| `src/runtime/stream_manager.rs` (`answer_headers_past`, `note_answer_headers_past`) | One flag a request, set by the mark and read by the engine after the request's code ended. |
+
+The engine (`crates/engine/src/local.rs`) reads the flag when the answer failed and ends the request with `EngineEnd::Limit(EndLimit::ResponseHeaders)`; the runtime's bound itself and the words of the refusal are unchanged. Held by `blackbox/tests/limits_answer.rs` (`each_limit_s_end_says_its_word_and_the_request_record_has_it`).
+
+### Patch 57: the top level of a script runs under the request's CPU limit
+
+CONTRACT.md, "Limits per request: The limits": a load at a deploy runs under `request-cpu` as it is set at that moment. The top level of a script ran under the larger of the request's CPU limit and a floor of 400 ms (`LOAD_CPU_TIME_MS`), so a lowered `request-cpu` (from 50 ms) did not bound a load, nor the top level each request's isolate runs.
+
+| File | Change |
+|---|---|
+| `src/execution_context.rs` (`ExecutionContext::new`, `LOAD_CPU_TIME_MS` removed) | The top level's `CpuEnforcer` takes `limits.max_cpu_time_ms` as it is (0 is still no limit). |
+
+At the default `request-cpu` (2,000 ms) nothing changes; the floor mattered only below 400 ms, which no installation could set before. Held by `blackbox/tests/limits_change.rs` (`a_load_at_a_deploy_runs_under_the_limits_as_set`).
+
+### Patch 58: a heap filled in small pieces ends the request, not its engine process
+
+CONTRACT.md, "Limits per request": a heap filled in small pieces ends that request alone at `memory`, and the next request is served as before. A heap filled with arrays of 64 KB ended the whole engine process (`FatalProcessOutOfMemory`, `CALL_AND_RETRY_LAST`, after two last-resort collections), and the next request to the Application was `503` while the process was started again. The program did the same before #47 (measured with the binary of `cca94f9`).
+
+| File | Change |
+|---|---|
+| `src/security/heap_limit.rs` (`TERMINATION_HEADROOM`, `LATER_HEADROOM`, `MOST_HEADROOM`, `near_heap_limit_callback`) | The first raise the near-heap-limit callback hands back after asking for termination is to the initial limit and 16 MB, not the current one and 2 MB: on the last-resort path V8 retries the allocation once against the raised limit, and 2 MB was not enough room for it. Each later call adds 2 MB, as every call did before, up to 32 MB past the initial limit; past that the limit is not raised and V8 ends the process. Unbounded raises let code that goes on allocating in a `catch` while it unwinds (`natives_uncatchable`'s `/oom-in-catch`) take the program past the rig's 768 MiB; before this patch that case ended its engine process at the first last-resort collection, and it still does, now at 32 MB past the limit. |
+
+An isolate may now pass its heap limit by up to 32 MB while it unwinds a request that was ended for memory. Held by `blackbox/tests/limits_memory_hostile.rs` (`a_heap_filled_in_small_pieces_is_memory_with_the_default`).

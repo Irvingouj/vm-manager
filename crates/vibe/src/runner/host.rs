@@ -18,7 +18,7 @@ use crate::gateway::{
 };
 use crate::log;
 use crate::open::Open;
-use crate::oplog::Outcome;
+use crate::oplog::{Operation, Outcome};
 use crate::task::OwnedTask;
 
 use super::InFlight;
@@ -230,6 +230,7 @@ impl RequestProgram {
             CallDecision::WouldRefuse(word) => {
                 let answer = match LimitWord::of(word) {
                     Some(LimitWord::Calls) => limit(LimitWord::Calls),
+                    Some(LimitWord::Operations) => limit(LimitWord::Operations),
                     _ => limit(LimitWord::Arguments),
                 };
                 self.host_call(activity, &head.operation, Some(LIMIT));
@@ -277,12 +278,29 @@ impl RequestProgram {
         }
     }
 
+    /// `answer`, noted in the request's Logs entry when it names a limit
+    /// (blackbox/CONTRACT.md, "Limits per request: What the logs say"): with
+    /// the operation as its Operation log entry names it (`operation` when
+    /// the gateway said it, else the call's name), none for a bound of the
+    /// request's calls.
+    fn noted(&self, head: &CallHead, answer: Open, operation: Option<Operation>) -> Open {
+        if let Some(word) = crate::gateway::limit_answered(&answer) {
+            let operation = if word.is_the_request_s() {
+                None
+            } else {
+                operation.or_else(|| operation_of(head))
+            };
+            self.in_flight.collected.limit(word.into(), operation);
+        }
+        answer
+    }
+
     async fn admit_call(&self, head: &CallHead) -> Admission {
         let mut decide = self.deciding(head);
         match self.settle(head) {
             Settled::Answered(answer) => {
                 decide.done();
-                Admission::Answer(answer)
+                Admission::Answer(self.noted(head, answer, None))
             }
             Settled::Fetch => Admission::Take(Some(Permit::new(decide))),
             Settled::Sized(size) => {
@@ -300,7 +318,7 @@ impl RequestProgram {
                     }))),
                     Err(answer) => {
                         decide.done();
-                        Admission::Answer(answer)
+                        Admission::Answer(self.noted(head, answer, None))
                     }
                 }
             }
@@ -320,7 +338,7 @@ impl RequestProgram {
         let size = match self.settle(&head) {
             Settled::Answered(answer) => {
                 // Counted as decided when the permit (if any) is dropped.
-                return never_asked(answer);
+                return never_asked(self.noted(&head, answer, None));
             }
             Settled::Fetch => {
                 let mut decide = match permit.and_then(Permit::into_held::<Decide>) {
@@ -342,6 +360,7 @@ impl RequestProgram {
                             refused,
                             answer,
                             ready,
+                            ..
                         },
                     host,
                 } = self.gateway.fetch(&self.in_flight, activity, &args);
@@ -351,7 +370,7 @@ impl RequestProgram {
                 drop(body_locks);
                 self.forget_idle_body_locks();
                 return CallAnswer {
-                    answer: answer.await,
+                    answer: self.noted(&head, answer.await, Some(Operation::Fetch)),
                     bodies,
                 };
             }
@@ -373,7 +392,7 @@ impl RequestProgram {
                         place: None,
                         decide,
                     },
-                    Err(answer) => return never_asked(answer),
+                    Err(answer) => return never_asked(self.noted(&head, answer, None)),
                 }
             }
         };
@@ -391,6 +410,7 @@ impl RequestProgram {
             refused,
             answer,
             ready,
+            operation,
         } = self.gateway.operate(
             &self.in_flight,
             activity,
@@ -405,7 +425,7 @@ impl RequestProgram {
         drop(body_locks);
         self.forget_idle_body_locks();
         CallAnswer {
-            answer: answer.await,
+            answer: self.noted(&head, answer.await, operation),
             bodies,
         }
     }
@@ -979,6 +999,18 @@ fn replace_marker(args: &mut Open, marker: BodyMarkerKind, stream: u64) {
 /// `{ error: { kind: "limit", limit } }`: a bound refused the call.
 fn limit(word: LimitWord) -> Open {
     Said::failure(&Failed::limit(word)).into_boundary()
+}
+
+/// The operation a call names, as its Operation log entry names it: `fetch`
+/// for the fetch binding's, the host call's for the Application binding's.
+fn operation_of(head: &CallHead) -> Option<Operation> {
+    if head.binding == boundary::FETCH_BINDING {
+        return Some(Operation::Fetch);
+    }
+    if head.binding != boundary::APPLICATION_BINDING {
+        return None;
+    }
+    HostCall::of(&head.operation).and_then(Operation::of_call)
 }
 
 #[cfg(test)]

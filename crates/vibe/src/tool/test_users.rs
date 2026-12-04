@@ -8,7 +8,7 @@
 //! of it is read as types ([`FileShape`]), each member an
 //! [`open::Member`] so that a refusal names the member that is wrong.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
@@ -19,6 +19,7 @@ use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
 use super::{Ending, Exit};
+use crate::limits::{LimitName, LimitSet, LimitValue};
 use crate::open::{self, ObjectOnly, Open};
 use crate::resources::{Group, ResourceName};
 use crate::user::UserId;
@@ -207,6 +208,10 @@ pub struct TestUsersFile {
     pub outbound_hosts: Vec<String>,
     /// `outbound.private`: the ranges the local run opens, as given.
     pub outbound_private: Vec<String>,
+    /// `limits`: the limits the local run's requests have, the defaults
+    /// where the file names none (blackbox/CONTRACT.md, "Limits per
+    /// request: The local run").
+    pub limits: LimitSet,
 }
 
 /// The file of `project`: `None` when it is not there, else the file as
@@ -332,6 +337,18 @@ enum FileProblem {
     },
     #[error("has `outbound.private` that is not a list of ranges ({0})")]
     OutboundNotRanges(crate::outbound::PrivateProblem),
+    #[error(
+        "has `limits` that is not an object of limits and whole numbers: the limits are {}",
+        LimitName::listed()
+    )]
+    LimitsNotAnObject,
+    #[error(
+        "has `limits.{name}` that is no limit's name: the limits are {}",
+        LimitName::listed()
+    )]
+    NoSuchLimit { name: String },
+    #[error("has `limits.{}` that is not in its range: {}", .0.word(), crate::limits::range_words(*.0))]
+    LimitOutOfRange(LimitName),
 }
 
 /// The file as it is read to be checked: every member that the file's words
@@ -347,6 +364,8 @@ struct FileShape {
     grants: open::Member<Vec<open::Member<ObjectOnly<GrantShape>>>>,
     #[serde(default)]
     outbound: open::Member<ObjectOnly<OutboundShape>>,
+    #[serde(default)]
+    limits: open::Member<ObjectOnly<BTreeMap<String, open::Member<u64>>>>,
 }
 
 /// A User of `users`, as read to be checked.
@@ -509,13 +528,40 @@ fn checked(whole: Json) -> Result<TestUsersFile, FileProblem> {
         });
     }
     let Outbound { hosts, private } = outbound_of(file.outbound)?;
+    let limits = limits_of(file.limits)?;
     Ok(TestUsersFile {
         whole,
         users: read_users,
         grants: read_grants,
         outbound_hosts: hosts,
         outbound_private: private,
+        limits,
     })
+}
+
+/// `limits` of the file: `{ "<name>": <whole number>, ... }`, optional, each
+/// name a limit's and each value in its range (the one table,
+/// crate::limits); the defaults for the rest.
+fn limits_of(
+    value: open::Member<ObjectOnly<BTreeMap<String, open::Member<u64>>>>,
+) -> Result<LimitSet, FileProblem> {
+    let given = match value {
+        open::Member::Absent => return Ok(LimitSet::DEFAULTS),
+        open::Member::Is(ObjectOnly(given)) => given,
+        open::Member::Other(_) => return Err(FileProblem::LimitsNotAnObject),
+    };
+    let mut set = LimitSet::DEFAULTS;
+    for (name, value) in given {
+        let Some(limit) = LimitName::of(&name) else {
+            return Err(FileProblem::NoSuchLimit { name });
+        };
+        let value = value
+            .into_is()
+            .and_then(|number| LimitValue::new(limit, number).ok())
+            .ok_or(FileProblem::LimitOutOfRange(limit))?;
+        set = set.with(value);
+    }
+    Ok(set)
 }
 
 /// `outbound` of the file (blackbox/CONTRACT.md, "Outbound calls: The local

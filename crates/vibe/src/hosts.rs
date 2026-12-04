@@ -424,6 +424,10 @@ log::record_type! {
         method: &'a str,
         path: &'a str,
         status: u16,
+        /// The limit the platform ended the request at (`x-vm-limit`);
+        /// no member otherwise.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limit: Option<crate::boundary::EndLimit>,
     }
 }
 
@@ -437,6 +441,10 @@ fn finish_as_it_is<B>(known: &Known<'_>, response: hyper::Response<B>) -> hyper:
         method: known.method,
         path: known.path,
         status: response.status().as_u16(),
+        limit: response
+            .extensions()
+            .get::<crate::ingress::LimitReached>()
+            .map(|reached| reached.0),
     });
     let mut response = response;
     if let Ok(id) = hyper::header::HeaderValue::from_str(known.request) {
@@ -1294,6 +1302,7 @@ mod record_tests {
                 method: "GET",
                 path: "/x",
                 status: 200,
+                limit: None,
             },
             Severity::Info,
             r#"{"application":"notes","event":"request","method":"GET","path":"/x","request":"r1","status":200,"time_ms":0,"user":null,"version":3}"#,
@@ -1307,9 +1316,24 @@ mod record_tests {
                 method: "POST",
                 path: "/",
                 status: 404,
+                limit: None,
             },
             Severity::Info,
             r#"{"application":null,"event":"request","method":"POST","path":"/","request":"r2","status":404,"time_ms":0,"user":"u","version":null}"#,
+        );
+        pin(
+            &RequestServed {
+                request: "r3",
+                application: Some("notes"),
+                version: Some(3),
+                user: Some("u"),
+                method: "GET",
+                path: "/spin",
+                status: 500,
+                limit: Some(crate::boundary::EndLimit::Cpu),
+            },
+            Severity::Info,
+            r#"{"application":"notes","event":"request","limit":"cpu","method":"GET","path":"/spin","request":"r3","status":500,"time_ms":0,"user":"u","version":3}"#,
         );
     }
 }

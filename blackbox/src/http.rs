@@ -80,6 +80,10 @@ pub struct Request {
     /// Sent over TLS, asking for this server name and trusting only these
     /// roots ([`Request::over_tls`]); plain HTTP when `None`.
     tls: Option<(String, Vec<rustls::pki_types::CertificateDer<'static>>)>,
+    /// The most bytes of the answer read (head and body) before the
+    /// harness gives up on it: [`MAX_RESPONSE_BYTES`] unless
+    /// [`Request::answer_up_to`] says more.
+    max_answer: usize,
 }
 
 impl Request {
@@ -96,6 +100,7 @@ impl Request {
             chunked: false,
             timeout: REQUEST_TIMEOUT,
             declared_length: None,
+            max_answer: MAX_RESPONSE_BYTES,
             tls: None,
         }
     }
@@ -201,6 +206,15 @@ impl Request {
         self
     }
 
+    /// Reads an answer of up to `bytes` (head and body) for this request
+    /// alone, in place of the usual [`MAX_RESPONSE_BYTES`] (an answer whose
+    /// size is the test's matter). Plain HTTP only.
+    #[must_use]
+    pub fn answer_up_to(mut self, bytes: usize) -> Self {
+        self.max_answer = bytes;
+        self
+    }
+
     /// Allows this request longer than [`REQUEST_TIMEOUT`] (a large body).
     #[must_use]
     pub fn timeout(mut self, timeout: Duration) -> Self {
@@ -248,13 +262,13 @@ impl Request {
             stream
                 .write_all(&wire)
                 .map_err(|e| format!("cannot send the request: {e}"))?;
-            let raw = read_to_end_before(&mut stream, deadline, self.timeout)?;
+            let raw = read_to_end_before(&mut stream, deadline, self.timeout, self.max_answer)?;
             return Response::parse_answer(&raw, self.to_string(), self.method == "HEAD");
         }
         let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
         let (read, wrote) = thread::scope(|scope| {
             let writing = scope.spawn(move || writer.write_all(&wire));
-            let read = read_to_end_before(&mut stream, deadline, self.timeout);
+            let read = read_to_end_before(&mut stream, deadline, self.timeout, self.max_answer);
             // Unblocks the writer if the program answered without reading
             // everything and left the connection open.
             drop(stream.shutdown(Shutdown::Both));
@@ -335,6 +349,7 @@ fn read_to_end_before(
     stream: &mut TcpStream,
     deadline: Instant,
     timeout: Duration,
+    max_answer: usize,
 ) -> Result<Vec<u8>, String> {
     let mut raw = Vec::new();
     let mut chunk = [0_u8; 16 * 1024];
@@ -353,10 +368,8 @@ fn read_to_end_before(
             Ok(0) => return Ok(raw),
             Ok(n) => {
                 let read = chunk.get(..n).unwrap_or_default();
-                if raw.len() + read.len() > MAX_RESPONSE_BYTES {
-                    return Err(format!(
-                        "the answer is larger than {MAX_RESPONSE_BYTES} bytes"
-                    ));
+                if raw.len() + read.len() > max_answer {
+                    return Err(format!("the answer is larger than {max_answer} bytes"));
                 }
                 raw.extend_from_slice(read);
             }

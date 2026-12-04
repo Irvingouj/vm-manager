@@ -920,7 +920,6 @@ fn one_request() -> Size {
             threads: std::num::NonZeroUsize::MIN,
             requests_per_thread: 1,
             queue_per_thread: 1,
-            ..runner::Limits::default()
         },
     }
 }
@@ -1173,6 +1172,7 @@ fn request_output(
         body_base64: shown.base64.as_deref(),
         body_truncated: shown.truncated,
         headers,
+        limits: &served.limits,
         method: asked.method.as_str(),
         migrations_applied: &brought.migrations_applied,
         notes: &brought.said.notes,
@@ -1204,6 +1204,8 @@ struct RequestOutput<'a> {
     body_truncated: bool,
     /// Each header's values, by its name.
     headers: BTreeMap<&'a str, Vec<String>>,
+    /// The limits the request reached: the array an entry of the Logs has.
+    limits: &'a [crate::app_logs::LimitRecord],
     method: &'a str,
     migrations_applied: &'a [String],
     notes: &'a [Notice],
@@ -1717,6 +1719,9 @@ fn in_words(output: &RequestOutput<'_>, shown: &Shown) -> String {
         for error in &uncaught {
             say!(text, "  {}", one_line(error));
         }
+    }
+    for record in output.limits {
+        say!(text, "{}", super::logs::limit_words(record));
     }
     if !output.operations.is_empty() {
         say!(text, "Operations:");

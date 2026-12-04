@@ -221,6 +221,7 @@ impl Connection {
         self,
         resource: &crate::resource_name::ResourceName,
         limits: &executor::Limits,
+        current: &Arc<crate::limits::Current>,
     ) -> Pools {
         let target = |login: Login, host: DatabaseHost, database: String| {
             Target::new(
@@ -241,6 +242,7 @@ impl Connection {
                 Levels::Only(Level::Write),
                 target,
                 limits.clone(),
+                Arc::clone(current),
             ))
         });
         let structure = self.structure.map(|login| {
@@ -252,6 +254,7 @@ impl Connection {
                 Levels::Only(Level::Read),
                 target,
                 limits.clone(),
+                Arc::clone(current),
             ))
         });
         let read = target(self.read, self.host, self.database);
@@ -261,6 +264,7 @@ impl Connection {
                 Levels::Only(Level::Read),
                 read,
                 limits.clone(),
+                Arc::clone(current),
             )),
             write,
             structure,

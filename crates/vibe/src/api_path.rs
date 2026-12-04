@@ -61,6 +61,8 @@ words! {
         Group => "/v1/groups/{name}",
         GroupMembers => "/v1/groups/{name}/members",
         DirectoryGroups => "/v1/directory-groups",
+        Limits => "/v1/limits",
+        Limit => "/v1/limits/{name}",
     }
 }
 
@@ -112,6 +114,10 @@ pub(crate) enum ApiPath<'a> {
     GroupMembers(&'a str),
     /// The directory Groups the platform was told of.
     DirectoryGroups,
+    /// The installation's limits.
+    Limits,
+    /// One limit, by name, set or put back.
+    Limit(&'a str),
 }
 
 impl ApiPath<'_> {
@@ -153,6 +159,8 @@ impl ApiPath<'_> {
             Self::Group(_) => ApiPattern::Group,
             Self::GroupMembers(_) => ApiPattern::GroupMembers,
             Self::DirectoryGroups => ApiPattern::DirectoryGroups,
+            Self::Limits => ApiPattern::Limits,
+            Self::Limit(_) => ApiPattern::Limit,
         }
     }
 
@@ -220,7 +228,8 @@ impl fmt::Display for ApiPath<'_> {
             | Self::Location(a)
             | Self::OutboundHost(a)
             | Self::Group(a)
-            | Self::GroupMembers(a) => (Some(a), None),
+            | Self::GroupMembers(a)
+            | Self::Limit(a) => (Some(a), None),
             Self::Version(a, n) => {
                 number = n.to_string();
                 (Some(a), Some(number.as_str()))
@@ -241,7 +250,8 @@ impl fmt::Display for ApiPath<'_> {
             | Self::OutboundHosts
             | Self::Administrators
             | Self::Groups
-            | Self::DirectoryGroups => (None, None),
+            | Self::DirectoryGroups
+            | Self::Limits => (None, None),
         };
         let mut parts = [first, second].into_iter().flatten();
         let mut rest = self.pattern().word();
@@ -387,6 +397,8 @@ mod tests {
             ApiPath::Group(name),
             ApiPath::GroupMembers(name),
             ApiPath::DirectoryGroups,
+            ApiPath::Limits,
+            ApiPath::Limit(name),
         ]
     }
 
@@ -503,7 +515,8 @@ mod tests {
                     | ApiPath::OutboundHosts
                     | ApiPath::Administrators
                     | ApiPath::Groups
-                    | ApiPath::DirectoryGroups => String::new(),
+                    | ApiPath::DirectoryGroups
+                    | ApiPath::Limits => String::new(),
                     _ => format!("name={}", encoded(name)),
                 };
                 assert_eq!(captures, expected, "{sent}");

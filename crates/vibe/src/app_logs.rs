@@ -102,6 +102,58 @@ pub const PRINTED_BYTES: usize = 64 * 1024;
 /// The uncaught errors one request keeps.
 pub const UNCAUGHT_RECORDS: usize = 10;
 
+/// The records of the limits a request reached that its entry keeps
+/// (blackbox/CONTRACT.md, "Limits per request: What the logs say"); what
+/// comes after is not kept and the entry's `truncated` is true.
+pub const LIMIT_RECORDS: usize = 32;
+
+words! {
+    /// A limit a request reached, as an entry's `limits` names it: the word
+    /// of a call's answer `{ error: { kind: "limit", limit } }`, or of the
+    /// request's own end (`x-vm-limit`).
+    Reached {
+        Time => "time",
+        Rows => "rows",
+        Bytes => "bytes",
+        Transactions => "transactions",
+        Redirects => "redirects",
+        Headers => "headers",
+        Arguments => "arguments",
+        Calls => "calls",
+        Operations => "operations",
+        Cpu => "cpu",
+        Memory => "memory",
+        ResponseSize => "response-size",
+        ResponseHeaders => "response-headers",
+    }
+}
+
+impl From<crate::boundary::EndLimit> for Reached {
+    /// The request's own end, as `x-vm-limit` names it.
+    fn from(limit: crate::boundary::EndLimit) -> Self {
+        use crate::boundary::EndLimit;
+        match limit {
+            EndLimit::Cpu => Self::Cpu,
+            EndLimit::Time => Self::Time,
+            EndLimit::Memory => Self::Memory,
+            EndLimit::ResponseSize => Self::ResponseSize,
+            EndLimit::ResponseHeaders => Self::ResponseHeaders,
+        }
+    }
+}
+
+/// One record of an entry's `limits`: a limit, the operation that reached it
+/// (`None` for the request's own end and for a bound of the request's
+/// calls), and how many times. The one shape: written to the table, answered
+/// by the API, read by the tool and printed by the local run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitRecord {
+    pub limit: Reached,
+    pub operation: Option<crate::oplog::Operation>,
+    pub times: u64,
+}
+
 /// The most entries one read answers.
 pub const MAX_READ: u16 = 1000;
 
@@ -165,6 +217,9 @@ impl Kept {
 struct Kept {
     printed: Vec<Printed>,
     uncaught: Vec<String>,
+    /// The limits reached, in the order each was first reached: at most
+    /// [`LIMIT_RECORDS`].
+    limits: Vec<LimitRecord>,
     /// The bytes of the messages kept.
     bytes: usize,
     fill: Fill,
@@ -225,6 +280,35 @@ impl Collected {
         kept.uncaught.push(error);
     }
 
+    /// A limit the request reached: one more time of the record of `limit`
+    /// and `operation`, or a new record after the others; past
+    /// [`LIMIT_RECORDS`] records a new one is not kept and the entry is
+    /// truncated. After the entry was made it is dropped (a limit reached by
+    /// what the request left behind is in no entry).
+    pub fn limit(&self, limit: Reached, operation: Option<crate::oplog::Operation>) {
+        let mut kept = self.lock();
+        if kept.taken {
+            return;
+        }
+        if let Some(record) = kept
+            .limits
+            .iter_mut()
+            .find(|record| record.limit == limit && record.operation == operation)
+        {
+            record.times = record.times.saturating_add(1);
+            return;
+        }
+        if kept.limits.len() >= LIMIT_RECORDS {
+            kept.cut();
+            return;
+        }
+        kept.limits.push(LimitRecord {
+            limit,
+            operation,
+            times: 1,
+        });
+    }
+
     /// The lines printed, in their order, kept within the bounds of an
     /// entry (for a load's refusal, "A Version is made only of a bundle
     /// that loads"); from now on nothing more is collected.
@@ -272,6 +356,7 @@ pub struct Entry {
     status: u16,
     printed: Vec<Printed>,
     uncaught: Vec<String>,
+    limits: Vec<LimitRecord>,
     truncated: bool,
     dropped_before: u64,
 }
@@ -416,6 +501,7 @@ impl Logs {
             truncated: kept.truncated(),
             printed: kept.printed,
             uncaught: kept.uncaught,
+            limits: kept.limits,
             dropped_before: 0,
         });
     }
@@ -479,7 +565,7 @@ pub async fn read(
                     client
                         .query(
                             "SELECT e.id, e.made_at, e.request, e.version, e.user_id, e.method, e.path,
-                                       e.status, e.printed, e.uncaught, e.truncated,
+                                       e.status, e.printed, e.uncaught, e.limits, e.truncated,
                                        e.dropped_before
                                      FROM log_entries e
                                      JOIN applications a ON a.id = e.application_id
@@ -494,7 +580,7 @@ pub async fn read(
                     client
                         .query(
                             "SELECT * FROM (SELECT e.id, e.made_at, e.request, e.version, e.user_id, e.method, e.path,
-                                       e.status, e.printed, e.uncaught, e.truncated,
+                                       e.status, e.printed, e.uncaught, e.limits, e.truncated,
                                        e.dropped_before
                                      FROM log_entries e
                                      JOIN applications a ON a.id = e.application_id
@@ -587,6 +673,7 @@ pub struct EntryView {
     status: u64,
     printed: Open,
     uncaught: Open,
+    limits: Vec<LimitRecord>,
     truncated: bool,
     dropped_before: u64,
 }
@@ -606,6 +693,10 @@ impl FromRow for EntryView {
             status: number(column::<i32>(row, "status")?)?,
             printed: column::<Json<Open>>(row, "printed")?.0,
             uncaught: column::<Json<Open>>(row, "uncaught")?.0,
+            limits: column::<Json<Open>>(row, "limits")?
+                .0
+                .to::<Vec<LimitRecord>>()
+                .map_err(|_| DbError::unexpected("a log entry's limits of another shape"))?,
             truncated: column(row, "truncated")?,
             dropped_before: number(column::<i64>(row, "dropped_before")?)?,
         })
@@ -630,6 +721,7 @@ struct Row<'a> {
     status: u16,
     printed: Vec<RowPrinted<'a>>,
     uncaught: Vec<Cow<'a, str>>,
+    limits: &'a [LimitRecord],
     truncated: bool,
     dropped_before: u64,
 }
@@ -672,6 +764,7 @@ impl<'a> Row<'a> {
                 })
                 .collect(),
             uncaught: entry.uncaught.iter().map(|u| storable(u)).collect(),
+            limits: &entry.limits,
             truncated: entry.truncated,
             dropped_before: entry.dropped_before,
         }
@@ -761,19 +854,19 @@ async fn write(database: &PlatformDatabase, batch: &[Entry], due: &[&str]) -> Re
                 .execute(
                     "INSERT INTO log_entries (application_id, version, made_at, request, user_id,
                                               method, path, status, printed, uncaught,
-                                              truncated, dropped_before)
+                                              limits, truncated, dropped_before)
                      SELECT a.id, r.version,
                             r.made_at,
                             r.request, r.user_id, r.method, r.path, r.status, r.printed,
-                            r.uncaught, r.truncated, r.dropped_before
+                            r.uncaught, r.limits, r.truncated, r.dropped_before
                      FROM ROWS FROM (jsonb_to_recordset($1::jsonb) AS (
                               application text, version integer, made_at timestamptz,
                               request text, user_id text, method text, path text,
-                              status integer, printed jsonb, uncaught jsonb,
+                              status integer, printed jsonb, uncaught jsonb, limits jsonb,
                               truncated boolean, dropped_before bigint))
                           WITH ORDINALITY AS r(application, version, made_at, request,
-                              user_id, method, path, status, printed, uncaught, truncated,
-                              dropped_before, ord)
+                              user_id, method, path, status, printed, uncaught, limits,
+                              truncated, dropped_before, ord)
                      JOIN applications a ON a.name = r.application
                      ORDER BY r.ord",
                     &[&Json(&rows)],
@@ -811,4 +904,66 @@ async fn write(database: &PlatformDatabase, batch: &[Entry], due: &[&str]) -> Re
 log::record_type! {
     /// A batch of Logs entries could not be written.
     LogEntriesUnwritten<'a> = "log-entries-unwritten", Error { entries: usize, error: &'a str }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oplog::Operation;
+
+    /// The bound of 32 records (blackbox/CONTRACT.md, "Limits per request:
+    /// What the logs say"), below the seam: through what the platform serves
+    /// today a request reaches fewer pairs than that.
+    #[test]
+    fn limits_keeps_32_records_in_their_first_order_then_truncates() {
+        let collected = Collected::default();
+        let operations = [
+            None,
+            Some(Operation::Query),
+            Some(Operation::Execute),
+            Some(Operation::Begin),
+            Some(Operation::Fetch),
+        ];
+        let mut pairs = Vec::new();
+        for limit in Reached::ALL {
+            for operation in operations {
+                pairs.push((*limit, operation));
+            }
+        }
+        assert!(pairs.len() > LIMIT_RECORDS + 1, "the test's own check");
+        for (limit, operation) in &pairs {
+            collected.limit(*limit, *operation);
+        }
+        // A pair kept, reached again: counted, not a new record.
+        collected.limit(Reached::Time, None);
+        let kept = collected.take();
+        assert_eq!(kept.limits.len(), LIMIT_RECORDS);
+        assert!(kept.truncated());
+        let first: Vec<(Reached, Option<Operation>)> = kept
+            .limits
+            .iter()
+            .map(|record| (record.limit, record.operation))
+            .collect();
+        assert_eq!(first, pairs.get(..LIMIT_RECORDS).unwrap_or_default());
+        assert_eq!(kept.limits.first().map(|r| r.times), Some(2));
+    }
+
+    #[test]
+    fn records_of_one_pair_are_one_with_their_times_and_nothing_after_the_entry() {
+        let collected = Collected::default();
+        collected.limit(Reached::Rows, Some(Operation::Query));
+        collected.limit(Reached::Operations, None);
+        collected.limit(Reached::Rows, Some(Operation::Query));
+        collected.limit(Reached::Cpu, None);
+        let kept = collected.take();
+        assert!(!kept.truncated());
+        assert_eq!(
+            serde_json::to_string(&kept.limits).ok().as_deref(),
+            Some(
+                r#"[{"limit":"rows","operation":"query","times":2},{"limit":"operations","operation":null,"times":1},{"limit":"cpu","operation":null,"times":1}]"#
+            )
+        );
+        collected.limit(Reached::Rows, None);
+        assert!(collected.take().limits.is_empty());
+    }
 }

@@ -673,6 +673,28 @@ words! {
 sql_words!(Operation, "an operation the Operation log does not know");
 
 impl Operation {
+    /// The operation a host call names, as its entry names it; `None` for a
+    /// call whose statement says it (`sql`: a `query` or an `execute`) and
+    /// for one that has no entry (`whoami`).
+    #[must_use]
+    pub fn of_call(call: crate::boundary::HostCall) -> Option<Self> {
+        use crate::boundary::HostCall;
+        match call {
+            HostCall::Query => Some(Self::Query),
+            HostCall::Execute => Some(Self::Execute),
+            HostCall::Sql | HostCall::Whoami => None,
+            HostCall::History => Some(Self::History),
+            HostCall::TxBegin => Some(Self::Begin),
+            HostCall::TxCommit => Some(Self::Commit),
+            HostCall::TxRollback => Some(Self::Rollback),
+            HostCall::StorageHead => Some(Self::StorageHead),
+            HostCall::StorageGet => Some(Self::StorageGet),
+            HostCall::StoragePut => Some(Self::StoragePut),
+            HostCall::StorageDelete => Some(Self::StorageDelete),
+            HostCall::StorageList => Some(Self::StorageList),
+        }
+    }
+
     /// Whether it is an operation on a Storage Resource (`storage.*`).
     #[must_use]
     pub fn is_storage(self) -> bool {

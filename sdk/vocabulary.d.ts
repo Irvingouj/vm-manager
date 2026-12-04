@@ -45,7 +45,7 @@ export declare const FailureKindWords: {
 /** The member of `FAILURE_KINDS` that `word` is, or undefined. */
 export declare function failureKindOf(word: unknown): FailureKind | undefined;
 /** The bound a `limit` failure names. */
-export declare const LIMIT_WORDS: readonly ["arguments", "bytes", "calls", "headers", "redirects", "rows", "time", "transactions"];
+export declare const LIMIT_WORDS: readonly ["arguments", "bytes", "calls", "headers", "operations", "redirects", "rows", "time", "transactions"];
 export type LimitWord = (typeof LIMIT_WORDS)[number];
 /** Each member of `LIMIT_WORDS` by name. */
 export declare const LimitWordWords: {
@@ -53,6 +53,7 @@ export declare const LimitWordWords: {
     readonly bytes: "bytes";
     readonly calls: "calls";
     readonly headers: "headers";
+    readonly operations: "operations";
     readonly redirects: "redirects";
     readonly rows: "rows";
     readonly time: "time";

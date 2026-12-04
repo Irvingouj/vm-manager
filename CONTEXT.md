@@ -46,6 +46,10 @@ _Avoid_: Data owner, steward, admin
 The one party allowed to change a database's structure: the Application itself for its own database, and someone outside the Application for a shared one.
 _Avoid_: DBA, admin, maintainer
 
+**Limit**:
+A number that bounds what one request may use (its time, its CPU, its memory, its calls to the host, its response's size, and each statement's time, rows and size), with a unit, a default, and a least and a most. One set for the installation, changed by a Platform administrator while it runs; a request that passes one is ended, or the call that passed it is answered `limit`.
+_Avoid_: Quota (a total over time), budget, cap, threshold
+
 **Trusted context**:
 The platform-created value that says which User, Application and request an operation belongs to. Application code receives it and cannot construct one.
 _Avoid_: Session, token, credentials

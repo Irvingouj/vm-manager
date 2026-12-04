@@ -18,12 +18,14 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use crate::app_logs::{Collected, Phase};
 use crate::body_streams::BodyStreams;
 use crate::boundary::{
-    self, AskedSignal, Code, ConsoleLevel, EngineAnswerBody, EngineEnd, EngineLimits,
+    self, AskedSignal, Code, ConsoleLevel, EndLimit, EngineAnswerBody, EngineEnd, EngineLimits,
     EngineMessage, EngineRequest, HeaderText, LoadError, LoadWord, PoolLimits, PrintPhase,
-    RequestBody as BoundaryBody, RequestHead, RequestMethod, SubmitError, VersionCode, VersionKey,
+    ProcessEnd, RequestBody as BoundaryBody, RequestHead, RequestMethod, SubmitError, VersionCode,
+    VersionKey,
 };
 use crate::engine_processes::ProcessEngine;
 use crate::gateway::{Gateway, Transactions};
+use crate::limits::{Current, LimitSet};
 use crate::log;
 use crate::registry::{ApplicationName, Declared, Serving, Stop};
 use crate::storage::bodies::{Bodies, Held};
@@ -94,7 +96,7 @@ pub struct Answer {
 /// The answer's body.
 #[derive(Debug)]
 pub enum AnswerBody {
-    /// The whole body, at most `Limits::max_body_bytes`.
+    /// The whole body, at most `response-size` (crate::limits).
     Whole(Bytes),
     /// A body the host itself feeds, given back unread.
     Streamed {
@@ -114,15 +116,22 @@ pub enum AnswerBody {
 pub enum Outcome {
     Answered(Answer),
     Failed,
+    /// The platform ended the request at a limit (blackbox/CONTRACT.md, "A
+    /// request ended at a limit: what the User is answered").
+    Limit(EndLimit),
     Busy,
     RetryAfter(u64),
-    Stopped { given: bool },
+    Stopped {
+        given: bool,
+    },
 }
 
 /// How long a stopped request waits for the engine to report that it stopped.
 const STOPPED_WAIT: Duration = Duration::from_millis(500);
 
-/// The limits of the runner. Each is a bound on memory or time.
+/// The sizes of the runner. What one request may use is not here: it is the
+/// installation's limits (crate::limits), which the runner takes for each
+/// request from [`crate::limits::Current`] when its code is given it.
 #[derive(Clone, Debug)]
 pub struct Limits {
     /// Engine threads.
@@ -131,14 +140,6 @@ pub struct Limits {
     pub requests_per_thread: usize,
     /// Requests waiting for an engine thread, per thread.
     pub queue_per_thread: usize,
-    /// The longest a request may take, waitUntil work included.
-    pub deadline: Duration,
-    /// CPU time a request may use.
-    pub cpu: Duration,
-    /// The largest heap of one context.
-    pub heap_max_mb: usize,
-    /// The largest response body; past it the request fails.
-    pub max_body_bytes: usize,
 }
 
 impl Default for Limits {
@@ -150,31 +151,39 @@ impl Default for Limits {
             threads: NonZeroUsize::new(threads).unwrap_or(NonZeroUsize::MIN),
             requests_per_thread: 32,
             queue_per_thread: 64,
-            deadline: Duration::from_secs(30),
-            cpu: Duration::from_millis(2_000),
-            heap_max_mb: 64,
-            max_body_bytes: 8 * 1024 * 1024,
         }
     }
 }
 
 impl Limits {
-    /// The limits of a request for a runner that makes one load and nothing
-    /// else (`vibe check`'s `load`): one engine thread, which runs the one
-    /// load, in the one engine process of the one Application.
+    /// The sizes of a runner that makes one load and nothing else (`vibe
+    /// check`'s `load`, under the default limits): one engine thread, which
+    /// runs the one load, in the one engine process of the one Application.
     pub fn for_one_load() -> Self {
         Self {
             threads: NonZeroUsize::MIN,
             requests_per_thread: 1,
             queue_per_thread: 1,
-            ..Self::default()
         }
+    }
+}
+
+/// What the engine is told a request (or a load) may use: the set taken
+/// once, when its code is given it.
+pub(crate) fn engine_limits(set: LimitSet) -> EngineLimits {
+    EngineLimits {
+        deadline: set.request_time(),
+        cpu: set.request_cpu(),
+        memory_mib: set.request_memory_mib(),
+        max_body_bytes: set.response_size_bytes(),
+        operations: set.request_operations(),
     }
 }
 
 pub struct RequestRunner {
     engine: Arc<dyn boundary::Engine>,
-    limits: Limits,
+    /// The installation's limits, read once for each request.
+    current: Arc<Current>,
     gateway: Arc<dyn Gateway>,
     program_slots: Arc<Semaphore>,
     /// The task of each request under way (bounded by `program_slots`): the
@@ -187,7 +196,11 @@ pub struct RequestRunner {
 impl RequestRunner {
     /// Starts the engine processes' manager: the processes themselves are
     /// started for each Application when it has a request.
-    pub fn start(limits: &Limits, gateway: &Arc<dyn Gateway>) -> std::io::Result<Self> {
+    pub fn start(
+        limits: &Limits,
+        current: Arc<Current>,
+        gateway: &Arc<dyn Gateway>,
+    ) -> std::io::Result<Self> {
         let executable = std::env::current_exe()?;
         let engine = ProcessEngine::start(
             &PoolLimits {
@@ -207,7 +220,7 @@ impl RequestRunner {
             .clamp(1, Semaphore::MAX_PERMITS);
         Ok(Self {
             engine: Arc::new(engine),
-            limits: limits.clone(),
+            current,
             gateway: Arc::clone(gateway),
             program_slots: Arc::new(Semaphore::new(program_capacity)),
             program_tasks: Mutex::new(Vec::new()),
@@ -268,6 +281,9 @@ impl RequestRunner {
             return Outcome::Failed;
         };
         drop(in_flight.streams.set(Arc::clone(&streams)));
+        // The request's limits, once: as they are now, for the whole request
+        // (a change made while it runs does not reach it).
+        let set = self.current.now();
         // These copies are the owned fields the engine receives; the program
         // keeps the original request identity and the rest of InFlight.
         // A process transport needs these independent, serializable values.
@@ -282,12 +298,7 @@ impl RequestRunner {
             headers: request.headers,
             has_body: !matches!(&request_body, BoundaryBody::None),
             content_length: in_flight.content_length,
-            limits: EngineLimits {
-                deadline: self.limits.deadline,
-                cpu: self.limits.cpu,
-                heap_max_mb: self.limits.heap_max_mb,
-                max_body_bytes: self.limits.max_body_bytes,
-            },
+            limits: engine_limits(set),
         };
         let engine_request = EngineRequest {
             head,
@@ -299,7 +310,7 @@ impl RequestRunner {
         ));
         let (answer, reply) = oneshot::channel();
         let engine = Arc::clone(&self.engine);
-        let limits = self.limits.clone();
+        let deadline = set.request_time();
         let in_flight_task = Arc::clone(&in_flight);
         let serving_task = Arc::clone(&serving);
         let program_task = Arc::clone(&program);
@@ -307,7 +318,7 @@ impl RequestRunner {
         let task = OwnedTask::spawn(async move {
             let result = RequestTask {
                 engine,
-                limits,
+                deadline,
                 in_flight: in_flight_task,
                 serving: serving_task,
                 version,
@@ -333,7 +344,8 @@ impl RequestRunner {
 
 struct RequestTask {
     engine: Arc<dyn boundary::Engine>,
-    limits: Limits,
+    /// `request-time` as it was when the request was taken.
+    deadline: Duration,
     in_flight: Arc<InFlight>,
     serving: Arc<Serving>,
     version: VersionKey,
@@ -415,7 +427,7 @@ impl RequestTask {
         let taken = tokio::time::Instant::now();
         let Self {
             engine,
-            limits,
+            deadline,
             in_flight,
             serving,
             version,
@@ -432,7 +444,7 @@ impl RequestTask {
         // The request's time limit counts from when the runner took it: a wait
         // for a process to start, or for a Version's code, is inside it.
         let limit = taken
-            .checked_add(limits.deadline)
+            .checked_add(deadline)
             .unwrap_or_else(tokio::time::Instant::now);
         let program_for_engine = Arc::clone(&program);
         let engine_program: Arc<dyn boundary::Program> = program_for_engine;
@@ -510,7 +522,7 @@ impl RequestTask {
         };
 
         let backstop = tokio::time::Instant::now()
-            .checked_add(limits.deadline)
+            .checked_add(deadline)
             .and_then(|deadline| deadline.checked_add(Duration::from_secs(1)))
             .unwrap_or_else(tokio::time::Instant::now);
         let mut stop_deadline = None;
@@ -531,10 +543,12 @@ impl RequestTask {
                     None
                 }
                 () = tokio::time::sleep_until(backstop), if stop_deadline.is_none() => {
+                    // The engine did not say the request's end a second past
+                    // its time: it is ended at its time.
                     engine.end(request_id.clone());
                     drop(permit);
                     end_guard.finish(None);
-                    return Outcome::Failed;
+                    return ended_at(&in_flight, EndLimit::Time);
                 }
                 () = async {
                     if let Some(deadline) = stop_deadline {
@@ -577,6 +591,7 @@ impl RequestTask {
                             EngineEnd::Stopped { given } => given,
                             EngineEnd::Answered(_)
                             | EngineEnd::Failed
+                            | EngineEnd::Limit(_)
                             | EngineEnd::Loaded(_)
                             | EngineEnd::ProcessEnded(_) => true,
                         };
@@ -799,14 +814,33 @@ fn outcome(ended: EngineEnd, in_flight: &InFlight, program: &RequestProgram) -> 
                 response_stream,
             }
         }
-        // A load's end never answers a request.
-        EngineEnd::Failed | EngineEnd::Loaded(_) | EngineEnd::ProcessEnded(_) => Concluded {
-            outcome: Outcome::Failed,
+        EngineEnd::Limit(limit) => Concluded {
+            outcome: ended_at(in_flight, limit),
             response_stream: None,
         },
+        // Every request under way in an engine process that ended for its
+        // memory is ended at `memory`.
+        EngineEnd::ProcessEnded(ProcessEnd::Memory) => Concluded {
+            outcome: ended_at(in_flight, EndLimit::Memory),
+            response_stream: None,
+        },
+        // A load's end never answers a request.
+        EngineEnd::Failed | EngineEnd::Loaded(_) | EngineEnd::ProcessEnded(ProcessEnd::Fault) => {
+            Concluded {
+                outcome: Outcome::Failed,
+                response_stream: None,
+            }
+        }
         EngineEnd::Stopped { given } => Concluded {
             outcome: Outcome::Stopped { given },
             response_stream: None,
         },
     }
+}
+
+/// A request ended at `limit`: the request's own record in its Logs entry,
+/// and the outcome Ingress answers with `x-vm-limit`.
+fn ended_at(in_flight: &InFlight, limit: EndLimit) -> Outcome {
+    in_flight.collected.limit(limit.into(), None);
+    Outcome::Limit(limit)
 }

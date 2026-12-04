@@ -925,6 +925,7 @@ impl Ingress {
         } else {
             Records::NotKept
         };
+        let limits = self.api.limits_shown();
         admin_pages::installation(
             viewer,
             status,
@@ -937,6 +938,7 @@ impl Ingress {
                 records,
                 notice,
                 form,
+                limits: &limits,
             },
         )
     }

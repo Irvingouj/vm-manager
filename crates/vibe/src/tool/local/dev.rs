@@ -223,7 +223,6 @@ fn dev_size() -> Size {
             threads: std::num::NonZeroUsize::new(2).unwrap_or(std::num::NonZeroUsize::MIN),
             requests_per_thread: 8,
             queue_per_thread: 16,
-            ..runner::Limits::default()
         },
     }
 }

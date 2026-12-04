@@ -47,6 +47,8 @@ pub struct Platform {
     pub resources: Arc<Resources>,
     /// The one list of hosts Applications may call, in memory.
     pub outbound: Arc<Outbound>,
+    /// The installation's limits, in memory (crate::limits).
+    pub limits: Arc<crate::limits::Installation>,
     pub logs: Arc<Logs>,
     /// The writer of Logs: owned here; dropping it ends its task, and
     /// [`Writer::finish`] waits for what is queued.
@@ -161,11 +163,19 @@ impl Platform {
             }
         };
         let started = tokio::time::timeout(start, async {
+            // The limits first: the pools of the own databases and of the
+            // Resources take their statements' limits from them. A table that
+            // cannot be read fails the start, as the outbound list's does.
+            let limits = crate::limits::Installation::load(Arc::clone(&database))
+                .await
+                .map_err(unreadable("the limits"))?;
+            let current = Arc::clone(limits.current());
             let own = Arc::new(
                 OwnDatabases::load(
                     Arc::clone(&database),
                     address,
                     vault.as_ref().map(Arc::clone),
+                    Arc::clone(&current),
                 )
                 .await
                 .map_err(unreadable("the Applications' own databases"))?,
@@ -192,6 +202,7 @@ impl Platform {
                 Arc::clone(&database),
                 vault.as_ref().map(Arc::clone),
                 executor,
+                current,
                 read_backs,
                 Arc::clone(&files),
                 root.as_ref().map(Arc::clone),
@@ -205,7 +216,15 @@ impl Platform {
             let cursors = storage::cursor::Sealer::from_database(&database)
                 .await
                 .map_err(unreadable("the key of the listing cursors"))?;
-            Ok::<_, OpenError>((own, registry, resources, outbound, cursors, administrators))
+            Ok::<_, OpenError>((
+                own,
+                registry,
+                resources,
+                outbound,
+                cursors,
+                administrators,
+                limits,
+            ))
         })
         .await;
         let (
@@ -218,6 +237,7 @@ impl Platform {
                 administrators,
                 follower: administrators_follower,
             },
+            limits,
         ) = match started {
             Ok(started) => started?,
             Err(_) => return Err(not_ready()),
@@ -231,6 +251,7 @@ impl Platform {
         let registry = Arc::new(registry);
         let resources = Arc::new(resources);
         let outbound = Arc::new(outbound);
+        let limits = Arc::new(limits);
         let app_logs::Started { logs, writer } = app_logs::start(Arc::clone(&database));
         let logs = Arc::new(logs);
         let usage::Started {
@@ -256,10 +277,11 @@ impl Platform {
             tokio::runtime::Handle::current(),
         ));
         let as_gateway: Arc<dyn Gateway> = Arc::clone(&gateway) as Arc<dyn Gateway>;
-        let runner =
-            Arc::new(RequestRunner::start(&runner, &as_gateway).map_err(|e| {
-                OpenError::new(None, format!("cannot start the engine threads: {e}"))
-            })?);
+        let runner = Arc::new(
+            RequestRunner::start(&runner, Arc::clone(limits.current()), &as_gateway).map_err(
+                |e| OpenError::new(None, format!("cannot start the engine threads: {e}")),
+            )?,
+        );
         // A Version is made only of a bundle that loads, loaded by the runner.
         registry.use_loader(Arc::clone(&runner) as Arc<dyn crate::load::Loader>);
         Ok(Self {
@@ -268,6 +290,7 @@ impl Platform {
             registry,
             resources,
             outbound,
+            limits,
             logs,
             writer,
             log,

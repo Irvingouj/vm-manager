@@ -26,10 +26,10 @@ use tokio::task::JoinSet;
 use crate::host::{EngineHostOps, event_deadline};
 use vibe_protocol::boundary::send_engine_event;
 use vibe_protocol::boundary::{
-    self, BodyMessage, Code, Engine as EngineInterface, EngineAnswer, EngineAnswerBody, EngineEnd,
-    EngineEventReceiver, EngineEventSender, EngineFuture, EngineMessage, EngineRequest, HeaderText,
-    LoadEnd, LoadError, PoolLimits, RequestBody, SubmitError, SubmitFailure, VERSION_LOAD_WAIT,
-    VendorChunk, VersionCode, VersionKey,
+    self, BodyMessage, Code, EndLimit, Engine as EngineInterface, EngineAnswer, EngineAnswerBody,
+    EngineEnd, EngineEventReceiver, EngineEventSender, EngineFuture, EngineMessage, EngineRequest,
+    HeaderText, LoadEnd, LoadError, PoolLimits, RequestBody, SubmitError, SubmitFailure,
+    VERSION_LOAD_WAIT, VendorChunk, VersionCode, VersionKey,
 };
 
 /// Whether a request was told to stop: what its serving task watches.
@@ -53,9 +53,12 @@ struct Job {
 const REQUEST_CALLS: u64 = boundary::REQUEST_CALLS;
 const REQUEST_BYTES: u64 = boundary::REQUEST_BYTES;
 
-/// Counts the calls one request has not yet had answered by the program.
+/// Counts the calls one request has not yet had answered by the program,
+/// and the calls it made in all (`request-operations`).
 pub(crate) struct RequestCallBounds {
     held: Mutex<HeldCalls>,
+    /// The most calls the request may make in all.
+    operations: u64,
 }
 
 #[derive(Default)]
@@ -64,13 +67,26 @@ struct HeldCalls {
     calls: u64,
     next_reservation: u64,
     reservations: HashMap<u64, u64>,
+    /// The calls of the code's own made in the request, answered or not,
+    /// whatever they were answered.
+    made: u64,
 }
 
 impl RequestCallBounds {
-    fn new() -> Self {
+    fn new(operations: u64) -> Self {
         Self {
             held: Mutex::new(HeldCalls::default()),
+            operations,
         }
+    }
+
+    /// Counts one call the request's code made (blackbox/CONTRACT.md, "One
+    /// request's calls, in all"): the word `operations` when it is past the
+    /// request's count, as it is for every later call.
+    pub(crate) fn count_made(&self) -> Option<&'static str> {
+        let mut held = self.held.lock();
+        held.made = held.made.saturating_add(1);
+        (held.made > self.operations).then_some(boundary::WORD_OPERATIONS)
     }
 
     /// Checks whether a size would fit without reserving it. The native asks
@@ -561,6 +577,7 @@ impl EngineInterface for LocalEngine {
             let (stopped, stopped_rx) = watch::channel(Run::Going);
             let control = Arc::new(RequestControl::new(stopped, ended));
             let request_id = request.head.request.clone();
+            let operations = request.head.limits.operations;
             self.requests
                 .lock()
                 .insert(request_id.clone(), Arc::clone(&control));
@@ -574,7 +591,7 @@ impl EngineInterface for LocalEngine {
                     Arc::clone(&control),
                 )),
                 control,
-                call_bounds: Arc::new(RequestCallBounds::new()),
+                call_bounds: Arc::new(RequestCallBounds::new(operations)),
                 stopped: stopped_rx,
                 version,
             };
@@ -741,7 +758,7 @@ impl ThreadEngine {
                 .of_bundle(bundle),
             );
             let limits = RuntimeLimits {
-                heap_max_mb: head.limits.heap_max_mb,
+                heap_max_mb: head.limits.memory_mib,
                 max_cpu_time_ms: whole_millis(head.limits.cpu),
                 max_wall_clock_time_ms: whole_millis(head.limits.deadline),
                 ..RuntimeLimits::default()
@@ -783,7 +800,7 @@ impl ThreadEngine {
                 }
                 Err(reason) => {
                     host.uncaught(&describe(&reason, bundle)).await;
-                    return EngineEnd::Failed;
+                    return ended_at(&reason).map_or(EngineEnd::Failed, EngineEnd::Limit);
                 }
             };
             if load {
@@ -856,15 +873,29 @@ impl ThreadEngine {
             let (Some(ran), Some(answer)) = (ran, answer) else {
                 return EngineEnd::Failed;
             };
+            // The runtime refused the answer's headers past their bound: a
+            // limit, said by the runtime's own mark (vendor/VENDORED.md,
+            // patch 56), never read out of the error's text.
+            let headers_past = stream_manager.answer_headers_past();
             match (ran, answer) {
                 (_, Ok(answer)) => EngineEnd::Answered(answer),
                 (Err(reason), Err(_)) => {
                     host.uncaught(&describe(&reason, bundle)).await;
-                    EngineEnd::Failed
+                    match ended_at(&reason) {
+                        Some(limit) => EngineEnd::Limit(limit),
+                        None if headers_past => EngineEnd::Limit(EndLimit::ResponseHeaders),
+                        None => EngineEnd::Failed,
+                    }
                 }
                 (Ok(()), Err(error)) => {
                     host.uncaught(&error.to_string()).await;
-                    EngineEnd::Failed
+                    match error {
+                        AnswerFailed::TooLarge(_) => EngineEnd::Limit(EndLimit::ResponseSize),
+                        _ if headers_past => EngineEnd::Limit(EndLimit::ResponseHeaders),
+                        AnswerFailed::NoResponse
+                        | AnswerFailed::NoProgramStream
+                        | AnswerFailed::BodyFailed(_) => EngineEnd::Failed,
+                    }
                 }
             }
         };
@@ -889,7 +920,7 @@ impl ThreadEngine {
                         ),
                     )
                     .await;
-                    EngineEnd::Failed
+                    EngineEnd::Limit(EndLimit::Time)
                 }
             }
         };
@@ -1001,6 +1032,16 @@ async fn uncaught(events: &EngineEventSender, reason: &str) {
         event_deadline(),
     )
     .await;
+}
+
+/// The limit the runtime ended a request at, when it ended it at one.
+fn ended_at(reason: &TerminationReason) -> Option<EndLimit> {
+    match reason {
+        TerminationReason::CpuTimeLimit => Some(EndLimit::Cpu),
+        TerminationReason::WallClockTimeout => Some(EndLimit::Time),
+        TerminationReason::MemoryLimit => Some(EndLimit::Memory),
+        _ => None,
+    }
 }
 
 /// What a request's `uncaught` says of how the runtime ended it: a thrown

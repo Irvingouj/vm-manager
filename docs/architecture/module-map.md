@@ -54,6 +54,7 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `clock`: the one reader of the system clock, microseconds and milliseconds since 1970, an error when it cannot be read.
 - `throttle`: "at most once in this time": when something was last done.
 - `wait`: waiting for something outside the program (a process, a server, a lock, a file): `until(deadline, pause, probe)`, the one polling loop; what happens inside the program wakes its waiter instead.
+- `read_back`: reading a table back into memory after a write whose answer was lost: one owned task a table, asked again and again until it has an answer (`ReadBack`, `ReadsBack`); the outbound list and the limits hold their tables this way.
 - `words`: a closed set of words as a column stores it: `sql_words!`, `listed!`, and `Stored` and `UnknownWord`, which read a set that lives in another crate; `words!` and `sql_name!` are `vibe-protocol`'s, taken by `#[macro_use] extern crate vibe_protocol` (ADR 0036). The names with rules have one home each: `application_name::ApplicationName` (re-exported by `registry`), `resource_name::ResourceName` and `resource_name::Group` (re-exported by `resources`).
 - `scheme`: the URL schemes the program speaks (`Scheme`: `https`, `http`), one set, which `origin` re-exports and `config` reads a scheme by.
 - `hidden`: a value never shown: the one secret type, overwritten when dropped, and the one comparison of secrets.
@@ -91,6 +92,7 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `own_tls`: the program serving HTTPS itself.
 - `engine_processes`: the program's side of the engine processes: starts and ends each Application's engine process (through the `Spawner`/`Child` seam, `spawn.rs`: the pairs of sockets, the pids, the signals and the exit codes are there), reads its memory (`memory.rs`, `/proc`), and speaks the program's side of the protocol; `ENGINE_FLAG` and `ENGINE_ARGUMENT`, the flag the executable is started with as an engine process.
 - `platform_db`: the platform database: connecting, its structure in numbered steps, a bounded pool.
+- `limits`: the limits of a request, one table of names, units, defaults, least and most (`LimitName`, `LimitValue`), the installation's set in the platform database and held in memory (`Installation`, `Current`), read once by a request and by a statement as one `LimitSet`.
 - `resource_name`: a Resource's name and a Group's name, each with its one rule (`ResourceName`, `Group`); `resources` re-exports them (ADR 0036).
 - `platform_groups`: who is in each Group of the platform, as memory holds it (`Members`, a `Membership` taken at each decision, `GroupsMemory`), the description's rule, the bounds, and `Held`, what memory holds of what is followed by a generation (the administrators' list and the Groups of the platform, followed by crate::administrators).
 - `who`: who a list names, the one entry of every list (`Named`: a user id, a Group, everyone, an address pending until its person signs in; `Entry` as kept, with who added it and when), its one reader from JSON (`EntryIn`), its one writer (`EntryView`), the one resolution of an address against the people who signed in (`person_of`), and the one binding of a pending address at a sign-in or renewal (`bind_at_sign_in`).
@@ -188,6 +190,9 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | The names under the domain the platform keeps (`api`, `auth`, `dashboard`, and the reserved ones) | `vibe_protocol::application_name` (re-exported by `origin`) |
 | A URL's text, `<scheme>://<host>[:<port>]<path>` (an origin compared with `Origin`, an Application's `request.url`, the local run's address, the tool's loopback redirect and its policy) | `origin::Address` (`blackbox/tests/structure_classes.rs` fails on a format macro or `push_str` of `://` elsewhere); a `Uri` made of another's parts is `http`'s `Uri::builder` |
 | The URL schemes the program speaks | `scheme::Scheme` (re-exported by `origin`) |
+| A limit of a request: its name, unit, default, least and most, a value in its range, the set a request or a statement takes once | `limits::{LimitName, LimitValue, LimitSet}` (`LimitName::range` is the one table), held by `limits::Installation` and read with `Current::now` |
+| Which limit ended a request (`x-vm-limit`, the `request` record's `limit`, an entry's `limits`) | `vibe_protocol::boundary::EndLimit` from the engine; the header's name `ingress::LIMIT_HEADER`, its sentence `ingress::LimitPage` |
+| A table held in memory read back after a write whose answer was lost | `read_back::ReadBack` (the outbound list, the limits) |
 | An Application's name read with the rule of `shaped` (a name that may be one of the platform's own) | `vibe_protocol::application_name::shaped_member` (`#[serde(deserialize_with = ..)]`) |
 | An API answer and the error body's shape | `answer::Answer` |
 | A refusal of the axum-routed API: its status, `reason`, `Allow` on a `405`, `Retry-After` on a `503` | `api::ApiError` (`api/error.rs`); an `Answer` as a response, `api::answered` |

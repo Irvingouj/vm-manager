@@ -44,12 +44,17 @@ const FLOOD_RISE: u64 = 96 * MIB;
 
 const FLOOD: usize = 5000;
 
+/// How long the count of calls not yet answered must stay the same before
+/// a flood's request answers (`still` of `fixtures/outbound.js`): no fixed
+/// time to settle, which a loaded machine outran.
+const STILL_MS: u64 = 2000;
+
 /// `/flood` as bob; the response and how far the memory rose.
 fn flood(
     o: &Outbound,
     baseline: &str,
     target: &str,
-    settle: Option<u64>,
+    still: Option<u64>,
 ) -> (blackbox::http::Response, u64) {
     // A first small flood, to a place of its own (an origin that answers),
     // so that what the program allocates the first time is in the baseline
@@ -60,11 +65,11 @@ fn flood(
         .send();
     let pid = o.vm.pid();
     let before = memory_of(pid, "VmRSS");
-    let settle = settle.map_or(String::new(), |ms| format!("&settle={ms}"));
+    let still = still.map_or(String::new(), |ms| format!("&still={ms}"));
     let (response, peak) = sampled(pid, || {
         o.vm.request(
             APP,
-            &format!("/flood?url={target}&n={FLOOD}&pad=32768{settle}"),
+            &format!("/flood?url={target}&n={FLOOD}&pad=32768{still}"),
         )
         .as_user(&bob())
         .timeout(Duration::from_secs(120))
@@ -157,11 +162,18 @@ fn a_flood_of_calls_to_a_listed_host_that_never_answers_is_72_not_yet_answered_a
  {
     let (o, origin) = listed();
     origin.always(Reply::never(Duration::from_secs(120)));
-    // The request returns after 3 seconds, the 72 calls still under way
-    // (they end with it).
+    // The request returns once the number of calls not yet answered has
+    // not changed for 2 seconds (the 4,928 past the bound answered at once,
+    // however slow the machine), the 72 calls still under way (they end
+    // with it).
     let quick = o.origin();
     o.allow(&quick.host());
-    let (response, rise) = flood(&o, &quick.url("/base"), &origin.url("/flood"), Some(3000));
+    let (response, rise) = flood(
+        &o,
+        &quick.url("/base"),
+        &origin.url("/flood"),
+        Some(STILL_MS),
+    );
     assert_eq!(response.status, 200, "{}", response.describe());
     let counts = response.json();
     assert_eq!(
@@ -855,7 +867,7 @@ fn five_thousand_calls_by_hand_that_are_not_awaited_have_the_same_bound_as_fetch
         o.vm.request(
             APP,
             &format!(
-                "/native-flood?url={}&n={FLOOD}&pad=32768&settle=3000",
+                "/native-flood?url={}&n={FLOOD}&pad=32768&still={STILL_MS}",
                 origin.url("/flood")
             ),
         )

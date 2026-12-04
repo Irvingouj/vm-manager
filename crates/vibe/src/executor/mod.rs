@@ -48,6 +48,7 @@ use parking_lot::Mutex;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 
+use crate::limits::{Current, LimitSet};
 use crate::log;
 use crate::platform_db::{Cause, sql};
 pub use identity::{IdentityKey, LabelActor, RewriteToken, identity};
@@ -91,7 +92,9 @@ impl Target {
     }
 }
 
-/// The pool's bounds and the limits of one statement.
+/// The pool's bounds. The three limits of one statement are not here: they
+/// are the installation's (crate::limits), taken by each statement when it
+/// begins ([`Pool::run_limits`]).
 #[derive(Clone, Debug)]
 pub struct Limits {
     /// Connections open at once, idle or in use.
@@ -100,11 +103,32 @@ pub struct Limits {
     pub checkout: Duration,
     /// The longest opening a connection may take, login included.
     pub connect: Duration,
-    /// The longest a statement may run, from when it is sent.
-    pub statement: Duration,
     /// After a cancel, how long the connection has to come back before its
     /// backend is ended from another connection; also the time allowed for
     /// ending a transaction.
+    pub grace: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            size: 8,
+            checkout: Duration::from_secs(5),
+            connect: Duration::from_secs(5),
+            grace: Duration::from_secs(2),
+        }
+    }
+}
+
+/// What one statement runs under, taken when it begins: the three limits of
+/// a statement (blackbox/CONTRACT.md, "Operations on a shared database":
+/// `statement-time`, `statement-rows`, `statement-size`) and the pool's
+/// grace after a cancel.
+#[derive(Clone, Copy, Debug)]
+pub struct RunLimits {
+    /// The longest a statement may run, from when it is sent.
+    pub statement: Duration,
+    /// After a cancel, how long the connection has to come back.
     pub grace: Duration,
     /// The most rows a result may have.
     pub max_rows: usize,
@@ -112,18 +136,15 @@ pub struct Limits {
     pub max_bytes: usize,
 }
 
-impl Default for Limits {
-    /// blackbox/CONTRACT.md, "Operations on a shared database": 10,000 rows,
-    /// 8 MiB, 10 seconds.
-    fn default() -> Self {
+impl RunLimits {
+    /// The statement limits of `set`, with `grace`.
+    #[must_use]
+    pub fn of(set: LimitSet, grace: Duration) -> Self {
         Self {
-            size: 8,
-            checkout: Duration::from_secs(5),
-            connect: Duration::from_secs(5),
-            statement: Duration::from_secs(10),
-            grace: Duration::from_secs(2),
-            max_rows: 10_000,
-            max_bytes: 8 * 1024 * 1024,
+            statement: set.statement_time(),
+            grace,
+            max_rows: set.statement_rows(),
+            max_bytes: set.statement_bytes(),
         }
     }
 }
@@ -341,6 +362,9 @@ pub struct Pool {
     levels: Levels,
     target: Target,
     limits: Limits,
+    /// The installation's limits, of which each statement takes the three
+    /// of a statement when it begins.
+    current: Arc<Current>,
     /// Bound: `limits.size` permits, one per connection open or being
     /// opened. When all are taken an operation waits up to
     /// `limits.checkout`, then is answered unavailable.
@@ -365,17 +389,32 @@ impl fmt::Debug for Pool {
 impl Pool {
     /// A pool for `source`'s database, running `levels`, whose login
     /// `target` is; it connects on first use.
-    pub fn new(source: Source, levels: Levels, target: Target, limits: Limits) -> Self {
+    pub fn new(
+        source: Source,
+        levels: Levels,
+        target: Target,
+        limits: Limits,
+        current: Arc<Current>,
+    ) -> Self {
         let size = limits.size.max(1);
         Self {
             source,
             levels,
             target,
             limits,
+            current,
             permits: Semaphore::new(size),
             idle: Mutex::new(Vec::with_capacity(size)),
             key: None,
         }
+    }
+
+    /// What a statement that begins now runs under: the installation's
+    /// three limits of a statement as they are now (crate::limits), read
+    /// from memory, and the pool's grace.
+    #[must_use]
+    pub fn run_limits(&self) -> RunLimits {
+        RunLimits::of(self.current.now(), self.limits.grace)
     }
 
     /// The same pool, attaching a signed identity with `key` to every
@@ -452,10 +491,13 @@ impl Pool {
             label,
             key: self.key.as_deref(),
         };
+        // The statement's limits, as they are now: once, for it and for its
+        // one try again on a new connection.
+        let limits = self.run_limits();
         let ran = tokio::select! {
             biased;
             () = &mut stop => None,
-            run = connection.operate(&operation, &self.limits) => Some(run),
+            run = connection.operate(&operation, &limits) => Some(run),
         };
         let Some(mut run) = ran else {
             self.halt(connection).await;
@@ -473,7 +515,7 @@ impl Pool {
             let ran = tokio::select! {
                 biased;
                 () = &mut stop => None,
-                run = connection.operate(&operation, &self.limits) => Some(run),
+                run = connection.operate(&operation, &limits) => Some(run),
             };
             let Some(again) = ran else {
                 self.halt(connection).await;
@@ -700,7 +742,7 @@ impl Held<'_> {
             label,
             key: self.pool.key.as_deref(),
         };
-        let limit = self.pool.limits.statement;
+        let limit = self.pool.current.now().statement_time();
         let started = Instant::now();
         let Some(connection) = self.connection.as_mut() else {
             return Err(Cause::Connection);
@@ -740,7 +782,7 @@ impl Held<'_> {
         if self.level != Level::Read {
             return Err(Failure::Unavailable);
         }
-        let limit = self.pool.limits.statement;
+        let limit = self.pool.current.now().statement_time();
         let Some(connection) = self.connection.as_mut() else {
             return Err(Failure::Unavailable);
         };
@@ -771,11 +813,10 @@ impl Held<'_> {
         cap: Instant,
         max_bytes: usize,
     ) -> Outcome {
-        // A copy of the pool's few numbers, with two of them changed.
-        let limits = Limits {
+        let limits = RunLimits {
             max_rows: usize::MAX,
             max_bytes,
-            ..self.pool.limits.clone()
+            ..self.pool.run_limits()
         };
         self.run_within(sql, params, Values::Text, cap, &limits)
             .await
@@ -804,9 +845,8 @@ impl Held<'_> {
         values: Values,
         cap: Instant,
     ) -> Outcome {
-        let pool = self.pool;
-        self.run_within(sql, params, values, cap, &pool.limits)
-            .await
+        let limits = self.pool.run_limits();
+        self.run_within(sql, params, values, cap, &limits).await
     }
 
     /// [`Held::run`] under `limits`.
@@ -816,7 +856,7 @@ impl Held<'_> {
         params: &[Param],
         values: Values,
         cap: Instant,
-        limits: &Limits,
+        limits: &RunLimits,
     ) -> Outcome {
         let Some(connection) = self.connection.as_mut() else {
             return unavailable();
@@ -953,6 +993,7 @@ mod tests {
             Levels::Only(Level::Write),
             target,
             Limits::default(),
+            crate::limits::Current::fixed(LimitSet::DEFAULTS),
         );
         assert!(!format!("{pool:?}").contains("secret"));
     }
@@ -1038,10 +1079,12 @@ pub async fn probe(
     statement: Duration,
     by: Instant,
 ) -> Result<Rows, ProbeFailure> {
-    let limits = Limits {
-        connect,
+    // The probe of a Resource's login is the platform's own statement, not
+    // an Application's: its time is the caller's, its rows and bytes the
+    // defaults of a statement.
+    let limits = RunLimits {
         statement,
-        ..Limits::default()
+        ..RunLimits::of(LimitSet::DEFAULTS, Limits::default().grace)
     };
     let mut connection = Connection::open(target, connect)
         .await

@@ -187,7 +187,7 @@ impl Resources {
                 NewReach::Database(connection) => {
                     // Copied once, as the Resource is registered.
                     let kept = connection.clone();
-                    let pools = connection.into_pools(&new.name, &self.limits);
+                    let pools = connection.into_pools(&new.name, &self.limits, &self.current);
                     Reach::Database(RwLock::new(Database::Served {
                         pools,
                         connection: kept,
@@ -339,7 +339,9 @@ impl Resources {
     /// sent after this takes the new pools; the old pools close when their
     /// last operation lets go.
     pub(crate) fn install_connection(&self, resource: &Resource, connection: Connection) {
-        let pools = connection.clone().into_pools(&resource.name, &self.limits);
+        let pools = connection
+            .clone()
+            .into_pools(&resource.name, &self.limits, &self.current);
         resource.replace_pools(pools, connection);
     }
 

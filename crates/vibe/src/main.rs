@@ -99,6 +99,10 @@ enum Command {
     /// The hosts Applications may call, as the Platform administrators
     /// listed them, and who added each.
     Outbound(tool::OutboundArgs),
+    /// The limits of every request here (its time, CPU, memory, calls,
+    /// response and statements), each with its unit and default, and who
+    /// set it.
+    Limits(tool::LimitsArgs),
     /// The Applications you contribute to and those shared with you: name,
     /// description, address, and which is which.
     Applications(tool::Output),
@@ -455,6 +459,7 @@ fn main() -> ExitCode {
         Some(Command::Resources(output)) => tool::run(tool::Command::Resources(output)),
         Some(Command::Groups(output)) => tool::run(tool::Command::Groups(output)),
         Some(Command::Outbound(args)) => tool::run(tool::Command::Outbound(args)),
+        Some(Command::Limits(args)) => tool::run(tool::Command::Limits(args)),
         Some(Command::Applications(output)) => tool::run(tool::Command::Applications(output)),
         Some(Command::Pull(args)) => tool::run(tool::Command::Pull(args)),
         Some(Command::New(args)) => tool::run(tool::Command::New(args)),
@@ -596,6 +601,7 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
             storage,
             administrators,
             administrators_follower,
+            limits: installation_limits,
             ..
         } = Platform::open(
             &address,
@@ -724,6 +730,7 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
                 Arc::clone(&registry),
                 resources,
                 outbound,
+                installation_limits,
                 Arc::clone(&storage),
                 log,
                 Arc::clone(&logs),

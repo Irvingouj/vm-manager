@@ -1079,6 +1079,8 @@ pub(crate) struct InstallationShown<'a> {
     pub(crate) records: Records,
     pub(crate) notice: Option<AdministratorsNotice>,
     pub(crate) form: &'a AdministratorForm,
+    /// The limits of a request, as `GET /v1/limits` answers them.
+    pub(crate) limits: &'a [crate::limits::LimitView],
 }
 
 /// The OIDC connection as the installation's page shows it: the connection,
@@ -1139,6 +1141,8 @@ pub(crate) fn installation(
         }
         div.section { (administrator_form(shown.form)) }
 
+        (limits_section(shown.limits))
+
         @if let Some(shown) = shown.connection {
             (groups_read(shown.counts, shown.notes.refused.as_ref()))
         }
@@ -1175,6 +1179,38 @@ pub(crate) fn installation(
         }
     };
     section_page(status, viewer, Section::Installation, "Installation", &main)
+}
+
+/// The limits of a request, in the table's order: each one's value with its
+/// unit, its default, and for one that is set who set it and when. Read-only:
+/// a limit is changed with the tool.
+fn limits_section(limits: &[crate::limits::LimitView]) -> Markup {
+    html! {
+        section.section {
+            h2 id="limits-heading" { "Limits of a request" }
+            ul.rows data-vm-limits aria-labelledby="limits-heading" {
+                @for limit in limits {
+                    li data-vm-limit=(limit.name.word())
+                        data-vm-value=(limit.value)
+                        data-vm-default=(limit.default) {
+                        code { (limit.name.word()) } ": "
+                        strong { (limit.value) " " (limit.unit.word()) }
+                        @match (&limit.set_by, limit.set_at) {
+                            (Some(by), Some(at)) => {
+                                " (default " (limit.default) "), set by " code.id { (by) }
+                                " on " time datetime=(at.text()) { (when(at)) }
+                            }
+                            _ => { " (the default)" }
+                        }
+                    }
+                }
+            }
+            p.lockline {
+                (Icon::Terminal.svg())
+                span { "A limit is changed with the command-line tool: " code.cmd { "vibe admin limits set" } "." }
+            }
+        }
+    }
 }
 
 /// Whom an entry of the administrators' list names, for a heading and a

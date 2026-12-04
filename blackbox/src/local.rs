@@ -49,14 +49,15 @@ pub const LOCAL_TIMEOUT: Duration = Duration::from_secs(240);
 
 /// The fields of what `vibe request --json` prints, sorted (`test_rows` from
 /// ticket "Local loop in the browser, with test rows, reset and working
-/// offline" on).
-pub const REQUESTED_KEYS: [&str; 20] = [
+/// offline" on; `limits` from "Limits per request" on).
+pub const REQUESTED_KEYS: [&str; 21] = [
     "application",
     "as",
     "body",
     "body_base64",
     "body_truncated",
     "headers",
+    "limits",
     "method",
     "migrations_applied",
     "notes",

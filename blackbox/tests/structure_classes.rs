@@ -1419,8 +1419,8 @@ fn a_lock_is_parking_lot_s_and_a_poisoned_one_is_not_recovered_by_hand() {
 const SLEEP_LOOPS_ALLOWED: [(&str, usize); 4] = [
     // `RETRY_AFTER` before a new pass of the relay when it was asked again while it ran: a fixed pause bounded by the loop's owner, nothing to grow.
     ("crates/vibe/src/own_db/relay.rs", 1),
-    // `RELOAD_PAUSE` until a reload of the list succeeds, the loop held by a `Weak`: a fixed pause, no deadline.
-    ("crates/vibe/src/outbound/mod.rs", 1),
+    // The pause (the outbound list's and the limits' `RELOAD_PAUSE`) until a read-back of a table succeeds, the loop held by a `Weak`: a fixed pause, no deadline. Moved from `outbound/mod.rs` when the read-back became one mechanism for both tables.
+    ("crates/vibe/src/read_back.rs", 1),
     // 50 ms after an accept error (a file limit, say) so that the loop does not spin: a fixed pause.
     ("crates/vibe/src/server.rs", 1),
     // `vibe logs --follow` polls the log on purpose, every `POLL`, until it is interrupted.

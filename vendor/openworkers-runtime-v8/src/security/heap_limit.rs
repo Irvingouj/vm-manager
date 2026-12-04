@@ -66,9 +66,26 @@ impl HeapLimitState {
 /// V8 only checks the termination flag when returning to JS execution.
 /// If we return the same `current_heap_limit`, V8 considers the allocation
 /// failed and goes straight to `FatalProcessOutOfMemory` (process crash).
-/// By returning a slightly higher limit, V8 can complete the pending
-/// allocation, return to JS, and see the termination flag.
-const TERMINATION_HEADROOM: usize = 2 * 1024 * 1024; // 2 MB
+/// By returning a higher limit, V8 can complete the pending allocation,
+/// return to JS, and see the termination flag.
+///
+/// Patch 58: 16 MB, not 2 MB. On the last-resort path V8 raises the limit by
+/// what this returns and retries the allocation once, against the old
+/// generation's capacity, which may already be past the limit by more than
+/// 2 MB (a heap filled with 64 KB arrays: the engine process ended in
+/// `CALL_AND_RETRY_LAST` with 2 MB and the request ended at its limit with
+/// 16 MB). The likely reason, not verified: objects promoted from the young
+/// generation (semi-spaces of up to 8 MB, `v8_helpers::MAX_YOUNG_GENERATION`)
+/// are not held to the limit.
+const TERMINATION_HEADROOM: usize = 16 * 1024 * 1024;
+
+/// What each later call of the callback adds, once the limit is past the
+/// initial one and [`TERMINATION_HEADROOM`]: the 2 MB it always was.
+const LATER_HEADROOM: usize = 2 * 1024 * 1024;
+
+/// The most the limit is raised past the initial one while a request ended
+/// for memory unwinds.
+const MOST_HEADROOM: usize = 32 * 1024 * 1024;
 
 /// Near-heap-limit callback for V8.
 ///
@@ -83,7 +100,7 @@ const TERMINATION_HEADROOM: usize = 2 * 1024 * 1024; // 2 MB
 pub unsafe extern "C" fn near_heap_limit_callback(
     data: *mut c_void,
     current_heap_limit: usize,
-    _initial_heap_limit: usize,
+    initial_heap_limit: usize,
 ) -> usize {
     // SAFETY: data is a valid pointer to HeapLimitState, passed from install_heap_limit_callback
     let state = unsafe { &*(data as *const HeapLimitState) };
@@ -113,7 +130,21 @@ pub unsafe extern "C" fn near_heap_limit_callback(
     // to JS. If we return <= current_heap_limit, V8 sees "no room given" and
     // calls FatalProcessOutOfMemory, crashing the entire process.
     // The headroom lets V8 complete the pending allocation and unwind to JS.
-    current_heap_limit + TERMINATION_HEADROOM
+    // Patch 58: the first raise is to the initial limit and
+    // `TERMINATION_HEADROOM`, which the last-resort retry needs; then a step
+    // of `LATER_HEADROOM` each time, as before, up to `MOST_HEADROOM` past
+    // the initial limit. Past that the limit is not raised, and V8 ends the
+    // process: code that goes on allocating while it unwinds (an allocation
+    // retried in a `catch`) is not given memory without end.
+    let first = initial_heap_limit.saturating_add(TERMINATION_HEADROOM);
+    let most = initial_heap_limit.saturating_add(MOST_HEADROOM);
+    if current_heap_limit < first {
+        first
+    } else if current_heap_limit < most {
+        current_heap_limit + LATER_HEADROOM
+    } else {
+        current_heap_limit
+    }
 }
 
 /// OOM error handler for V8 isolates.

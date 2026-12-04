@@ -69,6 +69,9 @@ pub(crate) enum FormProblem {
     MigrationNul { index: usize },
     #[error("migrations[{index}].name is given twice")]
     MigrationTwice { index: usize },
+    /// A limit's value outside its range: the range and the unit.
+    #[error("{}", crate::limits::range_words(*.0))]
+    OutOfRange(crate::limits::LimitName),
 }
 
 /// A member that, when it is there, is a `T` or `null`: `null` is
@@ -840,6 +843,34 @@ impl DescribeIn {
     pub(super) fn read(self) -> Result<crate::platform_groups::Description, FormProblem> {
         crate::platform_groups::Description::from_owned(self.description)
             .map_err(|_| FormProblem::Fixed(NOT_A_DESCRIPTION))
+    }
+}
+
+/// `PUT /v1/limits/<name>`
+pub(super) const LIMIT_FORM: &str = r#"{ "value": N }, N a whole number in the limit's range"#;
+
+/// The body that sets a limit: what the API reads and the tool writes. The
+/// whole number is serde's `u64`: a fraction, a number with an exponent
+/// (`5e0`), a negative one, a text and `null` are refused by the type; a `+`
+/// is no JSON.
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LimitIn {
+    pub(crate) value: u64,
+}
+
+impl Sends for LimitIn {
+    const FORM: &'static str = LIMIT_FORM;
+}
+
+impl LimitIn {
+    /// The value, in the range of `name` (the one constructor).
+    pub(super) fn read(
+        self,
+        name: crate::limits::LimitName,
+    ) -> Result<crate::limits::LimitValue, FormProblem> {
+        crate::limits::LimitValue::new(name, self.value)
+            .map_err(|out| FormProblem::OutOfRange(out.name))
     }
 }
 

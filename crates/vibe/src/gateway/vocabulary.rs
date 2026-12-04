@@ -72,10 +72,39 @@ words! {
         Bytes => "bytes",
         Calls => "calls",
         Headers => "headers",
+        /// The request's calls in all (`request-operations`).
+        Operations => "operations",
         Redirects => "redirects",
         Rows => "rows",
         Time => "time",
         Transactions => "transactions",
+    }
+}
+
+impl From<LimitWord> for crate::app_logs::Reached {
+    /// The word of a call's `limit` answer, as an entry's `limits` names it.
+    fn from(limit: LimitWord) -> Self {
+        match limit {
+            LimitWord::Arguments => Self::Arguments,
+            LimitWord::Bytes => Self::Bytes,
+            LimitWord::Calls => Self::Calls,
+            LimitWord::Headers => Self::Headers,
+            LimitWord::Operations => Self::Operations,
+            LimitWord::Redirects => Self::Redirects,
+            LimitWord::Rows => Self::Rows,
+            LimitWord::Time => Self::Time,
+            LimitWord::Transactions => Self::Transactions,
+        }
+    }
+}
+
+impl LimitWord {
+    /// Whether the bound is the request's own, on its calls whatever they
+    /// call (`arguments`, `calls`, `operations`): its record in a Logs entry
+    /// names no operation.
+    #[must_use]
+    pub const fn is_the_request_s(self) -> bool {
+        matches!(self, Self::Arguments | Self::Calls | Self::Operations)
     }
 }
 
@@ -470,6 +499,10 @@ mod render {
             assert_eq!(crate::boundary::NO_REQUEST_REASON, Reason::NoRequest.word());
             assert_eq!(crate::boundary::WORD_CALLS, LimitWord::Calls.word());
             assert_eq!(crate::boundary::WORD_BYTES, LimitWord::Arguments.word());
+            assert_eq!(
+                crate::boundary::WORD_OPERATIONS,
+                LimitWord::Operations.word()
+            );
             assert_eq!(
                 crate::boundary::WORD_UNAVAILABLE,
                 FailureKind::Unavailable.word()
