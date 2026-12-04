@@ -10,7 +10,9 @@
 //
 //   { "op": "<operation>", "args": { ... },
 //     "save": "<name>",       keep answer.ok.tx under <name>
-//     "saveRow": "<name>" }   keep answer.ok.rows[0][0] under <name>
+//     "saveRow": "<name>",    keep answer.ok.rows[0][0] under <name>
+//     "padParam": <n> }       pass `params: [<n> times "a">]` (made here,
+//                             so that the test sends no such body)
 //   { "sleep": <ms> }         wait, with no statement running
 //   { "together": [ <step>, ... ] }
 //                             every inner step made before any is awaited;
@@ -102,7 +104,9 @@ async function run(step, kept) {
     }, Number(step.later.delayMs || 0));
     return { armed: true };
   }
-  const answer = await invoke(step.op, substitute(step.args, kept));
+  const args = substitute(step.args, kept);
+  if (step.padParam !== undefined) args.params = ["a".repeat(Number(step.padParam))];
+  const answer = await invoke(step.op, args);
   if (step.save && answer && answer.ok && answer.ok.tx !== undefined) {
     kept[step.save] = answer.ok.tx;
   }

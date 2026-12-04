@@ -5,9 +5,10 @@
 //! Where a transaction lives: each is a task of its own on the program's
 //! runtime, owned by the gateway's operations ([`super::Operations`]), which
 //! alone holds its connection ([`Held`]). The request that began it holds a
-//! [`Handle`] in its [`Transactions`] (crate::runner::InFlight): the id, the
-//! sending end of the task's command queue, and a signal that is dropped
-//! when the request ends. Nothing global is keyed by an id: an id is looked
+//! [`Handle`] in its [`Transactions`] (crate::runner::InFlight): the id and
+//! the sending end of the task's command queue. The task waits on the
+//! request's end ([`RequestEnd`], the one signal every operation of the
+//! request is given up by). Nothing global is keyed by an id: an id is looked
 //! up only among the open transactions of the request in flight, so an id
 //! never begun, already ended, ended by the host, or begun by another
 //! request are all the same `no-transaction`.
@@ -15,11 +16,11 @@
 //! Who ends it, whichever comes first:
 //!
 //! - Application code, with `tx.commit` or `tx.rollback`;
-//! - the request's end ([`Transactions::end`], called by the Request
-//!   runner when the request is over, however it ends): rolled back. A
-//!   statement running at that moment is cancelled, and the connection is
-//!   closed (its backend ended from another connection if it does not come
-//!   back within the grace period);
+//! - the request's end ([`RequestEnd`]; [`Transactions::end`], called by the
+//!   Request runner when the request is over, however it ends, closes the
+//!   queues): rolled back. A statement running at that moment is cancelled,
+//!   and the connection is closed (ended from outside if it does not come
+//!   back within the grace);
 //! - the cap, [`CAP`] after the begin: rolled back. A statement running then
 //!   was already cut at the cap, which is its own time limit too;
 //! - a statement a limit ended, or a connection that failed: rolled back.
@@ -44,10 +45,10 @@ use authz::AccessLevel;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::vocabulary::{FailureKind, LimitWord, Reason};
+use super::vocabulary::{FailureKind, LimitWord};
 use super::wire::Begun;
-use super::{Failed, On, Refusal, Said, Work};
-use crate::executor::{Finish, Held, Isolation, Label, Level, Pool};
+use super::{Activity, Failed, On, Refusal, Said, Work};
+use crate::executor::{Cancelled, Finish, GiveUp, Held, Isolation, Label, Level, Pool};
 use crate::log;
 use crate::oplog::{Ending, Entry, Operation, OperationLog, Outcome};
 use crate::own_db::OwnDatabases;
@@ -63,17 +64,72 @@ pub const CAP: Duration = Duration::from_secs(10);
 /// Commands waiting for one transaction's task, at most.
 pub(super) const QUEUE: usize = 64;
 
-/// The `error` of the host's `rollback` when the request ended.
-pub(super) const REQUEST_ENDED: &str = "request-ended";
-
 /// Why the host rolls back a transaction whose request has ended: the
 /// Application was disabled (`application-disabled`), or the request is
 /// over (`request-ended`).
 pub(super) fn ended_why(in_flight: &InFlight) -> &'static str {
+    ended_reason(in_flight).word()
+}
+
+/// [`ended_why`], as the reason a statement is cancelled for.
+pub(super) fn ended_reason(in_flight: &InFlight) -> Cancelled {
     if in_flight.stop.is_stopped() {
-        Reason::ApplicationDisabled.word()
+        Cancelled::ApplicationDisabled
     } else {
-        REQUEST_ENDED
+        Cancelled::RequestEnded
+    }
+}
+
+/// The answer of an operation given up at its request's end: it reaches
+/// no code when the request is over; a disabled Application's is the
+/// disabled answer.
+pub(super) fn ended_answer(reason: Cancelled) -> Said {
+    match reason {
+        Cancelled::ApplicationDisabled => Said::refusal(&Refusal::application_disabled()),
+        _ => Said::refusal(&Refusal::no_request()),
+    }
+}
+
+/// The one signal that gives up an operation of a request
+/// (blackbox/CONTRACT.md, "Limits per request: When a request ends, what it
+/// left under way is ended"): the request's end, said by the Request runner
+/// when the engine says the request's code is over or the program ends it
+/// at a limit (`InFlight::bodies`' end, which a put and an outbound call
+/// select on as well), or its Application's disable (`InFlight::stop`).
+/// Both wake what waits on them; nothing looks for them by a timer. A
+/// statement outside a transaction, a statement in one, the transaction
+/// itself between its statements and a read of `history` all wait on this.
+/// An operation made with no request in flight is given up by nothing.
+#[derive(Clone, Copy)]
+pub(crate) struct RequestEnd<'a> {
+    pub(crate) in_flight: &'a InFlight,
+    pub(crate) activity: Activity,
+}
+
+impl RequestEnd<'_> {
+    /// Whether the request is over already, without waiting.
+    pub(super) fn has_ended(self) -> bool {
+        self.activity.is_in_flight()
+            && (self.in_flight.stop.is_stopped() || self.in_flight.bodies.is_ended())
+    }
+}
+
+impl GiveUp for RequestEnd<'_> {
+    fn given_up(&self) -> impl Future<Output = Cancelled> + Send {
+        let RequestEnd {
+            in_flight,
+            activity,
+        } = *self;
+        async move {
+            if !activity.is_in_flight() {
+                return std::future::pending().await;
+            }
+            tokio::select! {
+                biased;
+                () = in_flight.stop.stopped() => Cancelled::ApplicationDisabled,
+                () = in_flight.bodies.ended() => ended_reason(in_flight),
+            }
+        }
     }
 }
 
@@ -109,9 +165,6 @@ struct Handle {
     /// The `access` it was begun at.
     access: AccessLevel,
     commands: mpsc::Sender<Command>,
-    /// Dropped when the request ends (or the handle is taken away): the
-    /// task then rolls back.
-    _alive: oneshot::Sender<()>,
 }
 
 /// An open transaction of the request, found by its id.
@@ -143,7 +196,6 @@ pub(super) enum Reserved {
 pub(super) struct Made {
     pub(super) id: Arc<str>,
     pub(super) commands: mpsc::Receiver<Command>,
-    pub(super) alive: oneshot::Receiver<()>,
 }
 
 impl Transactions {
@@ -209,19 +261,16 @@ impl Transactions {
             (Err(_), _) | (_, Err(_)) => return Reserved::NoRandomness,
         };
         let (commands, receiver) = mpsc::channel(QUEUE);
-        let (alive, signal) = oneshot::channel();
         open.handles.push(Handle {
             id: Arc::clone(&id),
             resource: resource.map(Arc::from),
             actor,
             access,
             commands,
-            _alive: alive,
         });
         Reserved::Made(Made {
             id,
             commands: receiver,
-            alive: signal,
         })
     }
 }
@@ -246,14 +295,6 @@ pub(super) enum After {
     /// Over, for this reason; its connection is given up already, or (the
     /// request ended before the statement was sent) still clean in it.
     Ended(&'static str),
-    /// The request ended while the statement ran: the connection's state is
-    /// not known.
-    Abandoned,
-}
-
-/// Whether the request has ended, without waiting.
-pub(super) fn has_ended(alive: &mut oneshot::Receiver<()>) -> bool {
-    matches!(alive.try_recv(), Err(oneshot::error::TryRecvError::Closed))
 }
 
 /// A transaction about to begin: everything its task needs.
@@ -273,7 +314,6 @@ pub(super) struct Opened {
 pub(super) async fn run(
     opened: Opened,
     mut commands: mpsc::Receiver<Command>,
-    mut alive: oneshot::Receiver<()>,
     began: oneshot::Sender<Said>,
 ) {
     let own_pool;
@@ -320,7 +360,11 @@ pub(super) async fn run(
             }
         }
     };
-    let mut held = match opened.begin(&pool).await {
+    let end = RequestEnd {
+        in_flight: &opened.in_flight,
+        activity: Activity::InFlight,
+    };
+    let mut held = match opened.begin(&pool, end).await {
         Ok(held) => held,
         Err(answer) => {
             began.send(answer).ok();
@@ -332,7 +376,7 @@ pub(super) async fn run(
     let why = loop {
         let command = tokio::select! {
             biased;
-            _ = &mut alive => break ended_why(&opened.in_flight),
+            reason = end.given_up() => break reason.word(),
             () = tokio::time::sleep_until(cap) => break LimitWord::Time.word(),
             command = commands.recv() => match command {
                 Some(command) => command,
@@ -341,25 +385,20 @@ pub(super) async fn run(
         };
         match command {
             Command::Statement { work, reply } => {
-                let (answer, after) = work.run_in_transaction(&mut held, cap, &mut alive).await;
+                let (answer, after) = work.run_in_transaction(&mut held, cap, end).await;
                 let why = match after {
                     After::Open => {
                         reply.send(answer).ok();
                         continue;
                     }
                     After::Ended(why) => why,
-                    After::Abandoned => ended_why(&opened.in_flight),
                 };
                 // Closed before anything is answered: a use of the id
                 // after this answer is `no-transaction`.
                 commands.close();
                 opened.rolled_back_by_host(why).await;
-                match after {
-                    After::Abandoned => held.halt().await,
-                    _ if held.is_open() => {
-                        held.finish(Finish::Rollback).await.ok();
-                    }
-                    _ => {}
+                if held.is_open() {
+                    held.finish(Finish::Rollback).await.ok();
                 }
                 reply.send(answer).ok();
                 return;
@@ -396,6 +435,20 @@ impl Opened {
         }
     }
 
+    /// A `begin` given up at its request's end before it had a connection:
+    /// its whole entry, `failed` with the reason's word, and the answer
+    /// that reaches nobody.
+    async fn given_up_whole(&self, reason: Cancelled) -> Said {
+        if let Err(error) = self
+            .log
+            .failed(&self.entry(Operation::Begin, None), reason.word())
+            .await
+        {
+            self.target.unlogged(&self.in_flight, &error);
+        }
+        ended_answer(reason)
+    }
+
     /// A `begin` that failed before anything was sent: its whole entry,
     /// `failed` with `error` and no transaction, and `answer` (or
     /// `log-unavailable` if the entry cannot be written).
@@ -415,9 +468,14 @@ impl Opened {
 
     /// Takes a connection from `pool`, writes the `begin` entry, and begins
     /// the transaction on it. If any of it fails, the answer to `tx.begin`.
-    async fn begin<'p>(&self, pool: &'p Pool) -> Result<Held<'p>, Said> {
-        let Ok(mut held) = pool.checkout(self.level).await else {
-            return Err(self.failed(Failed::unavailable()).await);
+    /// The request's end stops the wait for the connection and the begin
+    /// at once: the `begin` entry is `failed` with the reason's word, the
+    /// answer reaches nobody, and nothing of the transaction is left open.
+    async fn begin<'p>(&self, pool: &'p Pool, end: RequestEnd<'_>) -> Result<Held<'p>, Said> {
+        let mut held = match pool.checkout_until(self.level, &end).await {
+            Ok(Ok(held)) => held,
+            Ok(Err(_)) => return Err(self.failed(Failed::unavailable()).await),
+            Err(reason) => return Err(self.given_up_whole(reason).await),
         };
         let entry = match self
             .log
@@ -437,7 +495,23 @@ impl Opened {
             request: &self.in_flight.request,
             actor: self.target.label_actor(self.actor),
         };
-        let began_in = held.begin(self.isolation, label).await;
+        let began_in = match held.begin_until(self.isolation, label, &end).await {
+            Ok(began_in) => began_in,
+            Err(reason) => {
+                let ending = Ending {
+                    outcome: Outcome::Failed,
+                    error: Some(reason.word()),
+                    rows: None,
+                    duration: None,
+                    began_nothing: true,
+                };
+                if let Err(failure) = self.log.finish(entry, &ending).await {
+                    self.target.unlogged(&self.in_flight, &failure);
+                }
+                held.halt(reason).await;
+                return Err(ended_answer(reason));
+            }
+        };
         let ending = Ending {
             outcome: if began_in.is_ok() {
                 Outcome::Allowed

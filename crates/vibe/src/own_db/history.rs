@@ -36,7 +36,9 @@ use tokio_postgres::types::Json;
 use super::OwnDatabases;
 use crate::application_name::ApplicationName;
 use crate::calendar::Timestamp;
-use crate::executor::{self, Failure, Finish, Held, Label, Level, Limit, Param, Rows, Values};
+use crate::executor::{
+    self, Failure, Finish, GiveUp, Held, Label, Level, Limit, Param, Rows, Values,
+};
 use crate::log;
 use crate::open::Open;
 use crate::platform_db::{DbError, FromRow, Ident, Literal, Statement, column, sql};
@@ -282,21 +284,17 @@ impl OwnDatabases {
         read: &HistoryRead,
         label: Label<'_>,
         deadline: Instant,
+        stop: &impl GiveUp,
     ) -> Result<HistoryAnswer, Failure> {
-        let time = || Failure::Limit(Limit::Time);
-        let shipped = tokio::time::timeout_at(deadline, self.ship_and_wait(application))
-            .await
-            .map_err(|_| time())?;
+        let shipped = bounded(deadline, stop, self.ship_and_wait(application)).await?;
         if !shipped {
             return Err(Failure::Unavailable);
         }
-        let mut held = tokio::time::timeout_at(deadline, pool.checkout(Level::Read))
-            .await
-            .map_err(|_| time())??;
-        tokio::time::timeout_at(deadline, held.begin(None, label))
-            .await
-            .map_err(|_| time())??;
-        let read_whole = self.read_in(application, &mut held, read, deadline).await;
+        let mut held = bounded(deadline, stop, pool.checkout(Level::Read)).await??;
+        bounded(deadline, stop, held.begin(None, label)).await??;
+        let read_whole = self
+            .read_in(application, &mut held, read, deadline, stop)
+            .await;
         // Read-only: nothing to keep. A connection a limit already ended is
         // given up either way.
         held.finish(Finish::Rollback).await.ok();
@@ -309,13 +307,14 @@ impl OwnDatabases {
         held: &mut Held<'_>,
         read: &HistoryRead,
         deadline: Instant,
+        stop: &impl GiveUp,
     ) -> Result<HistoryAnswer, Failure> {
         // The search path is the runtime role's, as for any `query`: the
         // Application's code this runs (a domain's check, a type's input)
         // finds its own objects by it. Every name these statements use is
         // qualified, and none of them runs with more than the runtime
         // role's rights.
-        let table = describe(held, read, deadline).await?;
+        let table = describe(held, read, deadline, stop).await?;
         let relation = sql!(
             "{schema}.{table}",
             schema = Ident::quote(&read.schema),
@@ -328,15 +327,14 @@ impl OwnDatabases {
                     && key.len() == table.key.len()
                     && table.key.iter().all(|c| key.contains_key(c));
                 if names_the_key {
-                    Which::Row(as_captured(held, &relation, &table, key, deadline).await?)
+                    Which::Row(as_captured(held, &relation, &table, key, deadline, stop).await?)
                 } else {
                     Which::Structure
                 }
             }
         };
-        let kept = tokio::time::timeout_at(deadline, self.changes(application, read, &which))
-            .await
-            .map_err(|_| Failure::Limit(Limit::Time))?
+        let kept = bounded(deadline, stop, self.changes(application, read, &which))
+            .await?
             .map_err(|_| {
                 // Never the row's data: the table's name, and the column.
                 log::report(&HistoryNotRead {
@@ -376,6 +374,7 @@ impl OwnDatabases {
             vec![Param::Text(docs)],
             read.values,
             deadline,
+            stop,
         )
         .await?;
         let count = kept.len();
@@ -437,15 +436,37 @@ impl OwnDatabases {
     }
 }
 
-/// One statement in the read's transaction, cut at `deadline`.
+/// One statement in the read's transaction, cut at `deadline`, given up
+/// (cancelled by the executor, the read answered `unavailable`) when `stop`
+/// says so: its request ended.
 async fn run(
     held: &mut Held<'_>,
     sql: &Statement,
     params: Vec<Param>,
     values: Values,
     deadline: Instant,
+    stop: &impl GiveUp,
 ) -> Result<Rows, Failure> {
-    held.run(sql.sql(), &params, values, deadline).await.result
+    held.run_until(sql.sql(), &params, values, deadline, stop)
+        .await
+        .map_err(|_| Failure::Unavailable)?
+        .result
+}
+
+/// `work`, cut at `deadline` (`time`), given up when `stop` says so
+/// (`unavailable`: its caller sees that the request is over).
+async fn bounded<T>(
+    deadline: Instant,
+    stop: &impl GiveUp,
+    work: impl Future<Output = T>,
+) -> Result<T, Failure> {
+    tokio::select! {
+        biased;
+        _ = stop.given_up() => Err(Failure::Unavailable),
+        done = tokio::time::timeout_at(deadline, work) => {
+            done.map_err(|_| Failure::Limit(Limit::Time))
+        }
+    }
 }
 
 /// The table `read` names as it is now, or `42P01` when there is no table
@@ -454,6 +475,7 @@ async fn describe(
     held: &mut Held<'_>,
     read: &HistoryRead,
     deadline: Instant,
+    stop: &impl GiveUp,
 ) -> Result<Table, Failure> {
     let rows = run(
         held,
@@ -477,6 +499,7 @@ async fn describe(
         ],
         Values::Text,
         deadline,
+        stop,
     )
     .await?;
     let exists = rows.first_text(0).is_some_and(|e| e == "true");
@@ -519,6 +542,7 @@ async fn as_captured(
     table: &Table,
     key: &HistoryKey,
     deadline: Instant,
+    stop: &impl GiveUp,
 ) -> Result<String, Failure> {
     let current = Statement::join(
         ", ",
@@ -535,6 +559,7 @@ async fn as_captured(
         Vec::new(),
         Values::Text,
         deadline,
+        stop,
     )
     .await?;
     let saved: Vec<String> = saved.first_texts();
@@ -552,7 +577,7 @@ async fn as_captured(
         sql!("SELECT {each}", each = each)
     };
     let pin = set(&mut CAPTURE_SETTINGS.iter().copied());
-    run(held, &pin, Vec::new(), Values::Text, deadline).await?;
+    run(held, &pin, Vec::new(), Values::Text, deadline, stop).await?;
     let built = Statement::join(
         ", ",
         table.key.iter().map(|c| {
@@ -575,6 +600,7 @@ async fn as_captured(
         vec![Param::Text(key_text)],
         Values::Text,
         deadline,
+        stop,
     )
     .await?;
     if saved.len() == CAPTURE_SETTINGS.len() {
@@ -582,7 +608,7 @@ async fn as_captured(
             .iter()
             .zip(&saved)
             .map(|(setting, value)| Setting::new(setting.name, value.as_str())));
-        run(held, &back, Vec::new(), Values::Text, deadline).await?;
+        run(held, &back, Vec::new(), Values::Text, deadline, stop).await?;
     }
     captured.first_text(0).ok_or(Failure::Unavailable)
 }

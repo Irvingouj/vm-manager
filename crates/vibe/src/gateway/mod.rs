@@ -86,6 +86,8 @@ mod calls;
 mod fetch;
 mod storage;
 mod transaction;
+#[cfg(test)]
+pub(crate) use transaction::RequestEnd;
 mod vocabulary;
 mod wire;
 #[cfg(test)]
@@ -103,7 +105,7 @@ use vocabulary::{FailureKind, HostCall, Reason};
 
 use crate::check;
 use crate::executor::{
-    Affected, Failure, Finish, Held, Label, LabelActor, Level, Outcome, Param, Pool, Values,
+    Affected, Failure, Finish, GiveUp, Held, Label, LabelActor, Level, Outcome, Param, Pool, Values,
 };
 use crate::log;
 use crate::open::Open;
@@ -609,11 +611,25 @@ pub const PERMIT_WAIT: Duration = Duration::from_secs(5);
 /// (blackbox/CONTRACT.md, "Reading: the operation `history`: Limits").
 const HISTORY_TIME: Duration = Duration::from_secs(10);
 
-/// The backstop on waiting for an operation's answer. Every step of the
-/// task has its own limit (the log's writes, the pool's checkout and
-/// connect, the statement and its grace period), which together stay
-/// below this.
-const ANSWER_WAIT: Duration = Duration::from_secs(60);
+/// The backstop on waiting for an operation's answer, against a fault of
+/// the program's own (a task that never answers): not a bound on
+/// Application code. Every step of an operation has its own limit (the
+/// log's writes, the pool's checkout and connect, the statement), and an
+/// operation still under way when its request ends is given up then
+/// (blackbox/CONTRACT.md, "Limits per request: When a request ends, what it
+/// left under way is ended": cancelled, ended from outside past
+/// [`crate::executor::GRACE`], at most [`crate::executor::END_FROM_OUTSIDE`] more). So
+/// nothing a request awaits outlasts the longest a request may last
+/// (`request-time` at its most) and that end; this is that, with room for
+/// the entry's write. (Until stage B of the ticket on limits per request it
+/// was 60 seconds, which cut an awaited statement whose `statement-time` was
+/// set above it.)
+const ANSWER_WAIT: Duration = Duration::from_secs(
+    crate::limits::LimitName::RequestTime.range().most
+        + crate::executor::GRACE.as_secs()
+        + crate::executor::END_FROM_OUTSIDE.as_secs()
+        + 10,
+);
 
 /// The tasks running operations, on the program's runtime.
 struct Operations {
@@ -881,7 +897,7 @@ impl PlatformGateway {
         };
         let (began, answer) = oneshot::channel();
         self.operations
-            .spawn(transaction::run(opened, made.commands, made.alive, began));
+            .spawn(transaction::run(opened, made.commands, began));
         let answer = async move {
             match tokio::time::timeout(ANSWER_WAIT, answer).await {
                 Ok(Ok(answer)) => answer,
@@ -1208,8 +1224,23 @@ impl PlatformGateway {
         };
         let answer = async move {
             let permits = Arc::clone(&operations.permits);
-            let Ok(Ok(permit)) = tokio::time::timeout(PERMIT_WAIT, permits.acquire_owned()).await
-            else {
+            // The place first: a call that finds one free takes it, even
+            // when its request is just over, so that every call the program
+            // can serve has its entry. Only while it waits does its
+            // request's end stop the wait, and then it is as a call that
+            // found no place in `PERMIT_WAIT`.
+            let ended = async {
+                match work.ended_by() {
+                    Some(end) => end.given_up().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let waited = tokio::select! {
+                biased;
+                waited = tokio::time::timeout(PERMIT_WAIT, permits.acquire_owned()) => Some(waited),
+                _ = ended => None,
+            };
+            let Some(Ok(Ok(permit))) = waited else {
                 return work.busy();
             };
             let (reply, answer) = oneshot::channel();
@@ -1417,12 +1448,21 @@ impl Kind {
 }
 
 /// A decided operation, as [`PlatformGateway::dispatch`] runs it.
-trait Dispatched: Send + 'static {
+trait Dispatched: Send + Sync + 'static {
     fn refusal(&self) -> Option<&Refusal>;
     fn on(&self) -> &On;
     /// Too many operations under way: a refused one is still refused, an
     /// allowed one is not run.
     fn busy(&self) -> Said;
+    /// The end that stops the wait for a place among
+    /// [`OPERATIONS_AT_ONCE`] (blackbox/CONTRACT.md, "A call that is still
+    /// waiting when its request ends stops waiting at once"): a database
+    /// operation's request. `None`: nothing but the place or
+    /// [`PERMIT_WAIT`] ends the wait (a Storage operation, whose own
+    /// chapter ends it once it runs).
+    fn ended_by(&self) -> Option<transaction::RequestEnd<'_>> {
+        None
+    }
 }
 
 impl Dispatched for Work {
@@ -1436,6 +1476,13 @@ impl Dispatched for Work {
 
     fn busy(&self) -> Said {
         Work::busy(self)
+    }
+
+    fn ended_by(&self) -> Option<transaction::RequestEnd<'_>> {
+        Some(transaction::RequestEnd {
+            in_flight: &self.in_flight,
+            activity: self.activity,
+        })
     }
 }
 
@@ -1648,32 +1695,19 @@ impl Work {
             Kind::Query | Kind::Begin(_) | Kind::History => Level::Read,
             Kind::Execute => Level::Write,
         };
-        // Given up when the Application is disabled meanwhile: what runs is
+        // Given up when its request ends or its Application is disabled
+        // meanwhile, whether the code awaits it or not: what runs is
         // cancelled and the entry says why.
-        let stop = Arc::clone(&self.in_flight.stop);
-        let activity = self.activity;
-        let stopped = async move {
-            if activity.is_in_flight() {
-                stop.stopped().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
+        let end = transaction::RequestEnd {
+            in_flight: &self.in_flight,
+            activity: self.activity,
         };
         let ran = pool
-            .run_until(level, &self.sql, &self.params, self.values, label, stopped)
+            .run_until(level, &self.sql, &self.params, self.values, label, &end)
             .await;
-        let Some(outcome) = ran else {
-            let ending = Ending {
-                outcome: oplog::Outcome::Failed,
-                error: Some(APPLICATION_DISABLED),
-                rows: None,
-                duration: None,
-                began_nothing: false,
-            };
-            if let Err(error) = self.log.finish(id, &ending).await {
-                self.target.unlogged(&self.in_flight, &error);
-            }
-            return Said::refusal(&Refusal::application_disabled());
+        let outcome = match ran {
+            Ok(outcome) => outcome,
+            Err(reason) => return self.given_up(id, reason).await,
         };
         // What a write committed on the own database is shipped to the
         // Change history once it is answered: asked for now, not waited for
@@ -1686,6 +1720,25 @@ impl Work {
             self.target.unlogged(&self.in_flight, &error);
         }
         self.answer_of(outcome)
+    }
+
+    /// An operation given up for `reason` (its request ended, or its
+    /// Application was disabled) after its entry `id` was begun: the entry
+    /// is `failed` with the reason's word. The answer reaches no code when
+    /// the request is over; a disabled Application's is the disabled
+    /// answer.
+    async fn given_up(&self, id: i64, reason: crate::executor::Cancelled) -> Said {
+        let ending = Ending {
+            outcome: oplog::Outcome::Failed,
+            error: Some(reason.word()),
+            rows: None,
+            duration: None,
+            began_nothing: false,
+        };
+        if let Err(error) = self.log.finish(id, &ending).await {
+            self.target.unlogged(&self.in_flight, &error);
+        }
+        transaction::ended_answer(reason)
     }
 
     /// `history`, allowed: its entry written before anything is read, the
@@ -1708,13 +1761,29 @@ impl Work {
         };
         let started = tokio::time::Instant::now();
         let deadline = started + HISTORY_TIME;
+        // Given up with its request, as a statement is (the same signal).
+        let end = transaction::RequestEnd {
+            in_flight: &self.in_flight,
+            activity: self.activity,
+        };
         let read = tokio::time::timeout_at(
             deadline,
-            self.own
-                .read_history(&self.in_flight.application, pool, read, label, deadline),
+            self.own.read_history(
+                &self.in_flight.application,
+                pool,
+                read,
+                label,
+                deadline,
+                &end,
+            ),
         )
         .await
         .unwrap_or(Err(Failure::Limit(crate::executor::Limit::Time)));
+        if read.is_err() && end.has_ended() {
+            return self
+                .given_up(id, transaction::ended_reason(&self.in_flight))
+                .await;
+        }
         let duration = Some(started.elapsed());
         let (changes, answer, error) = match read {
             Ok(read) => (Some(read.changes), Said::changes(read.answer), None),
@@ -1746,14 +1815,14 @@ impl Work {
 
     /// A statement in its transaction, on the transaction's connection
     /// `held`: checked, logged and run as any statement is, its time cut at
-    /// the transaction's `cap`. If the request ends (`alive` answers) before
+    /// the transaction's `cap`. If the request ends (`end` says so) before
     /// or while it runs, it is given up. Answers what Application code
     /// receives, and what became of the transaction.
     async fn run_in_transaction(
         self,
         held: &mut Held<'_>,
         cap: tokio::time::Instant,
-        alive: &mut oneshot::Receiver<()>,
+        end: transaction::RequestEnd<'_>,
     ) -> (Said, transaction::After) {
         if let Err(refused) = check::check_parsed(&self.parsed) {
             let answer = self.failed_unsent(Failed::statement(&refused)).await;
@@ -1776,7 +1845,7 @@ impl Work {
         };
         // The request may have ended while the entry was written: then
         // nothing is sent.
-        if transaction::has_ended(alive) {
+        if end.has_ended() {
             if let Err(error) = self.log.finish(id, &request_ended).await {
                 self.target.unlogged(&self.in_flight, &error);
             }
@@ -1784,26 +1853,27 @@ impl Work {
             return (Failed::no_transaction().into(), after);
         }
         let written = Verbatim::as_written(&self.sql);
-        let ran = tokio::select! {
-            biased;
-            _ = &mut *alive => None,
-            outcome = held.run(
-                written.sql(),
-                &self.params,
-                self.values,
-                cap
-            ) => Some(outcome),
-        };
-        let Some(outcome) = ran else {
-            // The request ended while the statement ran: what the
-            // connection is doing is not known, so it is stopped.
-            if let Err(error) = self.log.finish(id, &request_ended).await {
-                self.target.unlogged(&self.in_flight, &error);
+        let ran = held
+            .run_until(written.sql(), &self.params, self.values, cap, &end)
+            .await;
+        let outcome = match ran {
+            Ok(outcome) => outcome,
+            Err(reason) => {
+                // The request ended while the statement ran: the executor
+                // cancelled it (and ended it from outside past the grace),
+                // and the transaction is over.
+                let ending = Ending {
+                    error: Some(reason.word()),
+                    ..request_ended
+                };
+                if let Err(error) = self.log.finish(id, &ending).await {
+                    self.target.unlogged(&self.in_flight, &error);
+                }
+                return (
+                    Failed::no_transaction().into(),
+                    transaction::After::Ended(reason.word()),
+                );
             }
-            return (
-                Failed::no_transaction().into(),
-                transaction::After::Abandoned,
-            );
         };
         let ending = self.ending_of(&outcome);
         if let Err(error) = self.log.finish(id, &ending).await {

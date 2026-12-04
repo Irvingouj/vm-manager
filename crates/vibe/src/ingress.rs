@@ -651,10 +651,14 @@ impl Ingress {
             body,
         };
 
+        // While the code answers, the connection's own life limit waits:
+        // the request's limits bound this time (`request-time` up to 300 s).
+        let answering = control.as_ref().map(SentControl::answering);
         let outcome = self
             .runner
             .run(Arc::clone(&in_flight), serving, request, asked_tx)
             .await;
+        drop(answering);
         // How the body ended, when it has: a failure found before the
         // answer was decided is the platform's to answer for, whatever the
         // code did; one found later ends the connection, which the client

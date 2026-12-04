@@ -48,6 +48,7 @@ use parking_lot::Mutex;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 
+use crate::application_name::ApplicationName;
 use crate::limits::{Current, LimitSet};
 use crate::log;
 use crate::platform_db::{Cause, sql};
@@ -103,10 +104,6 @@ pub struct Limits {
     pub checkout: Duration,
     /// The longest opening a connection may take, login included.
     pub connect: Duration,
-    /// After a cancel, how long the connection has to come back before its
-    /// backend is ended from another connection; also the time allowed for
-    /// ending a transaction.
-    pub grace: Duration,
 }
 
 impl Default for Limits {
@@ -115,21 +112,86 @@ impl Default for Limits {
             size: 8,
             checkout: Duration::from_secs(5),
             connect: Duration::from_secs(5),
-            grace: Duration::from_secs(2),
         }
+    }
+}
+
+/// The grace: after a cancel, how long a statement has to end before its
+/// connection is ended from outside (blackbox/CONTRACT.md, "Limits per
+/// request: A statement that does not end when it is cancelled"; chosen by
+/// the agent, not a limit of the table); also the time allowed for ending a
+/// transaction. Said once, here.
+pub const GRACE: Duration = Duration::from_secs(2);
+
+/// How long ending a connection from outside may take, the connection that
+/// sends `pg_terminate_backend` opened and answered: past it the database is
+/// taken not to answer, and the connection is dropped from the program's
+/// side (`how` `dropped`).
+pub const END_FROM_OUTSIDE: Duration = Duration::from_secs(5);
+
+words! {
+    /// Why a statement was cancelled: the `reason` of the program's
+    /// `statement-terminated` record (blackbox/CONTRACT.md, "A statement
+    /// that does not end when it is cancelled"). Every cancel takes the one
+    /// path of [`Connection::stop`](wire::Connection) with one of these.
+    Cancelled {
+        Time => "time",
+        Rows => "rows",
+        Bytes => "bytes",
+        TransactionTime => "transaction-time",
+        RequestEnded => "request-ended",
+        ApplicationDisabled => "application-disabled",
+    }
+}
+
+impl Cancelled {
+    /// The cancel of a statement that reached `limit`.
+    #[must_use]
+    pub fn of_limit(limit: Limit) -> Self {
+        match limit {
+            Limit::Rows => Self::Rows,
+            Limit::Bytes => Self::Bytes,
+            Limit::Time => Self::Time,
+        }
+    }
+}
+
+words! {
+    /// How a statement past its grace was ended from outside: the database
+    /// ended its connection, or did not answer within
+    /// [`END_FROM_OUTSIDE`] and the connection was dropped.
+    EndedHow {
+        Ended => "ended",
+        Dropped => "dropped",
+    }
+}
+
+/// What gives up a statement before its end, and why: the one signal of a
+/// request's end and of its Application's disable (crate::gateway's
+/// `RequestEnd`), or none ([`Never`]). Asked anew for each wait.
+pub trait GiveUp: Sync {
+    /// Ends when what runs is to be given up, with the reason.
+    fn given_up(&self) -> impl Future<Output = Cancelled> + Send;
+}
+
+/// Nothing gives the statement up but its own limits.
+#[derive(Clone, Copy, Debug)]
+pub struct Never;
+
+impl GiveUp for Never {
+    fn given_up(&self) -> impl Future<Output = Cancelled> + Send {
+        std::future::pending()
     }
 }
 
 /// What one statement runs under, taken when it begins: the three limits of
 /// a statement (blackbox/CONTRACT.md, "Operations on a shared database":
-/// `statement-time`, `statement-rows`, `statement-size`) and the pool's
-/// grace after a cancel.
+/// `statement-time`, `statement-rows`, `statement-size`). The grace after a
+/// cancel is [`GRACE`].
 #[derive(Clone, Copy, Debug)]
 pub struct RunLimits {
     /// The longest a statement may run, from when it is sent.
     pub statement: Duration,
-    /// After a cancel, how long the connection has to come back.
-    pub grace: Duration,
     /// The most rows a result may have.
     pub max_rows: usize,
     /// The most bytes a result's rows may take as they arrive.
@@ -137,12 +199,11 @@ pub struct RunLimits {
 }
 
 impl RunLimits {
-    /// The statement limits of `set`, with `grace`.
+    /// The statement limits of `set`.
     #[must_use]
-    pub fn of(set: LimitSet, grace: Duration) -> Self {
+    pub fn of(set: LimitSet) -> Self {
         Self {
             statement: set.statement_time(),
-            grace,
             max_rows: set.statement_rows(),
             max_bytes: set.statement_bytes(),
         }
@@ -411,10 +472,10 @@ impl Pool {
 
     /// What a statement that begins now runs under: the installation's
     /// three limits of a statement as they are now (crate::limits), read
-    /// from memory, and the pool's grace.
+    /// from memory.
     #[must_use]
     pub fn run_limits(&self) -> RunLimits {
-        RunLimits::of(self.current.now(), self.limits.grace)
+        RunLimits::of(self.current.now())
     }
 
     /// The same pool, attaching a signed identity with `key` to every
@@ -436,22 +497,21 @@ impl Pool {
         values: Values,
         label: Label<'_>,
     ) -> Outcome {
-        let never = std::future::pending::<()>();
         match self
-            .run_until(level, sql, params, values, label, never)
+            .run_until(level, sql, params, values, label, &Never)
             .await
         {
-            Some(outcome) => outcome,
-            None => unavailable(),
+            Ok(outcome) => outcome,
+            Err(_) => unavailable(),
         }
     }
 
-    /// [`Pool::run`], given up when `stop` ends first (the Application was
-    /// disabled, blackbox/CONTRACT.md, "What Platform administrators see
-    /// and stop: Requests in flight"): what runs is cancelled, the
-    /// connection closed (its backend ended from another connection if it
-    /// does not come back within the grace period), nothing committed, and
-    /// `None` answered.
+    /// [`Pool::run`], given up when `stop` says so first (its request
+    /// ended, or its Application was disabled: blackbox/CONTRACT.md,
+    /// "Limits per request: When a request ends, what it left under way is
+    /// ended"): what runs is cancelled, the connection closed (ended from
+    /// outside if it has not come back within [`GRACE`]), nothing
+    /// committed, and the reason answered.
     pub async fn run_until(
         &self,
         level: Level,
@@ -459,28 +519,27 @@ impl Pool {
         params: &[Param],
         values: Values,
         label: Label<'_>,
-        stop: impl Future<Output = ()>,
-    ) -> Option<Outcome> {
+        stop: &impl GiveUp,
+    ) -> Result<Outcome, Cancelled> {
         if !self.levels.permit(level) {
             self.report("an operation of a level this login is not for");
-            return Some(unavailable());
+            return Ok(unavailable());
         }
-        let mut stop = std::pin::pin!(stop);
         let checkout = self.limits.checkout;
         let acquired = tokio::select! {
             biased;
-            () = &mut stop => return None,
+            reason = stop.given_up() => return Err(reason),
             acquired = tokio::time::timeout(checkout, self.permits.acquire()) => acquired,
         };
         let Ok(Ok(_permit)) = acquired else {
             self.report("no connection was free in time");
-            return Some(unavailable());
+            return Ok(unavailable());
         };
         let (mut connection, stage) = match self.take_idle() {
             Some(connection) => (connection, Stage::Reused),
-            None => match self.open().await {
+            None => match self.open_until(stop).await? {
                 Ok(connection) => (connection, Stage::Opened),
-                Err(_) => return Some(unavailable()),
+                Err(_) => return Ok(unavailable()),
             },
         };
         let operation = wire::Operation {
@@ -491,48 +550,54 @@ impl Pool {
             label,
             key: self.key.as_deref(),
         };
+        let whose = Some(label.application);
         // The statement's limits, as they are now: once, for it and for its
         // one try again on a new connection.
         let limits = self.run_limits();
         let ran = tokio::select! {
             biased;
-            () = &mut stop => None,
-            run = connection.operate(&operation, &limits) => Some(run),
+            reason = stop.given_up() => Err(reason),
+            run = connection.operate(&operation, &limits) => Ok(run),
         };
-        let Some(mut run) = ran else {
-            self.halt(connection).await;
-            return None;
+        let mut run = match ran {
+            Ok(run) => run,
+            Err(reason) => {
+                self.halt(connection, reason, whose).await;
+                return Err(reason);
+            }
         };
         if run.left == wire::Left::Stale && stage == Stage::Reused {
             // An idle connection the server had closed: the statement did
             // not reach it (and nothing is committed without the host's own
             // COMMIT), so it goes once more on a new one.
             drop(connection);
-            connection = match self.open().await {
+            connection = match self.open_until(stop).await? {
                 Ok(connection) => connection,
-                Err(_) => return Some(unavailable()),
+                Err(_) => return Ok(unavailable()),
             };
             let ran = tokio::select! {
                 biased;
-                () = &mut stop => None,
-                run = connection.operate(&operation, &limits) => Some(run),
+                reason = stop.given_up() => Err(reason),
+                run = connection.operate(&operation, &limits) => Ok(run),
             };
-            let Some(again) = ran else {
-                self.halt(connection).await;
-                return None;
+            run = match ran {
+                Ok(run) => run,
+                Err(reason) => {
+                    self.halt(connection, reason, whose).await;
+                    return Err(reason);
+                }
             };
-            run = again;
         }
         if matches!(run.result, Err(Failure::Unavailable)) {
             self.report("the connection failed during the statement");
         }
-        if let Some(process_id) = run.stuck {
+        if let Some(stuck) = run.stuck {
             drop(connection);
-            self.terminate(process_id).await;
+            self.end_from_outside(stuck, whose).await;
         } else if run.left.is_reusable() {
             self.give_back(connection);
         }
-        Some(Outcome {
+        Ok(Outcome {
             duration: run
                 .sent
                 .map(|sent| run.ended.saturating_duration_since(sent)),
@@ -540,15 +605,21 @@ impl Pool {
         })
     }
 
-    /// A connection given up in the middle of an operation: what runs is
-    /// cancelled, it is closed (which rolls back), and its backend ended
-    /// from another connection if it does not come back within the grace
-    /// period.
-    async fn halt(&self, mut connection: Connection) {
-        let stuck = connection.halt(self.limits.grace).await;
+    /// A connection given up in the middle of an operation, for `reason`:
+    /// what runs is cancelled, it is closed (which rolls back), and ended
+    /// from outside if it does not come back within [`GRACE`]. It is never
+    /// given back to the pool: the permit its caller holds is freed when
+    /// the caller returns, and the next operation opens a new connection.
+    async fn halt(
+        &self,
+        mut connection: Connection,
+        reason: Cancelled,
+        whose: Option<&ApplicationName>,
+    ) {
+        let stuck = connection.halt(reason).await;
         drop(connection);
-        if let Some(process_id) = stuck {
-            self.terminate(process_id).await;
+        if let Some(stuck) = stuck {
+            self.end_from_outside(stuck, whose).await;
         }
     }
 
@@ -559,6 +630,23 @@ impl Pool {
         self.checkout_or_cause(level)
             .await
             .map_err(|_| Failure::Unavailable)
+    }
+
+    /// [`Pool::checkout`], left at once when `stop` gives the operation up
+    /// while it waits for a place or for its connection to open
+    /// (blackbox/CONTRACT.md, "A call that is still waiting when its request
+    /// ends stops waiting at once"): the place is not taken, and a
+    /// connection half made is dropped, which closes it.
+    pub async fn checkout_until(
+        &self,
+        level: Level,
+        stop: &impl GiveUp,
+    ) -> Result<Result<Held<'_>, Failure>, Cancelled> {
+        tokio::select! {
+            biased;
+            reason = stop.given_up() => Err(reason),
+            held = self.checkout(level) => Ok(held),
+        }
     }
 
     /// [`Pool::checkout`], saying why it could not (the local run says it).
@@ -582,6 +670,7 @@ impl Pool {
             level,
             connection: Some(connection),
             stage,
+            whose: None,
         })
     }
 
@@ -594,6 +683,21 @@ impl Pool {
                 self.report(error.describe());
                 Failure::Unavailable
             })
+    }
+
+    /// [`Pool::open`], left at once when `stop` gives the operation up
+    /// (blackbox/CONTRACT.md, "A call that is still waiting when its request
+    /// ends stops waiting at once"): the connection half made is dropped,
+    /// which closes it, and nothing was sent on it.
+    async fn open_until(
+        &self,
+        stop: &impl GiveUp,
+    ) -> Result<Result<Connection, Failure>, Cancelled> {
+        tokio::select! {
+            biased;
+            reason = stop.given_up() => Err(reason),
+            opened = self.open() => Ok(opened),
+        }
     }
 
     /// [`Pool::open`], saying why it could not.
@@ -614,23 +718,48 @@ impl Pool {
             })
     }
 
-    /// Ends the backend `process_id` from a connection of its own, as the
-    /// same login (a role may end its own backends), within the connect
-    /// limit and the grace period.
-    async fn terminate(&self, process_id: i32) {
-        let ended = async {
-            let mut connection = Connection::open(&self.target, self.limits.connect).await?;
+    /// Ends from outside a statement that did not come back within the
+    /// grace after its cancel (blackbox/CONTRACT.md, "A statement that does
+    /// not end when it is cancelled"): its backend is ended by
+    /// `pg_terminate_backend` from a connection of its own, as the same
+    /// login (a role may end its own backends), all within
+    /// [`END_FROM_OUTSIDE`]; past that the database is taken not to answer
+    /// and what is left is the connection already closed from the
+    /// program's side (`dropped`). The one place a statement is ended from
+    /// outside, so the one place its `statement-terminated` record is made:
+    /// the Application `whose` it is, as its caller gave it, and the
+    /// Resource this pool is for (none for an own database).
+    ///
+    /// The caller has dropped the stuck connection already and holds its
+    /// permit until this returns: the connection never goes back to the
+    /// pool, and the next operation opens a new one, so the pool's size is
+    /// kept by its permits, not by its connections.
+    async fn end_from_outside(&self, stuck: wire::Stuck, whose: Option<&ApplicationName>) {
+        let process_id = stuck.process_id;
+        let ended = tokio::time::timeout(END_FROM_OUTSIDE, async {
+            let mut connection = Connection::open(&self.target, END_FROM_OUTSIDE).await?;
             let sql = sql!(
                 "SELECT pg_terminate_backend({process_id})",
                 process_id = process_id
             );
-            tokio::time::timeout(self.limits.grace, connection.simple(sql.sql()))
-                .await
-                .map_err(|_| WireError::TimedOut)?
+            connection.simple(sql.sql()).await
+        })
+        .await;
+        let how = if matches!(ended, Ok(Ok(true))) {
+            EndedHow::Ended
+        } else {
+            self.report("a statement past its grace could not be ended from outside");
+            EndedHow::Dropped
         };
-        if !matches!(ended.await, Ok(true)) {
-            self.report("a statement past its limit could not be ended");
-        }
+        log::report(&StatementTerminated {
+            application: whose,
+            resource: match &self.source {
+                Source::Resource(resource) => Some(resource),
+                Source::OwnDatabase(_) => None,
+            },
+            reason: stuck.reason,
+            how,
+        });
     }
 
     /// A record in the program's log. Names the Resource or the
@@ -646,6 +775,19 @@ impl Pool {
                 problem,
             }),
         }
+    }
+
+    /// The permits free now: the pool's size less the connections in use
+    /// (for the races below the seam, `runner::race_tests`).
+    #[cfg(test)]
+    pub(crate) fn free_in_tests(&self) -> usize {
+        self.permits.available_permits()
+    }
+
+    /// The connections idle now, kept to serve the next operation.
+    #[cfg(test)]
+    pub(crate) fn idle_in_tests(&self) -> usize {
+        self.idle.lock().len()
     }
 
     fn take_idle(&self) -> Option<Connection> {
@@ -672,6 +814,10 @@ pub struct Held<'p> {
     /// `None` once given up: the transaction is over.
     connection: Option<Connection>,
     stage: Stage,
+    /// The Application whose transaction it is, from its label at
+    /// [`Held::begin`], for a `statement-terminated` record; none for the
+    /// Structure puller's.
+    whose: Option<ApplicationName>,
 }
 
 /// Where a held connection is in its transaction. A transaction is begun
@@ -730,6 +876,24 @@ impl Held<'_> {
             .map_err(|_| Failure::Unavailable)
     }
 
+    /// [`Held::begin`], left at once when `stop` gives the transaction up
+    /// before it has begun (blackbox/CONTRACT.md, "A call that is still
+    /// waiting when its request ends stops waiting at once"). The caller
+    /// then halts it ([`Held::halt`]): what the connection was sent is
+    /// cancelled and the connection is never used again.
+    pub async fn begin_until(
+        &mut self,
+        isolation: Option<Isolation>,
+        label: Label<'_>,
+        stop: &impl GiveUp,
+    ) -> Result<Result<Duration, Failure>, Cancelled> {
+        tokio::select! {
+            biased;
+            reason = stop.given_up() => Err(reason),
+            began = self.begin(isolation, label) => Ok(began),
+        }
+    }
+
     /// [`Held::begin`], saying why it could not (the local run says it).
     pub async fn begin_or_cause(
         &mut self,
@@ -744,6 +908,8 @@ impl Held<'_> {
         };
         let limit = self.pool.current.now().statement_time();
         let started = Instant::now();
+        // The name is an `Arc`: shared, not copied.
+        self.whose = Some(label.application.clone());
         let Some(connection) = self.connection.as_mut() else {
             return Err(Cause::Connection);
         };
@@ -818,8 +984,13 @@ impl Held<'_> {
             max_bytes,
             ..self.pool.run_limits()
         };
-        self.run_within(sql, params, Values::Text, cap, &limits)
+        match self
+            .run_within(sql, params, Values::Text, cap, &limits, &Never)
             .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => unavailable(),
+        }
     }
 
     /// Whether the transaction is still open on its connection.
@@ -845,11 +1016,30 @@ impl Held<'_> {
         values: Values,
         cap: Instant,
     ) -> Outcome {
-        let limits = self.pool.run_limits();
-        self.run_within(sql, params, values, cap, &limits).await
+        match self.run_until(sql, params, values, cap, &Never).await {
+            Ok(outcome) => outcome,
+            Err(_) => unavailable(),
+        }
     }
 
-    /// [`Held::run`] under `limits`.
+    /// [`Held::run`], given up when `stop` says so first (as
+    /// [`Pool::run_until`]): what runs is cancelled, the transaction is
+    /// over (rolled back, its connection closed and ended from outside past
+    /// the grace), and the reason answered.
+    pub async fn run_until(
+        &mut self,
+        sql: &str,
+        params: &[Param],
+        values: Values,
+        cap: Instant,
+        stop: &impl GiveUp,
+    ) -> Result<Outcome, Cancelled> {
+        let limits = self.pool.run_limits();
+        self.run_within(sql, params, values, cap, &limits, stop)
+            .await
+    }
+
+    /// [`Held::run_until`] under `limits`.
     async fn run_within(
         &mut self,
         sql: &str,
@@ -857,16 +1047,32 @@ impl Held<'_> {
         values: Values,
         cap: Instant,
         limits: &RunLimits,
-    ) -> Outcome {
+        stop: &impl GiveUp,
+    ) -> Result<Outcome, Cancelled> {
         let Some(connection) = self.connection.as_mut() else {
-            return unavailable();
+            return Ok(unavailable());
         };
         let statement = wire::Statement {
             sql,
             params,
             values,
         };
-        let run = connection.statement(&statement, limits, cap).await;
+        let ran = tokio::select! {
+            biased;
+            reason = stop.given_up() => Err(reason),
+            run = connection.statement(&statement, limits, cap) => Ok(run),
+        };
+        let run = match ran {
+            Ok(run) => run,
+            Err(reason) => {
+                if let Some(connection) = self.connection.take() {
+                    self.pool
+                        .halt(connection, reason, self.whose.as_ref())
+                        .await;
+                }
+                return Err(reason);
+            }
+        };
         if matches!(run.result, Err(Failure::Unavailable)) {
             self.pool
                 .report("the connection failed during a statement in a transaction");
@@ -880,16 +1086,16 @@ impl Held<'_> {
             };
         } else {
             self.connection = None;
-            if let Some(process_id) = run.stuck {
-                self.pool.terminate(process_id).await;
+            if let Some(stuck) = run.stuck {
+                self.pool.end_from_outside(stuck, self.whose.as_ref()).await;
             }
         }
-        Outcome {
+        Ok(Outcome {
             duration: run
                 .sent
                 .map(|sent| run.ended.saturating_duration_since(sent)),
             result: run.result,
-        }
+        })
     }
 
     /// Ends the transaction: `COMMIT` for [`Finish::Commit`], else `ROLLBACK`, with
@@ -908,28 +1114,24 @@ impl Held<'_> {
         } else {
             wire::Checking::Unchecked
         };
-        let ended = connection
-            .end_transaction(finish, checking, self.pool.limits.grace)
-            .await;
+        let ended = connection.end_transaction(finish, checking, GRACE).await;
         if ended.left == wire::Left::Reusable {
             self.pool.give_back(connection);
         }
         ended.result
     }
 
-    /// Ends a transaction whose connection was left in an unknown state (a
-    /// statement given up halfway): cancels what runs, waits up to the
-    /// grace period for it, rolls back, and closes the connection; if it
-    /// did not come back, its backend is ended from another connection.
-    pub async fn halt(mut self) {
-        let Some(mut connection) = self.connection.take() else {
+    /// Ends a transaction whose connection was left in an unknown state,
+    /// for `reason`: cancels what runs, waits up to [`GRACE`] for it, rolls
+    /// back, and closes the connection; if it did not come back, it is
+    /// ended from outside.
+    pub async fn halt(mut self, reason: Cancelled) {
+        let Some(connection) = self.connection.take() else {
             return;
         };
-        let stuck = connection.halt(self.pool.limits.grace).await;
-        drop(connection);
-        if let Some(process_id) = stuck {
-            self.pool.terminate(process_id).await;
-        }
+        self.pool
+            .halt(connection, reason, self.whose.as_ref())
+            .await;
     }
 
     /// Lets go of a connection on which nothing was begun: back to its pool.
@@ -946,6 +1148,18 @@ fn unavailable() -> Outcome {
     Outcome {
         result: Err(Failure::Unavailable),
         duration: None,
+    }
+}
+
+log::record_type! {
+    /// A statement that did not end within the grace after its cancel was
+    /// ended from outside (blackbox/CONTRACT.md, "A statement that does not
+    /// end when it is cancelled").
+    StatementTerminated<'a> = "statement-terminated", Warn {
+        application: Option<&'a ApplicationName>,
+        resource: Option<&'a crate::resource_name::ResourceName>,
+        reason: Cancelled,
+        how: EndedHow,
     }
 }
 
@@ -1084,7 +1298,7 @@ pub async fn probe(
     // defaults of a statement.
     let limits = RunLimits {
         statement,
-        ..RunLimits::of(LimitSet::DEFAULTS, Limits::default().grace)
+        ..RunLimits::of(LimitSet::DEFAULTS)
     };
     let mut connection = Connection::open(target, connect)
         .await

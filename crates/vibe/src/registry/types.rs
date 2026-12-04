@@ -203,6 +203,13 @@ impl Stop {
         self.fired.send_replace(true);
     }
 
+    /// Fires it, as a disable does: for the races below the seam
+    /// (`runner::race_tests`).
+    #[cfg(test)]
+    pub(crate) fn fire_in_tests(&self) {
+        self.fire();
+    }
+
     /// Whether it has been fired: the Application was disabled.
     pub fn is_stopped(&self) -> bool {
         *self.fired.borrow()

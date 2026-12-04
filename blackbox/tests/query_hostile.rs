@@ -571,8 +571,19 @@ fn many_queries_fired_without_awaiting_as_different_users_at_once_stay_with_thei
         .iter()
         .map(|(user, id, _)| (id.as_str(), user))
         .collect();
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    let entries = s.log();
+    // "None is `unfinished` 3 seconds after the last response" (the races
+    // between a request's end and what it left under way), with room.
+    let entries = blackbox::wait::poll_until(
+        std::time::Duration::from_secs(6),
+        std::time::Duration::from_millis(100),
+        || s.log(),
+        |entries| {
+            !entries.iter().any(|e| {
+                e["outcome"] == "unfinished"
+                    && e["request"].as_str().is_some_and(|r| users.contains_key(r))
+            })
+        },
+    );
     let mut per_request: HashMap<&str, usize> = HashMap::new();
     for entry in &entries {
         let Some(request) = entry["request"].as_str() else {
@@ -589,12 +600,30 @@ fn many_queries_fired_without_awaiting_as_different_users_at_once_stay_with_thei
             user.id
         );
         let granted = user.groups == [READERS];
-        let expected_outcome = if granted { "allowed" } else { "refused" };
-        assert_eq!(
-            entry["outcome"].as_str(),
-            Some(expected_outcome),
-            "expected {:?}'s query {expected_outcome}, got {entry}",
-            user.id
+        let unawaited = results
+            .iter()
+            .any(|(_, id, answers)| id == request && answers.is_none());
+        // A granted query its request fired and did not await is `allowed`
+        // when it ended before the request did, else `failed`
+        // `request-ended` ("When a request ends, what it left under way is
+        // ended").
+        let outcome = (entry["outcome"].as_str(), entry["error"].as_str());
+        let expected = if !granted {
+            outcome.0 == Some("refused")
+        } else if unawaited {
+            outcome.0 == Some("allowed") || outcome == (Some("failed"), Some("request-ended"))
+        } else {
+            outcome.0 == Some("allowed")
+        };
+        assert!(
+            expected,
+            "expected {:?}'s query {}, got {entry}",
+            user.id,
+            match (granted, unawaited) {
+                (false, _) => "refused",
+                (true, true) => "allowed or failed request-ended",
+                (true, false) => "allowed",
+            }
         );
         if !granted {
             assert_eq!(entry["reason"], "no-grant", "{entry}");

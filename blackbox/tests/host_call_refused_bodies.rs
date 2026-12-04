@@ -23,6 +23,11 @@
 //! measured one after the other on a fresh program after a small request
 //! that warms it. Three rounds.
 //!
+//! `request-operations` ("Limits per request: One request's calls, in
+//! all") is 10,000 by default, and a refused call counts: this test's
+//! program has it set to 20,000 through the API (as the `limits_*` tests
+//! set a limit), so that each request's 16,000 calls are all made.
+//!
 //! Time: in the driving session's run 16,000 awaited refusals took about 16 s
 //! of the request's 30, so with the 3 s hold the request ends about 19 s in,
 //! 11 s to spare; the count and the hold stay as they are (were the margin
@@ -55,6 +60,8 @@ const APP: &str = "refused-bodies";
 const LOCKED: &str = "locked";
 
 const REFUSED_PUTS: u64 = 16_000;
+/// `request-operations` for this test's program: [`REFUSED_PUTS`] and room.
+const REQUEST_OPERATIONS: u64 = 20_000;
 const REQUESTS: usize = 8;
 const HOLD_MS: u64 = 3_000;
 const WITHIN: u64 = 4 * 1024 * 1024;
@@ -68,6 +75,8 @@ fn refuser(n: usize) -> User {
 fn start() -> Storage {
     let s = Storage::ready_with(&VmOptions::new().memory_cap_mib(768));
     s.register(LOCKED);
+    // 16,000 calls a request, past the default 10,000 (see the head).
+    blackbox::limits::set(&s.vm, "request-operations", REQUEST_OPERATIONS);
     s.install(
         APP,
         "host-call-puts.js",

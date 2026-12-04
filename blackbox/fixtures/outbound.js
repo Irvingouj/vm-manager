@@ -33,7 +33,7 @@
 //       the request answers { started: true } after `ms` (200) while the
 //       client may still be sending (blackbox/tests/body_passed_on_request_ends.rs)
 //   GET /wait?ms=          answers { waited } after `ms`
-//                          (blackbox/tests/body_connection_limit.rs)
+//                          (blackbox/tests/body_served_across_connection_limit_timing.rs)
 //   POST /read-own-body?form=buffer|reader
 //       reads the request's own body itself, `arrayBuffer()` (form buffer)
 //       or a reader's `read()` until `done` (form reader), and prints

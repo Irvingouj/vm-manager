@@ -236,12 +236,23 @@ impl Limited {
 
     /// As [`Limited::start`], from these options (a memory cap, say).
     pub fn start_with(options: &crate::vm::VmOptions) -> Self {
+        Self::start_with_migrations(options, &[])
+    }
+
+    /// As [`Limited::start_with`], [`APP`]'s first Version also making
+    /// these migrations after the harness's first tables.
+    pub fn start_with_migrations(
+        options: &crate::vm::VmOptions,
+        more: &[crate::own_database::Migration],
+    ) -> Self {
         let own = crate::own_database::Own::start_with(options);
         own.create(APP);
+        let mut migrations = vec![crate::own_database::first_tables()];
+        migrations.extend(more.iter().cloned());
         let body = crate::own_database::version_body_with_migrations(
             &crate::vm::fixture_bundle("limits.js"),
             &[],
-            &[crate::own_database::first_tables()],
+            &migrations,
         );
         let sent = own.send_body(APP, &body);
         if sent.status != 201 {

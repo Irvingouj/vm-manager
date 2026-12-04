@@ -507,8 +507,14 @@ fn a_call_that_would_pass_the_256_mib_of_the_program_is_unavailable_at_once_unti
     program_scenario(&h);
 }
 
-/// How long the calls left behind sleep in the database.
-const SLEEP_LEFT: u32 = 1;
+/// How long the calls left behind would sleep in the database: far past
+/// the 3 seconds after its request's end within which a statement left
+/// behind is given up ("Limits per request: When a request ends, what it
+/// left under way is ended").
+const SLEEP_LEFT: u32 = 20;
+
+/// The 3 seconds of that sentence, with room for a loaded machine.
+const GIVEN_UP_WITHIN: Duration = Duration::from_secs(6);
 
 fn wait_until_the_sleepers_are_gone(h: &Calls) {
     for application in HOLDING.iter().chain([&PROBING]) {
@@ -519,26 +525,27 @@ fn wait_until_the_sleepers_are_gone(h: &Calls) {
 fn wait_until_the_sleepers_of_are_gone(h: &Calls, application: &str) {
     let own_database = h.own.own_database(application);
     let sql = own_database.superuser();
-    let mut quiet = 0;
-    let gone = wait::eventually_every(Duration::from_secs(60), Duration::from_millis(300), || {
-        let running = sql
-            .value(&format!(
-                "select count(*) from pg_stat_activity where datname = '{}' and query like '%pg_sleep({SLEEP_LEFT})%' and pid <> pg_backend_pid()",
-                own_database.name
-            ))
-            .and_then(|n| n.parse::<usize>().ok())
-            .unwrap_or(1);
-        quiet = if running == 0 { quiet + 1 } else { 0 };
-        quiet >= 3
+    let running = || {
+        sql.value(&format!(
+            "select count(*) from pg_stat_activity where datname = '{}' and query like '%pg_sleep({SLEEP_LEFT})%' and pid <> pg_backend_pid()",
+            own_database.name
+        ))
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(1)
+    };
+    let gone = wait::eventually_every(GIVEN_UP_WITHIN, Duration::from_millis(100), || {
+        running() == 0
     });
     assert!(
         gone,
-        "the test's own precondition: the sleeping statements the requests left behind were to end within 60 seconds"
+        "{application}: the sleeping statements the requests left behind ({SLEEP_LEFT} s each) were to be given up within 3 seconds of their request's end; {} still run",
+        running()
     );
 }
 
 /// Twenty requests one after another, four for each of the five
-/// Applications (63 MiB each: within an Application's share, 315 MiB in
+/// Applications (red until stage B of "Limits per request": a statement
+/// outside a transaction left behind runs on today) (63 MiB each: within an Application's share, 315 MiB in
 /// the program: more than its 256 MiB if they were not given back), each
 /// starting calls that wait with
 /// close to 16 MiB of arguments (15.75 MiB) and answering at once without
@@ -553,16 +560,43 @@ fn leave_calls_behind(h: &Calls, tx: bool) {
         ],
     });
     let applications: Vec<&str> = HOLDING.iter().copied().chain([PROBING]).collect();
+    let mut last = None;
     for n in 0..20 {
-        let (_, answer) = h.post_to(applications[n % 5], &alice(), "/abandon", &body);
+        let (response, answer) = h.post_to(applications[n % 5], &alice(), "/abandon", &body);
         assert_eq!(
             answer["abandoned"],
             json!(true),
             "request {n} (tx {tx}): expected the request to start its calls and answer at once, got {}",
             short(&answer)
         );
+        last = Some(response);
     }
     wait_until_the_sleepers_are_gone(h);
+    // Outside a transaction, the four statements of the last request were
+    // given up: each entry `failed` with `request-ended` (in a transaction
+    // they wait for one another, and only the one running is cut).
+    if tx {
+        return;
+    }
+    let last = last.unwrap();
+    let ended = wait::poll_until(
+        GIVEN_UP_WITHIN,
+        Duration::from_millis(100),
+        || {
+            h.own
+                .entries_of(&last)
+                .into_iter()
+                .filter(|e| e["operation"] == "query" && e["error"] == "request-ended")
+                .count()
+        },
+        |n| *n >= 4,
+    );
+    assert_eq!(
+        ended,
+        4,
+        "tx {tx}: the four left behind are `request-ended`: {:?}",
+        h.own.entries_of(&last)
+    );
 }
 
 #[test]

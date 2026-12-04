@@ -322,7 +322,7 @@ globalThis.default = {
       return json({ answer: await call("storage.put", argsFor(b, request.body)) });
     }
     if (url.pathname === "/wait") {
-      // GET /wait?ms=: answers after `ms` (blackbox/tests/body_connection_limit.rs).
+      // GET /wait?ms=: answers after `ms` (blackbox/tests/body_served_across_connection_limit_timing.rs).
       const ms = Number(url.searchParams.get("ms") || "0");
       await sleep(ms);
       return json({ waited: ms });

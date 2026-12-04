@@ -75,33 +75,35 @@ fn an_arguments_bound_of_a_made_up_name_has_a_null_operation() {
     assert!(!entry.to_string().contains("made-up-operation"), "{entry}");
 }
 
-/// Red now: the request's statement is answered `limit` `rows` after the
-/// request ended, and the entry has no `limits` (nor the `set`).
+/// A statement a request left behind is given up at the request's end
+/// ("When a request ends, what it left under way is ended"): its entry is
+/// `request-ended`, and the request's Logs entry has no limit of it, though
+/// it would have passed `statement-rows`. Red until stage B: today the
+/// statement runs on and its entry says `rows`.
 #[test]
-fn a_limit_reached_by_what_a_request_left_behind_is_in_no_entry() {
+fn a_statement_a_request_left_behind_is_request_ended_and_in_no_limits() {
     let h = Limited::start();
     set(h.vm(), "statement-rows", 5);
     let sql = blackbox::dev::percent_encode("select generate_series(1, 6) from pg_sleep(2)");
     let answer = h.get(&format!("/leave?sql={sql}"));
     answer.expect_status(200);
-    // The statement is answered after the request's `200` (it is not cut
-    // when its request ends, in this stage): its own Operation log entry,
-    // `rows`, says it was. What the code prints after its request ended may
-    // never run, so no printed line is waited for.
     let id = answer.request_id();
-    wait::until(
-        "the left-behind statement's Operation log entry",
-        Duration::from_secs(30),
-        Duration::from_millis(100),
-        || {
+    let entry_of_statement =
+        wait::within(Duration::from_secs(10), Duration::from_millis(100), || {
             let (entries, _) = every_entry(h.vm(), &format!("application={APP}"), 1000);
             entries
-                .iter()
-                .any(|e| e["request"] == id.as_str() && e["error"] == "rows")
-                .then_some(())
-        },
+                .into_iter()
+                .find(|e| e["request"] == id.as_str() && e["operation"] == "query")
+                .filter(|e| e["outcome"] != "pending" && e["outcome"] != "unfinished")
+                .ok_or(())
+        })
+        .unwrap_or_else(|()| panic!("no entry of the left-behind statement"));
+    assert_eq!(
+        (&entry_of_statement["outcome"], &entry_of_statement["error"]),
+        (&json!("failed"), &json!("request-ended")),
+        "{entry_of_statement}"
     );
-    let (entry, _) = wait_for_entry(&h.vm().api_as(&installer()), APP, &answer.request_id());
+    let (entry, _) = wait_for_entry(&h.vm().api_as(&installer()), APP, &id);
     assert_eq!(entry["limits"], json!([]), "{entry}");
 }
 

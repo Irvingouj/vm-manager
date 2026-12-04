@@ -5,6 +5,8 @@
 
 mod host;
 mod load;
+#[cfg(test)]
+mod race_tests;
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -742,6 +744,9 @@ fn record_uncaught(in_flight: &InFlight, reason: &str) {
     in_flight.collected.uncaught(reason);
 }
 
+/// Ends the request's resources: its transactions, its bodies and the
+/// signal every operation it left under way is given up by (also what the
+/// races below the seam end a request with, `race_tests`).
 fn end_request(in_flight: &InFlight) {
     end_request_with_response_stream(in_flight, None);
 }

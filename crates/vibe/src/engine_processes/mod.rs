@@ -1991,13 +1991,19 @@ async fn parse_arguments(bytes: Bytes) -> Option<Open> {
         .flatten()
 }
 
-/// How long an operation whose request is over is given to end by itself
-/// (blackbox/CONTRACT.md, "A host call's arguments are bounded": "it is not
-/// cut: at most its own time"). The operations have bounds of their own, the
-/// longest of which is the 60 seconds the Gateway waits for an answer at most
-/// (`ANSWER_WAIT`); this is that, said once here, as the one place the
-/// program's side of a call waits past the request's limit.
-const OPERATION_GRACE: Duration = Duration::from_secs(60);
+/// How long the exchange of a call whose request's time is over stays open
+/// for its operation's answer: a bound on a fault of the program's own, not
+/// on Application code. An operation still under way at its request's end
+/// is given up then (blackbox/CONTRACT.md, "Limits per request: When a
+/// request ends, what it left under way is ended"): a statement is
+/// cancelled, ended from outside past the grace (`executor::GRACE`, 2 s),
+/// which takes at most `executor::END_FROM_OUTSIDE` (5 s); a put and an
+/// outbound call end at once. Its entry is written then. This is that, with
+/// room: past it the exchange is let go (the operation's own task, which
+/// holds what the call holds, is the gateway's and ends by itself). Until
+/// stage B of the ticket on limits per request it was 60 seconds, the
+/// operation's own time.
+const OPERATION_GRACE: Duration = Duration::from_secs(15);
 
 /// Whether an invoke exchange's answer has been written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2085,9 +2091,10 @@ impl BodyFeed {
 /// before the question has ended, rightly.
 ///
 /// One rule for what the call becomes when the engine process lets go of it
-/// (its request ended, or its time did): the operation is not cut. It goes on
-/// until it answers, bounded by its own limits and, past the request's limit,
-/// by [`OPERATION_GRACE`]; what is written to the engine process after it let
+/// (its request ended, or its time did): this exchange does not cut the
+/// operation; the request's end gives it up where it runs (the gateway's
+/// one signal of a request's end). It goes on until it answers, bounded
+/// past the request's limit by [`OPERATION_GRACE`]; what is written to the engine process after it let
 /// go is nothing, and bodies whose pieces are not coming are not failed, for a
 /// body that stops because its request ended is not a body that failed (the
 /// operation says `request-ended` itself). The operation's task is owned: it
