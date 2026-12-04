@@ -265,12 +265,17 @@ pub struct SentControl {
     streaming: watch::Sender<bool>,
     /// A body being sent asked for the connection to end, now.
     cut: watch::Sender<u64>,
+    /// An Application's code is answering a request of this connection.
+    answering: watch::Sender<bool>,
 }
 
 /// What the connection's task watches (see [`crate::server`]).
 pub struct SentWatch {
     /// A body of this connection is being sent (the life limit waits).
     pub streaming: watch::Receiver<bool>,
+    /// An Application's code is answering a request of this connection (the
+    /// life limit waits: the request's own limits bound that time).
+    pub answering: watch::Receiver<bool>,
     /// A body being sent asked for the connection to end.
     pub cut: watch::Receiver<u64>,
 }
@@ -279,12 +284,30 @@ pub struct SentWatch {
 pub fn pair() -> SentPair {
     let (streaming, streaming_rx) = watch::channel(false);
     let (cut, cut_rx) = watch::channel(0_u64);
+    let (answering, answering_rx) = watch::channel(false);
     SentPair {
-        control: SentControl { streaming, cut },
+        control: SentControl {
+            streaming,
+            cut,
+            answering,
+        },
         watch: SentWatch {
             streaming: streaming_rx,
             cut: cut_rx,
+            answering: answering_rx,
         },
+    }
+}
+
+/// Held while an Application's code answers a request on a connection
+/// ([`SentControl::answering`]); its drop says the answer is decided.
+pub struct Answering {
+    answering: watch::Sender<bool>,
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        self.answering.send_replace(false);
     }
 }
 
@@ -303,6 +326,17 @@ impl SentControl {
     /// The body being sent has ended (or its connection has).
     fn done(&self) {
         self.streaming.send_replace(false);
+    }
+
+    /// An Application's code begins answering a request of this connection:
+    /// until the returned guard is dropped, the connection's life limit does
+    /// not run (blackbox/CONTRACT.md, "A request is served up to its
+    /// `request-time`": the request's own limits bound that time).
+    pub fn answering(&self) -> Answering {
+        self.answering.send_replace(true);
+        Answering {
+            answering: self.answering.clone(),
+        }
     }
 
     /// Ends the connection without a clean end: the client can tell by the

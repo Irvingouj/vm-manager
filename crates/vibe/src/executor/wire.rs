@@ -27,6 +27,7 @@ use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::oid;
+use super::{Cancelled, GRACE};
 use super::{
     Failure, Finish, IdentityKey, Isolation, Label, LabelActor, Level, Limit, Param, Rows,
     RunLimits, Target, Values, identity,
@@ -175,9 +176,24 @@ pub(super) struct Run {
     pub(super) ended: Instant,
     /// What is left of the connection.
     pub(super) left: Left,
-    /// The connection did not come back within the grace period after a
-    /// cancel: its backend must be ended from another connection.
-    pub(super) stuck: Option<i32>,
+    /// The connection did not come back within the grace after a cancel:
+    /// it must be ended from outside.
+    pub(super) stuck: Option<Stuck>,
+}
+
+/// When a statement's time is up, and what its cancel is for then.
+#[derive(Clone, Copy, Debug)]
+struct Deadline {
+    at: Instant,
+    reason: Cancelled,
+}
+
+/// A statement that did not come back within [`GRACE`] after its cancel:
+/// its backend, and why it was cancelled.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Stuck {
+    pub(super) process_id: i32,
+    pub(super) reason: Cancelled,
 }
 
 /// How a transaction ended, and what is left of its connection ([`Left::Closed`]
@@ -430,7 +446,7 @@ impl Connection {
     /// it is sent. Past any of them the statement is cancelled, its
     /// transaction rolled back, and the connection is never reused (a
     /// cancel may still be on its way). If it does not come back within
-    /// `limits.grace`, it is reported stuck. Nothing is committed unless
+    /// [`GRACE`], it is reported stuck. Nothing is committed unless
     /// the host sends `COMMIT`, so a connection dropped at any point rolls
     /// its transaction back.
     ///
@@ -509,7 +525,16 @@ impl Connection {
             Heard::Nothing
         };
         let status = match self
-            .read_answer(&mut result, &mut out, sent, deadline, heard, limits)
+            .read_answer(
+                &mut result,
+                &mut out,
+                sent,
+                Deadline {
+                    at: deadline,
+                    reason: Cancelled::Time,
+                },
+                heard,
+            )
             .await
         {
             Answered::Ready(status) => status,
@@ -537,7 +562,7 @@ impl Connection {
         } else {
             Checking::Unchecked
         };
-        let ended = self.end_transaction(finish, checking, limits.grace).await;
+        let ended = self.end_transaction(finish, checking, GRACE).await;
         let result = match (result, ended.result) {
             (Ok(_), Err(failure)) => Err(failure),
             (result, _) => result,
@@ -559,10 +584,13 @@ impl Connection {
         result: &mut Reading,
         out: &mut BytesMut,
         sent: Instant,
-        deadline: Instant,
+        deadline: Deadline,
         heard: Heard,
-        limits: &RunLimits,
     ) -> Answered {
+        let Deadline {
+            at: deadline,
+            reason: at_deadline,
+        } = deadline;
         let mut answered = heard == Heard::Something;
         loop {
             let row_limit = result.bytes_left();
@@ -579,7 +607,9 @@ impl Connection {
                         )
                     });
                 }
-                Err(_) => return Answered::Over(self.stop(Limit::Time, sent, limits.grace).await),
+                Err(_) => {
+                    return Answered::Over(self.stop(Limit::Time, at_deadline, sent).await);
+                }
             };
             answered = true;
             match result.take(incoming, out) {
@@ -595,7 +625,9 @@ impl Connection {
                 }
                 Step::Ready(status) => return Answered::Ready(status),
                 Step::Limit(limit) => {
-                    return Answered::Over(self.stop(limit, sent, limits.grace).await);
+                    return Answered::Over(
+                        self.stop(limit, Cancelled::of_limit(limit), sent).await,
+                    );
                 }
                 Step::Broken => {
                     return Answered::Over(self.ended(
@@ -744,17 +776,21 @@ impl Connection {
             return self.ended(Err(Failure::Unavailable), None, Left::Closed);
         }
         let sent = Instant::now();
-        let deadline = (sent + limits.statement).min(cap);
+        // Cut at the transaction's cap when that comes first: still the
+        // answer `time`, cancelled for `transaction-time`.
+        let own = sent + limits.statement;
+        let at = own.min(cap);
+        let deadline = Deadline {
+            at,
+            reason: if at == own {
+                Cancelled::Time
+            } else {
+                Cancelled::TransactionTime
+            },
+        };
         let mut result = Reading::new(limits, 0, statement.values);
         let status = match self
-            .read_answer(
-                &mut result,
-                &mut out,
-                sent,
-                deadline,
-                Heard::Something,
-                limits,
-            )
+            .read_answer(&mut result, &mut out, sent, deadline, Heard::Something)
             .await
         {
             Answered::Ready(status) => status,
@@ -775,12 +811,12 @@ impl Connection {
     }
 
     /// Stops what the connection is doing, as [`Connection::stop`] does,
-    /// whatever state it was left in: cancels, waits up to `grace` for it to
-    /// come back, and rolls back. Answers the backend to end from another
-    /// connection if it did not come back; the connection is not to be used
-    /// again either way.
-    pub(super) async fn halt(&mut self, grace: Duration) -> Option<i32> {
-        self.stop(Limit::Time, Instant::now(), grace).await.stuck
+    /// whatever state it was left in, for `reason`: cancels, waits up to
+    /// [`GRACE`] for it to come back, and rolls back. Answers what to end
+    /// from outside if it did not come back; the connection is not to be
+    /// used again either way.
+    pub(super) async fn halt(&mut self, reason: Cancelled) -> Option<Stuck> {
+        self.stop(Limit::Time, reason, Instant::now()).await.stuck
     }
 
     /// Begins the operation's transaction, sets the label, and answers the
@@ -921,11 +957,18 @@ impl Connection {
         }
     }
 
-    /// Past a limit: cancels the statement and waits up to `grace` for the
-    /// connection to come back, discarding what arrives.
-    async fn stop(&mut self, limit: Limit, sent: Instant, grace: Duration) -> Run {
+    /// The one path that cancels a statement, for every reason (a limit,
+    /// the transaction's time, the request's end, the disable): cancels it
+    /// and waits up to [`GRACE`] for the connection to come back,
+    /// discarding what arrives. The answer is the limit `limit`; one that
+    /// does not come back is answered [`Stuck`], with `reason`, to be ended
+    /// from outside ([`Pool`](super::Pool)'s `end_from_outside`).
+    async fn stop(&mut self, limit: Limit, reason: Cancelled, sent: Instant) -> Run {
         let ended = Instant::now();
-        let grace = ended + grace;
+        let grace = ended + GRACE;
+        let stuck = self
+            .process_id
+            .map(|process_id| Stuck { process_id, reason });
         let cancelled = match self.process_id {
             Some(process_id) => timeout_at(grace, cancel(self.peer, process_id, self.secret_key))
                 .await
@@ -947,7 +990,7 @@ impl Connection {
                     sent: Some(sent),
                     ended,
                     left: Left::Closed,
-                    stuck: self.process_id,
+                    stuck,
                 };
             }
         }
@@ -956,7 +999,7 @@ impl Connection {
             sent: Some(sent),
             ended,
             left: Left::Closed,
-            stuck: if back { None } else { self.process_id },
+            stuck: if back { None } else { stuck },
         }
     }
 

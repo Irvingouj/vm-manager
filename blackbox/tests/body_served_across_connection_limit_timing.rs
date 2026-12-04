@@ -1,56 +1,55 @@
-//! The platform closes a connection at its limit while the client is still
-//! sending the body: the body has failed, not ended (CONTRACT.md, "Outbound
-//! calls", "Time", the end of the paragraph on a body the platform reads for
-//! the code: "And it holds when it is the platform that closes the connection
-//! while the client is still sending the body: a connection is open for at
-//! most 60 seconds under `vibe serve` ("What an Application is handed": the
-//! limit on one connection's life), and a request in flight on it when that
-//! time passes loses its client as if the client had gone away: the code runs
-//! on, and its request's body has failed, not ended"; ticket #100).
+//! A request in flight when its connection reaches its 60 seconds is served
+//! to its end, its body read whole (CONTRACT.md, "Outbound calls", "Time":
+//! "From that ticket the limit does not run while an Application's code is
+//! answering a request on the connection ... A request in flight when a
+//! connection reaches its 60 seconds is served to its end, its body read
+//! whole"; "Limits per request: When a request ends, what it left under way
+//! is ended": "a kept connection that is 50 seconds old serves a request of
+//! 20 seconds whole ...; after the answer the connection has its 60 seconds
+//! again"). Until stage B of the ticket on limits per request the platform
+//! closed the connection under the request at its 60 seconds and the body
+//! failed (the sentence this file tested before, as
+//! `body_connection_limit.rs`).
 //!
-//! One kept connection (HTTP/1.1 keep-alive) a round. Its 60 seconds count
-//! from when it was accepted, whatever was served on it, so it is kept busy:
-//! request 1 and request 2 each `GET /wait?ms=24000` (answered after 24 s,
-//! the request's own limit is 30), which brings it to about 48 s; then, at
-//! once, request 3 on the same connection: a `POST` whose body is sent in
-//! pieces of 16 KiB, one every 250 ms, for up to 25 s, never whole (the
-//! connection is closed under it at about 60 s). A write that fails, or an
-//! end of the connection read, is the expected end of the client's part. For
-//! every connection the test asserts that the platform did close it between
-//! 55 and 70 seconds after it was opened, while request 3 was in flight
-//! (otherwise it did not test what it says: `the connection was not closed
-//! under the request`, with the times).
+//! One kept connection (HTTP/1.1 keep-alive) a round, brought to about 48 s
+//! by two requests (`GET /wait?ms=24000`, the request's own limit is 30);
+//! then, at once, request 3 on the same connection: a `POST` whose body of
+//! 1 MiB is sent in pieces of 16 KiB, one every 250 ms (about 16 s, so
+//! across the connection's 60 seconds and ended before the request's own
+//! 30). Each request 3 is answered `200` after the connection is more than
+//! 60 seconds old.
 //!
 //! Three kinds of request 3, each with the body's length said both ways
-//! (chunked; `content-length: 4194304`), two connections each, 12 in all,
-//! at the same time on threads of their own (the test takes about 80
-//! seconds):
+//! (chunked; `content-length: 1048576`), two connections each, 12 in all,
+//! at the same time on threads of their own:
 //!
 //! - the code reads the body itself (`/read-own-body`, both forms): its
-//!   `printed` record says `rejected`, never `read whole <n>` or `stream
-//!   done <n>`;
+//!   `printed` record says `read whole 1048576` or `stream done 1048576`;
 //! - the body given to a put that is awaited, a file already at the key: its
-//!   entry `failed` with `error` `body-failed` within 15 s of the
-//!   connection's end, never `allowed`; the file as it was; `.vibe-staging/`
-//!   empty;
-//! - the body passed on to a `fetch` that is awaited: the entry `failed`
-//!   with `error` `body-failed`, never `allowed`; the far server has no
-//!   record of the round's path with `body_complete` true.
+//!   entry `allowed`; the file is the new body; `.vibe-staging/` empty;
+//! - the body passed on to a `fetch` that is awaited: the far server has the
+//!   round's path with `body_complete` true.
 //!
-//! Collected: one failure at the end with every failed connection in full
-//! (what the client saw and when, the record or entries found).
+//! And after the answer the connection is not kept for ever: on one of the
+//! twelve, with nothing more sent on it, the platform closes it at the
+//! latest 60 seconds after the answer (asserted within 70 s; no earliest
+//! time is promised: a run of 2026-12-04, log k1-served.log, saw 10 s).
+//! The test takes about 75 s to 2.5 minutes (48 s of waits, 16 s of
+//! sending, up to 70 s of the one connection's wait).
 //!
-//! Red now: expected for the reading (the end of the connection may end the
-//! body as a clean end of what was read). Worst case while red: a put that
-//! lands about 0.7 MiB as a whole file, a far server that records them as
-//! complete; no memory at stake. Cap 768 MiB for the program and its engine
-//! processes; the far servers and the program are ended when dropped,
-//! whatever happens. One program.
+//! Collected: one failure at the end with every failed connection in full.
+//!
+//! Red on the committed program (the connection closed under request 3 at
+//! about 60 s); expected green on the worktree's. Worst case while red: no
+//! memory at stake (1 MiB a connection). Cap 768 MiB for the program and
+//! its engine processes; the far servers and the program are ended when
+//! dropped, whatever happens. One program. The name says `timing` so that
+//! the runner runs it alone.
 
 use std::time::{Duration, Instant};
 
 use blackbox::User;
-use blackbox::body::{Framing, MIB, Raw, pattern_block};
+use blackbox::body::{Framing, Raw, pattern_block};
 use blackbox::outbound::{APP, OPEN_LOOPBACK, Origin, Seen, Setup, allow_on, segment};
 use blackbox::records::{event, user_of};
 use blackbox::storage::{
@@ -68,10 +67,16 @@ static ONE_READING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const PIECE: usize = 16 * 1024;
 const PACE: Duration = Duration::from_millis(250);
-const PIECES: usize = 100;
+const PIECES: usize = 64;
+/// The body of request 3: [`PIECES`] pieces of [`PIECE`].
+const BODY: usize = PIECE * PIECES;
 const HOLD_MS: u64 = 24_000;
 const NOTICED_WITHIN: Duration = Duration::from_secs(15);
-const SIXTY: (Duration, Duration) = (Duration::from_secs(55), Duration::from_secs(70));
+/// The platform closes an idle kept connection at the latest 60 seconds
+/// after an answer, with room; no earliest time is promised.
+const CLOSED_WITHIN: Duration = Duration::from_secs(70);
+/// How long request 3 may take to be answered after its body's end.
+const ANSWERED_WITHIN: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, Debug)]
 enum Kind {
@@ -91,12 +96,21 @@ fn goer(n: usize) -> User {
     User::new(&format!("limit-{n}")).in_groups(&[FILE_WRITERS])
 }
 
-/// What the client saw: when each of the two answers came, when the
-/// connection was found closed, counted from when it was opened.
+/// What the client saw, counted from when the connection was opened: when
+/// each of the three answers came, and, on the one connection that waits
+/// for it, how long after the third answer the platform closed it.
 #[derive(Debug)]
 struct Times {
     answers: Vec<Duration>,
-    closed: Option<Duration>,
+    closed_after_answer: Option<Duration>,
+}
+
+/// Whether this connection waits, after its answer, for the platform to
+/// close it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterAnswer {
+    WaitForTheClose,
+    Leave,
 }
 
 fn the_client(
@@ -105,6 +119,7 @@ fn the_client(
     target: &str,
     user: &User,
     framing: Framing,
+    after: AfterAnswer,
 ) -> Result<Times, String> {
     let opened = Instant::now();
     let mut raw = Raw::connect_keep_alive(s.vm.address());
@@ -133,26 +148,69 @@ fn the_client(
     }
     raw.send_head("POST", target, host, Some(user), framing, &[]);
     let piece = pattern_block(PIECE);
-    let mut closed = None;
+    let mut failed = None;
     rounds(PIECES, PACE, |_| {
-        if closed.is_none() {
+        if failed.is_none() {
             let sent = match framing {
                 Framing::Chunked => raw.send_chunk(&piece),
                 _ => raw.write(&piece),
             };
-            if sent.is_err() || raw.peer_closed() {
-                closed = Some(opened.elapsed());
+            if let Err(e) = sent {
+                failed = Some(format!("{e} at {:?}", opened.elapsed()));
             }
         }
     });
-    let times = Times { answers, closed };
-    match times.closed {
-        Some(at) if (SIXTY.0..=SIXTY.1).contains(&at) => Ok(times),
-        _ => Err(format!(
-            "the connection was not closed under the request: it should have been closed between {:?} and {:?} after it was opened, the client saw the answers of requests 1 and 2 at {:?} and the connection closed at {:?}",
-            SIXTY.0, SIXTY.1, times.answers, times.closed
-        )),
+    if failed.is_none() && matches!(framing, Framing::Chunked) {
+        failed = raw
+            .finish_chunks()
+            .err()
+            .map(|e| format!("the last chunk: {e} at {:?}", opened.elapsed()));
     }
+    if let Some(failed) = failed {
+        return Err(format!(
+            "request 3's body could not be sent whole: {failed}; the answers of requests 1 and 2 at {answers:?}"
+        ));
+    }
+    let head = raw.try_read_head(ANSWERED_WITHIN).map_err(|e| {
+        format!(
+            "request 3 got no answer ({e}) at {:?}; the answers of requests 1 and 2 at {answers:?}",
+            opened.elapsed()
+        )
+    })?;
+    let answered = opened.elapsed();
+    answers.push(answered);
+    if head.status != 200 || answered <= Duration::from_secs(60) {
+        return Err(format!(
+            "expected request 3 answered `200` after the connection was more than 60 s old, it was answered {} at {answered:?} (the answers at {answers:?})",
+            head.status
+        ));
+    }
+    raw.drain_body(Duration::from_secs(10), |_| {});
+    let closed_after_answer = match after {
+        AfterAnswer::Leave => None,
+        AfterAnswer::WaitForTheClose => {
+            // Not closed before the answer: request 3 was answered on it.
+            let closed = raw.wait_closed_without_taking(CLOSED_WITHIN);
+            match closed {
+                Some(after) => Some(after),
+                None => {
+                    return Err(format!(
+                        "expected the platform to close the connection within {CLOSED_WITHIN:?} after request 3's answer, with nothing sent on it, it was still open; the answers at {answers:?}"
+                    ));
+                }
+            }
+        }
+    };
+    let times = Times {
+        answers,
+        closed_after_answer,
+    };
+    // What the run report says (the times are the test's to report).
+    println!(
+        "{target}: answers at {:?}, closed {:?} after the third",
+        times.answers, times.closed_after_answer
+    );
+    Ok(times)
 }
 
 fn printed_by(s: &Storage, user: &User) -> Option<String> {
@@ -218,12 +276,17 @@ fn the_entries_of(
 fn a_connection(s: &Storage, variant: Variant, n: usize, origin: &Origin) -> Result<(), String> {
     let user = goer(n);
     let before = b"already here, placed by hand";
+    let after = if n == 0 {
+        AfterAnswer::WaitForTheClose
+    } else {
+        AfterAnswer::Leave
+    };
     match variant.kind {
         Kind::ReadsItself => {
-            let form = if n.is_multiple_of(2) {
-                "buffer"
+            let (form, whole) = if n.is_multiple_of(2) {
+                ("buffer", format!("read whole {BODY}"))
             } else {
-                "reader"
+                ("reader", format!("stream done {BODY}"))
             };
             let times = the_client(
                 s,
@@ -231,11 +294,12 @@ fn a_connection(s: &Storage, variant: Variant, n: usize, origin: &Origin) -> Res
                 &format!("/read-own-body?form={form}"),
                 &user,
                 variant.framing,
+                after,
             )?;
             match printed_by(s, &user) {
-                Some(message) if message.ends_with("rejected") => Ok(()),
+                Some(message) if message == whole => Ok(()),
                 other => Err(format!(
-                    "expected the read to reject, the code printed {other:?}; the client saw {times:?}"
+                    "expected the code to print {whole:?}, it printed {other:?}; the client saw {times:?}"
                 )),
             }
         }
@@ -248,23 +312,25 @@ fn a_connection(s: &Storage, variant: Variant, n: usize, origin: &Origin) -> Res
                 &format!("/put-request-body?resource={MARKETING}&key={key}"),
                 &user,
                 variant.framing,
+                after,
             )?;
             let statement = format!("put \"{key}\"");
             let entries = the_entries_of(s, &user, "storage.put", Some(&statement));
             match entries.as_slice() {
-                [one] if one["outcome"] == "failed" && one["error"] == "body-failed" => {}
+                [one] if one["outcome"] == "allowed" => {}
                 _ => {
                     return Err(format!(
-                        "expected one entry, `failed` with `error` `body-failed` within {NOTICED_WITHIN:?} of the connection's end, never `allowed`, got {} :\n{}\nthe client saw {times:?}",
+                        "expected one entry, `allowed`, got {} :\n{}\nthe client saw {times:?}",
                         entries.len(),
                         blackbox::scenario::lines(&entries)
                     ));
                 }
             }
-            if std::fs::read(s.dir(MARKETING).join(&key)).ok().as_deref() != Some(before.as_slice())
-            {
+            let written = std::fs::read(s.dir(MARKETING).join(&key)).unwrap_or_default();
+            if written != pattern_block(PIECE).repeat(PIECES) {
                 return Err(format!(
-                    "expected the file at the key to be as it was; the client saw {times:?}"
+                    "expected the file at the key to be the new body of {BODY} bytes, it has {} bytes; the client saw {times:?}",
+                    written.len()
                 ));
             }
             if !eventually(Duration::from_secs(5), || {
@@ -285,41 +351,30 @@ fn a_connection(s: &Storage, variant: Variant, n: usize, origin: &Origin) -> Res
                 ),
                 &user,
                 variant.framing,
+                after,
             )?;
-            let entries = the_entries_of(s, &user, "fetch", None);
             let records = records_of(origin, &path);
-            let described = records
-                .iter()
-                .map(Seen::describe)
-                .collect::<Vec<_>>()
-                .join("\n");
-            match entries.as_slice() {
-                [one] if one["outcome"] == "failed" && one["error"] == "body-failed" => {}
-                _ => {
-                    return Err(format!(
-                        "expected one `fetch` entry, `failed` with `error` `body-failed`, never `allowed`, got {} :\n{}\nthe far server's records of {path}:\n{described}\nthe client saw {times:?}",
-                        entries.len(),
-                        blackbox::scenario::lines(&entries)
-                    ));
-                }
-            }
             if records.iter().any(|r| r.body_complete) {
-                return Err(format!(
-                    "expected the far server to see the body cut, never complete; its records of {path}:\n{described}\nthe client saw {times:?}"
-                ));
+                Ok(())
+            } else {
+                Err(format!(
+                    "expected the far server to have {path} with its body complete; its records:\n{}\nthe client saw {times:?}",
+                    records
+                        .iter()
+                        .map(Seen::describe)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ))
             }
-            Ok(())
         }
     }
 }
 
 #[test]
-fn a_request_in_flight_when_the_platform_closes_the_connection_at_its_limit_has_its_body_failed_not_ended()
- {
-    // Red now: expected for the reading. About 80 seconds (the 12
-    // connections run at the same time: 48 s of waits, then up to 25 s of
-    // sending, then up to 15 s to look). Worst case and cleanup: see the
-    // header.
+fn a_request_in_flight_when_its_connection_reaches_its_60_seconds_is_served_whole() {
+    // About 2.5 minutes (the 12 connections run at the same time: 48 s of
+    // waits, 16 s of sending, then one connection waits up to 75 s for its
+    // close). Red on the committed program, see the header.
     let mut setup = Setup::new(&OPEN_LOOPBACK);
     setup.options = setup.options.clone().memory_cap_mib(768);
     let place_of_files = Place::new("connection-limit");
@@ -335,7 +390,10 @@ fn a_request_in_flight_when_the_platform_closes_the_connection_at_its_limit_has_
     );
     let mut variants = Vec::new();
     for kind in [Kind::ReadsItself, Kind::Put, Kind::Call] {
-        for framing in [Framing::Chunked, Framing::Length(4 * MIB)] {
+        for framing in [
+            Framing::Chunked,
+            Framing::Length(u64::try_from(BODY).unwrap()),
+        ] {
             for _ in 0..2 {
                 variants.push(Variant { kind, framing });
             }

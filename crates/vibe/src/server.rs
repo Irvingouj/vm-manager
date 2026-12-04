@@ -57,9 +57,10 @@ pub struct Limits {
     /// The longest a client may take to send a request's head.
     pub header_read: Duration,
     /// The longest one connection may stay open, while no body is being
-    /// sent on it; a body being sent suspends the limit, which starts again
-    /// when the sending has ended (blackbox/CONTRACT.md, "What an
-    /// Application is handed").
+    /// sent on it and no Application's code is answering a request on it;
+    /// either suspends the limit, which starts again when it has ended
+    /// (blackbox/CONTRACT.md, "What an Application is handed", "A request is
+    /// served up to its `request-time`").
     pub connection: Duration,
     /// Once stopping: the longest the connections open then are given to
     /// finish the requests they serve.
@@ -399,6 +400,12 @@ impl<H: Handler> Connection<H> {
         let mut sending = false;
         let mut stream_begins = watch.streaming.clone();
         let mut stream_ends = watch.streaming.clone();
+        // An Application's code answering a request on it: the life limit
+        // waits as well (CONTRACT.md, "A request is served up to its
+        // `request-time`"), and starts again whole after the answer.
+        let mut answering = false;
+        let mut answer_begins = watch.answering.clone();
+        let mut answer_ends = watch.answering.clone();
         let mut cuts = watch.cut;
         loop {
             let mut stopping = false;
@@ -427,7 +434,14 @@ impl<H: Handler> Connection<H> {
                     sending = false;
                     life.as_mut().reset(tokio::time::Instant::now() + limit);
                 }
-                _ = &mut life, if !sending => return,
+                _ = answer_begins.wait_for(|answering| *answering), if !answering => {
+                    answering = true;
+                }
+                _ = answer_ends.wait_for(|answering| !*answering), if answering => {
+                    answering = false;
+                    life.as_mut().reset(tokio::time::Instant::now() + limit);
+                }
+                _ = &mut life, if !sending && !answering => return,
             }
             if stopping {
                 // The server stops: the request it serves is finished, and

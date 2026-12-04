@@ -41,9 +41,11 @@
 //   GET /own-500                  answers 500 of its own with `x-vm-limit: time`
 //   GET /oom                      `new Array(2**27).fill(0)`: one allocation in
 //                                 one piece, which ends the engine process
-//   GET /leave?sql=S              starts one `query` of S, not awaited, and
-//                                 answers 200 at once; prints `left <kind>`
-//                                 when the query is answered
+//   GET /leave?sql=S&ms=N         starts one `query` of S, not awaited, waits
+//                                 N ms when given (so that the query is under
+//                                 way, not only made), and answers 200;
+//                                 prints `left <kind>` when the query is
+//                                 answered
 //   GET /throw                    throws
 //   GET /reject                   rejects
 //   GET /not-a-response           answers what is no Response
@@ -179,6 +181,7 @@ globalThis.default = {
           (answer) => console.log(`left ${kindOf(answer)}`),
           () => console.log("left threw"),
         );
+        if (n("ms") > 0) await new Promise((resolve) => setTimeout(resolve, n("ms")));
         return Response.json({ left: true });
       }
       case "/set-limit-header":

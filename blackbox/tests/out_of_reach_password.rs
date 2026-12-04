@@ -13,7 +13,11 @@
 //!   waits), as research F5 does. The Version is still answered `201`, the
 //!   program's log has `own-database-migration-role-not-closed`, and the
 //!   role is closed before the own database is next used. The hold lasts
-//!   until the Version is answered, at most 15 s;
+//!   until the Version is answered, at most 15 s. The platform's own
+//!   `ALTER ROLE` may reach the row before the harness's lock (both wait
+//!   for the commit); then the closing was not held up, the Version is
+//!   answered at once (in less than 1 s), and the round is tried again on
+//!   a fresh program, at most 3 rounds, failing if none held it;
 //! - when the program is killed (`SIGKILL`) during a slow migration: at the
 //!   next start, before it serves, the role cannot log in and has no
 //!   session; nothing of the Version is kept; the Version can be sent again;
@@ -162,8 +166,24 @@ enum Locker {
     Failed(String),
 }
 
-#[test]
-fn no_login_with_a_migration_s_password_while_closing_the_role_is_held_up() {
+/// How many fresh programs the test tries before it fails: a round
+/// whose hold came too late is tried again.
+const ROUNDS: usize = 3;
+
+/// A Version answered sooner than this after the harness took the row
+/// was not held up: the platform's `ALTER ROLE` reached the row before the
+/// harness's lock (both wait for the migrations' commit, and either may be
+/// granted the row first), so the closing was done and the harness held a
+/// row already closed. A closing that waits on the lock answers the
+/// Version only when it gives up on it, seconds later.
+const NOT_HELD_UNDER: Duration = Duration::from_secs(1);
+
+/// One round on a fresh program: the hold, the Version's answer, and the
+/// no-login checks while it lasts. `Some` of what the rest of the test
+/// needs when the closing was held up, `None` when the platform's closing
+/// reached the role's row first (the Version answered in less than
+/// [`NOT_HELD_UNDER`]).
+fn a_round_held_up() -> Option<(Own, OwnDatabase, String)> {
     let own = start();
     let db = install_seeded(&own, APP);
     let password = format!("known-{}", token());
@@ -211,7 +231,8 @@ fn no_login_with_a_migration_s_password_while_closing_the_role_is_held_up() {
         Err(e) => panic!("the harness's own lock on the role's row was not taken: {e}"),
     }
     let held_at = Instant::now();
-    // Held: the commit was made, the platform's closing waits.
+    // Held: the commit was made, the platform's closing waits (or, when
+    // it reached the row first, is done: see below).
     assert_no_login(&db, &password, "while closing the role is held up");
     assert!(
         !has_password(&db),
@@ -240,6 +261,16 @@ fn no_login_with_a_migration_s_password_while_closing_the_role_is_held_up() {
     sender.join().unwrap();
     assert_eq!(sent.status, 201, "{}", sent.describe());
     eprintln!("the Version was answered {waited:?} after the role's row was held");
+    (waited >= NOT_HELD_UNDER).then_some((own, db, password))
+}
+
+#[test]
+fn no_login_with_a_migration_s_password_while_closing_the_role_is_held_up() {
+    let Some((own, db, password)) = (0..ROUNDS).find_map(|_| a_round_held_up()) else {
+        panic!(
+            "the harness's own check: in none of {ROUNDS} rounds was the platform's closing of the role held up (each Version was answered within {NOT_HELD_UNDER:?} of the harness's lock: the closing reached the role's row first)"
+        );
+    };
     own.vm.wait_for_record(
         "an `own-database-migration-role-not-closed` record naming the Application",
         |r| r["event"] == "own-database-migration-role-not-closed" && r["application"] == APP,

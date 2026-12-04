@@ -549,27 +549,22 @@ fn failed_ending(error: &str, duration: Option<Duration>) -> Ending<'_> {
 enum NotPlaced {
     /// Its turn or its place did not come (the gateway is closing).
     Unavailable,
-    /// The request's Application was disabled while it waited.
-    ApplicationDisabled,
-    /// The request ended while it waited.
-    RequestEnded,
+    /// The request ended (`request-ended`) or its Application was disabled
+    /// (`application-disabled`) while it waited: the one reason a statement
+    /// is given up for too.
+    Ended(crate::executor::Cancelled),
 }
 
 impl NotPlaced {
     /// Why the request ended: its Application stopped, or it ended.
     fn ended(in_flight: &InFlight) -> Self {
-        if in_flight.stop.is_stopped() {
-            Self::ApplicationDisabled
-        } else {
-            Self::RequestEnded
-        }
+        Self::Ended(super::transaction::ended_reason(in_flight))
     }
 
     fn as_str(self) -> &'static str {
         match self {
             Self::Unavailable => FailureKind::Unavailable.word(),
-            Self::ApplicationDisabled => super::APPLICATION_DISABLED,
-            Self::RequestEnded => super::transaction::REQUEST_ENDED,
+            Self::Ended(reason) => reason.word(),
         }
     }
 }
@@ -1221,9 +1216,12 @@ mod tests {
     fn the_words_are_the_ones_they_were() {
         assert_eq!(NotPlaced::Unavailable.to_string(), "unavailable");
         assert_eq!(NotPlaced::Unavailable.as_str(), "unavailable");
-        assert_eq!(NotPlaced::RequestEnded.as_str(), "request-ended");
         assert_eq!(
-            NotPlaced::ApplicationDisabled.as_str(),
+            NotPlaced::Ended(crate::executor::Cancelled::RequestEnded).as_str(),
+            "request-ended"
+        );
+        assert_eq!(
+            NotPlaced::Ended(crate::executor::Cancelled::ApplicationDisabled).as_str(),
             "application-disabled"
         );
         assert_eq!(

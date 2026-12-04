@@ -226,16 +226,23 @@ impl Txs {
     /// Dashboard's, say), with the stand-in on and the administrators'
     /// Group.
     pub fn start_with(options: &crate::vm::VmOptions) -> Self {
+        Self::start_with_migrations(options, &[])
+    }
+
+    /// As [`Txs::start_with`], [`APP`]'s Version with `more` migrations
+    /// after [`migrations`].
+    pub fn start_with_migrations(options: &crate::vm::VmOptions, more: &[Migration]) -> Self {
         let scenario = Scenario::start_with(options);
         scenario.register_writable(RESOURCE);
         scenario.register(RO);
         scenario.grant(RESOURCE, READERS, "read");
         scenario.grant(RESOURCE, WRITERS, "write");
         scenario.grant(RO, WRITERS, "write");
-        install(
+        install_with(
             &scenario.vm,
             APP,
             &[(RESOURCE, "write"), (RO, "write"), (GHOST, "write")],
+            more,
         );
         install(&scenario.vm, VIEWER, &[(RESOURCE, "read")]);
         let own = OwnDatabase::find(scenario.vm.platform(), APP).unwrap_or_else(|| {
@@ -369,6 +376,21 @@ impl Txs {
         }
     }
 
+    /// What Postgres shows running in the database of `target` with
+    /// `marker` in its text (the harness's own session left out), as
+    /// `pid state query`.
+    pub fn running(&self, target: Target<'_>, marker: &str) -> Vec<String> {
+        self.superuser_of(target)
+            .batch(&format!(
+                "SELECT pid || ' ' || coalesce(state, '?') || ' ' || coalesce(query, '')
+                   FROM pg_stat_activity
+                  WHERE query LIKE '%{marker}%' AND pid <> pg_backend_pid()"
+            ))
+            .into_iter()
+            .filter_map(|row| row.into_iter().next().flatten())
+            .collect()
+    }
+
     /// The database name and the logins a transaction on `target` runs as.
     pub fn logins_of(&self, target: Target<'_>) -> (String, Vec<String>) {
         match target {
@@ -393,6 +415,13 @@ impl Txs {
 /// Creates `name` as [`installer`], shares it with everyone, and sends
 /// [`FIXTURE`] as its first Version, declaring these Resources, with [`migrations`].
 pub fn install(vm: &Vm, name: &str, declared: &[(&str, &str)]) {
+    install_with(vm, name, declared, &[]);
+}
+
+/// As [`install`], with `more` migrations after [`migrations`].
+pub fn install_with(vm: &Vm, name: &str, declared: &[(&str, &str)], more: &[Migration]) {
+    let mut all = migrations();
+    all.extend(more.iter().cloned());
     let api = vm.api_as(&installer());
     let created = api.create_application(name);
     if created.status != 201 {
@@ -408,7 +437,7 @@ pub fn install(vm: &Vm, name: &str, declared: &[(&str, &str)]) {
         .json(&version_body_with_migrations(
             &fixture_bundle(FIXTURE),
             declared,
-            &migrations(),
+            &all,
         ))
         .timeout(Duration::from_secs(60))
         .send();
