@@ -4,6 +4,7 @@ use crate::platform_db::Client;
 use tokio_postgres::Row;
 use tokio_postgres::types::Json;
 
+use crate::load::Loading;
 use crate::own_db::{NotToTheEnd, Problem, continues};
 use crate::platform_db::{DbError, FromRow, column};
 use crate::registry::{ApplicationName, Standing};
@@ -172,6 +173,17 @@ impl Registry {
         }
         if !continues(&previous, &version.migrations) {
             return Ok(Sent::Diverged);
+        }
+        // A Version is made only of a bundle that loads, loaded before
+        // anything touches the own database (blackbox/CONTRACT.md, "A
+        // Version is made only of a bundle that loads").
+        let Some(loader) = self.loader.get() else {
+            return Ok(Sent::LoadUnavailable);
+        };
+        match loader.load(name, sender, &version.bundle).await {
+            Loading::Loaded => {}
+            Loading::Refused(refusal) => return Ok(Sent::NotLoaded(refusal)),
+            Loading::Unavailable => return Ok(Sent::LoadUnavailable),
         }
         match self
             .own

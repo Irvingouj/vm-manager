@@ -499,9 +499,24 @@ impl ExecutionContext {
                             .and_then(|e| e.to_string(&tc_scope))
                             .map(|s| s.to_rust_string_lossy(&tc_scope))
                             .unwrap_or_else(|| "Unknown compile error".to_string());
-                        return Err(TerminationReason::Exception(format!(
-                            "SyntaxError: {}",
+                        // Patched (vendor/VENDORED.md, Patch 55): where the
+                        // compiler stopped, as a frame of a stack, marked as
+                        // the compiler's, so the host can say where and that
+                        // the script did not compile.
+                        let place = tc_scope.message().and_then(|message| {
+                            let line = message.get_line_number(&tc_scope)?;
+                            let column = message.get_start_column().saturating_add(1);
+                            Some(format!("\n    at <anonymous>:{line}:{column} (compiling)"))
+                        });
+                        let msg = if msg.starts_with("SyntaxError") {
                             msg
+                        } else {
+                            format!("SyntaxError: {}", msg)
+                        };
+                        return Err(TerminationReason::Exception(format!(
+                            "{}{}",
+                            msg,
+                            place.unwrap_or_else(|| " (compiling)".to_string())
                         )));
                     }
                 };

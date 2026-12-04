@@ -404,12 +404,17 @@ fn a_malformed_version_body_is_400_malformed_and_sends_nothing() {
         .expect_status(404);
 }
 
-/// A Version body of exactly `size` bytes: a valid one whose bundle is
+/// A Version body of exactly `size` bytes: a valid one whose bundle loads
+/// (it registers a handler: a bundle that does not load is refused,
+/// CONTRACT.md, "A Version is made only of a bundle that loads") and is
 /// padded with a JavaScript comment.
 fn version_body_of_size(size: usize) -> Vec<u8> {
-    let empty = version_body("").to_string();
+    const LOADS: &str = "globalThis.default = { fetch() { return new Response(\"padded\"); } };\n";
+    let empty = version_body(LOADS).to_string();
     let padding = size.checked_sub(empty.len()).expect("size too small");
-    let body = version_body(&"/".repeat(padding)).to_string().into_bytes();
+    let body = version_body(&format!("{LOADS}{}", "/".repeat(padding)))
+        .to_string()
+        .into_bytes();
     assert_eq!(body.len(), size);
     body
 }

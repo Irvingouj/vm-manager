@@ -585,8 +585,53 @@ fn a_call_made_with_no_request_in_flight_past_a_bound_is_limit_not_no_request() 
     // request in flight." A call at the top level while the code loads:
     // within the bound it is refused `no-request`; past it, `limit`, and the
     // program's log has a `host-call` record refused `limit`, with no
-    // request and no User.
+    // request and no User. Each load makes its own records ("A Version is
+    // made only of a bundle that loads": "the records those refusals make
+    // are made as at any load"): the load at the Version sent makes one
+    // `no-request` and two `limit`, before any request; the load to serve
+    // the request makes the same again. Counted exactly at each step.
     let vm = blackbox::Vm::with_stand_in(&[("host-call-at-load", "host-call-at-load.js")]);
+    let at_load = |vm: &blackbox::Vm, reason: &str| -> usize {
+        vm.records()
+            .iter()
+            .filter(|r| {
+                event(r) == "host-call"
+                    && request_of(r).is_none()
+                    && r["outcome"] == "refused"
+                    && r["reason"] == reason
+            })
+            .count()
+    };
+    let described = |vm: &blackbox::Vm| -> String {
+        vm.records()
+            .iter()
+            .filter(|r| event(r) == "host-call")
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let counted = |vm: &blackbox::Vm, loads: usize, when: &str| {
+        // The log is read on a thread of the rig's own: wait for the
+        // records, then hold the count exact.
+        blackbox::wait::poll_until(
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            || (at_load(vm, "no-request"), at_load(vm, "limit")),
+            |(no_request, limit)| *no_request >= loads && *limit >= 2 * loads,
+        );
+        assert_eq!(
+            (at_load(vm, "no-request"), at_load(vm, "limit")),
+            (loads, 2 * loads),
+            "{when}: expected {loads} `host-call` record(s) refused `no-request` and {} refused `limit`, each with no request; the records were\n{}",
+            2 * loads,
+            described(vm)
+        );
+    };
+    counted(
+        &vm,
+        1,
+        "after the Version was sent (its load), before any request",
+    );
     let response = vm.get_as(&alice(), "host-call-at-load", "/");
     response.expect_status(200);
     let body = response.json();
@@ -607,25 +652,5 @@ fn a_call_made_with_no_request_in_flight_past_a_bound_is_limit_not_no_request() 
             short(&body)
         );
     }
-    let limited = vm
-        .records()
-        .into_iter()
-        .filter(|r| {
-            event(r) == "host-call"
-                && request_of(r).is_none()
-                && r["outcome"] == "refused"
-                && r["reason"] == "limit"
-        })
-        .count();
-    assert_eq!(
-        limited,
-        2,
-        "expected two `host-call` records with no request, `refused` with reason `limit`; the records were\n{}",
-        vm.records()
-            .iter()
-            .filter(|r| event(r) == "host-call")
-            .map(Value::to_string)
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
+    counted(&vm, 2, "after the request (the load to serve it)");
 }

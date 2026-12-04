@@ -253,7 +253,11 @@ fn start_up_fails_when_postgres_refuses_the_password() {
 
 #[test]
 fn the_password_in_vm_database_url_never_appears_in_the_log() {
-    let vm = Vm::with_stand_in(&[("honest", "honest.js"), ("broken", "throws-at-load.js")]);
+    // `broken` loads at the deploy and throws at load in a request from a
+    // moment on (a bundle that does not load is refused at the deploy now:
+    // CONTRACT.md, "A Version is made only of a bundle that loads").
+    let vm = Vm::with_stand_in(&[("honest", "honest.js")]);
+    blackbox::load::LoadsThenFails::new().install(&vm, "broken");
     let alice = alice();
     vm.get_as(&alice, "honest", "/print").expect_status(200);
     vm.get_as(&alice, "broken", "/").expect_status(500);

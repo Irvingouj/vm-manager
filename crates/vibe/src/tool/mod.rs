@@ -50,6 +50,7 @@ mod deploy;
 mod drizzle;
 mod generate;
 mod groups;
+mod load;
 mod local;
 mod logs;
 mod new;

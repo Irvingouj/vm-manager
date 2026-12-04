@@ -810,12 +810,9 @@ const __vm_platform_glue_5c1e = (function (global) {
         let result;
         try {
           const registered = handler;
-          if (registered === null || (typeof registered !== 'object' && typeof registered !== 'function')) {
-            throw new ErrorCtor('the Application registered no handler: assign globalThis.default = { fetch(request, ctx) { ... } }');
-          }
-          const fetch = registered.fetch;
-          if (typeof fetch !== 'function') {
-            throw new ErrorCtor('the Application registered no fetch function: assign globalThis.default = { fetch(request, ctx) { ... } }');
+          const fetch = lookUp(registered);
+          if (typeof fetch === 'string') {
+            throw new ErrorCtor(fetch);
           }
           result = apply(fetch, registered, [request, ctx]);
         } catch (error) {
@@ -858,6 +855,20 @@ const __vm_platform_glue_5c1e = (function (global) {
       }, fail);
     });
   };
+  // The handler's fetch function as a request looks for it, or what is
+  // wrong when there is none: one lookup for a request and for the load
+  // (blackbox/CONTRACT.md, "A Version is made only of a bundle that loads").
+  // A getter of fetch runs here, under the limits of whoever looks.
+  const lookUp = function (registered) {
+    if (registered === null || (typeof registered !== 'object' && typeof registered !== 'function')) {
+      return 'the Application registered no handler: assign globalThis.default = { fetch(request, ctx) { ... } }';
+    }
+    const fetch = registered.fetch;
+    if (typeof fetch !== 'function') {
+      return 'the Application registered no fetch function: assign globalThis.default = { fetch(request, ctx) { ... } }';
+    }
+    return fetch;
+  };
   const platformHandler = freeze({
     fetch: function (request, env, runtimeContext) {
       return serve(request, runtimeContext);
@@ -871,5 +882,14 @@ const __vm_platform_glue_5c1e = (function (global) {
     handler = global.default;
     defineProperty(global, 'default', { value: platformHandler, writable: false, enumerable: false, configurable: false });
   };
-  return freeze({ install: install });
+  // The load's own end (the epilogue of a load, glue.rs): the handler is
+  // taken as a request takes it and looked for as a request looks for it;
+  // none is thrown as the one text the engine reads as no handler.
+  const check = function () {
+    install();
+    if (typeof lookUp(handler) === 'string') {
+      throw '__vm_platform_glue_5c1e: no handler';
+    }
+  };
+  return freeze({ install: install, check: check });
 })(globalThis);

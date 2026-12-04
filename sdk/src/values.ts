@@ -22,6 +22,17 @@ export const hasOwn = (object: unknown, key: string): object is Record<string, u
 export const memberOf = (value: unknown, name: string): unknown =>
   value !== null && typeof value === "object" ? Reflect.get(value, name) : undefined;
 
+/**
+ * The mark `defineApp` puts on what it gives, which `serve` looks for: a
+ * default export without it registers no handler (blackbox/CONTRACT.md, "A
+ * Version is made only of a bundle that loads: The SDK").
+ */
+export const APP_MARK: unique symbol = Symbol.for("vm.sdk.app");
+
+/** Whether `value` is what `defineApp` gives. */
+export const isApp = (value: unknown): boolean =>
+  value !== null && typeof value === "object" && Object.getOwnPropertySymbols(value).includes(APP_MARK);
+
 /** `Array.isArray`, as a guard for a list of unknown things (not of `any`). */
 export const isList = (value: unknown): value is readonly unknown[] => Array.isArray(value);
 

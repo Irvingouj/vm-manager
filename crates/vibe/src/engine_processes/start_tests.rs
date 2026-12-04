@@ -52,7 +52,7 @@ use crate::wait::{self, Probe};
 // public items alone; what is under test is the program's side.
 use vibe_protocol::application_name::ApplicationName;
 use vibe_protocol::boundary::{
-    BindingCall, BodyReceiver, CallBody, Engine, EngineAnswer, EngineAnswerBody, EngineEnd,
+    BindingCall, BodyReceiver, CallBody, Code, Engine, EngineAnswer, EngineAnswerBody, EngineEnd,
     EngineEventReceiver, EngineLimits, EngineMessage, EngineRequest, LoadError, PoolLimits,
     Program, ProgramFuture, RequestBody, RequestHead, SubmitError, SubmitFailure, VersionCode,
     VersionKey,
@@ -663,7 +663,7 @@ fn request(id: &str) -> EngineRequest {
             request: id.to_owned(),
             version: VersionKey {
                 application: ApplicationName::from(APPLICATION),
-                version: 1,
+                version: Code::Version(1),
             },
             user_id: vibe_protocol::user::UserId::from("alice"),
             groups: Vec::new(),
@@ -1344,7 +1344,7 @@ fn version_code() -> VersionCode {
     VersionCode {
         key: VersionKey {
             application: ApplicationName::from(APPLICATION),
-            version: 1,
+            version: Code::Version(1),
         },
         code: "globalThis.default = {};".to_owned(),
     }

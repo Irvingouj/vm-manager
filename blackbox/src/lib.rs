@@ -222,6 +222,7 @@ pub mod host_call;
 pub mod http;
 pub mod install;
 pub mod left_behind;
+pub mod load;
 pub mod local;
 pub mod log;
 pub mod logs;

@@ -268,6 +268,8 @@ pub(crate) enum Unavailable {
     ReadingTookTooLong,
     /// Too many Versions are being applied at once.
     VersionsBusy,
+    /// The bundle of a Version could not be loaded now.
+    NoEngineForLoad,
     /// The Application's own database could not be prepared.
     OwnDatabase,
     /// The Application's own database is not served.
@@ -418,6 +420,10 @@ pub(crate) enum ApiError {
         message: String,
         serving: Option<u64>,
     },
+    /// `422`: the bundle does not load ("A Version is made only of a bundle
+    /// that loads").
+    #[error("the bundle does not load")]
+    NotLoaded(Box<crate::load::Refusal>),
     /// `422`: a migration breaks a rule of the platform's.
     #[error("a migration is refused")]
     MigrationRefused {
@@ -580,6 +586,8 @@ impl ApiError {
                 serving,
             },
             Sent::Busy => Self::Unavailable(Unavailable::VersionsBusy),
+            Sent::NotLoaded(refusal) => Self::NotLoaded(Box::new(refusal)),
+            Sent::LoadUnavailable => Self::Unavailable(Unavailable::NoEngineForLoad),
             Sent::OwnDatabaseUnavailable { .. } => Self::Unavailable(Unavailable::OwnDatabase),
             Sent::OwnDatabaseNotServed => Self::Unavailable(Unavailable::OwnDatabaseNotServed),
             Sent::NoSecretKey => Self::NoSecretKey(Sealing::OwnDatabase),
@@ -637,6 +645,7 @@ impl ApiError {
             | Self::ReservedName => StatusCode::BAD_REQUEST,
             Self::MigrationFailed { .. }
             | Self::MigrationRefused { .. }
+            | Self::NotLoaded(_)
             | Self::LoginFailed(_)
             | Self::UnknownGroup(_)
             | Self::PullFailed(PullFailed::TooLarge(_)) => StatusCode::UNPROCESSABLE_ENTITY,
@@ -687,6 +696,7 @@ impl ApiError {
             Self::Diverged => RefusalReason::MigrationsDiverged,
             Self::MigrationFailed { .. } => RefusalReason::MigrationFailed,
             Self::MigrationRefused { .. } => RefusalReason::MigrationRefused,
+            Self::NotLoaded(refusal) => crate::load::refusal_reason(refusal.reason()),
             Self::AmbiguousEmail(_) => RefusalReason::AmbiguousEmail,
             Self::ConfirmationNeeded { .. } => RefusalReason::ConfirmationNeeded,
             Self::LastContributor(_) | Self::LastContributorOf(_) => RefusalReason::LastContributor,
@@ -887,6 +897,8 @@ impl ApiError {
             Self::Unavailable(Unavailable::ReadingsBusy) => "readings for Platform administrators are running: try again shortly".to_owned(),
             Self::Unavailable(Unavailable::ReadingTookTooLong) => "the reading took too long (more than 10 seconds in the platform database) and was ended: narrow it, with since and until or another filter, and read again".to_owned(),
             Self::Unavailable(Unavailable::VersionsBusy) => "too many Versions are being applied at once on the platform: nothing of this one was applied; send it again shortly".to_owned(),
+            Self::Unavailable(Unavailable::NoEngineForLoad) => "the platform could not load the bundle now (no engine process could be had for the Application): no Version was made; send it again shortly".to_owned(),
+            Self::NotLoaded(refusal) => refusal.message(),
             Self::Unavailable(Unavailable::OwnDatabase) => "the platform could not prepare the Application's own database: nothing was applied; try again shortly".to_owned(),
             Self::Unavailable(Unavailable::OwnDatabaseNotServed) => "the Application's own database is not served now, so nothing of this Version was applied or recorded: the program was started without the installation's key, or the own database's passwords cannot be read. A Platform administrator starts the program with VIBE_SECRET_KEY (32 random bytes in base64); with another key, the own database gets new passwords at its next use, and the Version can be sent again".to_owned(),
             Self::Unavailable(Unavailable::ResourceBusy(Stopped::Changing)) => "another change of this Resource is running now: nothing was changed; try again shortly".to_owned(),
@@ -973,6 +985,7 @@ impl ApiError {
                     })
                     .collect(),
             }),
+            Self::NotLoaded(refusal) => Extras::Load(refusal.members()),
             Self::NoGrant { resource, contact } => Extras::NoGrant(NoGrant {
                 // Copied once, into the refusal's body.
                 resource: Some(resource.clone()),

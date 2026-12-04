@@ -548,6 +548,42 @@ pub trait Gateway: Send + Sync {
     }
 }
 
+/// The gateway of a load on the Builder's machine (`vibe check`'s `load`
+/// check: blackbox/CONTRACT.md, "A Version is made only of a bundle that
+/// loads"): there is no request, so every call and every `fetch` is refused
+/// `no-request`, as at the top level of any load, and nothing is reached.
+pub struct NoRequestGateway;
+
+impl Gateway for NoRequestGateway {
+    fn admit(&self, _in_flight: &Arc<InFlight>, _size: u64) -> Admit {
+        Admit::Refused(Decision::refused(&Refusal::no_request()))
+    }
+
+    fn operate(
+        &self,
+        _in_flight: &Arc<InFlight>,
+        _activity: Activity,
+        _operation: &str,
+        _args: Open,
+        _held: Guard,
+        _place: Option<crate::storage::Guard>,
+    ) -> Decision {
+        Decision::refused(&Refusal::no_request())
+    }
+
+    fn fetch(
+        &self,
+        _in_flight: &Arc<InFlight>,
+        _activity: Activity,
+        _args: &Open,
+    ) -> FetchDecision {
+        FetchDecision {
+            decision: Decision::refused(&Refusal::no_request()),
+            host: None,
+        }
+    }
+}
+
 /// Operations under way at once; past it an operation waits to start.
 pub const OPERATIONS_AT_ONCE: usize = 256;
 

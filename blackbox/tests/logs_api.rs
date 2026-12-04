@@ -856,3 +856,38 @@ fn any_other_method_on_the_path_is_405() {
         assert_api_error(&answer, 405, "method-not-allowed");
     }
 }
+
+/// Red now: a frame on the bundle's first line has the column of the script
+/// the platform wraps the bundle in, tens of thousands too many (CONTRACT.md,
+/// "A Version is made only of a bundle that loads": "and so are the columns
+/// of a frame on the bundle's first line"; an Application's log and the
+/// program's `uncaught` record show an error of a request the same way):
+/// every frame `<anonymous>:<line>:<column>` is in the bundle, the throw's is
+/// there, and the frame of the platform's wrapper (`at start (...)`) says
+/// `platform code`, where the stack has one.
+#[test]
+fn a_frame_on_the_bundle_s_first_line_has_a_column_of_the_bundle() {
+    let vm = Vm::with_stand_in(&[]);
+    let bundle = "globalThis.default = { fetch() { throw new Error(\"one line\") } };";
+    vm.install("oneline", bundle);
+    let response = vm.get_as(&bob(), "oneline", "/");
+    response.expect_status(500);
+    let (entry, _) = wait_for_entry(&vm.api_as(&installer()), "oneline", &response.request_id());
+    let kept = entry["uncaught"][0].as_str().unwrap_or_default().to_owned();
+    let logged = vm.records_of(&response).uncaught()[0]["error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let column = bundle
+        .split_once("new Error")
+        .map_or(0, |(before, _)| before.chars().count() + 1);
+    for text in [&kept, &logged] {
+        blackbox::load::assert_frames_in_bundle(text, bundle, 1, column);
+        for frame in blackbox::load::wrapper_frames(text) {
+            assert_eq!(
+                frame, "at start (platform code)",
+                "the platform's wrapper's frame: {text}"
+            );
+        }
+    }
+}

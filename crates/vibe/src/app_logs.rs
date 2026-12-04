@@ -89,8 +89,9 @@ const TRIM_EVERY: u64 = 100;
 /// The longest message of a printed record kept.
 pub const MESSAGE_BYTES: usize = 8192;
 
-/// The longest uncaught error kept.
-pub const UNCAUGHT_BYTES: usize = 16_384;
+/// The longest uncaught error kept: the protocol's, which the engine cuts a
+/// load's error by too.
+pub use crate::boundary::UNCAUGHT_BYTES;
 
 /// The printed records one request keeps.
 pub const PRINTED_RECORDS: usize = 200;
@@ -222,6 +223,20 @@ impl Collected {
         // most 16 KiB, at most 10 times a request.
         let error = error.get(..end).unwrap_or_default().to_owned();
         kept.uncaught.push(error);
+    }
+
+    /// The lines printed, in their order, kept within the bounds of an
+    /// entry (for a load's refusal, "A Version is made only of a bundle
+    /// that loads"); from now on nothing more is collected.
+    pub fn printed_lines(&self) -> Vec<crate::load::PrintedLine> {
+        self.take()
+            .printed
+            .into_iter()
+            .map(|printed| crate::load::PrintedLine {
+                level: printed.level,
+                message: printed.message,
+            })
+            .collect()
     }
 
     /// What was collected; from now on nothing more is.

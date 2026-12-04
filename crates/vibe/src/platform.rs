@@ -53,7 +53,7 @@ pub struct Platform {
     pub writer: Writer,
     pub log: Arc<OperationLog>,
     pub gateway: Arc<PlatformGateway>,
-    pub runner: RequestRunner,
+    pub runner: Arc<RequestRunner>,
     /// What each request an Application's code was given is counted in.
     pub usage: Arc<Usage>,
     /// The writer of the counts: owned here; dropping it ends its task.
@@ -256,8 +256,12 @@ impl Platform {
             tokio::runtime::Handle::current(),
         ));
         let as_gateway: Arc<dyn Gateway> = Arc::clone(&gateway) as Arc<dyn Gateway>;
-        let runner = RequestRunner::start(&runner, &as_gateway)
-            .map_err(|e| OpenError::new(None, format!("cannot start the engine threads: {e}")))?;
+        let runner =
+            Arc::new(RequestRunner::start(&runner, &as_gateway).map_err(|e| {
+                OpenError::new(None, format!("cannot start the engine threads: {e}"))
+            })?);
+        // A Version is made only of a bundle that loads, loaded by the runner.
+        registry.use_loader(Arc::clone(&runner) as Arc<dyn crate::load::Loader>);
         Ok(Self {
             database,
             own,

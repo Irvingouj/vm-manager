@@ -23,7 +23,19 @@ use crate::task::OwnedTask;
 
 use super::InFlight;
 
+/// What a [`RequestProgram`] is the program's side of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Run {
+    /// A request: a call is in flight or not as the engine process says.
+    Request,
+    /// The load of a bundle with no request (blackbox/CONTRACT.md, "A
+    /// Version is made only of a bundle that loads"): every call is one with
+    /// no request, whatever the engine process says of it.
+    Load,
+}
+
 pub struct RequestProgram {
+    run: Run,
     in_flight: Arc<InFlight>,
     gateway: Arc<dyn Gateway>,
     body_tasks: Mutex<Vec<ProgramBodyTask>>,
@@ -162,15 +174,37 @@ impl RequestProgram {
     /// A call made now, to be counted as decided.
     fn deciding(&self, head: &CallHead) -> Decide {
         Decide {
-            counter: head
-                .active
+            counter: self
+                .activity(head)
                 .is_in_flight()
                 .then(|| Arc::clone(&self.decided)),
         }
     }
 
+    /// What a call is, as the program decides it: for a load, one with no
+    /// request, by the program's own word; for a request, as the engine
+    /// process says.
+    fn activity(&self, head: &CallHead) -> Activity {
+        match self.run {
+            Run::Request => head.active,
+            Run::Load => Activity::Ended,
+        }
+    }
+
+    /// The program's side of the load of a bundle: every call is refused
+    /// `no-request`, whatever the engine process says of it.
+    pub fn for_load(in_flight: Arc<InFlight>, gateway: Arc<dyn Gateway>) -> Self {
+        Self::of(Run::Load, in_flight, gateway)
+    }
+
+    /// The program's side of a request.
     pub fn new(in_flight: Arc<InFlight>, gateway: Arc<dyn Gateway>) -> Self {
+        Self::of(Run::Request, in_flight, gateway)
+    }
+
+    fn of(run: Run, in_flight: Arc<InFlight>, gateway: Arc<dyn Gateway>) -> Self {
         Self {
+            run,
             in_flight,
             gateway,
             body_tasks: Mutex::new(Vec::new()),
@@ -184,7 +218,7 @@ impl RequestProgram {
     /// arguments is answered here, and what is left is a call to take.
     fn settle(&self, head: &CallHead) -> Settled {
         self.set_request_ends(head.remaining);
-        let activity = head.active;
+        let activity = self.activity(head);
         if head.binding == boundary::PLATFORM_BINDING {
             return Settled::Answered(self.platform_call(&head.operation, activity));
         }
@@ -237,7 +271,7 @@ impl RequestProgram {
             Admit::Refused(Decision {
                 refused, answer, ..
             }) => {
-                self.host_call(head.active, &head.operation, refused);
+                self.host_call(self.activity(head), &head.operation, refused);
                 Err(answer.await)
             }
         }
@@ -254,7 +288,7 @@ impl RequestProgram {
             Settled::Sized(size) => {
                 // The place among the request's open bodies, now, in the
                 // order the calls were made: before anything that waits.
-                let place = match head.active {
+                let place = match self.activity(head) {
                     Activity::InFlight => self.gateway.body_place(&self.in_flight, &head.operation),
                     Activity::Ended => None,
                 };
@@ -282,7 +316,7 @@ impl RequestProgram {
             mut args,
             permit,
         } = call;
-        let activity = head.active;
+        let activity = self.activity(&head);
         let size = match self.settle(&head) {
             Settled::Answered(answer) => {
                 // Counted as decided when the permit (if any) is dropped.

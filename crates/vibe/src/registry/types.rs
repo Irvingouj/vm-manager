@@ -693,6 +693,10 @@ pub enum Sent {
     /// Too many Versions are being sent at once in the program: nothing of
     /// this one was begun.
     Busy,
+    /// The bundle does not load: nothing was applied or recorded.
+    NotLoaded(crate::load::Refusal),
+    /// The bundle could not be loaded now: nothing was applied or recorded.
+    LoadUnavailable,
     /// The own database could not be made ready or reached: the step, and
     /// why (with Postgres's SQLSTATE if it gave one).
     OwnDatabaseUnavailable {

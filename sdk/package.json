@@ -43,6 +43,8 @@
     "tooling/main.d.ts",
     "tooling/manifest.js",
     "tooling/manifest.d.ts",
+    "tooling/positions.js",
+    "tooling/positions.d.ts",
     "globals.d.ts",
     "globals-kept-out.json",
     "tooling/globals.js",

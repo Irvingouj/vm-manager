@@ -2,6 +2,7 @@
 // The Trusted context itself is made by the runtime (runtime.ts), which the
 // bundle's entry puts around the Application. The public types are in
 // types.ts; they are exported from here.
+import { APP_MARK } from "./values.js";
 export { PlatformError } from "./errors.js";
 /**
  * The Manifest. Its argument must be a plain literal: the platform reads it
@@ -14,10 +15,13 @@ export function defineManifest(manifest) {
 }
 /** The Application: its Manifest and its `fetch(request, ctx)`. */
 export function defineApp(manifest, handlers) {
-    return Object.freeze({
+    const app = {
         manifest,
         fetch(request, ctx) {
             return handlers.fetch(request, ctx);
         },
-    });
+    };
+    // The mark `serve` looks for: what is not marked registers no handler.
+    Object.defineProperty(app, APP_MARK, { value: true });
+    return Object.freeze(app);
 }

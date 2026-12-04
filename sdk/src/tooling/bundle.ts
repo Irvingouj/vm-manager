@@ -5,7 +5,7 @@
 // relations) and the SDK's runtime, and registers the handler as
 // globalThis.default. Nothing is type-checked: that is tsc's job.
 
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { build, type BuildFailure } from "esbuild";
 import { isList, memberOf } from "../values.js";
@@ -86,11 +86,15 @@ export function entrySource(project: string): string {
 /**
  * Builds the project in `project`. Answers `{ bundle }` (the script's text)
  * or `{ error }` (`{ reason: "build-failed", message, errors: [{ file, line, message }] }`).
- * `minify` is for measuring; the tooling's command does not minify.
+ * `minify` is for measuring; the tooling's command does not minify. With
+ * `map`, the bundle's source map is written to that file (blackbox/CONTRACT.md,
+ * "A Version is made only of a bundle that loads: The SDK"): the bundle is
+ * the same text, with no comment that names the map, and its `sources` are
+ * the project's files relative to the project.
  */
 export async function bundleProject(
   project: string,
-  { minify = false }: { minify?: boolean } = {},
+  { minify = false, map }: { minify?: boolean; map?: string } = {},
 ): Promise<BundleResult> {
   const root = path.resolve(project);
   const tsconfig = path.join(root, "tsconfig.json");
@@ -98,6 +102,7 @@ export async function bundleProject(
     const result = await build({
       ...BUILD,
       minify,
+      ...(map === undefined ? {} : { sourcemap: "external" as const, outfile: path.join(root, "vm-bundle.js") }),
       absWorkingDir: root,
       ...(existsSync(tsconfig) ? { tsconfig } : {}),
       stdin: {
@@ -107,8 +112,14 @@ export async function bundleProject(
         loader: "js",
       },
     });
-    const output = result.outputFiles?.[0];
+    const files = result.outputFiles ?? [];
+    const output = files.find((file) => !file.path.endsWith(".map"));
     if (output === undefined) throw new Error("esbuild gave no output");
+    if (map !== undefined) {
+      const written = files.find((file) => file.path.endsWith(".map"));
+      if (written === undefined) throw new Error("esbuild gave no source map");
+      writeFileSync(map, written.text);
+    }
     return { bundle: output.text };
   } catch (failure) {
     if (!isBuildFailure(failure)) throw failure;

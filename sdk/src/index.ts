@@ -4,6 +4,7 @@
 // types.ts; they are exported from here.
 
 import type { App, Handlers, Manifest, TrustedContext } from "./types.js";
+import { APP_MARK } from "./values.js";
 
 export type * from "./types.js";
 export { PlatformError } from "./errors.js";
@@ -20,10 +21,13 @@ export function defineManifest<const M extends Manifest>(manifest: M): M {
 
 /** The Application: its Manifest and its `fetch(request, ctx)`. */
 export function defineApp<const M extends Manifest>(manifest: M, handlers: Handlers<M>): App<M> {
-  return Object.freeze({
+  const app = {
     manifest,
     fetch(request: Request, ctx: TrustedContext<M>) {
       return handlers.fetch(request, ctx);
     },
-  });
+  };
+  // The mark `serve` looks for: what is not marked registers no handler.
+  Object.defineProperty(app, APP_MARK, { value: true });
+  return Object.freeze(app);
 }

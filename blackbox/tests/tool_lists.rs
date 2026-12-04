@@ -226,7 +226,10 @@ fn vm_applications_lists_those_the_user_contributes_to() {
         )
         .expect_status(201);
     as_alice
-        .send_bundle("zeta-board", "globalThis.default = {};")
+        .send_bundle(
+            "zeta-board",
+            "globalThis.default = { fetch() { return new Response(\"ok\"); } };",
+        )
         .expect_status(201);
     vm.api_as(&bob())
         .create_application_with(&json!({ "name": "bobs-app", "description": "Bob's own" }))

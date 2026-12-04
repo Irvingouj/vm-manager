@@ -4,7 +4,9 @@
 // is known to find what is there) and ends in the ways a request can end.
 //
 //   GET  /plain        200 { plain: true }
-//   GET  /wait?ms=N    waits N ms on a timer, then 200 { waited: N }
+//   GET  /wait?ms=N    waits N ms on a timer, then 200 { waited: N }; with
+//                      `say=<text>`, first prints `waiting <text>`, so that a
+//                      test knows the request is given to the code
 //   GET  /oom          `new Array(2**27).fill(0)`: the engine ends its process
 //                      when its heap is full (one allocation in one piece)
 //   GET  /heap-small   fills the heap in small pieces: ended at its limit
@@ -44,6 +46,8 @@ globalThis.default = {
 
     if (path === "/wait") {
       const ms = Number(url.searchParams.get("ms") || 0);
+      const say = url.searchParams.get("say");
+      if (say) console.log(`waiting ${say}`);
       await sleep(ms);
       return json({ waited: ms });
     }

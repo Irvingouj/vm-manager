@@ -2,6 +2,14 @@
 export declare const hasOwn: (object: unknown, key: string) => object is Record<string, unknown>;
 /** The member `name` of `value` when it is an object, else undefined. */
 export declare const memberOf: (value: unknown, name: string) => unknown;
+/**
+ * The mark `defineApp` puts on what it gives, which `serve` looks for: a
+ * default export without it registers no handler (blackbox/CONTRACT.md, "A
+ * Version is made only of a bundle that loads: The SDK").
+ */
+export declare const APP_MARK: unique symbol;
+/** Whether `value` is what `defineApp` gives. */
+export declare const isApp: (value: unknown) => boolean;
 /** `Array.isArray`, as a guard for a list of unknown things (not of `any`). */
 export declare const isList: (value: unknown) => value is readonly unknown[];
 /**
