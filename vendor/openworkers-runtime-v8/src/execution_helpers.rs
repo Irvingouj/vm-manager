@@ -992,6 +992,15 @@ fn read_answer(
             };
             if let Ok(uint8_array) = v8::Local::<v8::Uint8Array>::try_from(result_val) {
                 let len = uint8_array.byte_length();
+                // Patched (vendor/VENDORED.md, patch 59): a body past the
+                // request's `response-size` is refused before it is copied,
+                // and the mark says why.
+                if len > stream_manager.answer_body_bound() {
+                    stream_manager.note_answer_body_past();
+                    return Err(format!(
+                        "the answer's body is {len} bytes, past the request's response size"
+                    ));
+                }
                 let bound = crate::v8_helpers::copy_bound(scope);
                 if len > bound {
                     return Err(format!(

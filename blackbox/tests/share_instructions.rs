@@ -6,6 +6,14 @@
 //! 5 seconds and fails `unavailable`; the cure is in the code: read a body
 //! to its end or `cancel()` it, and do not keep bodies or answers open
 //! longer than the work needs.
+//!
+//! Stage C of "Limits per request" adds three shares ("An Application's
+//! share of what the program holds": `requests`, `operations`, `results`),
+//! which the paragraph names in a sentence: the requests served at once (a
+//! quarter of the program's room, which depends on the machine's cores, so
+//! no fixed number), 64 operations under way on databases and Storage, and
+//! 64 MiB of statements' results held at once. The file stays within its
+//! 120 lines. Red now: the paragraph names the first three shares only.
 
 use blackbox::project::{new_project, paragraphs, squashed};
 use blackbox::tool::Machine;
@@ -57,5 +65,35 @@ fn agents_md_has_a_paragraph_on_an_applications_share_of_bodies_calls_and_argume
     assert!(
         lower.contains("together") || lower.contains("all its requests"),
         "expected the paragraph to say that an Application's requests count together, got\n{rule}"
+    );
+    // The three shares of stage C, each in a sentence of the paragraph.
+    let sentences: Vec<String> = lower.split(". ").map(str::to_owned).collect();
+    for (needs, why) in [
+        (
+            &["64", "operations"][..],
+            "the 64 operations under way on databases and Storage",
+        ),
+        (
+            &["64 mib", "result"][..],
+            "the 64 MiB of results held at once",
+        ),
+    ] {
+        assert!(
+            sentences
+                .iter()
+                .any(|s| needs.iter().all(|word| s.contains(word))),
+            "expected a sentence of the paragraph with {needs:?} ({why}), got\n{rule}"
+        );
+    }
+    assert!(
+        sentences
+            .iter()
+            .any(|s| s.contains("requests at once") || s.contains("served at once")),
+        "expected a sentence of the paragraph on the requests an Application has served at once (\"requests at once\" or \"served at once\"), got\n{rule}"
+    );
+    let lines = text.lines().count();
+    assert!(
+        lines <= 120,
+        "expected AGENTS.md within its 120 lines, it has {lines}"
     );
 }

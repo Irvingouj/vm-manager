@@ -29,10 +29,8 @@
 
 use std::sync::Arc;
 
-use parking_lot::Mutex;
-
 use crate::application_name::ApplicationName;
-use crate::shares::{Bytes, Kind, Mentions};
+use crate::shares::{Budget, Full, Kind, Mentions};
 
 pub use crate::boundary::{WORD_BYTES, WORD_CALLS};
 
@@ -50,19 +48,11 @@ pub const PER_APPLICATION_BYTES: u64 = 64 * 1024 * 1024;
 pub struct RequestCalls;
 
 /// What the program holds of the calls not yet answered of all requests,
-/// and its 64 MiB for each Application, in one structure behind one lock so
-/// that a call is refused for one bound or the other and never takes and
-/// gives back a place meanwhile.
+/// and its 64 MiB for each Application: one [`Budget`], so that a call is
+/// refused for one bound or the other and never takes and gives back a
+/// place meanwhile.
 pub struct ProgramCalls {
-    held: Mutex<Held>,
-    mentions: Arc<Mentions>,
-}
-
-/// The program's bytes and the bytes each Application holds.
-#[derive(Debug)]
-struct Held {
-    program: u64,
-    applications: Bytes,
+    budget: Budget,
 }
 
 impl ProgramCalls {
@@ -70,48 +60,25 @@ impl ProgramCalls {
     /// `call-arguments`.
     pub fn new(mentions: Arc<Mentions>) -> Self {
         Self {
-            held: Mutex::new(Held {
-                program: 0,
-                applications: Bytes::new(PER_APPLICATION_BYTES),
-            }),
-            mentions,
+            budget: Budget::new(
+                PROGRAM_BYTES,
+                PER_APPLICATION_BYTES,
+                mentions,
+                Kind::CallArguments,
+            ),
         }
     }
 
     /// Takes `size` bytes of `application`'s share and then of the
-    /// program's; `Err` says which had no room. Both are decided under the
-    /// one lock, so nothing is taken and given back.
-    fn take(&self, application: &ApplicationName, size: u64) -> Result<(), Refused> {
-        let refusal = {
-            let mut held = self.held.lock();
-            if !held.applications.would_take(application, size) {
-                Some(Refused::Share)
-            } else if held.program.saturating_add(size) > PROGRAM_BYTES {
-                Some(Refused::Program)
-            } else {
-                held.program = held.program.saturating_add(size);
-                held.applications.take(application, size);
-                None
-            }
-        };
-        match refusal {
-            None => Ok(()),
-            Some(Refused::Share) => {
-                // The record is written outside the lock, and only for the
-                // share: the Application's own held bytes would pass.
-                self.mentions.record(application, Kind::CallArguments);
-                Err(Refused::Share)
-            }
-            Some(Refused::Program) => Err(Refused::Program),
-        }
+    /// program's; `Err` says which had no room.
+    fn take(&self, application: &ApplicationName, size: u64) -> Result<(), Full> {
+        self.budget.take(application, size)
     }
 
     /// Gives `size` bytes of `application` back: the program's and its
     /// share's, at the moment the call's guard drops.
     fn release(&self, application: &ApplicationName, size: u64) {
-        let mut held = self.held.lock();
-        held.program = held.program.saturating_sub(size);
-        held.applications.give_back(application, size);
+        self.budget.give_back(application, size);
     }
 }
 
@@ -151,8 +118,8 @@ impl RequestCalls {
     ) -> Took {
         if let Err(refused) = program.take(application, size) {
             return match refused {
-                Refused::Share => Took::Share,
-                Refused::Program => Took::Program,
+                Full::Share => Took::Share,
+                Full::Program => Took::Program,
             };
         }
         Took::Taken(Guard {
@@ -161,17 +128,6 @@ impl RequestCalls {
             bytes: size,
         })
     }
-}
-
-/// Which bound refused a call whose request's bounds it passed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-enum Refused {
-    /// The Application's share.
-    #[error("the Application's share is full")]
-    Share,
-    /// The program's bound.
-    #[error("the program's bound is reached")]
-    Program,
 }
 
 impl Drop for Guard {

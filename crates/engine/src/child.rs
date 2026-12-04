@@ -15,7 +15,7 @@ use std::time::Duration;
 
 #[cfg(unix)]
 use async_io::Async;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use h2::RecvStream;
 use h2::client::SendRequest;
 use hyper::{Request, StatusCode};
@@ -544,8 +544,8 @@ impl Program for ProxyProgram {
         &'a self,
         call: boundary::BindingCall,
         bodies: Vec<CallBody>,
-    ) -> ProgramFuture<'a, boundary::CallAnswer> {
-        Box::pin(self.invoke_remote(call, bodies))
+    ) -> ProgramFuture<'a, boundary::HeldAnswer> {
+        Box::pin(async move { boundary::HeldAnswer::bare(self.invoke_remote(call, bodies).await) })
     }
 
     fn take_body(
@@ -1029,29 +1029,10 @@ async fn read_request(
             if length > MAX_INLINE_BODY {
                 return Err(StatusCode::PAYLOAD_TOO_LARGE);
             }
-            let mut bytes = BytesMut::with_capacity(length);
-            while bytes.len() < length {
-                let message = reader
-                    .next(input)
-                    .await
-                    .map_err(|_| StatusCode::BAD_REQUEST)?
-                    .ok_or(StatusCode::BAD_REQUEST)?;
-                let Message {
-                    frame: Frame::RequestBytes,
-                    bytes: part,
-                } = message
-                else {
-                    return Err(StatusCode::BAD_REQUEST);
-                };
-                if part.is_empty()
-                    || part.len() > MAX_BODY_CHUNK
-                    || bytes.len().saturating_add(part.len()) > length
-                {
-                    return Err(StatusCode::BAD_REQUEST);
-                }
-                bytes.extend_from_slice(&part);
-            }
-            RequestBody::Bytes(bytes.freeze())
+            let bytes = wire::read_pieces(reader, input, length)
+                .await
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+            RequestBody::Bytes(bytes)
         }
     };
     // The request is read to its end before it is answered.
@@ -1098,7 +1079,7 @@ async fn stream_events(
         // the stream with it.
         let part = if ended { Part::Last } else { Part::More };
         if !matches!(
-            sink.put(&Event::split(event), part, deadline).await,
+            wire::put_event(&mut sink, event, part, deadline).await,
             Ok(Written::Done)
         ) {
             return;

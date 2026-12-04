@@ -190,6 +190,7 @@ async fn load_here(manifest: &Manifest, bundle: &str, who: &Who) -> Result<Loadi
         &runner::Limits::for_one_load(),
         crate::limits::Current::fixed(crate::limits::LimitSet::DEFAULTS),
         &gateway,
+        Arc::new(crate::shares::Mentions::default()),
     )
     .map_err(|error| failed(&format!("cannot start an engine process ({error})")))?;
     let loading = runner.load_bundle(&name, &user, bundle).await;

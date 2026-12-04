@@ -20,16 +20,17 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use crate::app_logs::{Collected, Phase};
 use crate::body_streams::BodyStreams;
 use crate::boundary::{
-    self, AskedSignal, Code, ConsoleLevel, EndLimit, EngineAnswerBody, EngineEnd, EngineLimits,
-    EngineMessage, EngineRequest, HeaderText, LoadError, LoadWord, PoolLimits, PrintPhase,
-    ProcessEnd, RequestBody as BoundaryBody, RequestHead, RequestMethod, SubmitError, VersionCode,
-    VersionKey,
+    self, AskedSignal, Code, ConsoleLevel, Cut, EndLimit, EngineAnswerBody, EngineEnd,
+    EngineLimits, EngineMessage, EngineRequest, HeaderText, LoadError, LoadWord, PoolLimits,
+    PrintPhase, ProcessEnd, RequestBody as BoundaryBody, RequestHead, RequestMethod, SubmitError,
+    VersionCode, VersionKey,
 };
 use crate::engine_processes::ProcessEngine;
 use crate::gateway::{Gateway, Transactions};
 use crate::limits::{Current, LimitSet};
 use crate::log;
 use crate::registry::{ApplicationName, Declared, Serving, Stop};
+use crate::shares::{Kind, Mentions, Place, Places};
 use crate::storage::bodies::{Bodies, Held};
 use crate::task::{Ended, OwnedTask};
 use crate::user::User;
@@ -121,12 +122,26 @@ pub enum Outcome {
     /// The platform ended the request at a limit (blackbox/CONTRACT.md, "A
     /// request ended at a limit: what the User is answered").
     Limit(EndLimit),
-    Busy,
+    /// Answered `503` with `retry-after` of these seconds, none of its
+    /// code run: the program's busy answer ([`BUSY_RETRY`]: no room in the
+    /// program, in its Application's share, or in its engine process), or
+    /// the wait before an engine process that fell is started again.
     RetryAfter(u64),
     Stopped {
         given: bool,
     },
 }
+
+/// The `retry-after` of the program's busy answer (blackbox/CONTRACT.md,
+/// "Limits per request: When the program has no room for one more
+/// request"): one answer, whether the program's room, the Application's
+/// share or its engine process had no place.
+pub const BUSY_RETRY: u64 = 1;
+
+/// The part of the program's room one Application may hold: a half. Its
+/// engine process runs 32 requests a thread at once, which a quarter (24 a
+/// thread) would refuse; two Applications at their share fill the program.
+const REQUESTS_SHARE_DIVISOR: usize = 2;
 
 /// How long a stopped request waits for the engine to report that it stopped.
 const STOPPED_WAIT: Duration = Duration::from_millis(500);
@@ -187,7 +202,12 @@ pub struct RequestRunner {
     /// The installation's limits, read once for each request.
     current: Arc<Current>,
     gateway: Arc<dyn Gateway>,
+    /// The program's room: 97 requests an engine thread (a lane's queue,
+    /// its running requests and one), loads included.
     program_slots: Arc<Semaphore>,
+    /// One Application's share of the room for requests (a half of it),
+    /// taken before the program's: loads take none.
+    request_shares: Places,
     /// The task of each request under way (bounded by `program_slots`): the
     /// ended ones are let go as another is added.
     program_tasks: Mutex<Vec<OwnedTask>>,
@@ -202,6 +222,7 @@ impl RequestRunner {
         limits: &Limits,
         current: Arc<Current>,
         gateway: &Arc<dyn Gateway>,
+        mentions: Arc<Mentions>,
     ) -> std::io::Result<Self> {
         let executable = std::env::current_exe()?;
         let engine = ProcessEngine::start(
@@ -225,6 +246,11 @@ impl RequestRunner {
             current,
             gateway: Arc::clone(gateway),
             program_slots: Arc::new(Semaphore::new(program_capacity)),
+            request_shares: Places::shared(
+                (program_capacity / REQUESTS_SHARE_DIVISOR).max(1),
+                mentions,
+                Kind::Requests,
+            ),
             program_tasks: Mutex::new(Vec::new()),
             loads: std::sync::atomic::AtomicU64::new(0),
         })
@@ -263,11 +289,21 @@ impl RequestRunner {
             end_request(&in_flight);
             return Outcome::Stopped { given: false };
         }
+        // Its Application's share first, then the program's room: never
+        // waited for. A refusal for the share writes its `share-full`.
+        let Some(share) = self.request_shares.try_place(&serving.application) else {
+            self.request_shares.refused(&serving.application);
+            end_request(&in_flight);
+            return Outcome::RetryAfter(BUSY_RETRY);
+        };
         let permit = match Arc::clone(&self.program_slots).try_acquire_owned() {
-            Ok(permit) => permit,
+            Ok(program) => Room {
+                _program: program,
+                _share: share,
+            },
             Err(_) => {
                 end_request(&in_flight);
-                return Outcome::Busy;
+                return Outcome::RetryAfter(BUSY_RETRY);
             }
         };
         // The name's `Arc` is shared, not copied.
@@ -353,8 +389,15 @@ struct RequestTask {
     version: VersionKey,
     request: EngineRequest,
     program: Arc<RequestProgram>,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    permit: Room,
     end_guard: RequestEndGuard,
+}
+
+/// A request's place in the program's room and in its Application's share,
+/// held until its code has ended and given back together.
+struct Room {
+    _program: tokio::sync::OwnedSemaphorePermit,
+    _share: Place,
 }
 
 /// Ends the request's resources once: by the task that ran it, or, when that
@@ -506,7 +549,7 @@ impl RequestTask {
                 }
                 SubmitError::Busy => {
                     end_guard.finish(None);
-                    return Outcome::Busy;
+                    return Outcome::RetryAfter(BUSY_RETRY);
                 }
                 SubmitError::RetryAfter(seconds) => {
                     end_guard.finish(None);
@@ -584,8 +627,19 @@ impl RequestTask {
                     level,
                     message,
                     phase,
-                } => record_printed(&in_flight, level, message, phase),
-                EngineMessage::Uncaught { reason } => record_uncaught(&in_flight, &reason),
+                    cut,
+                } => record_printed(
+                    &in_flight,
+                    Line {
+                        level,
+                        message,
+                        cut,
+                    },
+                    phase,
+                ),
+                EngineMessage::Uncaught { reason, cut } => {
+                    record_uncaught(&in_flight, &reason, cut);
+                }
                 EngineMessage::Ended(ended) => {
                     drop(permit);
                     if stop_deadline.is_some() {
@@ -645,7 +699,11 @@ log::record_type! {
         application: &'a str,
         user: Option<&'a str>,
         level: ConsoleLevel,
+        /// At most `boundary::PRINTED_BYTES`, cut in the engine process.
         message: &'a str,
+        /// `true` when `message` was cut; there only then.
+        #[serde(skip_serializing_if = "Cut::is_whole", serialize_with = "Cut::write_true")]
+        truncated: Cut,
     }
 }
 
@@ -657,7 +715,11 @@ log::record_type! {
         request: Option<&'a str>,
         application: &'a str,
         user: &'a str,
+        /// At most `boundary::UNCAUGHT_BYTES`, cut in the engine process.
         error: &'a str,
+        /// `true` when `error` was cut; there only then.
+        #[serde(skip_serializing_if = "Cut::is_whole", serialize_with = "Cut::write_true")]
+        truncated: Cut,
     }
 }
 
@@ -718,7 +780,20 @@ fn split_request(
     ))
 }
 
-fn record_printed(in_flight: &InFlight, level: ConsoleLevel, message: String, phase: PrintPhase) {
+/// A line the code printed, as its engine process sent it: cut there at
+/// `boundary::PRINTED_BYTES`, and whether it was.
+struct Line {
+    level: ConsoleLevel,
+    message: String,
+    cut: Cut,
+}
+
+fn record_printed(in_flight: &InFlight, line: Line, phase: PrintPhase) {
+    let Line {
+        level,
+        message,
+        cut,
+    } = line;
     let in_request = matches!(phase, PrintPhase::Request);
     log::report(&PrintedRecord {
         request: in_request.then_some(&*in_flight.request),
@@ -726,6 +801,7 @@ fn record_printed(in_flight: &InFlight, level: ConsoleLevel, message: String, ph
         user: in_request.then_some(in_flight.user.id.as_str()),
         level,
         message: &message,
+        truncated: cut,
     });
     match phase {
         PrintPhase::Request => in_flight.collected.printed(level, message, Phase::Handling),
@@ -734,14 +810,15 @@ fn record_printed(in_flight: &InFlight, level: ConsoleLevel, message: String, ph
     }
 }
 
-fn record_uncaught(in_flight: &InFlight, reason: &str) {
+fn record_uncaught(in_flight: &InFlight, reason: &str, cut: Cut) {
     log::report(&UncaughtRecord {
         request: Some(&in_flight.request),
         application: &in_flight.application,
         user: in_flight.user.id.as_str(),
         error: reason,
+        truncated: cut,
     });
-    in_flight.collected.uncaught(reason);
+    in_flight.collected.uncaught(reason, cut);
 }
 
 /// Ends the request's resources: its transactions, its bodies and the

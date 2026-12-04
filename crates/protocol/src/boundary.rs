@@ -417,6 +417,36 @@ impl Permit {
     }
 }
 
+/// What a program answers a call with, and what it holds for that answer
+/// until the answer has been written to the engine process (a result's
+/// place among what the program holds of results): given back when this
+/// is dropped, after the write.
+pub struct HeldAnswer {
+    pub answer: CallAnswer,
+    pub held: Option<Permit>,
+}
+
+impl HeldAnswer {
+    /// An answer for which nothing is held.
+    pub fn bare(answer: CallAnswer) -> Self {
+        Self { answer, held: None }
+    }
+}
+
+/// What the program decides a call is answered with, and what it holds
+/// for it until it has been handed over.
+pub struct Given {
+    pub answer: Open,
+    pub held: Option<Permit>,
+}
+
+impl Given {
+    /// An answer for which nothing is held.
+    pub fn bare(answer: Open) -> Self {
+        Self { answer, held: None }
+    }
+}
+
 /// What the program says to a call's head.
 pub enum Admission {
     /// The program answers the call itself: its arguments are not sent.
@@ -629,6 +659,67 @@ impl NotLoaded {
 /// error by it, and the program an entry's.
 pub const UNCAUGHT_BYTES: usize = 16_384;
 
+/// The longest a line the code printed is in the program's `printed` record
+/// (blackbox/CONTRACT.md, "Limits per request: One line of the program's
+/// log is bounded"): cut in the engine process, before the message is made.
+pub const PRINTED_BYTES: usize = 65_536;
+
+/// Whether a line's text was cut at its bound. A record of the program's
+/// says it as `"truncated": true`, there only when it is `Cut`
+/// ([`Cut::is_whole`], [`Cut::write_true`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Cut {
+    #[default]
+    Whole,
+    Cut,
+}
+
+impl Cut {
+    /// Whether the text is whole (a record leaves `truncated` out then).
+    pub fn is_whole(&self) -> bool {
+        *self == Self::Whole
+    }
+
+    /// Writes a cut as `true`: the member is left out when the text is
+    /// whole, so it is written only for a cut.
+    pub fn write_true<S: serde::Serializer>(_: &Self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(true)
+    }
+}
+
+/// Cuts `text` to at most `bound` bytes at a character's boundary: the one
+/// cut of a printed line, an uncaught error and a load's error.
+pub fn cut_line(text: &mut String, bound: usize) -> Cut {
+    if text.len() <= bound {
+        return Cut::Whole;
+    }
+    text.truncate(text.floor_char_boundary(bound));
+    Cut::Cut
+}
+
+/// A text as [`cut_copy`] kept it, and whether it was cut.
+pub struct Kept {
+    pub text: String,
+    pub cut: Cut,
+}
+
+/// [`cut_line`] of a text borrowed: only what is kept is copied.
+pub fn cut_copy(text: &str, bound: usize) -> Kept {
+    if text.len() <= bound {
+        return Kept {
+            text: text.to_owned(),
+            cut: Cut::Whole,
+        };
+    }
+    let kept = text
+        .get(..text.floor_char_boundary(bound))
+        .unwrap_or_default();
+    Kept {
+        text: kept.to_owned(),
+        cut: Cut::Cut,
+    }
+}
+
 /// An error of the load: its text as an Application's log shows an uncaught
 /// one (the stack's lines the bundle's), at most [`UNCAUGHT_BYTES`], and
 /// where in the bundle it is.
@@ -686,11 +777,17 @@ pub enum EngineMessage {
     Given,
     Printed {
         level: ConsoleLevel,
+        /// At most [`PRINTED_BYTES`], cut in the engine process.
         message: String,
         phase: PrintPhase,
+        #[serde(default)]
+        cut: Cut,
     },
     Uncaught {
+        /// At most [`UNCAUGHT_BYTES`], cut in the engine process.
         reason: String,
+        #[serde(default)]
+        cut: Cut,
     },
     Ended(EngineEnd),
 }
@@ -794,10 +891,14 @@ pub trait Program: Send + Sync {
         &'a self,
         call: BindingCall,
         bodies: Vec<CallBody>,
-    ) -> ProgramFuture<'a, CallAnswer> {
+    ) -> ProgramFuture<'a, HeldAnswer> {
         let count = bodies.len();
         Box::pin(async move {
-            CallAnswer::with_every(self.invoke(call, bodies).await, count, BodyFate::Kept)
+            HeldAnswer::bare(CallAnswer::with_every(
+                self.invoke(call, bodies).await,
+                count,
+                BodyFate::Kept,
+            ))
         })
     }
 

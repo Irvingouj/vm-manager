@@ -703,14 +703,21 @@ fn an_uncaught_error_longer_than_16384_bytes_is_cut_at_a_character_boundary() {
     );
     let kept = entry["uncaught"][0].as_str().unwrap();
     let records = own.vm.records_of(&response);
-    let logged = records.uncaught()[0]["error"].as_str().unwrap().to_owned();
+    // The program's `uncaught` record is cut at the same 16,384 bytes
+    // ("Limits per request: One line of the program's log is bounded"),
+    // with its own `truncated`; before that stage it kept the whole error.
+    let record = records.uncaught()[0].clone();
+    let logged = record["error"].as_str().unwrap().to_owned();
     assert!(
-        logged.len() > 16_384,
-        "the harness's own check: expected the program's log to keep the whole error, got {} bytes",
+        logged.len() <= 16_384 && logged.len() >= 16_383 && logged.contains("a\u{e9}\u{e9}\u{e9}"),
+        "expected the program's `uncaught` record's `error` cut to at most 16,384 bytes at a character boundary, got {} bytes",
         logged.len()
     );
+    assert_eq!(record["truncated"], true, "{record}");
     assert!(
-        kept.len() <= 16_384 && kept.len() >= 16_383 && logged.starts_with(kept),
+        kept.len() <= 16_384
+            && kept.len() >= 16_383
+            && (logged.starts_with(kept) || kept.starts_with(logged.as_str())),
         "expected the error cut to at most 16,384 bytes at a character boundary, the beginning of the program's log's; got {} bytes",
         kept.len()
     );

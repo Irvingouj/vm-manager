@@ -1115,6 +1115,11 @@ export default defineApp(manifest, {{
         console.log("handling print");
         console.warn("a warning line");
         return new Response("printed");
+      case "/long-line":
+        console.log("a".repeat(Number(url.searchParams.get("n") ?? "0")));
+        return new Response("printed long");
+      case "/long-throw":
+        throw new Error("e".repeat(Number(url.searchParams.get("n") ?? "0")));
       case "/bytes":
         return new Response(new Uint8Array([0xff, 0xfe, 0x00, 0x41]));
       case "/big":

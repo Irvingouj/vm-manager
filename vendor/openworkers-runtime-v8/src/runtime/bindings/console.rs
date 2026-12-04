@@ -59,6 +59,15 @@ pub fn setup_console(scope: &mut v8::PinScope, log_callback: LogCallback) {
     exec_js!(
         scope,
         r#"
+        // Patched (vendor/VENDORED.md, patch 59): a line reaches the host
+        // with no more than 65,537 UTF-16 units of it, so that a long line
+        // is not copied out of the isolate whole; the host cuts it at its
+        // bound in bytes (the engine's `boundary::PRINTED_BYTES`, 65,536)
+        // and says that it was cut.
+        function __bounded(line) {
+            return line.length > 65537 ? line.slice(0, 65537) : line;
+        }
+
         function __formatArg(a) {
             if (a instanceof Error) {
                 return a.stack || (a.name + ': ' + a.message);
@@ -77,22 +86,22 @@ pub fn setup_console(scope: &mut v8::PinScope, log_callback: LogCallback) {
 
         globalThis.console = {
             log: function(...args) {
-                __console_log(5, args.map(__formatArg).join(' '));
+                __console_log(5, __bounded(args.map(__formatArg).join(' ')));
             },
             info: function(...args) {
-                __console_log(2, args.map(__formatArg).join(' '));
+                __console_log(2, __bounded(args.map(__formatArg).join(' ')));
             },
             warn: function(...args) {
-                __console_log(1, args.map(__formatArg).join(' '));
+                __console_log(1, __bounded(args.map(__formatArg).join(' ')));
             },
             error: function(...args) {
-                __console_log(0, args.map(__formatArg).join(' '));
+                __console_log(0, __bounded(args.map(__formatArg).join(' ')));
             },
             debug: function(...args) {
-                __console_log(3, args.map(__formatArg).join(' '));
+                __console_log(3, __bounded(args.map(__formatArg).join(' ')));
             },
             trace: function(...args) {
-                __console_log(4, args.map(__formatArg).join(' '));
+                __console_log(4, __bounded(args.map(__formatArg).join(' ')));
             }
         };
     "#

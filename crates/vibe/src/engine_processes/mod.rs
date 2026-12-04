@@ -308,6 +308,7 @@ impl RequestSlot {
         if let Some(permit) = permit {
             permit.send(EngineMessage::Uncaught {
                 reason: text.to_owned(),
+                cut: crate::boundary::Cut::Whole,
             });
         }
         self.end(EngineMessage::Ended(EngineEnd::ProcessEnded(how)));
@@ -1694,11 +1695,7 @@ async fn send_run(
             return Err(RunFailure::Refused(SubmitError::Stopped));
         }
         // The pieces share the request's bytes: `Bytes` is counted, not copied.
-        let mut rest = Bytes::clone(bytes);
-        while !rest.is_empty() {
-            let piece = rest.split_to(rest.len().min(MAX_BODY_CHUNK));
-            messages.push(Message::with(Frame::RequestBytes, piece));
-        }
+        messages.extend(wire::pieces(bytes));
     }
     let response = wire::ask(&mut sender, Route::Run, messages, deadline).await?;
     match response.status() {
@@ -1745,6 +1742,23 @@ async fn receive_events(
                     slot.note_calls(calls);
                     continue;
                 }
+                // An answer's body made whole follows its head in pieces,
+                // bounded as a request's body is.
+                let bytes = match event.body_length() {
+                    None => bytes,
+                    Some(length) if !bytes.is_empty() || length > MAX_INLINE_BODY => {
+                        break Over::Broken;
+                    }
+                    Some(length) => {
+                        match timeout_at(until, wire::read_pieces(&mut reader, &mut stream, length))
+                            .await
+                        {
+                            Ok(Ok(body)) => body,
+                            Ok(Err(_)) => break Over::Broken,
+                            Err(_) => break Over::Limit,
+                        }
+                    }
+                };
                 let Ok(event) = event.join(bytes) else {
                     break Over::Broken;
                 };
@@ -2219,6 +2233,10 @@ async fn handle_invoke(
     });
 
     let mut answer = None;
+    // What the program holds for the answer (a result's place among the
+    // results held), given back once the answer is written or the exchange
+    // is given up: when this handler ends at the latest.
+    let mut held_for_answer = None;
     let mut invoke_done = false;
     let mut answered = Answered::Not;
     let mut malformed = false;
@@ -2278,6 +2296,8 @@ async fn handle_invoke(
                     malformed = true;
                 }
             }
+            // Written, or not to be: what was held for it is given back.
+            drop(held_for_answer.take());
             answered = Answered::Yes;
             continue;
         }
@@ -2358,13 +2378,15 @@ async fn handle_invoke(
                 invoke_done = true;
                 // The operation's task ended without an answer: what it did
                 // with the bodies is not known, so they stay the call's.
-                answer = Some(result.unwrap_or_else(|_| {
-                    boundary::CallAnswer::with_every(
+                let boundary::HeldAnswer { answer: said, held } = result.unwrap_or_else(|_| {
+                    boundary::HeldAnswer::bare(boundary::CallAnswer::with_every(
                         boundary::unavailable_answer(),
                         feeds.len(),
                         boundary::BodyFate::Kept,
-                    )
-                }));
+                    ))
+                });
+                answer = Some(said);
+                held_for_answer = held;
             }
             Some(reply) = replies.recv(), if !engine_gone && answered == Answered::Not => {
                 match output.put(&Message::reply(reply), Part::More, until).await {

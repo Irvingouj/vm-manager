@@ -766,6 +766,9 @@ impl ThreadEngine {
             let ops: OperationsHandle = Arc::clone(&host) as OperationsHandle;
             let stream_manager = Arc::new(StreamManager::new());
             host.set_stream_manager(Arc::clone(&stream_manager));
+            // A body the code made whole past `response-size` is refused
+            // where the runtime would copy it (vendor/VENDORED.md, patch 59).
+            stream_manager.set_answer_body_bound(head.limits.max_body_bytes);
             let call_bounds = Arc::clone(&job.call_bounds);
             stream_manager.set_call_precheck(Arc::new(move |binding, size| {
                 call_bounds.check(binding, size)
@@ -877,15 +880,24 @@ impl ThreadEngine {
             // limit, said by the runtime's own mark (vendor/VENDORED.md,
             // patch 56), never read out of the error's text.
             let headers_past = stream_manager.answer_headers_past();
+            // The runtime refused a body made whole past `response-size`
+            // before it copied it (patch 59): that limit, by its mark.
+            let body_past = stream_manager.answer_body_past();
             match (ran, answer) {
                 (_, Ok(answer)) => EngineEnd::Answered(answer),
                 (Err(reason), Err(_)) => {
                     host.uncaught(&describe(&reason, bundle)).await;
                     match ended_at(&reason) {
                         Some(limit) => EngineEnd::Limit(limit),
+                        None if body_past => EngineEnd::Limit(EndLimit::ResponseSize),
                         None if headers_past => EngineEnd::Limit(EndLimit::ResponseHeaders),
                         None => EngineEnd::Failed,
                     }
+                }
+                (Ok(()), Err(_)) if body_past => {
+                    host.uncaught(&AnswerFailed::TooLarge(head.limits.max_body_bytes).to_string())
+                        .await;
+                    EngineEnd::Limit(EndLimit::ResponseSize)
                 }
                 (Ok(()), Err(error)) => {
                     host.uncaught(&error.to_string()).await;
@@ -1024,10 +1036,12 @@ async fn fill_request_body(
 }
 
 async fn uncaught(events: &EngineEventSender, reason: &str) {
+    let kept = boundary::cut_copy(reason, boundary::UNCAUGHT_BYTES);
     let _ = send_engine_event(
         events,
         EngineMessage::Uncaught {
-            reason: reason.to_owned(),
+            reason: kept.text,
+            cut: kept.cut,
         },
         event_deadline(),
     )

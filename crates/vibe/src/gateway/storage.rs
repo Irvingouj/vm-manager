@@ -58,6 +58,7 @@ use super::{
     APPLICATION_DISABLED, Activity, Busy, Decision, Dispatched, Failed, On, OperationLogFailed,
     OperationsBusy, PlatformGateway, Refusal, Said, Target, malformed,
 };
+use crate::application_name::ApplicationName;
 use crate::body_streams::{BodyStreams, StreamId};
 use crate::boundary::BodyMessage;
 use crate::calendar::Seconds;
@@ -327,10 +328,25 @@ impl Dispatched for StorageWork {
                 own_database: false,
             },
         });
+        self.not_run()
+    }
+
+    fn not_run(&self) -> Said {
         match &self.refusal {
             Some(refusal) => Said::refusal(refusal),
             None => Failed::unavailable().into(),
         }
+    }
+
+    fn application(&self) -> &ApplicationName {
+        &self.in_flight.application
+    }
+
+    fn ended_by(&self) -> Option<super::transaction::RequestEnd<'_>> {
+        Some(super::transaction::RequestEnd {
+            in_flight: &self.in_flight,
+            activity: self.activity,
+        })
     }
 }
 

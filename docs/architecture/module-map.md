@@ -87,7 +87,7 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `migration_text`: a migration's text split into single statements, and the rules on it.
 - `check`: the statement check, Application SQL's hygiene before it is sent.
 - `sign_in`: who a request's User is, by the development stand-in or the local run's choice; how people sign in to the installation (`SignInWay`, which `GET /v1/installation` writes and the tool reads).
-- `shares`: what one Application may hold of a bound the program shares out.
+- `shares`: what one Application may hold of a bound the program shares out: a share of a count (`Places`: Storage bodies, file jobs, outbound calls, requests, operations under way) and of bytes (`Budget` and its `Holding`, the program's bound and each Application's share under one lock: the arguments of calls not yet answered, the results held), and the one `share-full` record.
 - `open_files`: the limit on open files, raised at start.
 - `own_tls`: the program serving HTTPS itself.
 - `engine_processes`: the program's side of the engine processes: starts and ends each Application's engine process (through the `Spawner`/`Child` seam, `spawn.rs`: the pairs of sockets, the pids, the signals and the exit codes are there), reads its memory (`memory.rs`, `/proc`), and speaks the program's side of the protocol; `ENGINE_FLAG` and `ENGINE_ARGUMENT`, the flag the executable is started with as an engine process.

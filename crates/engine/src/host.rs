@@ -142,10 +142,12 @@ impl EngineHostOps {
     }
 
     pub async fn uncaught(&self, reason: &str) {
+        let kept = boundary::cut_copy(reason, boundary::UNCAUGHT_BYTES);
         if !boundary::send_engine_event(
             &self.events,
             EngineMessage::Uncaught {
-                reason: reason.to_owned(),
+                reason: kept.text,
+                cut: kept.cut,
             },
             event_deadline(),
         )
@@ -907,7 +909,8 @@ impl OperationsHandler for EngineHostOps {
         // Settled after the code's turn, every time, though its work starts
         // inside the call ([`SettledLater`]).
         Box::pin(SettledLater::First(Box::pin(async move {
-            let said = program.invoke_said(call, binding_bodies).await;
+            // Nothing is held on the engine's side of the boundary.
+            let said = program.invoke_said(call, binding_bodies).await.answer;
             let handed_back = pumped
                 .iter()
                 .any(|index| said.fate(*index) == BodyFate::HandedBack);
@@ -932,7 +935,7 @@ impl OperationsHandler for EngineHostOps {
         )))
     }
 
-    fn handle_log(&self, level: LogLevel, message: String) {
+    fn handle_log(&self, level: LogLevel, mut message: String) {
         let phase = if self.activity().is_in_flight() {
             PrintPhase::Request
         } else if !self.ended.load(Ordering::SeqCst) {
@@ -940,10 +943,15 @@ impl OperationsHandler for EngineHostOps {
         } else {
             PrintPhase::Ended
         };
+        // Cut here, before the message is made: a line of 32 MiB costs the
+        // program a message of 64 KiB (the console's glue read no more of
+        // it than that and one: vendor/VENDORED.md, patch 59).
+        let cut = boundary::cut_line(&mut message, boundary::PRINTED_BYTES);
         let mut event = EngineMessage::Printed {
             level: print_level(&level),
             message,
             phase,
+            cut,
         };
         loop {
             match self.events.try_send(event) {

@@ -46,6 +46,20 @@
 //                                 way, not only made), and answers 200;
 //                                 prints `left <kind>` when the query is
 //                                 answered
+//   GET /print-long?before=K&char=C&after=M&times=T
+//                                 prints T times (default 1) one line of K
+//                                 `a`s, then C (default none), then M `a`s;
+//                                 200 { printed: <the line's length in
+//                                 UTF-16 units> }
+//   GET /throw-long?before=K&char=C&after=M
+//                                 throws an Error whose message is that line
+//   GET /answer-buffer?mib=N      makes a Uint8Array of N MiB, fills it with
+//                                 `a`, and answers it whole as the body
+//   GET /answer-pattern?bytes=N&kind=K
+//                                 answers a body of exactly N bytes, byte i
+//                                 being i % 251: K `whole` (default) a
+//                                 Uint8Array made whole, K `stream` a
+//                                 ReadableStream of pieces of 1 MiB
 //   GET /throw                    throws
 //   GET /reject                   rejects
 //   GET /not-a-response           answers what is no Response
@@ -190,6 +204,52 @@ globalThis.default = {
         return new Response("my own failure", { status: 500, headers: { "x-vm-limit": "time" } });
       case "/oom":
         return Response.json({ length: new Array(2 ** 27).fill(0).length });
+      case "/print-long": {
+        const line = "a".repeat(n("before")) + (p.get("char") || "") + "a".repeat(n("after"));
+        for (let i = 0; i < n("times", 1); i++) console.log(line);
+        return Response.json({ printed: line.length });
+      }
+      case "/throw-long":
+        throw new Error("a".repeat(n("before")) + (p.get("char") || "") + "a".repeat(n("after")));
+      case "/answer-buffer": {
+        const body = new Uint8Array(n("mib") * MIB);
+        body.fill(97);
+        return new Response(body);
+      }
+      case "/answer-pattern": {
+        const total = n("bytes");
+        // Byte i is i % 251, made by doubling a first block (fast).
+        const fillFrom = (into, start) => {
+          const length = into.length;
+          const first = Math.min(251, length);
+          for (let i = 0; i < first; i++) into[i] = (start + i) % 251;
+          let made = first;
+          while (made < length) {
+            // A period of 251: copying from 0 keeps the pattern, since
+            // `made` is a multiple of 251 until the last copy.
+            const take = Math.min(made, length - made);
+            into.copyWithin(made, 0, take);
+            made += take;
+          }
+          return into;
+        };
+        if ((p.get("kind") || "whole") === "stream") {
+          let sent = 0;
+          const stream = new ReadableStream({
+            pull(controller) {
+              if (sent >= total) {
+                controller.close();
+                return;
+              }
+              const take = Math.min(MIB, total - sent);
+              controller.enqueue(fillFrom(new Uint8Array(take), sent));
+              sent += take;
+            },
+          });
+          return new Response(stream);
+        }
+        return new Response(fillFrom(new Uint8Array(total), 0));
+      }
       case "/throw":
         throw new Error("thrown on purpose");
       case "/reject":

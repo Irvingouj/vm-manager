@@ -23,6 +23,8 @@ use postgres_protocol::message::backend::{
 };
 use postgres_protocol::message::frontend;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::shares::Holding;
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -121,6 +123,11 @@ pub(super) struct Operation<'a> {
     pub(super) values: Values,
     pub(super) label: Label<'a>,
     pub(super) key: Option<&'a IdentityKey>,
+    /// What the result is counted against as its rows arrive: an
+    /// Application's share and the program's bound of results held
+    /// (blackbox/CONTRACT.md, "What the program holds of results at once");
+    /// `None` for a statement of the program's own.
+    pub(super) results: Option<&'a Holding>,
 }
 
 /// The begin of a transaction that stays open for statements sent one at a
@@ -138,6 +145,8 @@ pub(super) struct Statement<'a> {
     pub(super) sql: &'a str,
     pub(super) params: &'a [Param],
     pub(super) values: Values,
+    /// As [`Operation::results`].
+    pub(super) results: Option<&'a Holding>,
 }
 
 /// Why the transaction's key, or a transaction's begin, could not be had.
@@ -517,7 +526,7 @@ impl Connection {
         }
         let sent = Instant::now();
         let deadline = sent + limits.statement;
-        let mut result = Reading::new(limits, host_left, operation.values);
+        let mut result = Reading::new(limits, host_left, operation.values, operation.results);
         // After the key's round trip, the server has answered already.
         let heard = if host_left < 2 {
             Heard::Something
@@ -581,7 +590,7 @@ impl Connection {
     /// already (so a failure now is not a stale connection's).
     async fn read_answer(
         &mut self,
-        result: &mut Reading,
+        result: &mut Reading<'_>,
         out: &mut BytesMut,
         sent: Instant,
         deadline: Deadline,
@@ -608,7 +617,10 @@ impl Connection {
                     });
                 }
                 Err(_) => {
-                    return Answered::Over(self.stop(Limit::Time, at_deadline, sent).await);
+                    return Answered::Over(
+                        self.stop(Failure::Limit(Limit::Time), at_deadline, sent)
+                            .await,
+                    );
                 }
             };
             answered = true;
@@ -626,7 +638,17 @@ impl Connection {
                 Step::Ready(status) => return Answered::Ready(status),
                 Step::Limit(limit) => {
                     return Answered::Over(
-                        self.stop(limit, Cancelled::of_limit(limit), sent).await,
+                        self.stop(Failure::Limit(limit), Cancelled::of_limit(limit), sent)
+                            .await,
+                    );
+                }
+                // Cancelled as at a limit (its reason in the program's log
+                // the bytes'), answered `unavailable`: no limit of the
+                // request's.
+                Step::Full => {
+                    return Answered::Over(
+                        self.stop(Failure::Unavailable, Cancelled::Bytes, sent)
+                            .await,
                     );
                 }
                 Step::Broken => {
@@ -788,7 +810,7 @@ impl Connection {
                 Cancelled::TransactionTime
             },
         };
-        let mut result = Reading::new(limits, 0, statement.values);
+        let mut result = Reading::new(limits, 0, statement.values, statement.results);
         let status = match self
             .read_answer(&mut result, &mut out, sent, deadline, Heard::Something)
             .await
@@ -816,7 +838,9 @@ impl Connection {
     /// from outside if it did not come back; the connection is not to be
     /// used again either way.
     pub(super) async fn halt(&mut self, reason: Cancelled) -> Option<Stuck> {
-        self.stop(Limit::Time, reason, Instant::now()).await.stuck
+        self.stop(Failure::Limit(Limit::Time), reason, Instant::now())
+            .await
+            .stuck
     }
 
     /// Begins the operation's transaction, sets the label, and answers the
@@ -960,10 +984,10 @@ impl Connection {
     /// The one path that cancels a statement, for every reason (a limit,
     /// the transaction's time, the request's end, the disable): cancels it
     /// and waits up to [`GRACE`] for the connection to come back,
-    /// discarding what arrives. The answer is the limit `limit`; one that
+    /// discarding what arrives. The answer is `answer`; one that
     /// does not come back is answered [`Stuck`], with `reason`, to be ended
     /// from outside ([`Pool`](super::Pool)'s `end_from_outside`).
-    async fn stop(&mut self, limit: Limit, reason: Cancelled, sent: Instant) -> Run {
+    async fn stop(&mut self, answer: Failure, reason: Cancelled, sent: Instant) -> Run {
         let ended = Instant::now();
         let grace = ended + GRACE;
         let stuck = self
@@ -986,7 +1010,7 @@ impl Connection {
             let rolled_back = timeout_at(grace, self.simple("ROLLBACK")).await;
             if !matches!(rolled_back, Ok(Ok(true))) {
                 return Run {
-                    result: Err(Failure::Limit(limit)),
+                    result: Err(answer),
                     sent: Some(sent),
                     ended,
                     left: Left::Closed,
@@ -995,7 +1019,7 @@ impl Connection {
             }
         }
         Run {
-            result: Err(Failure::Limit(limit)),
+            result: Err(answer),
             sent: Some(sent),
             ended,
             left: Left::Closed,
@@ -1220,11 +1244,14 @@ enum Step {
     /// ReadyForQuery, with the transaction status.
     Ready(u8),
     Limit(Limit),
+    /// The next row would pass the Application's share or the program's
+    /// bound of results held: ended there, answered `unavailable`.
+    Full,
     Broken,
 }
 
 /// The result of the Application's statement as it arrives.
-struct Reading {
+struct Reading<'h> {
     /// Statements of the host's own still to complete.
     host_left: u8,
     columns: Option<Vec<(String, u32)>>,
@@ -1236,12 +1263,19 @@ struct Reading {
     max_rows: usize,
     max_bytes: usize,
     outcome: Option<Result<(), Failure>>,
+    /// Counted as `bytes` is, in the same place, so the two never disagree.
+    results: Option<&'h Holding>,
 }
 
-impl Reading {
+impl<'h> Reading<'h> {
     /// `host_left`: the statements of the host's own still to be answered
     /// before the Application's.
-    fn new(limits: &RunLimits, host_left: u8, values: Values) -> Self {
+    fn new(
+        limits: &RunLimits,
+        host_left: u8,
+        values: Values,
+        results: Option<&'h Holding>,
+    ) -> Self {
         Self {
             host_left,
             columns: None,
@@ -1252,7 +1286,26 @@ impl Reading {
             max_rows: limits.max_rows,
             max_bytes: limits.max_bytes,
             outcome: None,
+            results,
         }
+    }
+
+    /// Counts `size` bytes of the result that arrived: against the
+    /// statement's own `statement-size`, then against what the program
+    /// holds of results.
+    fn count(&mut self, size: usize) -> Step {
+        self.bytes = self.bytes.saturating_add(size);
+        if self.bytes > self.max_bytes {
+            return Step::Limit(Limit::Bytes);
+        }
+        if let Some(results) = self.results
+            && results
+                .grow(u64::try_from(size).unwrap_or(u64::MAX))
+                .is_err()
+        {
+            return Step::Full;
+        }
+        Step::Go
     }
 
     /// The longest row body that still fits the byte limit.
@@ -1308,15 +1361,8 @@ impl Reading {
             },
             Message::DataRow(body) if self.host_left == 0 => self.row(&body),
             Message::DataRow(_) => Step::Go,
-            Message::CopyData(body) => {
-                // COPY ... TO STDOUT: nothing to answer, but it counts.
-                self.bytes = self.bytes.saturating_add(body.data().len());
-                if self.bytes > self.max_bytes {
-                    Step::Limit(Limit::Bytes)
-                } else {
-                    Step::Go
-                }
-            }
+            // COPY ... TO STDOUT: nothing to answer, but it counts.
+            Message::CopyData(body) => self.count(body.data().len()),
             Message::CopyInResponse(_) => {
                 // COPY ... FROM STDIN: the program has nothing to send.
                 match frontend::copy_fail("COPY from the client is not available", out) {
@@ -1340,16 +1386,19 @@ impl Reading {
     }
 
     fn row(&mut self, body: &DataRowBody) -> Step {
-        let Some(columns) = &self.columns else {
+        if self.columns.is_none() {
             return Step::Broken;
-        };
+        }
         if self.rows.len() >= self.max_rows {
             return Step::Limit(Limit::Rows);
         }
-        self.bytes = self.bytes.saturating_add(body.buffer().len());
-        if self.bytes > self.max_bytes {
-            return Step::Limit(Limit::Bytes);
+        match self.count(body.buffer().len()) {
+            Step::Go => {}
+            step => return step,
         }
+        let Some(columns) = &self.columns else {
+            return Step::Broken;
+        };
         let mut values = Vec::with_capacity(columns.len());
         let mut ranges = body.ranges();
         for (_, oid) in columns {

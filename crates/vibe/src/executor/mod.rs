@@ -52,6 +52,7 @@ use crate::application_name::ApplicationName;
 use crate::limits::{Current, LimitSet};
 use crate::log;
 use crate::platform_db::{Cause, sql};
+use crate::shares::Holding;
 pub use identity::{IdentityKey, LabelActor, RewriteToken, identity};
 pub use wire::PgBool;
 use wire::{Connection, Exchange, WireError};
@@ -498,7 +499,7 @@ impl Pool {
         label: Label<'_>,
     ) -> Outcome {
         match self
-            .run_until(level, sql, params, values, label, &Never)
+            .run_until(level, sql, params, values, label, None, &Never)
             .await
         {
             Ok(outcome) => outcome,
@@ -512,6 +513,10 @@ impl Pool {
     /// ended"): what runs is cancelled, the connection closed (ended from
     /// outside if it has not come back within [`GRACE`]), nothing
     /// committed, and the reason answered.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one statement: what it is, whose, what its result counts against, what gives it up"
+    )]
     pub async fn run_until(
         &self,
         level: Level,
@@ -519,6 +524,7 @@ impl Pool {
         params: &[Param],
         values: Values,
         label: Label<'_>,
+        results: Option<&Holding>,
         stop: &impl GiveUp,
     ) -> Result<Outcome, Cancelled> {
         if !self.levels.permit(level) {
@@ -549,6 +555,7 @@ impl Pool {
             values,
             label,
             key: self.key.as_deref(),
+            results,
         };
         let whose = Some(label.application);
         // The statement's limits, as they are now: once, for it and for its
@@ -985,12 +992,19 @@ impl Held<'_> {
             ..self.pool.run_limits()
         };
         match self
-            .run_within(sql, params, Values::Text, cap, &limits, &Never)
+            .run_within(sql, params, Values::Text, cap, &limits, None, &Never)
             .await
         {
             Ok(outcome) => outcome,
             Err(_) => unavailable(),
         }
+    }
+
+    /// Ends the transaction where it stands: its connection closed, which
+    /// rolls it back, and never given back to the pool. For a transaction
+    /// whose statement ran but whose answer cannot be given.
+    pub fn close(&mut self) {
+        self.connection = None;
     }
 
     /// Whether the transaction is still open on its connection.
@@ -1016,7 +1030,7 @@ impl Held<'_> {
         values: Values,
         cap: Instant,
     ) -> Outcome {
-        match self.run_until(sql, params, values, cap, &Never).await {
+        match self.run_until(sql, params, values, cap, None, &Never).await {
             Ok(outcome) => outcome,
             Err(_) => unavailable(),
         }
@@ -1032,14 +1046,19 @@ impl Held<'_> {
         params: &[Param],
         values: Values,
         cap: Instant,
+        results: Option<&Holding>,
         stop: &impl GiveUp,
     ) -> Result<Outcome, Cancelled> {
         let limits = self.pool.run_limits();
-        self.run_within(sql, params, values, cap, &limits, stop)
+        self.run_within(sql, params, values, cap, &limits, results, stop)
             .await
     }
 
     /// [`Held::run_until`] under `limits`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one statement in a transaction: what it is, its bounds, what its result counts against, what gives it up"
+    )]
     async fn run_within(
         &mut self,
         sql: &str,
@@ -1047,6 +1066,7 @@ impl Held<'_> {
         values: Values,
         cap: Instant,
         limits: &RunLimits,
+        results: Option<&Holding>,
         stop: &impl GiveUp,
     ) -> Result<Outcome, Cancelled> {
         let Some(connection) = self.connection.as_mut() else {
@@ -1056,6 +1076,7 @@ impl Held<'_> {
             sql,
             params,
             values,
+            results,
         };
         let ran = tokio::select! {
             biased;
@@ -1318,6 +1339,7 @@ pub async fn probe(
                 sql: CATALOG_PATH,
                 params: &[],
                 values: Values::Typed,
+                results: None,
             },
             &limits,
             deadline,
@@ -1333,6 +1355,7 @@ pub async fn probe(
                 sql,
                 params,
                 values: Values::Typed,
+                results: None,
             },
             &limits,
             deadline,

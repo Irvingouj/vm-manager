@@ -58,13 +58,14 @@ use std::time::{Duration, Instant};
 use blackbox::VmOptions;
 use blackbox::admin;
 use blackbox::memory_cap::locked;
+use blackbox::operations_share::{self, Fill, assert_held_answered, hold_64};
 use blackbox::own_database::Migration;
 use blackbox::people::wanda;
 use blackbox::records::event;
 use blackbox::scenario::{READERS, RESOURCE, WRITERS};
 use blackbox::shared_database::token;
 use blackbox::transactions::{
-    APP, Target, Txs, VIEWER, begin, fire, outside, query_in, sleep, step, together,
+    APP, Target, Txs, begin, fire, outside, query_in, sleep, step, together,
 };
 use blackbox::wait;
 use serde_json::{Value, json};
@@ -526,101 +527,135 @@ fn a_read_of_history_left_behind_is_given_up() {
     );
 }
 
-/// How many of `answers` are of each kind (`ok`, or the error's `kind`
-/// and `limit`, or the refusal's reason).
-fn kinds_of(answers: &[Value]) -> HashMap<String, usize> {
-    let mut kinds = HashMap::new();
-    for answer in answers {
-        let kind = if answer["ok"].is_object() {
-            "ok".to_owned()
-        } else if answer["error"].is_object() {
-            format!(
-                "error {} {}",
-                answer["error"]["kind"], answer["error"]["limit"]
-            )
-        } else {
-            format!("refused {}", answer["refused"]["refusal"]["reason"])
-        };
-        *kinds.entry(kind).or_default() += 1;
-    }
-    kinds
+/// Sends, as [`wanda`] in both Groups, one request of `application` that
+/// fires one statement on its own database and answers at once; returns
+/// its response and when it was answered.
+fn fire_one_and_answer(t: &Txs, application: &str) -> (blackbox::Response, Instant) {
+    let response = t.send(
+        &wanda().in_groups(&GROUPS),
+        application,
+        &[fire(&outside(
+            "query",
+            OWN,
+            "select 1 as \"waiting-for-a-place\"",
+        ))],
+    );
+    assert_eq!(response.status, 200, "{}", response.describe());
+    (response, Instant::now())
 }
 
-/// "A call that is still waiting when its request ends stops waiting at
-/// once": all 256 places among the database operations under way are
-/// taken by one request of [`APP`] that awaits 256 `pg_sleep(8)` on the
-/// shared database at once (as many run as the pool has connections, the
-/// others wait for one, each holding its place); half a second later a
-/// request of [`VIEWER`] fires one statement on its own database and
-/// answers at once. Its call, waiting for a place, is as one that found
-/// none: the program's log has `operations-busy` with `application`
-/// [`VIEWER`] within 2 s of its response (a second, with room), and the
-/// call has no Operation log entry (looked for until 6 s after the
-/// response, past the 5 s such a wait may take).
-///
-/// `operations-busy` has `application`, `resource` and `own_database`;
-/// the test asserts `application` and `own_database` true.
-///
-/// Worst case while red: the call waits its 5 s for a place and then has
-/// an entry `failed` `request-ended`, or its record at 5 s; [`APP`]'s 256
-/// statements hold the pool's connections for 8 s each, the rest are
-/// answered `unavailable` after their 5 s of waiting; no memory to speak
-/// of.
-#[test]
-fn a_call_waiting_for_a_place_when_its_request_ends_stops_waiting_at_once() {
-    let _lock = locked();
-    let t = start();
-    let user = wanda().in_groups(&GROUPS);
-    let sleeps = vec![outside("query", SHARED, "select 1 as one from pg_sleep(8)"); 256];
-    let busy = |t: &Txs| {
-        t.vm().records().into_iter().find(|r| {
-            event(r) == "operations-busy" && r["application"] == VIEWER && r["own_database"] == true
-        })
-    };
-    // B's record is looked for while A's request still runs.
-    let (a_answers, b_response, b_answered, record) = thread::scope(|scope| {
-        let a = scope.spawn(|| t.run(&user, APP, &[together(&sleeps)]));
-        std::thread::sleep(Duration::from_millis(500));
-        let b = t.send(
-            &user,
-            VIEWER,
-            &[fire(&outside(
-                "query",
-                OWN,
-                "select 1 as \"waiting-for-a-place\"",
-            ))],
-        );
-        let b_answered = Instant::now();
-        println!(
-            "{VIEWER}'s request answered at {} ms since the epoch",
-            blackbox::clock::unix_millis()
-        );
-        let record = wait::poll_until(
-            Duration::from_secs(2),
-            Duration::from_millis(50),
-            || busy(&t),
-            Option::is_some,
-        );
-        let (_, a_answers) = a.join().unwrap();
-        (a_answers, b, b_answered, record)
-    });
-    assert_eq!(b_response.status, 200, "{}", b_response.describe());
-    let a_kinds = kinds_of(a_answers[0].as_array().map_or(&[], Vec::as_slice));
-    println!("the 256 statements of {APP} were answered {a_kinds:?}");
-    let seen_after = b_answered.elapsed();
+/// The first record `wanted` of `application`, with `what` when given.
+fn record_of(t: &Txs, wanted: &str, application: &str, what: Option<&str>) -> Option<Value> {
+    t.vm().records().into_iter().find(|r| {
+        event(r) == wanted && r["application"] == application && what.is_none_or(|w| r["what"] == w)
+    })
+}
+
+/// Fails unless the record `wanted` of `application` is seen within 2 s of
+/// `answered`, and the call has no Operation log entry (looked for until
+/// 6 s after the response, past the 5 s such a wait may take).
+fn assert_seen_and_no_entry(
+    t: &Txs,
+    response: &blackbox::Response,
+    answered: Instant,
+    wanted: (&str, Option<&str>),
+    application: &str,
+) {
+    let (event_name, what) = wanted;
+    let record = wait::poll_until(
+        Duration::from_secs(2).saturating_sub(answered.elapsed()),
+        Duration::from_millis(50),
+        || record_of(t, event_name, application, what),
+        Option::is_some,
+    );
+    let seen_after = answered.elapsed();
     let entries = wait::poll_until(
-        Duration::from_secs(6).saturating_sub(b_answered.elapsed()),
+        Duration::from_secs(6).saturating_sub(answered.elapsed()),
         Duration::from_millis(200),
-        || t.entries_of(&b_response),
+        || t.entries_of(response),
         |entries| !entries.is_empty(),
     );
     assert!(
         record.is_some(),
-        "expected `operations-busy` of {VIEWER} with `own_database` true within 2 s of its response, not seen (looked again {seen_after:?} after it: {:?}); {VIEWER}'s entries: {entries:?}; the 256 statements of {APP} were answered {a_kinds:?}",
-        busy(&t)
+        "expected `{event_name}` {what:?} of {application} within 2 s of its response, not seen (looked again {seen_after:?} after it: {:?}); its entries: {entries:?}",
+        record_of(t, event_name, application, what)
     );
     assert!(
         entries.is_empty(),
-        "expected no Operation log entry of {VIEWER}'s call, got {entries:?}"
+        "expected no Operation log entry of {application}'s call, got {entries:?}"
     );
+}
+
+/// "One that waits for a place of the share when its request ends stops
+/// waiting at once, as for the program's places, and is as one that found
+/// none: not run, no entry, `share-full`": Application A holds its 64
+/// operations (8 Resources of its own, 8 statements of 8 s on each, all
+/// running: [`operations_share`]); a second later one more request of A
+/// fires one statement on its own database and answers at once. Its call,
+/// waiting for a place of A's share, is as one that found none: `share-full`
+/// `operations` of A within 2 s of the response, no entry, and no
+/// `operations-busy` of A.
+///
+/// Worst case while red: the call waits its 5 s for a place and then has an
+/// entry `failed` `request-ended`, or its record at 5 s; the 64 statements
+/// hold 64 connections for 8 s; no memory to speak of.
+#[test]
+fn a_call_waiting_for_a_place_of_its_share_when_its_request_ends_stops_waiting_at_once() {
+    let _lock = locked();
+    let Fill {
+        t,
+        names,
+        resources,
+    } = operations_share::start(&VmOptions::new().memory_cap_mib(768), 1);
+    let a = names[0].as_str();
+    thread::scope(|scope| {
+        let held = hold_64(scope, &t, a, &resources[0]);
+        wait::rounds(1, Duration::from_millis(1000), |_| {});
+        let (response, answered) = fire_one_and_answer(&t, a);
+        assert_seen_and_no_entry(
+            &t,
+            &response,
+            answered,
+            ("share-full", Some("operations")),
+            a,
+        );
+        assert!(
+            record_of(&t, "operations-busy", a, None).is_none(),
+            "no `operations-busy` of {a}: {:?}",
+            record_of(&t, "operations-busy", a, None)
+        );
+        assert_held_answered(held, "A's 64");
+    });
+}
+
+/// "A call that is still waiting when its request ends stops waiting at
+/// once", for a place of the program's 256: four Applications hold their
+/// 64 each ([`operations_share`]); a second and a half later a fifth's
+/// request fires one statement on its own database and answers at once.
+/// Its call, waiting for a place, is as one that found none:
+/// `operations-busy` of the fifth within 2 s of its response, no entry.
+///
+/// Worst case while red: the call waits its 5 s and then has an entry
+/// `failed` `request-ended`, or its record at 5 s; 256 statements hold 256
+/// connections of the harness's Postgres (its `max_connections` is 500) for
+/// 8 s; no memory to speak of.
+#[test]
+fn a_call_waiting_for_a_place_of_the_program_when_its_request_ends_stops_waiting_at_once() {
+    let _lock = locked();
+    let Fill {
+        t,
+        names,
+        resources,
+    } = operations_share::start(&VmOptions::new().memory_cap_mib(768), 5);
+    let fifth = names[4].as_str();
+    thread::scope(|scope| {
+        let mut held = Vec::new();
+        for n in 0..4 {
+            held.extend(hold_64(scope, &t, &names[n], &resources[n]));
+        }
+        wait::rounds(1, Duration::from_millis(1500), |_| {});
+        let (response, answered) = fire_one_and_answer(&t, fifth);
+        assert_seen_and_no_entry(&t, &response, answered, ("operations-busy", None), fifth);
+        assert_held_answered(held, "the four Applications' 64");
+    });
 }

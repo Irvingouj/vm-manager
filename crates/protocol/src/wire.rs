@@ -383,10 +383,15 @@ impl BodyHead {
 pub enum Event {
     /// A message with no bytes in it.
     Said(EngineMessage),
-    /// The request ended with an answer whose whole body follows as bytes.
+    /// The request ended with an answer whose whole body, `length` bytes,
+    /// follows in pieces ([`Frame::BodyBytes`]), as a request's body made
+    /// whole does: a body of `response-size` at its most and the head never
+    /// have to fit one message (blackbox/CONTRACT.md, "A response within
+    /// `response-size` is served whole").
     AnsweredWhole {
         status: u16,
         headers: Vec<HeaderText>,
+        length: usize,
     },
     /// How many host calls the request made while it was in flight, said
     /// just before the message that ends it: the program knows from it that no
@@ -396,15 +401,32 @@ pub enum Event {
     Calls(u64),
 }
 
+/// An engine message as it is written: its head, and the body made whole
+/// that follows it in pieces (empty for every message but an answer).
+pub struct EventParts {
+    pub head: Message,
+    pub body: Bytes,
+}
+
 impl Event {
-    pub fn split(message: EngineMessage) -> Message {
+    pub fn split(message: EngineMessage) -> EventParts {
         match message {
             EngineMessage::Ended(EngineEnd::Answered(EngineAnswer {
                 status,
                 headers,
-                body: EngineAnswerBody::Whole(bytes),
-            })) => Message::with(Frame::Event(Self::AnsweredWhole { status, headers }), bytes),
-            other => Message::bare(Frame::Event(Self::Said(other))),
+                body: EngineAnswerBody::Whole(body),
+            })) => EventParts {
+                head: Message::bare(Frame::Event(Self::AnsweredWhole {
+                    status,
+                    headers,
+                    length: body.len(),
+                })),
+                body,
+            },
+            other => EventParts {
+                head: Message::bare(Frame::Event(Self::Said(other))),
+                body: Bytes::new(),
+            },
         }
     }
 
@@ -416,10 +438,27 @@ impl Event {
         }
     }
 
+    /// How many bytes of a body made whole follow this in pieces, if any do.
+    pub fn body_length(&self) -> Option<usize> {
+        match self {
+            Self::AnsweredWhole { length, .. } => Some(*length),
+            Self::Said(_) | Self::Calls(_) => None,
+        }
+    }
+
+    /// The engine's message, with the body [`read_pieces`] read when
+    /// [`Event::body_length`] said one follows.
     pub fn join(self, bytes: Bytes) -> Result<EngineMessage, WireError> {
         match self {
             Self::Calls(_) => Err(WireError::Malformed),
-            Self::AnsweredWhole { status, headers } => {
+            Self::AnsweredWhole {
+                status,
+                headers,
+                length,
+            } => {
+                if bytes.len() != length {
+                    return Err(WireError::Malformed);
+                }
                 Ok(EngineMessage::Ended(EngineEnd::Answered(EngineAnswer {
                     status,
                     headers,
@@ -442,8 +481,10 @@ pub enum Frame {
     Control(Control),
     Reply(Reply),
     Event(Event),
-    /// A piece of the request's body, as the message's bytes.
-    RequestBytes,
+    /// A piece of a body that crosses made whole, as the message's bytes:
+    /// a request's body (program to engine process) or an answer's (engine
+    /// process to program). Written by [`pieces`], read by [`read_pieces`].
+    BodyBytes,
     /// A body the code feeds, upstream of a call: the body's index and its
     /// message.
     Body {
@@ -462,8 +503,7 @@ impl Frame {
     fn carries_bytes(&self) -> bool {
         match self {
             Self::Control(Control::LoadVersion { .. })
-            | Self::Event(Event::AnsweredWhole { .. })
-            | Self::RequestBytes
+            | Self::BodyBytes
             | Self::Arguments
             | Self::Body {
                 message: BodyHead::Chunk,
@@ -480,7 +520,7 @@ impl Frame {
                 | Control::EndPuts { .. },
             )
             | Self::Reply(_)
-            | Self::Event(Event::Said(_) | Event::Calls(_))
+            | Self::Event(Event::Said(_) | Event::Calls(_) | Event::AnsweredWhole { .. })
             | Self::Body { .. }
             | Self::BodyMessage(_) => false,
         }
@@ -772,7 +812,128 @@ impl Sink {
     }
 }
 
-/// The length prefix and the head of `message`, in one buffer.
+/// A writer that takes at most `left` bytes and refuses the byte past
+/// them: what writes a message's head, so that a head past the frame's
+/// bound is never written whole first (blackbox/CONTRACT.md, "Limits per
+/// request: What the program holds of results at once"), and what counts
+/// whether a value's JSON fits ([`json_fits`]).
+struct Bounded<W> {
+    inner: W,
+    left: usize,
+    /// Set when a write would have passed the bound.
+    past: Past,
+}
+
+/// Whether a [`Bounded`] writer refused a byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Past {
+    No,
+    Yes,
+}
+
+impl<W: std::io::Write> std::io::Write for Bounded<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.left {
+            self.past = Past::Yes;
+            return Err(std::io::Error::other("past the frame's bound"));
+        }
+        self.left -= bytes.len();
+        self.inner.write_all(bytes)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Whether `value` written as JSON takes at most `bound` bytes: written to
+/// nowhere, the writing stopped at the byte past the bound. What the
+/// program asks of an answer before it is decided (a result whose answer
+/// would pass the frame's bound is answered `limit` `bytes`).
+pub fn json_fits(value: &impl Serialize, bound: usize) -> bool {
+    let mut counter = Bounded {
+        inner: std::io::sink(),
+        left: bound,
+        past: Past::No,
+    };
+    serde_json::to_writer(&mut counter, value).is_ok() && counter.past == Past::No
+}
+
+/// A body made whole as the messages that carry it: pieces of at most
+/// [`MAX_BODY_CHUNK`], none empty. The pieces share the body's bytes:
+/// `Bytes` is counted, not copied.
+pub fn pieces(body: &Bytes) -> impl Iterator<Item = Message> {
+    let mut rest = Bytes::clone(body);
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let piece = rest.split_to(rest.len().min(MAX_BODY_CHUNK));
+        Some(Message::with(Frame::BodyBytes, piece))
+    })
+}
+
+/// Reads a body made whole of `length` bytes from the [`pieces`] that carry
+/// it: each a [`Frame::BodyBytes`] of at most [`MAX_BODY_CHUNK`], none empty,
+/// together exactly `length`. The caller has bounded `length` and bounds the
+/// wait.
+pub async fn read_pieces(
+    reader: &mut FrameReader,
+    stream: &mut RecvStream,
+    length: usize,
+) -> Result<Bytes, WireError> {
+    let mut body = BytesMut::with_capacity(length);
+    while body.len() < length {
+        let Message {
+            frame: Frame::BodyBytes,
+            bytes: piece,
+        } = reader.next(stream).await?.ok_or(WireError::Partial)?
+        else {
+            return Err(WireError::Malformed);
+        };
+        if piece.is_empty()
+            || piece.len() > MAX_BODY_CHUNK
+            || body.len().saturating_add(piece.len()) > length
+        {
+            return Err(WireError::Malformed);
+        }
+        body.extend_from_slice(&piece);
+    }
+    Ok(body.freeze())
+}
+
+/// Writes an engine message: its head, then the pieces of the body made
+/// whole it carries (an answer's), the last of them ending the stream when
+/// `part` is the last. The one way an engine message is written.
+pub async fn put_event(
+    sink: &mut Sink,
+    message: EngineMessage,
+    part: Part,
+    deadline: Instant,
+) -> Result<Written, WireError> {
+    let EventParts { head, body } = Event::split(message);
+    let head_part = if body.is_empty() { part } else { Part::More };
+    if sink.put(&head, head_part, deadline).await? == Written::Closed {
+        return Ok(Written::Closed);
+    }
+    let mut pieces = pieces(&body).peekable();
+    while let Some(piece) = pieces.next() {
+        let piece_part = if pieces.peek().is_none() {
+            part
+        } else {
+            Part::More
+        };
+        if sink.put(&piece, piece_part, deadline).await? == Written::Closed {
+            return Ok(Written::Closed);
+        }
+    }
+    Ok(Written::Done)
+}
+
+/// The length prefix and the head of `message`, in one buffer: the head is
+/// written by a [`Bounded`] writer, so a head past the frame's bound is
+/// refused at its byte past it, never written whole.
 fn encode_head(message: &Message) -> Result<Bytes, WireError> {
     let head = Head {
         bytes: message.bytes.len(),
@@ -780,7 +941,16 @@ fn encode_head(message: &Message) -> Result<Bytes, WireError> {
     };
     let mut buffer = BytesMut::with_capacity(256);
     buffer.put_u32(0);
-    serde_json::to_writer((&mut buffer).writer(), &head).map_err(WireError::Encode)?;
+    let mut writer = Bounded {
+        inner: (&mut buffer).writer(),
+        left: MAX_FRAME_BYTES.saturating_sub(message.bytes.len()),
+        past: Past::No,
+    };
+    let written = serde_json::to_writer(&mut writer, &head);
+    if writer.past == Past::Yes {
+        return Err(WireError::PastBound);
+    }
+    written.map_err(WireError::Encode)?;
     let length = buffer.len().saturating_sub(4);
     if length.saturating_add(message.bytes.len()) > MAX_FRAME_BYTES {
         return Err(WireError::PastBound);
