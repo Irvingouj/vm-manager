@@ -127,7 +127,7 @@ const BUILT: [(&str, &str, usize); 14] = [
     ("crates/vibe/src/api/extract.rs", "MethodRouter", 3),
     ("crates/vibe/src/api/extract.rs", "Taking::new(", 1),
     ("crates/vibe/src/api/extract.rs", "axum::routing", 1),
-    ("crates/vibe/src/api/mod.rs", "table.register(", 37),
+    ("crates/vibe/src/api/mod.rs", "table.register(", 40),
     ("crates/vibe/src/api/mod.rs", "Router::new(", 1),
     ("crates/vibe/src/api/mod.rs", ".fallback_service(", 1),
     ("crates/vibe/src/hosts.rs", "Router::new(", 1),
@@ -1396,9 +1396,12 @@ const QUERY_READERS: [&str; 10] = [
 /// `inputs.rs` decodes a path's segment (a Group, an outbound entry), not a
 /// query; `platform_db/address.rs` decodes a database address's escapes; the
 /// tool's own pages (`tool/**`) read the local run's and the tool's own port's
-/// requests, which the tool's batch moves to `query.rs`. The count only
+/// requests, which the tool's batch moves to `query.rs`; `static_site.rs`
+/// decodes a request's whole path once, strictly, to compare it with a
+/// Version's static files (blackbox/CONTRACT.md, "Static files: Serving"),
+/// not a query (added with the ticket "Static files"). The count only
 /// shrinks.
-const QUERY_READ_ELSEWHERE: [(&str, &str, usize); 8] = [
+const QUERY_READ_ELSEWHERE: [(&str, &str, usize); 9] = [
     ("crates/vibe/src/api/inputs.rs", "decode_with", 1),
     ("crates/vibe/src/percent.rs", "decode_checked", 2),
     ("crates/vibe/src/percent.rs", "decode_with", 1),
@@ -1407,6 +1410,7 @@ const QUERY_READ_ELSEWHERE: [(&str, &str, usize); 8] = [
         "decode_checked",
         1,
     ),
+    ("crates/vibe/src/static_site.rs", "decode_checked", 1),
     (
         "crates/vibe/src/tool/browser.rs",
         "form_urlencoded::parse",

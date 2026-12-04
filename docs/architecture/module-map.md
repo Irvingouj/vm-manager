@@ -105,13 +105,15 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `oplog`: the Operation log.
 - `outbound`: the one list of hosts Applications may call.
 - `storage`: Storage: files under the installation's storage root.
+- `static_site`: the static files of a Version as a request is matched to them and answered (blackbox/CONTRACT.md, "Static files"): the rules of a path (`path_fault`, `refusal` of a list), a Version's `Site` (`lookup`: the exact match after one percent-decoding, the `index.html` of a path that ends in `/`, the single-page application's fall back to `index.html`), and the status and headers of a file's answer (`reply`, over `http_read::decide`, with no date). Pure: where the bytes are is `registry` (the database) or the tool's disk, so that `vibe serve` and the local run answer the same.
 - `tool_credentials`: the credentials the tool signs in to the API with.
 - `usage`: how many requests each User made of each Application, by day.
 - `structure`: the Structure puller, and `TableName` (`schema` and `name` of a table, written as the pair `[schema, name]`), which the Own-database provisioner and the tool name tables with.
 - `setup`: the setup credential.
 - `own_db`: the Own-database provisioner and migrator.
 - `resources`: the Resources and their Grants, in memory in step with the platform database.
-- `registry`: the Application registry: Applications, Contributors, Versions, the serving Version.
+- `registry`: the Application registry: Applications, Contributors, Versions, the serving Version, and the static files of a name (`registry/static_files.rs`: staged, held for a name, listed by a Version, swept an hour after they were sent when no Version lists them).
+- `static_serve`: the body of a static file, sent as it is read in chunks of at most 64 KiB through a bounded queue and a task the body owns: from the platform database a piece at a time (`vibe serve`), or from the project's disk (`Disk`, the local run's folder, read as it is at each request).
 - `groups`: the Groups of the platform as Platform administrators keep them: made, described, their members changed and removed with every entry that names them, each in one transaction, and put in the memories that decide by them (`platform_groups`, `administrators`, `resources`, `registry`) once committed.
 - `sent`: the body a response sends.
 - `app_logs`: Logs: what Applications printed and did not catch.

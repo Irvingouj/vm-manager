@@ -128,6 +128,20 @@ impl LimitPage {
     }
 }
 
+/// Where the bytes of a static file are read from.
+enum StaticFrom {
+    /// The platform database (`vibe serve`).
+    Database,
+    /// The project's disk (the local run).
+    Disk(std::path::PathBuf),
+}
+
+/// Marks, in a response's extensions (never sent), an answer a static file
+/// of the serving Version made: the request's record says so
+/// (crate::hosts), and nothing of the code's was run.
+#[derive(Clone, Copy, Debug)]
+pub struct StaticServed;
+
 /// Marks, in a response's extensions (never sent), an answer to a request
 /// the Application's code was given: for the local run's lines of what it
 /// served (crate::tool's `local`).
@@ -353,6 +367,50 @@ impl Ingress {
                 .into_user()
                 .ok_or_else(|| Box::new(not_signed_in_refusal())),
         }
+    }
+
+    /// The answer of a `GET` or `HEAD` to a file of the serving Version: its
+    /// head decided by `crate::static_site`, its body (none for a `HEAD`, a
+    /// `304`, a `412` or a `416`) read from the platform database as it is
+    /// sent. Nothing of the Application's code runs and no engine process
+    /// is asked for.
+    fn static_answer(
+        &self,
+        method: &Method,
+        request: &HeaderMap,
+        found: crate::static_site::Matched<'_>,
+        from: StaticFrom,
+        in_flight: &InFlight,
+        control: Option<&SentControl>,
+    ) -> Response<Sent> {
+        let crate::static_site::Matched { path, file } = found;
+        let reply = crate::static_site::reply(path, file, request);
+        let mut response = match (reply.body, method) {
+            (Some(span), &Method::GET) if span.length > 0 => {
+                let crate::static_serve::Streaming { chunks, reader } = match from {
+                    StaticFrom::Database => crate::static_serve::body(
+                        Arc::clone(&self.registry),
+                        in_flight.application.clone(),
+                        file.clone(),
+                        span,
+                    ),
+                    StaticFrom::Disk(place) => crate::static_serve::disk_body(place, span),
+                };
+                Response::new(Sent::Stream(SentStream::new(
+                    chunks,
+                    control.cloned(),
+                    Some(Arc::clone(&in_flight.stop)),
+                    vec![reader],
+                )))
+            }
+            _ => Response::new(Sent::Whole(Full::new(Bytes::new()))),
+        };
+        *response.status_mut() = reply.status;
+        for (name, value) in reply.headers {
+            response.headers_mut().insert(name, value);
+        }
+        response.extensions_mut().insert(StaticServed);
+        response
     }
 
     /// Answers one request of an Application (or one no router takes), off
@@ -609,6 +667,47 @@ impl Ingress {
                     "The request body is too large.\n",
                 ),
             );
+        }
+        // A `GET` or `HEAD` that a static file of the serving Version
+        // answers is answered here, after everything above and before the
+        // code is asked (blackbox/CONTRACT.md, "Static files: Serving").
+        if matches!(parts.method, Method::GET | Method::HEAD) {
+            let wants = crate::static_site::Wants::of(&parts.headers);
+            if let Some(folder) = parts
+                .extensions
+                .get::<crate::static_serve::LocalFolder>()
+                .cloned()
+            {
+                // The local run: the folder as it is on the disk now.
+                if let Some(located) = folder.0.find(parts.uri.path(), wants)
+                    && let Ok(file) = crate::static_serve::Disk::describe(located.place).await
+                {
+                    let response = self.static_answer(
+                        &parts.method,
+                        &parts.headers,
+                        crate::static_site::Matched {
+                            path: located.path,
+                            file: &file,
+                        },
+                        StaticFrom::Disk(located.place.to_path_buf()),
+                        &in_flight,
+                        control.as_ref(),
+                    );
+                    return finish(&known, response);
+                }
+            } else if let Some(site) = serving.site.as_deref()
+                && let Some(found) = site.lookup(parts.uri.path(), wants)
+            {
+                let response = self.static_answer(
+                    &parts.method,
+                    &parts.headers,
+                    found,
+                    StaticFrom::Database,
+                    &in_flight,
+                    control.as_ref(),
+                );
+                return finish(&known, response);
+            }
         }
         // The body is handed to the runtime as a stream, fed from the
         // connection as the code reads it: nothing is collected here, and

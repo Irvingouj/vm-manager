@@ -27,6 +27,21 @@ export interface Manifest {
     readonly resources: {
         readonly [name: string]: ResourceDeclaration;
     };
+    /**
+     * The folder of the project whose files the Application serves at their
+     * paths, with no code run (blackbox/CONTRACT.md, "Static files").
+     */
+    readonly static?: StaticFiles;
+}
+/** The `static` member of the Manifest. */
+export interface StaticFiles {
+    /** A folder inside the project, relative to its root (`public`). */
+    readonly directory: string;
+    /**
+     * What a path with no file does: reaches the handler (`"handler"`, when
+     * left out), or, for a page's navigation, is answered by `index.html`.
+     */
+    readonly notFound?: "handler" | "single-page-application";
 }
 /**
  * What a refused `fetch` says besides its reason (blackbox/CONTRACT.md,

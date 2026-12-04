@@ -38,6 +38,9 @@ pub struct Serving {
     pub bundle: Arc<str>,
     /// Its Declared access.
     pub declared: Arc<Declared>,
+    /// Its static files, when it has any: matched in memory at each
+    /// request (blackbox/CONTRACT.md, "Static files").
+    pub site: Option<Arc<crate::static_site::Site>>,
 }
 
 /// The most Contributors an Application has.
@@ -506,6 +509,25 @@ pub struct VersionRecord {
     pub structures: Open,
     pub created_by: String,
     pub created_at: Timestamp,
+    /// What it says of its static files, when it has any.
+    pub static_files: Option<StaticSummary>,
+}
+
+/// What a Version's record says of its static files: what a path that no
+/// file answers does, how many files and how many bytes they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticSummary {
+    pub not_found: crate::static_site::NotFound,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// The static files a Version is sent with: what a path no file answers
+/// does, and the files by path, each sent before the Version.
+#[derive(Debug)]
+pub struct NewStatic {
+    pub not_found: crate::static_site::NotFound,
+    pub files: Vec<crate::static_site::Listed>,
 }
 
 /// What a Version is sent with.
@@ -519,6 +541,8 @@ pub struct NewVersion {
     /// The fingerprint of each shared structure it was built against, by
     /// Resource (each one it declares, as the API checked).
     pub structures: BTreeMap<String, crate::structure::Fingerprint>,
+    /// Its static files, when it has any.
+    pub static_files: Option<NewStatic>,
 }
 
 /// The Resources a Version declares it uses, and how. Read by the API,
@@ -718,6 +742,14 @@ pub enum Sent {
     /// own database: a first Version is refused `409` `no-secret-key`, and
     /// nothing of it is kept.
     NoSecretKey,
+    /// The list of static files breaks a rule: nothing was made.
+    StaticRefused(crate::static_site::Refused),
+    /// A file the Version lists is not held for the Application's name (the
+    /// first in the list's order): nothing was made.
+    StaticFileMissing {
+        digest: crate::static_site::Digest,
+        path: String,
+    },
 }
 
 #[cfg(test)]

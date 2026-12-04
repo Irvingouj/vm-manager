@@ -84,6 +84,12 @@ words! {
     /// A Group of the platform named that is not there.
     UnknownGroup => "unknown-group",
     IdentityProviderUnusable => "identity-provider-unusable",
+    /// A Version's static files break a rule of the list.
+    StaticRefused => "static-refused",
+    /// A Version lists a file not held for its Application's name.
+    StaticFileMissing => "static-file-missing",
+    /// A static file's bytes are not the SHA-256 its path says.
+    Sha256Mismatch => "sha256-mismatch",
     }
 }
 
@@ -251,6 +257,9 @@ mod tests {
                 "invalid-endpoint",
                 "unknown-group",
                 "identity-provider-unusable",
+                "static-refused",
+                "static-file-missing",
+                "sha256-mismatch",
             ]
         );
         // A word a newer server writes is read as none of them, and the

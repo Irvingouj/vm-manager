@@ -158,7 +158,8 @@ impl Registry {
                 let row = transaction
                     .query_one(
                         "SELECT a.lists_generation, a.serving_generation,
-                                v.number AS serving_number, v.bundle AS serving_bundle,
+                                v.number AS serving_number, v.not_found AS serving_not_found,
+                                v.bundle AS serving_bundle,
                                 v.declared_access AS serving_declared_access,
                                 (SELECT coalesce(jsonb_agg(jsonb_build_object(
                                             'kind', e.kind, 'name', e.name) ORDER BY e.id),
@@ -173,12 +174,15 @@ impl Registry {
                         &[&id],
                     )
                     .await?;
+                let mut files = super::static_files::serving_files(&transaction, &[id]).await?;
                 transaction.commit().await?;
-                Ok(Some(row))
+                Ok(Some((row, files.remove(&id).unwrap_or_default())))
             })
             .await?;
-        let Some(row) = row else { return Ok(None) };
-        Ok(Some(ReadBack::from_row(&row)?.into_kept(name)))
+        let Some((row, files)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(ReadBack::from_row(&row)?.into_kept(name, files)))
     }
 
     /// Puts into memory the lists a creation (`created`) or a change

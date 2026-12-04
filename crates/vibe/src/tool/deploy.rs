@@ -67,7 +67,8 @@ use serde::{Deserialize, Serialize};
 use crate::answer::RefusalReason;
 use crate::api::wire::{
     ApplicationView, CreateApplicationBody, DisabledView, Extras, MigrationBody, MigrationFailed,
-    MigrationRefused, Recorded, Refusal, VersionBody, VersionView,
+    MigrationRefused, Recorded, Refusal, StaticAskedIn, StaticBody, StaticFileBody,
+    StaticMissingView, VersionBody, VersionView,
 };
 use crate::api_path::ApiPath;
 use crate::open::{Open, lenient};
@@ -217,7 +218,15 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
     let sending = SEND_TIMEOUT
         .saturating_add(client::ANSWER_TIMEOUT)
         .saturating_add(client::CONNECT_TIMEOUT.saturating_mul(2))
-        .saturating_add(Duration::from_secs(5));
+        .saturating_add(Duration::from_secs(5))
+        // Each static file is sent in a time of its own, and which are
+        // lacking is asked once.
+        .saturating_add(client::ANSWER_TIMEOUT)
+        .saturating_add(
+            SEND_TIMEOUT.saturating_mul(ready.statics.as_ref().map_or(0, |statics| {
+                u32::try_from(statics.files.len()).unwrap_or(u32::MAX)
+            })),
+        );
     // Whether this deploy created the Application and it has no Version
     // that the tool knows of: set by `send`.
     let created = Cell::new(Origin::Existing);
@@ -314,6 +323,31 @@ struct Ready {
     tooling: PathBuf,
     /// None when the project's SDK makes no source map.
     map: Option<PathBuf>,
+    /// The static files the Version lists, when the Manifest has `static`.
+    statics: Option<Statics>,
+}
+
+/// The static files of a deploy, read from the folder and hashed.
+pub(super) struct Statics {
+    not_found: crate::static_site::NotFound,
+    files: Vec<Carried>,
+}
+
+/// A static file of a deploy: where it is, and its digest and size.
+struct Carried {
+    path: String,
+    on_disk: PathBuf,
+    digest: crate::static_site::Digest,
+    size: u64,
+}
+
+/// What `vibe deploy --json` says of the static files: `static`, only when
+/// the Manifest has it.
+#[derive(Serialize)]
+struct StaticOutput {
+    files: usize,
+    sent: usize,
+    bytes_sent: u64,
 }
 
 /// A Resource of a deploy's pull and the files it changed.
@@ -434,6 +468,14 @@ async fn prepared(
         }
         _ => None,
     };
+    // The sixth check, `static`, after `load`.
+    let folder = match &manifest {
+        Some(manifest) if !check::manifest_has_problems(&found) => {
+            stage.set(Stage::Check(check::Stage::Static));
+            check::statics(project, manifest, &mut found)
+        }
+        _ => None,
+    };
 
     let mut structures = BTreeMap::new();
     let mut pulled = Vec::new();
@@ -525,6 +567,14 @@ async fn prepared(
         ));
     };
 
+    let statics = match (&manifest.static_files, folder) {
+        (Some(wanted), Some(folder)) => {
+            stage.set(Stage::Check(check::Stage::Static));
+            Some(hashed(wanted.not_found, folder)?)
+        }
+        _ => None,
+    };
+
     stage.set(Stage::ReadingMigrations);
     let migrations = project_migrations(project, &WHO)?;
     let latest = existing.as_ref().and_then(|e| e.latest.as_ref());
@@ -556,6 +606,7 @@ async fn prepared(
         &git_commit,
         &migrations,
         &structures,
+        statics.as_ref(),
         &WHO,
     )?;
     Ok(Ready {
@@ -576,7 +627,36 @@ async fn prepared(
         own: own.to_path_buf(),
         tooling: packages.tooling,
         map: built.map,
+        statics,
     })
+}
+
+/// The files of the folder, each read once to its digest and size as it is
+/// now (the installation checks the bytes it is sent against the digest).
+fn hashed(
+    not_found: crate::static_site::NotFound,
+    folder: super::static_folder::Folder,
+) -> Result<Statics, Ending> {
+    let mut files = Vec::with_capacity(folder.files.len());
+    for entry in folder.files {
+        let hashed = super::static_folder::hash(&entry.on_disk).map_err(|error| {
+            Ending::new(
+                Exit::Failed,
+                "project-file",
+                format!(
+                    "the static file {} cannot be read ({error}): make it readable by you, then run vibe deploy again",
+                    Theirs::from(entry.path.as_str())
+                ),
+            )
+        })?;
+        files.push(Carried {
+            path: entry.path,
+            on_disk: entry.on_disk,
+            digest: hashed.digest,
+            size: hashed.size,
+        });
+    }
+    Ok(Statics { not_found, files })
 }
 
 /// What the message of a failed deploy says first when a pull changed
@@ -1353,6 +1433,7 @@ pub(super) fn body(
     git_commit: &str,
     migrations: &[ProjectMigration],
     structures: &BTreeMap<String, Fingerprint>,
+    statics: Option<&Statics>,
     who: &Who,
 ) -> Result<Bytes, Ending> {
     // The one copy of what is sent: the bundle and the migrations, written
@@ -1370,6 +1451,18 @@ pub(super) fn body(
             })
             .collect(),
         structures,
+        static_files: statics.map(|statics| StaticBody {
+            not_found: statics.not_found,
+            files: statics
+                .files
+                .iter()
+                .map(|file| StaticFileBody {
+                    path: &file.path,
+                    sha256: file.digest.as_str(),
+                    size: file.size,
+                })
+                .collect(),
+        }),
     })
     .map_err(|_| tool_failed(who.command, "cannot write the Version as JSON", who))?;
     if body.len() > MAX_VERSION_BYTES {
@@ -1417,6 +1510,12 @@ async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
         None => (Some(create(ready).await?), Origin::Created),
     };
     creating.set(created);
+    // The files before the Version: the installation is asked which it
+    // lacks, and each of those is sent, one at a time.
+    let sent_static = match &ready.statics {
+        Some(statics) => Some(send_files(ready, statics).await?),
+        None => None,
+    };
     let application = match (&application, &ready.existing) {
         (Some(made), _) => made,
         (None, Some(existing)) => &existing.application,
@@ -1470,7 +1569,134 @@ async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
             ),
         ));
     };
-    deployed(ready, application, created, sent.number)
+    deployed(
+        ready,
+        application,
+        created,
+        sent.number,
+        sent_static.as_ref(),
+    )
+}
+
+/// The files the installation lacks for the Application's name, asked after
+/// and sent, one at a time and each in the time of a Version's send.
+async fn send_files(ready: &Ready, statics: &Statics) -> Result<StaticOutput, Ending> {
+    let kept = &ready.kept;
+    // Each digest once, in the listing's order: files with the same bytes
+    // are one file.
+    let mut asked: Vec<&Carried> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for file in &statics.files {
+        if seen.insert(file.digest.as_str()) {
+            asked.push(file);
+        }
+    }
+    let mut lacking: BTreeSet<String> = BTreeSet::new();
+    for group in asked.chunks(crate::static_site::MAX_FILES) {
+        let body = serde_json::to_vec(&StaticAskedIn {
+            sha256: crate::bounded::AtMost(
+                group
+                    .iter()
+                    .map(|file| file.digest.as_str().to_owned())
+                    .collect(),
+            ),
+        })
+        .map_err(|_| {
+            tool_failed(
+                "vibe deploy",
+                "cannot write the files asked for as JSON",
+                &WHO,
+            )
+        })?;
+        let answer = call(
+            kept,
+            Method::POST,
+            &ApiPath::StaticMissing(&ready.name).target(),
+            Some(Bytes::from(body)),
+            &[StatusCode::OK],
+        )
+        .await?
+        .map_err(|reply| files_refused(kept, &reply))?;
+        let missing: StaticMissingView<'static> = shaped(kept.at(), answer)?;
+        lacking.extend(missing.missing.iter().map(|digest| digest.to_string()));
+    }
+    let mut sent = 0usize;
+    let mut bytes_sent = 0u64;
+    for file in asked
+        .iter()
+        .filter(|file| lacking.contains(file.digest.as_str()))
+    {
+        let bytes = std::fs::read(&file.on_disk).map_err(|error| {
+            Ending::new(
+                Exit::Failed,
+                "project-file",
+                format!(
+                    "the static file {} cannot be read ({error}): make it readable by you, then run vibe deploy again",
+                    Theirs::from(file.path.as_str())
+                ),
+            )
+        })?;
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let reply = client::send_waiting(
+            &kept.at(),
+            Method::PUT,
+            &ApiPath::StaticFile {
+                application: &ready.name,
+                sha256: file.digest.as_str(),
+            }
+            .target(),
+            Sign::Credential(&kept.credential),
+            Some(Bytes::from(bytes)),
+            SEND_TIMEOUT,
+        )
+        .await
+        .map_err(|failure| match failure {
+            Failure::Unreachable(why) | Failure::Unexpected(why) => Ending::new(
+                Exit::Failed,
+                Unsure::Unreachable.word(),
+                format!(
+                    "no answer the tool understands came back for the static file {} ({why}): look with vibe applications before deploying again",
+                    Theirs::from(file.path.as_str())
+                ),
+            ),
+            refused @ (Failure::Certificate(_) | Failure::CaFile(_)) => {
+                super::failed(kept.at(), refused)
+            }
+        })?;
+        match reply.status {
+            StatusCode::CREATED | StatusCode::OK => {
+                sent += 1;
+                bytes_sent = bytes_sent.saturating_add(size);
+            }
+            StatusCode::UNAUTHORIZED => return Err(sign_in_expired(kept)),
+            _ => return Err(files_refused(kept, &reply)),
+        }
+    }
+    Ok(StaticOutput {
+        files: statics.files.len(),
+        sent,
+        bytes_sent,
+    })
+}
+
+/// What the installation answered to the files' calls instead of taking
+/// them: its reason and message, and the exit code `1` of a failure of the
+/// files' own (`413`, a digest that is not the bytes'), `3` as for any other
+/// refusal.
+fn files_refused(kept: &Kept, reply: &client::Reply) -> Ending {
+    let mut ending = not_success(kept.at(), reply);
+    let own = refusal(reply)
+        .and_then(|refusal| RefusalReason::of(&refusal.reason))
+        .is_some_and(|reason| {
+            matches!(
+                reason,
+                RefusalReason::TooLarge | RefusalReason::Sha256Mismatch
+            )
+        });
+    if own {
+        ending.code = Exit::Failed.number();
+    }
+    ending
 }
 
 /// The installation's refusal of the bundle's load, placed in the project;
@@ -1543,6 +1769,16 @@ fn refused(kept: &Kept, reply: &client::Reply, serving: Option<u64>) -> Ending {
                 Extras::MigrationRefused(refused),
             )
         }
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some(RefusalReason::StaticRefused | RefusalReason::StaticFileMissing),
+        ) => {
+            // A Version made by another hand, or a file removed in between:
+            // not a person's to decide.
+            let mut ending = not_success(kept.at(), reply);
+            ending.code = Exit::Failed.number();
+            ending
+        }
         (StatusCode::CONFLICT | StatusCode::PAYLOAD_TOO_LARGE, _) if carried => {
             // Not a person's to decide: a failure of the Version's own.
             let mut ending = not_success(kept.at(), reply);
@@ -1587,6 +1823,7 @@ fn deployed(
     application: &ApplicationView<'_>,
     created: Origin,
     number: u64,
+    static_files: Option<&StaticOutput>,
 ) -> Result<Done, Ending> {
     // A deploy is by a Contributor, to whom it is always answered.
     let shared_with = application.shared_with.as_deref().unwrap_or(&[]);
@@ -1621,6 +1858,13 @@ fn deployed(
             words(&ready.added.join(", "))
         ));
     }
+    if let Some(statics) = static_files {
+        let s = if statics.files == 1 { "" } else { "s" };
+        text.push_str(&format!(
+            "The Version has {} static file{s}; this deploy sent {} of them ({} bytes).\n",
+            statics.files, statics.sent, statics.bytes_sent
+        ));
+    }
     text.push_str(&visible_to_words(
         &ready.kept,
         &ready.name,
@@ -1648,6 +1892,7 @@ fn deployed(
             migrations_applied: &ready.added,
             notes: &ready.notes,
             pulled: &ready.pulled,
+            static_files,
             structures: &ready.structures,
             version: number,
             visible_to: VisibleTo {
@@ -1672,6 +1917,9 @@ struct DeployOutput<'a> {
     migrations_applied: &'a [String],
     notes: &'a [Notice],
     pulled: &'a [PulledResource],
+    /// Only when the Manifest has `static`.
+    #[serde(rename = "static", skip_serializing_if = "Option::is_none")]
+    static_files: Option<&'a StaticOutput>,
     structures: &'a BTreeMap<String, Fingerprint>,
     version: u64,
     visible_to: VisibleTo<'a>,

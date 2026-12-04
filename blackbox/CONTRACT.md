@@ -84,7 +84,7 @@ Checked in this order:
 | `printed` | `request`, `application`, `user`, `level`, `message` |
 | `uncaught` | `request`, `application`, `user`, `error` (message and stack) |
 | `host-call` | `request` (or null), `application`, `user` (or null), `operation`, `outcome` (`allowed` or `refused`), `reason` (when refused) |
-| `request` | `request`, `application` (or null), `version` (or null), `user` (or null), `method`, `path`, `status` |
+| `request` | `request`, `application` (or null), `version` (or null), `user` (or null), `method`, `path`, `status`; and `static` (`true`) for a request a static file answered, and no other ("Static files: A file's answer") |
 
 - **Every record made while a request is served carries its `request`** (ADR 0028): beside the four above, any other record the program writes on a request's way through it (a Grant set or revoked through the API, a Resource registered, a Version deployed, the platform database failing under an API call, a cookie dropped) has a member `request` with that request's id, the value of the response's `x-vm-request-id`. So everything the log holds about one request is found by one id. A record made outside any request (at start, by a task that runs on its own time such as the writer of Logs or the reader of a Resource's reach) has no `request` member, and nothing else about a record changes.
 - `operation` in a `host-call` record is the name the Application's code called, as sent: `query`, `execute`, `sql` (what the SDK sends for every statement; the Operation log entry of that call says `query` or `execute`), `history`, `tx.begin`, `storage.get`, `fetch`, and so on, a name the host does not know included (refused `unknown-operation`).
@@ -131,6 +131,7 @@ Each record is one object a line with `event` and `time_ms`, as above, and the m
 
 ### What an Application is handed
 
+- (From the ticket "Static files": a `GET` or `HEAD` that a static file of the serving Version answers is not given to the code at all; everything below is for the requests that are.)
 - An Application's code is its serving Version's bundle: a classic script that registers its handler by assigning `globalThis.default = { fetch(request, ctx) { ... } }`. `fetch` may be async and returns a `Response`.
 - Every request gets a fresh context. The script's top level runs again for each request, before the handler, **with no request in flight**. Nothing in memory survives from one request to another. The program may also run a script's top level when it starts, equally with no request in flight.
 - `request` is a standard `Request`: the method, `http://<host><path-and-query>`, the headers without any `x-vm-*`, and the body.
@@ -231,7 +232,7 @@ The creator is its first Contributor. A `description` of `null` is the same as n
   "git_commit": "<40 hex characters>" }
 ```
 
-All three fields are required. `declared_access.resources` may be an empty object; `kind` is `postgres`; `access` is `structure`, `read` or `write`. `bundle` is any text, and a Version is made only of a bundle that loads ("A Version is made only of a bundle that loads": until that ticket what did not run was still a Version). Answers `201` with the Version, which from then on is the Application's serving Version:
+All three fields are required (and, from the ticket "Static files", an optional `static`: "Static files: On the platform's API"). `declared_access.resources` may be an empty object; `kind` is `postgres`; `access` is `structure`, `read` or `write`. `bundle` is any text, and a Version is made only of a bundle that loads ("A Version is made only of a bundle that loads": until that ticket what did not run was still a Version). Answers `201` with the Version, which from then on is the Application's serving Version:
 
 ```json
 { "application": "incident-board", "number": 1, "declared_access": { ... }, "git_commit": "...",
@@ -634,7 +635,7 @@ export default defineManifest({
 });
 ```
 
-- `name`: as the API takes an Application's name. `description`: a string. `resources`: each `{ kind: "postgres", access: "read" | "write" }`; `structure` is not something an Application declares.
+- `name`: as the API takes an Application's name. `description`: a string. `resources`: each `{ kind: "postgres", access: "read" | "write" }`; `structure` is not something an Application declares. `static` (optional, from the ticket "Static files"): `{ directory, notFound? }`, the folder of the project whose files the Application serves ("Static files: The Manifest").
 - The argument of `defineManifest` must be a **plain literal**: object literals with plain or quoted keys, string literals, numbers, booleans, `null`, arrays, and `as const`. No identifier, call, spread, computed key, shorthand property or template with a substitution. The file may hold other code; it is never run.
 
 ### The tooling
@@ -647,7 +648,7 @@ export default defineManifest({
   { "name": "incident-board", "description": "...", "declared_access": { "resources": { "devops": { "kind": "postgres", "access": "read" } } } }
   ```
 
-  `declared_access` is exactly what `POST /v1/applications/<name>/versions` takes.
+  `declared_access` is exactly what `POST /v1/applications/<name>/versions` takes. A Manifest with `static` also has `"static": { "directory", "not_found" }` in the answer, and only then ("Static files: The Manifest").
 - A Manifest that cannot be taken: exit code 2, and on standard output `{ "error": { "reason", "message", "file", "line", "column" } }`. Reasons: `manifest-missing` (no `manifest.ts`, or no `defineManifest(...)` call in it, or more than one); `manifest-not-literal` (the message says what was found and where, and that the Manifest must be a plain literal because the platform reads it without running code); `manifest-invalid` (a plain literal of the wrong shape: the message names the field). `line` and `column` start at 1 and point at the offending expression; they are `null` when there is nothing to point at (no file, no call). `file` is always the path of `manifest.ts`, as it was looked for.
 - `node <sdk>/tooling/main.js bundle <project directory>` prints the Application's bundle on standard output, exit code 0: one classic script with no `import` and no `export`, which assigns `globalThis.default`, containing the Application, the SDK's runtime, Drizzle and the structures. A project that does not build: exit code 2 and `{ "error": { "reason": "build-failed", "message", "errors": [ { "file", "line", "message" } ] } }`. `bundle` does not type-check; that is `tsc`'s job.
 - Any other failure: exit code 1 and a message on standard error.
@@ -1334,7 +1335,7 @@ And one rule the trial showed is needed: when `vibe pull` is refused for want of
 vibe check [--project <directory>] [--timeout <seconds>] [--json]
 ```
 
-The project is `--project` or the current directory; one without `manifest.ts` is `not-a-project`, as for `vibe pull`. The check needs the tool signed in (it asks the installation which Resources are registered and what the Builder holds), Node 22 or later on the `PATH`, and the project's packages installed. It writes nothing in the project, not even for a while: no file or folder of the project is made, changed or removed, `migrations/` included. It makes four checks, each from what is on the machine now, and reports every problem it finds, not only the first:
+The project is `--project` or the current directory; one without `manifest.ts` is `not-a-project`, as for `vibe pull`. The check needs the tool signed in (it asks the installation which Resources are registered and what the Builder holds), Node 22 or later on the `PATH`, and the project's packages installed. It writes nothing in the project, not even for a while: no file or folder of the project is made, changed or removed, `migrations/` included. It makes four checks (and the later checks of "A Version is made only of a bundle that loads" and "Static files"), each from what is on the machine now, and reports every problem it finds, not only the first:
 
 | `check` | What must hold | `reason` when it does not |
 |---|---|---|
@@ -1447,7 +1448,7 @@ The project, `node`, the packages, the folder of its own in `TMPDIR`, the proces
 3. `node` and the packages, as for `vibe check`.
 4. **The Application.** A Manifest that cannot be read has no name to look for: this step is left out and the checks of step 6 end the deploy. When the installation has an Application of the Manifest's name and the User is not a Contributor of it: exit code `3`, reason `not-a-contributor`; the message names its Contributors and says to ask one of them, or to choose another `name` in `manifest.ts`. Nothing is built or sent. When it has none, the deploy will create it.
 5. **Each declared Resource is pulled again**, as `vibe pull` does. A structure that has changed since it was pulled is written into `resources/<name>/` (the only files a deploy changes in the project). A Resource the User holds no Grant on cannot be pulled, and neither can one whose shared database does not answer (`structure-unavailable`): the pulled definition in the project is used as it is, with the fingerprint its second line gives, and the deploy warns (below). A declared Resource that is not registered, or not pulled, is left to the checks.
-6. **The checks of `vibe check`**, on the project as it now is: `manifest`, `resources`, `migrations`, `types`, and `load` ("A Version is made only of a bundle that loads"). A problem ends the deploy exactly as it ends the check: exit code `1`, reason `check-failed`, the same report. So a changed structure fails the deploy only when the code no longer type-checks against it; the files stay updated, and the message of the failed deploy says which Resources' structure changed.
+6. **The checks of `vibe check`**, on the project as it now is: `manifest`, `resources`, `migrations`, `types`, `load` ("A Version is made only of a bundle that loads") and, for a Manifest with `static`, `static` ("Static files"). A problem ends the deploy exactly as it ends the check: exit code `1`, reason `check-failed`, the same report. So a changed structure fails the deploy only when the code no longer type-checks against it; the files stay updated, and the message of the failed deploy says which Resources' structure changed.
 7. **Data loss.** When a Version is already serving and a migration this Version adds destroys data (as "Generating migrations" decides it, and besides: a `TRUNCATE` or a `DELETE`, at the top of a statement or in its `WITH`, which only a migration written by hand has; `{ "what": "rows", "table" }`): exit code `3`, reason `data-loss`, with `"migrations": [ { "migration": "<its name>", "destroys": [ ... ], "statements": [ ... ] } ]`, one item for each such migration in their order, unless `--allow-data-loss` is given. The message is the one of `vibe generate`, and says this is asked again at deploy because the rows are there now. With no Version serving, nothing is asked: there are no rows. A changed type is judged against the snapshot of the migration before it, each migration by its own. An added migration the parser cannot read ends the deploy, when a Version is serving, with reason `migration-unparseable`, exit code `1`, as in `vibe generate`. With `--allow-data-loss` the migrations are sent as they are; a `TRUNCATE` is then refused by the platform, which never truncates a table that has history (`migration-failed`, code `VM002`, below): only a `DELETE` removes rows.
 8. The migrations the serving Version has must be the beginning of the project's (same names, same text): else reason `migrations-diverged`, exit code `1`, saying which migration differs and to bring `migrations/` in line with the repository's history (another Contributor's migrations may not be pulled yet).
 
@@ -1467,7 +1468,7 @@ Exit code `0`:
   "warnings": [ ... ], "notes": [ ... ] }
 ```
 
-- `created` is true when this deploy created the Application. `migrations_applied` are those this Version added. `pulled` has every declared Resource, by name; `files` are the ones the deploy changed.
+- `created` is true when this deploy created the Application. `migrations_applied` are those this Version added. A Manifest with `static` adds the member `static` (`{ files, sent, bytes_sent }`, "Static files: The command"), and a Manifest without it does not. `pulled` has every declared Resource, by name; `files` are the ones the deploy changed.
 - **Who can see it**: `visible_to.contributors` are the Application's Contributors, by user id, as the installation answers them. (From the ticket on Contributors and sharing on, `visible_to` is the object of "Contributors and sharing: The tool", and the words name whom the Application is shared with.) In words: that the Application is live at its address as Version n, and that it is visible to its Contributors only, each by name, and to nobody else until it is shared. The words never say more than that (no Group, no "your team").
 - When a structure changed: the words (and a note, reason `structure-updated`, with `resource` and `files`) say that the pulled definition was updated, that the Version was built against the new structure, and to commit those files.
 - **Warnings and notes** are the check's (`own-grant-below-declared`, `pulled-not-declared`); the deploy goes on. For a declared Resource the User holds no Grant on, the warning also says its structure could not be pulled again and the definition in the project was used. For one whose shared database did not answer, the warning is reason `structure-not-pulled`, with `resource`, and says the same.
@@ -1486,7 +1487,7 @@ A project made by `vibe new`, with its packages installed and committed, deploys
 
 ### The instruction file
 
-From this ticket on the template's `AGENTS.md` names `vibe deploy` in its table of commands and in "How to work" (in place of the sentence that there is no deploy command), says a deploy needs everything committed, that a destroying migration is asked about again at deploy, that a migration written by hand removes rows with `DELETE` and never with `TRUNCATE` (which the platform refuses), and that the agent tells the Builder who can see the Application from the deploy's own output.
+(The passage on static files is "Static files: The instruction file".) From this ticket on the template's `AGENTS.md` names `vibe deploy` in its table of commands and in "How to work" (in place of the sentence that there is no deploy command), says a deploy needs everything committed, that a destroying migration is asked about again at deploy, that a migration written by hand removes rows with `DELETE` and never with `TRUNCATE` (which the platform refuses), and that the agent tells the Builder who can see the Application from the deploy's own output.
 
 ### What this does not close
 
@@ -1562,7 +1563,7 @@ The platform keeps, for each request an Application was given, what its code pri
   - The platform keeps the newest 5,000 entries of an Application; older ones are deleted as new ones are written, at the latest when 100 more have been: an Application never has more than 5,100.
   - When entries are made faster than the platform database takes them (more than 1,024 waiting), entries are dropped, not requests held: the next entry kept has in `dropped_before` how many were dropped before it.
 - Logs hold what the Application chose to print. They are not the Operation log: a Platform administrator's record of every operation is that one, and nothing here replaces or feeds it.
-- Entries of an Application stay when a Version is gone back from. Any other method on the path is `405`.
+- Entries of an Application stay when a Version is gone back from. Any other method on the path is `405`. (A request a static file answers has no entry: "Static files: Serving".)
 - The program's own log (standard error) is as before: every record, unchanged.
 
 ### The commands
@@ -1803,10 +1804,10 @@ From this ticket on the template's `AGENTS.md` names `vibe dev` and `vibe local 
 
 ### What this does not close
 
-- Static files, and the limits of a request in full: their tickets.
+- Static files (their section is "Static files") and the limits of a request in full ("Limits per request").
 - Windows, where the system does not resolve `*.localhost`: the ticket on the three systems.
 - The chosen test User is a cookie anyone on the machine can set: the local run holds test rows only, and listens on the loopback address only.
-- A change of a file is seen at the next request, not before: nothing is rebuilt while nobody asks.
+- A change of a file is seen at the next request, not before: nothing is rebuilt while nobody asks. (A change of a static file alone is not even a rebuild: "Static files: The local run".)
 
 ## Sign-in and sessions (ticket: OIDC sign-in and per-subdomain sessions)
 
@@ -3447,6 +3448,163 @@ From this ticket on the template's `AGENTS.md` names `ctx.user().storage(name)` 
 - Hard links planted on the host are read as files (ADR 0019).
 - A file someone on the host writes in place while an Application reads it is outside the platform's promise: what the Application reads may be a mix of what was there, and if the file becomes shorter than it was when opened the stream fails — it is never ended as if whole. Files are placed whole by renaming them into the directory, as the platform itself does.
 - The local loop on Windows (keys with `:`, `*`, `?`, `"`, `<`, `>`, `|`, or ending with `.` or a space, which Windows cannot name): the ticket on the three systems.
+
+## Static files (ticket: Static files)
+
+An Application serves the files of a folder of its project at their paths, so that a page, a script, a stylesheet, an icon or a recording is a file and not a string in code. The files travel with the Version; Ingress answers for them without running the Application's code; the local run does the same. This section builds on "Serving" (the order in which a request is decided), "The platform's API" and "Contributors and sharing" (who may send), "The SDK: The Manifest" and "The tooling", "A project", "Deploying", "Versions, going back, and logs", "A Version is made only of a bundle that loads", "The local loop" (both sections), "Limits per request", and "Storage: Reading part of a file, and reading on a condition" (whose `Range`, conditions and statuses a file's answer follows). The product owner's direction of 2026-12-04 is enablement: **this section adds no limit and no refusal beyond the ones it names**. Every rule below is chosen by the agent unless the ticket's criteria say it.
+
+### The Manifest
+
+```ts
+export default defineManifest({
+  name: "voice-notes",
+  description: "...",
+  resources: {},
+  static: { directory: "public", notFound: "single-page-application" },
+});
+```
+
+- `static` is optional. It is `{ directory: string, notFound?: "handler" | "single-page-application" }`; `notFound` is `"handler"` without it. A `static` of any other shape (not an object, a member that is not named here, `directory` missing or not a string, `notFound` another word) is `manifest-invalid` naming the field, as the Manifest's other faults are, from `node <sdk>/tooling/main.js manifest`, `vibe check`, `vibe deploy`, `vibe request` and `vibe dev`.
+- `directory` is a path relative to the project's root and inside the project: not empty, not absolute (no leading `/`, no `\`), no `..` segment, no `.` segment, no empty segment (`a//b`), not the project root itself. A trailing `/` is dropped. Each of these is `manifest-invalid`, naming `static.directory`. (Whether the folder is there is looked at by the check below, not by the tooling.)
+- The tooling's `manifest` answer gains `"static": { "directory": "<as written, a trailing / dropped>", "not_found": "handler" | "single-page-application" }`, **present only when the Manifest has `static`** (a Manifest without it prints what it printed before). `declared_access` does not change.
+- The SDK's types: `defineManifest` takes `static?: { readonly directory: string; readonly notFound?: "handler" | "single-page-application" }`; a `notFound` of another word, a member of another name and a `directory` that is not a string are compile errors, and `defineManifest` of a Manifest without `static` compiles as before (the type tests, `blackbox/sdk-types/projects/main/cases/manifest-static-*.ts`).
+
+### What is carried, and what is refused
+
+The **files of a Version** are every regular file beneath `directory`, at any depth, each by its path relative to `directory` with `/` between segments (`app/main.js`). Paths are case-sensitive: `App.js` and `app.js` are two files.
+
+- **Not carried, and not mentioned**: a file or a folder whose name begins with `.` (and everything beneath a folder so named), except a folder named exactly `.well-known`, which is carried. So `.env`, `.DS_Store`, `.git` and `a/.hidden` are never sent or served; `.well-known/assetlinks.json` is.
+- **Refused**, naming the path (relative to `directory`), at `vibe check`, `vibe deploy` and the local run, and nothing is sent: a symbolic link (to a file or to a folder, in the folder or as `directory` itself or a part of its path inside the project), or anything that is neither a regular file nor a folder (a pipe, a socket, a device); a path that is not UTF-8, or holds a control character (U+0000 to U+001F, U+007F to U+009F) or a `\`, or is longer than 1,024 bytes; a file larger than 25 MiB (exactly 25 MiB is taken); more than 2,000 files; more than 100 MiB in all (exactly 100 MiB is taken).
+- Nothing is refused that is not named here: a file of any name or content type, an empty file, a deep folder, spaces and non-Latin letters in a path, an `index.html` anywhere.
+
+**The check.** `vibe check` has a sixth check, `static`, after `load`, made only when the Manifest has `static` and was read (left out, like `resources` and `load`, when `manifest` has a problem). It reads the folder and writes nothing in the project. Its problems are `{ "check": "static", "reason", "message", ... }`, each message naming the fix:
+
+| `reason` | When | Members of its own |
+|---|---|---|
+| `static-directory` | `directory` is not there, is not a folder, or is a link (or a part of its path inside the project is one) | `directory` |
+| `static-file-refused` | a path is refused as above; one problem for each path, at most 50 and then one last problem of the same reason with `"more": <how many more>` and no `path` | `path`, `rule`: `link`, `not-a-file`, `not-utf8`, `character`, `path-too-long`, `file-too-large` |
+| `static-too-many-files` | more than 2,000 files | `files` (how many were found), `limit` (2000) |
+| `static-too-large` | more than 100 MiB in all | `bytes`, `limit` (104857600) |
+
+A `vibe check` of a project with no `static`, or with a good one, has none of these and is as before (no warning, no note, exit code `0`).
+
+### On the platform's API
+
+A Version's files are sent before the Version, each once for an Application's name, and the Version then lists them. Everything here is by **whoever may deploy to that name**: a Contributor of the Application, or, when there is no Application of that name, any signed-in User (the tool creates the Application first, as before). The usual order of refusals holds (`401`, `not-found` for no such path, `method-not-allowed`, `not-a-contributor` for an Application the User does not contribute to, `malformed`, then the rest).
+
+**Which files are missing.** `POST /v1/applications/<name>/static/missing` with `{ "sha256": [ "<64 lower-case hex>", ... ] }` (at most 2,000 entries; more, or an entry that is not 64 lower-case hex digits, is `400 malformed`) answers `200` `{ "missing": [ ... ] }`: the entries the installation does not hold **for this name**, in the order asked, each once. Holding a file for another Application's name does not count.
+
+**Sending a file.** `PUT /v1/applications/<name>/static/files/<sha256>` with the file's bytes as the body (any `content-type` is ignored). `<sha256>` is 64 lower-case hex digits (else `400 malformed`).
+
+- The installation computes the body's SHA-256. When it is not `<sha256>`: `422` `sha256-mismatch`, and nothing is stored. A body whose transfer is cut off (the connection ends before the stated length) stores nothing. A body that is not stated long and ends cleanly is the file.
+- Answers `201` `{ "sha256", "size" }` when the file was stored, `200` with the same when the installation already held it for this name (nothing is written again).
+- The body is at most 25 MiB (exactly 25 MiB is taken; more is `413` `too-large`, at once from the stated length, and from the bytes when none is stated). It has 30 seconds to go without a byte, not 30 seconds in all (`408` `timed-out`): this route is an exception to "A body is read whole, to a bound and within a time". An empty body is the empty file.
+- A stored file is not a Version's yet. **A file no Version of that name lists is removed one hour after it was sent** (and one that a Version lists is kept for as long as any Version lists it). Where files are kept is not promised; no black-box test waits an hour, so this is read in the code at review.
+- Versions of one name that list the same file hold it once. A file is held for a name, never for another name's use: a Version names a file only if it was sent for its own name.
+
+**The Version.** `POST /v1/applications/<name>/versions` takes one more member, optional (absent or `null` is no static files):
+
+```json
+"static": { "not_found": "handler" | "single-page-application",
+            "files": [ { "path": "index.html", "sha256": "<64 hex>", "size": 123 } ] }
+```
+
+- Read strictly like the rest of the body: both members required in it, `files` an array of at most 2,000 entries (more is `422` `static-refused`, below), each with exactly these three members, `sha256` 64 lower-case hex digits, `size` a whole number of bytes from 0; the same `path` twice is `400 malformed`. Any other fault is `400 malformed`.
+- After `malformed`, `not-a-contributor` and `migrations-diverged`, and before the bundle is loaded and before anything touches the own database, two refusals, each making nothing (no Version, no number used up, nothing served changes, no migration applied):
+  - `422` `static-refused`, with `rule` and, for the first two, `path`: `path` (a path that is empty, begins or ends with `/`, has an empty segment, a `.` or `..` segment, a control character, a `\`, or is longer than 1,024 bytes), `file-too-large` (an entry larger than 25 MiB), `too-many-files` (more than 2,000 entries), `too-large` (the sizes add up to more than 100 MiB), `size` (an entry whose `size` is not the size of the file held for that `sha256`; with `path`). The first rule that holds in this order, the first path in the list.
+  - `422` `static-file-missing`, with `sha256` and `path` of the first entry (in the list's order) whose file the installation does not hold for this name: the message says to send the file, then the Version. Holding it for another name does not count.
+- The Version's record (the answer, `GET .../versions/<n>`, `GET .../versions`) has a member `"static": { "not_found", "files": <count>, "bytes": <total size> }` **only for a Version that has static files**; every other Version's record is as it was. `GET /v1/applications/<name>/versions/<n>/static`, by whoever may read the Version, answers `200` `{ "not_found", "files": [ { "path", "sha256", "size" } ] }` sorted by `path` (bytewise), and `404` `not-found` for a Version that has none.
+- The Version's size for the 16 MiB bound of the body is the JSON only: the files are not in it.
+
+### The command
+
+`vibe deploy` reads the folder (step 6, with the checks: a problem of `static` ends the deploy as any other problem of `vibe check` does, exit code `1`, `check-failed`, nothing created or sent), hashes each file, and after creating the Application when there is none and before sending the Version it asks which of the files the installation lacks (`.../static/missing`), sends each of those (`PUT`), then sends the Version with the list. So a second deploy of an unchanged folder sends no file, and one that changed one file sends that one.
+
+- With `--json` the answer of "Deploying: What it prints" has one more member, `"static": { "files": <how many the Version has>, "sent": <how many files were sent by this deploy>, "bytes_sent": <their sizes added> }`, **only when the Manifest has `static`**. In words: a line saying how many static files the Version has and how many were sent.
+- A file the installation answers `sha256-mismatch` for (the file changed on disk while the tool read it), `413`, or a Version it answers `static-refused` or `static-file-missing` (a Version written by another hand, or a file removed in between), ends the deploy with the API's reason and message, exit code `1` (`413` `too-large`: `1`; `not-a-contributor`: `3`), as the Version's other refusals do. An Application this deploy created stays, as "Deploying: What the installation may answer" says.
+- Files are sent one at a time, each with the time of "Deploying" to send a Version (120 seconds a file; past it `unreachable`, the message saying to look with `vibe applications`).
+- `vibe deploy` of a Manifest that has no `static` after one that had it sends a Version with none: the Version serves no file.
+
+### Serving
+
+A `GET` or `HEAD` to an Application whose serving Version has static files is looked at **after everything Ingress decides for any request to that Application, in the order of "Serving", "Responses the program itself gives", "Opening an Application" and "What Platform administrators see and stop"**: the address and its `Host`, the sign-in (the `401` or the sign-in page), sharing (`403`), a disabled Application (`503`), a Version that is not there (`404`), the `413` of a stated length over the bound. Each of these is answered exactly as for a request to the handler: **a person who is not signed in, or not shared with, never gets a file and never learns whether a file is there** (the answer to a path with a file and the answer to one with none are the same, byte for byte but for `x-vm-request-id`).
+
+Then, for a file of the serving Version:
+
+- **Matching.** The request's path (without the query), percent-decoded once, is compared to the files' paths exactly (case-sensitive), after the leading `/`. A path that ends in `/`, the root `/` included, is that path followed by `index.html` (`/docs/` is `docs/index.html`). There is no other rewriting: no `.html` is added, there is no redirect to or from a trailing slash (`/docs` is not `docs/index.html`), and a query is ignored. A path that, decoded once, has an empty segment (`//a`, `/a//b`), a `.` or `..` segment (written or as `%2e`, `%2E`, `%2e%2e`, `..%2f`), a byte that is not UTF-8 (`%ff`), or a NUL (`%00`) names no file. A `%2f` decodes to a `/` and so names the file whose path has it (`/docs%2Findex.html` is `docs/index.html`); a `%25` decodes to a `%` that is not decoded again (`/%252e%252e/x` names no file).
+- **Methods.** `GET` and `HEAD` are answered with the file; **any other method reaches the handler** as before, also when a file has the path (a `POST /index.html` is the handler's).
+- **No file**: the request reaches the handler exactly as it did before this section (the same Operation, log entry, limits, headers).
+- **`notFound: "single-page-application"`**: a `GET` or `HEAD` that matches no file and whose `Sec-Fetch-Mode` is `navigate`, or that has no `Sec-Fetch-Mode` and whose `Accept` names `text/html` (a media range `text/html`, as a browser writes it among others; `*/*` and `text/*` do not name it), is answered with the file `index.html` at the root, status `200` (not `404`), the headers of that file, whatever its path. When the Version has no such file, and for every other request that matches no file (`Sec-Fetch-Mode` `cors`, `no-cors`, `same-origin`, `websocket`; a `fetch` that says `Accept: application/json`; a path no browser navigates to), the request reaches the handler. A file's own path is its file whatever the headers.
+- **The handler is not run and no engine process is started for the answer**: none of its code runs (no `printed`, `uncaught` or `host-call` record carries the request's id), none of the "Limits per request" applies and none of the request's limit headers is sent, no log entry is made for "Logs", there is no Operation log entry, and the Application's engine process is neither started nor given anything.
+
+### A file's answer
+
+- **Status.** `200`; or `206`, `304`, `412` or `416`, by the rules of "Storage: Reading part of a file, and reading on a condition" for `serve`: one valid range is `206` with `Content-Range: bytes <first>-<last>/<size>`; no range, another unit, a malformed value and several ranges are read whole; `If-Match` and `If-None-Match` (a `*`, a list, weak and strong tags as there) and `If-Range` are decided as there; a range that cannot be satisfied is `416` with `Content-Range: bytes */<size>`; a file of zero bytes is never `206`. **The file has no `Last-Modified`**: `If-Modified-Since` and `If-Unmodified-Since` are ignored, and so is an `If-Range` that holds a date.
+- **Headers.** On `200` and `206`: `Content-Type` (below), `Content-Length` (the bytes sent), `Accept-Ranges: bytes`, `ETag` and `Cache-Control: private, no-cache`. The `ETag` is the file's SHA-256 in double quotes, lower-case: `"<64 hex>"`; so it is the same for the same bytes across Versions and paths. On `304`: `ETag`, `Accept-Ranges` and `Cache-Control`, no body. `HEAD` answers what `GET` would, status and headers (`Content-Length` the length `GET` would send), with no body. No `Last-Modified`, `Content-Disposition`, `Content-Security-Policy`, `Content-Encoding` or `Set-Cookie` is sent.
+- **Whatever Ingress adds to or takes from an Application's answer it does for a file's**: every header Ingress puts on an answer of the handler that the handler did not set (`x-vm-request-id` and any other) is on a file's answer too, with the same rules, and the headers "What an Application is handed" says are the platform's (`content-length` and the framing ones) are the platform's.
+- **`Content-Type`** is by the file's last extension, in any letter case, from "Storage: Keys"'s table with these changes: text types say `charset=utf-8`; and these are added. A file with no extension, or any other, is `application/octet-stream`:
+
+  | Extension | `Content-Type` |
+  |---|---|
+  | `.html` `.htm` | `text/html; charset=utf-8` |
+  | `.css` | `text/css; charset=utf-8` |
+  | `.js` `.mjs` | `text/javascript; charset=utf-8` |
+  | `.txt` | `text/plain; charset=utf-8` |
+  | `.csv` | `text/csv; charset=utf-8` |
+  | `.md` | `text/markdown; charset=utf-8` |
+  | `.json` `.map` | `application/json` |
+  | `.webmanifest` | `application/manifest+json` |
+  | `.xml` | `application/xml` |
+  | `.wasm` | `application/wasm` |
+  | `.svg` | `image/svg+xml` |
+  | `.png` `.gif` `.webp` `.avif` | `image/png`, `image/gif`, `image/webp`, `image/avif` |
+  | `.jpg` `.jpeg` | `image/jpeg` |
+  | `.ico` | `image/x-icon` |
+  | `.mp3` | `audio/mpeg` |
+  | `.m4a` | `audio/mp4` |
+  | `.wav` `.ogg` | `audio/wav`, `audio/ogg` |
+  | `.mp4` | `video/mp4` |
+  | `.webm` | `video/webm` |
+  | `.woff` `.woff2` `.ttf` `.otf` | `font/woff`, `font/woff2`, `font/ttf`, `font/otf` |
+  | `.pdf` `.zip` | `application/pdf`, `application/zip` |
+  | `.docx` `.xlsx` `.pptx` | as in "Storage: Keys" |
+
+- **The body is sent as it is read, in pieces**: a file of 25 MiB is answered whole, or by any range, with the program's memory (and no engine process's) not growing with the file's size, and a body cut by the client's leaving, or by a client that takes no byte for 30 seconds, ends as a body the host feeds ends ("What an Application is handed": the connection is closed without a clean end, so a client can tell by `Content-Length`). The disabling of the Application ends a body being sent as it does there.
+- **The `request` record** of a file's answer is the record of any request (`request`, `application`, `version`, `user`, `method`, `path`, `status`) with one more member, `"static": true`, and has no member that belongs to code having run (no `limit`). Every other request's record has no `static` member. No other record carries the request's id but a handler-less answer's `request` record.
+
+### Going back
+
+A Version's files and its `not_found` are the Version's own: `POST .../go-back` (and `vibe go-back`) to a Version serves that Version's files and `not_found`, at once, as it serves its bundle ("Going back, on the platform's API"); a path that a later Version's file had and the earlier one does not is the handler's; going back to a Version that has no static files serves none (every request reaches the handler), and a deploy after going back sends a Version of its own. Every Version's files are kept for as long as the Version is (Versions are never removed), so going back always finds them.
+
+### The local run
+
+`vibe dev` and `vibe request` serve the folder from the project's disk **as it is at each request**: a file edited, added or removed shows at the next request without a restart and **without a rebuild** (the change of a file of the static folder alone is not a change of the project in the sense of "The project as it is now": no `rebuilt` line, no new local Version; a change of `manifest.ts` is, as ever, and then the new `static` is read).
+
+- The same matching, statuses, headers and `notFound` as an installation, `Range` and conditions included; `vibe request /app.js --as builder --header "range: bytes=0-3"` is answered `206`. Files are what is on disk: never held whole.
+- The local run's rules of "Choosing the test User" come first: a request with no chosen User is answered `303` or `401` as there, and a file is the Application's like any other path (the `/_vm/` paths stay the local run's own and are never a file's).
+- The refusals of "What is carried" are the local run's at start, and again at each request that finds the folder changed into one: `vibe request` ends with exit code `1` with the reason and members of the `vibe check` problem (`static-directory`, `static-file-refused`, `static-too-many-files`, `static-too-large`), no request made; `vibe dev` answers the request that found it `500` with the local run's own page giving the reason and the message, and goes on answering so until the folder is corrected ("The project as it is now").
+- The request log of the local run and `vibe dev`'s `request` line (`{ "event": "request", "as", "method", "path", "status", "request_id" }`) say a file's answer as they say any answer; `vibe request`'s `printed`, `uncaught` and `operations` are empty for a file, and its `version` is the local Version.
+- A local Application whose Manifest has `static` has no more of the deploy than this: nothing is sent anywhere.
+
+### The instruction file
+
+From this ticket on the template's `AGENTS.md` has a passage on static files that says: pages, scripts, styles and images are files in a folder named by `static.directory` in `manifest.ts` (`public`), not strings in code; the files are served at their paths (`/` is `index.html`), after sign-in and sharing, with no code run; a path with no file reaches `fetch`; `notFound: "single-page-application"` serves `index.html` for a navigation to a path with no file and still sends `/api/...` calls to `fetch`; files whose names begin with `.` are not sent (`.well-known` is); a file is at most 25 MiB and a Version has at most 2,000 files and 100 MiB; the code cannot serve a static file itself and cannot make a path win over a file; **a page's `<link rel="manifest">` needs `crossorigin="use-credentials"`**, because every file is behind sign-in; and `vibe deploy` says how many files it sent. It is still at most 120 lines and names only commands `vibe --help` lists.
+
+### What changes in earlier sections
+
+- "The SDK: The Manifest": `static` is a fourth member; "The tooling": the `manifest` answer's `static`.
+- "Checking a project": six checks, the sixth `static`; "Deploying": step 6 has it, the Version is sent after the files, the output's `static`; "The platform's API: Versions": the optional `static`, the two refusals, the Version's record; "Versions, going back, and logs": a Version's files go back with it.
+- "Serving: What the log records per request": the `request` record's `static`; "Responses the program itself gives": a file's answer comes after those rows; "What an Application is handed": the handler runs only for a request no file answers.
+- "The local loop" (both): the static folder is served from disk; "The project as it is now": a change of it alone is no rebuild; "What this does not close": the line "Static files" is this section.
+- "Limits per request": a file's answer is not a request the limits apply to (`x-vm-limit` is never on it).
+
+### Not in this ticket
+
+- Paths the handler wins although a file exists (Cloudflare's `run_worker_first`), and code that serves a static file itself (an `ASSETS` binding): a request a file answers never reaches the code.
+- Compression (`Content-Encoding`), a file's own headers (`_headers`), redirects, and `Last-Modified`.
+- **Public files**: every file is behind sign-in and sharing. A `<link rel="manifest">` is fetched without credentials unless the page says `crossorigin="use-credentials"` (the instruction file says so); the sign-in of an installed home-screen application whose session ended is not looked at.
+- Deleting an Application's stored files when the Application is deleted (no deletion exists yet), and a count of the disk the files take.
+- A trial in a real browser or phone: the tests drive HTTP as a browser's request does.
 
 ## A host call's arguments are bounded (ticket: A host call's arguments are not bounded: 24 requests of large calls take 870 MB before any operation runs)
 

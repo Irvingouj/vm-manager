@@ -9,6 +9,11 @@ export interface TakenManifest {
             readonly access: DeclaredAccess;
         }>>;
     };
+    /** Present only when the Manifest has `static` ("Static files: The Manifest"). */
+    readonly static?: {
+        readonly directory: string;
+        readonly not_found: "handler" | "single-page-application";
+    };
 }
 /** Why the Manifest cannot be taken, and where. */
 export interface ManifestProblem {

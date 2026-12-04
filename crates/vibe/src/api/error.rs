@@ -28,6 +28,7 @@ use super::forms::{FormProblem, list_form};
 use super::wire::{
     Applications, ConfirmationAsked, EmailEntry, EmailOnly, EntryNamed, EntryView, Extras, Listed,
     LoginFailed, LoginFailure, MigrationFailed, MigrationRefused, NoGrant,
+    StaticFileMissingMembers, StaticRefusedMembers,
 };
 use crate::answer::{Answer, NoExtras, RefusalReason};
 use crate::platform_db::DbError;
@@ -48,6 +49,8 @@ pub(crate) enum Bound {
     Small,
     /// 16 MiB: a bundle.
     Bundle,
+    /// 25 MiB: a static file, whose body is the one the API takes in pieces.
+    File,
 }
 
 /// What is wrong with a JSON body, in words that never hold a value of it:
@@ -427,6 +430,25 @@ pub(crate) enum ApiError {
     /// that loads").
     #[error("the bundle does not load")]
     NotLoaded(Box<crate::load::Refusal>),
+    /// `400`: the body of a static file ended with an error (the connection
+    /// was cut before its stated length).
+    #[error("the body was cut off")]
+    BodyCut,
+    /// `404`: the Version has no static files.
+    #[error("no static files")]
+    NoStaticFiles,
+    /// `422`: the list of a Version's static files breaks a rule.
+    #[error("the static files are refused")]
+    StaticRefused(crate::static_site::Refused),
+    /// `422`: a file a Version lists is not held for its Application's name.
+    #[error("a static file is missing")]
+    StaticFileMissing {
+        digest: crate::static_site::Digest,
+        path: String,
+    },
+    /// `422`: a static file's bytes are not the SHA-256 its path says.
+    #[error("the bytes are not the file the path names")]
+    Sha256Mismatch,
     /// `422`: a migration breaks a rule of the platform's.
     #[error("a migration is refused")]
     MigrationRefused {
@@ -590,6 +612,8 @@ impl ApiError {
             },
             Sent::Busy => Self::Unavailable(Unavailable::VersionsBusy),
             Sent::NotLoaded(refusal) => Self::NotLoaded(Box::new(refusal)),
+            Sent::StaticRefused(refused) => Self::StaticRefused(refused),
+            Sent::StaticFileMissing { digest, path } => Self::StaticFileMissing { digest, path },
             Sent::LoadUnavailable => Self::Unavailable(Unavailable::NoEngineForLoad),
             Sent::OwnDatabaseUnavailable { .. } => Self::Unavailable(Unavailable::OwnDatabase),
             Sent::OwnDatabaseNotServed => Self::Unavailable(Unavailable::OwnDatabaseNotServed),
@@ -618,6 +642,7 @@ impl ApiError {
             | Self::NoResource
             | Self::NoGroup
             | Self::NoVersion
+            | Self::NoStaticFiles
             | Self::NoLimit => StatusCode::NOT_FOUND,
             Self::StandInSignIn
             | Self::NoSecretKey(_)
@@ -644,12 +669,16 @@ impl ApiError {
             | Self::Invalid { .. }
             | Self::BadQuery(_)
             | Self::BadSegment(_)
+            | Self::BodyCut
             | Self::InvalidName
             | Self::InvalidResourceName
             | Self::ReservedName => StatusCode::BAD_REQUEST,
             Self::MigrationFailed { .. }
             | Self::MigrationRefused { .. }
             | Self::NotLoaded(_)
+            | Self::StaticRefused(_)
+            | Self::StaticFileMissing { .. }
+            | Self::Sha256Mismatch
             | Self::LoginFailed(_)
             | Self::UnknownGroup(_)
             | Self::PullFailed(PullFailed::TooLarge(_)) => StatusCode::UNPROCESSABLE_ENTITY,
@@ -686,6 +715,7 @@ impl ApiError {
             | Self::NoResource
             | Self::NoGroup
             | Self::NoVersion
+            | Self::NoStaticFiles
             | Self::NoLimit => RefusalReason::NotFound,
             Self::StandInSignIn => RefusalReason::StandInSignIn,
             Self::NoSecretKey(_) => RefusalReason::NoSecretKey,
@@ -694,6 +724,7 @@ impl ApiError {
             Self::Malformed { .. }
             | Self::Invalid { .. }
             | Self::BadQuery(_)
+            | Self::BodyCut
             | Self::BadSegment(_) => RefusalReason::Malformed,
             Self::InvalidName | Self::InvalidResourceName => RefusalReason::InvalidName,
             Self::ReservedName => RefusalReason::ReservedName,
@@ -702,6 +733,9 @@ impl ApiError {
             Self::MigrationFailed { .. } => RefusalReason::MigrationFailed,
             Self::MigrationRefused { .. } => RefusalReason::MigrationRefused,
             Self::NotLoaded(refusal) => crate::load::refusal_reason(refusal.reason()),
+            Self::StaticRefused(_) => RefusalReason::StaticRefused,
+            Self::StaticFileMissing { .. } => RefusalReason::StaticFileMissing,
+            Self::Sha256Mismatch => RefusalReason::Sha256Mismatch,
             Self::AmbiguousEmail(_) => RefusalReason::AmbiguousEmail,
             Self::ConfirmationNeeded { .. } => RefusalReason::ConfirmationNeeded,
             Self::LastContributor(_) | Self::LastContributorOf(_) => RefusalReason::LastContributor,
@@ -756,7 +790,7 @@ impl ApiError {
             ),
             Self::NoToolCredential => "this request was not signed in with a tool credential, so there is none to end: send it with the credential in `Authorization: Bearer`".to_owned(),
             Self::OidcNotConnected => "OIDC is not connected: a Platform administrator connects it with `vibe admin connect-oidc`".to_owned(),
-            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/resources/<name>/location, /v1/outbound-hosts, /v1/outbound-hosts/<entry>, /v1/operation-log, /v1/administrators, /v1/groups, /v1/groups/<name>, /v1/groups/<name>/members, /v1/directory-groups, /v1/limits and /v1/limits/<name>".to_owned(),
+            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/versions/<number>/static, /v1/applications/<name>/static/missing, /v1/applications/<name>/static/files/<sha256>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/resources/<name>/location, /v1/outbound-hosts, /v1/outbound-hosts/<entry>, /v1/operation-log, /v1/administrators, /v1/groups, /v1/groups/<name>, /v1/groups/<name>/members, /v1/directory-groups, /v1/limits and /v1/limits/<name>".to_owned(),
             Self::NoVersion => "no such Version: list the Application's Versions at /v1/applications/<name>/versions".to_owned(),
             Self::StandInSignIn => "this installation was started with --stand-in-sign-in, which cannot be on together with OIDC: start it without the stand-in to connect OIDC".to_owned(),
             Self::NoSecretKey(Sealing::Oidc) => "this installation was started without an installation's key (VIBE_SECRET_KEY), so it can keep no client secret: start it with one, then connect OIDC".to_owned(),
@@ -908,6 +942,12 @@ impl ApiError {
             Self::Unavailable(Unavailable::VersionsBusy) => "too many Versions are being applied at once on the platform: nothing of this one was applied; send it again shortly".to_owned(),
             Self::Unavailable(Unavailable::NoEngineForLoad) => "the platform could not load the bundle now (no engine process could be had for the Application): no Version was made; send it again shortly".to_owned(),
             Self::NotLoaded(refusal) => refusal.message(),
+            Self::StaticRefused(refused) => static_refused_message(refused),
+            Self::StaticFileMissing { digest, path } => format!(
+                "the file {path:?} (sha256 {}) is not held for this Application's name: send the file for this Application first (`vibe deploy` does), then send the Version",
+                digest.as_str()
+            ),
+            Self::Sha256Mismatch => "the bytes sent are not the file whose SHA-256 the path names: nothing was stored; send the file again (a file that changed on disk while it was read has a new SHA-256)".to_owned(),
             Self::Unavailable(Unavailable::OwnDatabase) => "the platform could not prepare the Application's own database: nothing was applied; try again shortly".to_owned(),
             Self::Unavailable(Unavailable::OwnDatabaseNotServed) => "the Application's own database is not served now, so nothing of this Version was applied or recorded: the program was started without the installation's key, or the own database's passwords cannot be read. A Platform administrator starts the program with VIBE_SECRET_KEY (32 random bytes in base64); with another key, the own database gets new passwords at its next use, and the Version can be sent again".to_owned(),
             Self::Unavailable(Unavailable::ResourceBusy(Stopped::Changing)) => "another change of this Resource is running now: nothing was changed; try again shortly".to_owned(),
@@ -920,6 +960,11 @@ impl ApiError {
             Self::Unavailable(Unavailable::LoginsMovedWhileChecked) => "the Resource's logins changed while they were being checked: nothing was changed; ask again".to_owned(),
             Self::TooLarge(Bound::Small) => {
                 "the body is larger than 64 KiB: send what this path takes".to_owned()
+            }
+            Self::BodyCut => "the body ended before its stated length: send the file again".to_owned(),
+            Self::NoStaticFiles => "this Version has no static files".to_owned(),
+            Self::TooLarge(Bound::File) => {
+                "the file is larger than 25 MiB: a static file is at most 25 MiB".to_owned()
             }
             Self::TooLarge(Bound::Bundle) => {
                 "the body is larger than 16 MiB: send a smaller bundle".to_owned()
@@ -995,6 +1040,16 @@ impl ApiError {
                     .collect(),
             }),
             Self::NotLoaded(refusal) => Extras::Load(refusal.members()),
+            Self::StaticRefused(refused) => Extras::StaticRefused(StaticRefusedMembers {
+                rule: refused.rule,
+                path: refused.path.clone(),
+            }),
+            Self::StaticFileMissing { digest, path } => {
+                Extras::StaticFileMissing(StaticFileMissingMembers {
+                    sha256: digest.as_str().to_owned(),
+                    path: path.clone(),
+                })
+            }
             Self::NoGrant { resource, contact } => Extras::NoGrant(NoGrant {
                 // Copied once, into the refusal's body.
                 resource: Some(resource.clone()),
@@ -1038,6 +1093,28 @@ impl Contributing {
                 "you are not a Contributor of this Application, and only its Contributors and Platform administrators may read its logs: ask one of its Contributors"
             }
         }
+    }
+}
+
+/// What a Version refused for its static files says: the rule, and the file
+/// it is about.
+fn static_refused_message(refused: &crate::static_site::Refused) -> String {
+    use crate::static_site::StaticRule;
+    let about = refused
+        .path
+        .as_deref()
+        .map(|path| format!(" ({path:?})"))
+        .unwrap_or_default();
+    match refused.rule {
+        StaticRule::Path => format!(
+            "a path in static.files{about} is not a file's: it must be relative, with / between its parts, no empty part, no . or .. part, no control character or \\, and at most 1,024 bytes"
+        ),
+        StaticRule::FileTooLarge => format!("a file in static.files{about} is larger than 25 MiB"),
+        StaticRule::TooManyFiles => "static.files lists more than 2,000 files".to_owned(),
+        StaticRule::TooLarge => "the files in static.files add up to more than 100 MiB".to_owned(),
+        StaticRule::Size => format!(
+            "the size of a file in static.files{about} is not the size of the file held for its sha256: list the size of the file that was sent"
+        ),
     }
 }
 

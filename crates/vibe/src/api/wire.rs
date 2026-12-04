@@ -22,6 +22,7 @@
 //! tool reads. What the strict reader of a body (`forms.rs`) takes is tested
 //! against what the body writes.
 
+use crate::static_site::MAX_FILES;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -64,6 +65,10 @@ pub(crate) enum Extras<'a> {
     Applications(Applications<'a>),
     /// A bundle that does not load: the members of its reason.
     Load(crate::load::LoadMembers),
+    /// `static-refused`.
+    StaticRefused(StaticRefusedMembers),
+    /// `static-file-missing`.
+    StaticFileMissing(StaticFileMissingMembers),
     /// No members beside `reason` and `message`.
     Nothing(NoExtras),
 }
@@ -77,6 +82,8 @@ impl Extras<'static> {
         let read = match RefusalReason::of(reason) {
             Some(RefusalReason::MigrationFailed) => rest.to().map(Self::MigrationFailed),
             Some(RefusalReason::MigrationRefused) => rest.to().map(Self::MigrationRefused),
+            Some(RefusalReason::StaticRefused) => rest.to().map(Self::StaticRefused),
+            Some(RefusalReason::StaticFileMissing) => rest.to().map(Self::StaticFileMissing),
             Some(RefusalReason::LoginFailed) => rest.to().map(Self::LoginFailed),
             Some(RefusalReason::NoGrant) => rest.to().map(Self::NoGrant),
             Some(RefusalReason::AmbiguousEmail) => rest.to().map(Self::Email),
@@ -164,6 +171,24 @@ pub(crate) struct MigrationFailed {
 pub(crate) struct MigrationRefused {
     pub migration: String,
     pub rule: String,
+}
+
+/// `static-refused`: the rule the list of files breaks and, for a rule about
+/// one file, its path.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StaticRefusedMembers {
+    pub rule: crate::static_site::StaticRule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// `static-file-missing`: the first file of the list not held, by digest and
+/// path.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct StaticFileMissingMembers {
+    pub sha256: String,
+    pub path: String,
 }
 
 /// `login-failed`: each login that failed, and why.
@@ -322,6 +347,9 @@ pub(crate) struct VersionView<'a> {
     pub structures: Open,
     pub created_by: Cow<'a, str>,
     pub created_at: Timestamp,
+    /// Only for a Version that has static files.
+    #[serde(default, rename = "static", skip_serializing_if = "Option::is_none")]
+    pub static_files: Option<StaticSummaryView>,
 }
 
 impl<'a> VersionView<'a> {
@@ -338,6 +366,11 @@ impl<'a> VersionView<'a> {
             structures: version.structures.clone(),
             created_by: Cow::Borrowed(&version.created_by),
             created_at: version.created_at,
+            static_files: version.static_files.map(|summary| StaticSummaryView {
+                not_found: summary.not_found,
+                files: summary.files,
+                bytes: summary.bytes,
+            }),
         }
     }
 }
@@ -811,6 +844,24 @@ pub(crate) struct VersionBody<'a> {
     pub git_commit: &'a str,
     pub migrations: Vec<MigrationBody<'a>>,
     pub structures: &'a BTreeMap<String, crate::structure::Fingerprint>,
+    /// The static files, only when the Manifest has `static`.
+    #[serde(rename = "static", skip_serializing_if = "Option::is_none")]
+    pub static_files: Option<StaticBody<'a>>,
+}
+
+/// The `static` member of a Version's body as the tool writes it.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct StaticBody<'a> {
+    pub not_found: crate::static_site::NotFound,
+    pub files: Vec<StaticFileBody<'a>>,
+}
+
+/// A file of the `static` member of a Version's body.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct StaticFileBody<'a> {
+    pub path: &'a str,
+    pub sha256: &'a str,
+    pub size: u64,
 }
 
 /// A migration of a Version's body.
@@ -1404,6 +1455,7 @@ mod view_tests {
             structures: Open::from(json!({})),
             created_by: Cow::Borrowed("u0"),
             created_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
+            static_files: None,
         };
         let wire = json!({"application": "shop", "number": 4,
             "declared_access": {"resources": {}},
@@ -1563,6 +1615,7 @@ mod view_tests {
                 sql: "create table t ()",
             }],
             structures: &structures,
+            static_files: None,
         };
         let text = serde_json::to_vec(&body).expect("written");
         let read = read_version(&text).expect("taken");
@@ -2221,4 +2274,50 @@ mod view_tests {
         kindless.as_object_mut().expect("an object").remove("kind");
         assert!(serde_json::from_value::<StructureAnswer<'static>>(kindless).is_err());
     }
+}
+
+/// `POST /v1/applications/<name>/static/missing`'s body: the digests asked
+/// about, at most 2,000, each 64 lower-case hex digits.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StaticAskedIn {
+    pub sha256: crate::bounded::AtMost<MAX_FILES, String>,
+}
+
+/// What `POST /v1/applications/<name>/static/missing` answers.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StaticMissingView<'a> {
+    pub missing: Vec<Cow<'a, str>>,
+}
+
+/// What `PUT /v1/applications/<name>/static/files/<sha256>` answers: the file
+/// that is held, by its digest and size.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StaticFileView<'a> {
+    pub sha256: Cow<'a, str>,
+    pub size: u64,
+}
+
+/// One file of a Version in `GET /v1/applications/<name>/versions/<number>/static`.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StaticListedView<'a> {
+    pub path: Cow<'a, str>,
+    pub sha256: Cow<'a, str>,
+    pub size: u64,
+}
+
+/// `GET /v1/applications/<name>/versions/<number>/static`.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct VersionStaticView<'a> {
+    pub not_found: crate::static_site::NotFound,
+    pub files: Vec<StaticListedView<'a>>,
+}
+
+/// The `static` member of a Version's record (`POST` and `GET` of Versions),
+/// there only for a Version that has static files.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StaticSummaryView {
+    pub not_found: crate::static_site::NotFound,
+    pub files: u64,
+    pub bytes: u64,
 }

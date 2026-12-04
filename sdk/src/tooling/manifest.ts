@@ -36,6 +36,8 @@ export interface TakenManifest {
   readonly declared_access: {
     readonly resources: Readonly<Record<string, { readonly kind: ResourceKind; readonly access: DeclaredAccess }>>;
   };
+  /** Present only when the Manifest has `static` ("Static files: The Manifest"). */
+  readonly static?: { readonly directory: string; readonly not_found: "handler" | "single-page-application" };
 }
 
 /** Why the Manifest cannot be taken, and where. */
@@ -248,9 +250,9 @@ function validate(read: Read, argument: ts.Node): TakenManifest {
   }
   const fields = read.entries;
   for (const [key, field] of fields) {
-    if (!["name", "description", "resources"].includes(key)) {
+    if (!["name", "description", "resources", "static"].includes(key)) {
       throw invalid(
-        `The Manifest has no field \`${key}\`: it has \`name\`, \`description\` and \`resources\`.`,
+        `The Manifest has no field \`${key}\`: it has \`name\`, \`description\`, \`resources\` and \`static\`.`,
         field.node,
       );
     }
@@ -336,7 +338,61 @@ function validate(read: Read, argument: ts.Node): TakenManifest {
     }
     declared[resource] = { kind: resourceKind, access: level };
   }
-  return { name: name.value, description: description.value, declared_access: { resources: declared } };
+  const files = fields.get("static");
+  const taken = { name: name.value, description: description.value, declared_access: { resources: declared } };
+  return files === undefined ? taken : { ...taken, static: staticOf(files) };
+}
+
+/** The `static` member: `{ directory, notFound? }` (blackbox/CONTRACT.md, "Static files: The Manifest"). */
+function staticOf(read: Read): { directory: string; not_found: "handler" | "single-page-application" } {
+  if (read.entries === null) {
+    throw invalid(
+      '`static` must be an object: { directory: "public", notFound: "handler" | "single-page-application" }.',
+      read.node,
+    );
+  }
+  for (const [key, field] of read.entries) {
+    if (key !== "directory" && key !== "notFound") {
+      throw invalid(`\`static\` has no field \`${key}\`: it has \`directory\` and \`notFound\`.`, field.node);
+    }
+  }
+  const directory = read.entries.get("directory");
+  if (directory === undefined) {
+    throw invalid('`static` has no `directory`: give the folder of the project to serve, as directory: "public".', read.node);
+  }
+  if (typeof directory.value !== "string") {
+    throw invalid("`static.directory` must be a string: the folder of the project to serve.", directory.node);
+  }
+  const written = directory.value.endsWith("/") ? directory.value.slice(0, -1) : directory.value;
+  const fault = directoryFault(written);
+  if (fault !== null) {
+    throw invalid(`\`static.directory\` ${JSON.stringify(directory.value)} ${fault}`, directory.node);
+  }
+  let notFound: "handler" | "single-page-application" = "handler";
+  const word = read.entries.get("notFound");
+  if (word !== undefined) {
+    if (word.value !== "handler" && word.value !== "single-page-application") {
+      throw invalid(
+        `\`static.notFound\` is ${JSON.stringify(word.value)}: it must be "handler" or "single-page-application".`,
+        word.node,
+      );
+    }
+    notFound = word.value;
+  }
+  return { directory: written, not_found: notFound };
+}
+
+/** Why `directory` (a trailing `/` dropped) is not a folder inside the project, or null. */
+function directoryFault(directory: string): string | null {
+  if (directory.length === 0) return "is empty: name a folder inside the project, as \"public\".";
+  if (directory.startsWith("/") || directory.includes("\\")) {
+    return "must be relative to the project's root, with / between its parts: write it as \"public\".";
+  }
+  for (const part of directory.split("/")) {
+    if (part === "") return "has an empty part (//): write each folder once, with a single /.";
+    if (part === "." || part === "..") return "must stay inside the project: it has a . or .. part.";
+  }
+  return null;
 }
 
 /** What the platform's API would say of an Application's name: taken, not a name, or one of its own. */

@@ -212,6 +212,10 @@ struct Front {
     /// Whether the project is looked at before each request: not once it
     /// had more entries than are looked at.
     looking: AtomicBool,
+    /// The static folder the run serves from the disk, by its path beneath
+    /// the project: what the look at the project leaves out. Held only to
+    /// read or replace, never across an await.
+    served: parking_lot::RwLock<Option<std::path::PathBuf>>,
 }
 
 /// The parts' size: requests side by side, each within the time an
@@ -300,6 +304,7 @@ pub(in super::super) async fn dev(args: &DevArgs) -> Result<Done, Ending> {
         jobs: jobs_tx,
         lines: lines_tx,
         looking: AtomicBool::new(looking),
+        served: parking_lot::RwLock::new(served_of(&brought)),
     });
     let (stop, _) = watch::channel(None::<Why>);
     let mut listening = front.line(
@@ -456,9 +461,15 @@ async fn start(base: &Base<'_>, progress: &Progress, held: &Held) -> Result<Star
     let live = Live::open(&pg, base.project, dev_size(), base.who).await?;
     let brought = async {
         let file = run::test_users(base.project, base.who).await?;
-        let seen = look_at(base.project).await.look;
+        let seen = look_at(base.project, None).await.look;
         let brought =
             run::bring_up(base, &pg, &live, &file, &packages, progress, Start::Resume).await?;
+        // The look leaves out the static folder, which the Manifest names:
+        // known only now.
+        let seen = match served_of(&brought) {
+            Some(served) => look_at(base.project, Some(served)).await.look,
+            None => seen,
+        };
         Ok::<_, Ending>((brought, seen))
     }
     .await;
@@ -709,6 +720,15 @@ enum DevEvent<'a> {
     TooManyFiles { message: String },
 }
 
+/// The static folder `brought` serves from the disk, by its path beneath the
+/// project.
+fn served_of(brought: &Brought) -> Option<std::path::PathBuf> {
+    brought
+        .static_files
+        .as_ref()
+        .map(|wanted| std::path::PathBuf::from(&wanted.directory))
+}
+
 /// A look at the project, and what it cost.
 struct Looked {
     look: Look,
@@ -729,16 +749,17 @@ impl Looked {
 /// The project looked at, off the tool's thread. Recorded in `vibe.log` when
 /// it took longer than [`SLOW_LOOK`] (a rebuild records the look that
 /// caused it).
-async fn look_at(project: &Path) -> Looked {
+async fn look_at(project: &Path, served: Option<std::path::PathBuf>) -> Looked {
     // Copied: the walk owns its path on its own thread; once a look.
     let project = project.to_path_buf();
     let started = tokio::time::Instant::now();
-    let walk::Walked { look, entries } = run::off_thread(move || walk::look(&project))
-        .await
-        .unwrap_or(walk::Walked {
-            look: Look::TooMany,
-            entries: 0,
-        });
+    let walk::Walked { look, entries } =
+        run::off_thread(move || walk::look(&project, served.as_deref()))
+            .await
+            .unwrap_or(walk::Walked {
+                look: Look::TooMany,
+                entries: 0,
+            });
     let looked = Looked {
         look,
         entries,
@@ -787,7 +808,8 @@ impl Front {
         if !self.looking.load(Ordering::Acquire) {
             return None;
         }
-        let looked = look_at(&self.project).await;
+        let served = self.served.read().clone();
+        let looked = look_at(&self.project, served).await;
         if looked.look == Look::TooMany {
             if self.looking.swap(false, Ordering::AcqRel) {
                 self.say(too_many_event(), too_many_message()).await;
@@ -905,7 +927,27 @@ impl Front {
         }
         .await;
         state.seen = Some(looked.look);
-        self.brought(state, result).await
+        let brought = self.brought(state, result).await;
+        self.retarget(state).await;
+        brought
+    }
+
+    /// The static folder the look leaves out follows the Manifest of the
+    /// last bring-up that ended well; when it changed, the project is looked
+    /// at again with it, so that the change is no change of the project.
+    async fn retarget(&self, state: &mut State) {
+        let wanted = state
+            .last
+            .as_ref()
+            .filter(|_| state.failed.is_none())
+            .and_then(served_of);
+        if *self.served.read() == wanted {
+            return;
+        }
+        *self.served.write() = wanted;
+        if let Some(looked) = self.look().await {
+            state.seen = Some(looked.look);
+        }
     }
 
     /// Records in `state` how a bring-up went, and says so.
@@ -983,6 +1025,7 @@ impl Front {
             headers: &wanted.headers,
             // A cheap copy: `Bytes` is shared.
             body: wanted.body.clone(),
+            folder: run::folder_for(&self.project, &brought, &WHO).await?,
         };
         let served = run::serve_and_collect(
             &session.live,
@@ -992,7 +1035,7 @@ impl Front {
             &WHO,
         )
         .await?;
-        if served.given_to_code {
+        if served.line == run::Line::Said {
             self.say_request(
                 user.id.as_str(),
                 &wanted.method,
@@ -1494,6 +1537,26 @@ impl Front {
             return page::no_user(address).map(Sent::from);
         };
         let (mut parts, body) = request.into_parts();
+        // The static folder as it is now, refused or not, for every request
+        // (blackbox/CONTRACT.md, "Static files: The local run").
+        if let Some(wanted) = state.last.as_ref().and_then(|b| b.static_files.clone()) {
+            match run::folder_now(&self.project, &wanted).await {
+                Ok(folder) => {
+                    parts.extensions.insert(folder);
+                }
+                Err(problems) => {
+                    let words = problems.first().map(|problem| {
+                        let notice = problem.notice(&wanted.directory);
+                        ErrorWords {
+                            reason: notice.reason,
+                            message: notice.message,
+                            extras: notice.more,
+                        }
+                    });
+                    return page::failed(words.as_ref()).map(Sent::from);
+                }
+            }
+        }
         without_test_user_cookie(&mut parts.headers);
         // Copied: the line printed after names them; once a request.
         let method = parts.method.clone();
@@ -1512,11 +1575,7 @@ impl Front {
             .handle(Request::from_parts(parts, body))
             .await;
         drop(state);
-        if response
-            .extensions()
-            .get::<crate::ingress::GivenToCode>()
-            .is_some()
-        {
+        if run::Line::of(response.extensions()) == run::Line::Said {
             let request_id = response
                 .headers()
                 .get(crate::ingress::REQUEST_ID_HEADER)

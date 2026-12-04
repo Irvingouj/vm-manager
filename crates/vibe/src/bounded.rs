@@ -88,7 +88,8 @@ impl<'de, const N: usize, V: Deserialize<'de>> Deserialize<'de> for UniqueMap<N,
 /// element past `N` is refused as it is met, so a body of millions of
 /// elements never becomes a `Vec` of them. The refusal's words are
 /// [`TOO_MANY`], which [`BodyProblem`] reads back.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
+#[serde(transparent)]
 pub(crate) struct AtMost<const N: usize, T>(pub(crate) Vec<T>);
 
 /// What a list past its bound says (`serde` carries it as a custom error).

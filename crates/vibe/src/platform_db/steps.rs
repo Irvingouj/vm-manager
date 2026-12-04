@@ -844,6 +844,59 @@ pub const STEPS: &[Step] = &[
         ALTER TABLE log_entries ADD COLUMN limits jsonb NOT NULL DEFAULT '[]'::jsonb;
     ",
     },
+    Step {
+        number: 25,
+        name: "the static files of an Application's Versions",
+        sql: "
+        -- The files sent for an Application's name (crate::static_store;
+        -- blackbox/CONTRACT.md, \"Static files\"): each once for a name,
+        -- whole when this row is there. A file no Version lists is removed
+        -- an hour after `sent_at`, which `missing` refreshes.
+        CREATE TABLE static_files (
+            application_name text NOT NULL,
+            sha256 text NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+            size bigint NOT NULL CHECK (size >= 0),
+            sent_at timestamptz NOT NULL DEFAULT now(),
+            sent_by text NOT NULL,
+            PRIMARY KEY (application_name, sha256)
+        );
+        -- The numbers of the uploads under way: a file is received in pieces,
+        -- each stored as it arrives under the upload's number, and made the
+        -- file's (upload 0) in one transaction once its hash and length are
+        -- right. Pieces of an upload that never finished are removed an
+        -- hour after they were staged (chosen by the agent: a connection of
+        -- the pool is not held for the minutes an upload may take).
+        CREATE SEQUENCE static_uploads;
+        CREATE TABLE static_file_pieces (
+            application_name text NOT NULL,
+            sha256 text NOT NULL,
+            upload bigint NOT NULL,
+            piece integer NOT NULL CHECK (piece >= 0),
+            bytes bytea NOT NULL CHECK (length(bytes) <= 262144),
+            staged_at timestamptz NOT NULL DEFAULT now(),
+            PRIMARY KEY (application_name, sha256, upload, piece)
+        );
+        ALTER TABLE static_file_pieces ALTER COLUMN bytes SET STORAGE EXTERNAL;
+        CREATE INDEX static_file_pieces_staged ON static_file_pieces (staged_at)
+            WHERE upload <> 0;
+        -- A Version's files, and what is done when a path matches none.
+        ALTER TABLE versions ADD COLUMN not_found text;
+        CREATE TABLE version_static_files (
+            application_id bigint NOT NULL,
+            number integer NOT NULL,
+            application_name text NOT NULL,
+            path text NOT NULL,
+            sha256 text NOT NULL,
+            size bigint NOT NULL CHECK (size >= 0),
+            PRIMARY KEY (application_id, number, path),
+            FOREIGN KEY (application_id, number) REFERENCES versions (application_id, number)
+                ON DELETE CASCADE,
+            FOREIGN KEY (application_name, sha256) REFERENCES static_files (application_name, sha256)
+        );
+        CREATE INDEX version_static_files_by_file
+            ON version_static_files (application_name, sha256);
+    ",
+    },
 ];
 
 /// The advisory lock every step's transaction takes first: "vm steps".

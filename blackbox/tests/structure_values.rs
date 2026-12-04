@@ -117,12 +117,6 @@ const WORD_FUNCTIONS: &[(&str, usize)] = &[
 ///   name as text by `tracing` and decides there; `Listening` is a type of
 ///   `main.rs`, above every module, so `log` cannot name its `EVENT`, and
 ///   `structure_log.rs` requires each `EVENT` to be a literal written once;
-/// - `storage/mod.rs` 1: a file extension to its content type. The table is
-///   the contract's (blackbox/CONTRACT.md, "Content type without one given":
-///   these 19 extensions, `application/octet-stream` for any other, `text/*`
-///   with `charset=utf-8` where it says so); `mime_guess` (not a dependency)
-///   maps hundreds more and writes no charset, so it would answer other
-///   bytes (rule 13);
 /// - `tool/data_loss.rs` 2: Postgres type names in the SQL parser's tree
 ///   (`pg_query`'s `TypeName.names`, `String` nodes: the crate has no enum
 ///   for a type), matched with the type's modifiers (`varchar` with and
@@ -140,7 +134,6 @@ const WORD_FUNCTIONS: &[(&str, usize)] = &[
 const HAND_READERS: &[(&str, usize)] = &[
     ("crates/vibe/src/calendar.rs", 2),
     ("crates/vibe/src/log.rs", 1),
-    ("crates/vibe/src/storage/mod.rs", 1),
     ("crates/vibe/src/tool/data_loss.rs", 2),
 ];
 

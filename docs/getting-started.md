@@ -221,6 +221,8 @@ vibe deploy
 
 The Application now answers at `https://hello.vibe.example.com/`. Open it in your browser: you are its Contributor, so you can open it.
 
+Pages, scripts, styles and images can be files instead of strings in code. Name their folder in `manifest.ts` (`static: { directory: "public" }`, and `notFound: "single-page-application"` for an application that draws its own pages in the browser), put the files in it, and `vibe deploy` sends the ones the installation does not have yet and says how many it sent. They are served at their paths (`/` is `index.html`) to the people the Application is shared with, and no code runs for them; a path with no file reaches the code as before. `vibe request` and `vibe dev` serve the same folder from your disk as it is at each request, with no rebuild. A file is at most 25 MiB, a Version at most 2,000 files and 100 MiB, and `vibe check` reports a link in the folder.
+
 ## 9. Share it
 
 Let others open it. Share it with a person by their email address (someone who has not signed in to the installation yet can open it from their first sign-in with that address, when the identity provider vouches for it), with a Group, or with everyone who can sign in:

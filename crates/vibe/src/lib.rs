@@ -144,6 +144,8 @@ pub mod shares;
 pub mod sign_in;
 pub mod signals;
 pub mod statement;
+pub mod static_serve;
+pub mod static_site;
 pub mod storage;
 pub mod structure;
 pub mod theme;

@@ -1132,6 +1132,7 @@ async fn request_alone(
             headers: wanted.headers,
             // A cheap copy: `Bytes` is shared.
             body: wanted.body.clone(),
+            folder: run::folder_for(base.project, &brought, base.who).await?,
         };
         let served =
             run::serve_and_collect(&live, &brought.application, &asked, progress, base.who).await?;

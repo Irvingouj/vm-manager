@@ -1,6 +1,6 @@
 // @vm/sdk's public types: what an Application is written with (blackbox/CONTRACT.md, "The SDK").
 //
-//   manifest.ts:   export default defineManifest({ name, description, resources })
+//   manifest.ts:   export default defineManifest({ name, description, resources, static? })
 //   src/index.ts:  export default defineApp(manifest, { fetch(request, ctx) { ... } })
 //
 //   ctx.user().db("devops")   a shared database declared in manifest.ts, as the User
@@ -61,6 +61,22 @@ export interface Manifest {
   readonly description: string;
   /** Every Resource the Application uses (shared databases and Storage), by its name. */
   readonly resources: { readonly [name: string]: ResourceDeclaration };
+  /**
+   * The folder of the project whose files the Application serves at their
+   * paths, with no code run (blackbox/CONTRACT.md, "Static files").
+   */
+  readonly static?: StaticFiles;
+}
+
+/** The `static` member of the Manifest. */
+export interface StaticFiles {
+  /** A folder inside the project, relative to its root (`public`). */
+  readonly directory: string;
+  /**
+   * What a path with no file does: reaches the handler (`"handler"`, when
+   * left out), or, for a page's navigation, is answered by `index.html`.
+   */
+  readonly notFound?: "handler" | "single-page-application";
 }
 
 // ---------------------------------------------------------------- refusals and failures

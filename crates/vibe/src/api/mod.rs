@@ -68,6 +68,7 @@ mod queries;
 mod resources;
 #[cfg(test)]
 mod routes_tests;
+mod static_files;
 pub(crate) mod wire;
 pub(crate) use admin::{
     AdminRead, AdminResourcePage, AdminResourceRead, CutDeclared, EntriesView, MAX_ADMIN_PAGE,
@@ -441,6 +442,24 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
         &route()
             .get(Users, applications::version::<H>)
             .refusing(Then::ApplicationVersion)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::VersionStatic,
+        &route()
+            .get(Users, static_files::version_static::<H>)
+            .refusing(Then::ApplicationVersion)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::StaticMissing,
+        &route().post(Users, static_files::missing::<H>).finish(),
+    );
+    table.register(
+        ApiPattern::StaticFile,
+        &route()
+            .streamed()
+            .put(Users, static_files::send_file::<H>)
             .finish(),
     );
     table.register(
