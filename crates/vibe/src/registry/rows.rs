@@ -9,11 +9,12 @@ use crate::open::{Member, ObjectOnly, Open};
 
 use crate::own_db::Recorded;
 use crate::platform_db::{DbError, FromRow, Prepared, all, column};
+use crate::static_site::{Listed, NotFound, Site};
 
 use super::types::ApplicationName;
 use super::types::{
     ApplicationRecord, Declared, Disabled, Entry, EntryKind, Kept, List, Lists, Named, Serving,
-    StoredDeclaration, VersionRecord,
+    StaticSummary, StoredDeclaration, VersionRecord,
 };
 
 /// How an Application is looked up.
@@ -222,6 +223,15 @@ impl FromRow for VersionRecord {
             created_at: column(row, "created_at")?,
             migrations: column::<Json<Open>>(row, "migrations")?.0,
             structures: column::<Json<Open>>(row, "structures")?.0,
+            static_files: column::<Option<NotFound>>(row, "not_found")?
+                .map(|not_found| {
+                    Ok::<_, DbError>(StaticSummary {
+                        not_found,
+                        files: u64::try_from(column::<i64>(row, "static_files")?).unwrap_or(0),
+                        bytes: u64::try_from(column::<i64>(row, "static_bytes")?).unwrap_or(0),
+                    })
+                })
+                .transpose()?,
         })
     }
 }
@@ -279,16 +289,23 @@ pub(super) struct StoredServing {
     version: u64,
     bundle: Arc<str>,
     declared: Arc<Declared>,
+    /// What a path no static file answers does; none for a Version with no
+    /// static files.
+    not_found: Option<NotFound>,
 }
 
 impl StoredServing {
-    /// It as the serving Version of the Application `name`.
-    pub(super) fn of(self, name: &ApplicationName) -> Serving {
+    /// It as the serving Version of the Application `name`, with the files
+    /// it lists.
+    pub(super) fn of(self, name: &ApplicationName, files: Vec<Listed>) -> Serving {
         Serving {
             application: name.clone(),
             version: self.version,
             bundle: self.bundle,
             declared: self.declared,
+            site: self
+                .not_found
+                .map(|not_found| Arc::new(Site::new(not_found, files))),
         }
     }
 }
@@ -309,6 +326,7 @@ impl FromRow for Option<StoredServing> {
                     .0
                     .levels(),
             ),
+            not_found: column(row, "serving_not_found")?,
         }))
     }
 }
@@ -339,11 +357,18 @@ impl FromRow for KeptRow {
 
 impl KeptRow {
     /// What memory keeps of the Application `name`, with its `lists`.
-    pub(super) fn into_kept(self, name: &ApplicationName, mut lists: Lists) -> Kept {
+    pub(super) fn into_kept(
+        self,
+        name: &ApplicationName,
+        mut lists: Lists,
+        files: Vec<Listed>,
+    ) -> Kept {
         lists.generation = self.generation;
         Kept {
             lists: Arc::new(lists),
-            serving: self.serving.map(|serving| Arc::new(serving.of(name))),
+            serving: self
+                .serving
+                .map(|serving| Arc::new(serving.of(name, files))),
             serving_generation: self.serving_generation,
             disabled: self.disabled,
             disabled_generation: self.disabled_generation,
@@ -383,12 +408,12 @@ impl FromRow for ReadBack {
 
 impl ReadBack {
     /// What memory keeps of the Application `name`.
-    pub(super) fn into_kept(self, name: &ApplicationName) -> Kept {
+    pub(super) fn into_kept(self, name: &ApplicationName, files: Vec<Listed>) -> Kept {
         let mut lists = Lists::default();
         for entry in &self.entries {
             lists.add(entry);
         }
-        self.kept.into_kept(name, lists)
+        self.kept.into_kept(name, lists, files)
     }
 }
 

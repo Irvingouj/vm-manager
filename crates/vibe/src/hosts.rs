@@ -428,6 +428,10 @@ log::record_type! {
         /// no member otherwise.
         #[serde(skip_serializing_if = "Option::is_none")]
         limit: Option<crate::boundary::EndLimit>,
+        /// `true` for a request a static file answered, no member otherwise
+        /// (a wire shape that is a bool).
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        r#static: bool,
     }
 }
 
@@ -445,6 +449,10 @@ fn finish_as_it_is<B>(known: &Known<'_>, response: hyper::Response<B>) -> hyper:
             .extensions()
             .get::<crate::ingress::LimitReached>()
             .map(|reached| reached.0),
+        r#static: response
+            .extensions()
+            .get::<crate::ingress::StaticServed>()
+            .is_some(),
     });
     let mut response = response;
     if let Ok(id) = hyper::header::HeaderValue::from_str(known.request) {
@@ -1303,6 +1311,7 @@ mod record_tests {
                 path: "/x",
                 status: 200,
                 limit: None,
+                r#static: false,
             },
             Severity::Info,
             r#"{"application":"notes","event":"request","method":"GET","path":"/x","request":"r1","status":200,"time_ms":0,"user":null,"version":3}"#,
@@ -1317,6 +1326,7 @@ mod record_tests {
                 path: "/",
                 status: 404,
                 limit: None,
+                r#static: false,
             },
             Severity::Info,
             r#"{"application":null,"event":"request","method":"POST","path":"/","request":"r2","status":404,"time_ms":0,"user":"u","version":null}"#,
@@ -1331,6 +1341,7 @@ mod record_tests {
                 path: "/spin",
                 status: 500,
                 limit: Some(crate::boundary::EndLimit::Cpu),
+                r#static: false,
             },
             Severity::Info,
             r#"{"application":"notes","event":"request","limit":"cpu","method":"GET","path":"/spin","request":"r3","status":500,"time_ms":0,"user":"u","version":3}"#,

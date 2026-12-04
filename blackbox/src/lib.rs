@@ -259,6 +259,7 @@ pub mod sessions;
 pub mod shared_database;
 pub mod sharing;
 pub mod sql;
+pub mod static_files;
 pub mod storage;
 pub mod storage_range;
 pub mod storage_tool;

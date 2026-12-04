@@ -177,6 +177,21 @@ impl PathName for VersionPath {
     }
 }
 
+/// A static file's SHA-256 in a path, `{sha256}`: 64 lower-case hex digits.
+pub(crate) struct DigestPath(pub(crate) crate::static_site::Digest);
+
+impl PathName for DigestPath {
+    const CAPTURE: &'static str = "sha256";
+
+    fn read(text: &str) -> Option<Self> {
+        crate::static_site::Digest::new(text).ok().map(Self)
+    }
+
+    fn missing() -> ApiError {
+        ApiError::BadSegment("the SHA-256 in the path is not 64 lower-case hex digits".to_owned())
+    }
+}
+
 /// A segment that may hold a `%` escape (a Group, an outbound entry),
 /// decoded strictly, once, from the path as sent.
 pub(crate) trait Escaped: Sized {

@@ -27,6 +27,9 @@
 use crate::calendar::Timestamp;
 use crate::clock;
 
+/// The one unit of a range this program reads and writes (RFC 9110 section 14.1).
+pub const RANGE_UNIT: &[u8] = b"bytes";
+
 /// How an entity tag is compared with another (RFC 9110 section 8.8.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Strength {
@@ -307,7 +310,7 @@ impl HeaderRange {
         let Some((unit, set)) = text.trim().split_once('=') else {
             return Self::Ignored;
         };
-        if !unit.trim().as_bytes().eq_ignore_ascii_case(b"bytes") {
+        if !unit.trim().as_bytes().eq_ignore_ascii_case(RANGE_UNIT) {
             return Self::Ignored;
         }
         let mut specs = set.split(',').map(str::trim).filter(|s| !s.is_empty());

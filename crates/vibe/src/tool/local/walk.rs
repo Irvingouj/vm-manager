@@ -2,7 +2,10 @@
 //! is now"): every entry of the project but those under a folder named
 //! `node_modules`, `.vibe` or `.git`, by its path, its kind, its size and its
 //! time of modification, hashed into one value that differs when any of
-//! them does.
+//! them does. The static folder, when the Manifest names one that the run
+//! serves from the disk, is looked at as "there" only (a file of it that
+//! changes is no change of the project: blackbox/CONTRACT.md, "Static
+//! files: The local run").
 //!
 //! **Bounds.** At most [`MAX_ENTRIES`] entries are looked at; past them
 //! the look gives up ([`Look::TooMany`]). No link is followed (an entry's
@@ -39,7 +42,9 @@ pub(super) struct Walked {
 }
 
 /// Looks at the project in `project`; the number of entries looked at.
-pub(super) fn look(project: &Path) -> Walked {
+/// `served` is the static folder beneath it, by its path, when one is served
+/// from the disk.
+pub(super) fn look(project: &Path, served: Option<&Path>) -> Walked {
     let mut hash = Sha256::new();
     let mut entries: usize = 0;
     // Folders still to read, each with its path inside the project. Bound:
@@ -80,7 +85,8 @@ pub(super) fn look(project: &Path) -> Walked {
                 hash.update(b"gone\0");
                 continue;
             };
-            let skipped = SKIPPED.iter().any(|s| name.as_bytes() == s.as_bytes());
+            let skipped = SKIPPED.iter().any(|s| name.as_bytes() == s.as_bytes())
+                || served == Some(path.as_path());
             if skipped && meta.is_dir() {
                 // Only that it is there: nothing of it is looked at, its
                 // own time included (what the local run writes in .vibe/

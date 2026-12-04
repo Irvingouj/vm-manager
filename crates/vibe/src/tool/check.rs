@@ -137,6 +137,7 @@ pub(super) enum Stage {
     Migrations,
     Types,
     Load,
+    Static,
 }
 
 impl Stage {
@@ -152,6 +153,7 @@ impl Stage {
             }
             Self::Types => "the types check (tsc on the project)",
             Self::Load => "the load check (building the project and loading its bundle)",
+            Self::Static => "the static check (reading the static folder)",
         }
     }
 }
@@ -303,6 +305,16 @@ pub(super) struct Manifest {
     pub kinds: BTreeMap<String, String>,
     /// `{ "resources": { ... } }`, as the tooling answered it.
     pub declared_access: Open,
+    /// The `static` member of the Manifest, when it has one.
+    pub static_files: Option<StaticManifest>,
+}
+
+/// The Manifest's `static`, as the SDK's tooling answered it: the folder (as
+/// written, a trailing `/` dropped) and what a path no file answers does.
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct StaticManifest {
+    pub directory: String,
+    pub not_found: crate::static_site::NotFound,
 }
 
 async fn checked(project: &Path, own: &Path, stage: &Cell<Stage>) -> Result<Done, Ending> {
@@ -339,7 +351,35 @@ async fn checked(project: &Path, own: &Path, stage: &Cell<Stage>) -> Result<Done
         stage.set(Stage::Load);
         super::load::check(&cx, &packages, manifest, &mut found, &WHO).await?;
     }
+    if let Some(manifest) = &manifest
+        && !manifest_has_problems(&found)
+    {
+        stage.set(Stage::Static);
+        statics(project, manifest, &mut found);
+    }
     report(found, "")
+}
+
+/// The sixth check, `static`: the Manifest's folder read, what is refused of
+/// it a problem. Made only when the Manifest has `static`. The files read
+/// are returned, for a deploy to hash and send.
+pub(super) fn statics(
+    project: &Path,
+    manifest: &Manifest,
+    found: &mut Found,
+) -> Option<super::static_folder::Folder> {
+    let wanted = manifest.static_files.as_ref()?;
+    match super::static_folder::read(project, &wanted.directory) {
+        Ok(folder) => Some(folder),
+        Err(problems) => {
+            found.problems.extend(
+                problems
+                    .iter()
+                    .map(|problem| problem.notice(&wanted.directory)),
+            );
+            None
+        }
+    }
 }
 
 /// Whether the `manifest` check found a problem: the `load` check is left
@@ -531,6 +571,7 @@ pub(super) async fn manifest(
                 declared,
                 kinds,
                 declared_access,
+                static_files: answer.static_files,
             }))
         }
         (
@@ -585,6 +626,10 @@ struct ManifestAnswer {
     /// The `declared_access` as it came; none when it was not there.
     #[serde(default)]
     declared_access: Option<Open>,
+    /// The Manifest's `static`: one that is not what it should be is as if
+    /// it were not there.
+    #[serde(default, rename = "static", deserialize_with = "lenient")]
+    static_files: Option<StaticManifest>,
     #[serde(default, deserialize_with = "lenient_error")]
     error: Option<ManifestError>,
 }

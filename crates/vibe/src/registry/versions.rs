@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::platform_db::Client;
+use crate::platform_db::{Client, Transaction};
 use tokio_postgres::Row;
 use tokio_postgres::types::Json;
 
@@ -12,10 +12,12 @@ use crate::user::User;
 
 use super::Registry;
 use super::rows::{number_of, recorded_of};
+use super::static_files::Columns;
 use super::types::{
-    LostWrite, NewVersion, Sent, Serving, StoredDeclaration, VersionRecord, WentBack,
+    LostWrite, NewVersion, Sent, Serving, StaticSummary, StoredDeclaration, VersionRecord, WentBack,
 };
 use crate::own_db::Recorded;
+use crate::static_site::{Listed, NotFound, Site};
 use crate::version_number::{GoBack, VersionNumber};
 
 /// What sending a Version first reads of the Application: its `id`,
@@ -74,6 +76,7 @@ struct Switched {
     latest: Vec<Recorded>,
     bundle: Arc<str>,
     declared: Arc<super::types::Declared>,
+    not_found: Option<NotFound>,
 }
 
 impl FromRow for Switched {
@@ -90,6 +93,7 @@ impl FromRow for Switched {
                     .0
                     .levels(),
             ),
+            not_found: column(row, "not_found")?,
         })
     }
 }
@@ -174,6 +178,15 @@ impl Registry {
         if !continues(&previous, &version.migrations) {
             return Ok(Sent::Diverged);
         }
+        // The files it lists: the rules of the list, and that each is held
+        // for this name; before the bundle is loaded and before anything
+        // touches the own database (blackbox/CONTRACT.md, "Static files").
+        if let Some(refused) = self
+            .static_refusal(name, version.static_files.as_ref())
+            .await?
+        {
+            return Ok(refused);
+        }
         // A Version is made only of a bundle that loads, loaded before
         // anything touches the own database (blackbox/CONTRACT.md, "A
         // Version is made only of a bundle that loads").
@@ -254,6 +267,14 @@ impl Registry {
         let bundle: Arc<str> = Arc::from(version.bundle);
         let git_commit = version.git_commit;
         let structures = Json(&version.structures);
+        let not_found = version.static_files.as_ref().map(|files| files.not_found);
+        let columns = version.static_files.as_ref().map(Columns::of);
+        let summary = version.static_files.as_ref().map(summary_of);
+        // The files the Version serves, kept for memory once it is recorded.
+        let site = version
+            .static_files
+            .as_ref()
+            .map(|files| Arc::new(Site::new(files.not_found, files.files.iter().cloned())));
         let sent = self
             .database
             .pool()
@@ -270,20 +291,21 @@ impl Registry {
                     .await?;
                 let previous = recorded_of(column(&found, "migrations")?);
                 if !continues(&previous, &list) {
-                    return Ok(None);
+                    return Ok(Recording::Diverged);
                 }
                 let row = transaction
                     .query_one(
                         "WITH sent AS (
                                 INSERT INTO versions (application_id, number, bundle, bundle_sha256,
                                                       declared_access, git_commit, created_by,
-                                                      migrations, structures)
+                                                      migrations, structures, not_found)
                                 VALUES ($1,
                                         (SELECT coalesce(max(number), 0) + 1 FROM versions
                                          WHERE application_id = $1),
-                                        $2, $3, $4, $5, $6, $7, $8)
+                                        $2, $3, $4, $5, $6, $7, $8, $9)
                                 RETURNING number, declared_access, git_commit, bundle_sha256,
-                                          created_by, created_at, migrations, structures
+                                          created_by, created_at, migrations, structures,
+                                          not_found
                             ), serving AS (
                                 UPDATE applications SET serving_version = (SELECT number FROM sent),
                                     serving_generation = serving_generation + 1
@@ -293,7 +315,8 @@ impl Registry {
                             SELECT (SELECT a.name FROM applications a WHERE a.id = $1)
                                      AS application,
                                    number, declared_access, git_commit, bundle_sha256, migrations,
-                                   created_by, created_at, structures,
+                                   created_by, created_at, structures, not_found,
+                                   0::bigint AS static_files, 0::bigint AS static_bytes,
                              (SELECT serving_generation FROM serving) AS serving_generation FROM sent",
                         &[
                             &id,
@@ -304,29 +327,73 @@ impl Registry {
                             &sender,
                             &migrations,
                             &structures,
+                            &not_found,
                         ],
                     )
                     .await?;
-                let SentRow { generation, record } = SentRow::from_row(&row)?;
-                transaction.commit().await?;
-                Ok(Some((
+                let SentRow {
                     generation,
-                    record,
-                )))
+                    mut record,
+                } = SentRow::from_row(&row)?;
+                if let Some(columns) = &columns {
+                    // Each file it lists is held for this name, and kept so
+                    // while this transaction lasts (a key share, which the
+                    // removal of an unlisted file skips).
+                    let held = held_digests(&transaction, name, &columns.digests).await?;
+                    let number = i32::try_from(record.number).unwrap_or(i32::MAX);
+                    if let Some(position) = columns.digests.iter().position(|d| !held.contains(d))
+                        && let (Some(path), Some(digest)) =
+                            (columns.paths.get(position), columns.digests.get(position))
+                    {
+                        return Ok(Recording::Missing {
+                            path: path.clone(),
+                            digest: digest.clone(),
+                        });
+                    }
+                    transaction
+                        .execute(
+                            "INSERT INTO version_static_files
+                                 (application_id, number, application_name, path, sha256, size)
+                             SELECT $1, $2, $3, t.path, t.sha256, t.size
+                               FROM unnest($4::text[], $5::text[], $6::bigint[])
+                                    AS t(path, sha256, size)",
+                            &[
+                                &id,
+                                &number,
+                                &name.as_str(),
+                                &columns.paths,
+                                &columns.digests,
+                                &columns.sizes,
+                            ],
+                        )
+                        .await?;
+                    record.static_files = summary;
+                }
+                transaction.commit().await?;
+                Ok(Recording::Recorded {
+                    generation,
+                    record: Box::new(record),
+                })
             })
             .await;
         match sent {
-            Ok(Some((generation, record))) => {
+            Ok(Recording::Recorded { generation, record }) => {
                 let serving = Serving {
                     application: name.clone(),
                     version: record.number,
                     bundle,
                     declared,
+                    site,
                 };
                 self.install_serving(name, serving, generation);
-                Ok(Sent::Sent(record))
+                Ok(Sent::Sent(*record))
             }
-            Ok(None) => Ok(Sent::Diverged),
+            Ok(Recording::Diverged) => Ok(Sent::Diverged),
+            Ok(Recording::Missing { path, digest }) => Ok(Sent::StaticFileMissing {
+                digest: crate::static_site::Digest::new(&digest)
+                    .map_err(|_| DbError::unexpected("a digest"))?,
+                path,
+            }),
             Err(error) => {
                 // The commit may land after this answer (its first
                 // statement took the row's lock): forgotten at once.
@@ -374,7 +441,8 @@ impl Registry {
                                           WHERE v.application_id = a.id AND v.number = $3)
                             RETURNING a.id, a.serving_generation
                         )
-                        SELECT s.serving_generation, v.bundle, v.declared_access, v.migrations,
+                        SELECT s.id, s.serving_generation, v.bundle, v.declared_access, v.migrations,
+                               v.not_found,
                                (SELECT l.migrations FROM versions l WHERE l.application_id = s.id
                                 ORDER BY l.number DESC LIMIT 1) AS latest_migrations
                         FROM switched s
@@ -394,7 +462,13 @@ impl Registry {
                     latest,
                     bundle,
                     declared,
+                    not_found,
                 } = Switched::from_row(&row)?;
+                let id: i64 = column(&row, "id")?;
+                let files = match not_found {
+                    Some(_) => super::static_files::version_files(&transaction, id, to_stored).await?,
+                    None => Vec::new(),
+                };
                 let migrations_not_undone: Vec<String> = latest
                     .into_iter()
                     .filter(|m| !to_list.iter().any(|t| t.name == m.name))
@@ -405,6 +479,7 @@ impl Registry {
                     version: to.get(),
                     bundle,
                     declared,
+                    site: not_found.map(|not_found| Arc::new(Site::new(not_found, files))),
                 };
                 transaction.commit().await?;
                 Ok(Some((serving, generation, migrations_not_undone)))
@@ -476,7 +551,16 @@ impl Registry {
                 client
                     .query(
                         "SELECT a.name AS application, v.number, v.declared_access, v.git_commit,
-                                    v.bundle_sha256, v.created_by, v.created_at, v.migrations, v.structures FROM applications a
+                                    v.bundle_sha256, v.created_by, v.created_at, v.migrations, v.structures,
+                                    v.not_found,
+                                    (SELECT count(*) FROM version_static_files f
+                                      WHERE f.application_id = v.application_id
+                                        AND f.number = v.number) AS static_files,
+                                    (SELECT coalesce(sum(f.size), 0)::bigint
+                                       FROM version_static_files f
+                                      WHERE f.application_id = v.application_id
+                                        AND f.number = v.number) AS static_bytes
+                              FROM applications a
                               LEFT JOIN LATERAL (
                                   SELECT * FROM versions n WHERE n.application_id = a.id
                                   ORDER BY n.number DESC LIMIT $2) v ON true
@@ -516,7 +600,16 @@ impl Registry {
                 client
                     .query_opt(
                         "SELECT a.name AS application, v.number, v.declared_access, v.git_commit,
-                                    v.bundle_sha256, v.created_by, v.created_at, v.migrations, v.structures FROM applications a
+                                    v.bundle_sha256, v.created_by, v.created_at, v.migrations, v.structures,
+                                    v.not_found,
+                                    (SELECT count(*) FROM version_static_files f
+                                      WHERE f.application_id = v.application_id
+                                        AND f.number = v.number) AS static_files,
+                                    (SELECT coalesce(sum(f.size), 0)::bigint
+                                       FROM version_static_files f
+                                      WHERE f.application_id = v.application_id
+                                        AND f.number = v.number) AS static_bytes
+                              FROM applications a
                               JOIN versions v ON v.application_id = a.id
                               WHERE a.name = $1 AND v.number = $2",
                         &[&name.as_str(), &number],
@@ -534,4 +627,82 @@ impl Registry {
 struct RecordedRef<'a> {
     name: &'a str,
     sha256: &'a str,
+}
+
+/// What recording a Version came to.
+enum Recording {
+    Recorded {
+        generation: i64,
+        record: Box<VersionRecord>,
+    },
+    /// A Version recorded meanwhile has migrations this one does not continue.
+    Diverged,
+    /// A file the Version lists is no longer held for the name.
+    Missing { path: String, digest: String },
+}
+
+/// What a Version's record says of the files it lists.
+fn summary_of(files: &super::types::NewStatic) -> StaticSummary {
+    StaticSummary {
+        not_found: files.not_found,
+        files: u64::try_from(files.files.len()).unwrap_or(u64::MAX),
+        bytes: files.files.iter().fold(0_u64, |sum, listed: &Listed| {
+            sum.saturating_add(listed.file.size)
+        }),
+    }
+}
+
+impl Registry {
+    /// The refusal of the files `files` lists, when there is one: a rule of
+    /// the list is broken (`static-refused`), or a file is not held for
+    /// `name` (`static-file-missing`, the first in the list's order). Both
+    /// make nothing.
+    async fn static_refusal(
+        &self,
+        name: &ApplicationName,
+        files: Option<&super::types::NewStatic>,
+    ) -> Result<Option<Sent>, DbError> {
+        let Some(files) = files else {
+            return Ok(None);
+        };
+        let digests: Vec<_> = files.files.iter().map(|l| l.file.digest.clone()).collect();
+        // A list over the bound is refused before it is looked up.
+        let held = if files.files.len() > crate::static_site::MAX_FILES {
+            std::collections::HashMap::new()
+        } else {
+            self.static_held(name, &digests).await?
+        };
+        if let Some(refused) = crate::static_site::refusal(&files.files, &held) {
+            return Ok(Some(Sent::StaticRefused(refused)));
+        }
+        Ok(files
+            .files
+            .iter()
+            .find(|listed| !held.contains_key(&listed.file.digest))
+            .map(|listed| Sent::StaticFileMissing {
+                digest: listed.file.digest.clone(),
+                path: listed.path.clone(),
+            }))
+    }
+}
+
+/// Of `digests`, those held for `name`, each locked with a key share so that
+/// the removal of an unlisted file skips it while the transaction lasts.
+async fn held_digests(
+    transaction: &Transaction<'_>,
+    name: &ApplicationName,
+    digests: &[String],
+) -> Result<std::collections::HashSet<String>, DbError> {
+    let locked = transaction
+        .query(
+            "SELECT sha256 FROM static_files
+              WHERE application_name = $1 AND sha256 = ANY ($2)
+                FOR KEY SHARE",
+            &[&name.as_str(), &digests],
+        )
+        .await?;
+    locked
+        .iter()
+        .map(|row| column::<String>(row, "sha256"))
+        .collect()
 }

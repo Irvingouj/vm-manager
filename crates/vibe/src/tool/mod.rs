@@ -59,6 +59,7 @@ mod outbound;
 mod project_tools;
 mod pull;
 mod sharing;
+mod static_folder;
 mod template;
 mod test_users;
 mod theirs;

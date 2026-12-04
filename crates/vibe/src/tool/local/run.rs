@@ -39,9 +39,10 @@ use hyper::{Method, Request};
 use serde::Serialize;
 
 use super::super::Format;
-use super::super::check::{self, Found, Packages};
+use super::super::check::{self, Found, Packages, StaticManifest};
 use super::super::deploy;
 use super::super::project_tools::{Cx, Who, node_is_there, tool_failed};
+use super::super::static_folder;
 use super::super::test_users::{self, BUILDER, TestUser, TestUsersFile};
 use super::super::wire::Notice;
 use super::super::{Ending, Exit};
@@ -60,7 +61,7 @@ use crate::api::{Api, Signing, read_version};
 use crate::app_logs::{self, Query, Writer};
 use crate::executor;
 use crate::gateway::PlatformGateway;
-use crate::ingress::{GivenToCode, Ingress, REQUEST_ID_HEADER};
+use crate::ingress::{GivenToCode, Ingress, REQUEST_ID_HEADER, StaticServed};
 use crate::open::Open;
 use crate::oplog::{LoggedEntry, OperationLog};
 use crate::origin::Public;
@@ -73,6 +74,7 @@ use crate::resources::ResourceKind;
 use crate::resources::{self, Login, NewReach, NewResource, Resources};
 use crate::runner;
 use crate::sign_in::{ChosenTestUser, LocalSignIn};
+use crate::static_serve::LocalFolder;
 use crate::storage::{self, Storage};
 use crate::tool_credentials::{DEFAULT_LIFETIME, ToolCredentials, Unchecked};
 use crate::user::{ProviderGroup, User};
@@ -637,6 +639,8 @@ pub(super) struct Brought {
     /// The files of test rows this bring-up loaded, in name order, and the
     /// rows each changed.
     pub test_rows: Vec<LoadedFile>,
+    /// The Manifest's `static`: the folder the run serves from the disk.
+    pub static_files: Option<StaticManifest>,
     pub said: Said,
 }
 
@@ -710,6 +714,7 @@ impl Brought {
             // request that caused no bring-up.
             kinds: self.kinds.clone(),
             test_rows: Vec::new(),
+            static_files: self.static_files.clone(),
             said: Said {
                 warnings: again(&self.said.warnings),
                 notes: again(&self.said.notes),
@@ -863,6 +868,14 @@ pub(super) async fn bring_up(
     };
     said.warnings.append(&mut found.warnings);
     said.notes.append(&mut found.notes);
+    // The static folder is refused here as `vibe check` refuses it, and
+    // read again at each request (blackbox/CONTRACT.md, "Static files: The
+    // local run").
+    if let Some(wanted) = &manifest.static_files {
+        folder_now(base.project, wanted)
+            .await
+            .map_err(|problems| folder_ending(&problems, wanted, who))?;
+    }
 
     progress.set(Stage::Building);
     // The bundle's source map stays in the run's own folder, to place a
@@ -890,6 +903,8 @@ pub(super) async fn bring_up(
         NO_COMMIT,
         &migrations,
         &BTreeMap::new(),
+        // The local run serves its folder from the disk: nothing is sent.
+        None,
         who,
     )?;
     drop(bundle);
@@ -963,8 +978,58 @@ pub(super) async fn bring_up(
         // it; once a bring-up.
         kinds: kinds.clone(),
         test_rows: loaded.files,
+        static_files: manifest.static_files,
         said,
     })
+}
+
+/// The static folder as it is on the disk now, for the request that is
+/// handed it; what is refused of it when it is refused. Read off the async
+/// workers.
+pub(super) async fn folder_now(
+    project: &Path,
+    wanted: &StaticManifest,
+) -> Result<LocalFolder, Vec<static_folder::Problem>> {
+    // Copied: the read owns its path on its own thread; once a request.
+    let project = project.to_path_buf();
+    let directory = wanted.directory.clone();
+    let not_found = wanted.not_found;
+    off_thread(move || static_folder::read(&project, &directory).map(|f| f.disk(not_found)))
+        .await
+        .unwrap_or_else(|| {
+            Err(vec![static_folder::Problem::Directory {
+                directory: wanted.directory.clone(),
+            }])
+        })
+}
+
+/// The ending of a command that finds the folder refused: the first
+/// problem's, as `vibe check` words it.
+pub(super) fn folder_ending(
+    problems: &[static_folder::Problem],
+    wanted: &StaticManifest,
+    who: &Who,
+) -> Ending {
+    match problems.first() {
+        Some(problem) => static_folder::ending(problem, &wanted.directory),
+        None => tool_failed("the static folder", "was refused for no reason", who),
+    }
+}
+
+/// The folder a request of `brought`'s project is handed, read now: none
+/// when the Manifest has no `static`.
+pub(super) async fn folder_for(
+    project: &Path,
+    brought: &Brought,
+    who: &Who,
+) -> Result<Option<LocalFolder>, Ending> {
+    match &brought.static_files {
+        Some(wanted) => folder_now(project, wanted)
+            .await
+            .map(Some)
+            .map_err(|problems| folder_ending(&problems, wanted, who)),
+        None => Ok(None),
+    }
 }
 
 /// Makes and readies the stand-ins and the local Storage of the pulled
@@ -1273,6 +1338,8 @@ async fn local_version(
         | Sent::NotAContributor
         | Sent::GroupsUnknown
         | Sent::OwnDatabaseNotServed
+        | Sent::StaticRefused(_)
+        | Sent::StaticFileMissing { .. }
         | Sent::NoSecretKey => Err(tool_failed(name, "could not make the local Version", who)),
     }
 }
@@ -1329,6 +1396,8 @@ pub(super) struct Asked<'a> {
     pub method: Method,
     pub headers: &'a [(HeaderName, HeaderValue)],
     pub body: Bytes,
+    /// The static folder as it is now, when the Manifest has `static`.
+    pub folder: Option<LocalFolder>,
 }
 
 /// What came of a request, and what it recorded.
@@ -1344,8 +1413,28 @@ pub(super) struct Served {
     pub limits: Vec<app_logs::LimitRecord>,
     /// `records-incomplete`, for each part that did not come in time.
     pub warnings: Vec<Notice>,
-    /// Whether the Application's code was given it.
-    pub given_to_code: bool,
+    /// Whether `vibe dev` says the request in a line of its own.
+    pub line: Line,
+}
+
+/// Whether `vibe dev` says a request in a `request` line: it says one the
+/// Application's code was given and one a static file answered, and no
+/// other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Line {
+    Said,
+    Unsaid,
+}
+
+impl Line {
+    /// Of a response: the marks Ingress put in its extensions.
+    pub(super) fn of(response: &hyper::http::Extensions) -> Self {
+        if response.get::<GivenToCode>().is_some() || response.get::<StaticServed>().is_some() {
+            Self::Said
+        } else {
+            Self::Unsaid
+        }
+    }
 }
 
 /// The warning of a part of what the request recorded that did not come
@@ -1392,8 +1481,12 @@ pub(super) async fn serve_and_collect(
             .map(|g| ProviderGroup::from(g.as_str()))
             .collect(),
     )));
+    if let Some(folder) = &asked.folder {
+        // A cheap clone: the folder is shared.
+        request.extensions_mut().insert(folder.clone());
+    }
     let response = crate::hosts::direct(&live.ingress, request).await;
-    let given_to_code = response.extensions().get::<GivenToCode>().is_some();
+    let line = Line::of(response.extensions());
     let (parts, body) = response.into_parts();
     // The body is read whole here, as the tool prints it: a body being sent
     // in process hands its chunks over as they come. A body that fails on
@@ -1521,6 +1614,6 @@ pub(super) async fn serve_and_collect(
         request_id,
         operations,
         warnings,
-        given_to_code,
+        line,
     })
 }

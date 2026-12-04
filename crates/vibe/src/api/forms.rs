@@ -133,7 +133,7 @@ impl Sends for CreateIn {
 }
 
 /// `POST /v1/applications/<name>/versions`
-pub(super) const VERSION_FORM: &str = r#"{ "bundle": "<the classic script>", "declared_access": { "resources": { "<name>": { "kind": "postgres" | "storage", "access": "structure|read|write" } } }, "git_commit": "<40 hex characters>", "migrations": [ { "name": "<1 to 200 letters, digits, _ and ->", "sql": "<the file drizzle-kit generated>" } ] (optional), "structures": { "<a declared Resource>": "sha256:<64 lower-case hex>" } (optional) }"#;
+pub(super) const VERSION_FORM: &str = r#"{ "bundle": "<the classic script>", "declared_access": { "resources": { "<name>": { "kind": "postgres" | "storage", "access": "structure|read|write" } } }, "git_commit": "<40 hex characters>", "migrations": [ { "name": "<1 to 200 letters, digits, _ and ->", "sql": "<the file drizzle-kit generated>" } ] (optional), "structures": { "<a declared Resource>": "sha256:<64 lower-case hex>" } (optional), "static": { "not_found": "handler" | "single-page-application", "files": [ { "path": "<beneath the folder>", "sha256": "<64 lower-case hex>", "size": <bytes> } ] } (optional) }"#;
 
 /// The most migrations a Version holds: the whole history of an Application's
 /// migrations is sent each time. Chosen by the agent (ADR 0030): far above
@@ -157,6 +157,34 @@ pub(crate) struct VersionIn {
     git_commit: String,
     migrations: Option<AtMost<MAX_MIGRATIONS, ObjectOnly<MigrationIn>>>,
     structures: Option<UniqueMap<MAX_DECLARED_RESOURCES, String>>,
+    #[serde(rename = "static", default)]
+    static_files: Option<ObjectOnly<StaticIn>>,
+}
+
+/// A Version's `static` member: what a path no file answers does, and the
+/// files, each sent before the Version. A list over 2,000 is read whole and
+/// refused `static-refused` (blackbox/CONTRACT.md, "Static files"): the body
+/// is bounded at 16 MiB.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StaticIn {
+    not_found: crate::static_site::NotFound,
+    files: AtMost<MAX_STATIC_FILES_READ, ObjectOnly<StaticFileIn>>,
+}
+
+/// The most entries of a Version's `static.files` that are read before the
+/// list is refused as malformed (chosen by the agent): well past the 2,000 a
+/// Version may have, which is refused `static-refused` once the list is read
+/// whole, and past what the 16 MiB bound of the body can hold.
+const MAX_STATIC_FILES_READ: usize = 200_000;
+
+/// One file of a Version's `static` member.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StaticFileIn {
+    path: String,
+    sha256: String,
+    size: u64,
 }
 
 impl Sends for VersionIn {
@@ -259,12 +287,47 @@ impl VersionIn {
             }
             migrations.push(Migration::new(entry.name, entry.sql));
         }
+        let static_files = self
+            .static_files
+            .map(|ObjectOnly(files)| files.into_new())
+            .transpose()?;
         Ok(NewVersion {
             bundle: self.bundle,
             declared_access: DeclaredAccess { resources },
             git_commit: self.git_commit,
             migrations,
             structures,
+            static_files,
+        })
+    }
+}
+
+impl StaticIn {
+    /// The files as the registry takes them: each digest 64 lower-case hex
+    /// digits, no path twice.
+    fn into_new(self) -> Result<crate::registry::NewStatic, FormProblem> {
+        let mut paths = std::collections::HashSet::with_capacity(self.files.0.len());
+        let mut files = Vec::with_capacity(self.files.0.len());
+        for ObjectOnly(entry) in self.files.0 {
+            let Ok(digest) = crate::static_site::Digest::new(&entry.sha256) else {
+                return Err(FormProblem::Fixed(
+                    "a sha256 of static.files is not 64 lower-case hex digits",
+                ));
+            };
+            if !paths.insert(entry.path.clone()) {
+                return Err(FormProblem::Fixed("static.files names a path twice"));
+            }
+            files.push(crate::static_site::Listed {
+                path: entry.path,
+                file: crate::static_site::File {
+                    digest,
+                    size: entry.size,
+                },
+            });
+        }
+        Ok(crate::registry::NewStatic {
+            not_found: self.not_found,
+            files,
         })
     }
 }

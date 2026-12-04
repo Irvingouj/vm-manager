@@ -36,6 +36,9 @@ words! {
         Application => "/v1/applications/{name}",
         Versions => "/v1/applications/{name}/versions",
         Version => "/v1/applications/{name}/versions/{number}",
+        VersionStatic => "/v1/applications/{name}/versions/{number}/static",
+        StaticMissing => "/v1/applications/{name}/static/missing",
+        StaticFile => "/v1/applications/{name}/static/files/{sha256}",
         GoBack => "/v1/applications/{name}/go-back",
         Logs => "/v1/applications/{name}/logs",
         Contributors => "/v1/applications/{name}/contributors",
@@ -80,6 +83,22 @@ pub(crate) enum ApiPath<'a> {
     Application(&'a str),
     Versions(&'a str),
     Version(&'a str, u64),
+    /// A Version's static files, listed.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the tool does not list a Version's files; the tests pin the path"
+        )
+    )]
+    VersionStatic(&'a str, u64),
+    /// Which static files an Application's name lacks.
+    StaticMissing(&'a str),
+    /// A static file sent for an Application's name, by its SHA-256.
+    StaticFile {
+        application: &'a str,
+        sha256: &'a str,
+    },
     GoBack(&'a str),
     Logs(&'a str),
     Contributors(&'a str),
@@ -134,6 +153,9 @@ impl ApiPath<'_> {
             Self::Application(_) => ApiPattern::Application,
             Self::Versions(_) => ApiPattern::Versions,
             Self::Version(..) => ApiPattern::Version,
+            Self::VersionStatic(..) => ApiPattern::VersionStatic,
+            Self::StaticMissing(_) => ApiPattern::StaticMissing,
+            Self::StaticFile { .. } => ApiPattern::StaticFile,
             Self::GoBack(_) => ApiPattern::GoBack,
             Self::Logs(_) => ApiPattern::Logs,
             Self::Contributors(_) => ApiPattern::Contributors,
@@ -214,6 +236,7 @@ impl fmt::Display for ApiPath<'_> {
         let (first, second): (Option<&str>, Option<&str>) = match self {
             Self::Application(a)
             | Self::Versions(a)
+            | Self::StaticMissing(a)
             | Self::GoBack(a)
             | Self::Logs(a)
             | Self::Contributors(a)
@@ -230,11 +253,15 @@ impl fmt::Display for ApiPath<'_> {
             | Self::Group(a)
             | Self::GroupMembers(a)
             | Self::Limit(a) => (Some(a), None),
-            Self::Version(a, n) => {
+            Self::Version(a, n) | Self::VersionStatic(a, n) => {
                 number = n.to_string();
                 (Some(a), Some(number.as_str()))
             }
             Self::GroupAccess { resource, group } => (Some(resource), Some(group)),
+            Self::StaticFile {
+                application,
+                sha256,
+            } => (Some(application), Some(sha256)),
             Self::Me
             | Self::Installation
             | Self::ToolSignIns
@@ -369,6 +396,12 @@ mod tests {
             ApiPath::Application(name),
             ApiPath::Versions(name),
             ApiPath::Version(name, 7),
+            ApiPath::VersionStatic(name, 7),
+            ApiPath::StaticMissing(name),
+            ApiPath::StaticFile {
+                application: name,
+                sha256: group,
+            },
             ApiPath::GoBack(name),
             ApiPath::Logs(name),
             ApiPath::Contributors(name),
@@ -415,7 +448,7 @@ mod tests {
                     word,
                     &get(
                         |matched: MatchedPath, parts: axum::http::request::Parts| async move {
-                            let seen: Vec<String> = ["name", "number", "group", "entry"]
+                            let seen: Vec<String> = ["name", "number", "group", "entry", "sha256"]
                                 .iter()
                                 .filter_map(|capture| {
                                     route_table::segment(&parts, capture)
@@ -455,7 +488,7 @@ mod tests {
             assert!(!sent.contains("//") && !sent.contains('{'), "{sent}");
             let filled = sent.matches("P1").count()
                 + sent.matches("P2").count()
-                + usize::from(sent.ends_with("/7"));
+                + usize::from(sent.ends_with("/7") || sent.contains("/7/"));
             assert_eq!(filled, captures, "{sent} for {pattern}");
             // The pattern's static segments are all there, in order.
             let statics: Vec<&str> = pattern.split('/').filter(|s| !s.starts_with('{')).collect();
@@ -493,8 +526,11 @@ mod tests {
                 assert_eq!(matched, path.pattern().word(), "{sent}");
                 let encoded = |text: &str| crate::percent::encode_segment(text);
                 let expected = match path {
-                    ApiPath::Version(..) => {
+                    ApiPath::Version(..) | ApiPath::VersionStatic(..) => {
                         format!("name={} number=7", encoded(name))
+                    }
+                    ApiPath::StaticFile { .. } => {
+                        format!("name={} sha256={}", encoded(name), encoded(group))
                     }
                     ApiPath::GroupAccess { .. } => {
                         format!("name={} group={}", encoded(name), encoded(group))

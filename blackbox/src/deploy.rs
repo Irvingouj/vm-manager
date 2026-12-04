@@ -484,9 +484,16 @@ impl Deployed {
     pub fn of(run: &Run) -> Self {
         let body = run.ok_json();
         let describe = || run.describe();
+        // `static` is there only for a Manifest that has `static`
+        // (CONTRACT.md, "Static files: The command"): its tests read it.
         let mut keys: Vec<&str> = body
             .as_object()
-            .map(|o| o.keys().map(String::as_str).collect())
+            .map(|o| {
+                o.keys()
+                    .map(String::as_str)
+                    .filter(|k| *k != "static")
+                    .collect()
+            })
             .unwrap_or_default();
         keys.sort_unstable();
         assert_eq!(

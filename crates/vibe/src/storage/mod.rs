@@ -474,34 +474,111 @@ pub fn is_content_type(text: &str) -> bool {
         && text.contains('/')
 }
 
+/// One row of the table of content types: the extension, what Storage says
+/// of a file with it and no content type kept (`OCTET_STREAM` where Storage
+/// has no row for it), and what a static file of a Version is served with
+/// (blackbox/CONTRACT.md, "Storage: Keys" and "Static files: A file's
+/// answer"). The one table of both: a text type says `charset=utf-8` when
+/// a static file is served, and only some of them when Storage names one.
+struct TypeRow {
+    extension: &'static str,
+    storage: &'static str,
+    served: &'static str,
+}
+
+const fn row(extension: &'static str, storage: &'static str, served: &'static str) -> TypeRow {
+    TypeRow {
+        extension,
+        storage,
+        served,
+    }
+}
+
+/// A row Storage has not had: Storage says `OCTET_STREAM`, as it did.
+const fn served_only(extension: &'static str, served: &'static str) -> TypeRow {
+    row(extension, OCTET_STREAM, served)
+}
+
+/// A row both say the same of.
+const fn both(extension: &'static str, text: &'static str) -> TypeRow {
+    row(extension, text, text)
+}
+
+const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+const PPTX: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+
+/// The media type of a page, written once.
+macro_rules! html_media {
+    () => {
+        "text/html"
+    };
+}
+
+/// The media type of a page, as an `Accept` names it.
+pub const HTML_MEDIA: &str = html_media!();
+
+/// What a page is served with, and what Storage says of one.
+const HTML: &str = concat!(html_media!(), "; charset=utf-8");
+
+const TYPES: &[TypeRow] = &[
+    both("txt", "text/plain; charset=utf-8"),
+    both("html", HTML),
+    both("htm", HTML),
+    row("css", "text/css", "text/css; charset=utf-8"),
+    row("js", "text/javascript", "text/javascript; charset=utf-8"),
+    served_only("mjs", "text/javascript; charset=utf-8"),
+    both("json", "application/json"),
+    served_only("map", "application/json"),
+    served_only("webmanifest", "application/manifest+json"),
+    row("csv", "text/csv", "text/csv; charset=utf-8"),
+    row("md", "text/markdown", "text/markdown; charset=utf-8"),
+    both("xml", "application/xml"),
+    served_only("wasm", "application/wasm"),
+    both("pdf", "application/pdf"),
+    both("png", "image/png"),
+    both("jpg", "image/jpeg"),
+    both("jpeg", "image/jpeg"),
+    both("gif", "image/gif"),
+    both("webp", "image/webp"),
+    served_only("avif", "image/avif"),
+    both("svg", "image/svg+xml"),
+    served_only("ico", "image/x-icon"),
+    served_only("mp3", "audio/mpeg"),
+    served_only("m4a", "audio/mp4"),
+    served_only("wav", "audio/wav"),
+    served_only("ogg", "audio/ogg"),
+    served_only("mp4", "video/mp4"),
+    served_only("webm", "video/webm"),
+    served_only("woff", "font/woff"),
+    served_only("woff2", "font/woff2"),
+    served_only("ttf", "font/ttf"),
+    served_only("otf", "font/otf"),
+    both("zip", "application/zip"),
+    both("docx", DOCX),
+    both("xlsx", XLSX),
+    both("pptx", PPTX),
+];
+
+/// The row of a key's last extension, in any letter case.
+fn type_row(key: &str) -> Option<&'static TypeRow> {
+    let name = key.rsplit('/').next().unwrap_or(key);
+    let (_, extension) = name.rsplit_once('.')?;
+    let extension = extension.to_ascii_lowercase();
+    TYPES.iter().find(|row| row.extension == extension)
+}
+
 /// The content type of a file without one kept: by its key's last
 /// extension, in any letter case; [`OCTET_STREAM`] for any other.
 pub fn content_type_of(key: &str) -> &'static str {
-    let name = key.rsplit('/').next().unwrap_or(key);
-    let Some((_, extension)) = name.rsplit_once('.') else {
-        return OCTET_STREAM;
-    };
-    match extension.to_ascii_lowercase().as_str() {
-        "txt" => "text/plain; charset=utf-8",
-        "html" | "htm" => "text/html; charset=utf-8",
-        "css" => "text/css",
-        "js" => "text/javascript",
-        "json" => "application/json",
-        "csv" => "text/csv",
-        "md" => "text/markdown",
-        "xml" => "application/xml",
-        "pdf" => "application/pdf",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "zip" => "application/zip",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        _ => OCTET_STREAM,
-    }
+    type_row(key).map_or(OCTET_STREAM, |row| row.storage)
+}
+
+/// The content type a static file of a Version is served with, by its
+/// path's last extension, in any letter case; [`OCTET_STREAM`] for any
+/// other (blackbox/CONTRACT.md, "Static files: A file's answer").
+pub fn served_type_of(path: &str) -> &'static str {
+    type_row(path).map_or(OCTET_STREAM, |row| row.served)
 }
 
 /// The extended attribute a file's content type is kept in.

@@ -39,3 +39,60 @@ where
         Err(_) => Err(ReadFailure::TimedOut),
     }
 }
+
+/// A body read in chunks as they arrive, to a byte bound and with a time
+/// bound on each wait for a chunk (not on the body: a body that keeps coming
+/// may take as long as it takes). Made for a file that is stored as it is
+/// received and must not be held whole (blackbox/CONTRACT.md, "Static
+/// files: On the platform's API": 25 MiB, and 30 seconds to go without a
+/// byte); [`read`] is the one reader of a body held whole.
+pub struct Chunks<B> {
+    body: B,
+    limit: u64,
+    stalled_after: Duration,
+    read: u64,
+}
+
+impl<B> Chunks<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    /// Chunks of `body`, at most `limit` bytes in all, each waited for at
+    /// most `stalled_after`.
+    pub fn new(body: B, limit: u64, stalled_after: Duration) -> Self {
+        Self {
+            body,
+            limit,
+            stalled_after,
+            read: 0,
+        }
+    }
+
+    /// The next chunk of the body, `None` at its clean end. A body that
+    /// goes past the bound is [`ReadFailure::TooLarge`]; one whose next
+    /// chunk does not come in time is [`ReadFailure::TimedOut`]; one that
+    /// ends with an error (the connection cut) is [`ReadFailure::Unreadable`].
+    pub async fn next(&mut self) -> Result<Option<Bytes>, ReadFailure> {
+        loop {
+            let frame = match tokio::time::timeout(self.stalled_after, self.body.frame()).await {
+                Err(_) => return Err(ReadFailure::TimedOut),
+                Ok(None) => return Ok(None),
+                Ok(Some(Err(_))) => return Err(ReadFailure::Unreadable),
+                Ok(Some(Ok(frame))) => frame,
+            };
+            // A frame of trailers holds no data: wait for the next one.
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            let length = u64::try_from(data.len()).unwrap_or(u64::MAX);
+            self.read = self.read.saturating_add(length);
+            if self.read > self.limit {
+                return Err(ReadFailure::TooLarge);
+            }
+            if !data.is_empty() {
+                return Ok(Some(data));
+            }
+        }
+    }
+}

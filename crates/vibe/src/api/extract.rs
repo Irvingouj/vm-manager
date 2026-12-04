@@ -35,6 +35,7 @@ use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter};
 use bytes::Bytes;
+use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 
 use super::error::{ApiError, BodyProblem, Bound, Unavailable, Unidentified};
@@ -125,6 +126,26 @@ pub(crate) enum Identity {
 /// The body the gate read, bounded and within its time.
 #[derive(Clone)]
 pub(crate) struct ReadBody(Bytes);
+
+/// The body of a route the gate does not read: taken once by the handler.
+#[derive(Clone)]
+struct Streamed(Arc<Mutex<Option<Body>>>);
+
+/// The body of a request, taken to be read in pieces ([`BodyBound::Streamed`]).
+pub(crate) struct StreamedBody(pub(crate) Body);
+
+impl<S: Send + Sync> FromRequestParts<S> for StreamedBody {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
+        parts
+            .extensions
+            .get::<Streamed>()
+            .and_then(|streamed| streamed.0.lock().take())
+            .map(Self)
+            .ok_or(ApiError::Internal)
+    }
+}
 
 /// Who a method of a route lets in, in the order of strictness: what the
 /// contract says of the method, written where the route is registered
@@ -230,9 +251,22 @@ pub(crate) struct Gate<H> {
     /// What every other method lets in: where the refusal of the method
     /// comes after who may.
     others: Level,
-    /// The body is read as of someone not signed in (64 KiB) whoever sends
-    /// it: the requests of "Resources and Grants in full".
-    small: bool,
+    /// How the body is read.
+    body: BodyBound,
+}
+
+/// How a route's body is read by the gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyBound {
+    /// Whole, at most 16 MiB when someone is signed in, 64 KiB when not.
+    Bundle,
+    /// Whole, at most 64 KiB whoever sends it: the requests of "Resources
+    /// and Grants in full".
+    Small,
+    /// Not read by the gate: the handler takes it in pieces ([`Streamed`]),
+    /// once it has decided who may (a static file, blackbox/CONTRACT.md,
+    /// "Static files: On the platform's API").
+    Streamed,
 }
 
 impl<H> Clone for Gate<H> {
@@ -242,7 +276,7 @@ impl<H> Clone for Gate<H> {
             rules: Arc::clone(&self.rules),
             allowed: Arc::clone(&self.allowed),
             others: self.others,
-            small: self.small,
+            body: self.body,
         }
     }
 }
@@ -328,18 +362,26 @@ pub(crate) async fn gate<H: Callers>(
         return ApiError::SetupRefused.into_response();
     }
     // Someone not signed in sends a short body, or none.
-    let (limit, bound) = match identity {
-        Identity::User(_) if !gate.small => (MAX_BODY_BYTES, Bound::Bundle),
-        Identity::User(_) | Identity::Setup(_) | Identity::Anyone => {
-            (MAX_BODY_BYTES_NOT_SIGNED_IN, Bound::Small)
+    let (limit, bound) = match (&identity, gate.body) {
+        (Identity::User(_), BodyBound::Bundle | BodyBound::Streamed) => {
+            (MAX_BODY_BYTES, Bound::Bundle)
         }
+        _ => (MAX_BODY_BYTES_NOT_SIGNED_IN, Bound::Small),
     };
-    let bytes = match body::read(body, limit, BODY_READ_TIMEOUT).await {
-        Ok(bytes) => bytes,
-        Err(ReadFailure::TooLarge | ReadFailure::Unreadable) => {
-            return ApiError::TooLarge(bound).into_response();
+    let bytes = if gate.body == BodyBound::Streamed {
+        // Left in the request for the handler, which reads it in pieces.
+        parts
+            .extensions
+            .insert(Streamed(Arc::new(Mutex::new(Some(body)))));
+        Bytes::new()
+    } else {
+        match body::read(body, limit, BODY_READ_TIMEOUT).await {
+            Ok(bytes) => bytes,
+            Err(ReadFailure::TooLarge | ReadFailure::Unreadable) => {
+                return ApiError::TooLarge(bound).into_response();
+            }
+            Err(ReadFailure::TimedOut) => return ApiError::TimedOut.into_response(),
         }
-        Err(ReadFailure::TimedOut) => return ApiError::TimedOut.into_response(),
     };
     // Who may, before anything of the path, the body or the method.
     if level.needs_administrator()
@@ -572,7 +614,7 @@ pub(crate) struct ApiRoute<H> {
     taking: Taking<Arc<H>>,
     rules: Vec<(Method, Level)>,
     others: Option<Level>,
-    small: bool,
+    body: BodyBound,
 }
 
 impl<H: ApiHost> ApiRoute<H> {
@@ -599,13 +641,20 @@ impl<H: Callers> ApiRoute<H> {
             taking: Taking::new(Head::Refused),
             rules: Vec::new(),
             others: None,
-            small: false,
+            body: BodyBound::Bundle,
         }
     }
 
     /// The body is bounded at 64 KiB whoever sends it.
     pub(crate) fn small(mut self) -> Self {
-        self.small = true;
+        self.body = BodyBound::Small;
+        self
+    }
+
+    /// The body is not read by the gate: the handler reads it in pieces
+    /// ([`StreamedBody`]), after it has decided who may.
+    pub(crate) fn streamed(mut self) -> Self {
+        self.body = BodyBound::Streamed;
         self
     }
 
@@ -710,7 +759,7 @@ impl<H: Callers> ApiRoute<H> {
             others,
             rules: Arc::from(self.rules),
             allowed: Arc::from(taking.methods()),
-            small: self.small,
+            body: self.body,
         };
         Finished(
             taking
@@ -737,7 +786,7 @@ impl<H: Callers> ApiRoute<H> {
             rules: Arc::from([]),
             allowed: Arc::from([]),
             others: Level::Users,
-            small: false,
+            body: BodyBound::Bundle,
         };
         Handler::layer(missing, from_fn_with_state(state, gate::<H>)).with_state(Arc::clone(host))
     }

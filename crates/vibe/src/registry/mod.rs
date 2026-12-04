@@ -124,6 +124,7 @@ mod admin;
 mod applications;
 mod memory;
 mod rows;
+mod static_files;
 mod types;
 mod versions;
 
@@ -133,12 +134,13 @@ use types::Lists;
 pub use admin::{AdminApplication, SwitchChange, Switched};
 pub use applications::BoundLists;
 pub use memory::ForRequest;
+pub use static_files::{PIECE_BYTES, ReceiveError, Received, STALLED_AFTER, VersionStatic};
 pub use types::{
     ApplicationName, ApplicationRecord, Asked, Change, Changed, Created, Declaration, Declared,
     DeclaredAccess, Disabled, Entry, Found, GroupsUnknown, Held, Kept, List, ListedApplication,
-    Listing, MAX_CONTRIBUTORS, MAX_SHARED_WITH, NameProblem, Named, NewVersion, Resource, Seen,
-    Sent, Serving, ShownApplication, ShownPerson, Standing, Stop, Switch, VersionRecord, WentBack,
-    is_dns_label,
+    Listing, MAX_CONTRIBUTORS, MAX_SHARED_WITH, NameProblem, Named, NewStatic, NewVersion,
+    Resource, Seen, Sent, Serving, ShownApplication, ShownPerson, Standing, StaticSummary, Stop,
+    Switch, VersionRecord, WentBack, is_dns_label,
 };
 
 pub struct Registry {
@@ -196,7 +198,7 @@ impl Registry {
         reading_back: Arc<Semaphore>,
         groups: Arc<crate::platform_groups::GroupsMemory>,
     ) -> Result<Self, DbError> {
-        let (applications, entries) = database
+        let (applications, entries, mut files) = database
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
@@ -217,6 +219,7 @@ impl Registry {
                     .query(
                         "SELECT a.id, a.name, a.lists_generation, a.serving_generation,
                                 a.id = ANY ($1) AS locked, v.number AS serving_number,
+                                v.not_found AS serving_not_found,
                                 v.bundle AS serving_bundle,
                                 v.declared_access AS serving_declared_access,
                                 a.disabled_at IS NOT NULL AS disabled, a.disabled_generation
@@ -234,8 +237,9 @@ impl Registry {
                         &[&locked],
                     )
                     .await?;
+                let files = static_files::serving_files(&transaction, &locked).await?;
                 transaction.commit().await?;
-                Ok((applications, entries))
+                Ok((applications, entries, files))
             })
             .await?;
         let mut lists: HashMap<i64, Lists> = HashMap::new();
@@ -262,7 +266,10 @@ impl Registry {
                 continue;
             }
             let read = lists.remove(&loaded.id).unwrap_or_default();
-            let kept = loaded.kept.into_kept(&name, read);
+            let kept =
+                loaded
+                    .kept
+                    .into_kept(&name, read, files.remove(&loaded.id).unwrap_or_default());
             held.insert(name, Held::Known(Arc::new(kept)));
         }
         if !unknown.is_empty() {
