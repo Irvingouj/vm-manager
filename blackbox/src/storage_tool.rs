@@ -228,6 +228,10 @@ pub fn kind_of(page: &Page, resource: &str) -> Option<String> {
 /// - `/head?key=<key>`: `{ info: null | { key, size, contentType } }`;
 /// - `/list`: `{ keys, folders, cursor }`;
 /// - `/delete?key=<key>`: `{ deleted: <key> }`;
+/// - `/range?key=<key>&offset=<n>&length=<n>`: `get` of that range:
+///   `{ file: null | { size, range, etag, httpEtag, text } }`;
+/// - `/serve?key=<key>`: `serve(request, key)`: a browser's `GET` or `HEAD`
+///   of the file, with `Range` and the conditional headers;
 /// - anything else: `{ user }`.
 ///
 /// A refusal is answered `403` with `{ refusal, fix }`, as the local tests'
@@ -270,6 +274,20 @@ export default defineApp(manifest, {
           const list = await files.list();
           return Response.json({ keys: list.files.map((f) => f.key), folders: list.folders, cursor: list.cursor });
         }
+        case "/range": {
+          const offset = Number(url.searchParams.get("offset") ?? 0);
+          const length = Number(url.searchParams.get("length") ?? 1);
+          const file = await files.get(key, { range: { offset, length } });
+          return Response.json({ file: file === null ? null : {
+            size: file.size,
+            range: file.range,
+            etag: file.etag,
+            httpEtag: file.httpEtag,
+            text: await file.text(),
+          } });
+        }
+        case "/serve":
+          return files.serve(request, key);
         case "/delete": {
           await files.delete(key);
           return Response.json({ deleted: key });

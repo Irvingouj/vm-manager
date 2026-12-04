@@ -717,6 +717,27 @@ impl Ingress {
                     AnswerBody::Streamed { length, .. } => *length,
                     AnswerBody::Whole(_) => None,
                 };
+                // What a `HEAD` says of the length the same `GET` would
+                // send is the representation's and frames nothing (no
+                // body follows): the code's `content-length`, when it is
+                // a number, is kept for a `HEAD` (a `204` and a `304`
+                // carry none). CONTRACT.md, "Storage: Reading part of a
+                // file": `serve` answers a `HEAD` with what `GET` would.
+                let head_length = (parts.method == Method::HEAD
+                    && !matches!(answer.status, 204 | 304))
+                .then(|| {
+                    answer
+                        .headers
+                        .iter()
+                        .rev()
+                        .find(|(name, _)| name == CONTENT_LENGTH)
+                        .map(|(_, value)| value.clone())
+                        .filter(|value| {
+                            !value.as_bytes().is_empty()
+                                && value.as_bytes().iter().all(u8::is_ascii_digit)
+                        })
+                })
+                .flatten();
                 let mut response = match answer.body {
                     AnswerBody::Whole(_) if bodiless => {
                         Response::new(Sent::Whole(Full::new(Bytes::new())))
@@ -758,6 +779,9 @@ impl Ingress {
                 if bodiless {
                     response.headers_mut().remove(CONTENT_LENGTH);
                     response.headers_mut().remove(TRANSFER_ENCODING);
+                    if let Some(length) = head_length {
+                        response.headers_mut().insert(CONTENT_LENGTH, length);
+                    }
                 } else if matches!(response.body(), Sent::Stream(_)) {
                     // The host sets `content-length` itself: the file's
                     // size for a file, whatever the code set; for the

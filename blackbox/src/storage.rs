@@ -742,8 +742,9 @@ pub fn is_whole_seconds_utc(text: &str) -> bool {
 }
 
 /// Fails unless `metadata` is exactly `{ key, size, content_type,
-/// last_modified }` with these values, `last_modified` RFC 3339 in UTC
-/// with whole seconds.
+/// last_modified, etag }` (and `range`, which a get that read adds: see
+/// [`assert_read`]) with these values, `last_modified` RFC 3339 in UTC with
+/// whole seconds and `etag` at most 64 characters of `[0-9a-f]`.
 pub fn assert_metadata(
     metadata: &Value,
     key: &str,
@@ -753,14 +754,20 @@ pub fn assert_metadata(
 ) {
     let mut keys: Vec<&str> = metadata
         .as_object()
-        .map(|o| o.keys().map(String::as_str).collect())
+        .map(|o| {
+            o.keys()
+                .map(String::as_str)
+                .filter(|k| *k != "range")
+                .collect()
+        })
         .unwrap_or_default();
     keys.sort_unstable();
     assert_eq!(
         keys,
-        ["content_type", "key", "last_modified", "size"],
-        "{context}: expected a file's metadata {{ key, size, content_type, last_modified }} and nothing else, got {metadata}"
+        ["content_type", "etag", "key", "last_modified", "size"],
+        "{context}: expected a file's metadata {{ key, size, content_type, last_modified, etag }} and nothing else, got {metadata}"
     );
+    assert_etag(&metadata["etag"], context);
     assert_eq!(
         metadata["key"],
         json!(key),
@@ -780,6 +787,18 @@ pub fn assert_metadata(
     assert!(
         is_whole_seconds_utc(time),
         "{context}: expected `last_modified` as RFC 3339 in UTC with whole seconds (2026-11-21T10:15:30Z), got {metadata}"
+    );
+}
+
+/// Fails unless `etag` is an opaque text of 1 to 64 characters of `[0-9a-f]`.
+pub fn assert_etag(etag: &Value, context: &str) {
+    let text = etag.as_str().unwrap_or_default();
+    assert!(
+        (1..=64).contains(&text.len())
+            && text
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+        "{context}: expected `etag` 1 to 64 characters of [0-9a-f], got {etag}"
     );
 }
 
@@ -811,6 +830,11 @@ pub fn assert_read(answer: &Value, key: &str, bytes: &[u8], content_type: &str, 
         "{context}: expected {{ ok: {{ ...metadata }}, isStream, read }} for the file {key:?}, got {answer}"
     );
     assert_metadata(ok, key, bytes.len(), content_type, context);
+    assert_eq!(
+        ok["range"],
+        json!({ "offset": 0, "length": bytes.len() }),
+        "{context}: expected a get with no range to say it read the whole file, got {answer}"
+    );
     assert_eq!(
         answer["isStream"], true,
         "{context}: expected the get's `body` a ReadableStream fed by the host, got {answer}"

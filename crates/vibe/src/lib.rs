@@ -109,6 +109,7 @@ pub mod hidden;
 pub mod host_port;
 pub mod hosts;
 pub mod http_drive;
+pub mod http_read;
 pub mod ingress;
 pub mod limits;
 pub mod load;

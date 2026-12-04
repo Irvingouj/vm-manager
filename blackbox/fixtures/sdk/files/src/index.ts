@@ -44,6 +44,30 @@
 //                                    of it read back: { put, got, same }
 //   GET  /hostile                    every hostile key through the five
 //                                    calls: { answers }
+//   GET  /read?key=&range=&only-if=  (CONTRACT.md, "Storage: Reading part of
+//                                    a file, and reading on a condition")
+//                                    one get with options, the body read
+//                                    with bytes(): { resolved: { kind: "null" }
+//                                    | { kind: "file", info, range, bytesB64 }
+//                                    | { kind: "unserved", info, notServed } }
+//                                    or { error }. `range` is none (default),
+//                                    explicit (`offset`, `length`, `suffix`),
+//                                    request (the request's headers) or
+//                                    header (a `Headers` of `range-text`);
+//                                    `only-if` is none (default), explicit
+//                                    (`etag-matches`, `etag-does-not-match`,
+//                                    `uploaded-before`, `uploaded-after`, as
+//                                    RFC 3339), request, or headers (a
+//                                    `Headers` of each `h-<name>` given)
+//   GET  /serve-it?key=&extra=       `serve(request, key, init)` of
+//                                    `marketing`, or `archive` with
+//                                    `resource=archive`; `extra` is
+//                                    `<name>:<value>`, one header of `init`
+//   GET  /serve-caught?key=          what `serve` resolved to (its status)
+//                                    or rejected with: { resolved: <status> } | { error }
+//   GET  /range-type-error?what=range|only-if|serve&case=
+//                                    one call with arguments past the types
+//                                    (./hostile.js): { error }
 import {
   defineApp,
   PlatformError,
@@ -52,7 +76,10 @@ import {
   type FileBody,
   type ReadOnlyStorage,
   type Storage,
+  type StorageOnlyIf,
+  type StorageRange,
   type StoredFile,
+  type UnservedFile,
 } from "@vm/sdk";
 import { integer, pgTable } from "drizzle-orm/pg-core";
 import manifest from "../manifest.ts";
@@ -69,7 +96,63 @@ function describeInfo(info: FileInfo | null): unknown {
     contentType: info.contentType,
     lastModified: info.lastModified instanceof Date ? info.lastModified.toISOString() : String(info.lastModified),
     isDate: info.lastModified instanceof Date,
+    etag: info.etag,
+    httpEtag: info.httpEtag,
   };
+}
+
+// The `range` of a read, by the query's words (see the route `/read`).
+function rangeOf(q: URLSearchParams, request: Request): StorageRange | undefined {
+  switch (q.get("range") ?? "none") {
+    case "explicit": {
+      const offset = q.get("offset");
+      const length = q.get("length");
+      const suffix = q.get("suffix");
+      if (suffix !== null) return { suffix: Number(suffix) };
+      if (offset !== null && length !== null) return { offset: Number(offset), length: Number(length) };
+      if (offset !== null) return { offset: Number(offset) };
+      return { length: Number(length) };
+    }
+    case "request":
+      return request.headers;
+    case "header":
+      return new Headers({ range: q.get("range-text") ?? "" });
+  }
+  return undefined;
+}
+
+// The `onlyIf` of a read, by the query's words (see the route `/read`).
+function onlyIfOf(q: URLSearchParams, request: Request): StorageOnlyIf | undefined {
+  switch (q.get("only-if") ?? "none") {
+    case "explicit": {
+      const before = q.get("uploaded-before");
+      const after = q.get("uploaded-after");
+      const matches = q.get("etag-matches");
+      const doesNot = q.get("etag-does-not-match");
+      return {
+        ...(matches !== null ? { etagMatches: matches } : {}),
+        ...(doesNot !== null ? { etagDoesNotMatch: doesNot } : {}),
+        ...(before !== null ? { uploadedBefore: new Date(before) } : {}),
+        ...(after !== null ? { uploadedAfter: new Date(after) } : {}),
+      };
+    }
+    case "request":
+      return request.headers;
+    case "headers": {
+      const headers = new Headers();
+      for (const [name, value] of q) if (name.startsWith("h-")) headers.set(name.slice(2), value);
+      return headers;
+    }
+  }
+  return undefined;
+}
+
+async function describeRead(file: StoredFile | UnservedFile | null): Promise<unknown> {
+  if (file === null) return { kind: "null" };
+  if ("body" in file) {
+    return { kind: "file", info: describeInfo(file), range: file.range, bytesB64: base64(await file.bytes()) };
+  }
+  return { kind: "unserved", info: describeInfo(file), notServed: file.notServed };
 }
 
 const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -360,6 +443,54 @@ export default defineApp(manifest, {
           same = bytes.length === size && bytes.every((b) => b === 7);
         }
         return Response.json({ put: describeInfo(put), got: got === null ? null : describeInfo(got), same });
+      }
+      case "/read": {
+        const range = rangeOf(url.searchParams, request);
+        const onlyIf = onlyIfOf(url.searchParams, request);
+        return Response.json(
+          await caught(async () => {
+            if (onlyIf !== undefined) {
+              return describeRead(await reading.get(key, range === undefined ? { onlyIf } : { range, onlyIf }));
+            }
+            return describeRead(await reading.get(key, range === undefined ? {} : { range }));
+          }),
+        );
+      }
+      case "/serve-it": {
+        const extra = q("extra");
+        const at = extra === null ? -1 : extra.indexOf(":");
+        const init = extra === null ? undefined : { headers: { [extra.slice(0, at)]: extra.slice(at + 1) } };
+        return init === undefined ? reading.serve(request, key) : reading.serve(request, key, init);
+      }
+      case "/serve-caught": {
+        const answer = await caught(async () => (await reading.serve(request, key)).status);
+        return Response.json(answer);
+      }
+      case "/range-type-error": {
+        // The calls the types refuse are made from JavaScript (./hostile.js).
+        const name = q("case") ?? "";
+        const what = q("what") ?? "range";
+        if (what === "range") {
+          const bad = hostile.badRange(name);
+          if (!bad.known) return Response.json({ error: "no such case" }, { status: 404 });
+          return Response.json(await caught(() => hostile.getWithRange(files, "x.txt", bad.value)));
+        }
+        if (what === "only-if") {
+          const bad = hostile.badOnlyIf(name);
+          if (!bad.known) return Response.json({ error: "no such case" }, { status: 404 });
+          return Response.json(await caught(() => hostile.getWithOnlyIf(files, "x.txt", bad.value)));
+        }
+        const serveCases: Record<string, () => Promise<unknown>> = {
+          "request-is-a-string": () => hostile.serveWith(files, "https://x/", "x.txt"),
+          "request-is-missing": () => hostile.serveWith(files),
+          "key-is-a-number": () => hostile.serveWith(files, request, 5),
+          "key-is-missing": () => hostile.serveWith(files, request),
+          "init-is-a-number": () => hostile.serveWith(files, request, "x.txt", 5),
+          "init-headers-is-a-number": () => hostile.serveWith(files, request, "x.txt", { headers: 5 }),
+        };
+        const run = serveCases[name];
+        if (!run) return Response.json({ error: "no such case" }, { status: 404 });
+        return Response.json(await caught(run));
       }
       case "/hostile": {
         // Every key is a string, which the types take: the run-time checks

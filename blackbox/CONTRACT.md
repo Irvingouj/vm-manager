@@ -142,7 +142,7 @@ Each record is one object a line with `event` and `time_ms`, as above, and the m
 - A body being sent is ended early, and the connection closed without a clean end (so the client can tell, by `content-length`), when the client takes no byte for 30 seconds, when the client goes away, when the Application is disabled ("Requests in flight", within its 1 second), or when the program stops ("Starting and stopping": nothing is promised then). The close does not wait for the client to take what was already on its way to it: the connection is reset, so that a client taking no byte sees the end as soon as one that reads (what it had not yet taken may be lost with it). The limit on one connection's life does not cut a body being sent. The time a body was being sent is not counted in that limit: after the body the connection has its limit as after any answer.
 - Any other response body — one the code has begun to read and then gives back, or one the code itself makes (a `ReadableStream` of its own, a `TransformStream`'s output, a string, bytes) — is as before: whole, at most 8 MiB, collected within the request's time; a larger one fails the request as code that throws does (the platform's fixed `500`, the reason in the program's log). A body the code still holds a reader on when it answers (the stream is locked: a read it started and did not release) is not a body it can give back: the request fails as code that throws does, as `new Response` of a locked stream throws in a browser. A body the code cancelled and then gives back is an empty body (`content-length: 0`) or that same failure, never the client's bytes; cancelling the request's body does not ask for it, and neither does a read after the cancel (no `100 Continue`, no byte taken from the client).
 - **How a response is framed is the platform's, never the code's.** `content-length`, `transfer-encoding`, `connection`, `keep-alive`, `upgrade`, `te` and `trailer` set by the code on its response are not sent: the platform sends the length of the body it has, or sends it chunked, whatever the code said. A response whose code set `content-length: 5` over a body of 10 bytes arrives as those 10 bytes with `content-length: 10`, and the next request on the same connection is answered as its own (a length that lied would let one Application's bytes be read as the answer to the next request on a connection a proxy shares between Users).
-- **An answer that has no body on the wire has none whatever the code answered**: the answer to a `HEAD`, and one whose status is `204` or `304` (however the code came to such a status with a body). Nothing of a body is sent, a `204` carries no `content-length`, a body given back is not asked for (the request's own is dropped as an unread one is; a file's is closed), and the next request on the same connection is answered as its own. What `content-length` the answer to a `HEAD` or a `304` carries is not promised.
+- **An answer that has no body on the wire has none whatever the code answered**: the answer to a `HEAD`, and one whose status is `204` or `304` (however the code came to such a status with a body). Nothing of a body is sent, a `204` carries no `content-length`, a body given back is not asked for (the request's own is dropped as an unread one is; a file's is closed), and the next request on the same connection is answered as its own. The answer to a `HEAD` carries the `content-length` the code gave it when that is a number ("Storage: Reading part of a file, and reading on a condition"), and none otherwise; what a `304` carries is not promised.
 - `ctx` is frozen. `ctx.user()` returns a frozen `{ id: string, groups: string[] }`: the User of the request in flight, as the host knows it. Called when the request is over, it throws an `Error` whose message starts with `no request in flight`.
 - What the Application prints with `console.log` / `info` / `warn` / `error` / `debug` appears as `printed` records: one for each call, in the order of the calls, however many and however fast (a request that prints 5,000 lines in one turn has 5,000 records, in order; code that prints faster than the log is written waits for it, as it always did).
 - **A client that goes away while the code runs does not end the code.** The request runs on to its own end as if the client were there (its time and CPU limits bound it): its operations happen and have their `host-call` records and Operation log entries, what it prints has its `printed` records, a write it makes after the client left is kept, and its transactions end with it. Only a body being sent is ended early (above).
@@ -3046,12 +3046,16 @@ export default defineApp(manifest, {
     const page = await files.list({ prefix: "reports/", delimiter: "/" });
     const info = await files.head("reports/q3.pdf");                     // FileInfo | null
     const file = await files.get("reports/q3.pdf");                      // StoredFile | null
+    const part = await files.get("reports/q3.pdf", { range: { offset: 0, length: 1024 } });   // StoredFile | null: the first KiB
+    return files.serve(request, "reports/q3.pdf");                       // a browser's GET or HEAD, with Range and conditions
     await files.put("reports/q4.pdf", request.body, { contentType: "application/pdf" });
     await files.delete("reports/old.pdf");
     return file ? new Response(file.body, { headers: { "content-type": file.contentType } }) : new Response("none", { status: 404 });
   },
 });
 ```
+
+(The two `return`s are alternatives: the last is the plain download, the one before it the answer to a player's `Range`; "Reading part of a file, and reading on a condition" below says what each `get` option and `serve` do.)
 
 The types, exported by `@vm/sdk`:
 
@@ -3064,9 +3068,12 @@ export interface FileInfo {
   readonly size: number;            // bytes
   readonly contentType: string;
   readonly lastModified: Date;      // whole seconds
+  readonly etag: string;            // a validator, opaque; "Reading part of a file, and reading on a condition"
+  readonly httpEtag: string;        // `"` + etag + `"`
 }
 export interface StoredFile extends FileInfo {
-  readonly body: ReadableStream<Uint8Array>;   // fed by the host as it is read, in chunks of at most 64 KiB
+  readonly body: ReadableStream<Uint8Array>;   // fed by the host as it is read, in chunks of at most 64 KiB; exactly `range.length` bytes
+  readonly range: { readonly offset: number; readonly length: number };   // a whole read: { offset: 0, length: size }
   readonly bodyUsed: boolean;                  // true once the body began to be read
   arrayBuffer(): Promise<ArrayBuffer>;         // each of these four reads the stream to its end, so each
   bytes(): Promise<Uint8Array>;                // can be used once, and none after `body` was read: a second
@@ -3089,7 +3096,9 @@ export interface PutOptions { readonly contentType?: string }
 
 export interface ReadOnlyStorage<Name extends string = string> {   // Name: the Resource's name, so that a compile error can say it
   head(key: string): Promise<FileInfo | null>;
-  get(key: string): Promise<StoredFile | null>;
+  get(key: string, options?: ReadOptions): Promise<StoredFile | null>;                          // ReadOptions, ConditionalReadOptions,
+  get(key: string, options: ConditionalReadOptions): Promise<StoredFile | UnservedFile | null>;  // UnservedFile and serve: "Reading part of a file, and reading on a condition"
+  serve(request: Request, key: string, init?: ServeInit): Promise<Response>;
   list(options?: ListOptions): Promise<FileList>;
 }
 export interface Storage<Name extends string = string> extends ReadOnlyStorage<Name> {
@@ -3101,12 +3110,12 @@ export interface Storage<Name extends string = string> extends ReadOnlyStorage<N
 - `ctx.user().storage(name)`: a Storage Resource the Manifest declares, as the User: a `Storage<"<name>">` when declared at `write`, a `ReadOnlyStorage<"<name>">` when declared at `read` (each assignable to `Storage` and `ReadOnlyStorage` written without a name). A handle holds no identity; every call is one host operation decided from the request in flight, as for databases.
 - `ctx.user().db(name)` takes only names declared `postgres`, and `storage(name)` only names declared `storage`.
 - Besides the members above, `ReadOnlyStorage<Name>` carries `put` and `delete` typed so that no call of them compiles (their `this` is the message of "Compile errors" below, which is how the compiler comes to say it); `Storage<Name>` declares them as above.
-- Each call is exactly one host operation (below), and so one Operation log entry. `files`, `folders` and `cursor` are the host's answer; `lastModified` is a `Date` of the host's time. `get` resolves once the file is open and `put` once the file has landed whole; a body read afterwards, or one written while the put waits, is not part of the call's answer.
+- Each call is exactly one host operation (below), and so one Operation log entry. `files`, `folders` and `cursor` are the host's answer; `lastModified` is a `Date` of the host's time. `get` resolves once the file is open (or, on a condition that does not hold, decided) and `put` once the file has landed whole; `serve` is one operation too, a `get` or a `head` (below); a body read afterwards, or one written while the put waits, is not part of the call's answer.
 - A refusal and a failure reject with a `PlatformError` (`code` the host's reason or `error.kind`, `refused`, `detail` its whole object), as for databases ("The SDK: Refusals and failures"). A refusal that escapes `fetch` is the `403` with `{ refusal, fix }`; a failure the fixed `500`.
-- A `put` whose `body` is none of the six, or whose stream is locked or already read, a `key` that is not a string, `options` of the wrong shape (not an object, or a member of the wrong type, such as `prefix: 5`): a `TypeError`, and nothing is sent to the host. Everything else (the key's rules, the bounds) is the host's to decide, so that it is logged.
+- A `put` whose `body` is none of the six, or whose stream is locked or already read, a `key` that is not a string, `options` of the wrong shape (not an object, or a member of the wrong type, such as `prefix: 5`), and a `get` whose `range` or `onlyIf` is none of the forms of "Reading part of a file, and reading on a condition" (a negative or fractional `offset`, `{}`, `suffix` beside `offset`, ...): a `TypeError`, and nothing is sent to the host. Everything else (the key's rules, the bounds) is the host's to decide, so that it is logged.
 - A stream given to a `put` is the put's from the call on, as a body given to `fetch` is: it is locked (`stream.locked` is true as soon as `put` has returned its Promise), so the code can neither read it nor cancel it (`stream.cancel()` rejects with a `TypeError`, and the put goes on). The way a stream of the code's own fails a put is to error (its source's `controller.error(...)`, or a rejection in `pull`): the put then fails `body-failed`. Through the raw interface the same holds of a stream given as `body`. It holds of every function the code can reach, the platform's glue's own included: none of them ends a stream that a call has taken (a cancel of it does nothing and the put, or the `fetch`, goes on), so that an Operation log entry says `request-ended` only of a request that ended.
 - A chunk of a stream given to a `put` is bytes (a `Uint8Array`, any other `ArrayBufferView`, an `ArrayBuffer`) or a string, which is written as UTF-8; an empty chunk writes nothing. A chunk that is anything else (a number, an object, `null`) fails the put `body-failed`, as a stream that errors does, and nothing lands: a chunk is never left out of a file that then lands as if whole.
-- **Nothing of a file is in the Application's memory until its code reads the stream.** A file of any size the bound allows is got and served as `new Response(file.body)` whatever the Application's own memory, and `put(key, request.body)` writes the request's body to the file the same way. `file.body` is the file as it was when it was opened (a put or a delete of the same key meanwhile changes nothing of it) and ends after exactly `file.size` bytes; the host feeds it in chunks of at most 64 KiB as the code reads it. A body given back unread as the response's body is sent by the host itself ("What an Application is handed"). Each of `arrayBuffer()`, `bytes()`, `text()` and `json()` reads the stream to its end, once; a second use, or one after `body` was read, rejects with a `TypeError`.
+- **Nothing of a file is in the Application's memory until its code reads the stream.** A file of any size the bound allows is got and served as `new Response(file.body)` whatever the Application's own memory, and `put(key, request.body)` writes the request's body to the file the same way. `file.body` is the file as it was when it was opened (a put or a delete of the same key meanwhile changes nothing of it) and ends after exactly `file.range.length` bytes (`file.size` of a read with no range); the host feeds it in chunks of at most 64 KiB as the code reads it. A body given back unread as the response's body is sent by the host itself ("What an Application is handed"). Each of `arrayBuffer()`, `bytes()`, `text()` and `json()` reads the stream to its end, once; a second use, or one after `body` was read, rejects with a `TypeError`.
 
 **Compile errors**, asserted by the type tests in the compiler's words:
 
@@ -3149,29 +3158,29 @@ Five operations. Each takes `resource` (the Resource's name) and optionally `as`
 
 ```js
 env.VM.invoke("storage.head",   { resource: "marketing", key: "reports/q3.pdf" })
-env.VM.invoke("storage.get",    { resource: "marketing", key: "reports/q3.pdf" })
+env.VM.invoke("storage.get",    { resource: "marketing", key: "reports/q3.pdf" })   // and, optionally, `range` and `only_if` ("Reading part of a file, and reading on a condition")
 env.VM.invoke("storage.put",    { resource: "marketing", key: "reports/q3.pdf", body: <a ReadableStream, a string, an ArrayBuffer or an ArrayBufferView>, content_type: "application/pdf" })
 env.VM.invoke("storage.delete", { resource: "marketing", key: "reports/q3.pdf" })
 env.VM.invoke("storage.list",   { resource: "marketing", prefix: "reports/", delimiter: "/", limit: 100, cursor: "<cursor>" })
 ```
 
-A file's metadata, in every answer: `{ "key", "size": <bytes>, "content_type", "last_modified": "<RFC 3339, UTC, whole seconds, e.g. 2026-11-21T10:15:30Z>" }`.
+A file's metadata, in every answer: `{ "key", "size": <bytes>, "content_type", "last_modified": "<RFC 3339, UTC, whole seconds, e.g. 2026-11-21T10:15:30Z>", "etag": "<at most 64 characters of [0-9a-f]>" }`. A `storage.get` that read adds `"range": { "offset", "length" }` to it, and one whose condition did not hold `"not_served"` ("Reading part of a file, and reading on a condition").
 
 | Operation | Needs | Answer |
 |---|---|---|
 | `storage.head` | `read` | `{ ok: <metadata> }`, or `{ ok: null }` when no file has the key |
-| `storage.get` | `read` | `{ ok: { ...<metadata>, "body": <a ReadableStream of the file's bytes, fed by the host as it is read> } }`, or `{ ok: null }` |
+| `storage.get` | `read` | `{ ok: { ...<metadata>, "range": { "offset", "length" }, "body": <a ReadableStream of the range's bytes, fed by the host as it is read> } }`, or `{ ok: null }`; with `range` or `only_if`, as "Reading part of a file, and reading on a condition" says |
 | `storage.put` | `write` | `{ ok: <metadata of the file as written> }` |
 | `storage.delete` | `write` | `{ ok: {} }`, the same whether there was a file or not |
 | `storage.list` | `read` | `{ ok: { "files": [ <metadata>, ... ], "folders": [ "<prefix + segment + />", ... ], "cursor": "<opaque>" | null } }` |
 
 - **put** creates the file or replaces it whole: the last put to finish wins. A reader sees the file as it was before or as it is after, never in part; a put that fails leaves the file as it was. `body` is the bytes to write: a `ReadableStream`, a string (written as UTF-8), an `ArrayBuffer`, an `ArrayBufferView`, or `null` (an empty file). A stream's chunks may be of any size: the platform's glue passes them on in pieces of at most 64 KiB, and the file has the same bytes. The host writes the body to its staging file as it arrives; **the file lands only when the body has ended cleanly** — a body that fails (`body-failed`, below), a request that ends first (its time, a disable), a body past the bound, a full disk: nothing lands, nothing is left in staging, and a file already at the key is untouched. The landing itself is as ever (fsync, rename, folders). A put is part of its request and ends with it; within that one write and the landing each have 10 seconds of their own, past which `limit` `time`. A source that stalls is bounded by the request's own end, and when the source is the request's body by the 10-seconds-without-a-byte rule of "What an Application is handed". `content_type` is optional: 1 to 255 bytes of printable ASCII (U+0020 to U+007E) holding a `/`, kept as given; anything else is `malformed`. Without it, the type is the one the key's extension gives (below).
 - **A body named to a put is one of the request's own, and never another.** A body the host fed (a file's, the request's own) that the code has already read to its end, or cancelled, and names to a put all the same, writes nothing of any other body the request holds (a second file's body still unread beside it is untouched and reads whole afterwards); so does a marker the code writes by hand instead of a stream. The same holds for the body of a `fetch`.
-- **get** answers the file's metadata and its body as a `ReadableStream` of bytes. The body is the file as it was when it was opened: a put or a delete of the same key meanwhile changes nothing of it. It ends after exactly `size` bytes; a file found shorter while it is read (someone on the host changed it in place) fails the stream, and it is never ended as if whole. A file larger than the bound is not opened: `limit` `bytes` (its `head` answers, with its `size`).
+- **get** answers the file's metadata and its body as a `ReadableStream` of bytes. The body is the file as it was when it was opened: a put or a delete of the same key meanwhile changes nothing of it. It ends after exactly `range.length` bytes (`size` when no range was asked); a file found shorter while it is read (someone on the host changed it in place) fails the stream, and it is never ended as if whole. A file larger than the bound is not opened: `limit` `bytes` (its `head` answers, with its `size`).
 - **delete** of a file whose folders are then empty removes those folders too: a folder exists only while a file is in it.
 - **list** answers the keys that begin with `prefix`, **in the byte order of their UTF-8** (`Z` < `a-b` < `a.b/x` < `a/b` < `a0` < `é`), at most `limit` (an integer from 1 to 1,000; 100 without it). With `delimiter: "/"`, every key that holds a `/` after the prefix is rolled up into its folder (`prefix` up to and with that `/`), listed once in `folders`, folders and files together in byte order and each counting once against `limit`. `cursor` is null when nothing follows, and only then: **a page may hold fewer than `limit`, even nothing, and still have a cursor** (the list had more to look through than one operation should: folders that hold no file, names that are no keys), so a caller goes on with the cursor until it is null. A list spends at most 5 seconds looking, then answers what it has with the cursor of where it got to; names it passes over cost it no more than names it answers, so that a folder of many of them is paged through and never fails by itself (only a folder so large that reading its names once takes longer than the operation's time is `limit` `time`). Given back with the same `prefix` and `delimiter` the cursor answers the next page, also when files were put or deleted meanwhile (a page never repeats a key or a folder a page before it answered, and a key put meanwhile behind the cursor is not answered). A `cursor` that a list of this Resource with this `prefix` and `delimiter` did not answer: `malformed`. A `delimiter` other than `"/"`: `malformed`.
 - **Content type without one given**, by the key's last extension, in any letter case: `.txt` `text/plain; charset=utf-8`, `.html` `.htm` `text/html; charset=utf-8`, `.css` `text/css`, `.js` `text/javascript`, `.json` `application/json`, `.csv` `text/csv`, `.md` `text/markdown`, `.xml` `application/xml`, `.pdf` `application/pdf`, `.png` `image/png`, `.jpg` `.jpeg` `image/jpeg`, `.gif` `image/gif`, `.webp` `image/webp`, `.svg` `image/svg+xml`, `.zip` `application/zip`, `.docx` `application/vnd.openxmlformats-officedocument.wordprocessingml.document`, `.xlsx` `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`, `.pptx` `application/vnd.openxmlformats-officedocument.presentationml.presentation`; any other, `application/octet-stream`. The same table gives the type of a file placed in the directory by hand.
-- **Malformed** (`{ error: { kind: "malformed", message } }`, no Operation log entry, nothing touched): arguments that are not an object; `resource` missing or not a string; `own` given; `as` neither `"user"` nor `"application"`; `key` missing or not a string (head, get, put, delete); a put's `body` missing (`undefined`; `null` is an empty file), none of the kinds a put takes (a `ReadableStream`, a string, an `ArrayBuffer`, an `ArrayBufferView`, `null`), or a stream that is locked or already read; `content_type` as above; `prefix` not a string; `delimiter`, `limit` or `cursor` as above; a member the operation does not take (one the block above does not give it, `as` and `own` aside), as "Reading is strict" says: such members were ignored before the host's arguments were read as types.
+- **Malformed** (`{ error: { kind: "malformed", message } }`, no Operation log entry, nothing touched): arguments that are not an object; `resource` missing or not a string; `own` given; `as` neither `"user"` nor `"application"`; `key` missing or not a string (head, get, put, delete); a put's `body` missing (`undefined`; `null` is an empty file), none of the kinds a put takes (a `ReadableStream`, a string, an `ArrayBuffer`, an `ArrayBufferView`, `null`), or a stream that is locked or already read; `content_type` as above; `prefix` not a string; `delimiter`, `limit` or `cursor` as above; a `range` or an `only_if` that is not one of the forms of "Reading part of a file, and reading on a condition" (including a header text of more than 4 KiB), or on an operation other than `get`; a member the operation does not take (one the block above does not give it, `as` and `own` aside), as "Reading is strict" says: such members were ignored before the host's arguments were read as types.
 
 **Failures** (`{ error: { kind, ... } }`, after the operation was allowed and its entry written):
 
@@ -3180,6 +3189,7 @@ A file's metadata, in every answer: `{ "key", "size": <bytes>, "content_type", "
 | `invalid-key` (`rule`) | The key, or the prefix, breaks a rule of "Keys" | `invalid-key` |
 | `limit` (`limit: "bytes"`) | A put's body, or a file to get, is larger than 5 GiB (5,368,709,120 bytes; exactly that is taken) | `bytes` |
 | `limit` (`limit: "time"`) | Head, get, delete or list did not end within 10 seconds of its decision; for a put, one write or the landing did not end within its own 10 seconds (a put as a whole ends with its request instead) | `time` |
+| `range-not-satisfiable` (`size`) | A `get`'s range starts past the end of the file, is `bytes=-0` or is any range of an empty file ("Reading part of a file, and reading on a condition") | `range-not-satisfiable` |
 | `body-failed` | A put's body failed before its end: a stream of the code's own errored, or the request's body failed while the put read it (past the request's bound, no byte for 10 seconds, the client gone) | `body-failed` |
 | `key-conflict` | A put where a file is a folder of the key, or a folder is the key | `key-conflict` |
 | `not-reachable` (`reason: "link" \| "not-a-file" \| "other-filesystem"`) | The key, or a folder on its way, is a symbolic link; the key is something other than a regular file (a folder, a FIFO, a device); a folder on its way is on another file system than the Resource's directory | `not-reachable` |
@@ -3226,7 +3236,7 @@ Every Storage operation, allowed, refused or failed, has one entry, written befo
 | `outcome`, `reason`, `error` | as for any operation; `error` as the table of failures says |
 | `duration_ms` | from when the operation was handed to the directory (its entry written), to its end — for a `get`, to the file's open; for a `put`, to its landing or its failure — the wait for a file thread included; null when it ended before that (a refusal, `invalid-key`, and a put whose body was over the bound before a byte of it was read) |
 
-- **No field holds a file's contents**, its content type or its size: only its key. The cursor is not recorded.
+- **No field holds a file's contents**, its content type or its size: only its key. The cursor is not recorded. What a `get` read of a range, and that a read was conditional and not served, are said in the statement, as "Reading part of a file, and reading on a condition" says; never a byte of the file.
 - The program's `host-call` record names the operation (`storage.get`, ...) as for any call.
 - `GET /v1/operation-log?resource=marketing` and `vibe admin operation-log --resource marketing` find these entries like any.
 
@@ -3270,6 +3280,130 @@ What a test shows, with a hostile fixture Application of its own that calls the 
 - The Platform administrator's pages ("What Platform administrators see and stop"; "Resources and Grants" on the Dashboard): wherever a Resource is shown, its element (`data-vm-resource="<name>"`) has `data-vm-kind="postgres" | "storage"` for what it is registered as, and a Storage Resource is never said or marked to be a database: its mark is the one of files, and the text of its element has neither the word `database` nor `Postgres` (where a Resource's kind is said in words, a Storage Resource's is `Storage`). The same holds where a Resource is named without that element: among the Resources an Application declares on the administrator's page of it, and in a row of the Operation log.
 - The API's refusal of a registration or a Version that names the fields it takes (`form`) names both kinds, `"postgres" | "storage"`, and for a registration what each takes: `connection` for `postgres`, `location` with its `backend` and `directory` for `storage`.
 
+### Reading part of a file, and reading on a condition (ticket: Storage: read a file by range, and answer a browser's Range request without reading the whole file)
+
+A browser's player (Safari and iOS above all) plays a recording or a video only from a server that answers a `Range` request with `206`. This section lets an Application read part of a file, read a file only if it is unchanged, and answer a browser's `GET` or `HEAD` of a file in one call, without reading the whole file and without holding it in the Application's memory. The shape of `get(key, options)` follows Cloudflare R2's (product owner, 2026-12-04); every rule below not marked otherwise is chosen by the agent. Nothing here adds a limit or a refusal of its own beyond the one named: a file is still at most 5 GiB, and the bounds of "Bounds" hold as they were.
+
+**The SDK's types** (added to the ones of "Through the SDK"; exported by `@vm/sdk`):
+
+```ts
+export interface FileInfo {            // every FileInfo: head, get, list and put's answer
+  /* key, size, contentType, lastModified as before */
+  readonly etag: string;               // at most 64 characters of [0-9a-f]; opaque
+  readonly httpEtag: string;           // `"` + etag + `"`, ready for an ETag header
+}
+export interface ByteRange { readonly offset: number; readonly length: number }
+export interface StoredFile extends FileInfo {
+  /* body, bodyUsed, arrayBuffer(), bytes(), text(), json() as before */
+  readonly range: ByteRange;           // the bytes the body holds; a whole read: { offset: 0, length: size }
+}
+export interface UnservedFile extends FileInfo {   // a get whose condition did not hold: no body, no readers
+  readonly notServed: "not-modified" | "precondition-failed";
+}
+export type StorageRange =
+  | { readonly offset: number; readonly length?: number }
+  | { readonly offset?: number; readonly length: number }
+  | { readonly suffix: number }
+  | Headers;                           // the request's headers: its `Range` header is read by the platform
+export type StorageOnlyIf =
+  | { readonly etagMatches?: string; readonly etagDoesNotMatch?: string;
+      readonly uploadedBefore?: Date; readonly uploadedAfter?: Date }
+  | Headers;                           // If-Match, If-None-Match, If-Modified-Since, If-Unmodified-Since, If-Range
+export interface ReadOptions { readonly range?: StorageRange; readonly onlyIf?: undefined }
+export interface ConditionalReadOptions { readonly range?: StorageRange; readonly onlyIf: StorageOnlyIf }
+export interface ServeInit { readonly headers?: HeadersInit }
+
+export interface ReadOnlyStorage<Name extends string = string> {
+  head(key: string): Promise<FileInfo | null>;
+  get(key: string, options?: ReadOptions): Promise<StoredFile | null>;
+  get(key: string, options: ConditionalReadOptions): Promise<StoredFile | UnservedFile | null>;
+  serve(request: Request, key: string, init?: ServeInit): Promise<Response>;
+  list(options?: ListOptions): Promise<FileList>;
+}
+```
+
+`Storage<Name>` extends `ReadOnlyStorage<Name>` as before, so `serve` and the ranged `get` are on a handle declared at `read`. `get(key)` with no options is as it was. `"body" in file` tells a `StoredFile` from an `UnservedFile`. `PlatformError` gains the failure kind `range-not-satisfiable` (below), whose `detail` is `{ kind: "range-not-satisfiable", size: number, message? }`, so `PlatformError.is(e, "range-not-satisfiable")` narrows `e.detail.size` to a number.
+
+**`range`**, one of:
+
+- **`{ offset?, length? }`**, with at least one member. `offset` is 0 without it; without `length` the range runs to the end of the file. `length` past the end is cut to the end. `offset` equal to the file's size is an empty range (`range.length` 0, an empty body); `offset` greater than the size is refused (below).
+- **`{ suffix }`**: the last `suffix` bytes. A `suffix` larger than the file is the whole file; `suffix: 0` is an empty range at the end (`range` `{ offset: size, length: 0 }`).
+- **The request's `Headers`** (or any `Headers`): its `Range` header is read by the platform, by RFC 9110 section 14. No `Range` header, a unit other than `bytes`, a value that is malformed (`bytes=abc`, `bytes=5-2`, `bytes=`), or more than one range (`bytes=0-1,5-6`): the whole file is read (a server may ignore `Range`; `multipart/byteranges` is not answered). One valid range is that range: `bytes=a-b`, `bytes=a-`, `bytes=-n`, `b` past the end cut to the end, `-n` larger than the file the whole file. A range that cannot be satisfied (its first byte at or past the size; `bytes=-0`; any range of an empty file) is refused (below).
+- **Arguments that are not one of these** (`offset`, `length` or `suffix` not a whole non-negative safe integer: negative, a fraction, `NaN`, infinite, 2^53 or more, a string; `{}`; `suffix` beside `offset` or `length`; a member that is none of these; `range` that is none of the three forms, `null` included): a `TypeError`, and nothing is sent to the host. The same holds of `onlyIf` that is neither `Headers` nor an object of its four members (`etagMatches` and `etagDoesNotMatch` strings, `uploadedBefore` and `uploadedAfter` valid `Date`s), and of `serve`'s `request` that is no `Request`, a `key` that is no string or `init` of the wrong shape.
+- **The refusal of a range**: a failure of the operation, `{ error: { kind: "range-not-satisfiable", size: <the file's whole size in bytes>, message } }`, in the table of failures below (after the operation was allowed and its key found valid, with its entry written and `failed`; it needs the file, so a key with no file answers `null` first). It rejects as the chapter's other failures do: a `PlatformError`, `refused` false, `code` and `kind` `range-not-satisfiable`, `detail` the host's whole object, so that code can write `Content-Range: bytes */<size>`. A condition that did not hold ("onlyIf") is decided before the range, so a request that is not served is never refused for its range; a failed `If-Range` makes the range ignored, so it is never refused either.
+
+**The answer of a `get` that read** is a `StoredFile` as before, plus `range: { offset, length }`, always there. `size` stays the whole file's size and `contentType`, `lastModified`, `etag` and `httpEtag` are the file's. `body` ends after exactly `range.length` bytes, fed by the host in chunks of at most 64 KiB; `arrayBuffer()`, `bytes()`, `text()` and `json()` read that range and nothing else. **The program reads only the bytes of the range from the file**: a read of a few bytes at the end of a file of hundreds of MiB reads, and takes the time and memory of, a few bytes. The file is the one that was open when `get` resolved, as before: a put or a delete meanwhile changes nothing of the body.
+
+**`etag` and `httpEtag`** are on every `FileInfo`. `etag` is an opaque text of at most 64 characters, each of `[0-9a-f]`; `httpEtag` is the same in double quotes. It is a **strong validator** in HTTP's sense: it is the same for every read of an unchanged file (`head`, `get`, `list` and the `put` that made the file all say the same one); it is different after every `put` of the key, also one of the same bytes, and after a `delete` followed by a `put`; and a file changed in place by another hand on the directory has a new one once its size or its modification time changed. It is **not** a hash of the bytes, and nothing is promised of how it is made, only that it is not shown for another file's bytes: two files of different keys may or may not share one.
+
+**`onlyIf`**, a read on a condition. Either the four members or the request's `Headers`:
+
+| Member | Header | Holds when | If it does not hold |
+|---|---|---|---|
+| `etagMatches` | `If-Match` | the file's `etag` is this one (the header: `*`, or a list of entity tags, compared strongly; a weak tag `W/"x"` never matches) | `precondition-failed` |
+| `uploadedBefore` | `If-Unmodified-Since` | `lastModified` is at or before this time, to the second | `precondition-failed` |
+| `etagDoesNotMatch` | `If-None-Match` | the file's `etag` is not this one (the header: `*` never holds for a file that exists; a list is not matched if any of its tags matches; compared weakly, so `W/"x"` matches `"x"`) | `not-modified` |
+| `uploadedAfter` | `If-Modified-Since` | `lastModified` is after this time, to the second | `not-modified` |
+
+- **Order and precedence are RFC 9110 section 13.2.2's**, for a `GET`: `If-Match` is evaluated first, and `If-Unmodified-Since` only when there is no `If-Match` (the same for `etagMatches` and `uploadedBefore`); then `If-None-Match`, and `If-Modified-Since` only when there is no `If-None-Match`. The first that does not hold decides: `precondition-failed` for the first pair, `not-modified` for the second. A date header that does not parse as an HTTP date (`Sun, 06 Nov 1994 08:49:37 GMT`) is ignored, as if it were not sent, and so is a header whose text is empty. A member of the explicit form is the same condition under the same precedence. A key with no file answers `null`, whatever the conditions.
+- **When the conditions do not hold**, `get` resolves to the file's `FileInfo` as an `UnservedFile`: `notServed` says which, there is no `body` and no `range`, and the file is not opened for reading (no open file is counted). Hence `get` with `onlyIf` is typed `StoredFile | UnservedFile | null`.
+- **`If-Range`** is read when both `range` and `onlyIf` are given as `Headers` (the same object or two): when the request has a `Range` that would be read and an `If-Range`, and the `If-Range` validator does not match, the range is ignored and the whole file is read (a `StoredFile` whose `range` is the whole file). The validator is an entity tag in double quotes (matches when it equals `httpEtag`; a weak tag never matches) or an HTTP date (matches when it equals `lastModified` to the second); anything else does not match. `If-Range` without a `Range` is ignored, and so is the explicit form of `onlyIf` (it has no such member). The other four headers are decided first.
+- **A file replaced between two reads is never given as a mix.** Each `get` reads one file as it was when opened. Code that reads two ranges and conditions the second on the first's `etag` (`onlyIf: { etagMatches: first.etag }`, or `If-Match`, or `If-Range` with the first's `ETag`) gets no body (`precondition-failed`) for the second after a replacement, or, with `If-Range`, the whole new file.
+
+**`serve(request, key, init?)`** is on every Storage handle (`read` is enough). It answers a browser's `GET` or `HEAD` of a file with a `Response`; its `get` is made with `range: request.headers` and `onlyIf: request.headers`:
+
+| Request | Status | Headers | Body |
+|---|---|---|---|
+| `GET`, conditions hold, no (usable) range | `200` | `Content-Type` (the file's), `Content-Length` (the file's size), `Accept-Ranges: bytes`, `ETag` (`httpEtag`), `Last-Modified` (HTTP date of `lastModified`) | the file |
+| `GET`, one valid range (the whole file by `bytes=0-` included) | `206` | as `200`, `Content-Length` the bytes sent, and `Content-Range: bytes <first>-<last>/<size>` | the range |
+| `GET` or `HEAD`, `If-None-Match` or `If-Modified-Since` held back | `304` | `Accept-Ranges`, `ETag`, `Last-Modified`; no `Content-Type`, no `Content-Length` | none |
+| `GET` or `HEAD`, `If-Match` or `If-Unmodified-Since` failed | `412` | none of the above is required | none |
+| `GET` or `HEAD`, a range that cannot be satisfied | `416` | `Content-Range: bytes */<size>` | none |
+| no file has the key | `404` | `Content-Type: text/plain; charset=utf-8` | a short text |
+| another method | `405` | `Allow: GET, HEAD`, `Content-Type: text/plain; charset=utf-8` | a short text |
+
+- A range that is no range (none, another unit, malformed, several) is a `200` of the whole file, as `get` reads it. A `206` of the whole file (`bytes=0-` of a file) says `Content-Range: bytes 0-<size - 1>/<size>`; a file of zero bytes is never `206`.
+- `init.headers` (any `HeadersInit`) are added to every answer, `404`, `405`, `304`, `412` and `416` too; **they win over none of the headers named in the table**: an `init` header of the same name (`Content-Type`, `Content-Length`, `Content-Range`, `Accept-Ranges`, `ETag`, `Last-Modified`, `Allow`) is not used, and one that names none of them (`Cache-Control`, `X-...`) is.
+- **`HEAD`** answers what `GET` would, status and headers, with no body. It is one `head` operation when the request has none of `Range`, `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since` and `If-Range`, and otherwise one `get` made as above whose body is never read (and so is given up and counted as `get` is). Either way no byte of the file is read. The answer to a `HEAD` keeps the `Content-Length` the code gave it when that is a number (the length `GET` would send; nothing follows it on the wire), for `serve` and for any answer of the code's own; a `204` and a `304` carry none, as before.
+- The body of a `200` or `206` is the host-fed stream of `get`: **it is sent by the host itself, and is not held to the 8 MiB of a body the code generates** ("What an Application is handed"; the platform sets the framing, `Content-Length` the bytes of the range). A file of 100 MiB is answered whole, or by any range, with memory (the program's and the engine process's) that does not grow with the file's size.
+- **The operation's refusals and failures reject, as `get`'s do**: no Grant, `declared-lower`, an invalid key, `unavailable`, a `limit` and the rest reject `serve` with a `PlatformError`. `serve` turns into a `Response` only the outcomes in the table.
+- `serve` is exactly one host operation (`storage.head` or `storage.get`), and so one Operation log entry.
+
+**Through the raw interface**, `storage.get` takes two more arguments, `range` and `only_if` (snake case, as `content_type` is), and its answer gains members. Header texts are given as the client sent them; **the program parses them, the SDK never does**. A text is at most 4 KiB; a longer one is `malformed`, as the arguments' other faults are.
+
+```js
+env.VM.invoke("storage.get", { resource, key, range: { offset: 100, length: 50 } })
+env.VM.invoke("storage.get", { resource, key, range: { offset: 100 } })        // or { length: 50 }
+env.VM.invoke("storage.get", { resource, key, range: { suffix: 500 } })
+env.VM.invoke("storage.get", { resource, key, range: { header: "bytes=100-149" } })
+env.VM.invoke("storage.get", { resource, key, only_if: { etag_matches, etag_does_not_match,
+                                                          uploaded_before: "2026-12-04T10:15:30Z", uploaded_after: "..." } })
+env.VM.invoke("storage.get", { resource, key, only_if: { headers: { if_match, if_none_match,
+                                                          if_modified_since, if_unmodified_since, if_range } } })
+```
+
+- `range` is exactly one of `{ offset?, length? }` (at least one), `{ suffix }` or `{ header }` (a string); `only_if` is exactly either some of the four members (`etag_matches` and `etag_does_not_match` strings, the times as RFC 3339 in UTC as the metadata writes `last_modified`) or `{ headers }` with some of the five (strings, each a header's text as sent); at least one member of each. Numbers are whole non-negative integers that a JavaScript number holds exactly. A fault in any of these, and a member that is not named here, is `malformed`, with no entry, as "Malformed" says.
+- A `storage.get` that read answers `{ ok: { ...<metadata>, "range": { "offset": <n>, "length": <n> }, "body": <a ReadableStream of exactly `length` bytes> } }`; a file's metadata is, in every answer, `{ "key", "size", "content_type", "last_modified", "etag" }` (the SDK makes `httpEtag`).
+- A `storage.get` whose `range` was `{ header }` and that read also says how the header was taken, `"taking": "part"` when the range was read (the whole file by `bytes=0-` included) and `"taking": "whole"` when there was no usable range or its `If-Range` did not match, so that the SDK's `serve` tells a `206` from a `200` without parsing the header. No other answer has the member.
+- A `storage.get` whose conditions did not hold answers `{ ok: { ...<metadata>, "not_served": "not-modified" | "precondition-failed" } }`: no `body`, no `range`.
+- A range that cannot be satisfied answers `{ error: { kind: "range-not-satisfiable", size, message } }`.
+
+**The Operation log.** Each of these is the one entry of its `get`, written and completed as the chapter says (a `get` ends when the file is open or the decision is taken). Only the statement is new; no field holds a byte of the file:
+
+| What the `get` did | `statement` | `outcome`, `rows` |
+|---|---|---|
+| read, no `range` argument, or a `Range` header that was ignored or an `If-Range` that did not match | `get "<key>"` as before | `allowed`, 1 |
+| read a range (every form, the whole file by `bytes=0-` or a `suffix` of the size included) | `get "<key>" range <offset> <length>`, the range actually read, resolved against the size (`get "a.bin" range 100 50`; an empty range `range 1000 0`) | `allowed`, 1 |
+| conditions did not hold | `get "<key>" not-modified` or `get "<key>" precondition-failed` (the word of `notServed`), whatever `range` was asked | `allowed`, 1 (the file is there, its metadata answered) |
+| a range that cannot be satisfied | `get "<key>"` | `failed`, `error` `range-not-satisfiable`, `rows` null |
+| no file | `get "<key>"` | `allowed`, 0 |
+
+`serve` is recorded as the `get` or `head` it made, so a `206` is `get "<key>" range <offset> <length>` and a `304` is `get "<key>" not-modified`. `head` is as before. The program's `host-call` records name `storage.get` or `storage.head`.
+
+**Not in this ticket**: streaming a body the code generates (a `ReadableStream` of its own stays whole and at most 8 MiB, as "What an Application is handed" says; the other half of the ticket that split this one off keeps it), several ranges in one answer (`multipart/byteranges`), ranged or resumable uploads, conditional writes, S3 (ADR 0019), and a trial in a real Safari or iOS player (the product owner tries it on a phone: the tests drive HTTP as a player does, with the requests it sends).
+
+**The local run** (`vibe dev` and `vibe request`) does all of it on `.vibe/local/storage/<name>/`: a ranged `get`, `etag`, `onlyIf` and `serve` answer as an installation does, and `vibe request --header "range: bytes=0-3"` is answered `206` by an Application that calls `serve`.
+
 ### The local loop
 
 - **A local Storage for each pulled Storage Resource** (each `resources/<name>/storage.json` the tool wrote): the folder `.vibe/local/storage/<name>/` of the project's local state, made by the first local run after the Resource was pulled (whether or not that run's request touches it; a Resource pulled while `vibe dev` runs has its folder, and its entry in `storages`, from `vibe dev`'s next rebuild on, as if `vibe dev` had been started after the pull), with the same backend, rules and bounds as an installation (a key the rules refuse is refused there too) (its `.vibe-resource` and `.vibe-staging/` included), registered under its name with the contact of `storage.json`. A Storage Resource the Manifest declares and that is not pulled is not registered: its operations are refused `not-registered`, as for a database. One no longer pulled has its folder removed by the next run. No longer pulled means that `resources/<name>/storage.json` is not there: one that is there and cannot be read, is not the tool's, or is a link, is a warning of the run with the reason `storage-file-unusable`, naming the file (the Resource is not registered for that run), and its folder is left as it is, by `vibe local reset` too. A `resources/<name>/` that holds both a `storage.json` and a database's pulled files is taken as the kind the Manifest declares for `<name>`, by the local run and by the page `/_vm/test-user` alike.
@@ -3279,6 +3413,7 @@ What a test shows, with a hostile fixture Application of its own that calls the 
 - The output of `vibe request`, `vibe dev`'s `rebuilt` line and `vibe local reset` gain `"storages": [ { "resource", "directory": ".vibe/local/storage/<name>", "made": <bool> } ]`, every pulled Storage Resource, in the order of their names; `made` is true only when this run made the folder because it was not there (so `vibe local reset`, which empties a folder and keeps it, says `false` for a folder that was there). `operations` holds the Storage operations' entries like any. In words, one line for each.
 - What the Application puts there stays from one run to the next and while `vibe dev` runs. A file the Builder or the Coding agent places in the folder by hand is a file of the local Storage (the way to give it test files). `vibe local reset` empties every local Storage folder (but keeps it).
 - `vibe dev`'s page `/_vm/test-user` shows, for each pulled Resource, Storage ones included, the access each test User's Groups give.
+- **A ranged `get`, `etag`, `onlyIf` and `serve`** are in the local Storage as in an installation ("Reading part of a file, and reading on a condition"): on `.vibe/local/storage/<name>/`, with the same answers, the same Operation log entries (in the output's `operations`) and a body fed by the program, not read whole.
 - On a disk that does not tell letter case apart (macOS's default), `Report.pdf` and `report.pdf` are one file locally; they are two in an installation.
 
 ### Installing
@@ -3294,7 +3429,7 @@ What a test shows, with a hostile fixture Application of its own that calls the 
 
 ### The instruction file
 
-From this ticket on the template's `AGENTS.md` names `ctx.user().storage(name)` beside `ctx.user().db(name)`, says that a Storage Resource is declared with `kind: "storage"` and pulled with `vibe pull` like a database, that a file is named by a key (`/` between folders, no `..`, no leading `/`), that a file's body is a stream (`file.body`, or `await file.text()` / `json()` / `arrayBuffer()` for a small one), that a download is `new Response(file.body)` and an upload is `put(key, request.body)`, that a file is at most 5 GiB, that `get` and `head` answer `null` when there is no file, and that in the local run files are in `.vibe/local/storage/<name>/`, where test files may be placed by hand.
+From this ticket on the template's `AGENTS.md` names `ctx.user().storage(name)` beside `ctx.user().db(name)`, says that a Storage Resource is declared with `kind: "storage"` and pulled with `vibe pull` like a database, that a file is named by a key (`/` between folders, no `..`, no leading `/`), that a file's body is a stream (`file.body`, or `await file.text()` / `json()` / `arrayBuffer()` for a small one), that a download is `new Response(file.body)`, that a browser's `<audio>`, `<video>` or download with `Range` is answered by `return files.serve(request, key)` (and part of a file is read with `get(key, { range })`), and an upload is `put(key, request.body)`, that a file is at most 5 GiB, that `get` and `head` answer `null` when there is no file, and that in the local run files are in `.vibe/local/storage/<name>/`, where test files may be placed by hand.
 
 ### What this does not close
 
@@ -3302,7 +3437,7 @@ From this ticket on the template's `AGENTS.md` names `ctx.user().storage(name)` 
 - **An Application's own storage** (as its own database is its own): only shared Storage Resources.
 - **Serving a stored file from an address without code**: a file reaches a User only through the Application's code ("Static files" is a Version's own files).
 - **Rules per folder or per file**: a Grant covers the whole Resource; a company that needs two rules registers two Resources.
-- **Ranges** (reading part of a file), **resumable or multipart uploads**, **an upload that outlives its request** (a put is bounded by the request's 30 seconds), appending, renaming, and conditional writes (create only if absent, replace only if unchanged). A copy is now possible (`put(k2, (await get(k1)).body)`) but is not one atomic server-side operation: the second file can differ from the first if a put lands between the two calls.
+- **Ranges of an upload** and **resumable or multipart uploads** (reading part of a file is "Reading part of a file, and reading on a condition"), **an upload that outlives its request** (a put is bounded by the request's 30 seconds), appending, renaming, and conditional writes (create only if absent, replace only if unchanged). A copy is now possible (`put(k2, (await get(k1)).body)`) but is not one atomic server-side operation: the second file can differ from the first if a put lands between the two calls.
 - **A response the Application's code generates as a stream** (a `ReadableStream` it makes, a `TransformStream`'s output): it stays whole and at most 8 MiB, as before ("What an Application is handed").
 - **Quotas** set by the platform: the disk's own and `full`.
 - **A share for each Application** of the program's 512 open files and of its file threads: they are first come, so Applications that hold many bodies open can make another's operations wait and then fail `unavailable` (each request is still held to its 16). The ticket "Resources and Grants in full" is where a platform's limits for each Application belong.

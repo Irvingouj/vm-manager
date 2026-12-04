@@ -520,6 +520,11 @@ export default defineApp(manifest, {
     attempt(`files[${i}]`, () => wire.fileOf({ ...sample, body: new ReadableStream() }));
     if (typeof sample.body?.$stream !== "number") problems.push(`files[${i}]: the body is not the marker { $stream: id }`);
   }
+  for (const [i, sample] of samples.unserved.entries()) {
+    // `storage.get` whose condition did not hold: the metadata and `not_served`, no body.
+    const unserved = attempt(`unserved[${i}]`, () => wire.unservedOf(sample));
+    if (unserved === undefined || sample.body !== undefined || sample.range !== undefined) problems.push(`unserved[${i}]: not an answer with a not_served and no body or range`);
+  }
   for (const [i, sample] of samples.lists.entries()) attempt(`lists[${i}]`, () => wire.listOf(sample.ok));
   for (const [i, sample] of samples.histories.entries()) {
     const history = attempt(`histories[${i}]`, () => wire.historyOf(sample.ok));
@@ -631,6 +636,12 @@ export default defineApp(manifest, {
     const files = ctx.user().storage("marketing");
     await attempt("head", async () => files.head("a"));
     await attempt("get", async () => files.get("a"));
+    await attempt("get with a range", async () => files.get("a", { range: { offset: 100, length: 50 } }));
+    await attempt("get with a suffix", async () => files.get("a", { range: { suffix: 500 } }));
+    await attempt("get with a range header", async () => files.get("a", { range: new Headers({ range: "bytes=100-149" }) }));
+    await attempt("get on a condition", async () => files.get("a", { onlyIf: { etagMatches: "e", uploadedBefore: new Date(0) } }));
+    await attempt("get on the conditions of a request", async () => files.get("a", { onlyIf: new Headers({ "if-match": "*" }) }));
+    await attempt("get by range and on a condition", async () => files.get("a", { range: new Headers({ range: "bytes=0-9" }), onlyIf: new Headers({ "if-range": "x" }) }));
     await attempt("delete", async () => files.delete("a"));
     await attempt("put", async () => files.put("a", "text"));
     await attempt("put with a content type", async () => files.put("a", "text", { contentType: "text/plain" }));

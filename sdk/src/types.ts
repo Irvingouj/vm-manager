@@ -165,6 +165,8 @@ interface FailureFields {
   readonly statement: { readonly reason: StatementReason };
   /** A Storage key broke a rule. */
   readonly "invalid-key": { readonly rule: KeyRule };
+  /** A `get`'s range starts past the end of the file: the file's whole size in bytes. */
+  readonly "range-not-satisfiable": { readonly size: number };
 }
 
 type FailureExtra<K extends FailureKind> = K extends keyof FailureFields ? FailureFields[K] : unknown;
@@ -426,6 +428,20 @@ export interface FileInfo {
   readonly contentType: string;
   /** The time of the file's last change, to the second. */
   readonly lastModified: Date;
+  /**
+   * A strong validator: at most 64 characters of [0-9a-f], opaque. The same
+   * for every read of an unchanged file, new after every `put` of the key;
+   * not a hash of the bytes.
+   */
+  readonly etag: string;
+  /** `etag` in double quotes, ready for an `ETag` header. */
+  readonly httpEtag: string;
+}
+
+/** The bytes a read holds: `length` of them from `offset`. */
+export interface ByteRange {
+  readonly offset: number;
+  readonly length: number;
 }
 
 /**
@@ -433,10 +449,12 @@ export interface FileInfo {
  * host feeds as the code reads it, in chunks of at most 64 KiB: the file
  * never enters the Application's memory whole unless the code reads it
  * so. It is the file as it was when it was opened, and ends after
- * exactly `size` bytes.
+ * exactly `range.length` bytes.
  */
 export interface StoredFile extends FileInfo {
-  /** The file's bytes, fed by the host as it is read: a Response's body as it is. */
+  /** The bytes this read holds; a whole read: `{ offset: 0, length: size }`. */
+  readonly range: ByteRange;
+  /** The file's bytes (the range's), fed by the host as it is read: a Response's body as it is. */
   readonly body: ReadableStream<Uint8Array>;
   /** True once the body began to be read. */
   readonly bodyUsed: boolean;
@@ -450,6 +468,59 @@ export interface StoredFile extends FileInfo {
   bytes(): Promise<Uint8Array>;
   text(): Promise<string>;
   json(): Promise<unknown>;
+}
+
+/**
+ * What a `get` answers when its `onlyIf` did not hold: the file's metadata,
+ * which condition, and no body and no readers (`"body" in file` tells it
+ * from a `StoredFile`).
+ */
+export interface UnservedFile extends FileInfo {
+  readonly notServed: "not-modified" | "precondition-failed";
+}
+
+/**
+ * The part of a file to read: `offset` (0 without it) and `length` (to the
+ * end without it), at least one; or the last `suffix` bytes; or a request's
+ * `Headers`, whose `Range` header the platform reads (RFC 9110 section 14).
+ * Each number a whole non-negative safe integer.
+ */
+export type StorageRange =
+  | { readonly offset: number; readonly length?: number }
+  | { readonly offset?: number; readonly length: number }
+  | { readonly suffix: number }
+  | Headers;
+
+/**
+ * The condition to read on: the four members, or a request's `Headers`
+ * (`If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`
+ * and, with a `Range` header read, `If-Range`; RFC 9110 section 13).
+ */
+export type StorageOnlyIf =
+  | {
+      readonly etagMatches?: string;
+      readonly etagDoesNotMatch?: string;
+      readonly uploadedBefore?: Date;
+      readonly uploadedAfter?: Date;
+    }
+  | Headers;
+
+/** `get`'s options, without a condition: its answer is a `StoredFile`. */
+export interface ReadOptions {
+  readonly range?: StorageRange;
+  readonly onlyIf?: undefined;
+}
+
+/** `get`'s options with a condition: its answer may be an `UnservedFile`. */
+export interface ConditionalReadOptions {
+  readonly range?: StorageRange;
+  readonly onlyIf: StorageOnlyIf;
+}
+
+/** What `serve` adds to every answer. */
+export interface ServeInit {
+  /** Added to every answer; none of the headers `serve` itself sets is replaced by one of these. */
+  readonly headers?: HeadersInit;
 }
 
 export interface ListOptions {
@@ -506,8 +577,20 @@ export type FilesDeclaredAtRead<N extends string> =
 export interface ReadOnlyStorage<N extends string = string> {
   /** The file's metadata, or null when no file has the key. */
   head(key: string): Promise<FileInfo | null>;
-  /** The file read whole, or null when no file has the key. */
-  get(key: string): Promise<StoredFile | null>;
+  /**
+   * The file, or part of it by `options.range`, or null when no file has the
+   * key. With `options.onlyIf` the answer may be an `UnservedFile` instead.
+   * A range past the end rejects with a `PlatformError` of `range-not-satisfiable`.
+   */
+  get(key: string, options?: ReadOptions): Promise<StoredFile | null>;
+  get(key: string, options: ConditionalReadOptions): Promise<StoredFile | UnservedFile | null>;
+  /**
+   * Answers a browser's `GET` or `HEAD` of the file: `200`, `206` with
+   * `Content-Range`, `304`, `412`, `416`, `404` or `405`, with the headers a
+   * player needs, in one host operation. The file is never in the
+   * Application's memory.
+   */
+  serve(request: Request, key: string, init?: ServeInit): Promise<Response>;
   /** A page of the keys beginning with the prefix, in the byte order of their UTF-8. */
   list(options?: ListOptions): Promise<FileList>;
   put(this: FilesDeclaredAtRead<N>, key: string, body: FileBody, options?: PutOptions): Promise<FileInfo>;

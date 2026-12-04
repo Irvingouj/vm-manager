@@ -77,13 +77,14 @@ use super::files::Files;
 use super::key::{self, KEY_BYTES, Key, SEGMENTS};
 use super::{
     Backend, CHUNK, CONTENT_TYPE_ATTRIBUTE, CONTENT_TYPE_BYTES, Delimiter, FILE_BYTES, Failure,
-    GivenUp, Kind, ListQuery, Metadata, OPERATION_TIME, Op, PAGE, Page, Position, Source,
-    Unreachable, Until, content_type_of, is_content_type,
+    GivenUp, Got, Kind, ListQuery, Metadata, NotServed, OPERATION_TIME, Op, PAGE, Page, Position,
+    Reading, Source, Unreachable, Until, content_type_of, etag_of, is_content_type,
 };
 use crate::answer::RefusalReason;
 use crate::application_name::ApplicationName;
 use crate::boundary::BodyMessage;
 use crate::disk;
+use crate::http_read::{Span, Taking, Verdict};
 use crate::log;
 use crate::random;
 use crate::resource_name::ResourceName;
@@ -908,6 +909,17 @@ fn content_type(fd: BorrowedFd<'_>, key: &str) -> String {
     content_type_of(key).to_owned()
 }
 
+/// The entity tag of the file `stat` describes: its inode, its modification
+/// time and its size, from the `fstat` the operation already made.
+fn etag(stat: &Stat) -> String {
+    etag_of(
+        stat.st_ino,
+        stat.st_mtime,
+        u32::try_from(stat.st_mtime_nsec).unwrap_or(0),
+        u64::try_from(stat.st_size).unwrap_or(0),
+    )
+}
+
 fn metadata(key: String, fd: BorrowedFd<'_>, stat: &Stat) -> Metadata {
     let content_type = content_type(fd, &key);
     Metadata {
@@ -915,7 +927,21 @@ fn metadata(key: String, fd: BorrowedFd<'_>, stat: &Stat) -> Metadata {
         size: u64::try_from(stat.st_size).unwrap_or(0),
         content_type,
         modified: crate::calendar::Timestamp::from_unix_seconds(stat.st_mtime),
+        etag: etag(stat),
     }
+}
+
+/// What a get found in the directory, decided.
+enum Found {
+    /// To be read: the descriptor, the metadata, and what of it.
+    Read {
+        file: OwnedFd,
+        metadata: Metadata,
+        taking: Taking,
+        span: Span,
+    },
+    NotServed(Metadata, NotServed),
+    NotSatisfiable(Metadata),
 }
 
 impl Backend for Directory {
@@ -940,10 +966,12 @@ impl Backend for Directory {
     fn get<'a>(
         &'a self,
         key: Key,
+        reading: Reading,
         until: Until,
         application: &'a ApplicationName,
-    ) -> Op<'a, Option<super::Opened>> {
+    ) -> Op<'a, Option<Got>> {
         let files = Arc::clone(&self.files);
+        let range_from = reading.range_from();
         Box::pin(async move {
             let found = self
                 .on_files(until, application, move |opened| {
@@ -958,26 +986,61 @@ impl Backend for Directory {
                     if metadata.size > FILE_BYTES {
                         return Err(Failure::Bytes);
                     }
-                    Ok(Some((fd, metadata)))
+                    // Decided against the file as it is now: a read that is
+                    // not to be served is answered here, and the descriptor
+                    // closed with this job, never handed to a reader.
+                    Ok(Some(match reading.decide(&metadata) {
+                        Verdict::Read(taking) => {
+                            let span = match taking {
+                                Taking::Whole => Span {
+                                    offset: 0,
+                                    length: metadata.size,
+                                },
+                                Taking::Part(span) => span,
+                            };
+                            Found::Read {
+                                file: fd,
+                                metadata,
+                                taking,
+                                span,
+                            }
+                        }
+                        Verdict::NotModified => Found::NotServed(metadata, NotServed::NotModified),
+                        Verdict::PreconditionFailed => {
+                            Found::NotServed(metadata, NotServed::PreconditionFailed)
+                        }
+                        Verdict::NotSatisfiable => Found::NotSatisfiable(metadata),
+                    }))
                 })
                 .await?;
-            let Some((fd, metadata)) = found else {
-                return Ok(None);
-            };
-            // The file is opened; the get has ended. The reader gives the
-            // file as it was when it was opened — a rename never changes
-            // what an open descriptor reads — a chunk at a time.
-            let size = metadata.size;
-            Ok(Some(super::Opened {
-                metadata,
-                reader: Arc::new(FileReader {
-                    file: Arc::new(fd),
-                    size,
-                    at: Mutex::new(0),
-                    files,
-                    application: application.clone(),
-                }),
-            }))
+            Ok(match found {
+                None => None,
+                Some(Found::NotServed(metadata, why)) => Some(Got::NotServed(metadata, why)),
+                Some(Found::NotSatisfiable(metadata)) => Some(Got::NotSatisfiable(metadata)),
+                // The file is opened; the get has ended. The reader gives
+                // the bytes asked for of the file as it was when it was
+                // opened — a rename never changes what an open descriptor
+                // reads — a chunk at a time.
+                Some(Found::Read {
+                    file: fd,
+                    metadata,
+                    taking,
+                    span,
+                }) => Some(Got::Opened(super::Opened {
+                    metadata,
+                    reader: Arc::new(FileReader {
+                        file: Arc::new(fd),
+                        start: span.offset,
+                        length: span.length,
+                        at: Mutex::new(0),
+                        files,
+                        application: application.clone(),
+                    }),
+                    taking,
+                    span,
+                    range_from,
+                })),
+            })
         })
     }
 
@@ -1396,6 +1459,7 @@ fn land_now(
             key: key.into_string(),
             size: u64::try_from(stat.st_size).unwrap_or(0),
             modified: crate::calendar::Timestamp::from_unix_seconds(stat.st_mtime),
+            etag: etag(&stat),
         });
     }
     Err(Failure::Unavailable)
@@ -1447,12 +1511,16 @@ fn rename_onto(
 
 /// A file opened by a get, as the host reads its body: each read one
 /// `pread` job on the file threads, at the reader's own place (never the
-/// descriptor's), a chunk of at most [`CHUNK`]. Ends after exactly the
-/// size the file was opened with; a file found shorter while it is read
-/// fails, never ended as if whole.
+/// descriptor's), a chunk of at most [`CHUNK`]. Reads `length` bytes from
+/// `start` and no others, and ends after exactly that many; a file found
+/// shorter while it is read fails, never ended as if whole.
 struct FileReader {
     file: Arc<OwnedFd>,
-    size: u64,
+    /// Where in the file the bytes asked for begin.
+    start: u64,
+    /// How many bytes were asked for.
+    length: u64,
+    /// How many of them were read.
     at: Mutex<u64>,
     files: Arc<Files>,
     /// Whose body this is: its reads count against its Application's
@@ -1468,9 +1536,10 @@ impl super::Reader for FileReader {
         // body's pump is the only reader, so the place is this reader's
         // alone.
         let at = *self.at.lock();
-        let size = self.size;
+        let start = self.start;
+        let length = self.length;
         Box::pin(async move {
-            let room = size.saturating_sub(at);
+            let room = length.saturating_sub(at);
             if room == 0 {
                 // The whole file was read: its exact end.
                 return Ok(super::Read::End);
@@ -1487,7 +1556,9 @@ impl super::Reader for FileReader {
                     while let Some(rest) = buffer.get_mut(filled..)
                         && !rest.is_empty()
                     {
-                        let place = at + u64::try_from(filled).unwrap_or(u64::MAX);
+                        let place = start
+                            .saturating_add(at)
+                            .saturating_add(u64::try_from(filled).unwrap_or(u64::MAX));
                         match pread(&file, rest, place) {
                             // The file was shortened while it was read: it
                             // fails, never ended as if whole.

@@ -92,6 +92,10 @@
     "reason": "the platform's own glue between the runtime and the program: not for Application code"
   },
   {
+    "name": "__bounded",
+    "reason": "the platform's own glue between the runtime and the program: not for Application code"
+  },
+  {
     "name": "__formatArg",
     "reason": "the platform's own glue between the runtime and the program: not for Application code"
   },

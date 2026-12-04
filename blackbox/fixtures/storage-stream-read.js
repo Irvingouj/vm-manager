@@ -17,6 +17,13 @@
 //                   read: { length, digest, chunks, maxChunk } } }
 //       (read.failed when the stream failed while it was read, with
 //       read.length the bytes before it did)
+//   /read-with { resource, key, range, only_if, bytes }
+//       get with these arguments beside resource and key (CONTRACT.md,
+//       "Storage: Reading part of a file, and reading on a condition");
+//       an answer that has a body is read to its end as /read does, and
+//       `bytesB64` holds the bytes when `bytes` is true (small ranges
+//       only); { answer: { ok: <metadata>, hasBody, isStream, read,
+//       bytesB64 } }; an answer that is not { ok: <object> } as it came
 //   /read-slow { resource, key, pauseMs }
 //       as /read, a pause before each chunk
 //   /get-unread { resource, key }
@@ -97,7 +104,28 @@ function metadataOf(ok) {
   return c;
 }
 
-async function readAll(body, pauseMs, pauseOnce) {
+const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+// Standard base64 with padding.
+function base64(bytes) {
+  let out = "";
+  let i = 0;
+  for (; i + 2 < bytes.length; i += 3) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out += ALPHABET[(n >> 18) & 63] + ALPHABET[(n >> 12) & 63] + ALPHABET[(n >> 6) & 63] + ALPHABET[n & 63];
+  }
+  const rest = bytes.length - i;
+  if (rest === 1) {
+    const n = bytes[i] << 16;
+    out += ALPHABET[(n >> 18) & 63] + ALPHABET[(n >> 12) & 63] + "==";
+  } else if (rest === 2) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8);
+    out += ALPHABET[(n >> 18) & 63] + ALPHABET[(n >> 12) & 63] + ALPHABET[(n >> 6) & 63] + "=";
+  }
+  return out;
+}
+
+async function readAll(body, pauseMs, pauseOnce, collect) {
   const isStream = typeof ReadableStream !== "undefined" && body instanceof ReadableStream;
   const read = { isStream, length: 0, digest: fnvStart(), chunks: 0, maxChunk: 0 };
   if (!isStream) {
@@ -114,6 +142,7 @@ async function readAll(body, pauseMs, pauseOnce) {
       read.length += bytes.length;
       read.maxChunk = Math.max(read.maxChunk, bytes.length);
       read.digest = fnvBytes(read.digest, bytes);
+      if (collect) collect.push(bytes);
       if (pauseMs) await sleep(pauseMs);
       if (pauseOnce && read.chunks === 1) await sleep(pauseOnce);
     }
@@ -133,6 +162,28 @@ globalThis.default = {
         if (!answer || !answer.ok) return json({ answer });
         const read = await readAll(answer.ok.body, 0);
         return json({ answer: { ok: metadataOf(answer.ok), isStream: read.isStream, read } });
+      }
+      case "/read-with": {
+        const args = { resource: b.resource, key: b.key };
+        if (b.range !== undefined) args.range = b.range;
+        if (b.only_if !== undefined) args.only_if = b.only_if;
+        const answer = await call("storage.get", args);
+        if (!answer || !answer.ok) return json({ answer });
+        const hasBody = "body" in answer.ok;
+        if (!hasBody) return json({ answer: { ok: metadataOf(answer.ok), hasBody, isStream: false } });
+        const collected = [];
+        const read = await readAll(answer.ok.body, 0, 0, b.bytes ? collected : null);
+        let bytesB64 = null;
+        if (b.bytes) {
+          const all = new Uint8Array(read.length);
+          let at = 0;
+          for (const piece of collected) {
+            all.set(piece, at);
+            at += piece.length;
+          }
+          bytesB64 = base64(all);
+        }
+        return json({ answer: { ok: metadataOf(answer.ok), hasBody, isStream: read.isStream, read, bytesB64 } });
       }
       case "/read-slow": {
         const answer = await call("storage.get", { resource: b.resource, key: b.key });

@@ -117,3 +117,104 @@ export function listWithText(files) {
 export function listWithNumberPrefix(files) {
   return files.list({ prefix: 5 });
 }
+
+// Reads by range and on a condition with arguments the types refuse
+// (CONTRACT.md, "Storage: Reading part of a file, and reading on a
+// condition"): each is a `TypeError`, and nothing is sent to the host. The
+// route `/range-type-error` of src/index.ts calls them and
+// blackbox/tests/storage_range.rs asserts what the SDK does.
+
+/**
+ * A `range` argument that is none of the forms the contract gives.
+ * @param {string} name
+ * @returns {{ known: boolean, value?: unknown }}
+ */
+export function badRange(name) {
+  switch (name) {
+    case "offset-negative":
+      return { known: true, value: { offset: -1 } };
+    case "offset-fraction":
+      return { known: true, value: { offset: 1.5 } };
+    case "offset-nan":
+      return { known: true, value: { offset: Number.NaN } };
+    case "offset-infinity":
+      return { known: true, value: { offset: Number.POSITIVE_INFINITY } };
+    case "offset-unsafe":
+      return { known: true, value: { offset: 2 ** 53 } };
+    case "offset-string":
+      return { known: true, value: { offset: "1" } };
+    case "length-negative":
+      return { known: true, value: { offset: 0, length: -1 } };
+    case "length-fraction":
+      return { known: true, value: { length: 0.5 } };
+    case "suffix-negative":
+      return { known: true, value: { suffix: -1 } };
+    case "suffix-fraction":
+      return { known: true, value: { suffix: 2.5 } };
+    case "suffix-string":
+      return { known: true, value: { suffix: "3" } };
+    case "empty":
+      return { known: true, value: {} };
+    case "suffix-and-offset":
+      return { known: true, value: { suffix: 1, offset: 1 } };
+    case "suffix-and-length":
+      return { known: true, value: { suffix: 1, length: 1 } };
+    case "unknown-member":
+      return { known: true, value: { offset: 1, whence: "end" } };
+    case "number":
+      return { known: true, value: 5 };
+    case "null":
+      return { known: true, value: null };
+    case "string":
+      return { known: true, value: "bytes=0-1" };
+    case "array":
+      return { known: true, value: [0, 1] };
+    default:
+      return { known: false };
+  }
+}
+
+/**
+ * An `onlyIf` argument that is neither `Headers` nor the four members.
+ * @param {string} name
+ * @returns {{ known: boolean, value?: unknown }}
+ */
+export function badOnlyIf(name) {
+  switch (name) {
+    case "number":
+      return { known: true, value: 5 };
+    case "null":
+      return { known: true, value: null };
+    case "string":
+      return { known: true, value: "*" };
+    case "etag-number":
+      return { known: true, value: { etagMatches: 1 } };
+    case "etag-null":
+      return { known: true, value: { etagDoesNotMatch: null } };
+    case "date-string":
+      return { known: true, value: { uploadedBefore: "2026-12-04T10:15:30Z" } };
+    case "date-number":
+      return { known: true, value: { uploadedAfter: 1764843330000 } };
+    case "date-invalid":
+      return { known: true, value: { uploadedBefore: new Date(Number.NaN) } };
+    case "unknown-member":
+      return { known: true, value: { etagMatches: "a", ifMatch: "a" } };
+    default:
+      return { known: false };
+  }
+}
+
+/** @returns {Promise<unknown>} */
+export function getWithRange(files, key, range) {
+  return files.get(key, { range });
+}
+
+/** @returns {Promise<unknown>} */
+export function getWithOnlyIf(files, key, onlyIf) {
+  return files.get(key, { onlyIf });
+}
+
+/** `serve` with whatever arguments are given. @returns {Promise<unknown>} */
+export function serveWith(files, ...args) {
+  return files.serve(...args);
+}

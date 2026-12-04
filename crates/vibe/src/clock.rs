@@ -28,9 +28,30 @@ pub fn unix_micros() -> Result<i64, ClockError> {
     i64::try_from(since.as_micros()).map_err(|_| ClockError)
 }
 
+/// Whole seconds since the Unix epoch of `time` (before it, negative): a
+/// time that was read from text (an HTTP date), not the clock's own.
+#[must_use]
+pub fn unix_seconds_of(time: SystemTime) -> Option<i64> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_secs()).ok(),
+        Err(before) => i64::try_from(before.duration().as_secs())
+            .ok()?
+            .checked_neg(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{unix_micros, unix_millis};
+    use super::{UNIX_EPOCH, unix_micros, unix_millis, unix_seconds_of};
+
+    #[test]
+    fn a_time_read_from_text_is_its_seconds_since_the_epoch() {
+        let at = |seconds| UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        assert_eq!(unix_seconds_of(at(784_111_777)), Some(784_111_777));
+        assert_eq!(unix_seconds_of(UNIX_EPOCH), Some(0));
+        let before = UNIX_EPOCH - std::time::Duration::from_secs(5);
+        assert_eq!(unix_seconds_of(before), Some(-5));
+    }
 
     #[test]
     fn the_clock_reads_after_2020() {

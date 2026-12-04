@@ -62,14 +62,15 @@ use crate::application_name::ApplicationName;
 use crate::body_streams::{BodyStreams, StreamId};
 use crate::boundary::BodyMessage;
 use crate::calendar::Seconds;
+use crate::http_read::Taking;
 use crate::log;
 use crate::oplog::{Ending, Entry, Operation, OperationLog, Outcome};
 use crate::resources::ResourceKind;
 use crate::runner::InFlight;
 use crate::storage::bodies::Place;
 use crate::storage::{
-    BODY_FAILED, Backend, Delimiter, FILE_BYTES, Failure, Guard, Key, ListQuery, Metadata,
-    OPERATION_TIME, Opened, Page, Read, Source, Storage, Until, key as keys,
+    BODY_FAILED, Backend, Delimiter, FILE_BYTES, Failure, Got, Guard, Key, ListQuery, Metadata,
+    OPERATION_TIME, Opened, Page, RangeFrom, Read, Reading, Source, Storage, Until, key as keys,
 };
 use crate::task::OwnedTask;
 use crate::version_number::VersionNumber;
@@ -113,7 +114,8 @@ impl Op {
     /// The shape of its arguments.
     fn shape(self) -> Shape {
         match self {
-            Self::Head | Self::Get | Self::Delete => Shape::Key,
+            Self::Head | Self::Delete => Shape::Key,
+            Self::Get => Shape::Get,
             Self::Put => Shape::Put,
             Self::List => Shape::List,
         }
@@ -152,7 +154,7 @@ impl NotChecked {
 /// delimiter.
 fn statement(op: Op, asked: &Asked) -> String {
     match asked {
-        Asked::Key(key) | Asked::Put { key, .. } => {
+        Asked::Key(key) | Asked::Get { file: key, .. } | Asked::Put { key, .. } => {
             format!("{} {}", op.word(), keys::quoted(key))
         }
         Asked::List {
@@ -354,7 +356,7 @@ impl Dispatched for StorageWork {
 /// in its own right, in [`StorageWork::run_put`]).
 pub(super) enum Done {
     Head(Option<Metadata>),
-    Get(Option<Opened>),
+    Get(Option<Got>),
     Delete,
     /// The page, and its cursor sealed.
     List(Page, Option<String>),
@@ -370,7 +372,7 @@ struct PutWork {
 /// What an operation asks once its key is taken.
 enum Checked {
     Head(Key),
-    Get(Key),
+    Get(Key, Reading),
     Delete(Key),
     Put(PutWork),
     List(ListQuery),
@@ -383,6 +385,7 @@ pub(super) fn info_of(metadata: &Metadata) -> wire::Info<'_> {
         size: metadata.size,
         content_type: &metadata.content_type,
         last_modified: Seconds(metadata.modified),
+        etag: &metadata.etag,
     }
 }
 
@@ -432,6 +435,13 @@ impl StorageWork {
 
     async fn finish(&self, id: i64, ending: &Ending<'_>) {
         if let Err(error) = self.log.finish(id, ending).await {
+            self.unlogged(&error);
+        }
+    }
+
+    /// The same, with the statement the operation found out only now.
+    async fn finish_stating(&self, id: i64, statement: &str, ending: &Ending<'_>) {
+        if let Err(error) = self.log.finish_stating(id, statement, ending).await {
             self.unlogged(&error);
         }
     }
@@ -532,10 +542,13 @@ impl StorageWork {
         match (self.op, asked) {
             (op, Asked::Key(key)) => match Key::new(key) {
                 Ok(key) => Ok(match op {
-                    Op::Get => Checked::Get(key),
                     Op::Delete => Checked::Delete(key),
                     _ => Checked::Head(key),
                 }),
+                Err(rule) => Err(invalid(rule)),
+            },
+            (_, Asked::Get { file, reading }) => match Key::new(file) {
+                Ok(key) => Ok(Checked::Get(key, reading)),
                 Err(rule) => Err(invalid(rule)),
             },
             (
@@ -669,7 +682,7 @@ impl StorageWork {
             return Said::refusal(&Refusal::application_disabled());
         };
         match done {
-            Ok(Done::Get(Some(opened))) => {
+            Ok(Done::Get(Some(Got::Opened(opened)))) => {
                 // The file is open: the entry ends here, however much of
                 // the body is read afterwards. The body is a stream the
                 // host feeds, a chunk a read job on the file threads, its
@@ -677,7 +690,13 @@ impl StorageWork {
                 // that feeds it — given back when it was read to its end
                 // or cancelled, at the request's end, or, for a body
                 // given back unread, when its sending ends.
-                let Opened { metadata, reader } = opened;
+                let Opened {
+                    metadata,
+                    reader,
+                    taking,
+                    span,
+                    range_from,
+                } = opened;
                 let ended = Ending {
                     outcome: Outcome::Allowed,
                     error: None,
@@ -685,20 +704,56 @@ impl StorageWork {
                     duration,
                     began_nothing: false,
                 };
-                self.finish(id, &ended).await;
+                // A range is said in the statement as it was read,
+                // resolved against the size.
+                match taking {
+                    Taking::Whole => self.finish(id, &ended).await,
+                    Taking::Part(span) => {
+                        let said =
+                            format!("{} range {} {}", self.statement, span.offset, span.length);
+                        self.finish_stating(id, &said, &ended).await;
+                    }
+                }
                 // A get always opened a body and so always holds a place;
                 // one without is answered `unavailable` rather than with a
                 // body nobody holds.
                 let Some(guard) = guard else {
                     return Failed::unavailable().into();
                 };
-                match self.answer_of_open_body(metadata, reader, guard).await {
+                match self
+                    .answer_of_open_body(metadata, taking, range_from, span, reader, guard)
+                    .await
+                {
                     Some(answer) => answer,
                     // No context to feed a stream through, which cannot
                     // happen while a request is in flight, or the request
                     // has the most streams open (`body_streams::MAX_OPEN`).
                     None => Failed::unavailable().into(),
                 }
+            }
+            Ok(Done::Get(Some(Got::NotServed(metadata, why)))) => {
+                // The file is there and its metadata answered: nothing was
+                // opened for reading, and no place among the bodies open
+                // at once is held (the guard goes with this call).
+                let ended = Ending {
+                    outcome: Outcome::Allowed,
+                    error: None,
+                    rows: Some(1),
+                    duration,
+                    began_nothing: false,
+                };
+                let said = format!("{} {}", self.statement, why.word());
+                self.finish_stating(id, &said, &ended).await;
+                Said::ok(&wire::Unserved {
+                    info: info_of(&metadata),
+                    not_served: why,
+                })
+            }
+            Ok(Done::Get(Some(Got::NotSatisfiable(metadata)))) => {
+                let failure = Failed::range_not_satisfiable(metadata.size);
+                self.finish(id, &failed_ending(failure.entry_word(), duration))
+                    .await;
+                Said::failure(&failure)
             }
             Ok(done) => {
                 let Answered { rows, said: answer } = Self::answer(done);
@@ -730,6 +785,9 @@ impl StorageWork {
     async fn answer_of_open_body(
         &self,
         metadata: Metadata,
+        taking: Taking,
+        range_from: RangeFrom,
+        span: crate::http_read::Span,
         reader: std::sync::Arc<dyn crate::storage::Reader>,
         guard: Arc<Guard>,
     ) -> Option<Said> {
@@ -743,12 +801,23 @@ impl StorageWork {
             guard,
             Arc::clone(&self.in_flight.bodies),
         );
-        // The size with the pump: the `content-length` the platform states
-        // for a body it sends itself.
-        self.in_flight.bodies.hold(id, pump, Some(metadata.size));
+        // The length with the pump: the `content-length` the platform states
+        // for a body it sends itself (the bytes of the range).
+        self.in_flight.bodies.hold(id, pump, Some(span.length));
         // The glue turns the marker into the ReadableStream it names.
         Some(Said::ok(&wire::Opened {
             info: info_of(&metadata),
+            range: wire::ByteRange {
+                offset: span.offset,
+                length: span.length,
+            },
+            // Said only of a request's `Range` header, which may have been
+            // ignored: any other range is read as asked.
+            taking: match (taking, range_from) {
+                (_, RangeFrom::Explicit | RangeFrom::Nothing) => None,
+                (Taking::Whole, RangeFrom::Header) => Some(wire::Extent::Whole),
+                (Taking::Part(_), RangeFrom::Header) => Some(wire::Extent::Part),
+            },
             body: Stream { stream: id },
         }))
     }
@@ -896,7 +965,10 @@ impl StorageWork {
         let application = &self.in_flight.application;
         match checked {
             Checked::Head(key) => backend.head(key, until, application).await.map(Done::Head),
-            Checked::Get(key) => backend.get(key, until, application).await.map(Done::Get),
+            Checked::Get(key, reading) => backend
+                .get(key, reading, until, application)
+                .await
+                .map(Done::Get),
             Checked::Delete(key) => backend
                 .delete(key, until, application)
                 .await
@@ -929,7 +1001,7 @@ impl StorageWork {
             Done::Head(None) | Done::Get(None) => (Some(0), Said::ok_null()),
             Done::Head(Some(metadata)) => (Some(1), Said::ok(&Some(info_of(&metadata)))),
             Done::Get(Some(_)) => {
-                // Not reached: a get that answered a file is answered in
+                // Not reached: a get that found a file is answered in
                 // [`StorageWork::run_open`], with its body as a stream.
                 (Some(1), Failed::unavailable().into())
             }

@@ -59,15 +59,32 @@ export interface WireInfo {
     readonly size: number;
     readonly contentType: string;
     readonly lastModified: string;
+    readonly etag: string;
 }
 /** The metadata `storage.head`, `.put` and each file of `.list` answer. */
 export declare function infoOf(value: unknown): WireInfo;
-/** A file the host opened: its metadata and the stream it feeds. */
+/** A file the host opened: its metadata, the bytes it holds, and the stream it feeds. */
 export interface WireFile extends WireInfo {
+    readonly range: {
+        readonly offset: number;
+        readonly length: number;
+    };
+    /**
+     * Said only of a range given as a request's `Range` header, which the host
+     * may have ignored: whether it read that range (`part`, also the whole
+     * file asked for as one) or the whole file (`whole`).
+     */
+    readonly taking: "whole" | "part" | undefined;
     readonly body: ReadableStream<Uint8Array>;
 }
 /** The file `storage.get` answers. */
 export declare function fileOf(value: unknown): WireFile;
+/** A file whose condition did not hold: its metadata, and which condition. */
+export interface WireUnserved extends WireInfo {
+    readonly notServed: "not-modified" | "precondition-failed";
+}
+/** What `storage.get` answers when `not_served` is there, or undefined when it is not. */
+export declare function unservedOf(value: unknown): WireUnserved | undefined;
 /** A page of `storage.list`: files, folders, and where the next page starts. */
 export interface WireList {
     readonly files: readonly WireInfo[];

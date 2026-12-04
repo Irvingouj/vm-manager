@@ -281,6 +281,27 @@ impl OperationLog {
 
     /// Completes the entry `id`.
     pub async fn finish(&self, id: i64, ending: &Ending<'_>) -> Result<(), DbError> {
+        self.finish_as(id, None, ending).await
+    }
+
+    /// Completes the entry `id`, and writes its `statement` as what was
+    /// found out only now (a Storage `get`'s range, resolved against the
+    /// file's size once the file is open).
+    pub async fn finish_stating(
+        &self,
+        id: i64,
+        statement: &str,
+        ending: &Ending<'_>,
+    ) -> Result<(), DbError> {
+        self.finish_as(id, Some(statement), ending).await
+    }
+
+    async fn finish_as(
+        &self,
+        id: i64,
+        statement: Option<&str>,
+        ending: &Ending<'_>,
+    ) -> Result<(), DbError> {
         let rows = ending
             .rows
             .map(i64::try_from)
@@ -292,7 +313,8 @@ impl OperationLog {
                 .execute(
                     "UPDATE operation_log
                      SET outcome = $2, error = $3, rows = $4, duration_ms = $5,
-                         transaction_id = CASE WHEN $6 THEN NULL ELSE transaction_id END
+                         transaction_id = CASE WHEN $6 THEN NULL ELSE transaction_id END,
+                         statement = COALESCE($7::text, statement)
                      WHERE id = $1",
                     &[
                         &id,
@@ -301,6 +323,7 @@ impl OperationLog {
                         &rows,
                         &duration,
                         &ending.began_nothing,
+                        &statement,
                     ],
                 )
                 .await?;
