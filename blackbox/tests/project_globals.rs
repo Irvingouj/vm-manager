@@ -328,8 +328,11 @@ fn a_project_whose_sdk_is_from_before_the_declarations_gets_the_note_too() {
     assert_browser_types(&notes[0], "not-in-sdk");
     let message = notes[0]["message"].as_str().unwrap_or_default();
     assert!(
-        message.contains(".vibe/packages/"),
-        "expected the note to name .vibe/packages/, where the SDK this program carries is put, got {message:?}"
+        message.contains("vibe sdk update")
+            && message.contains(".vibe/packages/")
+            && !message.contains("vibe new")
+            && !message.contains("npm install"),
+        "expected the note to give `vibe sdk update` in place of the manual steps, got {message:?}"
     );
     assert_eq!(
         before.differences(&Tree::of(&project.dir)),

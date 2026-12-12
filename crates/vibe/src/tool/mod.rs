@@ -58,6 +58,7 @@ mod new;
 mod outbound;
 mod project_tools;
 mod pull;
+mod sdk;
 mod sharing;
 mod static_folder;
 mod template;
@@ -79,6 +80,7 @@ pub use logs::LogsArgs;
 pub use new::NewArgs;
 pub use outbound::{OutboundAdminArgs, OutboundAdminCommand, OutboundArgs, OutboundChangeArgs};
 pub use pull::PullArgs;
+pub use sdk::{SdkArgs, SdkCommand};
 pub use sharing::{ChangeArgs, ContributorsArgs, ContributorsCommand, SharedWith, ShowArgs};
 pub use versions::{GoBackArgs, VersionsArgs};
 
@@ -230,6 +232,7 @@ pub enum Command {
     Applications(Output),
     Pull(PullArgs),
     New(NewArgs),
+    Sdk(SdkArgs),
     Check(CheckArgs),
     Generate(GenerateArgs),
     Deploy(DeployArgs),
@@ -530,6 +533,9 @@ pub fn run(command: Command) -> ExitCode {
         Command::Admin(args) => args.json(),
         Command::Pull(args) => args.output.json,
         Command::New(args) => args.output.json,
+        Command::Sdk(args) => match &args.command {
+            SdkCommand::Update(args) => args.output.json,
+        },
         Command::Check(args) => args.output.json,
         Command::Generate(args) => args.output.json,
         Command::Deploy(args) => args.output.json,
@@ -581,6 +587,9 @@ pub fn run(command: Command) -> ExitCode {
                     Command::Applications(_) => applications().await,
                     Command::Pull(args) => pull::pull(&args).await,
                     Command::New(args) => new::new(&args),
+                    Command::Sdk(args) => match &args.command {
+                        SdkCommand::Update(args) => sdk::update(args).await,
+                    },
                     Command::Check(args) => check::check(&args).await,
                     Command::Generate(args) => generate::generate(&args).await,
                     Command::Deploy(args) => deploy::deploy(&args).await,
@@ -808,6 +817,26 @@ fn project_of(given: Option<&Path>, command: &str) -> Result<PathBuf, Ending> {
         ));
     }
     Ok(project)
+}
+
+/// Check a destination one component at a time, parents before children.
+fn no_link(project: &Path, path: &str, command: &str) -> Result<(), Ending> {
+    match std::fs::symlink_metadata(project.join(path)) {
+        Ok(meta) if meta.is_symlink() => Err(link_in_project(path, command)),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(file_problem(path, "cannot be read", &error, command)),
+    }
+}
+
+fn link_in_project(shown: &str, command: &str) -> Ending {
+    Ending::new(
+        Exit::Failed,
+        "not-a-project",
+        format!(
+            "{shown} is a symbolic link: {command} writes inside the project only. Replace it with a folder or file of the project's own, then run {command} again; nothing was written"
+        ),
+    )
 }
 
 /// A file or folder of the project that cannot be read, written or made.

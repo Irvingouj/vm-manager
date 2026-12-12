@@ -57,6 +57,8 @@ words! {
         StructureUpdated => "structure-updated",
         /// The project is type-checked against a browser's types.
         BrowserTypes => "browser-types",
+        /// The installed SDK differs from the one this tool carries.
+        SdkVersion => "sdk-version",
     }
 }
 

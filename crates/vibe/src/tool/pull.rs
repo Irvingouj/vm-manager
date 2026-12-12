@@ -742,28 +742,9 @@ fn no_link<'f>(
         shown.push(test_users::FILE.to_owned());
     }
     for path in &shown {
-        match fs::symlink_metadata(project.join(path)) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(not_a_project(path, command));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(file_problem(path, "cannot be read", &error, command)),
-        }
+        super::no_link(project, path, command)?;
     }
     Ok(())
-}
-
-/// The ending for a symbolic link at `shown`, which the tool writes nothing
-/// through.
-fn not_a_project(shown: &str, command: &str) -> Ending {
-    Ending::new(
-        Exit::Failed,
-        "not-a-project",
-        format!(
-            "{shown} is a symbolic link: {command} writes inside the project only. Replace it with a folder or file of the project's own, then run {command} again; nothing was written"
-        ),
-    )
 }
 
 /// What is at `file`'s path: nothing, or a file the tool wrote (its bytes,
@@ -776,7 +757,7 @@ fn generated_or_none(file: &Generated, command: &str) -> Result<Option<Vec<u8>>,
         Err(error) => return Err(file_problem(&file.shown, "cannot be read", &error, command)),
     };
     if meta.file_type().is_symlink() {
-        return Err(not_a_project(&file.shown, command));
+        return Err(super::link_in_project(&file.shown, command));
     }
     let not_written = |how: &str| {
         Ending::new(

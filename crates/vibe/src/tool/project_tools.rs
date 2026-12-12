@@ -366,16 +366,28 @@ fn package_dir(project: &Path, name: &str) -> Option<PathBuf> {
         .find(|dir| dir.join("package.json").is_file())
 }
 
+/// Read only a whole package.json, never a prefix that happens to parse.
+pub(super) fn package<T: serde::de::DeserializeOwned>(dir: &Path) -> Option<T> {
+    let path = dir.join("package.json");
+    if !path.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let size = File::open(path)
+        .ok()?
+        .take(PACKAGE_JSON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if u64::try_from(size).ok()? > PACKAGE_JSON_BYTES {
+        return None;
+    }
+    crate::open::read(&bytes).ok()
+}
+
 /// The program `bin` names in the `package.json` of `dir`: its `bin` when
 /// that is one path, else its entry `command`.
 fn bin_of(dir: &Path, command: &str) -> Option<PathBuf> {
-    let mut text = String::new();
-    File::open(dir.join("package.json"))
-        .ok()?
-        .take(PACKAGE_JSON_BYTES)
-        .read_to_string(&mut text)
-        .ok()?;
-    let package: Package = crate::open::read_str(&text).ok()?;
+    let package: Package = package(dir)?;
     let bin = match package.bin? {
         Bin::One(path) => path,
         Bin::Named(mut bins) => bins.remove(command)?.to::<String>().ok()?,
@@ -412,11 +424,10 @@ fn not_installed(what: &str, who: &Who) -> Ending {
     )
 }
 
-/// The SDK's tooling (`@vm/sdk`'s `tooling/main.js`).
-pub(super) fn sdk_tooling(project: &Path, who: &Who) -> Result<PathBuf, Ending> {
+/// The SDK whose tooling Node will run.
+pub(super) fn sdk_dir(project: &Path, who: &Who) -> Result<PathBuf, Ending> {
     package_dir(project, "@vm/sdk")
-        .map(|dir| dir.join("tooling").join("main.js"))
-        .filter(|main| main.is_file())
+        .filter(|dir| dir.join("tooling/main.js").is_file())
         .ok_or_else(|| not_installed("@vm/sdk", who))
 }
 

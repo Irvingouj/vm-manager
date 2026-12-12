@@ -8,8 +8,6 @@ use std::borrow::Cow;
 
 /// The versions `build.rs` read, handed over as compile-time variables.
 mod versions {
-    /// The SDK's version, as `sdk/package.json` gives it.
-    pub const SDK: &str = env!("VIBE_VERSION_SDK");
     /// The version of `drizzle-orm` in the root's `package-lock.json`.
     pub const DRIZZLE_ORM: &str = env!("VIBE_VERSION_DRIZZLE_ORM");
     /// The version of `drizzle-kit` in the root's `package-lock.json`.
@@ -20,8 +18,10 @@ mod versions {
     pub const ESBUILD: &str = env!("VIBE_VERSION_ESBUILD");
 }
 
-/// The SDK's package, as `npm pack` would make it of `sdk/`.
-const SDK_TARBALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vm-sdk.tgz"));
+/// The SDK in the workspace, and the same SDK packaged with a content digest.
+pub const WORKSPACE_SDK: &str = env!("VIBE_WORKSPACE_SDK");
+pub const SDK: &str = env!("VIBE_VERSION_SDK");
+pub const SDK_TARBALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vm-sdk.tgz"));
 
 /// The template's text files: the path in a new project, and the text,
 /// with `{{...}}` to fill in.
@@ -84,7 +84,7 @@ pub const NEW_TEST_USERS: &str = include_str!("../../template/vibe.dev.json");
 
 /// The path of the SDK's tarball in a project.
 pub fn tarball_path() -> String {
-    format!(".vibe/packages/vm-sdk-{}.tgz", versions::SDK)
+    format!(".vibe/packages/vm-sdk-{SDK}.tgz")
 }
 
 /// One file of a new project.
@@ -121,7 +121,7 @@ pub fn files(name: &str) -> Vec<File> {
 fn filled(text: &str, name: &str) -> String {
     [
         ("{{name}}", name),
-        ("{{sdk}}", versions::SDK),
+        ("{{sdk}}", SDK),
         ("{{drizzle-orm}}", versions::DRIZZLE_ORM),
         ("{{drizzle-kit}}", versions::DRIZZLE_KIT),
         ("{{typescript}}", versions::TYPESCRIPT),

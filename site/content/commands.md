@@ -108,6 +108,35 @@ Options:
   -h, --help               Print help
 ```
 
+### `vibe sdk`
+
+```text
+Manage the project's SDK
+
+Usage: vibe sdk <COMMAND>
+
+Commands:
+  update  Install the SDK bundled with this tool using npm, without running lifecycle scripts
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+### `vibe sdk update`
+
+```text
+Install the SDK bundled with this tool using npm, without running lifecycle scripts
+
+Usage: vibe sdk update [OPTIONS]
+
+Options:
+      --project <PROJECT>  The project to update; without it, the current directory
+      --timeout <TIMEOUT>  The longest the update may take, in seconds (1 to 3600; 300 without it)
+      --json               Print exactly one JSON object on standard output
+  -h, --help               Print help
+```
+
 
 ## Resources
 
@@ -1237,6 +1266,7 @@ Commands:
   contributors  Change who maintains the Application: vibe contributors add|remove
   pull          Pull a Resource's structure into the project, as a typed Drizzle definition (resources/<name>/schema.ts) and its link (resources/<name>/index.ts)
   new           Make a new project from the template: an Application that answers one page, ready for npm install and vibe check
+  sdk           Manage the project's SDK
   check         Check whether the project will deploy: its Manifest, its Resources, its migrations, its types and whether it loads, every problem with its fix
   generate      Generate the next migration from src/db/schema.ts into migrations/, stopping before one that destroys data
   deploy        Deploy the project: build it on this machine from its last commit, check it, and send it as the Application's new Version, which goes live at its address

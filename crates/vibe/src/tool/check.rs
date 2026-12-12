@@ -254,6 +254,7 @@ pub(super) async fn registry(kept: &super::credential_file::Kept) -> Result<Regi
 /// The project's packages, as Node resolves them.
 pub(super) struct Packages {
     pub tooling: PathBuf,
+    sdk_version: String,
     tsc: PathBuf,
     drizzle_kit: PathBuf,
     /// Whether the project's SDK has the declarations of the globals
@@ -274,15 +275,6 @@ pub(super) enum Places {
     InProject,
     /// It is from before that: the bundle's places only.
     BundleOnly,
-}
-
-/// How to put the SDK this program carries in a project whose SDK is
-/// older: the one text for it, in every note and problem that says so.
-pub(super) fn newer_sdk_words() -> String {
-    let tarball = super::template::tarball_path();
-    format!(
-        "To put it in the project: run vibe new in another folder, copy the {tarball} it writes into this project's .vibe/packages/, and run npm install ./{tarball} (by its path, which names it in package.json as \"@vm/sdk\": \"file:{tarball}\" and installs it even where the old one had the same name)."
-    )
 }
 
 /// What the five checks found.
@@ -329,6 +321,20 @@ async fn checked(project: &Path, own: &Path, stage: &Cell<Stage>) -> Result<Done
     let packages = packages(project, &WHO)?;
 
     let mut found = Found::default();
+    if !matches!(
+        packages.sdk_version.as_str(),
+        super::template::SDK | super::template::WORKSPACE_SDK
+    ) {
+        found.notes.push(Notice::note(
+            NoteReason::SdkVersion,
+            format!(
+                "The project's @vm/sdk ({}) differs from the SDK this vibe carries ({}). {}",
+                packages.sdk_version,
+                super::template::SDK,
+                super::sdk::UPDATE
+            ),
+        ));
+    }
     stage.set(Stage::Manifest);
     let manifest = manifest(&cx, &packages, &mut found, &WHO).await?;
     if let Some(manifest) = &manifest {
@@ -494,17 +500,17 @@ struct CheckBody<'a, P> {
 }
 
 pub(super) fn packages(project: &Path, who: &Who) -> Result<Packages, Ending> {
-    let tooling = super::project_tools::sdk_tooling(project, who)?;
-    let has_globals = tooling
-        .parent()
-        .and_then(Path::parent)
-        .is_some_and(|sdk| sdk.join("globals.d.ts").is_file());
+    let sdk = super::project_tools::sdk_dir(project, who)?;
+    let sdk_version = super::sdk::compatible_version(&sdk)?;
+    let tooling = sdk.join("tooling/main.js");
+    let has_globals = sdk.join("globals.d.ts").is_file();
     let places = if tooling.with_file_name("positions.js").is_file() {
         Places::InProject
     } else {
         Places::BundleOnly
     };
     Ok(Packages {
+        sdk_version,
         declarations: if has_globals {
             Declarations::InSdk
         } else {
@@ -1183,7 +1189,7 @@ fn browser_note(browser: &BTreeSet<String>, declarations: Declarations, found: &
         Declarations::InSdk => format!("{first} {lines}"),
         Declarations::NotInSdk => format!(
             "{first} The project's SDK (@vm/sdk) is from before the declarations of what the platform serves, and the SDK this vibe carries has them. {} Then: {lines}",
-            newer_sdk_words()
+            super::sdk::UPDATE
         ),
     };
     found.notes.push(

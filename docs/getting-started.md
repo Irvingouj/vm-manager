@@ -194,6 +194,10 @@ vibe check
 
 `hello` is the Application's name. It becomes its address: `https://hello.vibe.example.com/`. The project's `AGENTS.md` tells you and your coding agent how to work in it.
 
+### Updating an existing project
+
+With a tool that lists `sdk` in `vibe --help`, run `vibe sdk update` in the project, then `vibe check`. The command installs the SDK bundled with **the tool you are running**. If `vibe check` reports a different SDK, check `vibe --version` first: the tool on this computer might be older than the one that last updated the project. Commit the new `.vibe/packages/` tarball, `package.json` and `package-lock.json` together.
+
 ## 7. Run it on your computer
 
 ```sh

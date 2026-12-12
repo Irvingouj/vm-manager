@@ -9,8 +9,8 @@
 //!   beginning with `.`; a name that is not there fails the build), in the
 //!   order of their paths, under `package/`, each with mode `0644`, owner and group `0`, and the fixed
 //!   time npm itself gives every entry; gzip'd with no name and no time;
-//! - the versions a new project's `package.json` names: the SDK's own (from
-//!   `sdk/package.json`) and, from the root's `package-lock.json`, those of
+//! - the versions a new project's `package.json` names: the SDK's own (its
+//!   workspace version and a digest of its files) and, from the root's `package-lock.json`, those of
 //!   `drizzle-orm`, `drizzle-kit`, `typescript` and `esbuild`.
 //!
 //! Cargo runs this again when anything under `sdk/` or the lock file
@@ -18,14 +18,16 @@
 //! A missing file or version fails the build with a message that says
 //! which.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf, StripPrefixError};
 use std::process::ExitCode;
 
 use flate2::{Compression, GzBuilder};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// The time npm gives every entry of a tarball it packs:
@@ -60,6 +62,8 @@ enum Failed {
     },
     #[error("sdk/package.json has no version")]
     NoSdkVersion,
+    #[error("cannot write the bundled SDK's package.json: {0}")]
+    WritePackage(serde_json::Error),
     #[error("sdk/package.json does not name the package @vm/sdk")]
     NotTheSdk,
     #[error("sdk/package.json has no `files`: it names what the package holds")]
@@ -137,16 +141,15 @@ fn build() -> Result<(), Failed> {
     println!("cargo::rerun-if-changed=build.rs");
 
     let package_path = sdk.join("package.json");
-    let package: Package = {
-        let text = fs::read_to_string(&package_path).map_err(|source| Failed::Read {
+    let original = fs::read(&package_path).map_err(|source| Failed::Read {
+        path: package_path.display().to_string(),
+        source,
+    })?;
+    let mut package: Package =
+        serde_json::from_slice(&original).map_err(|source| Failed::NotJson {
             path: package_path.display().to_string(),
             source,
         })?;
-        serde_json::from_str(&text).map_err(|source| Failed::NotJson {
-            path: package_path.display().to_string(),
-            source,
-        })?
-    };
     let sdk_version = package.version.as_deref().ok_or(Failed::NoSdkVersion)?;
     if package.name.as_deref() != Some("@vm/sdk") {
         return Err(Failed::NotTheSdk);
@@ -155,7 +158,7 @@ fn build() -> Result<(), Failed> {
     let lock = read_json(&lock)?;
     // The versions reach the program as compile-time environment variables
     // (`env!` in `tool/template.rs`), not as a file it includes.
-    println!("cargo::rustc-env=VIBE_VERSION_SDK={sdk_version}");
+    println!("cargo::rustc-env=VIBE_WORKSPACE_SDK={sdk_version}");
     for (name, constant) in LOCKED {
         let version = lock
             .get("packages")
@@ -166,8 +169,30 @@ fn build() -> Result<(), Failed> {
         println!("cargo::rustc-env=VIBE_VERSION_{constant}={version}");
     }
 
-    let files = package_files(&sdk, package.files.as_deref().ok_or(Failed::NoFiles)?)?;
-    let tarball = tarball(&sdk, &files)?;
+    // Hash the repository's bytes, including the original package.json.
+    // Pack that same snapshot, changing only the version in its metadata.
+    let mut files = BTreeMap::from([("package.json".to_owned(), original)]);
+    for relative in package_files(&sdk, package.files.as_deref().ok_or(Failed::NoFiles)?)? {
+        let bytes = fs::read(sdk.join(&relative)).map_err(|source| Failed::ReadSdkFile {
+            relative: relative.clone(),
+            source,
+        })?;
+        files.insert(relative, bytes);
+    }
+    let mut hash = Sha256::new();
+    for (relative, bytes) in &files {
+        hash.update(relative.as_bytes());
+        hash.update([0]);
+        hash.update(Sha256::digest(bytes));
+    }
+    let version = format!("{sdk_version}-sdk.h{:x}", hash.finalize());
+    println!("cargo::rustc-env=VIBE_VERSION_SDK={version}");
+    package.version = Some(version);
+    files.insert(
+        "package.json".to_owned(),
+        serde_json::to_vec(&package).map_err(Failed::WritePackage)?,
+    );
+    let tarball = tarball(&files)?;
     fs::write(out.join("vm-sdk.tgz"), tarball).map_err(|source| Failed::Write {
         what: "the SDK's tarball",
         source,
@@ -177,18 +202,18 @@ fn build() -> Result<(), Failed> {
 
 /// What the build reads of `sdk/package.json`: its name, its version and the
 /// names the package holds (npm's `files`).
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Package {
     name: Option<String>,
     version: Option<String>,
     files: Option<Vec<String>>,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
 }
 
-/// The files of the package, by path relative to `sdk/`, in the order of
-/// their paths: `package.json` and every file `names` gives, itself or under
-/// the folder it is.
+/// Every file `names` gives, itself or under the folder it is.
 fn package_files(sdk: &Path, names: &[String]) -> Result<Vec<String>, Failed> {
-    let mut files = vec!["package.json".to_owned()];
+    let mut files = Vec::new();
     for name in names {
         let name = name.trim_end_matches('/');
         if name.is_empty()
@@ -217,8 +242,6 @@ fn package_files(sdk: &Path, names: &[String]) -> Result<Vec<String>, Failed> {
             });
         }
     }
-    files.sort();
-    files.dedup();
     Ok(files)
 }
 
@@ -274,17 +297,13 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<String>) -> Result<(), Failed> 
     Ok(())
 }
 
-fn tarball(sdk: &Path, files: &[String]) -> Result<Vec<u8>, Failed> {
+fn tarball(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, Failed> {
     let gzip = GzBuilder::new()
         .mtime(0)
         .write(Vec::new(), Compression::default());
     let mut archive = tar::Builder::new(gzip);
     archive.mode(tar::HeaderMode::Deterministic);
-    for relative in files {
-        let bytes = fs::read(sdk.join(relative)).map_err(|source| Failed::ReadSdkFile {
-            relative: relative.clone(),
-            source,
-        })?;
+    for (relative, bytes) in files {
         let mut header = tar::Header::new_ustar();
         header
             .set_path(format!("package/{relative}"))

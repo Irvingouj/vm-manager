@@ -123,6 +123,8 @@ enum Command {
     /// Make a new project from the template: an Application that answers
     /// one page, ready for npm install and vibe check.
     New(tool::NewArgs),
+    /// Manage the project's SDK.
+    Sdk(tool::SdkArgs),
     /// Check whether the project will deploy: its Manifest, its Resources,
     /// its migrations, its types and whether it loads, every problem with
     /// its fix.
@@ -463,6 +465,7 @@ fn main() -> ExitCode {
         Some(Command::Applications(output)) => tool::run(tool::Command::Applications(output)),
         Some(Command::Pull(args)) => tool::run(tool::Command::Pull(args)),
         Some(Command::New(args)) => tool::run(tool::Command::New(args)),
+        Some(Command::Sdk(args)) => tool::run(tool::Command::Sdk(args)),
         Some(Command::Check(args)) => tool::run(tool::Command::Check(args)),
         Some(Command::Generate(args)) => tool::run(tool::Command::Generate(args)),
         Some(Command::Deploy(args)) => tool::run(tool::Command::Deploy(args)),

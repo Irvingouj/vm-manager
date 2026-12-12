@@ -427,7 +427,7 @@ fn details(placed: &Placed<'_>) -> String {
                 if placed.places == Places::BundleOnly {
                     text.push_str(&format!(
                         "  The project's SDK (@vm/sdk) is from before the places in the project, so the bundle's are said; the SDK this vibe carries maps them. {}\n",
-                        super::check::newer_sdk_words()
+                        super::sdk::UPDATE
                     ));
                 }
             }

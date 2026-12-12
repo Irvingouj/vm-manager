@@ -79,7 +79,9 @@ thiserror.workspace = true
 [build-dependencies]
 flate2.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# The SDK's conditional exports must keep "types" before "default".
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2.workspace = true
 tar.workspace = true
 # The build's own error type (build.rs).
 thiserror.workspace = true

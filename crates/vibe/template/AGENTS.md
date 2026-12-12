@@ -41,7 +41,7 @@ Run them from this folder. Each has `--help` and `--json` (one JSON object on st
 | `vibe limits` | what one request may use here: its time, CPU, memory, calls, response size and statements |
 | `vibe pull <name>` | writes `resources/<name>/` with that Resource's tables |
 | `vibe generate` | writes the next migration from `src/db/schema.ts` into `migrations/`; stops before one that destroys data |
-| `vibe check` | checks the Manifest, the Resources, the migrations, the types, the built Application (`load`) and the static folder (`static`) |
+| `vibe check` | checks the Manifest, Resources, migrations, types, bundle (`load`) and static folder (`static`). If the SDK differs, confirm the tool version before running `vibe sdk update` to install its SDK. Check again and commit the new `.vibe/packages/` tarball with `package.json` and `package-lock.json` |
 | `vibe deploy` | checks the committed project again, builds it and puts it live as the Application's next Version |
 | `vibe versions <name>` | the Application's Versions: commit, when, by whom, and which one serves |
 | `vibe go-back <name>` | serves the Version before the serving one again, at once (`--to <n>` for an earlier one) |

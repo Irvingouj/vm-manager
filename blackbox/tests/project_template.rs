@@ -17,8 +17,9 @@ use blackbox::people::bea;
 use blackbox::program::run_to_exit;
 use blackbox::project::{
     PACKAGES, Report, Tree, check, check_in_words, dev_users, generate_migrations, help_commands,
-    html_text, lock_version, new_project, new_project_in_repository, paragraphs, sdk_version,
-    sql_files, squashed, tar_list, tar_member, tarball_path, vm_commands_in,
+    html_text, lock_version, new_project, new_project_in_repository, npm_install, paragraphs,
+    read_json, sdk_version, sql_files, squashed, tar_list, tar_member, tarball_path,
+    vm_commands_in,
 };
 use blackbox::sdk::{SDK_REQUEST_TIMEOUT, build, install, repository_root, run_tooling};
 use blackbox::structure::type_check;
@@ -31,11 +32,6 @@ const NAME: &str = "incident-notes";
 fn read(dir: &Path, relative: &str) -> String {
     fs::read_to_string(dir.join(relative))
         .unwrap_or_else(|e| panic!("cannot read {relative} of the new project: {e}"))
-}
-
-fn read_json(dir: &Path, relative: &str) -> Value {
-    serde_json::from_str(&read(dir, relative))
-        .unwrap_or_else(|e| panic!("expected {relative} of the new project to be JSON: {e}"))
 }
 
 /// A new project on a machine of its own, outside the repository.
@@ -252,6 +248,10 @@ fn package_json_is_private_with_exact_versions_of_the_lock_file_and_the_sdk_by_i
 #[test]
 fn the_tarball_is_the_sdk_this_program_carries() {
     let (_machine, dir) = made();
+    assert_eq!(
+        read_json(&repository_root().join("sdk"), "package.json")["version"],
+        "0.1.0"
+    );
     let version = sdk_version();
     let packages: Vec<String> = fs::read_dir(dir.join(PACKAGES))
         .unwrap()
@@ -505,21 +505,7 @@ fn a_new_project_installed_by_npm_outside_the_repository_passes_the_check() {
             .is_some_and(|c| c.starts_with("npm install")),
         "{printed}"
     );
-    // The machine's own npm, in the test's own environment (its `HOME`,
-    // and so the user's npm configuration and cache, left alone: npm on
-    // the `PATH` may need them, and `--prefer-offline` uses the cache).
-    let mut command = Command::new("npm");
-    command
-        .current_dir(&dir)
-        .args(["install", "--prefer-offline", "--no-audit", "--no-fund"]);
-    let installed = run_to_exit(command, Duration::from_secs(600)).unwrap();
-    assert!(
-        installed.status.is_some_and(|s| s.success()),
-        "expected `npm install` of a new project to succeed: {}\n{}\n{}",
-        installed.status_text(),
-        installed.stdout,
-        installed.stderr
-    );
+    npm_install(&dir);
     assert!(dir.join("node_modules/@vm/sdk/package.json").is_file());
     let before = Tree::of_skipping(&dir, &["node_modules"]);
     Report::clean(&check(&machine, &dir));

@@ -20,6 +20,7 @@ cmd() {
   for c in sign-in sign-out whoami; do cmd "$c"; done
   sec "Making an Application"
   for c in new check generate; do cmd "$c"; done
+  cmd sdk; cmd sdk update
   sec "Resources"
   for c in resources pull outbound limits; do cmd "$c"; done
   sec "Running it on your computer"

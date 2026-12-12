@@ -32,6 +32,7 @@ use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::program::run_to_exit;
 use crate::sdk::{TSCONFIG, TempProject, Tooled, repository_root};
@@ -98,17 +99,50 @@ pub fn dev_users() -> Value {
     ])
 }
 
-/// The version of the SDK in the repository (`sdk/package.json`): the one
-/// the program carries.
+/// The bundled version, independently calculated from the workspace's
+/// unmodified package.json and the files it promises to ship. Neither the
+/// tarball's name nor the version written inside it supplies the answer.
 pub fn sdk_version() -> String {
-    let text = fs::read_to_string(repository_root().join("sdk/package.json"))
-        .unwrap_or_else(|e| panic!("cannot read sdk/package.json: {e}"));
-    let package: Value =
-        serde_json::from_str(&text).unwrap_or_else(|e| panic!("sdk/package.json is not JSON: {e}"));
-    package["version"]
-        .as_str()
-        .unwrap_or_else(|| panic!("sdk/package.json has no version"))
-        .to_owned()
+    let sdk = repository_root().join("sdk");
+    let package = read_json(&sdk, "package.json");
+    let base = package["version"].as_str().unwrap();
+    let mut files = vec!["package.json"];
+    for file in package["files"].as_array().unwrap() {
+        files.push(file.as_str().unwrap());
+    }
+    files.sort_unstable();
+    let mut hash = Sha256::new();
+    for file in files {
+        hash.update(file.as_bytes());
+        hash.update([0]);
+        hash.update(Sha256::digest(fs::read(sdk.join(file)).unwrap()));
+    }
+    format!("{base}-sdk.h{:x}", hash.finalize())
+}
+
+/// A JSON file in a project.
+pub fn read_json(dir: &Path, relative: &str) -> Value {
+    let path = dir.join(relative);
+    let bytes = fs::read(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// Install a standalone project's dependencies. Keep the test runner's
+/// npm cache for the registry packages, never use the workspace as a project.
+pub fn npm_install(dir: &Path) {
+    assert!(!dir.canonicalize().unwrap().starts_with(repository_root()));
+    let mut command = Command::new("npm");
+    command
+        .current_dir(dir)
+        .args(["install", "--prefer-offline", "--no-audit", "--no-fund"]);
+    let installed = run_to_exit(command, Duration::from_secs(600)).unwrap();
+    assert!(
+        installed.status.is_some_and(|s| s.success()),
+        "expected `npm install` of a project to succeed: {}\n{}\n{}",
+        installed.status_text(),
+        installed.stdout,
+        installed.stderr
+    );
 }
 
 /// The path of the SDK's tarball in a project, relative to it.
@@ -373,6 +407,7 @@ pub fn sdk_before_the_declarations(dir: &Path) {
         fs::copy(sdk.join(file), &to).unwrap_or_else(|e| panic!("cannot copy sdk/{file}: {e}"));
     }
     package["files"] = Value::from(files);
+    package["version"] = Value::from("0.0.0");
     if let Some(exports) = package["exports"].as_object_mut() {
         exports.remove("./globals");
     }
