@@ -420,6 +420,7 @@ impl Live {
             usage_writer: _,
             storage,
             outbound,
+            secrets,
             administrators,
             // The local run has no other process that changes the list:
             // nothing to follow, and the task ends here.
@@ -509,6 +510,7 @@ impl Live {
                 Arc::clone(&registry),
                 Arc::clone(&resources),
                 outbound,
+                secrets,
                 Arc::clone(&limits),
                 Arc::clone(&storage),
                 Arc::clone(&log),

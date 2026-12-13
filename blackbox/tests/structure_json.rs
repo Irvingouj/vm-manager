@@ -960,9 +960,10 @@ const GATEWAY_DESERIALIZE: [(&str, usize); 2] = [
 ];
 
 /// `outbound/request.rs`'s: the readers of the members (the address, the
-/// method, the redirect, `headers`, the redirect's words, a body's marker)
+/// method, the redirect, `headers`, the redirect's words, a body's marker,
+/// and the optional Secret name, where an explicit null must be refused)
 /// and the one whole, through `ObjectOnly`.
-const REQUEST_DESERIALIZE: usize = 7;
+const REQUEST_DESERIALIZE: usize = 8;
 
 /// A reader of a whole struct that is not `ObjectOnly`: `from_value`,
 /// `from_str`, `from_slice`, `from_reader`.

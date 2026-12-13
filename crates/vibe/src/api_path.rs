@@ -34,6 +34,8 @@ words! {
         Oidc => "/v1/oidc",
         Applications => "/v1/applications",
         Application => "/v1/applications/{name}",
+        Secrets => "/v1/applications/{name}/secrets",
+        Secret => "/v1/applications/{name}/secrets/{binding}",
         Versions => "/v1/applications/{name}/versions",
         Version => "/v1/applications/{name}/versions/{number}",
         VersionStatic => "/v1/applications/{name}/versions/{number}/static",
@@ -81,6 +83,13 @@ pub(crate) enum ApiPath<'a> {
     Oidc,
     Applications,
     Application(&'a str),
+    Secrets {
+        application: &'a str,
+    },
+    Secret {
+        application: &'a str,
+        binding: &'a str,
+    },
     Versions(&'a str),
     Version(&'a str, u64),
     /// A Version's static files, listed.
@@ -151,6 +160,8 @@ impl ApiPath<'_> {
             Self::Oidc => ApiPattern::Oidc,
             Self::Applications => ApiPattern::Applications,
             Self::Application(_) => ApiPattern::Application,
+            Self::Secrets { .. } => ApiPattern::Secrets,
+            Self::Secret { .. } => ApiPattern::Secret,
             Self::Versions(_) => ApiPattern::Versions,
             Self::Version(..) => ApiPattern::Version,
             Self::VersionStatic(..) => ApiPattern::VersionStatic,
@@ -235,6 +246,7 @@ impl fmt::Display for ApiPath<'_> {
         let number;
         let (first, second): (Option<&str>, Option<&str>) = match self {
             Self::Application(a)
+            | Self::Secrets { application: a }
             | Self::Versions(a)
             | Self::StaticMissing(a)
             | Self::GoBack(a)
@@ -258,6 +270,10 @@ impl fmt::Display for ApiPath<'_> {
                 (Some(a), Some(number.as_str()))
             }
             Self::GroupAccess { resource, group } => (Some(resource), Some(group)),
+            Self::Secret {
+                application,
+                binding,
+            } => (Some(application), Some(binding)),
             Self::StaticFile {
                 application,
                 sha256,
@@ -406,6 +422,11 @@ mod tests {
             ApiPath::Logs(name),
             ApiPath::Contributors(name),
             ApiPath::Sharing(name),
+            ApiPath::Secrets { application: name },
+            ApiPath::Secret {
+                application: name,
+                binding: group,
+            },
             ApiPath::Disable(name),
             ApiPath::Enable(name),
             ApiPath::AdminApplications,
@@ -448,13 +469,14 @@ mod tests {
                     word,
                     &get(
                         |matched: MatchedPath, parts: axum::http::request::Parts| async move {
-                            let seen: Vec<String> = ["name", "number", "group", "entry", "sha256"]
-                                .iter()
-                                .filter_map(|capture| {
-                                    route_table::segment(&parts, capture)
-                                        .map(|part| format!("{capture}={part}"))
-                                })
-                                .collect();
+                            let seen: Vec<String> =
+                                ["name", "number", "group", "entry", "sha256", "binding"]
+                                    .iter()
+                                    .filter_map(|capture| {
+                                        route_table::segment(&parts, capture)
+                                            .map(|part| format!("{capture}={part}"))
+                                    })
+                                    .collect();
                             format!("{} {}", matched.as_str(), seen.join(" "))
                         },
                     ),
@@ -534,6 +556,9 @@ mod tests {
                     }
                     ApiPath::GroupAccess { .. } => {
                         format!("name={} group={}", encoded(name), encoded(group))
+                    }
+                    ApiPath::Secret { .. } => {
+                        format!("name={} binding={}", encoded(name), encoded(group))
                     }
                     ApiPath::OutboundHost(_) => format!("entry={}", encoded(name)),
                     ApiPath::Me

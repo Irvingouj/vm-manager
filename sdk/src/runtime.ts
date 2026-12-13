@@ -39,6 +39,7 @@ type Target = { readonly resource: string; readonly as: Actor } | OwnTarget;
  */
 export interface RawContext {
   user(): UserIdentity;
+  fetchWithSecret(name: string, url: string, init?: RequestInit): Promise<Response>;
 }
 
 /** What the bundle's entry passes `serve`: the own structure and each shared one's, by Resource name. */
@@ -264,6 +265,7 @@ interface Declared {
 
 /** What the User of a request is given: who, and handles on the Resources and the own database as the User. */
 interface UserSide {
+  secret(name: string): { fetch(url: string, init?: RequestInit): Promise<Response> };
   readonly id: string;
   readonly groups: readonly string[];
   db(name: string): HostDatabase;
@@ -321,6 +323,11 @@ function context(raw: RawContext, structures: Declared): Built {
       return freeze({
         id: who.id,
         groups: who.groups,
+        secret: (name: string) => freeze({
+          async fetch(url: string, init?: RequestInit) {
+            return raw.fetchWithSecret(name, url, init).catch(fetchRejection);
+          },
+        }),
         db: (name: string) =>
           handle(`user resource ${name}`, { resource: name, as: OperationActorWords.user }, structureOf(name), accessOf(name)),
         ownDb: () => handle("user own", { own: true, as: OperationActorWords.user }, structures.own, AccessLevelWords.write),
@@ -372,9 +379,7 @@ function wrapFetch(): void {
   const wrappedAlready: unknown = Reflect.get(original, FETCH_WRAPPED);
   if (wrappedAlready === true) return;
   const wrapped = function fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-    return original.call(globalThis, input, init).then(undefined, (error: unknown) => {
-      throw rejectionOf(error) ?? error;
-    });
+    return original.call(globalThis, input, init).catch(fetchRejection);
   };
   Object.defineProperty(wrapped, FETCH_WRAPPED, { value: true });
   Object.defineProperty(globalThis, "fetch", {
@@ -383,6 +388,10 @@ function wrapFetch(): void {
     enumerable: false,
     configurable: true,
   });
+}
+
+function fetchRejection(error: unknown): never {
+  throw rejectionOf(error) ?? error;
 }
 
 /**

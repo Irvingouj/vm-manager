@@ -112,6 +112,8 @@ pub enum AdminCommand {
     /// Allow Applications to call a host, or stop allowing it: add,
     /// remove.
     Outbound(super::outbound::OutboundAdminArgs),
+    /// Set or remove an Application Secret for one HTTPS destination.
+    Secret(super::secrets::SecretAdminArgs),
     /// Set a limit of every request, or put it back to its default: set,
     /// reset.
     Limits(super::limits::LimitsAdminArgs),
@@ -543,7 +545,7 @@ pub struct OperationLogArgs {
 
 /// A name an Application could have (a reserved one included: it names no
 /// Application, which the installation says).
-fn any_application_name(text: &str) -> Result<ApplicationName, Rejected> {
+pub(super) fn any_application_name(text: &str) -> Result<ApplicationName, Rejected> {
     ApplicationName::shaped(text).map_err(|_| Rejected::Fixed(NOT_AN_APPLICATION_NAME))
 }
 
@@ -672,6 +674,7 @@ impl AdminArgs {
                 super::outbound::OutboundAdminCommand::Remove(args) => args.output.json,
             },
             AdminCommand::Limits(args) => args.json(),
+            AdminCommand::Secret(args) => args.json(),
             AdminCommand::Resources(args) => args.output.json,
             AdminCommand::Resource(args) => match &args.command {
                 ResourceCommand::Register(args) => args.output.json,
@@ -705,6 +708,7 @@ pub async fn admin(args: &AdminArgs) -> Result<Done, Ending> {
                 super::outbound::change(super::outbound::Change::Remove, args).await
             }
         },
+        AdminCommand::Secret(args) => args.run().await,
         AdminCommand::Limits(args) => match &args.command {
             super::limits::LimitsAdminCommand::Set(args) => super::limits::set(args).await,
             super::limits::LimitsAdminCommand::Reset(args) => super::limits::reset(args).await,

@@ -1000,6 +1000,13 @@
       }
     },
     {
+      "fix": "declare the Secret in the Manifest and ask a Platform administrator to check its binding; send no authentication headers",
+      "refusal": {
+        "host": "example.com",
+        "reason": "secret-unavailable"
+      }
+    },
+    {
       "fix": "the platform has no operation \"nope\" on env.VM",
       "refusal": {
         "reason": "unknown-operation"

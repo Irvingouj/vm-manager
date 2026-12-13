@@ -345,6 +345,7 @@ function refusalDetailOf(reason, refusal) {
         case "platform-itself":
         case "host-not-listed":
         case "address-not-allowed":
+        case "secret-unavailable":
             return { ...refusal, reason, ...outbound(refusal) };
         case undefined:
             throw unreadable("a refusal has no reason the SDK can read");

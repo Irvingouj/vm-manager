@@ -22,7 +22,7 @@ cmd() {
   for c in new check generate; do cmd "$c"; done
   cmd sdk; cmd sdk update
   sec "Resources"
-  for c in resources pull outbound limits; do cmd "$c"; done
+  for c in resources pull outbound secrets limits; do cmd "$c"; done
   sec "Running it on your computer"
   cmd dev; cmd request; cmd local
   for c in operation-log change-history reset; do cmd local "$c"; done
@@ -37,6 +37,7 @@ cmd() {
   cmd admin administrators; cmd admin administrators add; cmd admin administrators remove
   for c in applications disable enable operation-log; do cmd admin "$c"; done
   cmd admin outbound; cmd admin outbound add; cmd admin outbound remove
+  cmd admin secret; cmd admin secret set; cmd admin secret remove
   cmd admin limits; cmd admin limits set; cmd admin limits reset
   cmd admin resources; cmd admin resource
   for c in register logins edit location remove; do cmd admin resource "$c"; done

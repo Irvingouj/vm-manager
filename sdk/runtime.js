@@ -220,6 +220,11 @@ function context(raw, structures) {
             return freeze({
                 id: who.id,
                 groups: who.groups,
+                secret: (name) => freeze({
+                    async fetch(url, init) {
+                        return raw.fetchWithSecret(name, url, init).catch(fetchRejection);
+                    },
+                }),
                 db: (name) => handle(`user resource ${name}`, { resource: name, as: OperationActorWords.user }, structureOf(name), accessOf(name)),
                 ownDb: () => handle("user own", { own: true, as: OperationActorWords.user }, structures.own, AccessLevelWords.write),
                 storage: (name) => files(name, OperationActorWords.user),
@@ -263,9 +268,7 @@ function wrapFetch() {
     if (wrappedAlready === true)
         return;
     const wrapped = function fetch(input, init) {
-        return original.call(globalThis, input, init).then(undefined, (error) => {
-            throw rejectionOf(error) ?? error;
-        });
+        return original.call(globalThis, input, init).catch(fetchRejection);
     };
     Object.defineProperty(wrapped, FETCH_WRAPPED, { value: true });
     Object.defineProperty(globalThis, "fetch", {
@@ -274,6 +277,9 @@ function wrapFetch() {
         enumerable: false,
         configurable: true,
     });
+}
+function fetchRejection(error) {
+    throw rejectionOf(error) ?? error;
 }
 /**
  * The handler the platform runs: `app` is what `defineApp` gave,

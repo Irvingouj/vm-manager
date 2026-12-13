@@ -597,7 +597,7 @@ impl Ingress {
         // known: their operations are refused `grants-unknown`.
         if self.resources.any_grants_unknown() {
             let until = *deadline.get_or_insert_with(read_back_deadline);
-            for declared in serving.declared.keys() {
+            for declared in serving.declared.resources.keys() {
                 if let Some(resource) = self.resources.get(declared)
                     && !resource.grants_known()
                 {

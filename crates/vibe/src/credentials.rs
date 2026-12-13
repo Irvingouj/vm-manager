@@ -4,9 +4,9 @@
 //! database's connection, and the role passwords of an Application's own
 //! database.
 //!
-//! [`Vault`] holds the two keys of the installation's key, one for each use
+//! [`Vault`] holds keys derived from the installation's key, one for each use
 //! (crate::credentials::seal): [`Use::ResourceConnection`] and
-//! [`Use::OwnDatabasePassword`]. Nothing here has a `Display`, and a `Debug` of what
+//! [`Use::OwnDatabasePassword`] and [`Use::ApplicationSecret`]. Nothing here has a `Display`, and a `Debug` of what
 //! holds a secret shows `<hidden>` (or nothing): a connection, a password and
 //! the key are values that do not print.
 //!
@@ -95,20 +95,22 @@ const ROW_LOCK_WAIT: &str = "SET LOCAL lock_timeout = '1s'";
 /// not.
 pub const OWN_FORM_PREFIX: &str = "vm-sealed-1:";
 
-/// The installation's key, as the two keys this ticket uses are made from.
+/// The keys for database logins and Application Secrets.
 /// Never printed; no `Debug`, no `Display`.
 pub struct Vault {
     resources: Sealer,
     own_databases: Sealer,
+    pub(crate) application_secrets: Sealer,
 }
 
 impl Vault {
-    /// The two keys, each derived from `key` for its use alone. The error
+    /// The keys, each derived from `key` for its use alone. The error
     /// is a message for the operator, never the key.
     pub fn new(key: &InstallationKey) -> Result<Self, KeyProblem> {
         Ok(Self {
             resources: Sealer::new(key, Use::ResourceConnection)?,
             own_databases: Sealer::new(key, Use::OwnDatabasePassword)?,
+            application_secrets: Sealer::new(key, Use::ApplicationSecret)?,
         })
     }
 

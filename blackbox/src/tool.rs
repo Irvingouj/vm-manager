@@ -245,6 +245,21 @@ impl Machine {
         self.run_with_env(args, &[])
     }
 
+    /// A pipe on standard input, with the same timeout and memory watch as a
+    /// run into files. A command may refuse before reading the whole pipe.
+    pub fn run_with_stdin(&self, args: &[&str], input: &[u8]) -> Run {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let child = self.spawn_with_input(&self.cwd(), args, &[], reader.into());
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                if let Err(e) = writer.write_all(input) {
+                    assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+                }
+            });
+            child.wait(TOOL_TIMEOUT)
+        })
+    }
+
     /// Runs `vibe <args>` on this machine with its standard input and
     /// standard error on a terminal, `typed` typed at it
     /// ([`crate::terminal`]); the [`Run`]'s `stderr` is what the terminal
@@ -303,6 +318,16 @@ impl Machine {
     /// once: the test may signal it ([`Running::signal`]) and then waits
     /// for it ([`Running::wait`]). Killed if dropped while running.
     pub fn spawn_into_files(&self, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Running {
+        self.spawn_with_input(cwd, args, env, Stdio::null())
+    }
+
+    fn spawn_with_input(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        input: Stdio,
+    ) -> Running {
         let outputs = std::env::temp_dir().join(format!("vm-blackbox-run-{}", token()));
         fs::create_dir_all(&outputs)
             .unwrap_or_else(|e| panic!("cannot make {}: {e}", outputs.display()));
@@ -313,7 +338,7 @@ impl Machine {
         let mut command = self.command(args, env, None);
         command
             .current_dir(cwd)
-            .stdin(Stdio::null())
+            .stdin(input)
             .stdout(open("stdout"))
             .stderr(open("stderr"));
         let began = Instant::now();

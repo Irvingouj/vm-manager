@@ -109,7 +109,7 @@ pub(super) async fn update(args: &UpdateArgs) -> Result<Done, Ending> {
                 Exit::Failed,
                 "sdk-update-timed-out",
                 format!(
-                    "The SDK update was stopped after {} s. Run vibe sdk update again with more time (--timeout <seconds>)",
+                    "The SDK update was stopped after {} s. Run vibe sdk update again with a larger --timeout in seconds",
                     limit.as_secs()
                 ),
             ));

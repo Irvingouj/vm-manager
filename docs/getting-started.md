@@ -239,6 +239,43 @@ vibe share hello --everyone
 
 `--group` names a Group of the company's directory. When the directory has no Group that fits, a Platform administrator makes a Group of the platform and keeps its members by hand (`vibe admin group create on-call`, `vibe admin group members add on-call --email colleague@example.com`, or the Dashboard's Groups page), and it is named with `--platform-group on-call` wherever a Group is.
 
+## Call a service with a Secret
+
+Suppose `hello` sends audio to a transcription service. Put the **name** of the Secret in `manifest.ts`:
+
+```ts
+export default defineManifest({
+  name: "hello",
+  description: "Transcribe a recording",
+  resources: {},
+  secrets: ["speech"],
+});
+```
+
+Inside the handler, use the Secret for a specific endpoint. The platform adds the authentication header. Keep the destination and operation under the Application's control: anyone you share the Application with can trigger the operations you expose.
+
+```ts
+const result = await ctx.user().secret("speech").fetch(
+  "https://api.example.com/transcribe",
+  { method: "POST", body: request.body },
+);
+```
+
+Deploy the Version. A Platform administrator must both allow the host and set the Secret for `hello`. These are separate permissions. For example, with Infisical configured for the administrator's project:
+
+```sh
+vibe admin outbound add api.example.com
+infisical secrets get SPEECH_API_KEY --env=dev --plain --silent |
+  vibe admin secret set hello speech --host api.example.com --kind bearer
+vibe secrets hello
+```
+
+Use `bearer` for `Authorization: Bearer …` or `api-key` for `X-Api-Key`. The command reads one value from standard input. The list shows names, destinations and authentication schemes. Contributors can see this list but cannot retrieve the values. The service itself receives the credential, so choose a host you trust on **every path**, and give the key only the permissions the Application needs.
+
+To rotate the credential, repeat `set`. To stop its use, run `vibe admin secret remove hello speech`. Both changes apply to subsequent calls without a deploy. Going back to an earlier Version restores its declared names, not earlier credentials.
+
+If a call fails with `secret-unavailable`, check the Version's declaration, the Secret's registration and the exact host and port. Local runs cannot use an installation's Secrets. `host-not-listed` means the administrator needs to check `vibe outbound`. A redirect returns the first response; the platform does not send the credential to a second destination.
+
 ## What next
 
 - `vibe --help` lists every command, and `vibe <command> --help` says what each one does.

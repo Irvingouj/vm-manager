@@ -695,7 +695,7 @@ fn attention(block: &Block<'_>) -> Attention {
         return Attention::None;
     };
     let mut worst = Attention::None;
-    for (resource, level) in declared {
+    for (resource, level) in declared.iter() {
         if let Some(seen) = block.seen.get(resource.as_str()) {
             let this = match standing(level.level, seen).1 {
                 Holding::Lower | Holding::None => Attention::MissingAccess,
@@ -808,7 +808,7 @@ fn whole(block: &Block<'_>, people: &Markup, notice: Option<Notice>) -> Markup {
         }
         @if block.serving.is_some()
             && let Some(declared) = block.declared
-            && !declared.is_empty()
+            && !declared.resources.is_empty()
         {
             section.section {
                 h2 { "Resources it uses" }
@@ -821,7 +821,7 @@ fn whole(block: &Block<'_>, people: &Markup, notice: Option<Notice>) -> Markup {
                         }
                     }
                     tbody {
-                        @for (resource, level) in declared {
+                        @for (resource, level) in declared.iter() {
                             @if let Some(seen) = block.seen.get(resource.as_str()) {
                                 (resource_row(resource, level, seen))
                             }

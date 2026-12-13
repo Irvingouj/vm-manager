@@ -18,6 +18,7 @@ export const REFUSAL_REASONS = [
     "platform-itself",
     "host-not-listed",
     "address-not-allowed",
+    "secret-unavailable",
 ];
 /** Each member of `REFUSAL_REASONS` by name. */
 export const RefusalReasonWords = {
@@ -35,6 +36,7 @@ export const RefusalReasonWords = {
     platformItself: "platform-itself",
     hostNotListed: "host-not-listed",
     addressNotAllowed: "address-not-allowed",
+    secretUnavailable: "secret-unavailable",
 };
 /** The member of `REFUSAL_REASONS` that `word` is, or undefined. */
 export function refusalReasonOf(word) {

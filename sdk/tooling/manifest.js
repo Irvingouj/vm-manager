@@ -7,6 +7,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { isList } from "../values.js";
 import { AccessLevelWords, accessLevelOf, ResourceKindWords, resourceKindOf } from "../vocabulary.js";
 /** The platform's own names, which no Application may take (the API's `reserved-name`). */
 const RESERVED = new Set(["api", "auth", "dashboard", "git", "admin", "www"]);
@@ -205,8 +206,8 @@ function validate(read, argument) {
     }
     const fields = read.entries;
     for (const [key, field] of fields) {
-        if (!["name", "description", "resources", "static"].includes(key)) {
-            throw invalid(`The Manifest has no field \`${key}\`: it has \`name\`, \`description\`, \`resources\` and \`static\`.`, field.node);
+        if (!["name", "description", "resources", "secrets", "static"].includes(key)) {
+            throw invalid(`The Manifest has no field \`${key}\`: it has \`name\`, \`description\`, \`resources\`, \`secrets\` and \`static\`.`, field.node);
         }
     }
     const name = fields.get("name");
@@ -270,8 +271,24 @@ function validate(read, argument) {
         declared[resource] = { kind: resourceKind, access: level };
     }
     const files = fields.get("static");
-    const taken = { name: name.value, description: description.value, declared_access: { resources: declared } };
+    const bindings = fields.get("secrets");
+    const access = bindings === undefined ? { resources: declared } : { resources: declared, secrets: secretsOf(bindings) };
+    const taken = { name: name.value, description: description.value, declared_access: access };
     return files === undefined ? taken : { ...taken, static: staticOf(files) };
+}
+function secretsOf(field) {
+    const items = field.value;
+    if (!isList(items) || items.length > 32) {
+        throw invalid("`secrets` must be a list of at most 32 Secret names.", field.node);
+    }
+    const names = new Set();
+    for (const name of items) {
+        if (typeof name !== "string" || !/^[a-z][a-z0-9_]{0,62}$/.test(name) || names.has(name)) {
+            throw invalid("Give each Secret name once: 1 to 63 lower-case letters, digits or underscores, starting with a letter.", field.node);
+        }
+        names.add(name);
+    }
+    return [...names];
 }
 /** The `static` member: `{ directory, notFound? }` (blackbox/CONTRACT.md, "Static files: The Manifest"). */
 function staticOf(read) {

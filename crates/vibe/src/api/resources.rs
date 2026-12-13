@@ -624,7 +624,7 @@ impl Api {
             }
             if let crate::registry::Found::Known(kept) = self.registry.find(&typed)
                 && let Some(serving) = kept.serving()
-                && let Some(declaration) = serving.declared.get(resource.name.as_str())
+                && let Some(declaration) = serving.declared.resources.get(resource.name.as_str())
             {
                 declaring = declaring.saturating_add(1);
                 // Only the first 100 are copied; the rest are counted.

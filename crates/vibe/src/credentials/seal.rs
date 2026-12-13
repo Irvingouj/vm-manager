@@ -59,6 +59,7 @@ pub enum Use {
     ClientSecret,
     ResourceConnection,
     OwnDatabasePassword,
+    ApplicationSecret,
 }
 
 impl Use {
@@ -70,6 +71,7 @@ impl Use {
             Self::ClientSecret => b"vm: the OIDC connection's client secret",
             Self::ResourceConnection => b"vm: a database Resource's connection",
             Self::OwnDatabasePassword => b"vm: an own database's password",
+            Self::ApplicationSecret => b"vm: an Application Secret for an outbound call",
         }
     }
 }

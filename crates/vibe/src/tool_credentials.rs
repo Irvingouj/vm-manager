@@ -429,7 +429,9 @@ pub fn presented(headers: &HeaderMap) -> Presented {
         .to_str()
         .ok()
         .and_then(|text| text.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .filter(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case(crate::secrets::SecretKind::Bearer.word())
+        })
         .map(|(_, credential)| credential.trim())
         .filter(|credential| !credential.is_empty());
     match digest {
@@ -481,5 +483,6 @@ fn looks_like_credential(part: &str) -> bool {
             .get(..prefix.len())
             .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
     };
-    scheme.eq_ignore_ascii_case("bearer") && (starts(PREFIX) || starts(SETUP_PREFIX))
+    scheme.eq_ignore_ascii_case(crate::secrets::SecretKind::Bearer.word())
+        && (starts(PREFIX) || starts(SETUP_PREFIX))
 }

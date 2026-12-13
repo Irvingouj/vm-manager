@@ -675,6 +675,13 @@ impl<H: Callers> ApiRoute<H> {
         self
     }
 
+    /// A signed-in User may learn that the method is not supported even
+    /// when every supported method is an administrator's.
+    pub(crate) fn signed_in_others(mut self) -> Self {
+        self.others = Some(Level::Users);
+        self
+    }
+
     pub(crate) fn get<W: Who, T: Takes<W> + 'static>(
         self,
         who: W,

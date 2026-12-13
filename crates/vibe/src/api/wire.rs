@@ -39,6 +39,37 @@ use crate::user::UserId;
 use crate::who::HolderView;
 use authz::AccessLevel;
 
+/// Sent once by the administrator's tool. Only `Binding` comes back.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetSecret {
+    pub host: String,
+    #[serde(deserialize_with = "secret_kind")]
+    pub kind: crate::secrets::SecretKind,
+    #[serde(serialize_with = "crate::hidden::store")]
+    pub value: crate::hidden::HiddenText,
+}
+
+// Only the word is accepted. Serde's enum reader would also take an
+// object with a unit variant as its key.
+fn secret_kind<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<crate::secrets::SecretKind, D::Error> {
+    crate::secrets::SecretKind::of(&String::deserialize(d)?)
+        .ok_or_else(|| serde::de::Error::custom("unknown Secret kind"))
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SecretsView {
+    pub secrets: Vec<crate::secrets::Binding>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RemovedSecret {
+    pub name: ResourceName,
+    pub changed: bool,
+}
+
 /// The members a refusal has beside `reason` and `message`, by what it is
 /// about. The enum is untagged: on the wire it is only the members of the
 /// struct it holds.

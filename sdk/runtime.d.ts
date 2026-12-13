@@ -7,6 +7,7 @@ type Schema = Record<string, unknown>;
  */
 export interface RawContext {
     user(): UserIdentity;
+    fetchWithSecret(name: string, url: string, init?: RequestInit): Promise<Response>;
 }
 /** What the bundle's entry passes `serve`: the own structure and each shared one's, by Resource name. */
 export interface Structures {

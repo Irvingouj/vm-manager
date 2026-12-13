@@ -61,6 +61,8 @@ export interface Manifest {
   readonly description: string;
   /** Every Resource the Application uses (shared databases and Storage), by its name. */
   readonly resources: { readonly [name: string]: ResourceDeclaration };
+  /** Names only. An administrator binds each Secret to one HTTPS host. */
+  readonly secrets?: readonly string[];
   /**
    * The folder of the project whose files the Application serves at their
    * paths, with no code run (blackbox/CONTRACT.md, "Static files").
@@ -136,7 +138,7 @@ export type RefusalDetail =
   | { readonly reason: "grants-unknown"; readonly resource: string }
   | ({ readonly reason: "log-unavailable"; readonly resource?: string } & Partial<OutboundDetail>)
   | ({ readonly reason: "application-disabled" } & Partial<OutboundDetail>)
-  // The four of a `fetch` to the outside, in the order the host decides them.
+  // Refusals of a `fetch` to the outside.
   /** The address is not `https:`, has a user or password, or is not an address. */
   | ({ readonly reason: "not-https" } & OutboundDetail)
   /** The host is the installation's own domain or a name beneath it. */
@@ -144,7 +146,9 @@ export type RefusalDetail =
   /** No entry of the Platform administrators' list allows the host and port. */
   | ({ readonly reason: "host-not-listed" } & OutboundDetail)
   /** The host is, or resolves to, an address that is not of the public Internet. */
-  | ({ readonly reason: "address-not-allowed" } & OutboundDetail);
+  | ({ readonly reason: "address-not-allowed" } & OutboundDetail)
+  /** The request cannot use the named Secret at this destination. */
+  | ({ readonly reason: "secret-unavailable" } & OutboundDetail);
 
 /** Who holds the Grant that decides a `no-grant`: the person, a Group, or everyone. */
 export type GrantHolder =
@@ -637,7 +641,9 @@ export interface UserIdentity {
 }
 
 /** Acting as the User of the request: the Resources declared in manifest.ts, and the own database. */
-export interface ActingAsUser<R extends Declarations> extends UserIdentity {
+export interface ActingAsUser<R extends Declarations, S extends string = never> extends UserIdentity {
+  /** Call the bound service as this User. Redirects are returned, never followed. */
+  secret(name: S): { fetch(url: string, init?: RequestInit): Promise<Response> };
   /** A shared database declared in manifest.ts (kind "postgres"), with this User's Access. */
   // The names are written out here, not through an alias, so that a
   // compile error lists them.
@@ -662,7 +668,7 @@ export interface ActingAsApplication {
 export interface TrustedContext<M extends Manifest> {
   readonly [contextBrand]: "TrustedContext";
   /** The User of the request in flight. */
-  user(): ActingAsUser<M["resources"]>;
+  user(): ActingAsUser<M["resources"], M extends { readonly secrets: readonly (infer S extends string)[] } ? S : never>;
   /** The Application acting as itself. */
   app(): ActingAsApplication;
 }

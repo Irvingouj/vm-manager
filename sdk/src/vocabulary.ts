@@ -19,6 +19,7 @@ export const REFUSAL_REASONS = [
   "platform-itself",
   "host-not-listed",
   "address-not-allowed",
+  "secret-unavailable",
 ] as const;
 export type RefusalReason = (typeof REFUSAL_REASONS)[number];
 /** Each member of `REFUSAL_REASONS` by name. */
@@ -37,6 +38,7 @@ export const RefusalReasonWords = {
   platformItself: "platform-itself",
   hostNotListed: "host-not-listed",
   addressNotAllowed: "address-not-allowed",
+  secretUnavailable: "secret-unavailable",
 } as const;
 /** The member of `REFUSAL_REASONS` that `word` is, or undefined. */
 export function refusalReasonOf(word: unknown): RefusalReason | undefined {

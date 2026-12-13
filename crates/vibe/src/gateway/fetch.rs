@@ -87,6 +87,7 @@ struct Admitted {
 
 /// What the program holds for outbound calls.
 pub(super) struct Calls {
+    secrets: Arc<crate::secrets::Secrets>,
     pub(super) list: Arc<Outbound>,
     pub(super) private: PrivateRanges,
     pub(super) program: Program,
@@ -97,11 +98,13 @@ pub(super) struct Calls {
 impl Calls {
     pub(super) fn new(
         list: Arc<Outbound>,
+        secrets: Arc<crate::secrets::Secrets>,
         private: PrivateRanges,
         itself: Itself,
         mentions: Arc<crate::shares::Mentions>,
     ) -> Self {
         Self {
+            secrets,
             list,
             private,
             program: Program::new(mentions),
@@ -157,6 +160,14 @@ pub(super) fn not_listed(host: &str, list_of: ListOf) -> Refusal {
     refusal(Reason::HostNotListed, Some(host), fix.into())
 }
 
+pub(super) fn secret_unavailable(host: &str) -> Refusal {
+    refusal(
+        Reason::SecretUnavailable,
+        Some(host),
+        "declare the Secret in the Manifest and ask a Platform administrator to check its binding; send no authentication headers".into(),
+    )
+}
+
 pub(super) fn address_not_allowed(host: &str) -> Refusal {
     refusal(
         Reason::AddressNotAllowed,
@@ -202,6 +213,7 @@ enum Reached {
 
 /// A call decided, and what its task needs.
 struct Work {
+    binding: Option<crate::resource_name::ResourceName>,
     in_flight: Arc<InFlight>,
     activity: Activity,
     log: Arc<OperationLog>,
@@ -276,6 +288,7 @@ impl PlatformGateway {
             }
         };
         let Args {
+            binding,
             url,
             method,
             headers,
@@ -356,7 +369,14 @@ impl PlatformGateway {
             calls: Arc::clone(&self.calls),
             method,
             headers,
-            redirect,
+            // Never replay a credential, even on the same origin or when
+            // the raw caller explicitly requested `follow`.
+            redirect: if binding.is_some() {
+                Redirect::Manual
+            } else {
+                redirect
+            },
+            binding,
             body: payloads,
             target,
             refusal: None,
@@ -591,9 +611,8 @@ impl BodyFailed {
 enum Hop {
     /// The request ended, or its Application was disabled.
     Ended,
-    /// Refused after the entry was begun: a name that resolved to an
-    /// address never called.
-    Refused,
+    /// Refused after the entry was begun: a binding or address check.
+    Refused(Box<Refusal>),
     Failed(Failed),
     Head(Box<wire::Head>),
 }
@@ -695,15 +714,12 @@ impl Work {
                     self.finish(id, &failed_ending(error, elapsed())).await;
                     return self.ended_answer().await;
                 }
-                Hop::Refused => {
-                    if let Err(error) = self
-                        .log
-                        .finish_refused(id, Reason::AddressNotAllowed.word(), elapsed())
-                        .await
+                Hop::Refused(refusal) => {
+                    if let Err(error) = self.log.finish_refused(id, refusal.reason, elapsed()).await
                     {
                         unlogged(&self.in_flight, &error);
                     }
-                    let refusal = address_not_allowed(&text).redirected_from(from.as_deref());
+                    let refusal = refusal.redirected_from(from.as_deref());
                     return Said::refusal(&refusal);
                 }
                 Hop::Failed(failed) => {
@@ -833,6 +849,33 @@ impl Work {
     async fn hop(&mut self, decided: Instant) -> Hop {
         let overall = self.cut_short(decided + HEAD_TIME);
         let bodies = Arc::clone(&self.in_flight.bodies);
+        let authentication = if let Some(name) = &self.binding {
+            let denied = || Hop::Refused(Box::new(secret_unavailable(self.target.authority())));
+            if self.calls.itself.list_of() == ListOf::LocalRun
+                || !self.in_flight.declared.secrets.contains(name)
+                || self.headers.iter().any(|(header, _)| {
+                    request::credential(header) || header == crate::secrets::API_KEY
+                })
+            {
+                return denied();
+            }
+            let lookup = self.calls.secrets.header(
+                &self.in_flight.application,
+                name,
+                self.target.authority(),
+            );
+            tokio::select! {
+                biased;
+                () = bodies.ended() => return Hop::Ended,
+                found = tokio::time::timeout_at(overall, lookup) => match found {
+                    Ok(Some(header)) => Some(header),
+                    Ok(None) => return denied(),
+                    Err(_) => return Hop::Failed(limit(LimitWord::Time)),
+                },
+            }
+        } else {
+            None
+        };
         let Ok(tls) = crate::trust::client_config() else {
             return Hop::Failed(Failed::unreachable(Why::Tls));
         };
@@ -843,7 +886,9 @@ impl Work {
         };
         let stream = match connected {
             Ok(stream) => stream,
-            Err(NotConnected::NotAllowed) => return Hop::Refused,
+            Err(NotConnected::NotAllowed) => {
+                return Hop::Refused(Box::new(address_not_allowed(self.target.authority())));
+            }
             Err(NotConnected::Dns) => return Hop::Failed(Failed::unreachable(Why::Dns)),
             Err(NotConnected::Connect) => {
                 return Hop::Failed(Failed::unreachable(Why::Connect));
@@ -860,9 +905,12 @@ impl Work {
             },
         };
         let uploaded = payload.failed();
-        let Some(request) = self.build(payload) else {
+        let Some(mut request) = self.build(payload) else {
             return Hop::Failed(Failed::unreachable(Why::Protocol));
         };
+        if let Some((name, value)) = authentication {
+            request.headers_mut().insert(name, value);
+        }
         let exchange = tokio::time::timeout_at(overall, wire::exchange(stream, request, &uploaded));
         let exchanged = tokio::select! {
             biased;

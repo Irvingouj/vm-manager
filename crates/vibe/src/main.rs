@@ -99,6 +99,8 @@ enum Command {
     /// The hosts Applications may call, as the Platform administrators
     /// listed them, and who added each.
     Outbound(tool::OutboundArgs),
+    /// List an Application's Secret names, destinations and schemes.
+    Secrets(tool::SecretsArgs),
     /// The limits of every request here (its time, CPU, memory, calls,
     /// response and statements), each with its unit and default, and who
     /// set it.
@@ -461,6 +463,7 @@ fn main() -> ExitCode {
         Some(Command::Resources(output)) => tool::run(tool::Command::Resources(output)),
         Some(Command::Groups(output)) => tool::run(tool::Command::Groups(output)),
         Some(Command::Outbound(args)) => tool::run(tool::Command::Outbound(args)),
+        Some(Command::Secrets(args)) => tool::run(tool::Command::Secrets(args)),
         Some(Command::Limits(args)) => tool::run(tool::Command::Limits(args)),
         Some(Command::Applications(output)) => tool::run(tool::Command::Applications(output)),
         Some(Command::Pull(args)) => tool::run(tool::Command::Pull(args)),
@@ -595,6 +598,7 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
             registry,
             resources,
             outbound,
+            secrets,
             logs,
             writer,
             log,
@@ -733,6 +737,7 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
                 Arc::clone(&registry),
                 resources,
                 outbound,
+                secrets,
                 installation_limits,
                 Arc::clone(&storage),
                 log,

@@ -175,7 +175,7 @@ impl Ingress {
         };
         let declared: BTreeSet<&str> = shown
             .values()
-            .flat_map(|s| s.declared.keys().map(String::as_str))
+            .flat_map(|s| s.declared.resources.keys().map(String::as_str))
             .collect();
         let seen = self.seen(viewer.user, declared).await;
         let blocks: Vec<pages::Block<'_>> = listed
@@ -273,7 +273,7 @@ impl Ingress {
                 user,
                 declared
                     .into_iter()
-                    .flat_map(|d| d.keys().map(String::as_str))
+                    .flat_map(|d| d.resources.keys().map(String::as_str))
                     .collect(),
             )
             .await;

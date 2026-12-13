@@ -897,6 +897,20 @@ pub const STEPS: &[Step] = &[
             ON version_static_files (application_name, sha256);
     ",
     },
+    Step {
+        number: 26,
+        name: "Application Secrets bound to an outbound host",
+        sql: "
+        CREATE TABLE application_secrets (
+            application_id bigint NOT NULL REFERENCES applications (id) ON DELETE CASCADE,
+            name text NOT NULL,
+            host text NOT NULL,
+            kind text NOT NULL,
+            sealed bytea NOT NULL,
+            PRIMARY KEY (application_id, name)
+        );
+    ",
+    },
 ];
 
 /// The advisory lock every step's transaction takes first: "vm steps".

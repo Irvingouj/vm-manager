@@ -1,5 +1,5 @@
 /** Why an operation was refused. */
-export declare const REFUSAL_REASONS: readonly ["no-request", "unknown-operation", "not-own-database", "not-declared", "not-registered", "declared-lower", "no-grant", "grants-unknown", "log-unavailable", "application-disabled", "not-https", "platform-itself", "host-not-listed", "address-not-allowed"];
+export declare const REFUSAL_REASONS: readonly ["no-request", "unknown-operation", "not-own-database", "not-declared", "not-registered", "declared-lower", "no-grant", "grants-unknown", "log-unavailable", "application-disabled", "not-https", "platform-itself", "host-not-listed", "address-not-allowed", "secret-unavailable"];
 export type RefusalReason = (typeof REFUSAL_REASONS)[number];
 /** Each member of `REFUSAL_REASONS` by name. */
 export declare const RefusalReasonWords: {
@@ -17,6 +17,7 @@ export declare const RefusalReasonWords: {
     readonly platformItself: "platform-itself";
     readonly hostNotListed: "host-not-listed";
     readonly addressNotAllowed: "address-not-allowed";
+    readonly secretUnavailable: "secret-unavailable";
 };
 /** The member of `REFUSAL_REASONS` that `word` is, or undefined. */
 export declare function refusalReasonOf(word: unknown): RefusalReason | undefined;

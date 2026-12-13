@@ -98,6 +98,7 @@ mod tests {
             fetch::platform_itself("api.example.test"),
             fetch::not_listed("example.com", ListOf::Installation),
             fetch::address_not_allowed("internal.example.com"),
+            fetch::secret_unavailable("example.com"),
             fetch::redirected(
                 fetch::not_listed("b.example.com", ListOf::Installation),
                 Some("a.example.com"),

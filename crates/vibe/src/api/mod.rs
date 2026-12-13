@@ -68,6 +68,7 @@ mod queries;
 mod resources;
 #[cfg(test)]
 mod routes_tests;
+mod secrets;
 mod static_files;
 pub(crate) mod wire;
 pub(crate) use admin::{
@@ -132,6 +133,7 @@ pub struct Api {
     resources: Arc<Resources>,
     /// The one list of hosts Applications may call, from memory.
     outbound: Arc<crate::outbound::Outbound>,
+    secrets: Arc<crate::secrets::Secrets>,
     /// The installation's limits, from memory.
     limits: Arc<crate::limits::Installation>,
     /// The storage root and the file threads, for registering a Storage
@@ -204,6 +206,7 @@ impl Api {
         registry: Arc<Registry>,
         resources: Arc<Resources>,
         outbound: Arc<crate::outbound::Outbound>,
+        secrets: Arc<crate::secrets::Secrets>,
         limits: Arc<crate::limits::Installation>,
         storage: Arc<Storage>,
         log: Arc<OperationLog>,
@@ -223,6 +226,7 @@ impl Api {
             registry,
             resources,
             outbound,
+            secrets,
             limits,
             storage,
             log,
@@ -427,6 +431,19 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
         &route()
             .get(Users, applications::show::<H>)
             .refusing(Then::Application)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::Secrets,
+        &route().small().get(Users, secrets::list::<H>).finish(),
+    );
+    table.register(
+        ApiPattern::Secret,
+        &route()
+            .small()
+            .signed_in_others()
+            .put(Administrators, secrets::set::<H>)
+            .delete(Administrators, secrets::remove::<H>)
             .finish(),
     );
     table.register(

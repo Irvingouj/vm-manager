@@ -34,6 +34,10 @@ _Avoid_: Binding (the Cloudflare and OpenWorkers term), service, backend
 A kind of Resource: a named place of files, registered on a directory beneath the installation's storage root (an S3 bucket later), reached through the SDK as the User, with Grants at `read` or `write`. A file in it is named by a key.
 _Avoid_: File system, bucket, drive, volume (the mount is the installation's, not the Resource)
 
+**Secret**:
+A named credential for one Application and one HTTPS destination. A Version declares it by name. The platform authenticates a call on the User's behalf without giving the credential to Application code.
+_Avoid_: Environment variable, Grant, service account
+
 **Key**:
 The name of one file of a Storage Resource: segments separated by `/`. There are no directories; a folder is the keys that begin with `<folder>/` and exists only while one of them does.
 _Avoid_: Path, file name

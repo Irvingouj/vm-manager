@@ -254,6 +254,7 @@ pub mod scenario;
 pub mod sdk;
 pub mod sdk_history;
 pub mod sealed;
+pub mod secrets;
 pub mod server_log;
 pub mod sessions;
 pub mod shared_database;

@@ -739,6 +739,7 @@ impl PlatformGateway {
         own: Arc<OwnDatabases>,
         log: Arc<OperationLog>,
         outbound: Arc<crate::outbound::Outbound>,
+        secrets: Arc<crate::secrets::Secrets>,
         outbound_private: crate::outbound::PrivateRanges,
         itself: crate::outbound::Itself,
         mentions: Arc<crate::shares::Mentions>,
@@ -751,6 +752,7 @@ impl PlatformGateway {
             log,
             calls: Arc::new(fetch::Calls::new(
                 outbound,
+                secrets,
                 outbound_private,
                 itself,
                 Arc::clone(&mentions),
@@ -1133,7 +1135,7 @@ impl PlatformGateway {
                 // declared or registered as the other kind is as if not
                 // declared or not registered, and the refusal says so.
                 let found = self.resources.get(name);
-                let declaration = in_flight.declared.get(name).copied();
+                let declaration = in_flight.declared.resources.get(name).copied();
                 let kinds = Kinds {
                     asked: kind,
                     declared: declaration.map(|d| d.kind).filter(|k| *k != kind),

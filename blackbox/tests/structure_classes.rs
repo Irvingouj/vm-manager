@@ -815,7 +815,7 @@ fn a_macro_that_makes_fields_is_one_the_scanner_reads() {
 /// place is a new line here, and the list only shrinks. `HiddenText::as_str`
 /// is the other reader; it cannot be told from any `as_str` without types and
 /// is not counted.
-const EXPOSE_CALLS: [(&str, usize); 22] = [
+const EXPOSE_CALLS: [(&str, usize); 23] = [
     // `InstallationKey::expose` hands the key's bytes on to the sealing; `to_base64` writes them as text for the local run's file `secret-key` (mode 0600).
     ("crates/vibe/src/credentials/key.rs", 2),
     // the key the sealing's keys are derived from, and the token that is sealed.
@@ -853,6 +853,8 @@ const EXPOSE_CALLS: [(&str, usize); 22] = [
     ("crates/vibe/src/platform_db/address.rs", 1),
     // `Login::password`: where a check connects with it; the login is written out only through `sealed_form`.
     ("crates/vibe/src/resources/connection.rs", 1),
+    // Check the opened Application Secret and build a sensitive header for its bound host.
+    ("crates/vibe/src/secrets.rs", 1),
     // the random part of the setup credential.
     ("crates/vibe/src/setup.rs", 1),
     // the grant the browser hands the tool's port, checked for its form (its body is `SignInBody`, written by `hidden::store`).
@@ -879,8 +881,8 @@ fn a_secret_is_read_out_only_where_it_is_used() {
 /// written by a function of its own, which is how a secret could leave
 /// without an `impl Serialize` that calls `expose`.
 const SERDE_WITH: [(&str, usize); 10] = [
-    // `hidden::store` for `LoginBody.password`, sent once in a request's body of the tool.
-    ("crates/vibe/src/api/wire.rs", 1),
+    // `hidden::store` for `LoginBody.password` and `SetSecret.value`, sent only in the tool's requests.
+    ("crates/vibe/src/api/wire.rs", 2),
     // `as_text`: an entry's id written as a string (`collect_str(&i64)`).
     ("crates/vibe/src/app_logs.rs", 1),
     // `hidden::store` for `SetupLine.credential`, the setup credential printed once by

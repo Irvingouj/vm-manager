@@ -104,6 +104,7 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `executor`: the Database executor: bounded pools to shared databases, the limits of one statement.
 - `oplog`: the Operation log.
 - `outbound`: the one list of hosts Applications may call.
+- `secrets`: Application Secrets (ADR 0043), their names and bindings, writes sealed under the installation's key, metadata reads, and a fresh lookup for a call to the exact bound host.
 - `storage`: Storage: files under the installation's storage root.
 - `static_site`: the static files of a Version as a request is matched to them and answered (blackbox/CONTRACT.md, "Static files"): the rules of a path (`path_fault`, `refusal` of a list), a Version's `Site` (`lookup`: the exact match after one percent-decoding, the `index.html` of a path that ends in `/`, the single-page application's fall back to `index.html`), and the status and headers of a file's answer (`reply`, over `http_read::decide`, with no date). Pure: where the bytes are is `registry` (the database) or the tool's disk, so that `vibe serve` and the local run answer the same.
 - `tool_credentials`: the credentials the tool signs in to the API with.

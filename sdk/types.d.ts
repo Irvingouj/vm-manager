@@ -27,6 +27,8 @@ export interface Manifest {
     readonly resources: {
         readonly [name: string]: ResourceDeclaration;
     };
+    /** Names only. An administrator binds each Secret to one HTTPS host. */
+    readonly secrets?: readonly string[];
     /**
      * The folder of the project whose files the Application serves at their
      * paths, with no code run (blackbox/CONTRACT.md, "Static files").
@@ -117,6 +119,10 @@ export type RefusalDetail = ({
 /** The host is, or resolves to, an address that is not of the public Internet. */
  | ({
     readonly reason: "address-not-allowed";
+} & OutboundDetail)
+/** The request cannot use the named Secret at this destination. */
+ | ({
+    readonly reason: "secret-unavailable";
 } & OutboundDetail);
 /** Who holds the Grant that decides a `no-grant`: the person, a Group, or everyone. */
 export type GrantHolder = {
@@ -560,7 +566,11 @@ export interface UserIdentity {
     readonly groups: readonly string[];
 }
 /** Acting as the User of the request: the Resources declared in manifest.ts, and the own database. */
-export interface ActingAsUser<R extends Declarations> extends UserIdentity {
+export interface ActingAsUser<R extends Declarations, S extends string = never> extends UserIdentity {
+    /** Call the bound service as this User. Redirects are returned, never followed. */
+    secret(name: S): {
+        fetch(url: string, init?: RequestInit): Promise<Response>;
+    };
     /** A shared database declared in manifest.ts (kind "postgres"), with this User's Access. */
     db<N extends keyof {
         [K in keyof R & string as R[K] extends {
@@ -585,7 +595,9 @@ export interface ActingAsApplication {
 export interface TrustedContext<M extends Manifest> {
     readonly [contextBrand]: "TrustedContext";
     /** The User of the request in flight. */
-    user(): ActingAsUser<M["resources"]>;
+    user(): ActingAsUser<M["resources"], M extends {
+        readonly secrets: readonly (infer S extends string)[];
+    } ? S : never>;
     /** The Application acting as itself. */
     app(): ActingAsApplication;
 }

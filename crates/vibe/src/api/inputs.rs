@@ -140,6 +140,21 @@ impl PathName for AppName {
     }
 }
 
+/// A Secret's name, in a namespace separate from Resources.
+pub(crate) struct BindingPath(pub(crate) crate::resources::ResourceName);
+
+impl PathName for BindingPath {
+    const CAPTURE: &'static str = "binding";
+
+    fn read(text: &str) -> Option<Self> {
+        crate::resources::ResourceName::new(text).ok().map(Self)
+    }
+
+    fn missing() -> ApiError {
+        ApiError::BadSegment("a Secret name is 1 to 63 lower-case letters, digits and underscores, starting with a letter".into())
+    }
+}
+
 /// A Resource's name, `{name}`.
 pub(crate) struct ResourcePath(pub(crate) crate::resources::ResourceName);
 

@@ -14,9 +14,22 @@ use crate::user::{User, UserId};
 
 pub use crate::application_name::{ApplicationName, NameProblem, is_dns_label};
 
-/// The Resources a Version declares, with the kind and the Access level of
-/// each: what the Authorization decision reads.
-pub type Declared = BTreeMap<String, Declaration>;
+/// One snapshot of both namespaces, shared by the requests of a Version.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Declared {
+    pub resources: BTreeMap<String, Declaration>,
+    pub(crate) secrets: crate::secrets::Names,
+}
+
+impl Declared {
+    pub(crate) fn iter(&self) -> std::collections::btree_map::Iter<'_, String, Declaration> {
+        self.resources.iter()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.resources.is_empty() && self.secrets.is_empty()
+    }
+}
 
 /// One Resource a Version declares: its kind and its Access level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -550,6 +563,8 @@ pub struct NewVersion {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeclaredAccess {
     pub resources: BTreeMap<String, Resource>,
+    #[serde(default, skip_serializing_if = "crate::secrets::Names::absent")]
+    pub(crate) secrets: crate::secrets::Names,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -594,6 +609,8 @@ impl From<EntryRead> for StoredEntry {
 struct StoredDeclared {
     #[serde(default)]
     resources: BTreeMap<String, StoredEntry>,
+    #[serde(default)]
+    secrets: crate::secrets::Names,
 }
 
 impl DeclaredAccess {
@@ -624,11 +641,14 @@ impl From<DeclarationRead> for StoredDeclaration {
     /// A value that is no Declaration declares nothing instead of failing
     /// the row.
     fn from(read: crate::open::Member<crate::open::ObjectOnly<StoredDeclared>>) -> Self {
+        let Some(crate::open::ObjectOnly(stored)) = read.into_is() else {
+            return Self::default();
+        };
         Self(DeclaredAccess {
-            resources: read
-                .into_is()
+            secrets: stored.secrets,
+            resources: stored
+                .resources
                 .into_iter()
-                .flat_map(|only| only.0.resources)
                 .filter_map(|(name, entry)| entry.0.map(|resource| (name, resource)))
                 .collect(),
         })
@@ -650,7 +670,8 @@ impl StoredDeclaration {
 impl DeclaredAccess {
     /// Each declared Resource's Access level.
     pub(super) fn levels(&self) -> Declared {
-        self.resources
+        let resources = self
+            .resources
             .iter()
             .map(|(name, resource)| {
                 (
@@ -661,7 +682,12 @@ impl DeclaredAccess {
                     },
                 )
             })
-            .collect()
+            .collect();
+        // Copied once per serving Version, never per request.
+        Declared {
+            resources,
+            secrets: self.secrets.clone(),
+        }
     }
 }
 

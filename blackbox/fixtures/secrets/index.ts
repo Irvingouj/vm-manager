@@ -1,0 +1,51 @@
+import { defineApp } from "@vm/sdk";
+import manifest from "../manifest.ts";
+
+export default defineApp(manifest, {
+  async fetch(request, ctx) {
+    const url = new URL(request.url);
+    const target = url.searchParams.get("target") ?? "";
+    const user = ctx.user();
+    const service = user.secret(url.pathname === "/backup" ? "backup" : "speech");
+
+    // Checked by the project's type check during `vibe deploy`. These must
+    // fail to type-check even though the handler never takes this branch.
+    if (url.pathname === "/type-check") {
+      // @ts-expect-error The Manifest did not declare this name.
+      user.secret("not_declared");
+      // @ts-expect-error A handle does not expose a value.
+      void service.value;
+    }
+
+    let response: Response;
+    switch (url.pathname) {
+      case "/forward":
+        response = await fetch(target, { headers: request.headers });
+        break;
+      case "/upload":
+        response = await service.fetch(target, {
+          method: "POST",
+          headers: { "x-purpose": "transcription-marker" },
+          body: request.body,
+        });
+        break;
+      case "/conflict":
+        response = await service.fetch(target, {
+          headers: { [url.searchParams.get("header") ?? "Authorization"]: "from-code" },
+        });
+        break;
+      case "/follow":
+        response = await service.fetch(target, { redirect: "follow" });
+        break;
+      default:
+        response = await service.fetch(target);
+    }
+    return Response.json({
+      status: response.status,
+      text: await response.text(),
+      redirected: response.redirected,
+      location: response.headers.get("location"),
+      handle: service,
+    });
+  },
+});

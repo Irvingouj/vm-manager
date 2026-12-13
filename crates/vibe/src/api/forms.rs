@@ -25,6 +25,7 @@ use crate::registry::{
     ApplicationName, Asked, Change, DeclaredAccess, List, NameProblem, NewVersion, Resource,
 };
 use crate::resources::{self, Connection, DatabaseHost, Login, ResourceKind};
+use crate::secrets::MAX_NAMES;
 use crate::structure;
 use crate::user::UserId;
 use crate::version_number::{GoBack, VersionNumber};
@@ -133,7 +134,7 @@ impl Sends for CreateIn {
 }
 
 /// `POST /v1/applications/<name>/versions`
-pub(super) const VERSION_FORM: &str = r#"{ "bundle": "<the classic script>", "declared_access": { "resources": { "<name>": { "kind": "postgres" | "storage", "access": "structure|read|write" } } }, "git_commit": "<40 hex characters>", "migrations": [ { "name": "<1 to 200 letters, digits, _ and ->", "sql": "<the file drizzle-kit generated>" } ] (optional), "structures": { "<a declared Resource>": "sha256:<64 lower-case hex>" } (optional), "static": { "not_found": "handler" | "single-page-application", "files": [ { "path": "<beneath the folder>", "sha256": "<64 lower-case hex>", "size": <bytes> } ] } (optional) }"#;
+pub(super) const VERSION_FORM: &str = r#"{ "bundle": "<the classic script>", "declared_access": { "resources": { "<name>": { "kind": "postgres" | "storage", "access": "structure|read|write" } }, "secrets": ["<up to 32 distinct Secret names>"] (optional) }, "git_commit": "<40 hex characters>", "migrations": [ { "name": "<1 to 200 letters, digits, _ and ->", "sql": "<the file drizzle-kit generated>" } ] (optional), "structures": { "<a declared Resource>": "sha256:<64 lower-case hex>" } (optional), "static": { "not_found": "handler" | "single-page-application", "files": [ { "path": "<beneath the folder>", "sha256": "<64 lower-case hex>", "size": <bytes> } ] } (optional) }"#;
 
 /// The most migrations a Version holds: the whole history of an Application's
 /// migrations is sent each time. Chosen by the agent (ADR 0030): far above
@@ -196,6 +197,8 @@ impl Sends for VersionIn {
 #[serde(deny_unknown_fields)]
 struct DeclaredIn {
     resources: UniqueMap<MAX_DECLARED_RESOURCES, ObjectOnly<DeclaredResourceIn>>,
+    #[serde(default, deserialize_with = "given")]
+    secrets: Option<AtMost<MAX_NAMES, resources::ResourceName>>,
 }
 
 /// One Resource a Version declares.
@@ -224,6 +227,14 @@ impl VersionIn {
         if self.git_commit.len() != 40 || !self.git_commit.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(FormProblem::Fixed("git_commit is not 40 hex characters"));
         }
+        let secrets = self
+            .declared_access
+            .0
+            .secrets
+            .map(crate::secrets::Names::try_from)
+            .transpose()
+            .map_err(|_| FormProblem::Fixed("each Secret name may appear only once"))?
+            .unwrap_or_default();
         let mut resources = BTreeMap::new();
         for (name, ObjectOnly(declared)) in self.declared_access.0.resources.0 {
             let resource = Resource {
@@ -293,7 +304,7 @@ impl VersionIn {
             .transpose()?;
         Ok(NewVersion {
             bundle: self.bundle,
-            declared_access: DeclaredAccess { resources },
+            declared_access: DeclaredAccess { resources, secrets },
             git_commit: self.git_commit,
             migrations,
             structures,

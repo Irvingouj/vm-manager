@@ -40,6 +40,7 @@ words! {
         PlatformItself => "platform-itself",
         HostNotListed => "host-not-listed",
         AddressNotAllowed => "address-not-allowed",
+        SecretUnavailable => "secret-unavailable",
     }
 }
 

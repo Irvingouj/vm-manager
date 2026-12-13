@@ -668,9 +668,10 @@ const __vm_platform_glue_5c1e = (function (global) {
     return marked;
   };
   // A call made with these arguments: answered by the host, once.
-  const fetchCall = function (spec, resolve, reject) {
+  const fetchCall = function (spec, resolve, reject, binding) {
     const gate = { over: false, id: null, stream: null, reader: null };
     const args = { url: spec.url, method: spec.method, headers: spec.headers };
+    if (binding !== undefined) args.secret = binding;
     if (spec.redirect !== undefined) args.redirect = spec.redirect;
     if (spec.body !== undefined && spec.body !== null) {
       const marked = fetchBody(spec.body, gate);
@@ -724,7 +725,7 @@ const __vm_platform_glue_5c1e = (function (global) {
       reject(error);
     }
   };
-  const fetchThrough = function (input, init) {
+  const fetchThrough = function (input, init, binding) {
     return new PromiseCtor(function (resolve, reject) {
       let spec;
       try {
@@ -753,7 +754,7 @@ const __vm_platform_glue_5c1e = (function (global) {
           (FormDataCtor !== undefined && body instanceof FormDataCtor) ||
           (BlobCtor !== undefined && body instanceof BlobCtor));
       if (!encoded) {
-        fetchCall(spec, resolve, reject);
+        fetchCall(spec, resolve, reject, binding);
         return;
       }
       // Bodies the runtime knows how to write as bytes, and the content
@@ -771,13 +772,18 @@ const __vm_platform_glue_5c1e = (function (global) {
           if (!has && typeof type === 'string') names.push(['content-type', type]);
           if (!has && typeof type !== 'string' && BlobCtor !== undefined && body instanceof BlobCtor && typeof body.type === 'string' && body.type !== '') names.push(['content-type', body.type]);
           spec.body = bytes;
-          fetchCall(spec, resolve, reject);
+          fetchCall(spec, resolve, reject, binding);
         },
         reject,
       ]);
     });
   };
-  defineProperty(global, 'fetch', { value: fetchThrough, writable: true, enumerable: false, configurable: true });
+  // Only the separate operation on the context opts in. No member of
+  // RequestInit, forwarded header, or extra argument to fetch does.
+  const plainFetch = function (input, init) {
+    return fetchThrough(input, init);
+  };
+  defineProperty(global, 'fetch', { value: plainFetch, writable: true, enumerable: false, configurable: true });
   const serve = function (request, runtimeContext) {
     return new PromiseCtor(function (resolve) {
       const fail = function (error) {
@@ -794,6 +800,12 @@ const __vm_platform_glue_5c1e = (function (global) {
           runtimeWaitUntil = null;
         }
         const ctx = freeze({
+          fetchWithSecret: function (name, url, init) {
+            if (typeof name !== 'string' || typeof url !== 'string') {
+              throw new TypeErrorCtor('a Secret name and an absolute URL must be strings');
+            }
+            return fetchThrough(url, init, name);
+          },
           user: function () {
             return currentUser();
           },

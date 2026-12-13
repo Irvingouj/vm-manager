@@ -21,6 +21,7 @@ use serde::de::{self, Deserializer, IgnoredAny, IntoDeserializer, MapAccess, Seq
 
 use super::target::ADDRESS_BYTES;
 use crate::open::{ObjectOnly, Open};
+use crate::resource_name::ResourceName;
 
 /// The most headers a call may set, and the most bytes of them together
 /// (the names and the values).
@@ -59,7 +60,7 @@ impl Problem {
     pub const fn words(self) -> &'static str {
         match self {
             Self::Shape => {
-                "the arguments of a fetch are an object with `url`, `method`, `headers`, `redirect` and `body`, and no other member"
+                "the arguments of a fetch are an object with `url`, `method`, `headers`, `redirect`, `body` and an optional Secret name"
             }
             Self::Url => "`url` is a string",
             Self::UrlLong => "the address is longer than 8 KiB",
@@ -123,6 +124,7 @@ pub enum BodyArg {
 /// A call's arguments, read. No `Debug`: the headers may hold a credential
 /// and the address a secret.
 pub struct Args {
+    pub binding: Option<ResourceName>,
     pub url: String,
     pub method: Method,
     pub headers: Vec<(HeaderName, HeaderValue)>,
@@ -578,6 +580,8 @@ fn body_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<BodyArg>, D::Err
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Wire<'a> {
+    #[serde(rename = "secret", default, deserialize_with = "binding_member")]
+    binding: Option<ResourceName>,
     #[serde(default, deserialize_with = "url_member", borrow)]
     url: Given<&'a str>,
     #[serde(default, deserialize_with = "method_member")]
@@ -588,6 +592,11 @@ struct Wire<'a> {
     headers: Given<Vec<(HeaderName, HeaderValue)>>,
     #[serde(default, deserialize_with = "body_member")]
     body: Given<BodyArg>,
+}
+
+// A supplied null or invalid name never turns into an ordinary fetch.
+fn binding_member<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ResourceName>, D::Error> {
+    ResourceName::deserialize(d).map(Some)
 }
 
 /// The arguments of a call, or the sentence saying why they are none. `args`
@@ -607,6 +616,7 @@ pub fn read(args: &Open) -> Result<Args, Problem> {
     let headers = got(wire.headers)?.unwrap_or_default();
     let body = got(wire.body)?.unwrap_or(BodyArg::None);
     Ok(Args {
+        binding: wire.binding,
         url: url.to_owned(),
         method,
         headers,

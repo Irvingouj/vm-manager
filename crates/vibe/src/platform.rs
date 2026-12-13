@@ -47,6 +47,7 @@ pub struct Platform {
     pub resources: Arc<Resources>,
     /// The one list of hosts Applications may call, in memory.
     pub outbound: Arc<Outbound>,
+    pub secrets: Arc<crate::secrets::Secrets>,
     /// The installation's limits, in memory (crate::limits).
     pub limits: Arc<crate::limits::Installation>,
     pub logs: Arc<Logs>,
@@ -265,12 +266,14 @@ impl Platform {
             cursors,
             root,
         });
+        let secrets = Arc::new(crate::secrets::Secrets::new(Arc::clone(&database), vault));
         let gateway = Arc::new(PlatformGateway::new(
             Arc::clone(&resources),
             Arc::clone(&storage),
             Arc::clone(&own),
             Arc::clone(&log),
             Arc::clone(&outbound),
+            Arc::clone(&secrets),
             outbound_private,
             itself,
             Arc::clone(&mentions),
@@ -291,6 +294,7 @@ impl Platform {
             registry,
             resources,
             outbound,
+            secrets,
             limits,
             logs,
             writer,

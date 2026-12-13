@@ -59,6 +59,7 @@ mod outbound;
 mod project_tools;
 mod pull;
 mod sdk;
+mod secrets;
 mod sharing;
 mod static_folder;
 mod template;
@@ -81,6 +82,7 @@ pub use new::NewArgs;
 pub use outbound::{OutboundAdminArgs, OutboundAdminCommand, OutboundArgs, OutboundChangeArgs};
 pub use pull::PullArgs;
 pub use sdk::{SdkArgs, SdkCommand};
+pub use secrets::SecretsArgs;
 pub use sharing::{ChangeArgs, ContributorsArgs, ContributorsCommand, SharedWith, ShowArgs};
 pub use versions::{GoBackArgs, VersionsArgs};
 
@@ -228,6 +230,7 @@ pub enum Command {
     Resources(Output),
     Groups(Output),
     Outbound(OutboundArgs),
+    Secrets(SecretsArgs),
     Limits(LimitsArgs),
     Applications(Output),
     Pull(PullArgs),
@@ -549,6 +552,7 @@ pub fn run(command: Command) -> ExitCode {
         Command::Share(args) | Command::Unshare(args) => args.json(),
         Command::Contributors(args) => args.json(),
         Command::Outbound(args) => args.output.json,
+        Command::Secrets(args) => args.output.json,
         Command::Limits(args) => args.output.json,
         Command::SignOut(o)
         | Command::Whoami(o)
@@ -583,6 +587,7 @@ pub fn run(command: Command) -> ExitCode {
                     Command::Resources(_) => resources().await,
                     Command::Groups(_) => groups::list().await,
                     Command::Outbound(args) => outbound::list(&args).await,
+                    Command::Secrets(args) => secrets::list(&args).await,
                     Command::Limits(args) => limits::list(&args).await,
                     Command::Applications(_) => applications().await,
                     Command::Pull(args) => pull::pull(&args).await,
