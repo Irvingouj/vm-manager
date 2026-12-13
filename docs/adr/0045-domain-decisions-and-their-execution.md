@@ -40,6 +40,12 @@ Chosen by the agent for [Remove the Logs, Gateway and Request runner cycle](http
 
 A wait for cancellation borrows the Application's stop signal and a read-only view of the body registry's existing end signal. Waiting grants no access to a stream, pump or transaction and adds no channel. A disable wins if both signals have fired. Calls made outside a request still complete the refusal and its audit. The runner's guard closes transactions before ending the remaining bodies and streams. A stream transferred to the response keeps its reader.
 
+## Refusal accounting, 2026-12-13
+
+Chosen by the agent for [Share Gateway admission and accounting across typed operations](https://github.com/Irvingouj/vm-manager/issues/155). At v0.1.8 an Application using all 64 places could lose the Operation log entries for refused database and Storage calls. The dispatcher now reads the refusal from the decided work itself. An audit alone uses one of the 256 program places. Authorized work must first take an Application place, holding no program place while it waits. The task owns its places until it finishes.
+
+A refusal during a request still waits for its entry. A free place takes precedence over cancellation, and the five-second wait, original refusal reason and program saturation record still apply. Without a request, the host answers immediately and attempts the entry only if a program place is free.
+
 ## How to check it
 
 [Testing Decisions](https://github.com/Irvingouj/vm-manager/issues/22) and [the repository rules](../../AGENTS.md) extend the existing test seams for this work in two places.

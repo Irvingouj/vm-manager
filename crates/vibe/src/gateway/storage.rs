@@ -281,8 +281,7 @@ impl PlatformGateway {
         if activity.has_ended() {
             return self.refused_unawaited_with(work, StorageWork::run);
         }
-        let refused = work.refusal.as_ref().map(|r| r.reason);
-        self.dispatch(work, refused, StorageWork::run)
+        self.dispatch(work, StorageWork::run)
     }
 }
 

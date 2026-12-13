@@ -650,11 +650,16 @@ struct Operations {
     shares: Places,
 }
 
-/// An operation's place: its Application's share and the program's, given
-/// back together when its work and its entry are done.
+/// Every entry needs a program place. Only work that may reach a Resource
+/// also holds a place of its Application's share.
 struct OperationPlace {
     _program: tokio::sync::OwnedSemaphorePermit,
-    _share: Place,
+    _share: OperationShare,
+}
+
+enum OperationShare {
+    AuditOnly,
+    Authorized { _place: Place },
 }
 
 impl Operations {
@@ -830,8 +835,7 @@ impl PlatformGateway {
             // at the script's top level. Its entry is written meanwhile.
             return self.refused_unawaited(work);
         }
-        let refused = work.refusal.as_ref().map(|r| r.reason);
-        self.dispatch(work, refused, Work::run)
+        self.dispatch(work, Work::run)
             .of_operation(kind.operation())
     }
 
@@ -888,9 +892,8 @@ impl PlatformGateway {
                 held,
             )
         };
-        if let Some(refusal) = &work.refusal {
-            let refused = Some(refusal.reason);
-            return self.dispatch(work, refused, Work::run);
+        if work.refusal.is_some() {
+            return self.dispatch(work, Work::run);
         }
         hand_over(&found.commands, |reply| transaction::Command::Statement {
             work: Box::new(work),
@@ -937,9 +940,8 @@ impl PlatformGateway {
         if activity.has_ended() {
             return self.refused_unawaited(work);
         }
-        if let Some(refusal) = &work.refusal {
-            let refused = Some(refusal.reason);
-            return self.dispatch(work, refused, Work::run);
+        if work.refusal.is_some() {
+            return self.dispatch(work, Work::run);
         }
         let reserved =
             in_flight
@@ -950,13 +952,13 @@ impl PlatformGateway {
             // The request ended meanwhile.
             transaction::Reserved::Ended => return Decision::refused(&Refusal::no_request()),
             transaction::Reserved::Full => {
-                return self.dispatch(work, None, |work: Work| async move {
+                return self.dispatch(work, |work: Work| async move {
                     work.failed_unsent(Failed::limit(LimitWord::Transactions))
                         .await
                 });
             }
             transaction::Reserved::NoRandomness => {
-                return self.dispatch(work, None, |work: Work| async move {
+                return self.dispatch(work, |work: Work| async move {
                     work.failed_unsent(Failed::unavailable()).await
                 });
             }
@@ -1060,8 +1062,7 @@ impl PlatformGateway {
         if activity.has_ended() {
             return self.refused_unawaited(work);
         }
-        let refused = work.refusal.as_ref().map(|r| r.reason);
-        self.dispatch(work, refused, Work::run)
+        self.dispatch(work, Work::run)
     }
 
     /// The Authorization decision for an operation needing `needed` on
@@ -1282,13 +1283,14 @@ impl PlatformGateway {
     /// Runs `task` on `work` in a task of its own, owned here, once one of
     /// [`OPERATIONS_AT_ONCE`] is free (waiting up to [`PERMIT_WAIT`]), and
     /// answers what it answers.
-    fn dispatch<W, F, Fut>(&self, work: W, refused: Option<&'static str>, task: F) -> Decision
+    fn dispatch<W, F, Fut>(&self, work: W, task: F) -> Decision
     where
         W: Dispatched,
         F: FnOnce(W) -> Fut + Send + 'static,
         Fut: Future<Output = Said> + Send + 'static,
     {
         let operations = Arc::clone(&self.operations);
+        let refused = work.refusal().map(|refusal| refusal.reason);
         // A refusal `grants-unknown`: once it is answered, its task reads
         // the Resource's Grants back, so that the operations after it are
         // decided by the Grants the database has once the write is
@@ -1312,8 +1314,8 @@ impl PlatformGateway {
             // even when its request is just over, so that every call the
             // program can serve has its entry. Only while it waits does its
             // request's end stop the wait, and then it is as a call that
-            // found no place in `PERMIT_WAIT`. Its Application's share is
-            // asked for first, holding none of the program's meanwhile.
+            // found no place in `PERMIT_WAIT`. An authorized call asks for
+            // its Application's share first, holding no program place.
             let placed: Result<OperationPlace, Said> = async {
                 let ended = async {
                     match work.ended_by() {
@@ -1322,19 +1324,24 @@ impl PlatformGateway {
                     }
                 };
                 let mut ended = std::pin::pin!(ended);
-                let application = work.application();
-                let share = tokio::select! {
-                    biased;
-                    share = operations.shares.place(application, deadline) => share,
-                    _ = &mut ended => {
-                        operations.shares.refused(application);
-                        None
+                let share = match work.refusal() {
+                    Some(_) => OperationShare::AuditOnly,
+                    None => {
+                        let application = work.application();
+                        let place = tokio::select! {
+                            biased;
+                            place = operations.shares.place(application, deadline) => place,
+                            _ = &mut ended => {
+                                operations.shares.refused(application);
+                                None
+                            }
+                        };
+                        // A full share reports `share-full` alone.
+                        let Some(place) = place else {
+                            return Err(work.not_run());
+                        };
+                        OperationShare::Authorized { _place: place }
                     }
-                };
-                // Refused for the share: its `share-full` is written, and
-                // no `operations-busy`.
-                let Some(share) = share else {
-                    return Err(work.not_run());
                 };
                 let waited = tokio::select! {
                     biased;
