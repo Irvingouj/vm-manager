@@ -22,7 +22,7 @@ Logical flow within a feature: **decode → obtain facts → decide → execute 
 
 Each phase can take several independently verifiable tickets. Keep types and interfaces close to their first use. File and type names below are design sketches. Choose names in the repository's vocabulary.
 
-### [ ] 0. Record the design and establish a baseline
+### [x] 0. Record the design and establish a baseline
 
 - Check existing issues before creating a milestone map and small, ordered tickets. Link each by title. Record the design choices in ADRs, reconcile them with existing Rust rules and update the module map as dependencies change.
 - Capture the starting dependency cycle, change hotspots and relevant latency, memory and cancellation measurements. Use `ingress::serve`, `own_db::migrate::run`, `engine_processes::handle_invoke`, `PlatformGateway` and `Api` as starting points. Line counts are review prompts, never gates.
@@ -101,4 +101,10 @@ Use the real binary and Postgres for persistence, races and authorization. Where
 
 Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and the affected tests through `scripts/test-capped.sh` (for example, `scripts/test-capped.sh jobs`). Include applicable structure tests when changing modules, facts, dependencies or ADRs. Follow the repository's scope and memory limits; full gates require an explicit request. Record evidence and log paths. Keep each ticket independently reviewable and reversible. Use `product-decision` issues for product choices.
 
-**Handoff:** Planning only. No phase complete. Start with Phase 0 and the Jobs regression tickets. After each ticket, update this paragraph and the phase checkboxes with the last verified result, ticket title/link, commit, remaining work and next action. Do not depend on chat history or temporary reproduction files.
+## Progress
+
+[Functional and type-driven Rust architecture](https://github.com/Irvingouj/vm-manager/issues/141) lists the tickets in order with their dependencies. See [ADR 0045](../adr/0045-domain-decisions-and-their-execution.md) for design and test seams and [the baseline](functional-baseline.md) for measurements and reproduction.
+
+- 2026-12-13 · [Record the Rust design, measure execution and pin existing dependency exceptions](https://github.com/Irvingouj/vm-manager/issues/142) · `d0a9cfa`. The check rejected the two blanket exceptions, then verified three individual backward dependencies. Formatting, workspace Clippy with warnings denied, all 20 capped structure files, `process_costs`, `admin_disable_in_flight` and 23 existing `jobs` tests passed. Local logs in `/tmp/vm-functional/142-{red,green,jobs}.log`.
+
+**Handoff:** Phase 0 verified at `d0a9cfa`. Phases 1–9 remain. Next, [Separate Job names and Secret names from Resource names](https://github.com/Irvingouj/vm-manager/issues/143). Specify the namespaces and their unchanged encodings, then prove the compiler rejects interchanging them. Both reproduced Jobs regressions remain open for phase 2.
