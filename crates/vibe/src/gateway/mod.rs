@@ -115,7 +115,7 @@ use crate::platform_db::Verbatim;
 use crate::registry::ApplicationName;
 use crate::resources::ResourceKind;
 use crate::resources::{Resource, Resources, read_back_deadline};
-use crate::runner::InFlight;
+use crate::runner::{Facts, InFlight};
 use crate::shares::{Budget, Holding, Place, Places};
 use crate::statement;
 use crate::version_number::VersionNumber;
@@ -1094,7 +1094,8 @@ impl PlatformGateway {
         in_flight: &InFlight,
         activity: Activity,
     ) -> (On, Option<Refusal>) {
-        let (on, refusal) = self.decide_access(needed, actor, target, kind, in_flight, activity);
+        let (on, refusal) =
+            self.decide_access(needed, actor, target, kind, &in_flight.facts, activity);
         // Disabled: refused before every other check but `no-request`.
         if activity.is_in_flight() && in_flight.stop.is_stopped() {
             return (on, Some(Refusal::application_disabled()));
@@ -1109,10 +1110,10 @@ impl PlatformGateway {
         actor: authz::Actor,
         target: Target<'_>,
         kind: ResourceKind,
-        in_flight: &InFlight,
+        facts: &Facts,
         activity: Activity,
     ) -> (On, Option<Refusal>) {
-        let deciding = in_flight.user.deciding();
+        let deciding = facts.user.deciding();
         let user = deciding.id;
         let groups = deciding.groups;
         match target {
@@ -1141,7 +1142,7 @@ impl PlatformGateway {
                 // declared or registered as the other kind is as if not
                 // declared or not registered, and the refusal says so.
                 let found = self.resources.get(name);
-                let declaration = in_flight.declared.resources.get(name).copied();
+                let declaration = facts.declared.resources.get(name).copied();
                 let kinds = Kinds {
                     asked: kind,
                     declared: declaration.map(|d| d.kind).filter(|k| *k != kind),
@@ -1181,7 +1182,7 @@ impl PlatformGateway {
                             reason,
                             needed,
                             name,
-                            &in_flight.user.id,
+                            &facts.user.id,
                             resource.as_deref(),
                             kinds,
                         )),
@@ -1422,8 +1423,9 @@ impl PlatformGateway {
 impl PlatformGateway {
     fn enqueue(&self, flight: &Arc<InFlight>, args: Args, held: Option<Guard>) -> Decision {
         use crate::jobs::{Decision as Submitted, Origin, Queue};
-        let authority = match flight.origin {
+        let authority = match flight.facts.origin {
             Origin::Foreground(authority) => authority,
+            Origin::Load => return Decision::refused(&Refusal::no_request()),
             Origin::Local => {
                 return malformed("a local run cannot enqueue a Job on the installation");
             }
@@ -1432,13 +1434,13 @@ impl PlatformGateway {
         let Some(input) = args.enqueue() else {
             return malformed("give a Job name and JSON payload");
         };
-        if !flight.declared.jobs.contains(&input.name) {
+        if !flight.facts.declared.jobs.contains(&input.name) {
             return malformed("the Version did not declare this Job");
         }
         let (Some(registry), Ok(permit), Some(place)) = (
             self.registry.upgrade(),
             Arc::clone(&self.operations.permits).try_acquire_owned(),
-            self.operations.shares.try_place(&flight.application),
+            self.operations.shares.try_place(&flight.facts.application),
         ) else {
             return call_unavailable();
         };
@@ -1454,7 +1456,12 @@ impl PlatformGateway {
                 registry: &registry,
             };
             match queue
-                .submit(&flight.application, &flight.user, authority, input)
+                .submit(
+                    &flight.facts.application,
+                    &flight.facts.user,
+                    authority,
+                    input,
+                )
                 .await
             {
                 Ok(Submitted::Accepted(job)) => Said::enqueued(&job.id),
@@ -1475,7 +1482,7 @@ impl Gateway for PlatformGateway {
         // bytes, before the arguments are sent.
         match in_flight
             .calls
-            .take(&self.held, &in_flight.application, size)
+            .take(&self.held, &in_flight.facts.application, size)
         {
             // The guard travels with the call's arguments: into the work
             // that runs the operation, and so into the future that waits
@@ -1499,7 +1506,7 @@ impl Gateway for PlatformGateway {
             .then(|| {
                 in_flight
                     .bodies
-                    .try_guard(&self.storage.open, &in_flight.application)
+                    .try_guard(&self.storage.open, &in_flight.facts.application)
             })
             .flatten()
     }
@@ -1548,12 +1555,12 @@ impl Gateway for PlatformGateway {
             // request in flight.
             Some(HostCall::Whoami) => Decision::allowed(Said::ok(&wire::Whoami {
                 user: wire::Who {
-                    id: in_flight.user.id.as_str(),
-                    groups: &in_flight.user.groups,
+                    id: in_flight.facts.user.id.as_str(),
+                    groups: &in_flight.facts.user.groups,
                 },
-                application: &in_flight.application,
-                version: in_flight.version,
-                request: &in_flight.request,
+                application: &in_flight.facts.application,
+                version: in_flight.facts.version,
+                request: &in_flight.facts.request,
             })),
             // The storage calls were taken above (`storage::Op::of_call`),
             // and are named here so that a new `HostCall` without an arm is
@@ -1655,7 +1662,7 @@ impl Dispatched for Work {
     }
 
     fn application(&self) -> &ApplicationName {
-        &self.in_flight.application
+        &self.in_flight.facts.application
     }
 
     fn ended_by(&self) -> Option<transaction::RequestEnd<'_>> {
@@ -1726,9 +1733,9 @@ impl On {
     /// written or completed. It carries no request id: it may come after
     /// its request ended. Storage's and a fetch's say `own_database: false`
     /// and write their own.
-    fn unlogged(&self, in_flight: &InFlight, error: &crate::platform_db::DbError) {
+    fn unlogged(&self, application: &ApplicationName, error: &crate::platform_db::DbError) {
         log::report(&OperationLogFailed {
-            application: &in_flight.application,
+            application,
             resource: self.name(),
             own_database: self.name().is_none(),
             error: error.to_string(),
@@ -1774,13 +1781,13 @@ impl Work {
             request: self
                 .activity
                 .is_in_flight()
-                .then_some(&*self.in_flight.request),
+                .then_some(&*self.in_flight.facts.request),
             user: self
                 .activity
                 .is_in_flight()
-                .then_some(&self.in_flight.user.id),
-            application: &self.in_flight.application,
-            version: VersionNumber::new(self.in_flight.version).ok(),
+                .then_some(&self.in_flight.facts.user.id),
+            application: &self.in_flight.facts.application,
+            version: VersionNumber::new(self.in_flight.facts.version).ok(),
             resource: self.target.name(),
             actor: self.actor.into(),
             operation: self.kind.operation(),
@@ -1794,7 +1801,8 @@ impl Work {
     async fn run(self) -> Said {
         if let Some(refusal) = &self.refusal {
             if let Err(error) = self.log.refused(&self.entry(), refusal.reason).await {
-                self.target.unlogged(&self.in_flight, &error);
+                self.target
+                    .unlogged(&self.in_flight.facts.application, &error);
             }
             return Said::refusal(refusal);
         }
@@ -1839,7 +1847,7 @@ impl Work {
                 own_pool = self
                     .own
                     .pool(
-                        &self.in_flight.application,
+                        &self.in_flight.facts.application,
                         if self.kind == Kind::Execute {
                             Level::Write
                         } else {
@@ -1864,14 +1872,15 @@ impl Work {
         let id = match self.log.begin(&self.entry()).await {
             Ok(id) => id,
             Err(error) => {
-                self.target.unlogged(&self.in_flight, &error);
+                self.target
+                    .unlogged(&self.in_flight.facts.application, &error);
                 return Said::refusal(&Refusal::log_unavailable(self.target.name()));
             }
         };
         let label = Label {
-            user: &self.in_flight.user.id,
-            application: &self.in_flight.application,
-            request: &self.in_flight.request,
+            user: &self.in_flight.facts.user.id,
+            application: &self.in_flight.facts.application,
+            request: &self.in_flight.facts.request,
             actor: self.target.label_actor(self.actor),
         };
         let level = match self.kind {
@@ -1888,7 +1897,7 @@ impl Work {
         // The result's place among what the program holds of results: it
         // grows as the rows arrive and travels with the answer until that
         // is written to the engine process.
-        let results = Holding::new(&self.results, &self.in_flight.application);
+        let results = Holding::new(&self.results, &self.in_flight.facts.application);
         let ran = pool
             .run_until(
                 level,
@@ -1908,11 +1917,12 @@ impl Work {
         // Change history once it is answered: asked for now, not waited for
         // (blackbox/CONTRACT.md, "Shipping: When").
         if self.kind == Kind::Execute && matches!(self.target, On::Own) && outcome.result.is_ok() {
-            self.own.ship(&self.in_flight.application);
+            self.own.ship(&self.in_flight.facts.application);
         }
         let ending = self.ending_of(&outcome);
         if let Err(error) = self.log.finish(id, &ending).await {
-            self.target.unlogged(&self.in_flight, &error);
+            self.target
+                .unlogged(&self.in_flight.facts.application, &error);
         }
         self.answer_of(outcome).holding(results)
     }
@@ -1931,7 +1941,8 @@ impl Work {
             began_nothing: false,
         };
         if let Err(error) = self.log.finish(id, &ending).await {
-            self.target.unlogged(&self.in_flight, &error);
+            self.target
+                .unlogged(&self.in_flight.facts.application, &error);
         }
         transaction::ended_answer(reason)
     }
@@ -1944,14 +1955,15 @@ impl Work {
         let id = match self.log.begin(&self.entry()).await {
             Ok(id) => id,
             Err(error) => {
-                self.target.unlogged(&self.in_flight, &error);
+                self.target
+                    .unlogged(&self.in_flight.facts.application, &error);
                 return Said::refusal(&Refusal::log_unavailable(None));
             }
         };
         let label = Label {
-            user: &self.in_flight.user.id,
-            application: &self.in_flight.application,
-            request: &self.in_flight.request,
+            user: &self.in_flight.facts.user.id,
+            application: &self.in_flight.facts.application,
+            request: &self.in_flight.facts.request,
             actor: Some(self.actor.into()),
         };
         let started = tokio::time::Instant::now();
@@ -1964,7 +1976,7 @@ impl Work {
         let read = tokio::time::timeout_at(
             deadline,
             self.own.read_history(
-                &self.in_flight.application,
+                &self.in_flight.facts.application,
                 pool,
                 read,
                 label,
@@ -2003,7 +2015,8 @@ impl Work {
             began_nothing: false,
         };
         if let Err(error) = self.log.finish(id, &ending).await {
-            self.target.unlogged(&self.in_flight, &error);
+            self.target
+                .unlogged(&self.in_flight.facts.application, &error);
         }
         answer
     }
@@ -2026,7 +2039,8 @@ impl Work {
         let id = match self.log.begin(&self.entry()).await {
             Ok(id) => id,
             Err(error) => {
-                self.target.unlogged(&self.in_flight, &error);
+                self.target
+                    .unlogged(&self.in_flight.facts.application, &error);
                 let answer = Said::refusal(&Refusal::log_unavailable(self.target.name()));
                 return (answer, transaction::After::Open);
             }
@@ -2042,13 +2056,14 @@ impl Work {
         // nothing is sent.
         if end.has_ended() {
             if let Err(error) = self.log.finish(id, &request_ended).await {
-                self.target.unlogged(&self.in_flight, &error);
+                self.target
+                    .unlogged(&self.in_flight.facts.application, &error);
             }
             let after = transaction::After::Ended(transaction::ended_why(&self.in_flight));
             return (Failed::no_transaction().into(), after);
         }
         let written = Verbatim::as_written(&self.sql);
-        let results = Holding::new(&self.results, &self.in_flight.application);
+        let results = Holding::new(&self.results, &self.in_flight.facts.application);
         let ran = held
             .run_until(
                 written.sql(),
@@ -2082,7 +2097,8 @@ impl Work {
                     ..request_ended
                 };
                 if let Err(error) = self.log.finish(id, &ending).await {
-                    self.target.unlogged(&self.in_flight, &error);
+                    self.target
+                        .unlogged(&self.in_flight.facts.application, &error);
                 }
                 return (
                     Failed::no_transaction().into(),
@@ -2092,7 +2108,8 @@ impl Work {
         };
         let ending = self.ending_of(&outcome);
         if let Err(error) = self.log.finish(id, &ending).await {
-            self.target.unlogged(&self.in_flight, &error);
+            self.target
+                .unlogged(&self.in_flight.facts.application, &error);
         }
         let after = if held.is_open() {
             transaction::After::Open
@@ -2161,7 +2178,8 @@ impl Work {
         match self.log.failed(&self.entry(), failure.entry_word()).await {
             Ok(()) => Said::failure(&failure),
             Err(error) => {
-                self.target.unlogged(&self.in_flight, &error);
+                self.target
+                    .unlogged(&self.in_flight.facts.application, &error);
                 Said::refusal(&Refusal::log_unavailable(self.target.name()))
             }
         }
@@ -2172,7 +2190,7 @@ impl Work {
     fn busy(&self) -> Said {
         log::report(&OperationsBusy {
             what: Busy::Operation {
-                application: &self.in_flight.application,
+                application: &self.in_flight.facts.application,
                 resource: self.target.name(),
                 own_database: self.target.name().is_none(),
             },

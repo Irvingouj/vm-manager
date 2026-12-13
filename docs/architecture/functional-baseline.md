@@ -72,3 +72,18 @@ Five pairs alternated which binary went first. All times are milliseconds. The l
 | Jobs model and store | 1.582 | 2.886 | 84.56 | 83.72–119.89 |
 
 The candidate had one slower batch in pair three. These samples show no increase in the median and are too few to establish a speedup or a worst case. Repeat with `RUST_TEST_NOCAPTURE=1 VIBE_BIN=/absolute/path/to/vibe scripts/test-capped.sh jobs_contention` for each binary. Local observations are in `/tmp/vm-functional/150-compare.log`.
+
+## Request ownership and observation
+
+Measured for [Separate request facts from the resources in flight](https://github.com/Irvingouj/vm-manager/issues/153) on the same machine and debug profile. One capped run of `process_costs`, `admin_disable_in_flight` and `share_requests` per binary, v0.1.8 first. The installation admitted 388 held requests from one Application. Two Applications filled all 776 places and a Job in a third spent a busy attempt without running code. The retry succeeded when room returned.
+
+| Observation | v0.1.8 | Separate observations |
+|---|---:|---:|
+| Warm median / p95 in ms | 6.978 / 7.623 | 6.814 / 7.718 |
+| Idle engine resident plus swap, bytes | 49,041,408 | 50,196,480 |
+| Serving process resident before / during 388 held requests, MiB | 47 / 66 | 48 / 67 |
+| Median disable reply across four held requests, ms | 1.865 | 1.802 |
+
+For heap activity, three pairs alternated which build ran first. Each ran `process_costs` with one test thread. An executable wrapper loaded glibc's `libmemusage.so` into `vibe serve` only, using `MEMUSAGE_NO_TIMER=1`, `MEMUSAGE_BUFFER_SIZE=256` and a separate binary trace per process. Exclude the idle test and count the 24-byte samples after the two header records for the process serving three cold and 101 warm requests. Include startup and fixture installation. The initial single-record buffer triggered a profiler assertion on v0.1.8. Discard that series and use only the six successful buffered runs.
+
+Median recorded heap changes were 66,816 (range 66,816–67,072) and 67,072 (66,560–67,072) respectively. The median difference is one buffer. The final partial buffer can be missing when the harness stops the process. These counts describe activity including frees and reallocations. They cannot establish a change in allocations per request. The request's stateless call handle now lives inline, while the collector needs shared ownership through response presentation. Local logs are `/tmp/vm-functional/153-compare.log` and `153-heap-buffered.log`.

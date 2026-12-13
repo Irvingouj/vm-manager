@@ -4,6 +4,7 @@
 //! cancellation. The engine knows only the messages in `boundary`.
 
 pub(crate) mod admission;
+mod flight;
 mod host;
 mod load;
 #[cfg(test)]
@@ -27,68 +28,17 @@ use crate::boundary::{
     VersionKey,
 };
 use crate::engine_processes::ProcessEngine;
-use crate::gateway::{Gateway, Transactions};
+use crate::gateway::Gateway;
 use crate::limits::{Current, LimitSet};
 use crate::log;
 use crate::origin::{Address, Host, Scheme};
-use crate::registry::{ApplicationName, Declared, Serving, Stop};
+use crate::registry::{ApplicationName, Serving, Stop};
 use crate::shares::{Kind, Mentions, Place, Places};
-use crate::storage::bodies::{Bodies, Held};
 use crate::task::{Ended, OwnedTask};
-use crate::user::User;
 use admission::{Invocation, Prepared};
-use host::{RequestProgram, TakenStream};
-
-/// Whose request is in flight, for which Application. Fixed when the
-/// request starts; the program speaks for it, and for nothing else.
-pub struct InFlight {
-    pub(crate) origin: crate::jobs::Origin,
-    /// The request's id, as in `x-vm-request-id` and the log.
-    pub request: Arc<str>,
-    pub user: User,
-    /// The Application's name, the registry's `Serving.application` (its
-    /// `Arc` shared, not copied), never read from the request.
-    pub application: ApplicationName,
-    /// The Version running the request.
-    pub version: u64,
-    /// That Version's Declared access.
-    pub declared: Arc<Declared>,
-    /// The transactions it holds open (blackbox/CONTRACT.md,
-    /// "Transactions"): they belong to it, and are rolled back when it ends.
-    pub transactions: Transactions,
-    /// What its context printed and did not catch, for its log entry.
-    pub collected: Collected,
-    /// The bodies this request holds open: their places, pumps and put tasks,
-    /// and the signal of the request's end.
-    pub bodies: Arc<Bodies>,
-    /// The host calls not yet answered of this request.
-    pub calls: Arc<crate::gateway::RequestCalls>,
-    /// The request's stated `content-length`, when there was one.
-    pub content_length: Option<u64>,
-    /// The program's side of the request's body streams. Gateway operations
-    /// and request bodies live here; the engine has only stand-ins for
-    /// streams it reads.
-    pub streams: std::sync::OnceLock<Arc<BodyStreams>>,
-    /// Fired when an administrator disables the Application.
-    pub stop: Arc<Stop>,
-    /// The outbound calls of this request.
-    pub fetches: crate::outbound::Turns,
-    /// When the request's own time ends, set from the remaining time on the
-    /// engine's clock when the program first handles a call or body request.
-    pub ends: std::sync::OnceLock<tokio::time::Instant>,
-}
-
-impl std::fmt::Debug for InFlight {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InFlight")
-            .field("request", &self.request)
-            .field("user", &self.user)
-            .field("application", &self.application)
-            .field("version", &self.version)
-            .field("declared", &self.declared)
-            .finish_non_exhaustive()
-    }
-}
+pub use flight::InFlight;
+pub(crate) use flight::{Facts, Presentation};
+use host::RequestProgram;
 
 /// What the Application answered.
 #[derive(Debug)]
@@ -116,6 +66,13 @@ pub enum AnswerBody {
         /// The length the platform states, when it knows one.
         length: Option<u64>,
     },
+}
+
+/// Only this execution's attribution, observation and stream lifetime
+/// can accompany the outcome back to Ingress.
+pub(crate) struct Completed {
+    pub presentation: Presentation,
+    pub outcome: Outcome,
 }
 
 /// How a request ended.
@@ -301,22 +258,27 @@ impl RequestRunner {
     }
 
     /// Runs one HTTP request or committed Job attempt to its end.
-    pub(crate) async fn run(&self, prepared: Prepared<'_>) -> Outcome {
+    pub(crate) async fn run(&self, prepared: Prepared<'_>) -> Completed {
         let Prepared {
             in_flight,
             serving,
             invocation,
         } = prepared;
+        let presentation = in_flight.presentation();
+        let complete = |outcome| Completed {
+            presentation,
+            outcome,
+        };
         if in_flight.stop.is_stopped() {
             end_request(&in_flight);
-            return Outcome::Stopped { given: false };
+            return complete(Outcome::Stopped { given: false });
         }
         // Its Application's share first, then the program's room: never
         // waited for. A refusal for the share writes its `share-full`.
         let Some(share) = self.request_shares.try_place(&serving.application) else {
             self.request_shares.refused(&serving.application);
             end_request(&in_flight);
-            return Outcome::RetryAfter(BUSY_RETRY);
+            return complete(Outcome::RetryAfter(BUSY_RETRY));
         };
         let permit = match Arc::clone(&self.program_slots).try_acquire_owned() {
             Ok(program) => Room {
@@ -325,7 +287,7 @@ impl RequestRunner {
             },
             Err(_) => {
                 end_request(&in_flight);
-                return Outcome::RetryAfter(BUSY_RETRY);
+                return complete(Outcome::RetryAfter(BUSY_RETRY));
             }
         };
         // The name's `Arc` is shared, not copied.
@@ -335,11 +297,13 @@ impl RequestRunner {
         };
 
         let streams = Arc::new(BodyStreams::new());
-        let Some((request, request_body)) = split_request(invocation, &in_flight, &streams) else {
+        let Some((request, request_body)) =
+            split_request(invocation, &in_flight.facts.application, &streams)
+        else {
             end_request(&in_flight);
-            return Outcome::Failed;
+            return complete(Outcome::Failed);
         };
-        drop(in_flight.streams.set(Arc::clone(&streams)));
+        drop(in_flight.streams.set(streams));
         // The request's limits, once: as they are now, for the whole request
         // (a change made while it runs does not reach it).
         let set = self.current.now();
@@ -348,16 +312,16 @@ impl RequestRunner {
         // A process transport needs these independent, serializable values.
         let head = RequestHead {
             job: request.job,
-            request: in_flight.request.to_string(),
+            request: in_flight.facts.request.to_string(),
             version: version.clone(),
             // The engine's copy of the User: its thread owns what it is told.
-            user_id: in_flight.user.id.clone(),
-            groups: in_flight.user.groups.clone(),
+            user_id: in_flight.facts.user.id.clone(),
+            groups: in_flight.facts.user.groups.clone(),
             method: request.method,
             url: request.url,
             headers: request.headers,
             has_body: !matches!(&request_body, BoundaryBody::None),
-            content_length: in_flight.content_length,
+            content_length: in_flight.facts.content_length,
             limits: engine_limits(set),
         };
         let engine_request = EngineRequest {
@@ -371,19 +335,23 @@ impl RequestRunner {
         let (answer, reply) = oneshot::channel();
         let engine = Arc::clone(&self.engine);
         let deadline = set.request_time();
-        let in_flight_task = Arc::clone(&in_flight);
-        let serving_task = Arc::clone(&serving);
-        let program_task = Arc::clone(&program);
-        let end_guard = RequestEndGuard::new(Arc::clone(&in_flight_task));
+        // A Job's lease guard needs its own request id to cancel the
+        // engine even if the program task has already taken the request.
+        let running = matches!(in_flight.facts.origin, crate::jobs::Origin::Job).then(|| {
+            LoanGuard::new(
+                Arc::clone(&self.engine),
+                in_flight.facts.request.to_string(),
+            )
+        });
+        let end_guard = RequestEndGuard::new(in_flight);
         let task = OwnedTask::spawn(async move {
             let result = RequestTask {
                 engine,
                 deadline,
-                in_flight: in_flight_task,
-                serving: serving_task,
+                serving,
                 version,
                 request: engine_request,
-                program: program_task,
+                program,
                 permit,
                 end_guard,
             }
@@ -391,19 +359,17 @@ impl RequestRunner {
             .await;
             let _sent = answer.send(result);
         });
-        if matches!(in_flight.origin, crate::jobs::Origin::Job) {
+        if let Some(mut running) = running {
             // A foreground request may outlive its client. A Job must not
             // outlive its lease: dropping this wait aborts the program task,
             // ends transactions and tells the engine to end the request.
-            let mut running =
-                LoanGuard::new(Arc::clone(&self.engine), in_flight.request.to_string());
             let outcome = reply.await.unwrap_or(Outcome::Failed);
             running.running();
             drop(task);
-            return outcome;
+            return complete(outcome);
         }
         self.own_program_task(task);
-        reply.await.unwrap_or(Outcome::Failed)
+        complete(reply.await.unwrap_or(Outcome::Failed))
     }
 
     fn own_program_task(&self, task: OwnedTask) {
@@ -417,7 +383,6 @@ struct RequestTask {
     engine: Arc<dyn boundary::Engine>,
     /// `request-time` as it was when the request was taken.
     deadline: Duration,
-    in_flight: Arc<InFlight>,
     serving: Arc<Serving>,
     version: VersionKey,
     request: EngineRequest,
@@ -506,7 +471,6 @@ impl RequestTask {
         let Self {
             engine,
             deadline,
-            in_flight,
             serving,
             version,
             request,
@@ -514,11 +478,16 @@ impl RequestTask {
             permit,
             mut end_guard,
         } = self;
-        if in_flight.stop.is_stopped() {
+        let facts = &end_guard.in_flight.facts;
+        let collected = &end_guard.in_flight.collected;
+        let stop = &end_guard.in_flight.stop;
+        if stop.is_stopped() {
             end_guard.finish(None);
             return Outcome::Stopped { given: false };
         }
-        let request_id = request.head.request.clone();
+        // The guard and cancellation messages each own the request id
+        // they send. Borrow it here until one of those messages is made.
+        let request_id = &facts.request;
         // The request's time limit counts from when the runner took it: a wait
         // for a process to start, or for a Version's code, is inside it.
         let limit = taken
@@ -533,7 +502,7 @@ impl RequestTask {
         // tried again, until the request's own limit, not a number of times
         // (every try waits on something bounded by `limit`).
         let mut request = request;
-        let mut loan = LoanGuard::new(Arc::clone(&engine), request_id.clone());
+        let mut loan = LoanGuard::new(Arc::clone(&engine), request_id.to_string());
         let events = loop {
             let failure = match engine.run(request, Arc::clone(&engine_program)).await {
                 Ok(events) => {
@@ -545,7 +514,7 @@ impl RequestTask {
             match failure.reason {
                 SubmitError::NotLoaded => {
                     let retry_request = failure.request;
-                    if in_flight.stop.is_stopped() {
+                    if stop.is_stopped() {
                         end_guard.finish(None);
                         return Outcome::Stopped { given: false };
                     }
@@ -558,10 +527,10 @@ impl RequestTask {
                         if let LoadError::RetryAfter(seconds) = error {
                             return Outcome::RetryAfter(seconds);
                         }
-                        log_engine_failure(&serving, error.word(), &error.to_string());
+                        log_engine_failure(&serving.application, error.word(), &error.to_string());
                         return Outcome::Failed;
                     }
-                    if in_flight.stop.is_stopped() {
+                    if stop.is_stopped() {
                         end_guard.finish(None);
                         return Outcome::Stopped { given: false };
                     }
@@ -570,7 +539,7 @@ impl RequestTask {
                         end_guard.finish(None);
                         // Loading the Version took the request's whole limit.
                         log_engine_failure(
-                            &serving,
+                            &serving.application,
                             LoadError::TimedOut.word(),
                             &LoadError::TimedOut.to_string(),
                         );
@@ -589,7 +558,7 @@ impl RequestTask {
                     return Outcome::RetryAfter(seconds);
                 }
                 SubmitError::Stopped => {
-                    if in_flight.stop.is_stopped() {
+                    if stop.is_stopped() {
                         end_guard.finish(None);
                         return Outcome::Stopped { given: false };
                     }
@@ -610,8 +579,8 @@ impl RequestTask {
             let next = tokio::select! {
                 biased;
                 event = events.recv() => Some(event),
-                () = in_flight.stop.stopped(), if stop_deadline.is_none() => {
-                    engine.end(request_id.clone());
+                () = stop.stopped(), if stop_deadline.is_none() => {
+                    engine.end(request_id.to_string());
                     end_guard.end_transactions();
                     stop_deadline = Some(
                         tokio::time::Instant::now()
@@ -623,10 +592,10 @@ impl RequestTask {
                 () = tokio::time::sleep_until(backstop), if stop_deadline.is_none() => {
                     // The engine did not say the request's end a second past
                     // its time: it is ended at its time.
-                    engine.end(request_id.clone());
+                    engine.end(request_id.to_string());
                     drop(permit);
                     end_guard.finish(None);
-                    return ended_at(&in_flight, EndLimit::Time);
+                    return ended_at(&end_guard.in_flight.collected, EndLimit::Time);
                 }
                 () = async {
                     if let Some(deadline) = stop_deadline {
@@ -662,7 +631,8 @@ impl RequestTask {
                     phase,
                     cut,
                 } => record_printed(
-                    &in_flight,
+                    facts,
+                    collected,
                     Line {
                         level,
                         message,
@@ -671,7 +641,7 @@ impl RequestTask {
                     phase,
                 ),
                 EngineMessage::Uncaught { reason, cut } => {
-                    record_uncaught(&in_flight, &reason, cut);
+                    record_uncaught(facts, collected, &reason, cut);
                 }
                 EngineMessage::Ended(ended) => {
                     drop(permit);
@@ -692,7 +662,7 @@ impl RequestTask {
                     let Concluded {
                         outcome,
                         response_stream,
-                    } = outcome(ended, &in_flight, &program);
+                    } = outcome(ended, collected, &program);
                     end_guard.finish(response_stream);
                     return outcome;
                 }
@@ -716,9 +686,9 @@ log::record_type! {
     }
 }
 
-fn log_engine_failure(serving: &Serving, error: LoadWord, detail: &str) {
+fn log_engine_failure(application: &ApplicationName, error: LoadWord, detail: &str) {
     log::report(&EngineFailed {
-        application: Some(&serving.application),
+        application: Some(application),
         error: Some(error.word().to_owned()),
         detail: Some(detail),
     });
@@ -791,14 +761,14 @@ struct SplitRequest {
 /// the body's stream cannot be made.
 fn split_request(
     invocation: Invocation<'_>,
-    flight: &InFlight,
+    application: &ApplicationName,
     streams: &Arc<BodyStreams>,
 ) -> Option<(SplitRequest, BoundaryBody)> {
     let request = match invocation {
         Invocation::Job { domain, event } => {
             // Retain the existing engine protocol. Only the event selects
             // the Job handler. These fields have no routing authority.
-            let host = format!("{}.{}", flight.application, domain);
+            let host = format!("{application}.{domain}");
             let url = Address {
                 scheme: Scheme::Http,
                 host: Host::Name(&host),
@@ -856,7 +826,7 @@ struct Line {
     cut: Cut,
 }
 
-fn record_printed(in_flight: &InFlight, line: Line, phase: PrintPhase) {
+fn record_printed(facts: &Facts, collected: &Collected, line: Line, phase: PrintPhase) {
     let Line {
         level,
         message,
@@ -864,33 +834,33 @@ fn record_printed(in_flight: &InFlight, line: Line, phase: PrintPhase) {
     } = line;
     let in_request = matches!(phase, PrintPhase::Request);
     log::report(&PrintedRecord {
-        request: in_request.then_some(&*in_flight.request),
-        application: &in_flight.application,
-        user: in_request.then_some(in_flight.user.id.as_str()),
+        request: in_request.then_some(&*facts.request),
+        application: &facts.application,
+        user: in_request.then_some(facts.user.id.as_str()),
         level,
         message: &message,
         truncated: cut,
     });
     match phase {
-        PrintPhase::Request => in_flight.collected.printed(level, message, Phase::Handling),
-        PrintPhase::Loading => in_flight.collected.printed(level, message, Phase::Loading),
+        PrintPhase::Request => collected.printed(level, message, Phase::Handling),
+        PrintPhase::Loading => collected.printed(level, message, Phase::Loading),
         PrintPhase::Ended => {}
     }
 }
 
-fn record_uncaught(in_flight: &InFlight, reason: &str, cut: Cut) {
-    if matches!(in_flight.origin, crate::jobs::Origin::Job) {
+fn record_uncaught(facts: &Facts, collected: &Collected, reason: &str, cut: Cut) {
+    if matches!(facts.origin, crate::jobs::Origin::Job) {
         // An unhandled rejection can embed the private event.
         return;
     }
     log::report(&UncaughtRecord {
-        request: Some(&in_flight.request),
-        application: &in_flight.application,
-        user: in_flight.user.id.as_str(),
+        request: Some(&facts.request),
+        application: &facts.application,
+        user: facts.user.id.as_str(),
         error: reason,
         truncated: cut,
     });
-    in_flight.collected.uncaught(reason, cut);
+    collected.uncaught(reason, cut);
 }
 
 /// Ends the request's resources: its transactions, its bodies and the
@@ -928,35 +898,19 @@ fn code_headers(code: Vec<HeaderText>) -> Vec<(HeaderName, HeaderValue)> {
         .collect()
 }
 
-fn outcome(ended: EngineEnd, in_flight: &InFlight, program: &RequestProgram) -> Concluded {
+fn outcome(ended: EngineEnd, collected: &Collected, program: &RequestProgram) -> Concluded {
     match ended {
         EngineEnd::Answered(answer) => {
             let (body, response_stream) = match answer.body {
                 EngineAnswerBody::Whole(bytes) => (AnswerBody::Whole(bytes), None),
                 EngineAnswerBody::Unread { stream } => {
-                    let Some(TakenStream { chunks, pump }) = program.take_stream(stream) else {
+                    let Some(body) = program.take_stream(stream) else {
                         return Concluded {
                             outcome: Outcome::Failed,
                             response_stream: None,
                         };
                     };
-                    let mut held = vec![pump];
-                    let length = if let Some(Held { task, length }) =
-                        in_flight.bodies.take_for_sending(stream)
-                    {
-                        held.push(task);
-                        length
-                    } else {
-                        None
-                    };
-                    (
-                        AnswerBody::Streamed {
-                            chunks,
-                            held,
-                            length,
-                        },
-                        Some(stream),
-                    )
+                    (body, Some(stream))
                 }
             };
             Concluded {
@@ -969,13 +923,13 @@ fn outcome(ended: EngineEnd, in_flight: &InFlight, program: &RequestProgram) -> 
             }
         }
         EngineEnd::Limit(limit) => Concluded {
-            outcome: ended_at(in_flight, limit),
+            outcome: ended_at(collected, limit),
             response_stream: None,
         },
         // Every request under way in an engine process that ended for its
         // memory is ended at `memory`.
         EngineEnd::ProcessEnded(ProcessEnd::Memory) => Concluded {
-            outcome: ended_at(in_flight, EndLimit::Memory),
+            outcome: ended_at(collected, EndLimit::Memory),
             response_stream: None,
         },
         // A load's end never answers a request.
@@ -994,7 +948,7 @@ fn outcome(ended: EngineEnd, in_flight: &InFlight, program: &RequestProgram) -> 
 
 /// A request ended at `limit`: the request's own record in its Logs entry,
 /// and the outcome Ingress answers with `x-vm-limit`.
-fn ended_at(in_flight: &InFlight, limit: EndLimit) -> Outcome {
-    in_flight.collected.limit(limit.into(), None);
+fn ended_at(collected: &Collected, limit: EndLimit) -> Outcome {
+    collected.limit(limit.into(), None);
     Outcome::Limit(limit)
 }

@@ -227,7 +227,7 @@ impl PlatformGateway {
             (true, true) => place.or_else(|| {
                 in_flight
                     .bodies
-                    .try_guard(&self.storage.open, &in_flight.application)
+                    .try_guard(&self.storage.open, &in_flight.facts.application)
             }),
             _ => None,
         };
@@ -325,7 +325,7 @@ impl Dispatched for StorageWork {
     fn busy(&self) -> Said {
         log::report(&OperationsBusy {
             what: Busy::Operation {
-                application: &self.in_flight.application,
+                application: &self.in_flight.facts.application,
                 resource: self.target.name(),
                 own_database: false,
             },
@@ -341,7 +341,7 @@ impl Dispatched for StorageWork {
     }
 
     fn application(&self) -> &ApplicationName {
-        &self.in_flight.application
+        &self.in_flight.facts.application
     }
 
     fn ended_by(&self) -> Option<super::transaction::RequestEnd<'_>> {
@@ -395,13 +395,13 @@ impl StorageWork {
             request: self
                 .activity
                 .is_in_flight()
-                .then_some(&*self.in_flight.request),
+                .then_some(&*self.in_flight.facts.request),
             user: self
                 .activity
                 .is_in_flight()
-                .then_some(&self.in_flight.user.id),
-            application: &self.in_flight.application,
-            version: VersionNumber::new(self.in_flight.version).ok(),
+                .then_some(&self.in_flight.facts.user.id),
+            application: &self.in_flight.facts.application,
+            version: VersionNumber::new(self.in_flight.facts.version).ok(),
             resource: self.target.name(),
             actor: self.actor.into(),
             operation: self.op.operation(),
@@ -426,7 +426,7 @@ impl StorageWork {
 
     fn unlogged(&self, error: &crate::platform_db::DbError) {
         log::report(&OperationLogFailed {
-            application: &self.in_flight.application,
+            application: &self.in_flight.facts.application,
             resource: self.target.name(),
             own_database: false,
             error: error.to_string(),
@@ -495,7 +495,7 @@ impl StorageWork {
                 None => match self
                     .in_flight
                     .bodies
-                    .guard(&self.storage.open, &self.in_flight.application)
+                    .guard(&self.storage.open, &self.in_flight.facts.application)
                     .await
                 {
                     Place::Made(guard) => Some(Arc::new(guard)),
@@ -638,7 +638,7 @@ impl StorageWork {
             .get()
             .is_some_and(|streams| streams.request_body() == Some(id))
         {
-            self.in_flight.content_length
+            self.in_flight.facts.content_length
         } else {
             None
         }
@@ -842,7 +842,7 @@ impl StorageWork {
         // staging file until it has ended its body, and it counts among the
         // files open at once until then.
         let place = guard.as_ref().map(Arc::clone);
-        let application = self.in_flight.application.clone();
+        let application = self.in_flight.facts.application.clone();
         let task = OwnedTask::spawn(async move {
             let Some(backend) = resource.storage() else {
                 return;
@@ -962,7 +962,7 @@ impl StorageWork {
         checked: Checked,
         until: Until,
     ) -> Result<Done, Failure> {
-        let application = &self.in_flight.application;
+        let application = &self.in_flight.facts.application;
         match checked {
             Checked::Head(key) => backend.head(key, until, application).await.map(Done::Head),
             Checked::Get(key, reading) => backend

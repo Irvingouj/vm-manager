@@ -42,8 +42,8 @@ pub const PROGRAM_BYTES: u64 = 256 * 1024 * 1024;
 /// of what the program holds"); exactly that is taken.
 pub const PER_APPLICATION_BYTES: u64 = 64 * 1024 * 1024;
 
-/// What one request holds of its calls not yet answered: their bytes and
-/// their count.
+/// Stateless handle. The program owns byte accounting and each admitted
+/// call owns its guard until the arguments are released.
 #[derive(Default)]
 pub struct RequestCalls;
 
@@ -111,7 +111,7 @@ impl RequestCalls {
     /// the program's bounds. The request's own limits were decided by its
     /// engine before the arguments were parsed.
     pub fn take(
-        self: &Arc<Self>,
+        &self,
         program: &Arc<ProgramCalls>,
         application: &ApplicationName,
         size: u64,

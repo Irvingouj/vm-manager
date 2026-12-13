@@ -149,6 +149,77 @@ fn each_request_has_one_entry_with_its_user_version_method_path_status_and_what_
 }
 
 #[test]
+fn finishing_on_a_new_version_leaves_the_older_requests_body_and_logs_intact() {
+    use blackbox::body::{BodyEnd, Framing, Raw};
+
+    let own = board(1);
+    let vm = &own.vm;
+    let api = own.api();
+    let body = printing(&[Print::new("warn", "older")], None).to_string();
+    let mut first = Raw::connect(vm.address());
+    first.send_head(
+        "POST",
+        "/first",
+        &vm.host_of("board"),
+        Some(&carol()),
+        Framing::Length(u64::try_from(body.len()).unwrap()),
+        &[
+            ("Expect", "100-continue"),
+            ("Content-Type", "application/json"),
+        ],
+    );
+    // Only the running handler asks for the body. Hold it back until
+    // the other User's request has finished on a different Version.
+    let within = Duration::from_secs(5);
+    assert!(first.wait_interim(within).is_some());
+    api.send_bundle("board", &prints_bundle("v2", 1))
+        .expect_status(201);
+    let second = printed(vm, "/second", &[Print::new("warn", "newer")]);
+    assert_eq!(second.expect_status(200).json()["marker"], "v2");
+    first.write(body.as_bytes()).unwrap();
+    let head = first.read_head(within);
+    assert_eq!(head.status, 200);
+    let mut answer = Vec::new();
+    assert_eq!(
+        first.drain_body(within, |chunk| answer.extend_from_slice(chunk)),
+        BodyEnd::Whole
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&answer).unwrap()["marker"],
+        "v1"
+    );
+
+    let first_id = head.request_id();
+    let second_id = second.request_id();
+    assert_ne!(first_id, second_id);
+    for (id, user, version, path, message) in [
+        (&second_id, bob(), 2, "/second", "newer"),
+        (&first_id, carol(), 1, "/first", "older"),
+    ] {
+        let (entry, _) = wait_for_entry(&api, "board", id);
+        let records = vm.records_of_id(id);
+        assert_eq!(records.request["application"], "board");
+        for observed in [&entry, &records.request] {
+            assert_eq!(observed["request"], *id);
+            assert_eq!(observed["user"], user.id);
+            assert_eq!(observed["version"], version);
+            assert_eq!(observed["path"], path);
+        }
+        assert_eq!(
+            entry["printed"],
+            json!([
+                record("log", &format!("v{version} loading 0"), true),
+                record("warn", message, false)
+            ])
+        );
+    }
+    assert_eq!(
+        all_entries(vm, "board").requests(),
+        [Some(second_id), Some(first_id)]
+    );
+}
+
+#[test]
 fn printed_records_are_kept_in_order_with_the_name_of_their_console_method() {
     let own = board(0);
     let prints = [

@@ -5301,3 +5301,9 @@ The durable start precedes the Request runner's capacity check. When there is no
 Ingress can hand the Request runner only work prepared for this User, Application, serving Version and request id. Preparation is consumed once. The installation checks sign-in and origin before lookup, sharing before disabled state, and disabled state before the serving Version. Keep the method refusal ahead of the stated body bound, and that bound ahead of a static file. The local run keeps its test User and local file rules.
 
 A refusal or static answer has no right to execute code. It starts no engine, reads no request body and spends no execution capacity. The request record still names what was known at the point of the answer. A static stream keeps its own stop signal. For a handler, keep the existing body demand, stream, disable, cancellation, Usage and log rules. A Job reaches execution only after its durable start.
+
+### What a request owns
+
+Each request keeps its identity and the selected Version for its lifetime, including across a change of the serving Version. Its request id, Application, User and Version identify its log entry. The Logs writer receives those facts and the collected observations without authority over any transaction, body, stream, deadline or cancellation signal. A later request gets its own resources and observations.
+
+A disable and the ordinary end of a request keep their existing effects on unfinished operations and responses. A request ending releases only its own resources. A response body that still needs a stream keeps its reader and stop signal until it finishes or is dropped. Preserve the existing rules for Jobs, load checks, static files and local requests.

@@ -21,21 +21,10 @@ use crate::open::Open;
 use crate::oplog::{Operation, Outcome};
 use crate::task::OwnedTask;
 
-use super::InFlight;
-
-/// What a [`RequestProgram`] is the program's side of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Run {
-    /// A request: a call is in flight or not as the engine process says.
-    Request,
-    /// The load of a bundle with no request (blackbox/CONTRACT.md, "A
-    /// Version is made only of a bundle that loads"): every call is one with
-    /// no request, whatever the engine process says of it.
-    Load,
-}
+use super::{AnswerBody, InFlight};
+use crate::jobs::Origin;
 
 pub struct RequestProgram {
-    run: Run,
     in_flight: Arc<InFlight>,
     gateway: Arc<dyn Gateway>,
     body_tasks: Mutex<Vec<ProgramBodyTask>>,
@@ -146,7 +135,7 @@ struct Held {
 
 /// A stream an answer gave back unread, as the connection takes it: its
 /// bytes, and the task that feeds them, which outlives the request.
-pub struct TakenStream {
+struct TakenStream {
     /// The connection's channel (`crate::sent`): the body's end is said;
     /// anything else that ends it is a body that ended early.
     pub chunks: mpsc::Receiver<BodyMessage>,
@@ -185,26 +174,14 @@ impl RequestProgram {
     /// request, by the program's own word; for a request, as the engine
     /// process says.
     fn activity(&self, head: &CallHead) -> Activity {
-        match self.run {
-            Run::Request => head.active,
-            Run::Load => Activity::Ended,
+        match self.in_flight.facts.origin {
+            Origin::Load => Activity::Ended,
+            Origin::Local | Origin::Foreground(_) | Origin::Job => head.active,
         }
     }
 
-    /// The program's side of the load of a bundle: every call is refused
-    /// `no-request`, whatever the engine process says of it.
-    pub fn for_load(in_flight: Arc<InFlight>, gateway: Arc<dyn Gateway>) -> Self {
-        Self::of(Run::Load, in_flight, gateway)
-    }
-
-    /// The program's side of a request.
-    pub fn new(in_flight: Arc<InFlight>, gateway: Arc<dyn Gateway>) -> Self {
-        Self::of(Run::Request, in_flight, gateway)
-    }
-
-    fn of(run: Run, in_flight: Arc<InFlight>, gateway: Arc<dyn Gateway>) -> Self {
+    pub(super) fn new(in_flight: Arc<InFlight>, gateway: Arc<dyn Gateway>) -> Self {
         Self {
-            run,
             in_flight,
             gateway,
             body_tasks: Mutex::new(Vec::new()),
@@ -727,9 +704,9 @@ impl RequestProgram {
     ) {
         let in_flight = activity.is_in_flight();
         log::report(&HostCallRecord {
-            request: in_flight.then_some(&*self.in_flight.request),
-            application: &self.in_flight.application,
-            user: in_flight.then_some(self.in_flight.user.id.as_str()),
+            request: in_flight.then_some(&*self.in_flight.facts.request),
+            application: &self.in_flight.facts.application,
+            user: in_flight.then_some(self.in_flight.facts.user.id.as_str()),
             operation,
             outcome: if refused.is_some() {
                 Outcome::Refused
@@ -828,10 +805,24 @@ impl Program for RequestProgram {
 impl RequestProgram {
     /// Takes a stream the answer gave back unread. Its source pump, and this
     /// conversion to the connection's byte channel, outlive the request.
-    pub fn take_stream(&self, stream: u64) -> Option<TakenStream> {
+    pub(super) fn take_stream(&self, stream: u64) -> Option<AnswerBody> {
         let streams = Arc::clone(self.in_flight.streams.get()?);
         let receiver = streams.take(stream)?;
-        Some(bytes_body(streams, stream, receiver))
+        let TakenStream { chunks, pump } = bytes_body(streams, stream, receiver);
+        let mut held = vec![pump];
+        let length = self
+            .in_flight
+            .bodies
+            .take_for_sending(stream)
+            .and_then(|source| {
+                held.push(source.task);
+                source.length
+            });
+        Some(AnswerBody::Streamed {
+            chunks,
+            held,
+            length,
+        })
     }
 }
 

@@ -10,9 +10,10 @@ use hyper::http::request::Parts;
 use hyper::{Method, Response, StatusCode};
 
 use super::{
-    BodyEnd, GivenToCode, Ingress, LIMIT_HEADER, LimitPage, LimitReached, Pump, copy_headers,
+    Answered, BodyEnd, GivenToCode, Ingress, LIMIT_HEADER, LimitPage, LimitReached, Pump,
+    copy_headers,
 };
-use crate::runner::{Answer, AnswerBody, InFlight, Outcome};
+use crate::runner::{Answer, AnswerBody, Completed, Outcome, Presentation};
 use crate::sent::{Sent, SentControl, SentStream};
 use crate::theme::own;
 
@@ -23,15 +24,18 @@ impl Ingress {
         port: Option<u16>,
         control: Option<SentControl>,
         pump: Option<Pump>,
-        in_flight: &InFlight,
-        outcome: Outcome,
-    ) -> Response<Sent> {
+        completed: Completed,
+    ) -> Answered {
+        let Completed {
+            presentation,
+            outcome,
+        } = completed;
         // How the body ended, when it has: a failure found before the
         // answer was decided is the platform's to answer for, whatever the
         // code did; one found later ends the connection, which the client
         // can tell by the `content-length` it was promised.
         let body_failed = pump.as_ref().and_then(Pump::ended);
-        let outcome = outcome.after_stop(&in_flight.stop);
+        let outcome = outcome.after_stop(&presentation.stop);
         let ran = outcome.given();
         let platform_answer = match body_failed {
             Some(BodyEnd::TooLarge) => Some((
@@ -51,15 +55,15 @@ impl Ingress {
             (Outcome::Stopped { .. }, _) => self
                 .disabled_answer(
                     parts,
-                    &in_flight.application,
-                    in_flight.user.id.as_str(),
+                    &presentation.observation.application,
+                    presentation.observation.user.as_str(),
                     port,
                 )
                 .await
                 .map(Sent::from),
             (_, Some((status, text))) => own(status, text).map(Sent::from),
             (Outcome::Answered(answer), None) => {
-                code_response(&parts.method, control, pump, in_flight, answer)
+                code_response(&parts.method, control, pump, &presentation, answer)
             }
             (Outcome::Failed, None) => own(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -101,14 +105,14 @@ impl Ingress {
         // this, and the records do not wait for it.
         if ran {
             self.account(
-                in_flight,
+                &presentation.observation,
                 &parts.method,
                 parts.uri.path(),
                 response.status(),
             );
             response.extensions_mut().insert(GivenToCode);
         }
-        response
+        Answered::executed(presentation.observation, response)
     }
 }
 
@@ -116,7 +120,7 @@ fn code_response(
     method: &Method,
     control: Option<SentControl>,
     mut pump: Option<Pump>,
-    in_flight: &InFlight,
+    presentation: &Presentation,
     answer: Answer,
 ) -> Response<Sent> {
     // An answer with no body on the wire has none, whatever the
@@ -176,7 +180,7 @@ fn code_response(
             Response::new(Sent::Stream(SentStream::new(
                 chunks,
                 control,
-                Some(Arc::clone(&in_flight.stop)),
+                Some(Arc::clone(&presentation.stop)),
                 owned,
             )))
         }
@@ -186,7 +190,11 @@ fn code_response(
     // How the answer is framed is the platform's: the code's own
     // framing headers are never sent (CONTRACT.md, "How a
     // response is framed").
-    copy_headers(response.headers_mut(), in_flight, answer.headers);
+    copy_headers(
+        response.headers_mut(),
+        &presentation.observation.application,
+        answer.headers,
+    );
     if bodiless {
         response.headers_mut().remove(CONTENT_LENGTH);
         response.headers_mut().remove(TRANSFER_ENCODING);
@@ -199,7 +207,7 @@ fn code_response(
         // request's own body given back, the request's stated
         // one, and when the request stated none, none — and
         // the body is sent chunked.
-        match answer_length.or(in_flight.content_length) {
+        match answer_length.or(presentation.content_length) {
             Some(length) => {
                 if let Ok(value) = HeaderValue::from_str(&length.to_string()) {
                     response.headers_mut().insert(CONTENT_LENGTH, value);

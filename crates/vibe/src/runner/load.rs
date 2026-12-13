@@ -12,21 +12,21 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::app_logs::{Phase, UNCAUGHT_BYTES};
+use crate::app_logs::{Collected, Phase, UNCAUGHT_BYTES};
 use crate::boundary::{
     self, Code, EngineEnd, EngineMessage, EngineRequest, LoadEnd, LoadLimit, LoadReason, NotLoaded,
     ProcessEnd, RequestBody as BoundaryBody, RequestHead, RequestMethod, SubmitError, VersionCode,
     VersionKey,
 };
-use crate::gateway::Transactions;
 use crate::load::{LoadFuture, Loader, Loading, Refusal};
 use crate::log;
-use crate::registry::{ApplicationName, Declared, Stop};
-use crate::storage::bodies::Bodies;
+use crate::registry::ApplicationName;
 use crate::user::User;
 
 use super::host::RequestProgram;
-use super::{InFlight, LoanGuard, PrintedRecord, RequestRunner, UncaughtRecord, end_request};
+use super::{
+    Facts, InFlight, LoanGuard, PrintedRecord, RequestRunner, UncaughtRecord, end_request,
+};
 
 /// How long after its own limit a load's end is waited for before it is
 /// taken as ended at the time limit (the engine ends it at its limit).
@@ -66,25 +66,19 @@ impl RequestRunner {
             application: application.clone(),
             version: Code::Load(number),
         };
-        let request_id: Arc<str> = Arc::from(format!("load-{number}"));
-        let in_flight = Arc::new(InFlight {
-            origin: crate::jobs::Origin::Local,
-            request: Arc::clone(&request_id),
-            // Copied: the load holds its sender as a request holds its User.
+        // The host adapter forces every load call to Activity::Ended.
+        // These facts can never produce an admitted request.
+        let facts = Facts {
+            origin: crate::jobs::Origin::Load,
+            request: Arc::from(format!("load-{number}")),
+            // The adapter may outlive this borrow of the load's sender.
             user: sender.clone(),
             application: application.clone(),
             version: 0,
-            declared: Arc::new(Declared::default()),
-            transactions: Transactions::default(),
-            collected: crate::app_logs::Collected::default(),
-            bodies: Arc::new(Bodies::default()),
-            calls: Arc::new(crate::gateway::RequestCalls),
+            declared: Arc::default(),
             content_length: None,
-            streams: std::sync::OnceLock::new(),
-            stop: Arc::new(Stop::default()),
-            fetches: crate::outbound::Turns::default(),
-            ends: std::sync::OnceLock::new(),
-        });
+        };
+        let in_flight = Arc::new(InFlight::new(facts, Arc::default()));
         let loading = self.load_in(&in_flight, key, bundle, limit, set).await;
         end_request(&in_flight);
         loading
@@ -98,12 +92,15 @@ impl RequestRunner {
         limit: tokio::time::Instant,
         set: crate::limits::LimitSet,
     ) -> Loading {
+        let facts = &in_flight.facts;
+        let collected = &in_flight.collected;
+        // The engine owns its wire copy of the sender and request id.
         let head = RequestHead {
             job: None,
-            request: in_flight.request.to_string(),
+            request: facts.request.to_string(),
             version: key.clone(),
-            user_id: in_flight.user.id.clone(),
-            groups: in_flight.user.groups.clone(),
+            user_id: facts.user.id.clone(),
+            groups: facts.user.groups.clone(),
             method: RequestMethod::Get,
             url: String::new(),
             headers: Vec::new(),
@@ -111,12 +108,12 @@ impl RequestRunner {
             content_length: None,
             limits: super::engine_limits(set),
         };
-        let program: Arc<dyn boundary::Program> = Arc::new(RequestProgram::for_load(
+        let program: Arc<dyn boundary::Program> = Arc::new(RequestProgram::new(
             Arc::clone(in_flight),
             Arc::clone(&self.gateway),
         ));
         // Ends the run in the engine if the load is given up before its end.
-        let mut ends = LoanGuard::new(Arc::clone(&self.engine), in_flight.request.to_string());
+        let mut ends = LoanGuard::new(Arc::clone(&self.engine), facts.request.to_string());
         let mut request = EngineRequest {
             head,
             body: BoundaryBody::None,
@@ -155,12 +152,16 @@ impl RequestRunner {
             let event = match tokio::time::timeout_at(backstop, events.recv()).await {
                 Ok(event) => event,
                 Err(_) => {
-                    return self.refused(in_flight, NotLoaded::NotFinished(LoadLimit::Time));
+                    return Self::refused(
+                        facts,
+                        collected,
+                        NotLoaded::NotFinished(LoadLimit::Time),
+                    );
                 }
             };
             let Some(event) = event else {
                 // The engine process ended while it loaded.
-                return self.refused(in_flight, NotLoaded::NotFinished(LoadLimit::Fault));
+                return Self::refused(facts, collected, NotLoaded::NotFinished(LoadLimit::Fault));
             };
             if let EngineMessage::Ended(_) = event {
                 // The engine ended the run itself: nothing is left to end.
@@ -176,36 +177,48 @@ impl RequestRunner {
                 } => {
                     log::report(&PrintedRecord {
                         request: None,
-                        application: &in_flight.application,
+                        application: &facts.application,
                         user: None,
                         level,
                         message: &message,
                         truncated: cut,
                     });
-                    in_flight.collected.printed(level, message, Phase::Loading);
+                    collected.printed(level, message, Phase::Loading);
                 }
                 EngineMessage::Ended(EngineEnd::Loaded(LoadEnd::Loaded)) => return Loading::Loaded,
                 EngineMessage::Ended(EngineEnd::Loaded(LoadEnd::NotLoaded(not_loaded))) => {
-                    return self.refused(in_flight, not_loaded);
+                    return Self::refused(facts, collected, not_loaded);
                 }
                 EngineMessage::Ended(EngineEnd::Stopped { .. }) => return Loading::Unavailable,
                 EngineMessage::Ended(EngineEnd::ProcessEnded(ProcessEnd::Memory)) => {
-                    return self.refused(in_flight, NotLoaded::NotFinished(LoadLimit::Memory));
+                    return Self::refused(
+                        facts,
+                        collected,
+                        NotLoaded::NotFinished(LoadLimit::Memory),
+                    );
                 }
                 EngineMessage::Ended(EngineEnd::ProcessEnded(ProcessEnd::Fault)) => {
-                    return self.refused(in_flight, NotLoaded::NotFinished(LoadLimit::Fault));
+                    return Self::refused(
+                        facts,
+                        collected,
+                        NotLoaded::NotFinished(LoadLimit::Fault),
+                    );
                 }
                 EngineMessage::Ended(
                     EngineEnd::Failed | EngineEnd::Answered(_) | EngineEnd::Limit(_),
                 ) => {
-                    return self.refused(in_flight, NotLoaded::NotFinished(LoadLimit::Fault));
+                    return Self::refused(
+                        facts,
+                        collected,
+                        NotLoaded::NotFinished(LoadLimit::Fault),
+                    );
                 }
             }
         }
     }
 
     /// The refusal of a load that ended with `not_loaded`, said in the log.
-    fn refused(&self, in_flight: &InFlight, mut not_loaded: NotLoaded) -> Loading {
+    fn refused(facts: &Facts, collected: &Collected, mut not_loaded: NotLoaded) -> Loading {
         if let NotLoaded::SyntaxError(thrown)
         | NotLoaded::Threw(thrown)
         | NotLoaded::NotDefined { thrown, .. } = &mut not_loaded
@@ -213,15 +226,15 @@ impl RequestRunner {
             let cut = crate::boundary::cut_line(&mut thrown.error, UNCAUGHT_BYTES);
             log::report(&UncaughtRecord {
                 request: None,
-                application: &in_flight.application,
-                user: in_flight.user.id.as_str(),
+                application: &facts.application,
+                user: facts.user.id.as_str(),
                 error: &thrown.error,
                 truncated: cut,
             });
         }
         log::report(&VersionNotLoaded {
-            application: &in_flight.application,
-            user: in_flight.user.id.as_str(),
+            application: &facts.application,
+            user: facts.user.id.as_str(),
             reason: not_loaded.reason(),
             limit: match &not_loaded {
                 NotLoaded::NotFinished(limit) => Some(*limit),
@@ -230,7 +243,7 @@ impl RequestRunner {
         });
         Loading::Refused(Refusal {
             not_loaded,
-            printed: in_flight.collected.printed_lines(),
+            printed: collected.printed_lines(),
         })
     }
 }

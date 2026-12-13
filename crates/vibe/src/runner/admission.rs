@@ -5,10 +5,8 @@ use std::sync::Arc;
 
 use tokio_postgres::error::SqlState;
 
-use super::{InFlight, Incoming};
-use crate::app_logs::Collected;
+use super::{Facts, InFlight, Incoming};
 use crate::boundary::AskedSignal;
-use crate::gateway::Transactions;
 use crate::jobs::{Authority, Deferral, Dispatch, Event, Origin, Start};
 use crate::log;
 use crate::platform_db::PlatformDatabase;
@@ -193,13 +191,6 @@ pub(crate) struct Prepared<'a> {
     pub(super) invocation: Invocation<'a>,
 }
 
-impl Prepared<'_> {
-    /// Ingress retains the facts and stream lifetime through presentation.
-    pub(crate) fn in_flight(&self) -> &Arc<InFlight> {
-        &self.in_flight
-    }
-}
-
 impl Admitted<'_, Foreground> {
     pub(crate) fn user(&self) -> &User {
         self.source.user()
@@ -277,7 +268,7 @@ impl Pinned {
             ),
             Invocation::Job { .. } => (Origin::Job, None),
         };
-        let in_flight = Arc::new(InFlight {
+        let facts = Facts {
             origin,
             request: id.shared(),
             user,
@@ -285,18 +276,10 @@ impl Pinned {
             application: serving.application.clone(),
             version: serving.version,
             declared: Arc::clone(&serving.declared),
-            transactions: Transactions::default(),
-            collected: Collected::default(),
-            bodies: Arc::new(crate::storage::bodies::Bodies::default()),
-            calls: Arc::new(crate::gateway::RequestCalls),
             content_length,
-            streams: std::sync::OnceLock::new(),
-            stop,
-            fetches: crate::outbound::Turns::default(),
-            ends: std::sync::OnceLock::new(),
-        });
+        };
         Prepared {
-            in_flight,
+            in_flight: Arc::new(InFlight::new(facts, stop)),
             serving,
             invocation,
         }

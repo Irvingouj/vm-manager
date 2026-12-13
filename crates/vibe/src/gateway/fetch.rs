@@ -45,7 +45,8 @@ use crate::outbound::request::{self, Args, BodyArg, Redirect};
 use crate::outbound::target::{self, Target};
 use crate::outbound::wire::{self, Failed as Exchanged, NotConnected, Payload};
 use crate::outbound::{Itself, ListOf, Outbound, PrivateRanges, Program};
-use crate::runner::InFlight;
+use crate::registry::ApplicationName;
+use crate::runner::{Facts, InFlight};
 use crate::storage::bodies::Bodies;
 use crate::task::OwnedTask;
 use crate::version_number::VersionNumber;
@@ -398,7 +399,7 @@ impl PlatformGateway {
     fn length_of(&self, in_flight: &InFlight, id: StreamId) -> Option<u64> {
         let streams = in_flight.streams.get()?;
         if streams.request_body() == Some(id) {
-            in_flight.content_length
+            in_flight.facts.content_length
         } else {
             in_flight.bodies.length_of(id)
         }
@@ -443,9 +444,9 @@ impl PlatformGateway {
             let in_flight = Arc::clone(in_flight);
             let held = Arc::clone(&admitted);
             let write = async move {
-                let entry = entry_of(&in_flight, activity, entry_host.as_deref());
+                let entry = entry_of(&in_flight.facts, activity, entry_host.as_deref());
                 if let Err(error) = log.refused(&entry, reason).await {
-                    unlogged(&in_flight, &error);
+                    unlogged(&in_flight.facts.application, &error);
                 }
                 said
             };
@@ -527,12 +528,12 @@ fn decide(calls: &Calls, target: &Target, from: Option<&str>) -> Option<Refusal>
     found.map(|refusal| refusal.redirected_from(from))
 }
 
-fn entry_of<'a>(in_flight: &'a InFlight, activity: Activity, host: Option<&'a str>) -> Entry<'a> {
+fn entry_of<'a>(facts: &'a Facts, activity: Activity, host: Option<&'a str>) -> Entry<'a> {
     Entry {
-        request: activity.is_in_flight().then_some(&*in_flight.request),
-        user: activity.is_in_flight().then_some(&in_flight.user.id),
-        application: &in_flight.application,
-        version: VersionNumber::new(in_flight.version).ok(),
+        request: activity.is_in_flight().then_some(&*facts.request),
+        user: activity.is_in_flight().then_some(&facts.user.id),
+        application: &facts.application,
+        version: VersionNumber::new(facts.version).ok(),
         resource: None,
         actor: Actor::User,
         operation: Operation::Fetch,
@@ -543,9 +544,9 @@ fn entry_of<'a>(in_flight: &'a InFlight, activity: Activity, host: Option<&'a st
     }
 }
 
-fn unlogged(in_flight: &InFlight, error: &crate::platform_db::DbError) {
+fn unlogged(application: &ApplicationName, error: &crate::platform_db::DbError) {
     log::report(&OperationLogFailed {
-        application: &in_flight.application,
+        application,
         resource: None,
         own_database: false,
         error: error.to_string(),
@@ -630,7 +631,7 @@ enum Next {
 
 impl Work {
     fn entry<'a>(&'a self, host: Option<&'a str>) -> Entry<'a> {
-        entry_of(&self.in_flight, self.activity, host)
+        entry_of(&self.in_flight.facts, self.activity, host)
     }
 
     async fn ended_answer(&self) -> Said {
@@ -660,7 +661,7 @@ impl Work {
                 {
                     Ok(()) => unavailable(),
                     Err(error) => {
-                        unlogged(&self.in_flight, &error);
+                        unlogged(&self.in_flight.facts.application, &error);
                         Said::refusal(&redirected(
                             with_host(Refusal::log_unavailable(None), Some(&text)),
                             from.as_deref(),
@@ -677,7 +678,7 @@ impl Work {
             if let Some(refusal) = decision {
                 let entry = self.entry(Some(&text));
                 if let Err(error) = self.log.refused(&entry, refusal.reason).await {
-                    unlogged(&self.in_flight, &error);
+                    unlogged(&self.in_flight.facts.application, &error);
                 }
                 return Said::refusal(&refusal);
             }
@@ -685,7 +686,7 @@ impl Work {
             let id = match self.log.begin(&entry).await {
                 Ok(id) => id,
                 Err(error) => {
-                    unlogged(&self.in_flight, &error);
+                    unlogged(&self.in_flight.facts.application, &error);
                     return Said::refusal(&redirected(
                         with_host(Refusal::log_unavailable(None), Some(&text)),
                         from.as_deref(),
@@ -717,7 +718,7 @@ impl Work {
                 Hop::Refused(refusal) => {
                     if let Err(error) = self.log.finish_refused(id, refusal.reason, elapsed()).await
                     {
-                        unlogged(&self.in_flight, &error);
+                        unlogged(&self.in_flight.facts.application, &error);
                     }
                     let refusal = refusal.redirected_from(from.as_deref());
                     return Said::refusal(&refusal);
@@ -798,7 +799,7 @@ impl Work {
                             if host.is_some() {
                                 let entry = self.entry(host.as_deref());
                                 if let Err(error) = self.log.refused(&entry, refusal.reason).await {
-                                    unlogged(&self.in_flight, &error);
+                                    unlogged(&self.in_flight.facts.application, &error);
                                 }
                             }
                             return Said::refusal(&refusal);
@@ -811,7 +812,7 @@ impl Work {
 
     async fn finish(&self, id: i64, ending: &Ending<'_>) {
         if let Err(error) = self.log.finish(id, ending).await {
-            unlogged(&self.in_flight, &error);
+            unlogged(&self.in_flight.facts.application, &error);
         }
     }
 
@@ -833,7 +834,7 @@ impl Work {
         let place = tokio::select! {
             biased;
             () = bodies.ended() => return Err(NotPlaced::ended(&self.in_flight)),
-            place = self.calls.program.place(&self.in_flight.application) => place,
+            place = self.calls.program.place(&self.in_flight.facts.application) => place,
         };
         let Some(place) = place else {
             return Err(NotPlaced::Unavailable);
@@ -852,7 +853,7 @@ impl Work {
         let authentication = if let Some(name) = &self.binding {
             let denied = || Hop::Refused(Box::new(secret_unavailable(self.target.authority())));
             if self.calls.itself.list_of() == ListOf::LocalRun
-                || !self.in_flight.declared.secrets.contains(name)
+                || !self.in_flight.facts.declared.secrets.contains(name)
                 || self.headers.iter().any(|(header, _)| {
                     request::credential(header) || header == crate::secrets::API_KEY
                 })
@@ -860,7 +861,7 @@ impl Work {
                 return denied();
             }
             let lookup = self.calls.secrets.header(
-                &self.in_flight.application,
+                &self.in_flight.facts.application,
                 name,
                 self.target.authority(),
             );
@@ -882,7 +883,7 @@ impl Work {
         let connected = tokio::select! {
             biased;
             () = bodies.ended() => return Hop::Ended,
-            connected = wire::connect(&self.target, &self.calls.private, &self.calls.program, &self.in_flight.application, &tls, overall) => connected,
+            connected = wire::connect(&self.target, &self.calls.private, &self.calls.program, &self.in_flight.facts.application, &tls, overall) => connected,
         };
         let stream = match connected {
             Ok(stream) => stream,

@@ -51,8 +51,7 @@ use crate::executor::{
 use crate::gateway::RequestEnd;
 use crate::limits::{Current, LimitSet};
 use crate::registry::{Declared, Stop};
-use crate::runner::InFlight;
-use crate::storage::bodies::Bodies;
+use crate::runner::{Facts, InFlight};
 use crate::user::{User, UserId};
 
 const APPLICATION: &str = "shop";
@@ -388,23 +387,16 @@ async fn serve(
 // ---- The program's side ----------------------------------------------------
 
 fn in_flight() -> Arc<InFlight> {
-    Arc::new(InFlight {
+    let facts = Facts {
         request: Arc::from("request-1"),
         user: User::new(UserId::new("alice").unwrap(), Vec::new()),
         origin: crate::jobs::Origin::Local,
         application: ApplicationName::new(APPLICATION).unwrap(),
         version: 1,
         declared: Arc::new(Declared::default()),
-        transactions: crate::gateway::Transactions::default(),
-        collected: crate::app_logs::Collected::default(),
-        bodies: Arc::new(Bodies::default()),
-        calls: Arc::new(crate::gateway::RequestCalls),
         content_length: None,
-        streams: std::sync::OnceLock::new(),
-        stop: Arc::new(Stop::default()),
-        fetches: crate::outbound::Turns::default(),
-        ends: std::sync::OnceLock::new(),
-    })
+    };
+    Arc::new(InFlight::new(facts, Arc::new(Stop::default())))
 }
 
 fn pool(database: &Scripted, size: usize) -> Pool {
@@ -422,9 +414,9 @@ fn pool(database: &Scripted, size: usize) -> Pool {
 
 fn label(in_flight: &InFlight) -> Label<'_> {
     Label {
-        user: &in_flight.user.id,
-        application: &in_flight.application,
-        request: &in_flight.request,
+        user: &in_flight.facts.user.id,
+        application: &in_flight.facts.application,
+        request: &in_flight.facts.request,
         actor: None,
     }
 }

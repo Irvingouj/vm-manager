@@ -24,6 +24,7 @@ use crate::user::UserId;
 
 /// Only a foreground request can provide the authority for enqueue.
 pub(crate) enum Origin {
+    Load,
     Local,
     Foreground(Authority),
     Job,

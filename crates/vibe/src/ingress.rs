@@ -71,7 +71,7 @@ use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use tokio::sync::mpsc;
 
 use crate::api::Api;
-use crate::app_logs::Logs;
+use crate::app_logs::{Logs, Observation};
 use crate::body_streams::REQUEST_BODY_FAILED;
 use crate::boundary::{Asked, BodyAsked, BodyMessage, EndLimit};
 use crate::cookies;
@@ -83,8 +83,8 @@ use crate::origin::{AUTH_NAME, Public};
 use crate::registry::{ApplicationName, Registry};
 use crate::request_id::RequestId;
 use crate::resources::Resources;
+use crate::runner::RequestRunner;
 use crate::runner::admission::{Admission, Foreground};
-use crate::runner::{InFlight, RequestRunner};
 use crate::sent::{Sent, SentControl};
 use crate::sign_in::{
     ChosenTestUser, RESERVED_HEADER_PREFIX, SignIn, SignedIn, not_signed_in_refusal,
@@ -440,31 +440,30 @@ impl Ingress {
         let port = checked.port;
         let control = parts.extensions.remove::<SentControl>();
         let request::Handling { prepared, pump } = checked.prepare(self, &mut parts, body);
-        let in_flight = Arc::clone(prepared.in_flight());
 
         // The request deadline bounds Application execution. The
         // connection's own lifetime resumes once the answer is decided.
         let answering = control.as_ref().map(SentControl::answering);
-        let outcome = self.runner.run(prepared).await;
+        let completed = self.runner.run(prepared).await;
         drop(answering);
-        let response = self
-            .respond(&parts, port, control, pump, &in_flight, outcome)
-            .await;
-        let known = Known {
-            request: id.as_str(),
-            application: Some(&in_flight.application),
-            version: Some(in_flight.version),
-            user: Some(in_flight.user.id.as_str()),
-            method: parts.method.as_str(),
-            path: parts.uri.path(),
-        };
-        finish(&known, response)
+        self.respond(&parts, port, control, pump, completed).await
     }
 
-    fn account(&self, in_flight: &InFlight, method: &Method, path: &str, status: StatusCode) {
-        self.logs.request_ended(in_flight, method, path, status);
+    fn account(&self, observation: &Observation, method: &Method, path: &str, status: StatusCode) {
+        self.logs.request_ended(observation, method, path, status);
         if let Some(usage) = &self.usage {
-            usage.count(&in_flight.application, in_flight.user.id.as_str());
+            usage.count(&observation.application, observation.user.as_str());
+        }
+    }
+}
+
+impl<T> Answered<T> {
+    fn executed(observation: Observation, response: T) -> Self {
+        Self {
+            response,
+            application: Some(observation.application),
+            version: Some(observation.version),
+            user: Some(observation.user.into_string()),
         }
     }
 }
@@ -579,7 +578,7 @@ const FRAMING_HEADERS: [&str; 7] = [
 /// would be sent.
 fn copy_headers(
     headers: &mut HeaderMap,
-    in_flight: &InFlight,
+    application: &ApplicationName,
     code: Vec<(HeaderName, HeaderValue)>,
 ) {
     for (name, value) in code {
@@ -593,7 +592,7 @@ fn copy_headers(
             && let Some(dropped) = cookies::judge_set_cookie(value.as_bytes())
         {
             log::report(&SetCookieDropped {
-                application: &in_flight.application,
+                application,
                 reason: dropped.word(),
             });
             continue;

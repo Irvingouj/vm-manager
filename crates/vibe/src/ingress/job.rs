@@ -1,8 +1,6 @@
 //! Internal dispatch. The durable start consumes the checked reservation
 //! and returns the only event the Request runner can send to the engine.
 
-use std::sync::Arc;
-
 use hyper::{Method, StatusCode};
 
 use super::{Answered, Ingress, Known, answer};
@@ -10,8 +8,8 @@ use crate::boundary::EndLimit;
 use crate::jobs::{Deferral, Dispatch, Reason, ResultOfRun};
 use crate::platform_db::PlatformDatabase;
 use crate::request_id::RequestId;
-use crate::runner::Outcome;
 use crate::runner::admission::{Denied, NotStarted, Refusal};
+use crate::runner::{Completed, Outcome};
 
 pub(crate) enum JobOutcome {
     Missing,
@@ -105,8 +103,11 @@ impl Ingress {
             Err(NotStarted::AuthorityEnded) => return answer(&known, JobOutcome::AuthorityEnded),
             Err(NotStarted::Deferred(cause)) => return answer(&known, JobOutcome::Deferred(cause)),
         };
-        let in_flight = Arc::clone(prepared.in_flight());
-        let outcome = self.runner.run(prepared).await.after_stop(&in_flight.stop);
+        let Completed {
+            presentation,
+            outcome,
+        } = self.runner.run(prepared).await;
+        let outcome = outcome.after_stop(&presentation.stop);
         let ran = outcome.given();
         let result = match outcome {
             Outcome::Answered(_) => JobOutcome::Succeeded,
@@ -117,20 +118,12 @@ impl Ingress {
         };
         if ran {
             self.account(
-                &in_flight,
+                &presentation.observation,
                 &JobOutcome::METHOD,
                 JobOutcome::PATH,
                 result.status(),
             );
         }
-        answer(
-            &Known {
-                user: Some(in_flight.user.id.as_str()),
-                application: Some(&in_flight.application),
-                version: Some(in_flight.version),
-                ..known
-            },
-            result,
-        )
+        Answered::executed(presentation.observation, result)
     }
 }

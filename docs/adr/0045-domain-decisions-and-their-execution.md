@@ -26,6 +26,14 @@ An admission owns its source and pins one Version, its stop signal and the reque
 
 `RequestRunner::run` consumes one `Prepared`. The source determines enqueue authority and the engine input together. Ingress retains the facts for Logs and Usage. A streaming HTTP response takes the pump and stop signal it needs after the handler finishes. A refusal returns the facts known at that step and carries no permission to execute.
 
+## Request ownership, 2026-12-13
+
+Chosen by the agent for [Separate request facts from the resources in flight](https://github.com/Irvingouj/vm-manager/issues/153). The runner fixes the request id, User, origin, Application, serving Version, declaration and stated body length in `Facts`. Each `InFlight::new` creates a separate lifetime for transactions, bodies, outbound turns and the deadline. A load identifies its sender but always has `Origin::Load`. The program refuses calls as made outside a request even if the engine claims otherwise.
+
+The program task owns its permits and end guard. A call's byte guard holds the program budget for as long as the call owns its arguments. The request's stateless call handle lives inline. Only a response stream takes the reader tasks and stop signal needed beyond execution.
+
+The runner returns the outcome and presentation together. Ingress can keep the stop signal through framing without retaining Gateway authority or an entire request. The Logs writer borrows an `app_logs::Observation` containing the original request id, User id, Application, Version and bounded collector. Sharing the collector keeps the existing cutoff at the response head. The User id then moves into the request record. The Logs writer has no dependency on the runner.
+
 ## How to check it
 
 [Testing Decisions](https://github.com/Irvingouj/vm-manager/issues/22) and [the repository rules](../../AGENTS.md) extend the existing test seams for this work in two places.

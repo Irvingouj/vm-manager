@@ -66,7 +66,6 @@ use crate::calendar::Timestamp;
 use crate::log;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, all, column};
 use crate::registry::ApplicationName;
-use crate::runner::InFlight;
 use crate::user::UserId;
 
 /// Entries waiting for the writer. When full, an entry is dropped and
@@ -178,6 +177,16 @@ pub enum Phase {
     Loading,
     /// By the request's own code.
     Handling,
+}
+
+/// The Logs writer borrows only attribution and bounded observations.
+/// Ingress keeps these until the response head has been decided.
+pub(crate) struct Observation {
+    pub request: Arc<str>,
+    pub application: ApplicationName,
+    pub version: u64,
+    pub user: UserId,
+    pub collected: Arc<Collected>,
 }
 
 /// What a request's context collected for its entry. Held by the request
@@ -479,24 +488,24 @@ pub struct Started {
 impl Logs {
     /// Makes the entry of a request the Application's code was given, from
     /// what its context collected, once the request is answered `status`.
-    pub fn request_ended(
+    pub(crate) fn request_ended(
         &self,
-        in_flight: &InFlight,
+        observation: &Observation,
         method: &Method,
         path: &str,
         status: StatusCode,
     ) {
-        let kept = in_flight.collected.take();
+        let kept = observation.collected.take();
         self.keep(Entry {
-            application: in_flight.application.clone(),
-            version: in_flight.version,
+            application: observation.application.clone(),
+            version: observation.version,
             made_at: Timestamp::now().unwrap_or(Timestamp::from_unix_seconds(0)),
-            request: Arc::clone(&in_flight.request),
+            request: Arc::clone(&observation.request),
             // Copied: the entry outlives the request. The User's id is at
             // most 256 bytes; the path is as long as the request's head
             // allows; a method is a constant but for one that is not
             // standard.
-            user: in_flight.user.id.clone(),
+            user: observation.user.clone(),
             method: method.clone(),
             path: path.to_owned(),
             status: status.as_u16(),
