@@ -141,13 +141,13 @@ impl PathName for AppName {
 }
 
 /// A Secret's name, in a namespace separate from Resources.
-pub(crate) struct BindingPath(pub(crate) crate::resources::ResourceName);
+pub(crate) struct BindingPath(pub(crate) crate::resource_name::SecretName);
 
 impl PathName for BindingPath {
     const CAPTURE: &'static str = "binding";
 
     fn read(text: &str) -> Option<Self> {
-        crate::resources::ResourceName::new(text).ok().map(Self)
+        crate::resource_name::SecretName::new(text).ok().map(Self)
     }
 
     fn missing() -> ApiError {

@@ -654,11 +654,7 @@ impl Ingress {
             .and_then(|value| value.to_str().ok())
             .and_then(|text| text.trim().parse::<u64>().ok());
         if let Some(dispatch) = dispatch {
-            let Ok(job) = crate::resource_name::ResourceName::new(&dispatch.claim.event.name)
-            else {
-                return finish(&known, no_application());
-            };
-            if !serving.declared.jobs.contains(&job) {
+            if !serving.declared.jobs.contains(&dispatch.claim.event.name) {
                 return finish(&known, no_application());
             }
             match dispatch.claim.begin(&dispatch.database, &id).await {

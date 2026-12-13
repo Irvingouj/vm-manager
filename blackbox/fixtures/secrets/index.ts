@@ -6,6 +6,15 @@ export default defineApp(manifest, {
     const url = new URL(request.url);
     const target = url.searchParams.get("target") ?? "";
     const user = ctx.user();
+    if (url.pathname === "/malformed") {
+      try {
+        // @ts-expect-error A damaged stored name does not make this a valid Secret.
+        await user.secret("Speech").fetch(target);
+        return Response.json({ accepted: true });
+      } catch (error) {
+        return Response.json({ refused: String(error) }, { status: 400 });
+      }
+    }
     const service = user.secret(url.pathname === "/backup" ? "backup" : "speech");
 
     // Checked by the project's type check during `vibe deploy`. These must

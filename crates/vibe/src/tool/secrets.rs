@@ -9,15 +9,12 @@ use zeroize::Zeroizing;
 
 use super::admin::{any_application_name, send_signed_in};
 use super::theirs::Theirs;
-use super::{
-    Done, Ending, Exit, Output, a_resource_name, call, get_signed_in, not_success, shaped,
-    signed_in,
-};
+use super::{Done, Ending, Exit, Output, call, get_signed_in, not_success, shaped, signed_in};
 use crate::api::wire::{RemovedSecret, SecretsView, SetSecret};
 use crate::api_path::ApiPath;
 use crate::hidden::HiddenText;
 use crate::registry::ApplicationName;
-use crate::resource_name::ResourceName;
+use crate::resource_name::SecretName;
 use crate::secrets::{Binding, MAX_BYTES, SecretKind, valid};
 
 #[derive(clap::Args)]
@@ -58,8 +55,8 @@ struct Target {
     #[arg(value_parser = any_application_name)]
     application: ApplicationName,
     /// The name used in the Manifest's secrets list.
-    #[arg(value_parser = a_resource_name)]
-    name: ResourceName,
+    #[arg(value_parser = |text: &str| SecretName::new(text).map_err(super::invalid_identifier))]
+    name: SecretName,
     #[command(flatten)]
     output: Output,
 }
@@ -105,9 +102,9 @@ impl SecretAdminArgs {
                     .map_err(|reply| not_success(kept.at(), &reply))?;
                 let view: RemovedSecret = shaped(kept.at(), answer)?;
                 if view.changed {
-                    say!(words, "Removed Secret {}.", view.name);
+                    say!(words, "Removed Secret {}.", view.name.as_str());
                 } else {
-                    say!(words, "Secret {} was already absent.", view.name);
+                    say!(words, "Secret {} was already absent.", view.name.as_str());
                 }
                 Ok(Done::of(&view, words)?)
             }
@@ -147,7 +144,12 @@ async fn read_value() -> Option<HiddenText> {
 
 fn describe(words: &mut String, binding: &Binding) {
     let host = Theirs::from(binding.host.as_str());
-    say!(words, "{}   {host}   {}", binding.name, binding.kind.word());
+    say!(
+        words,
+        "{}   {host}   {}",
+        binding.name.as_str(),
+        binding.kind.word()
+    );
 }
 
 pub(super) async fn list(args: &SecretsArgs) -> Result<Done, Ending> {

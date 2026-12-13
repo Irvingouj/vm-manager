@@ -26,6 +26,7 @@ The compiler holds that boundary; `blackbox/tests/structure_crates.rs` holds it 
 - `user`: a User's id (`UserId`, with `fits_text` and `MAX_NAME_BYTES`, the rule of a short text a person gives); the program's `user` re-exports them beside `User`.
 - `application_name`: an Application's name, its subdomain, and the one rule of it (`ApplicationName`, `is_dns_label`); the names under the domain that are the platform's own (`API_NAME`, `AUTH_NAME`, `DASHBOARD_NAME`, `RESERVED_NAMES`), which the program's `origin` re-exports; the program's `registry` re-exports the type.
 - `task`: a spawned task and the value that owns it; the one place the program calls `tokio::spawn` (`clippy.toml` bans it elsewhere).
+- `identifier`: `JobName` for a Job event and the checked spelling (`Identifier`) shared by Job, Resource and Secret names.
 - `boundary`: the messages shared by the program and an Application's engine, and the words both read (`RequestMethod`, `HostCall`, `PlatformCall`, `FetchCall`, `PrintLevel`, `Activity`; the gateway re-exports `HostCall` and `Activity`). `PoolLimits`, what the program asks of an engine process.
 - `wire`: the channels of an engine process: the h2 builders over any byte stream, their windows, budgets and stream allowances, the framing of a message (a typed head, then its bytes as they are), an exchange on either side (`ask`, `respond`, `Sink`), the protocol's version said in the first word, and `retry_after_in`, the one writer of a `retry-after` in whole seconds.
 <!-- protocol-order:end -->
@@ -95,7 +96,7 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `engine_processes`: the program's side of the engine processes: starts and ends each Application's engine process (through the `Spawner`/`Child` seam, `spawn.rs`: the pairs of sockets, the pids, the signals and the exit codes are there), reads its memory (`memory.rs`, `/proc`), and speaks the program's side of the protocol; `ENGINE_FLAG` and `ENGINE_ARGUMENT`, the flag the executable is started with as an engine process.
 - `platform_db`: the platform database: connecting, its structure in numbered steps, a bounded pool.
 - `limits`: the limits of a request, one table of names, units, defaults, least and most (`LimitName`, `LimitValue`), the installation's set in the platform database and held in memory (`Installation`, `Current`), read once by a request and by a statement as one `LimitSet`.
-- `resource_name`: a Resource's name and a Group's name, each with its one rule (`ResourceName`, `Group`); `resources` re-exports them (ADR 0036). `Names` checks the bounded, distinct names of a Version's Secrets and Jobs.
+- `resource_name`: `ResourceName` and `Group` (re-exported by `resources`), `SecretName` and the protocol's `JobName` (ADR 0036). A Version has a separate bounded list of distinct names in each namespace, `Names<SecretName>` and `Names<JobName>`.
 - `platform_groups`: who is in each Group of the platform, as memory holds it (`Members`, a `Membership` taken at each decision, `GroupsMemory`), the description's rule, the bounds, and `Held`, what memory holds of what is followed by a generation (the administrators' list and the Groups of the platform, followed by crate::administrators).
 - `who`: who a list names, the one entry of every list (`Named`: a user id, a Group, everyone, an address pending until its person signs in; `Entry` as kept, with who added it and when), its one reader from JSON (`EntryIn`), its one writer (`EntryView`), the one resolution of an address against the people who signed in (`person_of`), and the one binding of a pending address at a sign-in or renewal (`bind_at_sign_in`).
 - `administrators`: the administrators' list (ADR 0025), the database's, followed in memory: who is a Platform administrator (`Administrators::standing`, one function of the list, the User and the stand-in's Group), a change of the list (`apply`), and the task that reads the list's generation again every second.
@@ -173,7 +174,8 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | The beginning `vibe request` and `vibe local reset` share | `tool::local::open_alone` |
 | Driving a hyper client connection beside its answer | `http_drive::until_answered` |
 | An HTTP/1.1 client call's handshake, TLS and bounded body | `client` |
-| Postgres's identifier limit, 63 bytes | `platform_db::IDENTIFIER_BYTES` |
+| Postgres's identifier limit, 63 bytes | `vibe_protocol::identifier::IDENTIFIER_BYTES`, re-exported as `platform_db::IDENTIFIER_BYTES` |
+| The spelling of a Job, Secret or Resource name | `vibe_protocol::identifier::Identifier::check` inside each checked name type |
 | A Resource's kind read from its name | `resources::ResourceKind::of` |
 | The reserved names as a refusal says them | `origin::reserved_names_text` |
 | The `as` argument of a gateway call | `gateway::read_actor` |
@@ -229,7 +231,7 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | The line between a migration's statements | `migration_text::BREAKPOINT` |
 | One-minute log mention throttling | `log::MENTION_EVERY` and `log::Mention` |
 | An Application's name and its rule | `registry::check_name` |
-| A Resource's kind, name rule and access level names | `resources` |
+| A Resource's kind and access level names | `resources` |
 | Taking a connection to the platform database, with its three timeouts | `platform_db::Pool::run` |
 | A fixed statement prepared once per connection, in a client or a transaction | `platform_db::Client`, `Transaction` and `Prepared` (`platform_db/prepared.rs`); built-at-run-time text through `Transaction::unprepared()` |
 | The tool's transport to the installation | `tool::client` |

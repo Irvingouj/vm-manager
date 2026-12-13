@@ -1,27 +1,97 @@
-//! A Resource's name and a Group's name, each with its one rule (ADR 0036).
-//! They live apart from `resources` so that the modules before it (`storage`,
-//! `structure`) can hold the types; `resources` re-exports them.
+//! Job, Secret and Resource names share a spelling rule. Each role needs
+//! its own checked name, even when all three names have the same spelling.
+//!
+//! ```
+//! use vibe::boundary::JobEvent;
+//! use vibe::resource_name::{JobName, ResourceName, SecretName};
+//!
+//! fn name_event(event: &mut JobEvent, name: JobName) {
+//!     event.name = name;
+//! }
+//! let job = JobName::new("speech").unwrap();
+//! let resource = ResourceName::new("speech").unwrap();
+//! let secret = SecretName::new("speech").unwrap();
+//! assert_eq!(job.as_str(), resource.as_str());
+//! assert_eq!(job.as_str(), secret.as_str());
+//! ```
+//!
+//! Names from different roles cannot be assigned to each other.
+//!
+//! ```compile_fail,E0308
+//! use vibe::resource_name::{JobName, SecretName};
+//! let _: JobName = SecretName::new("speech").unwrap();
+//! ```
+//!
+//! ```compile_fail,E0308
+//! use vibe::resource_name::{JobName, ResourceName};
+//! let _: JobName = ResourceName::new("speech").unwrap();
+//! ```
+//!
+//! ```compile_fail,E0308
+//! use vibe::resource_name::{SecretName, ResourceName};
+//! let _: SecretName = ResourceName::new("speech").unwrap();
+//! ```
+//!
+//! Only a Job name belongs in a Job event.
+//!
+//! ```compile_fail,E0308
+//! use vibe::boundary::JobEvent;
+//! use vibe::resource_name::SecretName;
+//! fn name_event(event: &mut JobEvent, name: SecretName) {
+//!     event.name = name;
+//! }
+//! ```
+//!
+//! ```compile_fail,E0308
+//! use vibe::boundary::JobEvent;
+//! use vibe::resource_name::ResourceName;
+//! fn name_event(event: &mut JobEvent, name: ResourceName) {
+//!     event.name = name;
+//! }
+//! ```
+//!
+//! Groups have their own spelling rule. The `resources` module re-exports
+//! `ResourceName` and `Group`.
 
 use crate::bounded::AtMost;
 use crate::user::fits_text;
+use vibe_protocol::identifier::{Identifier, NotAnIdentifier};
+pub use vibe_protocol::identifier::{JobName, NotAnIdentifier as NotAResourceName};
 
 pub(crate) const MAX_NAMES: usize = 32;
-type NameList = AtMost<MAX_NAMES, ResourceName>;
+type NameList<N> = AtMost<MAX_NAMES, N>;
 
 /// A Version's Secret or Job names, preserving order and an explicitly
 /// empty list. Only an omitted field means `None`: null is not a list.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(try_from = "NameList")]
-pub(crate) struct Names(Option<Vec<ResourceName>>);
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent, bound(deserialize = "N: serde::Deserialize<'de> + Ord"))]
+pub(crate) struct Names<N>(#[serde(deserialize_with = "declared_names")] Option<Vec<N>>);
+
+fn declared_names<'de, N: serde::Deserialize<'de> + Ord, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<N>>, D::Error> {
+    use serde::Deserialize;
+
+    let list = NameList::<N>::deserialize(deserializer)?;
+    Names::try_from(list)
+        .map(|names| names.0)
+        .map_err(serde::de::Error::custom)
+}
+
+impl<N> Default for Names<N> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("duplicate name")]
 pub(crate) struct DuplicateName;
 
-impl TryFrom<NameList> for Names {
+impl<N: Ord> TryFrom<NameList<N>> for Names<N> {
     type Error = DuplicateName;
 
-    fn try_from(AtMost(names): NameList) -> Result<Self, DuplicateName> {
+    fn try_from(AtMost(names): NameList<N>) -> Result<Self, DuplicateName> {
         let mut seen = std::collections::BTreeSet::new();
         if names.iter().any(|name| !seen.insert(name)) {
             return Err(DuplicateName);
@@ -30,7 +100,7 @@ impl TryFrom<NameList> for Names {
     }
 }
 
-impl Names {
+impl<N: PartialEq> Names<N> {
     pub(crate) fn absent(&self) -> bool {
         self.0.is_none()
     }
@@ -39,22 +109,41 @@ impl Names {
         self.0.as_ref().is_none_or(Vec::is_empty)
     }
 
-    pub(crate) fn contains(&self, name: &ResourceName) -> bool {
+    pub(crate) fn contains(&self, name: &N) -> bool {
         self.0
             .as_ref()
             .is_some_and(|declared| declared.contains(name))
     }
 }
 
-/// A text that is no Resource's name.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("not 1 to 63 lower-case letters, digits and underscores, starting with a letter")]
-pub struct NotAResourceName;
+/// The name of a binding, never the credential it names.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String")]
+pub struct SecretName(Identifier);
 
-/// A Resource's name: 1 to 63 lower-case letters, digits and underscores,
-/// starting with a letter. The field is private, so a value of this type is
-/// a name that passed [`ResourceName::new`], the one place the rule is
-/// written.
+impl SecretName {
+    pub fn new(text: &str) -> Result<Self, NotAnIdentifier> {
+        Identifier::new(text).map(Self)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl TryFrom<String> for SecretName {
+    type Error = NotAnIdentifier;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Identifier::try_from(text).map(Self)
+    }
+}
+
+sql_name!(SecretName, SecretName::new);
+
+/// A Resource's name. Only this namespace tolerates a damaged stored
+/// identifier for listing (see [`ResourceName::from_stored`]).
 #[derive(
     Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -70,11 +159,7 @@ impl ResourceName {
     /// Whether `text` is a Resource's name, without making one (no
     /// allocation): for a test that keeps no proof.
     pub fn check(text: &str) -> Result<(), NotAResourceName> {
-        let mut bytes = text.bytes();
-        let fits = bytes.next().is_some_and(|b| b.is_ascii_lowercase())
-            && text.len() <= crate::platform_db::IDENTIFIER_BYTES
-            && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-        if fits { Ok(()) } else { Err(NotAResourceName) }
+        Identifier::check(text)
     }
 
     /// The name a stored row holds, as written. A row whose name breaks the

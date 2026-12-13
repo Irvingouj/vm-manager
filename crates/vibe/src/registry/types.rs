@@ -8,18 +8,18 @@ use authz::AccessLevel;
 use serde::{Deserialize, Serialize};
 
 use crate::own_db::Migration;
-use crate::resource_name::Group;
+use crate::resource_name::{Group, JobName, Names, SecretName};
 use crate::resources::ResourceKind;
 use crate::user::{User, UserId};
 
 pub use crate::application_name::{ApplicationName, NameProblem, is_dns_label};
 
-/// One snapshot of both namespaces, shared by the requests of a Version.
+/// One snapshot of all three namespaces, shared by the requests of a Version.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Declared {
     pub resources: BTreeMap<String, Declaration>,
-    pub(crate) secrets: crate::resource_name::Names,
-    pub(crate) jobs: crate::resource_name::Names,
+    pub(crate) secrets: Names<SecretName>,
+    pub(crate) jobs: Names<JobName>,
 }
 
 impl Declared {
@@ -564,10 +564,10 @@ pub struct NewVersion {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeclaredAccess {
     pub resources: BTreeMap<String, Resource>,
-    #[serde(default, skip_serializing_if = "crate::resource_name::Names::absent")]
-    pub(crate) secrets: crate::resource_name::Names,
-    #[serde(default, skip_serializing_if = "crate::resource_name::Names::absent")]
-    pub(crate) jobs: crate::resource_name::Names,
+    #[serde(default, skip_serializing_if = "Names::absent")]
+    pub(crate) secrets: Names<SecretName>,
+    #[serde(default, skip_serializing_if = "Names::absent")]
+    pub(crate) jobs: Names<JobName>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -613,9 +613,9 @@ struct StoredDeclared {
     #[serde(default)]
     resources: BTreeMap<String, StoredEntry>,
     #[serde(default)]
-    secrets: crate::resource_name::Names,
+    secrets: Names<SecretName>,
     #[serde(default)]
-    jobs: crate::resource_name::Names,
+    jobs: Names<JobName>,
 }
 
 impl DeclaredAccess {

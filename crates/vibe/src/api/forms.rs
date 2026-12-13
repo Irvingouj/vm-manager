@@ -24,7 +24,7 @@ use crate::platform_db::IDENTIFIER_BYTES;
 use crate::registry::{
     ApplicationName, Asked, Change, DeclaredAccess, List, NameProblem, NewVersion, Resource,
 };
-use crate::resource_name::MAX_NAMES;
+use crate::resource_name::{JobName, MAX_NAMES, Names, SecretName};
 use crate::resources::{self, Connection, DatabaseHost, Login, ResourceKind};
 use crate::structure;
 use crate::user::UserId;
@@ -198,9 +198,9 @@ impl Sends for VersionIn {
 struct DeclaredIn {
     resources: UniqueMap<MAX_DECLARED_RESOURCES, ObjectOnly<DeclaredResourceIn>>,
     #[serde(default, deserialize_with = "given")]
-    secrets: Option<AtMost<MAX_NAMES, resources::ResourceName>>,
+    secrets: Option<AtMost<MAX_NAMES, SecretName>>,
     #[serde(default, deserialize_with = "given")]
-    jobs: Option<AtMost<MAX_NAMES, resources::ResourceName>>,
+    jobs: Option<AtMost<MAX_NAMES, JobName>>,
 }
 
 /// One Resource a Version declares.
@@ -233,7 +233,7 @@ impl VersionIn {
             .declared_access
             .0
             .jobs
-            .map(crate::resource_name::Names::try_from)
+            .map(Names::try_from)
             .transpose()
             .map_err(|_| FormProblem::Fixed("each Job name may appear only once"))?
             .unwrap_or_default();
@@ -241,7 +241,7 @@ impl VersionIn {
             .declared_access
             .0
             .secrets
-            .map(crate::resource_name::Names::try_from)
+            .map(Names::try_from)
             .transpose()
             .map_err(|_| FormProblem::Fixed("each Secret name may appear only once"))?
             .unwrap_or_default();

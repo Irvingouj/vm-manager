@@ -12,7 +12,7 @@ use crate::credentials::Vault;
 use crate::credentials::secret::{Secret, digest};
 use crate::platform_db::{self, Client, DbError, FromRow, PlatformDatabase, column};
 use crate::resource_name::MAX_NAMES;
-use crate::resource_name::ResourceName;
+use crate::resource_name::SecretName;
 
 pub(crate) const MAX_BYTES: usize = 4096;
 const WAIT: Duration = Duration::from_secs(10);
@@ -37,7 +37,7 @@ sql_words!(SecretKind, "an unknown Application Secret scheme");
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Binding {
-    pub name: ResourceName,
+    pub name: SecretName,
     pub host: String,
     pub kind: SecretKind,
 }
@@ -48,7 +48,7 @@ impl Binding {
         // canonical outbound host (also checked on use), and an enum word.
         digest(&format!(
             "vm: Application Secret\n{id}\n{}\n{}\n{}",
-            self.name,
+            self.name.as_str(),
             self.host,
             self.kind.word()
         ))
@@ -87,7 +87,7 @@ impl FromRow for Stored {
 
 pub(crate) enum Change<'a> {
     Set(&'a Binding, Secret),
-    Remove(&'a ResourceName),
+    Remove(&'a SecretName),
 }
 
 #[derive(Clone, Copy)]
@@ -201,7 +201,7 @@ impl Secrets {
     pub(crate) async fn header(
         &self,
         app: &ApplicationName,
-        name: &ResourceName,
+        name: &SecretName,
         host: &str,
     ) -> Option<(HeaderName, HeaderValue)> {
         let vault = self.vault.as_ref()?;

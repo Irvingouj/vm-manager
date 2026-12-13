@@ -1,11 +1,11 @@
 //! Work owned by the signed-in person. The tool sends no identity fields.
 
 use super::admin::{any_application_name, send_signed_in};
-use super::{Done, Ending, Kept, Theirs, a_resource_name, get_signed_in, shaped, signed_in};
+use super::{Done, Ending, Kept, Theirs, get_signed_in, shaped, signed_in};
 use crate::api_path::ApiPath;
 use crate::jobs::{Action, Change, Every, Job, List, Submit};
 use crate::registry::ApplicationName;
-use crate::resource_name::ResourceName;
+use crate::resource_name::JobName;
 use hyper::Method;
 
 #[derive(clap::Args)]
@@ -49,8 +49,8 @@ struct New {
     #[arg(value_parser = any_application_name)]
     application: ApplicationName,
     /// Name declared in the Manifest.
-    #[arg(value_parser = a_resource_name)]
-    name: ResourceName,
+    #[arg(value_parser = |text: &str| JobName::new(text).map_err(super::invalid_identifier))]
+    name: JobName,
     /// At most 16 KiB of JSON.
     #[arg(
         long,

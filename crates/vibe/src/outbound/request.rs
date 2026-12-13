@@ -21,7 +21,7 @@ use serde::de::{self, Deserializer, IgnoredAny, IntoDeserializer, MapAccess, Seq
 
 use super::target::ADDRESS_BYTES;
 use crate::open::{ObjectOnly, Open};
-use crate::resource_name::ResourceName;
+use crate::resource_name::SecretName;
 
 /// The most headers a call may set, and the most bytes of them together
 /// (the names and the values).
@@ -124,7 +124,7 @@ pub enum BodyArg {
 /// A call's arguments, read. No `Debug`: the headers may hold a credential
 /// and the address a secret.
 pub struct Args {
-    pub binding: Option<ResourceName>,
+    pub binding: Option<SecretName>,
     pub url: String,
     pub method: Method,
     pub headers: Vec<(HeaderName, HeaderValue)>,
@@ -581,7 +581,7 @@ fn body_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<BodyArg>, D::Err
 #[serde(deny_unknown_fields)]
 struct Wire<'a> {
     #[serde(rename = "secret", default, deserialize_with = "binding_member")]
-    binding: Option<ResourceName>,
+    binding: Option<SecretName>,
     #[serde(default, deserialize_with = "url_member", borrow)]
     url: Given<&'a str>,
     #[serde(default, deserialize_with = "method_member")]
@@ -595,8 +595,8 @@ struct Wire<'a> {
 }
 
 // A supplied null or invalid name never turns into an ordinary fetch.
-fn binding_member<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ResourceName>, D::Error> {
-    ResourceName::deserialize(d).map(Some)
+fn binding_member<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SecretName>, D::Error> {
+    SecretName::deserialize(d).map(Some)
 }
 
 /// The arguments of a call, or the sentence saying why they are none. `args`

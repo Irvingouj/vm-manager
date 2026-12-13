@@ -1020,11 +1020,14 @@ fn signed_in() -> Result<Kept, Ending> {
 /// A command-line argument that names a Resource, or the words that refuse
 /// it.
 fn a_resource_name(text: &str) -> Result<crate::resources::ResourceName, Rejected> {
-    crate::resources::ResourceName::new(text).map_err(|_| {
-        Rejected::Fixed(
-            "not a Resource's name: 1 to 63 lower-case letters, digits and underscores, starting with a letter",
-        )
-    })
+    crate::resources::ResourceName::new(text).map_err(invalid_identifier)
+}
+
+// These three arguments have always used the same command-line diagnostic.
+fn invalid_identifier(_: crate::resource_name::NotAResourceName) -> Rejected {
+    Rejected::Fixed(
+        "not a Resource's name: 1 to 63 lower-case letters, digits and underscores, starting with a letter",
+    )
 }
 
 /// The folder of the resource `name` in `project`.

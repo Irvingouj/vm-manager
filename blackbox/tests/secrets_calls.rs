@@ -452,6 +452,13 @@ fn moving_the_sealed_value_to_any_other_binding_fails_closed_for_that_binding_on
         |app: &str| format!("application_id=(SELECT id FROM applications WHERE name='{app}')");
     for (alter, restore, app, route, server) in [
         (
+            "name='Speech'".to_owned(),
+            "name='speech'".to_owned(),
+            APP,
+            "/",
+            &origin,
+        ),
+        (
             "name='backup'".to_owned(),
             "name='speech'".to_owned(),
             APP,
@@ -477,6 +484,16 @@ fn moving_the_sealed_value_to_any_other_binding_fails_closed_for_that_binding_on
         change(&alter);
         let vm = Vm::start(&options);
         let before = server.accepted();
+        if alter == "name='Speech'" {
+            let bad = request(&vm, app, "/malformed", &server.url(TARGET)).send();
+            bad.expect_status(400);
+            assert!(vm.records_of(&bad).all.iter().any(|r| {
+                r["event"] == "host-call"
+                    && r["operation"] == "fetch"
+                    && r["outcome"] == "refused"
+                    && r["reason"] == "malformed"
+            }));
+        }
         refused(
             &request(&vm, app, route, &server.url(TARGET)).send(),
             "secret-unavailable",

@@ -172,6 +172,7 @@ fn the_manifest_and_server_check_the_names_independently() {
             .manifest()
     };
     for invalid in [
+        Value::Null,
         json!(["sync", "sync"]),
         json!(["Bad"]),
         json!(["other/path"]),
@@ -302,6 +303,7 @@ fn no_anonymous_or_caller_selected_authority_and_only_the_owner_controls_work() 
         .send()
         .expect_status(401);
     for (field, value) in [
+        ("name", json!("Bad")),
         ("user", json!("bob")),
         ("groups", json!(["admins"])),
         ("credential", json!("fake")),
@@ -573,6 +575,54 @@ fn a_cancelled_retry_stays_cancelled_while_another_users_retry_succeeds() {
     }
     assert_eq!(rows[1]["attempt"], 1);
     assert_eq!(rows[2]["attempt"], 2);
+}
+
+#[test]
+fn damaged_names_neither_dispatch_nor_hold_up_other_users_after_restart() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let sql = admin::platform_sql(&vm);
+    let options = vm.options().clone().platform(vm.platform());
+    submit(&api, &json!({"name":"digest","every_seconds":3600}));
+    submit(&api, &json!({"name":"slow"}));
+    let started = attempts(&db, 1);
+    assert!(started[0]["end"].is_null());
+    drop(vm);
+
+    // Use a real interrupted execution. Advance both deadlines in the
+    // private platform database while the scheduler is stopped.
+    for update in [
+        "UPDATE jobs SET name='Bad', next_at=now() - interval '1 second'
+         WHERE name='digest' AND state='queued' RETURNING 1",
+        "UPDATE jobs SET name='slow/bad', lease_until=now() - interval '1 second'
+         WHERE name='slow' AND state='running' RETURNING 1",
+    ] {
+        assert_eq!(sql.batch(update).len(), 1);
+    }
+
+    let vm = Vm::start(&options);
+    let api = vm.api_as(&bob());
+    let valid = submit(&api, &json!({"name":"transcribe"}));
+    state(&api, id(&valid), "succeeded");
+    // Both damaged rows must settle, including the expired worker. Read the
+    // rows directly because a malformed name may prevent listing them.
+    let blocked = wait::poll_until(
+        WITHIN,
+        POLL,
+        || {
+            sql.value(
+                "SELECT count(*) FROM jobs WHERE state='blocked'
+             AND lease_until IS NULL AND name IN ('Bad','slow/bad')",
+            )
+        },
+        |count| count.as_deref() == Some("2"),
+    );
+    assert_eq!(blocked.as_deref(), Some("2"));
+    let rows = observe(&db);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0], started[0]);
+    assert_eq!(rows[1]["name"], "transcribe");
+    assert_identity(&rows[1], &bob().id);
 }
 
 #[test]

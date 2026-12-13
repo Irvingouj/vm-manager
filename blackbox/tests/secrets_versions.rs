@@ -124,7 +124,37 @@ fn a_direct_version_submission_cannot_bypass_name_uniqueness_or_capacity() {
 }
 
 #[test]
-fn a_secret_does_not_grant_access_to_a_shared_database_with_the_same_name() {
+fn versions_preserve_omitted_and_empty_job_and_secret_lists_across_restart() {
+    let vm = admin::start();
+    create(&vm, APP);
+    let declarations = [
+        json!({"resources": {}}),
+        json!({"resources": {}, "jobs": []}),
+        json!({"resources": {}, "secrets": []}),
+        json!({"resources": {}, "jobs": [], "secrets": []}),
+    ];
+    let owner = vm.api_as(&installer());
+    for (version, declaration) in (1..).zip(&declarations) {
+        let mut body = version_body(&marked_bundle(&format!("version-{version}")));
+        body["declared_access"] = declaration.clone();
+        owner.send_version(APP, &body).expect_status(201);
+    }
+    let check = |vm: &blackbox::Vm| {
+        let owner = vm.api_as(&installer());
+        for (version, declaration) in (1..).zip(&declarations) {
+            let answer = owner.get_version(APP, version);
+            assert_eq!(
+                &answer.expect_status(200).json()["declared_access"],
+                declaration
+            );
+        }
+    };
+    check(&vm);
+    check(&vm.restart());
+}
+
+#[test]
+fn a_secret_a_job_and_a_shared_database_can_share_a_spelling_without_a_grant() {
     let s = Scenario::start();
     s.register(NAME);
     create(&s.vm, APP);
@@ -132,8 +162,17 @@ fn a_secret_does_not_grant_access_to_a_shared_database_with_the_same_name() {
     let owner = s.vm.api_as(&installer());
     owner.share_with_everyone(APP);
     let mut body = version_body_declaring(&fixture_bundle("query.js"), &[(NAME, "read")]);
-    body["declared_access"]["secrets"] = json!([NAME]);
+    body["declared_access"]["secrets"] = json!(["backup", NAME]);
+    body["declared_access"]["jobs"] = json!([NAME, "digest"]);
     owner.send_version(APP, &body).expect_status(201);
+    assert_eq!(
+        owner.get_version(APP, 1).json()["declared_access"],
+        body["declared_access"]
+    );
+    let jobs = format!("/v1/applications/{APP}/jobs");
+    let schedule = |name: &str| owner.post(&jobs, &json!({"name":name, "every_seconds":3600}));
+    assert!((400..500).contains(&schedule("backup").status));
+    assert_eq!(schedule(NAME).expect_status(201).json()["name"], NAME);
     let (_, answer) = s.query(&bob(), APP, &sql_on(NAME, "select 1"));
     assert_eq!(answer["refused"]["refusal"]["reason"], "no-grant");
 }

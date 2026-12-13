@@ -54,7 +54,7 @@ impl Args {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Enqueue {
-            name: crate::resource_name::ResourceName,
+            name: crate::resource_name::JobName,
             payload_json: String,
         }
         let input: Enqueue = object(self.0)?;

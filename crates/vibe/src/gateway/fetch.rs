@@ -213,7 +213,7 @@ enum Reached {
 
 /// A call decided, and what its task needs.
 struct Work {
-    binding: Option<crate::resource_name::ResourceName>,
+    binding: Option<crate::resource_name::SecretName>,
     in_flight: Arc<InFlight>,
     activity: Activity,
     log: Arc<OperationLog>,

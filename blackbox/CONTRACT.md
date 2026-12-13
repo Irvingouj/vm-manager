@@ -5217,3 +5217,11 @@ Persist work in the platform database. A due occurrence may be repeated after a 
 The module order and exceptions in [the module map](../docs/architecture/module-map.md) are checked for each product crate. Each exception names **one directed dependency** from an earlier module to a later module, written as `source` → `target` with a reason. The complete set must equal the observed backward dependencies. A group of modules grants no blanket exception. Missing, duplicate, reversed, unknown and obsolete exceptions fail the check.
 
 The comparison workload uses real requests. Record cold and warm latency, idle engine resident memory plus swap, and elapsed time from an administrator's disable response to the replies to held requests. Keep the existing limits, bounded fixtures and assertions. Measurements describe a particular run and impose no new timing thresholds.
+
+### Job, Secret and Resource names
+
+These three namespaces share one grammar. A name consists of 1 to 63 ASCII lower-case letters, digits and underscores, starting with a letter. The same spelling may occur once in each namespace in a Version. Declaring it in one grants nothing in another. Keep the order and distinction between omitted and empty lists, the 32-name bounds for Jobs and Secrets, and the refusals for duplicate names, null and malformed names.
+
+Chosen by the agent for ADR 0036, Rust callers use `vibe::resource_name::{JobName, SecretName, ResourceName}`. Each has a checked `new(&str)` and an `as_str()`. Neither assigning a name to another type nor using a Secret or Resource name as `vibe::boundary::JobEvent::name` compiles. A Job name read from a row is checked before dispatch, carried through admission and encoded as the same JSON string in the event. A malformed name cannot be used to dispatch work or retrieve a credential. Preserve the Job and Secret management commands, response shapes, Secret sealing bytes and all valid existing rows.
+
+A damaged Job name in the queue must not hold up valid due work behind it. Refuse that occurrence before entering Application code and release its queue slot just as for an undeclared Job. This also applies when recovering a worker after its lease expires.

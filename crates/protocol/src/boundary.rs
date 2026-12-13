@@ -354,7 +354,7 @@ pub struct EngineLimits {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct JobEvent {
     pub id: String,
-    pub name: String,
+    pub name: crate::identifier::JobName,
     pub payload_json: String,
     pub attempt: i32,
     pub scheduled: String,

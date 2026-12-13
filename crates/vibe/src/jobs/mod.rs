@@ -14,7 +14,7 @@ use crate::calendar::{Interval, Timestamp};
 use crate::platform_db::{self, Client, DbError, FromRow, PlatformDatabase, Transaction, column};
 use crate::platform_groups::Reach;
 use crate::registry::{ApplicationName, Found, Registry};
-use crate::resource_name::ResourceName;
+use crate::resource_name::JobName;
 use crate::tool_credentials::Digest;
 use crate::user::{User, UserId};
 
@@ -161,7 +161,7 @@ impl Every {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Submit {
-    pub name: ResourceName,
+    pub name: JobName,
     #[serde(default = "null_payload")]
     pub payload_json: String,
     #[serde(
@@ -197,7 +197,7 @@ pub(crate) struct List {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Job {
     pub id: String,
-    pub name: ResourceName,
+    pub name: JobName,
     pub user: UserId,
     pub state: State,
     #[serde(deserialize_with = "Every::listed")]
@@ -302,7 +302,7 @@ async fn trim(tx: &Transaction<'_>, app: &ApplicationName, user: &UserId) -> Res
 }
 
 impl Queue<'_> {
-    fn admits(&self, app: &ApplicationName, user: &User, job: &ResourceName) -> bool {
+    fn admits(&self, app: &ApplicationName, user: &User, job: &JobName) -> bool {
         matches!(self.registry.find(app), Found::Known(kept)
             if !kept.disabled()
                 && kept.opens(user, &self.registry.membership()) == Reach::In

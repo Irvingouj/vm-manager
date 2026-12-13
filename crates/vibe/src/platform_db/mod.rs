@@ -574,7 +574,7 @@ fn cannot_connect_words(address: &DatabaseAddress, error: &DbError) -> String {
 
 /// The longest a Postgres identifier (a role, a database, a schema, a table)
 /// may be, in bytes: Postgres cuts longer ones.
-pub(crate) const IDENTIFIER_BYTES: usize = 63;
+pub(crate) use vibe_protocol::identifier::IDENTIFIER_BYTES;
 
 /// A `Row`'s column called `name` (its label in the statement's `SELECT`,
 /// `AS` where it is an expression or would repeat in a join), with the

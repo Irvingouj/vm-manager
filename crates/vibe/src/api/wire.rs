@@ -66,7 +66,7 @@ pub(crate) struct SecretsView {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct RemovedSecret {
-    pub name: ResourceName,
+    pub name: crate::resource_name::SecretName,
     pub changed: bool,
 }
 

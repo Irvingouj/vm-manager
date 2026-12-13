@@ -4,7 +4,7 @@
 //! over two HTTP/2 channels on any byte stream ([`wire`]: frames, exchanges,
 //! windows, the protocol's version), and the few values those name: a JSON
 //! value of no fixed shape ([`open`]), a closed set of words (`words!`), an
-//! Application's name ([`application_name`]), a User's id ([`user`]) and a
+//! Application's name ([`application_name`]), a Job's name ([`identifier`]), a User's id ([`user`]) and a
 //! task with an owner ([`task`]).
 //!
 //! It depends on no other crate of ours: the program (`vibe`) and the engine
@@ -16,6 +16,7 @@ mod words;
 
 pub mod application_name;
 pub mod boundary;
+pub mod identifier;
 pub mod open;
 pub mod task;
 pub mod user;
