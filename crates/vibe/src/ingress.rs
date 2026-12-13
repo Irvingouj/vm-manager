@@ -475,18 +475,18 @@ impl Ingress {
             Err(refusal) => return finish(&known, *refusal),
         };
         let name = name_under(&host, &self.domain);
-        let dispatch;
-        let (user, origin) = if let Some(job) = parts.extensions.remove::<Dispatch>() {
+        enum Source {
+            Foreground(Origin),
+            Reserved(Arc<Claim>, Arc<crate::platform_db::PlatformDatabase>),
+        }
+        let (user, source) = if let Some(job) = parts.extensions.remove::<Dispatch>() {
             if Some(job.claim.application.as_str()) != name || job.user.id != job.claim.user {
                 return finish(&known, no_application());
             }
-            let event = Arc::clone(&job.claim.event);
-            dispatch = Some((job.claim, job.database));
-            (job.user, Origin::Job(event))
+            (job.user, Source::Reserved(job.claim, job.database))
         } else {
-            dispatch = None;
             match self.foreground(&parts, stated, name, port).await {
-                Ok(identity) => identity,
+                Ok((user, origin)) => (user, Source::Foreground(origin)),
                 Err(refusal) => return finish(&known, *refusal),
             }
         };
@@ -651,25 +651,28 @@ impl Ingress {
             .get(CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok())
             .and_then(|text| text.trim().parse::<u64>().ok());
-        if let Some((claim, database)) = dispatch {
-            if !serving.declared.jobs.contains(&claim.event.name) {
-                return finish(&known, no_application());
-            }
-            match claim.begin(&database, id).await {
-                Start::Begun => {}
-                Start::AuthorityEnded => return finish(&known, not_signed_in_refusal()),
-                Start::Obsolete => {
-                    let mut response = not_signed_in_refusal();
-                    response.extensions_mut().insert(ResultOfRun::Obsolete);
-                    return finish(&known, response);
+        let origin = match source {
+            Source::Foreground(origin) => origin,
+            Source::Reserved(claim, database) => {
+                if !serving.declared.jobs.contains(claim.name()) {
+                    return finish(&known, no_application());
                 }
-                Start::Deferred(cause) => {
-                    let mut response = unavailable();
-                    response.extensions_mut().insert(ResultOfRun::Later(cause));
-                    return finish(&known, response);
+                match claim.begin(&database, id).await {
+                    Start::Begun(event) => Origin::Job(event),
+                    Start::AuthorityEnded => return finish(&known, not_signed_in_refusal()),
+                    Start::Obsolete => {
+                        let mut response = not_signed_in_refusal();
+                        response.extensions_mut().insert(ResultOfRun::Obsolete);
+                        return finish(&known, response);
+                    }
+                    Start::Deferred(cause) => {
+                        let mut response = unavailable();
+                        response.extensions_mut().insert(ResultOfRun::Later(cause));
+                        return finish(&known, response);
+                    }
                 }
             }
-        }
+        };
         let in_flight = Arc::new(InFlight {
             origin,
             request: id.shared(),

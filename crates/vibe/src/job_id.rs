@@ -92,7 +92,7 @@ impl LeaseId {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Revision(i64);
 
 impl Revision {

@@ -5,8 +5,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::calendar::Interval;
-
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(try_from = "i32", into = "u64")]
 pub(crate) struct Every(Duration);
@@ -38,8 +36,8 @@ impl Every {
         Self::try_from(text.parse::<i32>().map_err(|_| BadInterval)?)
     }
 
-    pub(super) fn interval(self) -> Interval {
-        Interval(self.0)
+    pub(super) fn duration(self) -> Duration {
+        self.0
     }
 
     pub(super) fn stored(self) -> Result<i32, BadInterval> {

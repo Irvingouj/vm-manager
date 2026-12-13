@@ -793,18 +793,28 @@ fn a_cancelled_retry_stays_cancelled_while_another_users_retry_succeeds() {
 }
 
 #[test]
-fn a_late_tick_keeps_the_database_instant_with_all_six_fractional_digits() {
+fn missed_ticks_coalesce_and_keep_the_first_due_instant_to_the_microsecond() {
     let (vm, db) = installed();
     let api = vm.api_as(&alice());
-    let job = submit(&api, &json!({"name":"digest","every_seconds":31536000}));
+    let job = submit(&api, &json!({"name":"digest","every_seconds":3600}));
     let sql = admin::platform_sql(&vm);
-    // Leave a missed tick just over an hour late, with leading zeros in its fraction. It must survive the engine crossing.
+    // Miss five hourly ticks, with leading zeros in the original fraction.
     let due = sql.value(
-        "UPDATE jobs SET next_at = date_trunc('hour', now()) - interval '1 hour' + interval '7 microseconds'
+        "UPDATE jobs SET next_at = date_trunc('hour', now()) - interval '5 hours' + interval '7 microseconds'
          RETURNING to_char(next_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
     ).unwrap();
     let rows = attempts(&db, 1);
     assert_eq!(rows[0]["scheduledAt"], due);
+    let next = state(&api, id(&job), "queued");
+    assert_eq!(next["last_run"]["id"], rows[0]["id"]);
+    let due = admin::micros(next["next_at"].as_str().unwrap()).unwrap();
+    let started = db.column("SELECT (extract(epoch FROM started)*1000000)::bigint FROM attempts");
+    assert_eq!(started.len(), 1);
+    assert!(due >= started[0].parse::<i128>().unwrap() + 3_600_000_000);
+    assert!(
+        sql.value("SELECT 1 FROM jobs WHERE next_at<=clock_timestamp()+interval '1 hour'")
+            .is_some()
+    );
     change(&api, id(&job), "cancel", "cancelled");
 }
 
@@ -984,7 +994,7 @@ fn check_damaged_attempts(vm: Vm, db: &OwnDatabase, extra_damage: &str) {
     allow_damaged_number(&sql, "attempt");
     sql.batch("CREATE TEMP TABLE original AS TABLE jobs; DELETE FROM jobs");
     // Give each damaged row a fresh identity but the same real retry or
-    // interrupted state. Even while red there are only seven one-off Jobs.
+    // interrupted state. At most one one-off per case, even while red.
     // The fixture succeeds immediately or after one failure on attempt 1.
     let cases = [
         "id='broken'",
@@ -993,6 +1003,12 @@ fn check_damaged_attempts(vm: Vm, db: &OwnDatabase, extra_damage: &str) {
         "revision=-1",
         "attempt=0",
         "attempt=4",
+        "tool_digest=decode('ab','hex'), stand_in_groups=NULL",
+        "payload_json=NULL",
+        "scheduled_at=NULL",
+        "request=NULL",
+        "outcome='succeeded'",
+        "attempt=NULL, run_id=NULL, request=NULL, outcome=NULL, scheduled_at=NULL",
         extra_damage,
     ];
     for damage in cases {
@@ -1812,6 +1828,187 @@ fn wait_for_row_lock(sql: &Sql, holder: &Sql) {
     wait::until("the scheduler waiting for a row lock", WITHIN, POLL, || {
         sql.value(&blocked)
     });
+}
+
+// Use the database clock and an independent copy of the deadline. A
+// cleanup query may remove an expired session as soon as its lock drops.
+fn expiring_sign_in(sql: &Sql, update: &str) {
+    sql.batch(
+        "CREATE TEMP TABLE expiry AS SELECT clock_timestamp()+interval '2 seconds' AS deadline",
+    );
+    assert!(!sql.batch(update).is_empty());
+}
+
+fn expiring_tools(sql: &Sql) {
+    expiring_sign_in(
+        sql,
+        "UPDATE tool_credentials SET expires_at=(SELECT deadline FROM expiry) RETURNING 1",
+    );
+}
+
+fn release_after_sign_in_ends(sql: &Sql, holder: &Sql) {
+    wait_for_row_lock(sql, holder);
+    assert!(
+        sql.value("SELECT 1 FROM expiry WHERE deadline>clock_timestamp()")
+            .is_some(),
+        "the reader must be waiting before its sign-in expires"
+    );
+    wait::until("sign-in expiry", Duration::from_secs(3), POLL, || {
+        sql.value("SELECT 1 FROM expiry WHERE deadline<=clock_timestamp()")
+    });
+    holder.batch("ROLLBACK");
+}
+
+fn assert_sign_in_ended(sql: &Sql, db: &OwnDatabase, before: &[Value]) {
+    let settled = wait::until(
+        "sign-in decision or unexpected dispatch",
+        WITHIN,
+        POLL,
+        || {
+            sql.value(
+                "SELECT state FROM jobs WHERE state='blocked' OR attempt IS NOT NULL AND NOT retry",
+            )
+        },
+    );
+    assert_eq!(settled, "blocked");
+    assert_eq!(
+        sql.value("SELECT reason FROM jobs WHERE lease IS NULL AND lease_until IS NULL")
+            .as_deref(),
+        Some("sign-in-ended")
+    );
+    assert_eq!(observe(db), before);
+}
+
+#[derive(Clone, Copy)]
+enum StartLock {
+    Tool,
+    Job,
+}
+
+#[test]
+fn a_tool_credential_expiring_during_the_final_check_blocks_dispatch() {
+    tool_expiring_at_start(StartLock::Tool);
+}
+
+#[test]
+fn a_tool_credential_expiring_while_waiting_for_the_job_blocks_dispatch() {
+    tool_expiring_at_start(StartLock::Job);
+}
+
+fn tool_expiring_at_start(blocked_at: StartLock) {
+    let (at, db) = connected();
+    let sql = admin::platform_sql(&at.vm);
+    let holder = admin::platform_sql(&at.vm);
+    let row = admin::platform_sql(&at.vm);
+    let tool = at.tool_credential_for(ADA);
+    post_as_tool(
+        &at,
+        &tool,
+        JOBS,
+        &json!({"name":"digest","every_seconds":3600}),
+    )
+    .expect_status(201);
+    expiring_tools(&sql);
+    hold_tool_credentials(&holder);
+    sql.batch("UPDATE jobs SET next_at=now()");
+    match blocked_at {
+        StartLock::Tool => release_after_sign_in_ends(&sql, &holder),
+        StartLock::Job => {
+            wait_for_row_lock(&sql, &holder);
+            row.batch("BEGIN; SET LOCAL lock_timeout='1s'; SELECT 1 FROM jobs FOR UPDATE");
+            holder.batch("ROLLBACK");
+            release_after_sign_in_ends(&sql, &row);
+        }
+    }
+    assert_sign_in_ended(&sql, &db, &[]);
+    assert!(
+        sql.value("SELECT 1 FROM jobs WHERE attempt IS NULL AND request IS NULL")
+            .is_some()
+    );
+}
+
+#[test]
+fn a_browser_session_expiring_during_the_final_check_blocks_the_retry() {
+    let (at, db) = connected();
+    let sql = admin::platform_sql(&at.vm);
+    let holder = admin::platform_sql(&at.vm);
+    let mut browser = at.browser_as(ADA);
+    at.sign_in(&mut browser, APP, "/");
+    at.get_json(&mut browser, APP, "/retry").expect_status(200);
+    let first = attempts(&db, 1);
+    wait::until("failed first attempt", WITHIN, POLL, || {
+        sql.value("SELECT 1 FROM jobs WHERE state='queued' AND attempt=1 AND retry")
+    });
+    expiring_sign_in(
+        &sql,
+        "UPDATE sessions SET ends_at=(SELECT deadline FROM expiry) RETURNING 1",
+    );
+    holder.batch("BEGIN; SELECT 1 FROM sessions FOR UPDATE");
+    sql.batch("UPDATE jobs SET next_at=now()");
+    release_after_sign_in_ends(&sql, &holder);
+    assert_sign_in_ended(&sql, &db, &first);
+    assert_eq!(sql.value("SELECT attempt FROM jobs").as_deref(), Some("1"));
+}
+
+#[test]
+fn submitting_while_the_tool_sign_in_expires_cannot_create_work() {
+    let (at, db) = connected();
+    let sql = admin::platform_sql(&at.vm);
+    let holder = admin::platform_sql(&at.vm);
+    let tool = at.tool_credential_for(ADA);
+    expiring_tools(&sql);
+    hold_tool_credentials(&holder);
+    let response = std::thread::scope(|scope| {
+        let request = scope.spawn(|| {
+            post_as_tool(
+                &at,
+                &tool,
+                JOBS,
+                &json!({"name":"digest","every_seconds":3600}),
+            )
+        });
+        release_after_sign_in_ends(&sql, &holder);
+        request.join().unwrap()
+    });
+    assert!((400..500).contains(&response.status), "{}", response.status);
+    assert!(sql.value("SELECT 1 FROM jobs").is_none());
+    assert!(observe(&db).is_empty());
+}
+
+#[test]
+fn resuming_while_the_tool_sign_in_expires_cannot_replace_the_binding() {
+    let (at, db) = connected();
+    let sql = admin::platform_sql(&at.vm);
+    let holder = admin::platform_sql(&at.vm);
+    let original = at.tool_credential_for(ADA);
+    let job = post_as_tool(
+        &at,
+        &original,
+        JOBS,
+        &json!({"name":"digest","every_seconds":3600}),
+    )
+    .expect_status(201)
+    .json();
+    let path = format!("{JOBS}/{}", id(&job));
+    post_as_tool(&at, &original, &path, &json!({"action":"pause"})).expect_status(200);
+    let tool = at.tool_credential_for(ADA);
+    sql.batch("CREATE TEMP TABLE paused AS SELECT revision, tool_digest FROM jobs");
+    expiring_tools(&sql);
+    holder.batch("BEGIN; SELECT 1 FROM jobs FOR UPDATE");
+    let response = std::thread::scope(|scope| {
+        let request = scope.spawn(|| post_as_tool(&at, &tool, &path, &json!({"action":"resume"})));
+        release_after_sign_in_ends(&sql, &holder);
+        request.join().unwrap()
+    });
+    assert!((400..500).contains(&response.status), "{}", response.status);
+    assert!(
+        sql.value(
+            "SELECT 1 FROM jobs j, paused p WHERE j.state='paused' AND j.revision=p.revision
+                      AND j.tool_digest IS NOT DISTINCT FROM p.tool_digest"
+        )
+        .is_some()
+    );
+    assert!(observe(&db).is_empty());
 }
 
 fn release_after_expiry(sql: &Sql, row: &Sql) {

@@ -59,3 +59,16 @@ RUST_TEST_NOCAPTURE=1 VIBE_TEST_SCOPE_CAP=6G VIBE_TEST_THREADS=4 \
 ```
 
 The existing 2 s cold-start and 128 MiB idle bounds still apply. For the engine and stream comparison, run allocation and contention probes on both the preserved v0.1.8 source and the candidate under matching loads. This single-client latency series does not measure either.
+
+## Jobs under contention
+
+Measured on 2026-12-13 for [Decide Job transitions in one pure model and isolate the store](https://github.com/Irvingouj/vm-manager/issues/150). The capped `jobs_contention` test used the preserved v0.1.8 debug binary and the candidate on the same machine. One warm submission preceded four clients making 26 submissions each to the same Application and User. All schedules were an hour away. Each run accepted exactly 99 further Jobs, refused five with `409 too-many`, listed 100 and admitted a different User. This measures admission and its transaction under contention. Execution and engine costs are separate.
+
+Five pairs alternated which binary went first. All times are milliseconds. The latency columns report the median across runs of each run's statistic for the 99 accepted requests.
+
+| Build | Median | p95 | Median elapsed for all 104 | Elapsed range |
+|---|---:|---:|---:|---:|
+| v0.1.8 | 1.658 | 4.122 | 87.67 | 86.03–90.99 |
+| Jobs model and store | 1.582 | 2.886 | 84.56 | 83.72–119.89 |
+
+The candidate had one slower batch in pair three. These samples show no increase in the median and are too few to establish a speedup or a worst case. Repeat with `RUST_TEST_NOCAPTURE=1 VIBE_BIN=/absolute/path/to/vibe scripts/test-capped.sh jobs_contention` for each binary. Local observations are in `/tmp/vm-functional/150-compare.log`.
