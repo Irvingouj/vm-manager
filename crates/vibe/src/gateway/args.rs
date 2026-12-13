@@ -657,7 +657,7 @@ pub struct HistoryAsked {
 // -------------------------------------------------------------------- storage
 
 /// A put's body as the raw interface's arguments carry it: what the
-/// platform's glue (crate::runner's `prelude.js`) made of what the code
+/// platform's glue (the engine's `prelude.js`) made of what the code
 /// passed.
 pub enum PutBody {
     /// `null`: an empty file.

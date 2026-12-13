@@ -5,7 +5,7 @@
 //! Where a transaction lives: each is a task of its own on the program's
 //! runtime, owned by the gateway's operations ([`super::Operations`]), which
 //! alone holds its connection ([`Held`]). The request that began it holds a
-//! [`Handle`] in its [`Transactions`] (crate::runner::InFlight): the id and
+//! [`Handle`] in its [`Transactions`] (crate::gateway::InFlight): the id and
 //! the sending end of the task's command queue. The task waits on the
 //! request's end ([`RequestEnd`], the one signal every operation of the
 //! request is given up by). Nothing global is keyed by an id: an id is looked
@@ -45,6 +45,7 @@ use authz::AccessLevel;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
+use super::request::{InFlight, RequestEnd, ended_why};
 use super::vocabulary::{FailureKind, LimitWord};
 use super::wire::Begun;
 use super::{Activity, Failed, On, Refusal, Said, Work};
@@ -52,7 +53,6 @@ use crate::executor::{Cancelled, Finish, GiveUp, Held, Isolation, Label, Level, 
 use crate::log;
 use crate::oplog::{Ending, Entry, Operation, OperationLog, Outcome};
 use crate::own_db::OwnDatabases;
-use crate::runner::InFlight;
 use crate::version_number::VersionNumber;
 
 /// At most this many transactions open at once per request.
@@ -64,22 +64,6 @@ pub const CAP: Duration = Duration::from_secs(10);
 /// Commands waiting for one transaction's task, at most.
 pub(super) const QUEUE: usize = 64;
 
-/// Why the host rolls back a transaction whose request has ended: the
-/// Application was disabled (`application-disabled`), or the request is
-/// over (`request-ended`).
-pub(super) fn ended_why(in_flight: &InFlight) -> &'static str {
-    ended_reason(in_flight).word()
-}
-
-/// [`ended_why`], as the reason a statement is cancelled for.
-pub(super) fn ended_reason(in_flight: &InFlight) -> Cancelled {
-    if in_flight.stop.is_stopped() {
-        Cancelled::ApplicationDisabled
-    } else {
-        Cancelled::RequestEnded
-    }
-}
-
 /// The answer of an operation given up at its request's end: it reaches
 /// no code when the request is over; a disabled Application's is the
 /// disabled answer.
@@ -87,49 +71,6 @@ pub(super) fn ended_answer(reason: Cancelled) -> Said {
     match reason {
         Cancelled::ApplicationDisabled => Said::refusal(&Refusal::application_disabled()),
         _ => Said::refusal(&Refusal::no_request()),
-    }
-}
-
-/// The one signal that gives up an operation of a request
-/// (blackbox/CONTRACT.md, "Limits per request: When a request ends, what it
-/// left under way is ended"): the request's end, said by the Request runner
-/// when the engine says the request's code is over or the program ends it
-/// at a limit (`InFlight::bodies`' end, which a put and an outbound call
-/// select on as well), or its Application's disable (`InFlight::stop`).
-/// Both wake what waits on them; nothing looks for them by a timer. A
-/// statement outside a transaction, a statement in one, the transaction
-/// itself between its statements and a read of `history` all wait on this.
-/// An operation made with no request in flight is given up by nothing.
-#[derive(Clone, Copy)]
-pub(crate) struct RequestEnd<'a> {
-    pub(crate) in_flight: &'a InFlight,
-    pub(crate) activity: Activity,
-}
-
-impl RequestEnd<'_> {
-    /// Whether the request is over already, without waiting.
-    pub(super) fn has_ended(self) -> bool {
-        self.activity.is_in_flight()
-            && (self.in_flight.stop.is_stopped() || self.in_flight.bodies.is_ended())
-    }
-}
-
-impl GiveUp for RequestEnd<'_> {
-    fn given_up(&self) -> impl Future<Output = Cancelled> + Send {
-        let RequestEnd {
-            in_flight,
-            activity,
-        } = *self;
-        async move {
-            if !activity.is_in_flight() {
-                return std::future::pending().await;
-            }
-            tokio::select! {
-                biased;
-                () = in_flight.stop.stopped() => Cancelled::ApplicationDisabled,
-                () = in_flight.bodies.ended() => ended_reason(in_flight),
-            }
-        }
     }
 }
 
@@ -360,10 +301,7 @@ pub(super) async fn run(
             }
         }
     };
-    let end = RequestEnd {
-        in_flight: &opened.in_flight,
-        activity: Activity::InFlight,
-    };
+    let end = opened.in_flight.request_end(Activity::InFlight);
     let mut held = match opened.begin(&pool, end).await {
         Ok(held) => held,
         Err(answer) => {
@@ -380,7 +318,7 @@ pub(super) async fn run(
             () = tokio::time::sleep_until(cap) => break LimitWord::Time.word(),
             command = commands.recv() => match command {
                 Some(command) => command,
-                None => break ended_why(&opened.in_flight),
+                None => break ended_why(&opened.in_flight.stop),
             },
         };
         match command {

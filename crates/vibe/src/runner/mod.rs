@@ -4,7 +4,6 @@
 //! cancellation. The engine knows only the messages in `boundary`.
 
 pub(crate) mod admission;
-mod flight;
 mod host;
 mod load;
 #[cfg(test)]
@@ -19,7 +18,7 @@ use hyper::header::{HeaderName, HeaderValue};
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
-use crate::app_logs::{Collected, Phase};
+use crate::app_logs::{Collected, Observation, Phase};
 use crate::body_streams::BodyStreams;
 use crate::boundary::{
     self, Code, ConsoleLevel, Cut, EndLimit, EngineAnswerBody, EngineEnd, EngineLimits,
@@ -28,7 +27,9 @@ use crate::boundary::{
     VersionKey,
 };
 use crate::engine_processes::ProcessEngine;
+pub(crate) use crate::gateway::Facts;
 use crate::gateway::Gateway;
+pub use crate::gateway::InFlight;
 use crate::limits::{Current, LimitSet};
 use crate::log;
 use crate::origin::{Address, Host, Scheme};
@@ -36,9 +37,33 @@ use crate::registry::{ApplicationName, Serving, Stop};
 use crate::shares::{Kind, Mentions, Place, Places};
 use crate::task::{Ended, OwnedTask};
 use admission::{Invocation, Prepared};
-pub use flight::InFlight;
-pub(crate) use flight::{Facts, Presentation};
 use host::RequestProgram;
+
+/// Ingress can finish the response without holding the execution's
+/// authorization, transactions, calls or body table.
+pub(crate) struct Presentation {
+    pub observation: Observation,
+    pub stop: Arc<Stop>,
+    pub content_length: Option<u64>,
+}
+
+impl Presentation {
+    fn new(facts: &Facts, stop: &Arc<Stop>) -> Self {
+        Self {
+            observation: Observation {
+                request: Arc::clone(&facts.request),
+                // The request record owns this bounded copy after code
+                // exits. The Application's name shares its Arc.
+                user: facts.user.id.clone(),
+                application: facts.application.clone(),
+                version: facts.version,
+                collected: Arc::default(),
+            },
+            stop: Arc::clone(stop),
+            content_length: facts.content_length,
+        }
+    }
+}
 
 /// What the Application answered.
 #[derive(Debug)]
@@ -264,7 +289,8 @@ impl RequestRunner {
             serving,
             invocation,
         } = prepared;
-        let presentation = in_flight.presentation();
+        let presentation = Presentation::new(&in_flight.facts, &in_flight.stop);
+        let collected = Arc::clone(&presentation.observation.collected);
         let complete = |outcome| Completed {
             presentation,
             outcome,
@@ -303,7 +329,7 @@ impl RequestRunner {
             end_request(&in_flight);
             return complete(Outcome::Failed);
         };
-        drop(in_flight.streams.set(streams));
+        in_flight.attach_streams(streams);
         // The request's limits, once: as they are now, for the whole request
         // (a change made while it runs does not reach it).
         let set = self.current.now();
@@ -331,6 +357,7 @@ impl RequestRunner {
         let program = Arc::new(RequestProgram::new(
             Arc::clone(&in_flight),
             Arc::clone(&self.gateway),
+            collected,
         ));
         let (answer, reply) = oneshot::channel();
         let engine = Arc::clone(&self.engine);
@@ -416,12 +443,12 @@ impl RequestEndGuard {
     fn finish(&mut self, response_stream: Option<u64>) {
         if self.active {
             self.active = false;
-            end_request_with_response_stream(&self.in_flight, response_stream);
+            self.in_flight.end(response_stream);
         }
     }
 
     fn end_transactions(&self) {
-        self.in_flight.transactions.end();
+        self.in_flight.end_transactions();
     }
 }
 
@@ -479,7 +506,7 @@ impl RequestTask {
             mut end_guard,
         } = self;
         let facts = &end_guard.in_flight.facts;
-        let collected = &end_guard.in_flight.collected;
+        let collected = &program.collected;
         let stop = &end_guard.in_flight.stop;
         if stop.is_stopped() {
             end_guard.finish(None);
@@ -595,7 +622,7 @@ impl RequestTask {
                     engine.end(request_id.to_string());
                     drop(permit);
                     end_guard.finish(None);
-                    return ended_at(&end_guard.in_flight.collected, EndLimit::Time);
+                    return ended_at(collected, EndLimit::Time);
                 }
                 () = async {
                     if let Some(deadline) = stop_deadline {
@@ -867,15 +894,7 @@ fn record_uncaught(facts: &Facts, collected: &Collected, reason: &str, cut: Cut)
 /// signal every operation it left under way is given up by (also what the
 /// races below the seam end a request with, `race_tests`).
 fn end_request(in_flight: &InFlight) {
-    end_request_with_response_stream(in_flight, None);
-}
-
-fn end_request_with_response_stream(in_flight: &InFlight, response_stream: Option<u64>) {
-    in_flight.transactions.end();
-    in_flight.bodies.end();
-    if let Some(streams) = in_flight.streams.get() {
-        streams.end_except(response_stream);
-    }
+    in_flight.end(None);
 }
 
 /// How the engine's end is answered, and the stream of the answer's body

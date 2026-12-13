@@ -37,3 +37,7 @@ It is about the top-level modules of one package. It says nothing of what happen
 The engine split in ADR 0024 left two groups with cycles. A group exception allowed a new dependency inside the group to go unnoticed. For example, Logs could begin depending on the Gateway while both still used the Request runner.
 
 Chosen by the agent for [Record the Rust design, measure execution and pin existing dependency exceptions](https://github.com/Irvingouj/vm-manager/issues/142). The [module map](../architecture/module-map.md) now lists each exceptional direction with its reason. In each product crate, `structure_modules` compares the sorted list of observed dependencies against the order with the sorted list of exceptions. Each dependency must occur exactly once in the list. A reversed, unknown or obsolete entry fails too. The definition of a dependency stays the same. See the [starting measurements](../architecture/functional-baseline.md) for the three directions still present at v0.1.8.
+
+## The program has no exceptions, 2026-12-13
+
+Chosen by the agent for [Remove the Logs, Gateway and Request runner cycle](https://github.com/Irvingouj/vm-manager/issues/154). The Request runner depends on Logs for observations and on the Gateway for request resources. Both modules work independently of the runner (ADR 0045). With the last exception removed from `vibe`, `structure_modules` rejects even a documented dependency against its order. The protocol and engine still have their own lists.

@@ -48,7 +48,6 @@ use crate::boundary::Activity;
 use crate::executor::{
     Cancelled, Label, Level, Levels, Limits, Param, Password, Pool, Source, Target, Values,
 };
-use crate::gateway::RequestEnd;
 use crate::limits::{Current, LimitSet};
 use crate::registry::{Declared, Stop};
 use crate::runner::{Facts, InFlight};
@@ -452,10 +451,7 @@ fn record(reason: &str, how: &str) -> Terminated {
 /// Runs one statement outside a transaction on `pool`, given up by the
 /// request's one signal.
 async fn statement(pool: &Pool, in_flight: &InFlight) -> Result<(), Cancelled> {
-    let end = RequestEnd {
-        in_flight,
-        activity: Activity::InFlight,
-    };
+    let end = in_flight.request_end(Activity::InFlight);
     pool.run_until(
         Level::Read,
         "select pg_sleep(20)",
@@ -699,10 +695,7 @@ async fn a_statement_in_a_transaction_is_cancelled_at_the_moment_its_request_end
     let in_flight = in_flight();
     let mut held = pool.checkout(Level::Read).await.unwrap();
     held.begin(None, label(&in_flight)).await.unwrap();
-    let end = RequestEnd {
-        in_flight: &in_flight,
-        activity: Activity::InFlight,
-    };
+    let end = in_flight.request_end(Activity::InFlight);
     let cap = Instant::now() + Duration::from_secs(10);
     let answer = {
         let mut under_way = std::pin::pin!(held.run_until(

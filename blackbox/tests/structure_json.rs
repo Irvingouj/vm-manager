@@ -1102,10 +1102,12 @@ const GATEWAY_AS_STR: [(&str, usize); 4] = [
 
 /// `.get(` by file in the gateway, literal or not: a `HashMap`, a `OnceCell`,
 /// a `HeaderMap`; none of the files that hold a `Value`.
-const GATEWAY_GET: [(&str, usize); 3] = [
-    ("crates/vibe/src/gateway/fetch.rs", 7),
+const GATEWAY_GET: [(&str, usize); 4] = [
+    ("crates/vibe/src/gateway/fetch.rs", 2),
     ("crates/vibe/src/gateway/mod.rs", 2),
-    ("crates/vibe/src/gateway/storage.rs", 5),
+    // The two OnceLock reads shared by fetch and storage.
+    ("crates/vibe/src/gateway/request.rs", 2),
+    ("crates/vibe/src/gateway/storage.rs", 1),
 ];
 
 /// A `Value` indexed by a name or a variable: `x[name]`, `x["a"]`.

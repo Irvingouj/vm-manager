@@ -29,7 +29,7 @@ use hyper::{Method, Request};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::transaction::ended_why;
+use super::request::{Facts, InFlight, ended_reason, ended_why};
 use super::vocabulary::{FailureKind, LimitWord, Reason};
 use super::wire::{Fetched, FetchedHeader, Stream, Why};
 use super::{
@@ -46,7 +46,6 @@ use crate::outbound::target::{self, Target};
 use crate::outbound::wire::{self, Failed as Exchanged, NotConnected, Payload};
 use crate::outbound::{Itself, ListOf, Outbound, PrivateRanges, Program};
 use crate::registry::ApplicationName;
-use crate::runner::{Facts, InFlight};
 use crate::storage::bodies::Bodies;
 use crate::task::OwnedTask;
 use crate::version_number::VersionNumber;
@@ -314,7 +313,7 @@ impl PlatformGateway {
         // The body's stream is the call's from here on, inside the code's
         // call, so that the code can neither read it nor race the call for
         // it. Taken only for a call that is allowed.
-        let streams = in_flight.streams.get();
+        let streams = in_flight.streams();
         let known = match &body {
             BodyArg::Native(id) => streams.is_some_and(|s| s.is_program_fed(*id)),
             BodyArg::Pumped { id, .. } => streams.is_some_and(|s| s.is_guest(*id)),
@@ -397,7 +396,7 @@ impl PlatformGateway {
     /// The length of a native body: the request's own stated one, or a
     /// stored file's size.
     fn length_of(&self, in_flight: &InFlight, id: StreamId) -> Option<u64> {
-        let streams = in_flight.streams.get()?;
+        let streams = in_flight.streams()?;
         if streams.request_body() == Some(id) {
             in_flight.facts.content_length
         } else {
@@ -579,7 +578,7 @@ enum NotPlaced {
 impl NotPlaced {
     /// Why the request ended: its Application stopped, or it ended.
     fn ended(in_flight: &InFlight) -> Self {
-        Self::Ended(super::transaction::ended_reason(in_flight))
+        Self::Ended(ended_reason(&in_flight.stop))
     }
 
     fn as_str(self) -> &'static str {
@@ -711,7 +710,7 @@ impl Work {
             let hop = self.hop(decided).await;
             let head = match hop {
                 Hop::Ended => {
-                    let error = ended_why(&self.in_flight);
+                    let error = ended_why(&self.in_flight.stop);
                     self.finish(id, &failed_ending(error, elapsed())).await;
                     return self.ended_answer().await;
                 }
@@ -934,10 +933,13 @@ impl Work {
 
     /// `at`, or a little before the request ends when that is sooner.
     fn cut_short(&self, at: Instant) -> Instant {
-        match self.in_flight.ends.get() {
-            Some(ends) => at.min(ends.checked_sub(BEFORE_THE_END).unwrap_or(*ends)),
-            None => at,
-        }
+        self.deadline().map_or(at, |ends| at.min(ends))
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.in_flight
+            .deadline()
+            .map(|ends| ends.checked_sub(BEFORE_THE_END).unwrap_or(ends))
     }
 
     /// The request for this hop.
@@ -1023,7 +1025,7 @@ impl Work {
         let stream = if no_body {
             None
         } else {
-            let Some(streams) = self.in_flight.streams.get() else {
+            let Some(streams) = self.in_flight.streams() else {
                 return unavailable();
             };
             let Some(id) = streams.create() else {
@@ -1037,10 +1039,7 @@ impl Work {
                 connection,
                 holding,
                 Arc::clone(&self.in_flight.bodies),
-                self.in_flight
-                    .ends
-                    .get()
-                    .map(|ends| ends.checked_sub(BEFORE_THE_END).unwrap_or(*ends)),
+                self.deadline(),
             );
             self.in_flight.bodies.hold(id, pump, length);
             Some(id)

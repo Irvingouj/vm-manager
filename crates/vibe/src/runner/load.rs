@@ -93,7 +93,7 @@ impl RequestRunner {
         set: crate::limits::LimitSet,
     ) -> Loading {
         let facts = &in_flight.facts;
-        let collected = &in_flight.collected;
+        let collected = Arc::<Collected>::default();
         // The engine owns its wire copy of the sender and request id.
         let head = RequestHead {
             job: None,
@@ -111,6 +111,7 @@ impl RequestRunner {
         let program: Arc<dyn boundary::Program> = Arc::new(RequestProgram::new(
             Arc::clone(in_flight),
             Arc::clone(&self.gateway),
+            Arc::clone(&collected),
         ));
         // Ends the run in the engine if the load is given up before its end.
         let mut ends = LoanGuard::new(Arc::clone(&self.engine), facts.request.to_string());
@@ -154,14 +155,14 @@ impl RequestRunner {
                 Err(_) => {
                     return Self::refused(
                         facts,
-                        collected,
+                        &collected,
                         NotLoaded::NotFinished(LoadLimit::Time),
                     );
                 }
             };
             let Some(event) = event else {
                 // The engine process ended while it loaded.
-                return Self::refused(facts, collected, NotLoaded::NotFinished(LoadLimit::Fault));
+                return Self::refused(facts, &collected, NotLoaded::NotFinished(LoadLimit::Fault));
             };
             if let EngineMessage::Ended(_) = event {
                 // The engine ended the run itself: nothing is left to end.
@@ -187,20 +188,20 @@ impl RequestRunner {
                 }
                 EngineMessage::Ended(EngineEnd::Loaded(LoadEnd::Loaded)) => return Loading::Loaded,
                 EngineMessage::Ended(EngineEnd::Loaded(LoadEnd::NotLoaded(not_loaded))) => {
-                    return Self::refused(facts, collected, not_loaded);
+                    return Self::refused(facts, &collected, not_loaded);
                 }
                 EngineMessage::Ended(EngineEnd::Stopped { .. }) => return Loading::Unavailable,
                 EngineMessage::Ended(EngineEnd::ProcessEnded(ProcessEnd::Memory)) => {
                     return Self::refused(
                         facts,
-                        collected,
+                        &collected,
                         NotLoaded::NotFinished(LoadLimit::Memory),
                     );
                 }
                 EngineMessage::Ended(EngineEnd::ProcessEnded(ProcessEnd::Fault)) => {
                     return Self::refused(
                         facts,
-                        collected,
+                        &collected,
                         NotLoaded::NotFinished(LoadLimit::Fault),
                     );
                 }
@@ -209,7 +210,7 @@ impl RequestRunner {
                 ) => {
                     return Self::refused(
                         facts,
-                        collected,
+                        &collected,
                         NotLoaded::NotFinished(LoadLimit::Fault),
                     );
                 }

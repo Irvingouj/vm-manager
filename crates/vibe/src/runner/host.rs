@@ -7,6 +7,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch};
 
+use crate::app_logs::Collected;
 use crate::body_streams::{self, BodyStreams};
 use crate::boundary::{
     self, Activity, Admission, BindingCall, BodyFate, BodyHandoff, BodyMarkerKind, BodyMessage,
@@ -25,6 +26,7 @@ use super::{AnswerBody, InFlight};
 use crate::jobs::Origin;
 
 pub struct RequestProgram {
+    pub(super) collected: Arc<Collected>,
     in_flight: Arc<InFlight>,
     gateway: Arc<dyn Gateway>,
     body_tasks: Mutex<Vec<ProgramBodyTask>>,
@@ -180,8 +182,13 @@ impl RequestProgram {
         }
     }
 
-    pub(super) fn new(in_flight: Arc<InFlight>, gateway: Arc<dyn Gateway>) -> Self {
+    pub(super) fn new(
+        in_flight: Arc<InFlight>,
+        gateway: Arc<dyn Gateway>,
+        collected: Arc<Collected>,
+    ) -> Self {
         Self {
+            collected,
             in_flight,
             gateway,
             body_tasks: Mutex::new(Vec::new()),
@@ -194,7 +201,7 @@ impl RequestProgram {
     /// What a call's head alone says to the program: whatever needs no
     /// arguments is answered here, and what is left is a call to take.
     fn settle(&self, head: &CallHead) -> Settled {
-        self.set_request_ends(head.remaining);
+        self.in_flight.set_deadline(head.remaining);
         let activity = self.activity(head);
         if head.binding == boundary::PLATFORM_BINDING {
             return Settled::Answered(self.platform_call(&head.operation, activity));
@@ -268,7 +275,7 @@ impl RequestProgram {
             } else {
                 operation.or_else(|| operation_of(head))
             };
-            self.in_flight.collected.limit(word.into(), operation);
+            self.collected.limit(word.into(), operation);
         }
         answer
     }
@@ -458,7 +465,7 @@ impl RequestProgram {
     }
 
     fn prepare_call_bodies(&self, args: &mut Open, bodies: Vec<CallBody>) -> Vec<PendingCallBody> {
-        let Some(streams) = self.in_flight.streams.get().map(Arc::clone) else {
+        let Some(streams) = self.in_flight.streams().map(Arc::clone) else {
             return Vec::new();
         };
         let mut pending = Vec::new();
@@ -595,7 +602,7 @@ impl RequestProgram {
         ready: Ready,
     ) -> Vec<BodyFate> {
         let mut fates = vec![BodyFate::HandedBack; count];
-        let Some(streams) = self.in_flight.streams.get().map(Arc::clone) else {
+        let Some(streams) = self.in_flight.streams().map(Arc::clone) else {
             return fates;
         };
         for mut body in pending {
@@ -683,12 +690,6 @@ impl RequestProgram {
         refusal.to_wire()
     }
 
-    fn set_request_ends(&self, remaining: Duration) {
-        let now = tokio::time::Instant::now();
-        let ends = now.checked_add(remaining).unwrap_or(now);
-        let _set = self.in_flight.ends.set(ends);
-    }
-
     fn host_call(&self, activity: Activity, operation: &str, refused: Option<&str>) {
         self.host_call_to(activity, operation, refused, None);
     }
@@ -771,11 +772,11 @@ impl Program for RequestProgram {
 
     fn take_body(&self, stream: u64, remaining: Duration) -> ProgramFuture<'_, BodyReceiver> {
         Box::pin(async move {
-            self.set_request_ends(remaining);
-            let Some(streams) = self.in_flight.streams.get().map(Arc::clone) else {
+            self.in_flight.set_deadline(remaining);
+            let Some(streams) = self.in_flight.streams().map(Arc::clone) else {
                 return boundary::gone_body();
             };
-            self.in_flight.bodies.retain_length_for_engine(stream);
+            self.in_flight.retain_length_for_engine(stream);
             let Some(receiver) = streams.take_for_engine(stream) else {
                 return boundary::gone_body();
             };
@@ -790,14 +791,14 @@ impl Program for RequestProgram {
         // Each task of the stream is ended as it is dropped.
         body_tasks.retain(|task| task.stream != stream);
         drop(body_tasks);
-        if let Some(streams) = self.in_flight.streams.get() {
+        if let Some(streams) = self.in_flight.streams() {
             streams.close(stream);
         }
     }
 
     fn end_puts(&self) -> ProgramFuture<'_, ()> {
         Box::pin(async move {
-            self.in_flight.bodies.end_puts();
+            self.in_flight.end_puts();
         })
     }
 }
@@ -806,18 +807,14 @@ impl RequestProgram {
     /// Takes a stream the answer gave back unread. Its source pump, and this
     /// conversion to the connection's byte channel, outlive the request.
     pub(super) fn take_stream(&self, stream: u64) -> Option<AnswerBody> {
-        let streams = Arc::clone(self.in_flight.streams.get()?);
+        let streams = Arc::clone(self.in_flight.streams()?);
         let receiver = streams.take(stream)?;
         let TakenStream { chunks, pump } = bytes_body(streams, stream, receiver);
         let mut held = vec![pump];
-        let length = self
-            .in_flight
-            .bodies
-            .take_for_sending(stream)
-            .and_then(|source| {
-                held.push(source.task);
-                source.length
-            });
+        let length = self.in_flight.take_for_sending(stream).and_then(|source| {
+            held.push(source.task);
+            source.length
+        });
         Some(AnswerBody::Streamed {
             chunks,
             held,
@@ -899,7 +896,7 @@ fn boundary_body(mut source: mpsc::Receiver<BodyMessage>) -> (BodyReceiver, Owne
 impl Drop for RequestProgram {
     fn drop(&mut self) {
         let body_tasks = self.body_tasks.get_mut();
-        if let Some(streams) = self.in_flight.streams.get() {
+        if let Some(streams) = self.in_flight.streams() {
             for task in body_tasks.iter() {
                 streams.close(task.stream);
             }

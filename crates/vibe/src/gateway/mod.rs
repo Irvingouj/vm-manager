@@ -84,10 +84,9 @@ use tokio::task::JoinSet;
 mod args;
 mod calls;
 mod fetch;
+mod request;
 mod storage;
 mod transaction;
-#[cfg(test)]
-pub(crate) use transaction::RequestEnd;
 mod vocabulary;
 mod wire;
 #[cfg(test)]
@@ -115,11 +114,13 @@ use crate::platform_db::Verbatim;
 use crate::registry::ApplicationName;
 use crate::resources::ResourceKind;
 use crate::resources::{Resource, Resources, read_back_deadline};
-use crate::runner::{Facts, InFlight};
 use crate::shares::{Budget, Holding, Place, Places};
 use crate::statement;
 use crate::version_number::VersionNumber;
 use crate::who::NamedView;
+pub(crate) use request::Facts;
+pub use request::InFlight;
+use request::RequestEnd;
 
 /// What an `operations-busy` record says: the one operation that was not run
 /// (its Application and Resource), or the problem in words.
@@ -1632,11 +1633,9 @@ trait Dispatched: Send + Sync + 'static {
     fn application(&self) -> &ApplicationName;
     /// The end that stops the wait for a place among
     /// [`OPERATIONS_AT_ONCE`] (blackbox/CONTRACT.md, "A call that is still
-    /// waiting when its request ends stops waiting at once"): a database
-    /// operation's request. `None`: nothing but the place or
-    /// [`PERMIT_WAIT`] ends the wait (a Storage operation, whose own
-    /// chapter ends it once it runs).
-    fn ended_by(&self) -> Option<transaction::RequestEnd<'_>> {
+    /// waiting when its request ends stops waiting at once"). Both Storage
+    /// and database operations use their request's end.
+    fn ended_by(&self) -> Option<RequestEnd<'_>> {
         None
     }
 }
@@ -1665,11 +1664,8 @@ impl Dispatched for Work {
         &self.in_flight.facts.application
     }
 
-    fn ended_by(&self) -> Option<transaction::RequestEnd<'_>> {
-        Some(transaction::RequestEnd {
-            in_flight: &self.in_flight,
-            activity: self.activity,
-        })
+    fn ended_by(&self) -> Option<RequestEnd<'_>> {
+        Some(self.in_flight.request_end(self.activity))
     }
 }
 
@@ -1890,10 +1886,7 @@ impl Work {
         // Given up when its request ends or its Application is disabled
         // meanwhile, whether the code awaits it or not: what runs is
         // cancelled and the entry says why.
-        let end = transaction::RequestEnd {
-            in_flight: &self.in_flight,
-            activity: self.activity,
-        };
+        let end = self.in_flight.request_end(self.activity);
         // The result's place among what the program holds of results: it
         // grows as the rows arrive and travels with the answer until that
         // is written to the engine process.
@@ -1969,10 +1962,7 @@ impl Work {
         let started = tokio::time::Instant::now();
         let deadline = started + HISTORY_TIME;
         // Given up with its request, as a statement is (the same signal).
-        let end = transaction::RequestEnd {
-            in_flight: &self.in_flight,
-            activity: self.activity,
-        };
+        let end = self.in_flight.request_end(self.activity);
         let read = tokio::time::timeout_at(
             deadline,
             self.own.read_history(
@@ -1988,7 +1978,7 @@ impl Work {
         .unwrap_or(Err(Failure::Limit(crate::executor::Limit::Time)));
         if read.is_err() && end.has_ended() {
             return self
-                .given_up(id, transaction::ended_reason(&self.in_flight))
+                .given_up(id, request::ended_reason(&self.in_flight.stop))
                 .await;
         }
         let duration = Some(started.elapsed());
@@ -2030,7 +2020,7 @@ impl Work {
         self,
         held: &mut Held<'_>,
         cap: tokio::time::Instant,
-        end: transaction::RequestEnd<'_>,
+        end: RequestEnd<'_>,
     ) -> (Said, transaction::After) {
         if let Err(refused) = check::check_parsed(&self.parsed) {
             let answer = self.failed_unsent(Failed::statement(&refused)).await;
@@ -2047,7 +2037,7 @@ impl Work {
         };
         let request_ended = Ending {
             outcome: oplog::Outcome::Failed,
-            error: Some(transaction::ended_why(&self.in_flight)),
+            error: Some(request::ended_why(&self.in_flight.stop)),
             rows: None,
             duration: None,
             began_nothing: false,
@@ -2059,7 +2049,7 @@ impl Work {
                 self.target
                     .unlogged(&self.in_flight.facts.application, &error);
             }
-            let after = transaction::After::Ended(transaction::ended_why(&self.in_flight));
+            let after = transaction::After::Ended(request::ended_why(&self.in_flight.stop));
             return (Failed::no_transaction().into(), after);
         }
         let written = Verbatim::as_written(&self.sql);

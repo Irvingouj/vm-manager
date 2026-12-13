@@ -34,7 +34,7 @@
 //!
 //! The bounds of bodies open at once (16 a request, 128 an Application,
 //! 512 the program)
-//! are the request's [`Bodies`] (crate::runner::InFlight) and the
+//! are the request's [`Bodies`] (crate::gateway::InFlight) and the
 //! program's [`Open`] (crate::storage::Storage): an operation that opens
 //! one waits up to [`WAIT`] for a place, then fails `unavailable`.
 //!
@@ -51,7 +51,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::Guard as CallGuard;
 use super::args::{Args, Asked, PutBody, Shape, read_storage};
-use super::transaction::ended_why;
+use super::request::{InFlight, RequestEnd, ended_why};
 use super::vocabulary::{FailureKind, HostCall, LimitWord};
 use super::wire::{self, Stream};
 use super::{
@@ -66,7 +66,6 @@ use crate::http_read::Taking;
 use crate::log;
 use crate::oplog::{Ending, Entry, Operation, OperationLog, Outcome};
 use crate::resources::ResourceKind;
-use crate::runner::InFlight;
 use crate::storage::bodies::Place;
 use crate::storage::{
     BODY_FAILED, Backend, Delimiter, FILE_BYTES, Failure, Got, Guard, Key, ListQuery, Metadata,
@@ -196,7 +195,7 @@ impl PlatformGateway {
         if activity.is_in_flight()
             && let Asked::Put { body, .. } = &read.asked
         {
-            let streams = in_flight.streams.get();
+            let streams = in_flight.streams();
             let known = match body {
                 PutBody::Native(id) => streams.is_some_and(|streams| streams.is_program_fed(*id)),
                 PutBody::Pumped { id, .. } => streams.is_some_and(|streams| streams.is_guest(*id)),
@@ -241,7 +240,7 @@ impl PlatformGateway {
         if refusal.is_none()
             && let Asked::Put { body, .. } = &read.asked
         {
-            let streams = in_flight.streams.get();
+            let streams = in_flight.streams();
             match body {
                 PutBody::Empty | PutBody::Text(_) | PutBody::Busy => {}
                 PutBody::Native(id) => match streams.and_then(|streams| streams.take(*id)) {
@@ -344,11 +343,8 @@ impl Dispatched for StorageWork {
         &self.in_flight.facts.application
     }
 
-    fn ended_by(&self) -> Option<super::transaction::RequestEnd<'_>> {
-        Some(super::transaction::RequestEnd {
-            in_flight: &self.in_flight,
-            activity: self.activity,
-        })
+    fn ended_by(&self) -> Option<RequestEnd<'_>> {
+        Some(self.in_flight.request_end(self.activity))
     }
 }
 
@@ -500,7 +496,7 @@ impl StorageWork {
                 {
                     Place::Made(guard) => Some(Arc::new(guard)),
                     Place::Ended => {
-                        let error = ended_why(&self.in_flight);
+                        let error = ended_why(&self.in_flight.stop);
                         self.finish(id, &failed_ending(error, elapsed())).await;
                         return if self.in_flight.stop.is_stopped() {
                             Said::refusal(&Refusal::application_disabled())
@@ -634,8 +630,7 @@ impl StorageWork {
     fn request_body_length(&self, id: u64) -> Option<u64> {
         if self
             .in_flight
-            .streams
-            .get()
+            .streams()
             .is_some_and(|streams| streams.request_body() == Some(id))
         {
             self.in_flight.facts.content_length
@@ -791,7 +786,7 @@ impl StorageWork {
         reader: std::sync::Arc<dyn crate::storage::Reader>,
         guard: Arc<Guard>,
     ) -> Option<Said> {
-        let streams = self.in_flight.streams.get()?;
+        let streams = self.in_flight.streams()?;
         let id = streams.create()?;
         streams.mark_program_fed(id);
         let pump = body_pump(
@@ -870,7 +865,7 @@ impl StorageWork {
         // its staging file and ends it after.
         let Some(put_id) = self.in_flight.bodies.own_put(task) else {
             // The request was over before the put started: it never does.
-            let error = ended_why(&self.in_flight);
+            let error = ended_why(&self.in_flight.stop);
             self.finish(id, &failed_ending(error, elapsed())).await;
             drop(guard);
             return Failed::unavailable().into();
@@ -902,7 +897,7 @@ impl StorageWork {
             // file (or, if it cannot within the bound, is ended by the
             // registry and what is left is what the Resource's next load
             // clears).
-            let error = ended_why(&self.in_flight);
+            let error = ended_why(&self.in_flight.stop);
             self.finish(id, &failed_ending(error, duration)).await;
             drop(guard);
             return Failed::unavailable().into();
@@ -929,7 +924,7 @@ impl StorageWork {
             // seen, though the request is over; the entry says what ended
             // it, whichever arm of the select came first.
             Ok(Err(Failure::Stopped)) => {
-                let error = ended_why(&self.in_flight);
+                let error = ended_why(&self.in_flight.stop);
                 self.finish(id, &failed_ending(error, duration)).await;
                 Failed::unavailable().into()
             }
@@ -945,7 +940,7 @@ impl StorageWork {
             // without an answer is its own code's, which cannot.
             Err(_) => {
                 let error = if self.in_flight.bodies.is_ended() {
-                    ended_why(&self.in_flight)
+                    ended_why(&self.in_flight.stop)
                 } else {
                     FailureKind::Unavailable.word()
                 };

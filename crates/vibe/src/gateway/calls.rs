@@ -7,7 +7,7 @@
 //! parsed (`vibe-engine`'s `local::RequestCallBounds`).
 //!
 //! [`RequestCalls`] remains the request's Gateway handle in
-//! [`InFlight`](crate::runner::InFlight); [`ProgramCalls`] is the program's,
+//! [`InFlight`](crate::gateway::InFlight); [`ProgramCalls`] is the program's,
 //! in [`PlatformGateway`](super::PlatformGateway). It is the sole accounting
 //! here; the engine's request bounds do not share or mirror it.
 //!

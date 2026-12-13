@@ -9,7 +9,7 @@
 //! running then is given up (`request-ended`, or `application-disabled`
 //! at a disable), and the pumps of bodies nobody is reading any more are
 //! ended. [`Open`] is the program's 512 and each Application's 128. Both
-//! live with the request ([`crate::runner::InFlight`] holds the one,
+//! live with the request ([`crate::gateway::InFlight`] holds the one,
 //! [`Storage`](super::Storage) the other).
 //!
 //! An operation that would open a body and finds no place takes one now
@@ -107,7 +107,7 @@ pub struct Held {
 }
 
 /// The bodies one request holds open (in
-/// [`InFlight`](crate::runner::InFlight)): its 16 places, the pumps and
+/// [`InFlight`](crate::gateway::InFlight)): its 16 places, the pumps and
 /// put tasks it owns, and the signal of its end.
 pub struct Bodies {
     /// One permit per open body of this request.
@@ -133,6 +133,21 @@ pub struct Bodies {
     /// The request is over: nothing more opens, the puts are given up,
     /// the pumps nobody reads any more are ended.
     ended: watch::Sender<bool>,
+}
+
+/// Borrow the request's end without access to the registry or its sender.
+#[derive(Clone, Copy)]
+pub(crate) struct EndSignal<'a>(&'a watch::Sender<bool>);
+
+impl EndSignal<'_> {
+    pub(crate) fn is_ended(self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub(crate) async fn ended(self) {
+        let mut ended = self.0.subscribe();
+        drop(ended.wait_for(|ended| *ended).await);
+    }
 }
 
 impl Default for Bodies {
@@ -249,17 +264,20 @@ impl Bodies {
         })
     }
 
+    pub(crate) fn end_signal(&self) -> EndSignal<'_> {
+        EndSignal(&self.ended)
+    }
+
     /// Whether the request is over.
     pub fn is_ended(&self) -> bool {
-        *self.ended.borrow()
+        self.end_signal().is_ended()
     }
 
     /// Ends when the request does (`wait_for`, so a request already over
     /// ends it at once): what a put still running selects on, to be
     /// given up.
     pub async fn ended(&self) {
-        let mut ended = self.ended.subscribe();
-        drop(ended.wait_for(|ended| *ended).await);
+        self.end_signal().ended().await;
     }
 
     /// The request's end as a [`GivenUp`](super::GivenUp): handed to a

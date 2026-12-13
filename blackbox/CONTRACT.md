@@ -5307,3 +5307,7 @@ A refusal or static answer has no right to execute code. It starts no engine, re
 Each request keeps its identity and the selected Version for its lifetime, including across a change of the serving Version. Its request id, Application, User and Version identify its log entry. The Logs writer receives those facts and the collected observations without authority over any transaction, body, stream, deadline or cancellation signal. A later request gets its own resources and observations.
 
 A disable and the ordinary end of a request keep their existing effects on unfinished operations and responses. A request ending releases only its own resources. A response body that still needs a stream keeps its reader and stop signal until it finishes or is dropped. Preserve the existing rules for Jobs, load checks, static files and local requests.
+
+### Calls within a request
+
+Logs and Gateway operations work independently of how the Request runner drives the engine. A call retains the original User, Application, Version, declaration and request id through completion. The Gateway borrows the facts and holds the resources it needs for the call. It has no access to the Application's printed lines or to the engine. Ending a request still cancels unfinished calls and rolls back open transactions. The host continues to report Limits, Logs and Operation log entries under the same request id, including when the request ends before a call.

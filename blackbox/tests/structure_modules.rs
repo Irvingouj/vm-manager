@@ -1,8 +1,8 @@
 //! The modules of each of the three crates of the executable (`vibe`,
 //! `vibe-protocol`, `vibe-engine`) depend one way only
 //! (`docs/architecture/module-map.md`): a module depends on modules listed
-//! before it in that crate's list, except for individual directed dependencies
-//! named in the map.
+//! before it in that crate's list. The program admits no exceptions. The
+//! other crates retain only the individual dependencies named in the map.
 //!
 //! The file is the one statement of the orders; this test reads it and the
 //! sources (`crates/vibe/src`, `crates/protocol/src`, `crates/engine/src`)
@@ -233,9 +233,15 @@ fn depends_only_on_modules_listed_before(krate: &Crate) {
         }
     }
     backwards.sort_unstable();
+    let allowed = exceptions(&map, krate.cycles);
+    if source == PROGRAM.source {
+        assert!(
+            allowed.is_empty(),
+            "vibe permits no backward dependencies, found exceptions {allowed:?}"
+        );
+    }
     assert_eq!(
-        backwards,
-        exceptions(&map, krate.cycles),
+        backwards, allowed,
         "backward dependencies in {source} must exactly match the directed exceptions in docs/architecture/module-map.md. Move shared code earlier and remove obsolete exceptions."
     );
 }

@@ -28,6 +28,7 @@
 
 use std::time::Duration;
 
+use blackbox::logs::wait_for_entry;
 use blackbox::people::wanda;
 use blackbox::scenario::{READERS, RESOURCE, WRITERS, lines};
 use blackbox::shared_database::{OBSERVE_SESSION, Session, token};
@@ -310,6 +311,20 @@ fn a_request_that_ends_while_a_statement_of_its_transaction_runs_has_it_stopped_
             rollback["error"], "request-ended",
             "{context}: the host's rollback says why: {rollback}"
         );
+
+        // The cancelled call and the host's rollback can outlive the
+        // response. Both still belong to the completed request's Logs entry.
+        let (logged, _) = wait_for_entry(&t.scenario.admin(), APP, &response.request_id());
+        assert_eq!(logged["status"], 200, "{context}");
+        assert_eq!(logged["user"], user.id, "{context}");
+        assert_eq!(logged["version"], 1, "{context}");
+        assert_eq!(logged["request"], response.request_id(), "{context}");
+        for operation in [*slept, rollback] {
+            assert_eq!(operation["application"], APP, "{context}");
+            for fact in ["request", "user", "version"] {
+                assert_eq!(operation[fact], logged[fact], "{context}: {fact}");
+            }
+        }
 
         next_operations_are_clean(&t, target, &context);
     }

@@ -34,6 +34,12 @@ The program task owns its permits and end guard. A call's byte guard holds the p
 
 The runner returns the outcome and presentation together. Ingress can keep the stop signal through framing without retaining Gateway authority or an entire request. The Logs writer borrows an `app_logs::Observation` containing the original request id, User id, Application, Version and bounded collector. Sharing the collector keeps the existing cutoff at the response head. The User id then moves into the request record. The Logs writer has no dependency on the runner.
 
+## Gateway request lifetime, 2026-12-13
+
+Chosen by the agent for [Remove the Logs, Gateway and Request runner cycle](https://github.com/Irvingouj/vm-manager/issues/154). The Gateway owns `Facts` and `InFlight`. The runner's host adapter shares the bounded collector with the presentation. An operation that outlives the handler can still use the original facts for its Operation log entry. It has no access to printed lines or the engine.
+
+A wait for cancellation borrows the Application's stop signal and a read-only view of the body registry's existing end signal. Waiting grants no access to a stream, pump or transaction and adds no channel. A disable wins if both signals have fired. Calls made outside a request still complete the refusal and its audit. The runner's guard closes transactions before ending the remaining bodies and streams. A stream transferred to the response keeps its reader.
+
 ## How to check it
 
 [Testing Decisions](https://github.com/Irvingouj/vm-manager/issues/22) and [the repository rules](../../AGENTS.md) extend the existing test seams for this work in two places.
