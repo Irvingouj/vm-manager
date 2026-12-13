@@ -144,3 +144,20 @@ Five pairs, alternating which runs first, gave the following medians and ranges 
 | --- | --- | --- |
 | v0.1.8 | 50.531 (50.508–50.632) | 50.966 (50.776–51.129) |
 | Checked destination | 50.501 (50.480–50.571) | 50.900 (50.835–51.086) |
+
+### Applying several migrations
+
+For [Order migration validation, planning, application and verification](https://github.com/Irvingouj/vm-manager/issues/158) and [Reconcile unknown migration commits before settlement](https://github.com/Irvingouj/vm-manager/issues/159), use the `several_pending_migrations_are_all_applied_in_order` case of `scripts/test-capped.sh own_database_migrations`. Isolate it using the Cargo test runner. Set `RUST_TEST_NOCAPTURE=1` and alternate the two debug binaries via `VIBE_BIN`. Each run installs the first Version, times the send of the second Version and checks its effects. The measurement includes serving the deployment request and closing the migration role. It excludes installation and the later assertions.
+
+Medians and ranges in milliseconds, with the order reversed on successive pairs within each comparison.
+
+| Stage | Pairs | v0.1.8 | Candidate |
+| --- | ---: | --- | --- |
+| Checked plan and staged commit | 7 | 251.471 (245.645–256.174) | 256.341 (253.118–258.890) |
+| Recovery enabled, ordinary commit | 7 | 251.082 (247.921–254.982) | 260.393 (256.740–300.591) |
+| Repeat, starting with candidate | 14 | 251.372 (247.178–271.780) | 256.250 (253.817–260.162) |
+| Reuse the clean platform session | 14 | 248.814 (247.678–254.784) | 212.351 (209.783–218.024) |
+
+The repeat still showed a higher median. A private Postgres server log showed two separate platform connections for a successful comparison and the fresh read after it. The final change avoids that second connection. The same log verifies the two reads remain separate and the migration role takes its lock on a different connection. The final median was 14.7% lower than v0.1.8 in this fixture. The timing does not isolate the cause of the smaller initial difference, measure production throughput or include a lost reply.
+
+The commit tests hold the reply in a private Postgres after a local commit. They check immediate settlement, deferred recovery when connections are refused, and a changed pending digest both with and without a reply. Each test checks the recorded migrations, serving Version and Change history through restart.

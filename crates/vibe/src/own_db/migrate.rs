@@ -17,7 +17,7 @@ use crate::user::UserId;
 
 use super::known::{Known, Names, Secret};
 use super::problem::{Migration, Problem, Recorded, continues, steps};
-use super::structure::{Occasion, record_digest, structure_rows};
+use super::structure::{record_digest, structure_rows};
 use super::{
     CANCEL_GRACE, CLOSE_TIMEOUT, CaptureRow, CaptureState, MIGRATION_TIMEOUT, MIGRATIONS_LOCK,
     OwnDatabases, read_key,
@@ -61,15 +61,11 @@ impl OwnDatabases {
         // the Version's migrations (blackbox/CONTRACT.md, "What something
         // else changed"); one that cannot be compared now is at the next
         // occasion.
-        tokio::time::timeout_at(
-            deadline,
-            self.compare_logged(application, known, Occasion::Version),
-        )
-        .await
-        .ok();
         let names = self.names(known.number)?;
         let (key, applied) = tokio::time::timeout_at(deadline, async {
-            let connection = self.connect_platform(&names, known).await?;
+            let connection = self.compare_for_version(application, known, &names).await?;
+            // Always read again outside the comparison's snapshot. A
+            // successful comparison saves only the connection setup.
             let key = match known.key.get() {
                 Some(key) => Arc::clone(key),
                 None => Arc::new(read_key(connection.client()).await?),

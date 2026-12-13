@@ -96,6 +96,8 @@ Compare positions, names, recorded hashes and hashes of the stored SQL against t
 
 Only a matching record can promote the pending structure. Immediate settlement and a later comparison after interruption use the same conditional update keyed by Application and pending digest. A rollback leaves the previous structure in force. An uncertain outcome retains the existing durable evidence for the next comparison. This uses the stored digest and schema already in v0.1.8.
 
+For an ordinary deployment, a successful read-only structure comparison hands its platform-role connection to the initial migration record read. The comparison snapshot and turn end first. Read the record afresh even when all migrations appear to have been applied already. This removes one authenticated connection per deployment. A failed comparison, a closed session or an attempt to repair capture requires a new connection. Runtime operations discard the comparison session. The migration role retains its own session per run, and recovery after a missing commit reply always opens a fresh connection.
+
 ## How to check it
 
 [Testing Decisions](https://github.com/Irvingouj/vm-manager/issues/22) and [the repository rules](../../AGENTS.md) extend the existing test seams for this work in two places.

@@ -103,7 +103,6 @@ use crate::platform_db::{
 
 use self::known::{FACTS, Facts, Known, Secret, Unusable};
 use self::relay::Asked;
-use self::structure::Occasion;
 
 mod history;
 mod known;
@@ -955,13 +954,7 @@ impl OwnDatabases {
         };
         self.ensure_form(application, &known).await?;
         let identity = self.identity_key(&known).await?;
-        if known.never_compared() {
-            self.compare_logged(application, &known, Occasion::FirstUse)
-                .await;
-        } else if level == Level::Write && known.due(COMPARE_EVERY) {
-            self.compare_logged(application, &known, Occasion::Write)
-                .await;
-        }
+        self.compare_at_use(application, &known, level).await;
         if let Some(pool) = self.held(application) {
             return Ok(Some(pool));
         }

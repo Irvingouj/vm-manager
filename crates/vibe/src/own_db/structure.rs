@@ -1,21 +1,55 @@
 use std::collections::BTreeMap;
 
+use crate::executor::Level;
 use crate::open::{Member, ObjectOnly};
-use crate::platform_db::Client;
-use crate::platform_db::Prepared;
 use sha2::{Digest, Sha256};
 use tokio_postgres::types::Json;
 
 use crate::application_name::ApplicationName;
 use crate::log;
 use crate::oplog::WRITE_TIMEOUT;
-use crate::platform_db::{DbError, FromRow, all};
+use crate::platform_db::{Client, Connection, DbError, FromRow, Prepared, all};
 
 use super::known::{Known, Names};
 use super::problem::{Problem, Recorded, steps};
 use super::{COMPARE_EVERY, OwnDatabases, SETUP_TIMEOUT};
 
 impl OwnDatabases {
+    pub(super) async fn compare_at_use(
+        &self,
+        application: &ApplicationName,
+        known: &Known,
+        level: Level,
+    ) {
+        let occasion = if known.never_compared() {
+            Occasion::FirstUse
+        } else if level == Level::Write && known.due(COMPARE_EVERY) {
+            Occasion::Write
+        } else {
+            return;
+        };
+        // Runtime operations never take a connection of the platform role.
+        drop(self.compare_logged(application, known, occasion).await);
+    }
+
+    /// The read-only snapshot is over. A deployment can read the current
+    /// record on this session after the comparison turn has been released.
+    /// Repair and failure always leave the caller needing a new connection.
+    pub(super) async fn compare_for_version(
+        &self,
+        application: &ApplicationName,
+        known: &Known,
+        names: &Names,
+    ) -> Result<Connection, Problem> {
+        match self
+            .compare_logged(application, known, Occasion::Version)
+            .await
+        {
+            Some(connection) if !connection.client().is_closed() => Ok(connection),
+            _ => self.connect_platform(names, known).await,
+        }
+    }
+
     /// [`OwnDatabases::compare`] at `occasion`, its failure logged
     /// (`own-database-not-compared`): the operation or Version that met it
     /// goes on as it would have, and it is made again at the next occasion
@@ -26,19 +60,19 @@ impl OwnDatabases {
     /// could not be made, or not begun for that wait, still counts as tried
     /// (`mark_compared`): the operations that follow within
     /// [`COMPARE_EVERY`] are not held up again by it.
-    pub(super) async fn compare_logged(
+    async fn compare_logged(
         &self,
         application: &ApplicationName,
         known: &Known,
         occasion: Occasion,
-    ) {
+    ) -> Option<Connection> {
         let compared = tokio::time::timeout(SETUP_TIMEOUT, async {
             let _turn = match occasion {
                 // A write does not wait for a comparison under way (or a
                 // Version being committed).
                 Occasion::Write => match known.comparing.try_lock() {
                     Ok(turn) => turn,
-                    Err(_) => return Ok(()),
+                    Err(_) => return Ok(None),
                 },
                 Occasion::FirstUse | Occasion::Version => known.comparing.lock().await,
             };
@@ -50,7 +84,7 @@ impl OwnDatabases {
                 Occasion::Version => false,
             };
             if made {
-                return Ok(());
+                return Ok(None);
             }
             let compared = self.compare(application, known).await;
             known.mark_compared();
@@ -61,11 +95,15 @@ impl OwnDatabases {
             known.mark_compared();
             Err(Problem::timed_out(steps::COMPARE, SETUP_TIMEOUT))
         });
-        if let Err(problem) = compared {
-            log::report(&OwnDatabaseNotCompared {
-                application: application.as_str(),
-                problem: problem.step(),
-            });
+        match compared {
+            Ok(connection) => connection,
+            Err(problem) => {
+                log::report(&OwnDatabaseNotCompared {
+                    application: application.as_str(),
+                    problem: problem.step(),
+                });
+                None
+            }
         }
     }
 
@@ -80,14 +118,18 @@ impl OwnDatabases {
     /// the capture is put back (`vm.restore_capture()`), what is then found
     /// is kept, and it is said once, in the Operation log and the program's
     /// log. All of it as the platform's role of the database.
-    async fn compare(&self, application: &ApplicationName, known: &Known) -> Result<(), Problem> {
+    async fn compare(
+        &self,
+        application: &ApplicationName,
+        known: &Known,
+    ) -> Result<Option<Connection>, Problem> {
         let names = self.names(known.number)?;
         let mut connection = self.connect_platform(&names, known).await?;
         let (record, found) = read_structure(connection.client_mut()).await?;
         let expected = match self.kept(known.number).await? {
             None => {
                 self.keep(known.number, &found).await?;
-                return Ok(());
+                return Ok(Some(connection));
             }
             Some(Kept {
                 pending: Some((pending, pending_record)),
@@ -100,7 +142,7 @@ impl OwnDatabases {
         };
         let tables = differing(&expected, &found);
         if tables.is_empty() {
-            return Ok(());
+            return Ok(Some(connection));
         }
         let uncaptured: Vec<String> = {
             let transaction = connection
@@ -132,7 +174,7 @@ impl OwnDatabases {
             tables,
             uncaptured,
         });
-        Ok(())
+        Ok(None)
     }
 
     /// Keeps `structure` as what `number`'s own database (of the
@@ -302,7 +344,7 @@ impl OwnDatabases {
 /// When a comparison is made (blackbox/CONTRACT.md, "What something else
 /// changed").
 #[derive(Clone, Copy)]
-pub(super) enum Occasion {
+enum Occasion {
     /// The first operation on the own database in this run.
     FirstUse,
     /// A write, [`COMPARE_EVERY`] after the last comparison.

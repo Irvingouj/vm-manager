@@ -11,6 +11,8 @@ use blackbox::lost_answer::HeldPostgres;
 use blackbox::out_of_reach::version_request;
 use blackbox::own_database::{Migration, Own, comment_of, literal};
 use blackbox::people::alice;
+use blackbox::postgres::{Platform, PrivatePostgres};
+use blackbox::server_log;
 use blackbox::sql::Sql;
 use blackbox::{INSTALLER, Request, Response, VmOptions, assert_api_error, wait};
 use serde_json::json;
@@ -52,14 +54,8 @@ fn a_lost_reply_cannot_promote_a_superseded_pending_record() {
     deploy(Scenario::SupersededWithLostReply);
 }
 
-fn deploy(scenario: Scenario) {
-    let postgres = HeldPostgres::start();
-    // HeldPostgres normally holds platform writes too. Restore the rig's
-    // asynchronous default before the platform opens any connection.
-    postgres
-        .superuser()
-        .batch("ALTER ROLE CURRENT_USER RESET synchronous_commit");
-    let platform = postgres.platform("vm_platform_commit");
+fn deployed(postgres: &PrivatePostgres) -> (Own, Sql, String) {
+    let platform = Platform::on(postgres, "vm_platform_commit");
     let own = Own::start_with(&VmOptions::new().memory_cap_mib(768).platform(&platform));
     own.create(APP);
     own.send_ok(APP, &[history_tables()]);
@@ -74,6 +70,17 @@ fn deploy(scenario: Scenario) {
         db.starts_with("vm_platform_commit_app_")
             && db.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     );
+    (own, state, db)
+}
+
+fn deploy(scenario: Scenario) {
+    let postgres = HeldPostgres::start();
+    // HeldPostgres normally holds platform writes too. Restore the rig's
+    // asynchronous default before the platform opens any connection.
+    postgres
+        .superuser()
+        .batch("ALTER ROLE CURRENT_USER RESET synchronous_commit");
+    let (own, state, db) = deployed(postgres.postgres());
     let list = [
         history_tables(),
         Migration::new(
@@ -250,5 +257,54 @@ fn assert_history(app: &Sql, state: &Sql) {
                 json!(["name"]),
             ),
         "committed once despite a missing acknowledgement",
+    );
+}
+
+#[test]
+fn comparison_and_the_fresh_migration_read_share_one_platform_session() {
+    let postgres = PrivatePostgres::start().unwrap();
+    let (own, _state, db) = deployed(&postgres);
+    server_log::log_everything(&postgres);
+    let first = server_log::entries(&postgres).len();
+    let list = [
+        history_tables(),
+        Migration::new(NAME, &["CREATE TABLE added (id integer PRIMARY KEY);"]),
+    ];
+    assert_eq!(own.send_ok(APP, &list)["number"], 2);
+    let entries = server_log::entries(&postgres);
+    // Use the statement text only to identify the operations. Shipping
+    // can use a third backend. Never print a statement or its parameters.
+    let calls = |role| server_log::sent_by(&entries[first..], &db, &format!("{db}_{role}"));
+    let platform = calls("platform");
+    let comparison = platform
+        .iter()
+        .position(|s| s.sql.to_ascii_lowercase().contains("structure_state"))
+        .expect("the second deployment compares structure");
+    let reads_record = |s: &&server_log::Sent| s.sql.to_ascii_lowercase().contains("vm.migrations");
+    let previous = platform[..comparison]
+        .iter()
+        .rfind(reads_record)
+        .expect("the comparison checks the migration record");
+    let fresh = platform[comparison + 1..]
+        .iter()
+        .find(reads_record)
+        .expect("a fresh migration read must follow comparison");
+    let writer = calls("owner");
+    let apply = writer
+        .iter()
+        .position(|s| s.sql.to_ascii_lowercase().contains("create table added"))
+        .expect("the migration role applies the pending statement");
+    let migration = &writer[apply].pid;
+    assert!(
+        writer[..apply]
+            .iter()
+            .any(|s| &s.pid == migration && s.sql.to_ascii_lowercase().contains("pg_advisory"))
+    );
+    assert_ne!(&previous.pid, migration);
+    assert_ne!(&fresh.pid, migration);
+    assert_eq!(previous.pid, platform[comparison].pid);
+    assert_eq!(
+        fresh.pid, platform[comparison].pid,
+        "the fresh read opened another session"
     );
 }
