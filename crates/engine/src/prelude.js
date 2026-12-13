@@ -14,8 +14,8 @@
 //   __vm_platform, operation begin; read by the host from the request in
 //   flight), then calls the Application's fetch(request, ctx) with a frozen
 //   ctx whose user() answers that User, until the request is over;
-// - reports what the Application throws to the host (operation uncaught),
-//   which logs it and answers the User with the platform's fixed 500;
+// - reports a throw to the host (operation uncaught). HTTP includes the
+//   reason for the log. A Job sends only the failure signal;
 // - hands Storage bodies across the raw interface as streams (CONTRACT.md,
 //   "Storage"; ADR 0019, "Bodies: a handle and a stream"): a put's `body`
 //   that JSON cannot carry becomes a marker naming a stream the host can
@@ -89,6 +89,11 @@ const __vm_platform_glue_5c1e = (function (global) {
   };
   const failure = function () {
     return new ResponseCtor('', { status: 500 });
+  };
+  // The runtime requires a response even after the host marked a Job
+  // failed. Rejecting here would log the rejection in the runtime.
+  const jobAnswer = function () {
+    return new ResponseCtor(null, { status: 204 });
   };
   // A response whose body is a stream the code still holds a reader on is
   // not one it can give back (CONTRACT.md, "Any other response body": as
@@ -789,9 +794,15 @@ const __vm_platform_glue_5c1e = (function (global) {
   const serve = function (request, runtimeContext) {
     return new PromiseCtor(function (resolve) {
       const fail = function (error) {
-        // A handler's exception may contain its entire private payload.
-        if (job === null) report(error);
-        resolve(failure());
+        if (job !== null) {
+          // Never inspect a Job's thrown value. Even reading its stack
+          // could run guest code or expose the entire private payload.
+          nativeInvoke(PLATFORM, 'uncaught', null, noop, noop);
+          resolve(jobAnswer());
+        } else {
+          report(error);
+          resolve(failure());
+        }
       };
       const start = function () {
         let runtimeWaitUntil = null;
@@ -845,7 +856,7 @@ const __vm_platform_glue_5c1e = (function (global) {
           function (response) {
             settled();
             if (job !== null) {
-              resolve(new ResponseCtor(null, { status: 204 }));
+              resolve(jobAnswer());
             } else if (response instanceof ResponseCtor) {
               if (holdsReaderOn(response)) {
                 fail(new ErrorCtor('the response body is a ReadableStream the code still holds a reader on: release the reader before giving the body back'));

@@ -6,7 +6,7 @@ mod schedule;
 mod store;
 pub(crate) use model::{Deferral, ResultOfRun};
 pub(crate) use schedule::Every;
-pub(crate) use store::{Claim, Start};
+pub(crate) use store::{Claim, Dispatch, Start};
 
 use std::sync::Arc;
 

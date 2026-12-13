@@ -150,7 +150,7 @@ const AFTER_HOLE: [&str; 15] = [
 
 /// A statement that is not a literal, a constant or a typed statement, by
 /// file, function and number of calls (exact), with why.
-const TEXT_ALLOWED: [(&str, &str, usize, &str); 9] = [
+const TEXT_ALLOWED: [(&str, &str, usize, &str); 8] = [
     (
         "crates/vibe/src/executor/wire.rs",
         "encode_host",
@@ -174,12 +174,6 @@ const TEXT_ALLOWED: [(&str, &str, usize, &str); 9] = [
         "simple",
         1,
         "the executor's wire writer: the text of `Connection::simple`, whose callers pass literals or a `Statement`'s text (the terminate of `executor/mod.rs`)",
-    ),
-    (
-        "crates/vibe/src/ingress.rs",
-        "serve",
-        1,
-        "not SQL: the request runner's `run(in_flight, serving, request, sender)` has four arguments too",
     ),
     (
         "crates/vibe/src/platform_db/steps.rs",

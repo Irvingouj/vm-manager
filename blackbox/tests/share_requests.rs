@@ -44,20 +44,21 @@
 //! machine slows both alike.
 //!
 //! Worst case while red: 2 × (388 + 16) requests held 8 s, each a timer in
-//! one of two engine processes, under the rig's 4 GiB cap. One program at a
-//! time.
+//! one of two engine processes, plus one Job with at most three attempts,
+//! under the rig's 4 GiB cap. One program at a time.
 
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox::Response;
 use blackbox::admin;
 use blackbox::body::memory_of;
 use blackbox::memory_cap::locked;
 use blackbox::people::{alice, installer};
 use blackbox::records::event;
 use blackbox::vm::{Vm, fixture_bundle};
+use blackbox::{Response, wait};
+use serde_json::{Value, json};
 
 /// How long a held request's code waits: two turns of it within the
 /// default `request-time` of 30 s.
@@ -269,20 +270,20 @@ fn assert_at_once(took: Duration, reference: Duration, context: &str) {
 /// Fails unless the request `response` answers ran no code, has one
 /// `request` record with status 503 and no log entry of `application`.
 fn assert_busy_records(vm: &Vm, application: &str, response: &Response, context: &str) {
-    let records = vm.records_of(response);
+    assert_busy_request(vm, application, &response.request_id(), context);
+}
+
+fn assert_busy_request(vm: &Vm, application: &str, id: &str, context: &str) {
+    let records = vm.records_of_id(id);
     records.assert_no_application_code_ran();
     let request: Vec<&serde_json::Value> = records.of_event("request");
     assert!(
         request.len() == 1 && request[0]["status"] == 503,
         "{context}: one `request` record with status 503, got {request:?}"
     );
-    let id = response.request_id();
     let page = blackbox::logs::page(&vm.api_as(&installer()), application, "?limit=1000");
     assert!(
-        !page
-            .requests()
-            .iter()
-            .any(|r| r.as_deref() == Some(id.as_str())),
+        !page.requests().iter().any(|r| r.as_deref() == Some(id)),
         "{context}: expected no log entry of the refused request {id} of {application}"
     );
 }
@@ -380,6 +381,79 @@ fn an_application_at_its_share_of_requests_is_answered_busy_while_another_is_ser
     );
 }
 
+/// The third Application has room in its own share. Its Job competes
+/// with HTTP requests for the same installation-wide places.
+fn pause_busy_job(vm: &Vm, name: &str) -> Value {
+    let api = vm.api_as(&alice());
+    let path = format!("/v1/applications/{name}/jobs");
+    let job = api
+        .post(&path, &json!({"name":"digest"}))
+        .expect_status(201)
+        .json();
+    let queued = wait::until(
+        "failed Job pending retry",
+        Duration::from_millis(HELD_MS),
+        Duration::from_millis(40),
+        || {
+            let work = api.get(&path).expect_status(200).json();
+            let current = &work["jobs"][0];
+            (current["last_run"]["state"] == "failed" && current["state"] == "queued")
+                .then(|| current.clone())
+        },
+    );
+    assert_eq!(queued["id"], job["id"]);
+    assert!(queued["next_at"].is_string());
+    let paused = api
+        .post(
+            &format!("{path}/{}", job["id"].as_str().unwrap()),
+            &json!({"action":"pause"}),
+        )
+        .expect_status(200)
+        .json();
+    assert_eq!(paused["state"], "paused");
+    assert_eq!(paused["last_run"], queued["last_run"]);
+    assert_eq!(paused["last_run"]["attempt"], 1);
+    paused
+}
+
+fn assert_retry_when_room_returns(vm: &Vm, name: &str, paused: &Value) {
+    let api = vm.api_as(&alice());
+    let path = format!("/v1/applications/{name}/jobs");
+    api.post(
+        &format!("{path}/{}", paused["id"].as_str().unwrap()),
+        &json!({"action":"resume"}),
+    )
+    .expect_status(200);
+    let retried = wait::until(
+        "successful retry with room",
+        Duration::from_secs(15),
+        Duration::from_millis(100),
+        || {
+            let work = api.get(&path).expect_status(200).json();
+            let current = &work["jobs"][0];
+            (current["state"] == "succeeded").then(|| current["last_run"].clone())
+        },
+    );
+    let busy = &paused["last_run"];
+    assert_eq!(retried["attempt"], 2);
+    assert_eq!(retried["id"], busy["id"]);
+    assert_ne!(retried["request"], busy["request"]);
+    blackbox::logs::wait_for_entry(
+        &vm.api_as(&installer()),
+        name,
+        retried["request"].as_str().unwrap(),
+    );
+    let id = busy["request"].as_str().unwrap();
+    assert_busy_request(vm, name, id, "Job without a place");
+    let request = vm.records_of_id(id).request;
+    assert_eq!(request["application"], name);
+    assert_eq!(request["method"], "POST");
+    assert_eq!(request["path"], "/");
+    assert!(request.get("limit").is_none());
+    // Only the HTTP request after the burst and the retry reached code.
+    admin::wait_for_usage(vm, name, 2, 1);
+}
+
 #[test]
 fn two_applications_at_their_share_fill_the_program_and_a_third_is_answered_busy() {
     let _lock = locked();
@@ -387,7 +461,14 @@ fn two_applications_at_their_share_fill_the_program_and_a_third_is_answered_busy
     assert_eq!(2 * share, room, "the harness's own arithmetic");
     let (vm, names) = start(3);
     let (a, b, third) = (names[0].as_str(), names[1].as_str(), names[2].as_str());
-    thread::scope(|scope| {
+    let mut bundle = fixture_bundle("limits.js");
+    bundle.push_str("\nglobalThis.default.job = async () => { console.log('job ran'); };");
+    let mut version = blackbox::api::version_body(&bundle);
+    version["declared_access"]["jobs"] = json!(["digest"]);
+    vm.api_as(&installer())
+        .send_version(third, &version)
+        .expect_status(201);
+    let paused = thread::scope(|scope| {
         // A exactly at its share, refused nothing; then B past its own.
         let sent_a = send_at_once(scope, &vm, a, share);
         blackbox::wait::rounds(1, Duration::from_millis(1000), |_| {});
@@ -444,6 +525,8 @@ fn two_applications_at_their_share_fill_the_program_and_a_third_is_answered_busy
             assert_busy_answer(&answer.response, "B's refusal");
             assert_back_within_the_burst(answer.took, "B's refusal");
         }
+        let paused = pause_busy_job(&vm, third);
+        assert_still_full(sent_a.began, "the third Application's Job");
         let served_a =
             assert_rest_served(&sent_a, Vec::new(), 0, Duration::from_secs(40), "A's held");
         let served_b = assert_rest_served(&sent_b, early_b, K, Duration::from_secs(40), "B's held");
@@ -454,7 +537,9 @@ fn two_applications_at_their_share_fill_the_program_and_a_third_is_answered_busy
             served_b.iter().min(),
             served_b.iter().max()
         );
+        paused
     });
     let (after, _) = one_more(&vm, third);
     assert_eq!(after.status, 200, "the third's next: {}", after.describe());
+    assert_retry_when_room_returns(&vm, third, &paused);
 }

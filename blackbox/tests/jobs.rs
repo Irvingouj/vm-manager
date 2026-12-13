@@ -14,6 +14,7 @@ use blackbox::oidc::{Outage, Provider};
 use blackbox::own_database::OwnDatabase;
 use blackbox::people::{administrator, alice, bob, dana, installer};
 use blackbox::project::{checked_project, manifest_ts, pulled_by_hand};
+use blackbox::records::user_of;
 use blackbox::resources::revoke;
 use blackbox::scenario::{self, READERS, RESOURCE, Scenario};
 use blackbox::sdk::{self, Built, SDK_REQUEST_TIMEOUT, TempProject, version_body_of};
@@ -400,7 +401,7 @@ fn no_anonymous_or_caller_selected_authority_and_only_the_owner_controls_work() 
     ] {
         assert_api_error(&api.post(&path, &bad), 400, "malformed");
     }
-    assert_eq!(jobs(&api), [schedule]);
+    assert_eq!(jobs(&api), std::slice::from_ref(&schedule));
 
     let fake = json!({"id":"forged","name":"digest","attempt":1,"payload":{"user":"bob"}});
     let response = vm
@@ -413,6 +414,18 @@ fn no_anonymous_or_caller_selected_authority_and_only_the_owner_controls_work() 
     if response.status == 200 {
         assert_eq!(response.json()["route"], "fetch");
     }
+    // Match the method and path shown in the request record, even naming
+    // real work. The HTTP handler must still see an ordinary request.
+    let ordinary = vm
+        .request(APP, "/")
+        .as_user(&alice())
+        .method("POST")
+        .header("x-vm-job", id(&schedule))
+        .header("x-vm-job-attempt", "1")
+        .json(&fake)
+        .send();
+    assert_eq!(ordinary.expect_status(200).json()["route"], "fetch");
+    assert_eq!(jobs(&api), [schedule]);
     assert!(observe(&db).is_empty(), "HTTP dispatched a job directly");
 }
 
@@ -462,23 +475,108 @@ fn enqueue_returns_before_completion_and_each_users_effects_agree_across_both_lo
         } else {
             assert_eq!(row["size"], 4, "omitted payload is null");
         }
-        let change = changes
-            .iter()
-            .find(|c| c["request"] == run["request"])
-            .unwrap();
-        assert_eq!(change["user_id"], who.id);
-        assert_eq!(change["actor"], "user");
-        assert!(log.iter().any(|entry| entry["request"] == run["request"]
-            && entry["user"] == who.id
-            && entry["application"] == APP
-            && entry["actor"] == "user"
-            && entry["own_database"] == true
-            && entry["operation"] == "execute"
-            && entry["outcome"] == "allowed"));
+        assert_insert_attribution(&changes, &log, &run["request"], &who.id);
     }
     assert_ne!(id(&job["last_run"]), id(&other["last_run"]));
     private(&json!(log).to_string());
     private(&json!(changes).to_string());
+}
+
+fn assert_insert_attribution(changes: &[Value], log: &[Value], request: &Value, user: &str) {
+    let change = changes.iter().find(|c| c["request"] == *request).unwrap();
+    assert_eq!(change["application"], APP);
+    assert_eq!(change["user_id"], user);
+    assert_eq!(change["actor"], "user");
+    assert!(log.iter().any(|entry| entry["request"] == *request
+        && entry["user"] == user
+        && entry["application"] == APP
+        && entry["version"] == 1
+        && entry["actor"] == "user"
+        && entry["own_database"] == true
+        && entry["operation"] == "execute"
+        && entry["outcome"] == "allowed"));
+}
+
+fn assert_job_request(vm: &Vm, request: &Value, user: &str, status: u16) -> Value {
+    let records = vm.records_of_id(request.as_str().unwrap());
+    assert_eq!(records.of_event("request").len(), 1);
+    let record = &records.request;
+    assert_eq!(record["application"], APP);
+    assert_eq!(user_of(record), Some(user));
+    assert_eq!(record["method"], "POST");
+    assert_eq!(record["path"], "/");
+    assert_eq!(record["status"], status);
+    assert_eq!(record["version"], 1);
+    private(&record.to_string());
+    records.request
+}
+
+#[test]
+fn only_dispatched_attempts_count_and_each_carries_its_own_request_through_both_logs() {
+    let (vm, db) = installed();
+    // Arrange a refusal before either counted request, so waiting for
+    // both to appear in Usage also covers a flush after the refusal.
+    let owner = vm.api_as(&installer());
+    let denied = vm.api_as(&bob());
+    let schedule = submit(&denied, &json!({"name":"digest", "every_seconds":3600}));
+    owner
+        .change_sharing(APP, &remove(&[everyone()]))
+        .expect_status(200);
+    admin::platform_sql(&vm).batch("UPDATE jobs SET next_at=now()");
+    let blocked = state(&denied, id(&schedule), "blocked");
+    assert!(blocked["last_run"].is_null());
+    let refused = vm.wait_for_record("refused Job request", |r| {
+        r["event"] == "request"
+            && r["method"] == "POST"
+            && r["path"] == "/"
+            && r["application"] == APP
+    });
+    assert_eq!(refused["status"], 403);
+    assert_eq!(user_of(&refused), Some(bob().id.as_str()));
+    assert!(refused["version"].is_null());
+    vm.records_of_id(refused["request"].as_str().unwrap())
+        .assert_no_application_code_ran();
+    owner.share_with_everyone(APP);
+    let api = vm.api_as(&alice());
+    let job = submit(
+        &api,
+        &json!({"name":"retry", "payload_json":json!({"private":PRIVATE}).to_string()}),
+    );
+    let done = state(&api, id(&job), "succeeded");
+    let rows = observe(&db);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(done["last_run"]["request"], rows[1]["identity"]["request"]);
+    assert_ne!(
+        rows[0]["identity"]["request"],
+        rows[1]["identity"]["request"]
+    );
+    let changes = history_where(&db, "h.table_name='attempts' AND h.kind='insert'");
+    assert_eq!(changes.len(), 2);
+    let log = vm.api_as(&administrator()).operation_log_entries();
+    assert!(
+        !log.iter()
+            .any(|entry| entry["request"] == refused["request"])
+    );
+    for (i, status) in [500, 204].into_iter().enumerate() {
+        let row = &rows[i];
+        assert_identity(row, &alice().id);
+        assert_eq!(row["attempt"], i + 1);
+        assert_eq!(row["id"], done["last_run"]["id"]);
+        let request = &row["identity"]["request"];
+        assert_ne!(request, &refused["request"]);
+        assert_job_request(&vm, request, &alice().id, status);
+        assert_insert_attribution(&changes, &log, request, &alice().id);
+    }
+    private(&json!(log).to_string());
+    private(&json!(changes).to_string());
+    for line in vm.lines() {
+        private(&line.raw);
+    }
+    admin::wait_for_usage(&vm, APP, 2, 1);
+    // The two attempts can straddle a UTC day boundary.
+    let usage = admin::usage_rows(&vm, APP);
+    assert!(usage.iter().all(|(_, user, _)| *user == alice().id));
+    assert_eq!(usage.iter().map(|(_, _, n)| n).sum::<u64>(), 2);
 }
 
 #[test]
@@ -1112,6 +1210,13 @@ fn assert_retried_effect(vm: &Vm, db: &OwnDatabase, job: &str, groups: &[&str]) 
 fn only_owner_resume_after_disable_retries_the_same_one_off_effect() {
     let (vm, db) = installed();
     let job = disable_after_effect(&vm, &db);
+    let interrupted = observe(&db);
+    assert_job_request(
+        &vm,
+        &interrupted[0]["identity"]["request"],
+        &alice().id,
+        503,
+    );
     let owner = vm.api_as(&alice().in_groups(&["refreshed"]));
     assert_api_error(
         &vm.api_as(&bob())
@@ -1671,9 +1776,18 @@ fn the_ordinary_execution_time_limit_also_ends_a_job() {
     limits::set(&vm, "request-time", 1);
     let api = vm.api_as(&alice());
     let job = submit(&api, &json!({"name":"slow"}));
-    state(&api, id(&job), "failed");
+    let failed = state(&api, id(&job), "failed");
     let rows = observe(&db);
-    assert!(!rows.is_empty() && rows.iter().all(|row| row["end"].is_null()));
+    assert_eq!(rows.len(), 3);
+    assert_eq!(failed["last_run"]["attempt"], 3);
+    for (attempt, row) in (1..=3).zip(&rows) {
+        assert_eq!(row["attempt"], attempt);
+        assert_eq!(row["id"], failed["last_run"]["id"]);
+        assert!(row["end"].is_null());
+        let record = assert_job_request(&vm, &row["identity"]["request"], &alice().id, 500);
+        assert_eq!(record["limit"], "time");
+    }
+    admin::wait_for_usage(&vm, APP, 3, 1);
 }
 
 #[test]

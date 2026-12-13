@@ -10,7 +10,7 @@ use crate::tool_credentials::Digest;
 const LEASE: Duration = Duration::from_secs(20);
 
 pub(crate) enum Start {
-    Begun(Event),
+    Begun { event: Event, user: User },
     Obsolete,
     AuthorityEnded,
     Deferred(Deferral),
@@ -109,9 +109,90 @@ impl Selected {
     }
 }
 
-impl Claim {
+/// A worker keeps the reservation through settlement. Only a refreshed
+/// User matching the original identity can present it to Ingress.
+pub(crate) struct Dispatch<'a> {
+    claim: &'a Claim,
+    user: User,
+}
+
+impl Dispatch<'_> {
+    pub(crate) fn application(&self) -> &ApplicationName {
+        &self.claim.application
+    }
+
+    pub(crate) fn user(&self) -> &User {
+        &self.user
+    }
+
     pub(crate) fn name(&self) -> &JobName {
-        &self.input.name
+        &self.claim.input.name
+    }
+
+    pub(crate) async fn begin(self, database: &PlatformDatabase, request: &RequestId) -> Start {
+        let Self { claim, user } = self;
+        let Ok(fresh) = crate::random::uuid().map(RunId::from) else {
+            return Start::Deferred(Deferral::Dispatch);
+        };
+        // Selection observed the due time in Postgres. A later management
+        // write changes the revision and makes this decision obsolete.
+        // The request record shares the id's Arc with this attempt.
+        let Ok(running) =
+            claim
+                .observed
+                .workflow
+                .dispatch(claim.observed.now, fresh, request.clone())
+        else {
+            return Start::Obsolete;
+        };
+        let Some(attempt) = running.into_attempt() else {
+            return Start::Obsolete;
+        };
+        // The pool or the outer timeout can drop this future during any
+        // await. Keep the active operation outside it so a timed-out live
+        // check and an unanswered commit have distinct meanings.
+        let mut failure = Deferral::Dispatch;
+        let result = within(database, async |client: &mut Client| {
+            let tx = client.transaction().await?;
+            tx.batch_execute(platform_db::statement_timeout(WAIT).sql()).await?;
+            failure = Deferral::Authorization;
+            let Some(locked) = claim.authority.lock(&tx, &claim.user).await? else {
+                return Ok(Start::AuthorityEnded);
+            };
+            failure = Deferral::Dispatch;
+            // Use one post-lock instant for the reservation and the
+            // authority. A missing eligible row means the claim lost its
+            // right to start, independently of the sign-in's lifetime.
+            let decision = tx.query_opt(
+                concat!(include_str!("../live_lease.sql"),
+                    ", eligible AS MATERIALIZED (
+                        SELECT seq, ($9::timestamptz IS NULL OR $9 > checked_at) AS authorized
+                        FROM held WHERE revision=$3 AND state=$10 AND ended_at IS NULL
+                    ), started AS (
+                        UPDATE jobs SET state=$4, run_id=$5, attempt=$6, request=$7, outcome=$4, reason=NULL,
+                            scheduled_at=$8, retry=false, next_at=NULL, check_after=NULL
+                        WHERE seq=(SELECT seq FROM eligible WHERE authorized)
+                        RETURNING seq
+                    )
+                    SELECT authorized FROM eligible WHERE NOT authorized OR EXISTS (SELECT FROM started)"),
+                &[&claim.fence.id.as_str(), &claim.fence.lease.as_str(), &claim.observed.revision.stored(),
+                  &State::Running, &attempt.run_id().as_str(), &attempt.number().number(),
+                  &attempt.request_id().as_str(), &attempt.scheduled(), &locked.expires_at, &State::Queued],
+            ).await?;
+            let Some(row) = decision else { return Ok(Start::Obsolete) };
+            if !column::<bool>(&row, "authorized")? {
+                return Ok(Start::AuthorityEnded);
+            }
+            tx.commit().await?;
+            Ok(Start::Begun { event: Event { input: Arc::clone(&claim.input), attempt }, user })
+        }).await;
+        result.unwrap_or(Start::Deferred(failure))
+    }
+}
+
+impl Claim {
+    pub(crate) fn for_user(&self, user: User) -> Option<Dispatch<'_>> {
+        (user.id == self.user).then_some(Dispatch { claim: self, user })
     }
 
     pub(crate) async fn take(database: &PlatformDatabase) -> Result<Option<Self>, DbError> {
@@ -169,64 +250,6 @@ impl Claim {
             tx.commit().await?;
             Ok(claim)
         }).await
-    }
-
-    pub(crate) async fn begin(&self, database: &PlatformDatabase, request: &RequestId) -> Start {
-        let Ok(fresh) = crate::random::uuid().map(RunId::from) else {
-            return Start::Deferred(Deferral::Dispatch);
-        };
-        // Selection observed the due time in Postgres. A later management
-        // write changes the revision and makes this decision obsolete.
-        // The request record shares the id's Arc with this attempt.
-        let Ok(running) =
-            self.observed
-                .workflow
-                .dispatch(self.observed.now, fresh, request.clone())
-        else {
-            return Start::Obsolete;
-        };
-        let Some(attempt) = running.into_attempt() else {
-            return Start::Obsolete;
-        };
-        // The pool or the outer timeout can drop this future during any
-        // await. Keep the active operation outside it so a timed-out live
-        // check and an unanswered commit have distinct meanings.
-        let mut failure = Deferral::Dispatch;
-        let result = within(database, async |client: &mut Client| {
-            let tx = client.transaction().await?;
-            tx.batch_execute(platform_db::statement_timeout(WAIT).sql()).await?;
-            failure = Deferral::Authorization;
-            let Some(locked) = self.authority.lock(&tx, &self.user).await? else {
-                return Ok(Start::AuthorityEnded);
-            };
-            failure = Deferral::Dispatch;
-            // Use one post-lock instant for the reservation and the
-            // authority. A missing eligible row means the claim lost its
-            // right to start, independently of the sign-in's lifetime.
-            let decision = tx.query_opt(
-                concat!(include_str!("../live_lease.sql"),
-                    ", eligible AS MATERIALIZED (
-                        SELECT seq, ($9::timestamptz IS NULL OR $9 > checked_at) AS authorized
-                        FROM held WHERE revision=$3 AND state=$10 AND ended_at IS NULL
-                    ), started AS (
-                        UPDATE jobs SET state=$4, run_id=$5, attempt=$6, request=$7, outcome=$4, reason=NULL,
-                            scheduled_at=$8, retry=false, next_at=NULL, check_after=NULL
-                        WHERE seq=(SELECT seq FROM eligible WHERE authorized)
-                        RETURNING seq
-                    )
-                    SELECT authorized FROM eligible WHERE NOT authorized OR EXISTS (SELECT FROM started)"),
-                &[&self.fence.id.as_str(), &self.fence.lease.as_str(), &self.observed.revision.stored(),
-                  &State::Running, &attempt.run_id().as_str(), &attempt.number().number(),
-                  &attempt.request_id().as_str(), &attempt.scheduled(), &locked.expires_at, &State::Queued],
-            ).await?;
-            let Some(row) = decision else { return Ok(Start::Obsolete) };
-            if !column::<bool>(&row, "authorized")? {
-                return Ok(Start::AuthorityEnded);
-            }
-            tx.commit().await?;
-            Ok(Start::Begun(Event { input: Arc::clone(&self.input), attempt }))
-        }).await;
-        result.unwrap_or(Start::Deferred(failure))
     }
 
     pub(crate) async fn extend(&self, database: &PlatformDatabase) -> Result<bool, DbError> {

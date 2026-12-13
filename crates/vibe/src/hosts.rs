@@ -57,7 +57,8 @@ use tower::ServiceExt;
 
 use crate::api::{self, Api, ApiHost, Caller, Callers, Unidentified};
 use crate::dashboard;
-use crate::ingress::{self, Answered, Ingress, Known, REQUEST_ID_HEADER};
+use crate::ingress::{self, Answered, Ingress, JobOutcome, Known, REQUEST_ID_HEADER};
+use crate::jobs::{Deferral, Dispatch, ResultOfRun};
 use crate::log::{self, RequestFacts};
 use crate::oidc;
 use crate::origin::{API_NAME, AUTH_NAME, DASHBOARD_NAME, Reached};
@@ -389,16 +390,31 @@ where
     recorded(&id, &method, &path, served).await
 }
 
+/// A Job has the same request span as HTTP and its own typed outcome.
+pub(crate) async fn job(
+    ingress: &Ingress,
+    database: &crate::platform_db::PlatformDatabase,
+    dispatch: Dispatch<'_>,
+) -> ResultOfRun {
+    let Ok(id) = RequestId::fresh() else {
+        return ResultOfRun::Later(Deferral::Dispatch);
+    };
+    let served = ingress.serve_job(database, dispatch, &id);
+    recorded(&id, JobOutcome::METHOD.as_str(), JobOutcome::PATH, served)
+        .await
+        .result()
+}
+
 /// What every request answered goes through, once: `served` runs inside the
 /// request's span (every record made while it is served carries the id; the
 /// span goes with the future across awaits, never held as a guard), then
 /// the `request` record is written and the request named on its answer.
-async fn recorded<B>(
+async fn recorded<T: Recorded>(
     id: &RequestId,
     method: &str,
     path: &str,
-    served: impl Future<Output = Answered<B>>,
-) -> hyper::Response<B> {
+    served: impl Future<Output = Answered<T>>,
+) -> T {
     let span = log::request_span(id.as_str());
     let answered = tracing::Instrument::instrument(served, span).await;
     let known = Known {
@@ -433,8 +449,59 @@ log::record_type! {
     }
 }
 
-/// Writes the request record, then names the request on its answer.
-fn finish_as_it_is<B>(known: &Known<'_>, response: hyper::Response<B>) -> hyper::Response<B> {
+/// The observation of an answer is separate from how it was made.
+trait Recorded {
+    fn status_code(&self) -> StatusCode;
+    fn limit(&self) -> Option<crate::boundary::EndLimit>;
+    fn served_static(&self) -> bool {
+        false
+    }
+    fn identify(&mut self, _id: &str) {}
+}
+
+impl<B> Recorded for hyper::Response<B> {
+    fn status_code(&self) -> StatusCode {
+        self.status()
+    }
+
+    fn limit(&self) -> Option<crate::boundary::EndLimit> {
+        self.extensions()
+            .get::<crate::ingress::LimitReached>()
+            .map(|reached| reached.0)
+    }
+
+    fn served_static(&self) -> bool {
+        self.extensions()
+            .get::<crate::ingress::StaticServed>()
+            .is_some()
+    }
+
+    fn identify(&mut self, id: &str) {
+        if let Ok(id) = hyper::header::HeaderValue::from_str(id) {
+            self.headers_mut().insert(
+                hyper::header::HeaderName::from_static(REQUEST_ID_HEADER),
+                id,
+            );
+        }
+    }
+}
+
+impl Recorded for JobOutcome {
+    fn status_code(&self) -> StatusCode {
+        self.status()
+    }
+
+    fn limit(&self) -> Option<crate::boundary::EndLimit> {
+        if let Self::Limited(limit) = self {
+            Some(*limit)
+        } else {
+            None
+        }
+    }
+}
+
+/// Writes the request record, then names the request on an HTTP answer.
+fn finish_as_it_is<T: Recorded>(known: &Known<'_>, mut response: T) -> T {
     log::report(&RequestServed {
         request: known.request,
         application: known.application.map(|name| name.as_str()),
@@ -442,23 +509,11 @@ fn finish_as_it_is<B>(known: &Known<'_>, response: hyper::Response<B>) -> hyper:
         user: known.user,
         method: known.method,
         path: known.path,
-        status: response.status().as_u16(),
-        limit: response
-            .extensions()
-            .get::<crate::ingress::LimitReached>()
-            .map(|reached| reached.0),
-        r#static: response
-            .extensions()
-            .get::<crate::ingress::StaticServed>()
-            .is_some(),
+        status: response.status_code().as_u16(),
+        limit: response.limit(),
+        r#static: response.served_static(),
     });
-    let mut response = response;
-    if let Ok(id) = hyper::header::HeaderValue::from_str(known.request) {
-        response.headers_mut().insert(
-            hyper::header::HeaderName::from_static(REQUEST_ID_HEADER),
-            id,
-        );
-    }
+    response.identify(known.request);
     response
 }
 

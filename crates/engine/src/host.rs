@@ -145,6 +145,11 @@ impl EngineHostOps {
     }
 
     pub async fn uncaught(&self, reason: &str) {
+        // Runtime errors can include a Job's private payload. Only the
+        // typed failure or Limit may cross the engine boundary.
+        if self.job.is_some() {
+            return;
+        }
         let kept = boundary::cut_copy(reason, boundary::UNCAUGHT_BYTES);
         if !boundary::send_engine_event(
             &self.events,
@@ -866,6 +871,11 @@ impl OperationsHandler for EngineHostOps {
                 return Box::pin(std::future::ready(to_runtime(no_request_answer())));
             }
             self.failed.store(true, Ordering::SeqCst);
+            // Mark the failure synchronously, before the glue completes
+            // the runtime's response. A Job supplies no exception details.
+            if self.job.is_some() {
+                return Box::pin(std::future::ready(to_runtime(said(&OkAnswer { ok: () }))));
+            }
             let reason = object_of::<UncaughtArgs>(&args)
                 .error
                 .map(|error| match self.bundle {

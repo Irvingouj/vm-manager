@@ -3,7 +3,7 @@
 
 mod delivery;
 
-pub(crate) use delivery::{Claim, Start};
+pub(crate) use delivery::{Claim, Dispatch, Start};
 
 use std::time::Duration;
 

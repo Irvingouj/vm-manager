@@ -29,6 +29,7 @@ use crate::engine_processes::ProcessEngine;
 use crate::gateway::{Gateway, Transactions};
 use crate::limits::{Current, LimitSet};
 use crate::log;
+use crate::origin::{Address, Host, Scheme};
 use crate::registry::{ApplicationName, Declared, Serving, Stop};
 use crate::shares::{Kind, Mentions, Place, Places};
 use crate::storage::bodies::{Bodies, Held};
@@ -130,6 +131,39 @@ pub enum Outcome {
     RetryAfter(u64),
     Stopped {
         given: bool,
+    },
+}
+
+impl Outcome {
+    pub(crate) fn given(&self) -> bool {
+        match self {
+            Self::Answered(_) | Self::Failed | Self::Limit(_) => true,
+            Self::RetryAfter(_) => false,
+            Self::Stopped { given } => *given,
+        }
+    }
+
+    /// A disable before the answer wins, retaining whether code ran.
+    pub(crate) fn after_stop(self, stop: &Stop) -> Self {
+        if stop.is_stopped() {
+            Self::Stopped {
+                given: self.given(),
+            }
+        } else {
+            self
+        }
+    }
+}
+
+/// A Job's event comes only from its committed start in `InFlight`.
+/// Only an HTTP request can supply a body or its first-read signal.
+pub(crate) enum Invocation<'a> {
+    Http {
+        request: Incoming,
+        asked: AskedSignal,
+    },
+    Job {
+        domain: &'a str,
     },
 }
 
@@ -276,15 +310,12 @@ impl RequestRunner {
         engine_stopped && tasks_stopped
     }
 
-    /// Runs one request to its end. `asked` says when its body is first
-    /// asked for: held by the request's body streams, which give the signal
-    /// when the body's stream is taken (`BodyStreams::watch_asked`).
-    pub async fn run(
+    /// Runs one HTTP request or committed Job attempt to its end.
+    pub(crate) async fn run(
         &self,
         in_flight: Arc<InFlight>,
         serving: Arc<Serving>,
-        request: Incoming,
-        asked: AskedSignal,
+        invocation: Invocation<'_>,
     ) -> Outcome {
         if in_flight.stop.is_stopped() {
             end_request(&in_flight);
@@ -314,8 +345,7 @@ impl RequestRunner {
         };
 
         let streams = Arc::new(BodyStreams::new());
-        streams.watch_asked(asked);
-        let Some((request, request_body)) = split_request(request, &streams) else {
+        let Some((request, request_body)) = split_request(invocation, &in_flight, &streams) else {
             end_request(&in_flight);
             return Outcome::Failed;
         };
@@ -327,11 +357,7 @@ impl RequestRunner {
         // keeps the original request identity and the rest of InFlight.
         // A process transport needs these independent, serializable values.
         let head = RequestHead {
-            // A separate process owns this bounded copy of the event.
-            job: match &in_flight.origin {
-                crate::jobs::Origin::Job(event) => Some(Box::new(event.wire())),
-                _ => None,
-            },
+            job: request.job,
             request: in_flight.request.to_string(),
             version: version.clone(),
             // The engine's copy of the User: its thread owns what it is told.
@@ -764,6 +790,7 @@ pub enum IncomingBody {
 
 /// The request as Ingress handed it, without its body.
 struct SplitRequest {
+    job: Option<Box<boundary::JobEvent>>,
     method: RequestMethod,
     url: String,
     headers: Vec<HeaderText>,
@@ -772,9 +799,44 @@ struct SplitRequest {
 /// The request's head and its body as the boundary carries them; none when
 /// the body's stream cannot be made.
 fn split_request(
-    request: Incoming,
+    invocation: Invocation<'_>,
+    flight: &InFlight,
     streams: &Arc<BodyStreams>,
 ) -> Option<(SplitRequest, BoundaryBody)> {
+    use crate::jobs::Origin;
+
+    let request = match (invocation, &flight.origin) {
+        (Invocation::Job { domain }, Origin::Job(event)) => {
+            // Retain the existing engine protocol. Only the event selects
+            // the Job handler. These fields have no routing authority.
+            let host = format!("{}.{}", flight.application, domain);
+            let url = Address {
+                scheme: Scheme::Http,
+                host: Host::Name(&host),
+                port: None,
+                path: "/",
+            }
+            .text();
+            return Some((
+                SplitRequest {
+                    job: Some(Box::new(event.wire())),
+                    method: RequestMethod::Post,
+                    url,
+                    headers: vec![HeaderText {
+                        name: hyper::header::HOST.as_str().to_owned(),
+                        value: host,
+                    }],
+                },
+                BoundaryBody::None,
+            ));
+        }
+        (Invocation::Http { request, asked }, Origin::Local | Origin::Foreground(_)) => {
+            streams.watch_asked(asked);
+            request
+        }
+        (Invocation::Http { .. }, Origin::Job(_))
+        | (Invocation::Job { .. }, Origin::Local | Origin::Foreground(_)) => return None,
+    };
     let Incoming {
         method,
         url,
@@ -789,6 +851,7 @@ fn split_request(
     };
     Some((
         SplitRequest {
+            job: None,
             method,
             url,
             headers,

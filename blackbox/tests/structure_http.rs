@@ -1938,3 +1938,145 @@ fn a_path_written_by_hand_is_found_in_every_spelling() {
         ]
     );
 }
+
+/// The Scheduler consumes a typed decision, never the HTTP compatibility
+/// fields written to the request log. Inspect imports (including aliases
+/// and globs), qualified paths and access to inferred response values.
+fn scheduler_http(code: &str) -> std::collections::BTreeSet<String> {
+    use syn::visit::{self, Visit};
+
+    #[derive(Default)]
+    struct Check(std::collections::BTreeSet<String>);
+
+    impl Check {
+        fn response_member(&mut self, member: &syn::Ident) {
+            let name = member.to_string();
+            if matches!(
+                name.as_str(),
+                "status"
+                    | "status_mut"
+                    | "headers"
+                    | "headers_mut"
+                    | "extensions"
+                    | "extensions_mut"
+            ) {
+                self.0.insert(name);
+            }
+        }
+    }
+
+    impl<'ast> Visit<'ast> for Check {
+        fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+            let name = ident.to_string();
+            if matches!(
+                name.as_str(),
+                "axum"
+                    | "hyper"
+                    | "http"
+                    | "http_body"
+                    | "http_body_util"
+                    | "StatusCode"
+                    | "HeaderMap"
+                    | "Extensions"
+            ) {
+                self.0.insert(name);
+            }
+        }
+
+        fn visit_path(&mut self, path: &'ast syn::Path) {
+            let mut segments = path.segments.iter().rev();
+            if let (Some(method), Some(owner)) = (segments.next(), segments.next()) {
+                if owner.ident == "Request"
+                    && matches!(
+                        method.ident.to_string().as_str(),
+                        "new" | "builder" | "post" | "from_parts"
+                    )
+                {
+                    self.0.insert(format!("Request::{}", method.ident));
+                }
+                if owner.ident == "Response" {
+                    self.response_member(&method.ident);
+                }
+            }
+            visit::visit_path(self, path);
+        }
+
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            self.response_member(&call.method);
+            visit::visit_expr_method_call(self, call);
+        }
+
+        fn visit_expr_field(&mut self, field: &'ast syn::ExprField) {
+            if let syn::Member::Named(member) = &field.member {
+                self.response_member(member);
+            }
+            visit::visit_expr_field(self, field);
+        }
+    }
+
+    let mut check = Check::default();
+    check.visit_file(&syn::parse_file(code).expect("Scheduler parses"));
+    check.0
+}
+
+#[test]
+fn scheduler_http_check_finds_imports_construction_and_inferred_response_access() {
+    let sample = r#"
+        use ::http::{Request as R, StatusCode as Code};
+        use axum::body::*;
+        fn schedule() {
+            let request = Request::post("/");
+            let other = hyper::Request::builder();
+            request.extensions_mut().insert(job);
+            let headers = response.headers();
+            match response.status() {}
+            let _ = parts.extensions;
+        }
+    "#;
+    let found = scheduler_http(sample);
+    assert_eq!(
+        found.into_iter().collect::<Vec<_>>(),
+        [
+            "Request::builder",
+            "Request::post",
+            "StatusCode",
+            "axum",
+            "extensions",
+            "extensions_mut",
+            "headers",
+            "http",
+            "hyper",
+            "status",
+        ]
+    );
+    assert!(
+        scheduler_http(
+            r#"
+        use crate::jobs::{Claim, ResultOfRun};
+        fn schedule(job: Claim) -> ResultOfRun {
+            // http::Request::post("/")
+            let note = "response.status()";
+            dispatch(job)
+        }
+    "#
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn the_scheduler_neither_builds_http_requests_nor_interprets_http_responses() {
+    let mut checked = 0;
+    for (file, code) in sources() {
+        if file == "crates/vibe/src/scheduler.rs" || file.starts_with("crates/vibe/src/scheduler/")
+        {
+            checked += 1;
+            let found = scheduler_http(&code);
+            assert!(
+                found.is_empty(),
+                "{file} uses {found:?}. Dispatch held work and match its typed outcome in the Scheduler."
+            );
+        }
+    }
+    assert!(checked > 0, "Scheduler source not found");
+}

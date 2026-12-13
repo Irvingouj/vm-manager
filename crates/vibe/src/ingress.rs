@@ -1,4 +1,6 @@
-//! Ingress: takes an HTTP request off the wire and answers it.
+//! Ingress admits Application requests and internal Jobs through the same
+//! access and Version checks. Only HTTP follows the steps below. A Job
+//! arrives with a refreshed User and a borrowed reservation (see `job`).
 //!
 //! In order (blackbox/CONTRACT.md, "Responses the program itself gives"):
 //! a request id; the `Host`; a malformed stand-in sign-in ([`SignIn`]);
@@ -47,6 +49,12 @@
 //! a `HEAD`, `204` or `304` answer has no body on the wire
 //! (blackbox/CONTRACT.md, "What an Application is handed").
 
+mod admission;
+mod job;
+
+use admission::{Prepared, Refusal};
+pub(crate) use job::JobOutcome;
+
 use std::error::Error;
 use std::sync::Arc;
 
@@ -60,26 +68,25 @@ use hyper::header::{CONTENT_LENGTH, HOST, HeaderName, HeaderValue, SET_COOKIE, T
 use hyper::http::request::Parts;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use tokio::sync::mpsc;
-use tokio_postgres::error::SqlState;
 
 use crate::api::Api;
-use crate::app_logs::{Collected, Logs};
+use crate::app_logs::Logs;
 use crate::body_streams::REQUEST_BODY_FAILED;
 use crate::boundary::{
     Asked, AskedChannel, BodyAsked, BodyMessage, EndLimit, HeaderText, RequestMethod,
 };
 use crate::cookies;
-use crate::gateway::Transactions;
-use crate::jobs::{Authority, Claim, Origin, ResultOfRun, Start};
+use crate::jobs::{Authority, Origin};
 use crate::log;
 use crate::oidc::sessions::Current;
 use crate::oidc::{Oidc, asks_for_a_page, pages, signs_in_to};
 use crate::origin::{AUTH_NAME, Address, Host, Public, Scheme, from_another_origin};
-use crate::platform_groups::Reach;
-use crate::registry::{ApplicationName, ForRequest, Found, Registry};
+use crate::registry::{ApplicationName, Registry};
 use crate::request_id::RequestId;
-use crate::resources::{Resources, read_back_deadline};
-use crate::runner::{AnswerBody, InFlight, Incoming, IncomingBody, Outcome, RequestRunner};
+use crate::resources::Resources;
+use crate::runner::{
+    AnswerBody, InFlight, Incoming, IncomingBody, Invocation, Outcome, RequestRunner,
+};
 use crate::sent::{Sent, SentControl, SentStream};
 use crate::sign_in::{
     RESERVED_HEADER_PREFIX, SignIn, SignedIn, not_signed_in_refusal, remove_reserved_headers,
@@ -222,10 +229,9 @@ pub(crate) struct Known<'a> {
     pub(crate) path: &'a str,
 }
 
-/// An answer of [`Ingress::serve`], and what its request's record says of
-/// it beyond the method and the path: `crate::hosts` writes the record.
-pub(crate) struct Answered<B = Sent> {
-    pub(crate) response: Response<B>,
+/// An HTTP response or a Job outcome, with the facts for `crate::hosts`.
+pub(crate) struct Answered<T = Response<Sent>> {
+    pub(crate) response: T,
     pub(crate) application: Option<ApplicationName>,
     pub(crate) version: Option<u64>,
     pub(crate) user: Option<String>,
@@ -475,20 +481,9 @@ impl Ingress {
             Err(refusal) => return finish(&known, *refusal),
         };
         let name = name_under(&host, &self.domain);
-        enum Source {
-            Foreground(Origin),
-            Reserved(Arc<Claim>, Arc<crate::platform_db::PlatformDatabase>),
-        }
-        let (user, source) = if let Some(job) = parts.extensions.remove::<Dispatch>() {
-            if Some(job.claim.application.as_str()) != name || job.user.id != job.claim.user {
-                return finish(&known, no_application());
-            }
-            (job.user, Source::Reserved(job.claim, job.database))
-        } else {
-            match self.foreground(&parts, stated, name, port).await {
-                Ok((user, origin)) => (user, Source::Foreground(origin)),
-                Err(refusal) => return finish(&known, *refusal),
-            }
+        let (user, origin) = match self.foreground(&parts, stated, name, port).await {
+            Ok(identity) => identity,
+            Err(refusal) => return finish(&known, *refusal),
         };
         // After the sign-in: a request from another origin than the
         // Application's own is refused, its code not run.
@@ -509,139 +504,38 @@ impl Ingress {
                 ),
             );
         }
-        // The Application as memory holds it (no round trip to the
-        // platform database): who can open it and which Version serves.
-        // Memory that does not know it now (a write whose answer was lost)
-        // reads it back, and nothing is served on a guess meanwhile.
-        let application = name.and_then(|n| ApplicationName::new(n).ok());
-        // All the readings of this request share one limit, from the first.
-        let mut deadline: Option<tokio::time::Instant> = None;
-        let ForRequest {
-            mut found,
-            mut stop,
-        } = match &application {
-            Some(name) => self.registry.find_for_request(name),
-            None => ForRequest {
-                found: Found::NoSuchApplication,
-                stop: None,
-            },
+        let Some(name) = name.and_then(|n| ApplicationName::new(n).ok()) else {
+            return finish(
+                &Known {
+                    user: Some(user.id.as_str()),
+                    ..known
+                },
+                no_application(),
+            );
         };
-        if let (Found::NotKnown, Some(name)) = (&found, &application) {
-            let until = *deadline.get_or_insert_with(read_back_deadline);
-            found = match self.registry.read_back(name, until).await {
-                // Still not held (a forgetting while it was read): not
-                // known, never a guess.
-                Ok(_) => {
-                    let again = self.registry.find_for_request(name);
-                    stop = again.stop;
-                    again.found
-                }
-                Err(error) => {
-                    // A write on its way is no failure: it is waited out by
-                    // asking again at a later request.
-                    if error.code() != Some(&SqlState::LOCK_NOT_AVAILABLE) {
-                        log::report(&crate::platform_db::PlatformDatabaseFailed {
-                            error: error.to_string(),
-                        });
+        let admitted = match self.admit(&name, &user).await {
+            Ok(admitted) => admitted,
+            Err(refusal) => {
+                let known = Known {
+                    user: Some(user.id.as_str()),
+                    application: (!matches!(refusal, Refusal::Missing)).then_some(&name),
+                    ..known
+                };
+                let answer = match refusal {
+                    Refusal::Missing => no_application(),
+                    Refusal::Unknown => application_unknown(),
+                    Refusal::NotShared if asks_for_a_page(&parts) => {
+                        self.not_shared_page(&name, user.id.as_str(), port).await
                     }
-                    Found::NotKnown
-                }
-            };
-        }
-        let kept = match found {
-            Found::Known(kept) => kept,
-            Found::NotKnown => {
-                let known = Known {
-                    user: Some(user.id.as_str()),
-                    application: application.as_ref(),
-                    ..known
+                    Refusal::NotShared => not_shared(&name),
+                    Refusal::Disabled => {
+                        self.disabled_answer(&parts, &name, user.id.as_str(), port)
+                            .await
+                    }
                 };
-                return finish(&known, application_unknown());
-            }
-            Found::NoSuchApplication => {
-                let known = Known {
-                    user: Some(user.id.as_str()),
-                    ..known
-                };
-                return finish(&known, no_application());
+                return finish(&known, answer);
             }
         };
-        // One not shared with the User is the `403`, before the Application
-        // is handed anything, and before its serving Version is looked for.
-        // While it hangs on the members of a Group of the platform memory
-        // does not know (a write whose answer was lost), `503` as for an
-        // Application memory does not know: nobody is served on a guess.
-        let opens = if self.decides_opening {
-            kept.opens(&user, &self.registry.membership())
-        } else {
-            Reach::In
-        };
-        if let (Reach::Unknown, Some(name)) = (opens, &application) {
-            let known = Known {
-                user: Some(user.id.as_str()),
-                application: Some(name),
-                ..known
-            };
-            return finish(&known, application_unknown());
-        }
-        if opens == Reach::Out
-            && let Some(name) = &application
-        {
-            let known = Known {
-                user: Some(user.id.as_str()),
-                application: Some(name),
-                ..known
-            };
-            let answer = if asks_for_a_page(&parts) {
-                self.not_shared_page(name, user.id.as_str(), port).await
-            } else {
-                not_shared(name)
-            };
-            return finish(&known, answer);
-        }
-        // Disabled by a Platform administrator: told so, after the `403`
-        // (only someone who can open it learns it) and before whether a
-        // Version serves. Nothing of its code runs.
-        if let Some(name) = &application
-            && kept.disabled()
-        {
-            let known = Known {
-                user: Some(user.id.as_str()),
-                application: Some(name),
-                ..known
-            };
-            let answer = self
-                .disabled_answer(&parts, name, user.id.as_str(), port)
-                .await;
-            return finish(&known, answer);
-        }
-        // Memory knows it, so it was answered with its stop.
-        let stop = stop.unwrap_or_default();
-        // The request holds this Version until it ends, whatever is sent
-        // meanwhile.
-        let Some(serving) = kept.serving().map(Arc::clone) else {
-            let known = Known {
-                user: Some(user.id.as_str()),
-                ..known
-            };
-            return finish(&known, no_application());
-        };
-        // The Grants memory does not know on the Resources this Version
-        // declares are read back before any of its code runs, so that once a
-        // write of them is settled the next request's operations are decided
-        // by the Grants the database has. With nothing forgotten this costs
-        // one atomic load. Readings not done in time leave those Grants not
-        // known: their operations are refused `grants-unknown`.
-        if self.resources.any_grants_unknown() {
-            let until = *deadline.get_or_insert_with(read_back_deadline);
-            for declared in serving.declared.resources.keys() {
-                if let Some(resource) = self.resources.get(declared)
-                    && !resource.grants_known()
-                {
-                    self.resources.read_back(&resource, until).await;
-                }
-            }
-        }
         // The request's stated length, read here for the request: a put of
         // its own body checks the file's bound against it before a byte is
         // read ("Storage: Bounds"). The `413` it may call for is answered
@@ -651,47 +545,7 @@ impl Ingress {
             .get(CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok())
             .and_then(|text| text.trim().parse::<u64>().ok());
-        let origin = match source {
-            Source::Foreground(origin) => origin,
-            Source::Reserved(claim, database) => {
-                if !serving.declared.jobs.contains(claim.name()) {
-                    return finish(&known, no_application());
-                }
-                match claim.begin(&database, id).await {
-                    Start::Begun(event) => Origin::Job(event),
-                    Start::AuthorityEnded => return finish(&known, not_signed_in_refusal()),
-                    Start::Obsolete => {
-                        let mut response = not_signed_in_refusal();
-                        response.extensions_mut().insert(ResultOfRun::Obsolete);
-                        return finish(&known, response);
-                    }
-                    Start::Deferred(cause) => {
-                        let mut response = unavailable();
-                        response.extensions_mut().insert(ResultOfRun::Later(cause));
-                        return finish(&known, response);
-                    }
-                }
-            }
-        };
-        let in_flight = Arc::new(InFlight {
-            origin,
-            request: id.shared(),
-            user,
-            application: serving.application.clone(),
-            version: serving.version,
-            declared: Arc::clone(&serving.declared),
-            transactions: Transactions::default(),
-            collected: Collected::default(),
-            bodies: std::sync::Arc::new(crate::storage::bodies::Bodies::default()),
-            calls: std::sync::Arc::new(crate::gateway::RequestCalls),
-            // The request's stated length: a put of its own body checks
-            // the file's bound against it before a byte is read.
-            content_length: stated_length,
-            streams: std::sync::OnceLock::new(),
-            stop,
-            fetches: crate::outbound::Turns::default(),
-            ends: std::sync::OnceLock::new(),
-        });
+        let Prepared { in_flight, serving } = admitted.prepare(id, user, origin, stated_length);
         let known = Known {
             user: Some(in_flight.user.id.as_str()),
             application: Some(&in_flight.application),
@@ -815,7 +669,14 @@ impl Ingress {
         let answering = control.as_ref().map(SentControl::answering);
         let outcome = self
             .runner
-            .run(Arc::clone(&in_flight), serving, request, asked_tx)
+            .run(
+                Arc::clone(&in_flight),
+                serving,
+                Invocation::Http {
+                    request,
+                    asked: asked_tx,
+                },
+            )
             .await;
         drop(answering);
         // How the body ended, when it has: a failure found before the
@@ -823,20 +684,8 @@ impl Ingress {
         // code did; one found later ends the connection, which the client
         // can tell by the `content-length` it was promised.
         let body_failed = pump.as_ref().and_then(Pump::ended);
-        let ran = matches!(
-            outcome,
-            Outcome::Answered(_)
-                | Outcome::Failed
-                | Outcome::Limit(_)
-                | Outcome::Stopped { given: true }
-        );
-        // Disabled while it was in flight, whatever its code did: answered
-        // as a disabled Application is, unless its answer had begun to go.
-        let outcome = if in_flight.stop.is_stopped() {
-            Outcome::Stopped { given: ran }
-        } else {
-            outcome
-        };
+        let outcome = outcome.after_stop(&in_flight.stop);
+        let ran = outcome.given();
         let platform_answer = match body_failed {
             Some(BodyEnd::TooLarge) => Some((
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -998,37 +847,25 @@ impl Ingress {
         // made now and handed over without waiting, before the request
         // record. The head is decided now; a body it streams goes on after
         // this, and the records do not wait for it.
-        if matches!(in_flight.origin, Origin::Job(_)) {
-            response.extensions_mut().insert(Attempted);
-        }
         if ran {
-            self.logs.request_ended(
+            self.account(
                 &in_flight,
                 &parts.method,
                 parts.uri.path(),
                 response.status(),
             );
             response.extensions_mut().insert(GivenToCode);
-            if let Some(usage) = &self.usage {
-                usage.count(&in_flight.application, in_flight.user.id.as_str());
-            }
         }
         finish(&known, response)
     }
-}
 
-/// Internal request extension; no path, header or body constructs one.
-#[derive(Clone)]
-pub(crate) struct Dispatch {
-    pub user: User,
-    pub claim: Arc<Claim>,
-    pub database: Arc<crate::platform_db::PlatformDatabase>,
+    fn account(&self, in_flight: &InFlight, method: &Method, path: &str, status: StatusCode) {
+        self.logs.request_ended(in_flight, method, path, status);
+        if let Some(usage) = &self.usage {
+            usage.count(&in_flight.application, in_flight.user.id.as_str());
+        }
+    }
 }
-
-/// Present on every reply after the durable start, including a runner
-/// refusal. Before it a transient failure spends no attempt.
-#[derive(Clone)]
-pub(crate) struct Attempted;
 
 /// The one label a lower-case `host` has under `domain` (`api` for
 /// `api.<domain>`); `None` for the domain itself, for a deeper name and for
@@ -1190,8 +1027,13 @@ log::record_type! {
 /// Application's name are kept past the request's own values: the id is
 /// copied (once a request, for its record), the name's `Arc` shared.
 fn finish<B: Into<Sent>>(known: &Known<'_>, response: Response<B>) -> Answered {
+    answer(known, response.map(Into::into))
+}
+
+fn answer<T>(known: &Known<'_>, response: T) -> Answered<T> {
+    // The request record outlives the handler and needs its own User id.
     Answered {
-        response: response.map(Into::into),
+        response,
         application: known.application.cloned(),
         version: known.version,
         user: known.user.map(str::to_owned),

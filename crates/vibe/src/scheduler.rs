@@ -4,14 +4,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
-use http_body_util::Empty;
-use hyper::{Request, StatusCode, header};
 use tokio::task::JoinSet;
 
 use crate::api::Unidentified;
-use crate::ingress::{Dispatch, Ingress};
-use crate::jobs::{Authority, Claim, Deferral, Reason, ResultOfRun};
+use crate::ingress::Ingress;
+use crate::jobs::{Authority, Claim, Deferral, Dispatch, Reason, ResultOfRun};
 use crate::oidc::sessions::Current;
 use crate::platform_db::PlatformDatabase;
 use crate::task::OwnedTask;
@@ -47,13 +44,13 @@ pub fn start(ingress: Arc<Ingress>, database: Arc<PlatformDatabase>) -> OwnedTas
             let ingress = Arc::clone(&ingress);
             let database = Arc::clone(&database);
             workers.spawn(async move {
-                run(ingress, database, Arc::new(claim)).await;
+                run(ingress, database, claim).await;
             });
         }
     })
 }
 
-async fn run(ingress: Arc<Ingress>, database: Arc<PlatformDatabase>, claim: Arc<Claim>) {
+async fn run(ingress: Arc<Ingress>, database: Arc<PlatformDatabase>, claim: Claim) {
     let attempt = dispatch(&ingress, &database, &claim);
     tokio::pin!(attempt);
     // Renew while in the provider or in a long-running handler. Losing
@@ -75,7 +72,7 @@ async fn run(ingress: Arc<Ingress>, database: Arc<PlatformDatabase>, claim: Arc<
     }
 }
 
-async fn current(ingress: &Ingress, claim: &Claim) -> Result<User, ResultOfRun> {
+async fn current<'a>(ingress: &Ingress, claim: &'a Claim) -> Result<Dispatch<'a>, ResultOfRun> {
     let ended = ResultOfRun::Blocked(Reason::Authority);
     let connected = ingress.oidc.as_ref().filter(|o| o.connected().is_some());
     let user = match claim.authority {
@@ -114,55 +111,12 @@ async fn current(ingress: &Ingress, claim: &Claim) -> Result<User, ResultOfRun> 
             }
         }
     };
-    if user.id != claim.user {
-        return Err(ended);
-    }
-    Ok(user)
+    claim.for_user(user).ok_or(ended)
 }
 
-async fn dispatch(
-    ingress: &Ingress,
-    database: &Arc<PlatformDatabase>,
-    claim: &Arc<Claim>,
-) -> ResultOfRun {
-    let user = match current(ingress, claim).await {
-        Ok(user) => user,
-        Err(result) => return result,
-    };
-    let Ok(request) = Request::post("/")
-        .header(
-            header::HOST,
-            format!("{}.{}", claim.application, ingress.domain),
-        )
-        .extension(Dispatch {
-            user,
-            claim: Arc::clone(claim),
-            database: Arc::clone(database),
-        })
-        .body(Empty::<Bytes>::new())
-    else {
-        return ResultOfRun::Blocked(Reason::Access);
-    };
-    let response = crate::hosts::direct(ingress, request).await;
-    if let Some(&result) = response.extensions().get::<ResultOfRun>() {
-        return result;
-    }
-    match response.status() {
-        StatusCode::NO_CONTENT => ResultOfRun::Succeeded,
-        StatusCode::UNAUTHORIZED => ResultOfRun::Blocked(Reason::Authority),
-        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => ResultOfRun::Blocked(Reason::Access),
-        StatusCode::SERVICE_UNAVAILABLE
-            if !response.headers().contains_key(header::RETRY_AFTER) =>
-        {
-            ResultOfRun::Blocked(Reason::Access)
-        }
-        _ if response
-            .extensions()
-            .get::<crate::ingress::Attempted>()
-            .is_some() =>
-        {
-            ResultOfRun::Failed
-        }
-        _ => ResultOfRun::Later(Deferral::Dispatch),
+async fn dispatch(ingress: &Ingress, database: &PlatformDatabase, claim: &Claim) -> ResultOfRun {
+    match current(ingress, claim).await {
+        Ok(job) => crate::hosts::job(ingress, database, job).await,
+        Err(result) => result,
     }
 }
