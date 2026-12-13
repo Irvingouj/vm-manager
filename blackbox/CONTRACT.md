@@ -5243,3 +5243,11 @@ Refuse invalid stored identifiers and counters at the boundary. Do not construct
 Chosen by the agent under ADR 0036, `vibe::job_id::{JobId, RunId}` provide checked `TryFrom<String>` and `as_str()`. These two public types distinguish queue handles from the run ids exposed to Application code. The wire shape remains a string in both cases. A valid noncanonical spelling does not alias another spelling on lookup. Keep request, lease and revision types internal where possible.
 
 As with a damaged schedule, malformed identities or counters required for a due or interrupted occurrence block the damaged row and release its lease under the current lock without incrementing the attempt. Invalid metadata must not be returned as valid work. A valid third attempt interrupted by lease expiry is exhausted. It settles as failed, with no further dispatch, payload or sign-in binding.
+
+### Interrupting a one-off Job
+
+When an Application is disabled after a one-off attempt has started, its Job blocks if attempts remain. Enabling the Application alone cannot dispatch it. Only a successful resume by the original User can retry it. The next attempt keeps the occurrence's run id, scheduled instant and payload, advances the attempt number and uses a new request id and current authority. This includes a blocked one-off stored by v0.1.8. Never grant a new occurrence to a one-off that has already started.
+
+Disabling an Application before dispatch does not spend an attempt. If a third attempt is still pending it remains eligible after resume. An interruption after the third attempt has started exhausts the one-off Job. Settle it as failed with no payload, sign-in binding, lease or next due time. A previously stored exhausted blocked one-off cannot be resumed into new work. Preserve cancellation, at-least-once effects and the refusal of pause while a one-off is running.
+
+Chosen by the agent, the usual invalid-action response (400) also applies to resume of a legacy blocked one-off that has already spent its third attempt. The owner can still cancel it. A pending one-off saved by the previous version just after resume also retains its prior occurrence, even if the old retry flag was cleared. No pending one-off with a run history is a first dispatch.

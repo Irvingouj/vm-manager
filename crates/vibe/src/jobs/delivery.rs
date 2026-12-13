@@ -189,7 +189,7 @@ impl Claim {
                  ORDER BY j.lease_until LIMIT 1 FOR UPDATE",
                 &[&State::Running],
             ).await? && let Some(claim) = Candidate::from_row(&row)?.checked(&tx).await? {
-                claim.complete(&tx, ResultOfRun::Failed).await?;
+                claim.complete(&tx, State::Running, ResultOfRun::Failed).await?;
             }
             tx.execute(
                 "UPDATE jobs SET lease=NULL, lease_until=NULL, reason=NULL,
@@ -198,8 +198,11 @@ impl Claim {
                 &[&State::Running, &State::Failed],
             ).await?;
             let (Ok(lease), Ok(run)) = (LeaseId::fresh(), crate::random::uuid().map(RunId::from)) else { return Ok(None) };
+            // A pending one-off with a run can only retry it. Repair the
+            // flag on claim, including work already resumed by v0.1.8.
             let row = tx.query_opt(
-                "UPDATE jobs SET lease=$1, lease_until=clock_timestamp() + $2::interval, check_after=NULL
+                "UPDATE jobs SET lease=$1, lease_until=clock_timestamp() + $2::interval, check_after=NULL,
+                          retry=retry OR (every_seconds IS NULL AND run_id IS NOT NULL)
                  WHERE seq=(SELECT j.seq FROM jobs j WHERE j.state=$3 AND j.lease IS NULL AND j.next_at <= now()
                              AND (j.check_after IS NULL OR j.check_after <= now())
                              ORDER BY j.next_at, j.seq LIMIT 1 FOR UPDATE)
@@ -266,14 +269,14 @@ impl Claim {
     ) -> Result<(), DbError> {
         within(database, async |client: &mut Client| {
             let tx = writing(client).await?;
-            if tx.query_opt(
+            if let Some(row) = tx.query_opt(
                 // If begin committed but its answer was lost, leave its
                 // running lease for recovery rather than erasing an attempt.
-                "SELECT id FROM jobs WHERE id=$1 AND lease=$2 AND lease_until > clock_timestamp()
+                "SELECT state FROM jobs WHERE id=$1 AND lease=$2 AND lease_until > clock_timestamp()
                    AND (NOT $3 OR state<>$4) FOR UPDATE",
                 &[&self.fence.id.as_str(), &self.fence.lease.as_str(), &matches!(result, ResultOfRun::Later(_)), &State::Running],
-            ).await?.is_some() {
-                self.complete(&tx, result).await?;
+            ).await? {
+                self.complete(&tx, column(&row, "state")?, result).await?;
             }
             tx.commit().await?;
             Ok(())
@@ -281,7 +284,12 @@ impl Claim {
         .await
     }
 
-    async fn complete(&self, tx: &Transaction<'_>, result: ResultOfRun) -> Result<(), DbError> {
+    async fn complete(
+        &self,
+        tx: &Transaction<'_>,
+        locked: State,
+        result: ResultOfRun,
+    ) -> Result<(), DbError> {
         // A transient authority outage is not a dispatch. Preserve the
         // original occurrence and try validating it later.
         let mut retry = false;
@@ -294,9 +302,19 @@ impl Claim {
                 State::Queued
             }
             ResultOfRun::Blocked(why) => {
-                reason = Some(why);
-                outcome = Some(State::Blocked);
-                State::Blocked
+                // A disabled Application may have interrupted an effect.
+                // Only a running attempt has spent the reserved number.
+                let interrupted = locked == State::Running && self.every.is_none();
+                if interrupted && self.event.attempt.next().is_none() {
+                    reason = Some(Reason::Failure);
+                    outcome = Some(State::Failed);
+                    State::Failed
+                } else {
+                    retry = interrupted;
+                    reason = Some(why);
+                    outcome = Some(State::Blocked);
+                    State::Blocked
+                }
             }
             ResultOfRun::Succeeded => {
                 outcome = Some(State::Succeeded);
@@ -332,7 +350,7 @@ impl Claim {
             "UPDATE jobs SET lease=NULL, lease_until=NULL, state=$4, reason=$5,
                check_after=CASE WHEN $8::text IS NULL THEN clock_timestamp() + $13::interval END,
                next_at=CASE WHEN $6::interval IS NULL AND $4=$7 THEN next_at ELSE clock_timestamp() + $6::interval END,
-               retry=CASE WHEN $8::text IS NULL OR $4=$9 THEN retry ELSE $10 END,
+               retry=CASE WHEN $8::text IS NULL OR $4=$9 THEN retry OR $10 ELSE $10 END,
                outcome=CASE WHEN outcome=$11 THEN $8 ELSE outcome END,
                ended_at=CASE WHEN $12 THEN clock_timestamp() END,
                payload_json=CASE WHEN NOT $12 THEN payload_json END,

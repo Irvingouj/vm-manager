@@ -422,6 +422,12 @@ impl Queue<'_> {
                     ).await?;
                 }
                 (Action::Resume, State::Paused | State::Blocked) => {
+                    // v0.1.8 could block an interrupted final attempt.
+                    if job.every_seconds.is_none()
+                        && job.last_run.as_ref().is_some_and(|run| run.attempt.next().is_none())
+                    {
+                        return Ok(Decision::Invalid);
+                    }
                     if !authority.live(&tx, &user.id).await? || !self.admits(app, user, &job.name) { return Ok(Decision::NotAllowed); }
                     let binding = authority.binding(user);
                     let delay = job.every_seconds.map_or(Interval(Duration::ZERO), Every::interval);

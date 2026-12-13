@@ -879,29 +879,175 @@ fn check_damaged_attempts(vm: Vm, db: &OwnDatabase, extra_damage: &str) {
     );
 }
 
-#[test]
-fn an_expired_third_attempt_finishes_without_a_fourth_dispatch() {
-    let (vm, db) = installed();
-    let sql = admin::platform_sql(&vm);
-    let options = vm.options().clone().platform(vm.platform());
-    let payload = json!({"key":"hold-third"}).to_string();
-    let job = submit(
-        &vm.api_as(&alice()),
-        &json!({"name":"fail","payload_json":payload}),
+/// The first transaction has committed, but the handler is still waiting
+/// before it can mark the effect finished.
+fn disable_after_effect(vm: &Vm, db: &OwnDatabase) -> String {
+    let api = vm.api_as(&alice().in_groups(&["original"]));
+    let payload = json!({"key":"deduplicate"}).to_string();
+    let job = submit(&api, &json!({"name":"slow","payload_json":payload}));
+    let first = attempts(db, 1);
+    assert!(first[0]["end"].is_null());
+    admin::disable_ok(vm, APP);
+    let blocked = state(&api, id(&job), "blocked");
+    assert_eq!(blocked["last_run"]["id"], first[0]["id"]);
+    assert_eq!(blocked["last_run"]["attempt"], 1);
+    admin::enable_ok(vm, APP);
+    id(&job).to_owned()
+}
+
+fn assert_retried_effect(vm: &Vm, db: &OwnDatabase, job: &str, groups: &[&str]) {
+    let finished = state(&vm.api_as(&alice()), job, "succeeded");
+    let rows = observe(db);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows[0]["end"].is_null());
+    assert!(rows[1]["end"].is_number());
+    assert_eq!(rows[0]["groups"], json!(["original"]));
+    assert_eq!(rows[1]["groups"], json!(groups));
+    for (index, row) in rows.iter().enumerate() {
+        assert_identity(row, &alice().id);
+        assert_eq!(row["key"], "deduplicate");
+        assert_eq!(row["id"], rows[0]["id"]);
+        assert_eq!(row["scheduledAt"], rows[0]["scheduledAt"]);
+        assert_eq!(row["attempt"], index + 1);
+    }
+    assert_ne!(
+        rows[0]["identity"]["request"],
+        rows[1]["identity"]["request"]
     );
-    let started = attempts(&db, 3);
-    assert_eq!(started[2]["attempt"], 3);
+    assert_eq!(finished["last_run"]["id"], rows[0]["id"]);
+    assert_eq!(finished["last_run"]["attempt"], 2);
+    assert_eq!(
+        finished["last_run"]["request"],
+        rows[1]["identity"]["request"]
+    );
+}
+
+#[test]
+fn only_owner_resume_after_disable_retries_the_same_one_off_effect() {
+    let (vm, db) = installed();
+    let job = disable_after_effect(&vm, &db);
+    let owner = vm.api_as(&alice().in_groups(&["refreshed"]));
+    assert_api_error(
+        &vm.api_as(&bob())
+            .post(&format!("{JOBS}/{job}"), &json!({"action":"resume"})),
+        404,
+        "not-found",
+    );
+    // Check past the ordinary first retry deadline, while enabled.
+    wait::rounds(15, POLL, |_| {
+        assert_eq!(find(jobs(&owner), &job)["state"], "blocked");
+    });
+    assert_eq!(observe(&db).len(), 1);
+    change(&owner, &job, "resume", "queued");
+    assert_retried_effect(&vm, &db, &job, &["refreshed"]);
+}
+
+#[test]
+fn a_blocked_one_off_from_v0_1_8_keeps_its_occurrence_after_resume() {
+    let (vm, db) = installed();
+    let job = disable_after_effect(&vm, &db);
+    let sql = admin::platform_sql(&vm);
+    assert_eq!(
+        sql.batch("UPDATE jobs SET retry=false WHERE state='blocked' RETURNING 1")
+            .len(),
+        1
+    );
+    let vm = vm.restart();
+    change(&vm.api_as(&alice()), &job, "resume", "queued");
+    assert_retried_effect(&vm, &db, &job, &[]);
+}
+
+#[test]
+fn restarting_after_v0_1_8_resumed_a_one_off_keeps_its_occurrence() {
+    let (vm, db) = installed();
+    let job = disable_after_effect(&vm, &db);
+    let options = vm.options().clone().platform(vm.platform());
+    let sql = admin::platform_sql(&vm);
     drop(vm);
+    // The old resume cleared retry even with a previous run. Stop before
+    // changing the row so only the restarted program can see it queued.
     assert_eq!(
         sql.batch(
-            "UPDATE jobs SET lease_until=now() - interval '1 second'
-                          WHERE state='running' AND attempt=3 RETURNING 1"
+            "UPDATE jobs SET retry=false, state='queued', reason=NULL,
+                next_at=now(), revision=revision+1 WHERE state='blocked' RETURNING 1"
         )
         .len(),
         1
     );
     let vm = Vm::start(&options);
-    let failed = state(&vm.api_as(&alice()), id(&job), "failed");
+    assert_retried_effect(&vm, &db, &job, &["original"]);
+}
+
+#[test]
+fn a_spent_blocked_one_off_from_v0_1_8_can_only_be_cancelled() {
+    let (vm, db) = installed();
+    let job = disable_after_effect(&vm, &db);
+    let sql = admin::platform_sql(&vm);
+    assert_eq!(
+        sql.batch(
+            "UPDATE jobs SET retry=false, attempt=3
+                    WHERE state='blocked' RETURNING 1"
+        )
+        .len(),
+        1
+    );
+    let vm = vm.restart();
+    let owner = vm.api_as(&alice());
+    let refusal = owner.post(&format!("{JOBS}/{job}"), &json!({"action":"resume"}));
+    refusal.expect_status(400);
+    assert_eq!(find(jobs(&owner), &job)["state"], "blocked");
+    change(&owner, &job, "cancel", "cancelled");
+    assert_eq!(observe(&db).len(), 1);
+}
+
+#[test]
+fn disabling_before_the_third_attempt_leaves_that_attempt_available() {
+    let (vm, db) = installed();
+    let owner = vm.api_as(&alice());
+    let job = submit(&owner, &json!({"name":"fail"}));
+    let before = attempts(&db, 2);
+    let pending = state(&owner, id(&job), "queued");
+    assert_eq!(pending["last_run"]["attempt"], 2);
+    admin::disable_ok(&vm, APP);
+    let blocked = state(&owner, id(&job), "blocked");
+    assert_eq!(blocked["last_run"]["attempt"], 2);
+    assert_eq!(observe(&db), before);
+    admin::enable_ok(&vm, APP);
+    change(&owner, id(&job), "resume", "queued");
+    let failed = state(&owner, id(&job), "failed");
+    let rows = observe(&db);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2]["id"], before[0]["id"]);
+    assert_eq!(rows[2]["scheduledAt"], before[0]["scheduledAt"]);
+    assert_eq!(rows[2]["attempt"], 3);
+    assert_eq!(
+        failed["last_run"]["request"],
+        rows[2]["identity"]["request"]
+    );
+}
+
+fn hold_third_attempt(vm: &Vm, db: &OwnDatabase) -> (Value, Vec<Value>) {
+    let payload = json!({"key":"hold-third"}).to_string();
+    let job = submit(
+        &vm.api_as(&alice()),
+        &json!({"name":"fail","payload_json":payload}),
+    );
+    let started = attempts(db, 3);
+    assert_eq!(started[2]["attempt"], 3);
+    (job, started)
+}
+
+fn assert_exhausted(vm: &Vm, db: &OwnDatabase, job: &Value, started: &[Value]) {
+    let sql = admin::platform_sql(vm);
+    let api = vm.api_as(&alice());
+    let failed = wait::poll_until(
+        WITHIN,
+        POLL,
+        || find(jobs(&api), id(job)),
+        |j| matches!(j["state"].as_str(), Some("failed" | "blocked")),
+    );
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert!(failed["reason"].as_str().is_some_and(|r| !r.is_empty()));
     assert_eq!(failed["last_run"]["attempt"], 3);
     assert_eq!(failed["last_run"]["id"], started[2]["id"]);
     assert_eq!(
@@ -918,7 +1064,39 @@ fn an_expired_third_attempt_finishes_without_a_fourth_dispatch() {
         .as_deref(),
         Some("1")
     );
+    assert_eq!(observe(db), started);
+}
+
+#[test]
+fn disabling_during_the_third_attempt_exhausts_the_one_off() {
+    let (vm, db) = installed();
+    let (job, started) = hold_third_attempt(&vm, &db);
+    admin::disable_ok(&vm, APP);
+    assert_exhausted(&vm, &db, &job, &started);
+    admin::enable_ok(&vm, APP);
+    vm.api_as(&alice())
+        .post(&format!("{JOBS}/{}", id(&job)), &json!({"action":"resume"}))
+        .expect_status(400);
     assert_eq!(observe(&db), started);
+}
+
+#[test]
+fn an_expired_third_attempt_finishes_without_a_fourth_dispatch() {
+    let (vm, db) = installed();
+    let sql = admin::platform_sql(&vm);
+    let options = vm.options().clone().platform(vm.platform());
+    let (job, started) = hold_third_attempt(&vm, &db);
+    drop(vm);
+    assert_eq!(
+        sql.batch(
+            "UPDATE jobs SET lease_until=now() - interval '1 second'
+                          WHERE state='running' AND attempt=3 RETURNING 1"
+        )
+        .len(),
+        1
+    );
+    let vm = Vm::start(&options);
+    assert_exhausted(&vm, &db, &job, &started);
 }
 
 #[test]
