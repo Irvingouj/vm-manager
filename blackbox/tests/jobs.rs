@@ -19,8 +19,10 @@ use blackbox::resources::revoke;
 use blackbox::scenario::{self, READERS, RESOURCE, Scenario};
 use blackbox::sdk::{self, Built, SDK_REQUEST_TIMEOUT, TempProject, version_body_of};
 use blackbox::sealed::{Dump, Markers};
-use blackbox::sessions::{ADA, Installation, ada, oidc_options, post_as_tool, wait_past};
-use blackbox::sharing::{everyone, remove};
+use blackbox::sessions::{
+    ADA, GRACE, Installation, ada, administered, oidc_options, post_as_tool, wait_past,
+};
+use blackbox::sharing::{add, everyone, group, remove};
 use blackbox::sql::Sql;
 use blackbox::tool::{Machine, bearer, signed_in_as};
 use blackbox::tool_sign_ins::{Challenge, Decision};
@@ -622,6 +624,31 @@ fn enqueue_requires_a_request_a_current_declaration_and_room_for_the_payload() {
         .expect_status(201);
     enqueue(&vm, &alice(), &Value::Null).expect_status(403);
     assert_eq!(jobs(&api).len(), 2);
+}
+
+#[test]
+fn a_load_has_no_foreground_authority_even_for_a_declared_job() {
+    let (vm, db) = installed();
+    let mut version = version_body_of(fixture());
+    version["bundle"] = json!(blackbox::fixture_bundle("calls-at-load.js").replace(
+        r#"invoke("whoami", {})"#,
+        r#"invoke("enqueue", {name: "digest", payload: null})"#,
+    ));
+    vm.api_as(&installer())
+        .send_version(APP, &version)
+        .expect_status(201);
+    let answer = vm.get_as(&alice(), APP, "/").expect_status(200).json();
+    blackbox::expect::assert_refused(
+        &answer["atLoad"]["answered"],
+        "no-request",
+        "enqueue during load",
+    );
+    assert!(
+        admin::platform_sql(&vm)
+            .value("SELECT 1 FROM jobs")
+            .is_none()
+    );
+    assert!(observe(&db).is_empty());
 }
 
 #[test]
@@ -1816,16 +1843,69 @@ fn live_job_capacity_is_per_user_shared_with_enqueue_and_returned_on_cancellatio
 fn connected() -> (Installation, OwnDatabase) {
     let at = Installation::start_with(&[], &[ada()], &["--session-renewal", "2"]);
     let credential = at.tool_credential_for(ADA);
-    post_as_tool(&at, &credential, "/v1/applications", &json!({"name":APP})).expect_status(201);
+    let db = install_jobs(&at, &credential);
+    (at, db)
+}
+
+fn install_jobs(at: &Installation, credential: &str) -> OwnDatabase {
+    post_as_tool(at, credential, "/v1/applications", &json!({"name":APP})).expect_status(201);
     post_as_tool(
-        &at,
-        &credential,
+        at,
+        credential,
         &format!("/v1/applications/{APP}/versions"),
         &version_body_of(fixture()),
     )
     .expect_status(201);
-    let db = own(&at.vm, APP);
+    own(&at.vm, APP)
+}
+
+/// Ada owns the Application. Grace can open it only through devops.
+fn shared_jobs() -> (Installation, OwnDatabase) {
+    let at = Installation::start(&[]);
+    let owner = at.tool_credential_for(ADA);
+    let db = install_jobs(&at, &owner);
+    post_as_tool(
+        &at,
+        &owner,
+        &format!("/v1/applications/{APP}/sharing"),
+        &add(&[group("devops")]),
+    )
+    .expect_status(200);
     (at, db)
+}
+
+#[test]
+fn a_tool_credential_cannot_enqueue_at_an_application_address_or_override_the_browser() {
+    let (at, db) = shared_jobs();
+    let tool = at.tool_credential_for(ADA);
+    let list_owner_jobs = || list(&bearer(&at.vm, JOBS, &tool).send());
+    assert!(list_owner_jobs().is_empty());
+    let url = at.app_url(APP, "/enqueue");
+    let mut browser = at.browser_as(GRACE);
+    let request = browser
+        .request("GET", &url)
+        .header("accept", "application/json")
+        .bearer(&tool);
+    browser.send(&url, &request).expect_status(401);
+    assert!(
+        admin::platform_sql(&at.vm)
+            .value("SELECT 1 FROM jobs")
+            .is_none()
+    );
+
+    at.sign_in(&mut browser, APP, "/");
+    let request = browser
+        .request("GET", &url)
+        .header("accept", "application/json")
+        .bearer(&tool);
+    let job = browser.send(&url, &request).expect_status(200).json();
+    let rows = attempts(&db, 1);
+    assert_identity(&rows[0], GRACE);
+    assert!(list_owner_jobs().is_empty());
+    let grace = at.tool_credential_for(GRACE);
+    let accepted = find(list(&bearer(&at.vm, JOBS, &grace).send()), id(&job));
+    assert_eq!(accepted["user"], GRACE);
+    at.assert_none_in_log(&[tool, grace], "foreground enqueue");
 }
 
 #[test]
@@ -1933,15 +2013,380 @@ fn hold_tool_credentials(holder: &Sql) {
     holder.batch("BEGIN; SELECT 1 FROM tool_credentials FOR UPDATE");
 }
 
-fn wait_for_row_lock(sql: &Sql, holder: &Sql) {
+fn wait_for_row_lock(sql: &Sql, holder: &Sql) -> String {
     let pid = holder.value("SELECT pg_backend_pid()").unwrap();
     let blocked = format!(
-        "SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+        "SELECT pid::text FROM pg_stat_activity WHERE datname=current_database()
            AND {pid}=ANY(pg_blocking_pids(pid))"
     );
-    wait::until("the scheduler waiting for a row lock", WITHIN, POLL, || {
+    wait::until("a reader waiting for a row lock", WITHIN, POLL, || {
         sql.value(&blocked)
+    })
+}
+
+/// A real sign-in refresh writes a new membership list. Keep its change
+/// invisible to ordinary reads until the live authorization check waits.
+/// The newest tool credential belongs to the requesting User, leaving
+/// Ada's independent management sign-in free for concurrent changes.
+fn hold_latest_tool(holder: &Sql) {
+    holder.batch("BEGIN; SET LOCAL lock_timeout='1s'");
+    assert_eq!(
+        holder
+            .batch("SELECT 1 FROM tool_credentials ORDER BY made DESC LIMIT 1 FOR UPDATE")
+            .len(),
+        1
+    );
+}
+
+fn commit_tool_renewal(at: &Installation, holder: &Sql, user: &str) {
+    at.provider.set_groups(user, &["audit"]);
+    let changed = holder.batch(&format!(
+        "UPDATE tool_credentials SET groups=ARRAY['audit'], renewed_at=clock_timestamp()
+         WHERE digest=(SELECT digest FROM tool_credentials ORDER BY made DESC LIMIT 1)
+           AND user_id='{user}' RETURNING 1"
+    ));
+    assert_eq!(changed.len(), 1);
+    holder.batch("COMMIT");
+}
+
+fn schedule_digest(at: &Installation, tool: &str) -> Value {
+    post_as_tool(
+        at,
+        tool,
+        JOBS,
+        &json!({"name":"digest","every_seconds":3600}),
+    )
+    .expect_status(201)
+    .json()
+}
+
+#[test]
+fn a_tool_schedule_uses_the_renewed_groups_when_its_final_check_waited() {
+    let (at, db) = shared_jobs();
+    let tool = at.tool_credential_for(ADA);
+    let sql = admin::platform_sql(&at.vm);
+    let holder = admin::platform_sql(&at.vm);
+    schedule_digest(&at, &tool);
+    hold_latest_tool(&holder);
+    sql.batch("UPDATE jobs SET next_at=now()");
+    wait_for_row_lock(&sql, &holder);
+    assert!(observe(&db).is_empty());
+    assert!(
+        sql.value("SELECT 1 FROM jobs WHERE attempt IS NULL AND request IS NULL")
+            .is_some()
+    );
+    commit_tool_renewal(&at, &holder, ADA);
+
+    let rows = attempts(&db, 1);
+    assert_identity(&rows[0], ADA);
+    assert_eq!(rows[0]["attempt"], 1);
+    assert_eq!(rows[0]["groups"], json!(["audit"]));
+}
+
+#[test]
+fn a_browser_retry_uses_the_renewed_groups_when_its_final_check_waited() {
+    let (at, db) = shared_jobs();
+    let sql = admin::platform_sql(&at.vm);
+    let holder = admin::platform_sql(&at.vm);
+    let mut browser = at.browser_as(ADA);
+    at.sign_in(&mut browser, APP, "/");
+    at.get_json(&mut browser, APP, "/retry").expect_status(200);
+    let first = attempts(&db, 1);
+    assert_eq!(first[0]["groups"], json!(["finance"]));
+    wait::until("failed first attempt", WITHIN, POLL, || {
+        sql.value("SELECT 1 FROM jobs WHERE state='queued' AND attempt=1 AND retry")
     });
+    holder.batch("BEGIN; SET LOCAL lock_timeout='1s'; SELECT 1 FROM sessions WHERE id=(SELECT session_id FROM jobs) FOR UPDATE");
+    sql.batch("UPDATE jobs SET next_at=now()");
+    let before = occurrence(&sql);
+    wait_for_row_lock(&sql, &holder);
+    assert_eq!(observe(&db), first);
+    assert_eq!(occurrence(&sql), before);
+    at.provider.set_groups(ADA, &["audit"]);
+    assert_eq!(
+        holder
+            .batch(
+                "UPDATE sessions SET groups=ARRAY['audit'], renewed_at=clock_timestamp()
+         WHERE id=(SELECT session_id FROM jobs) RETURNING 1"
+            )
+            .len(),
+        1
+    );
+    holder.batch("COMMIT");
+
+    let rows = attempts(&db, 2);
+    assert_identity(&rows[1], ADA);
+    assert_eq!(rows[1]["id"], first[0]["id"]);
+    assert_eq!(rows[1]["scheduledAt"], first[0]["scheduledAt"]);
+    assert_eq!(rows[1]["attempt"], 2);
+    assert_eq!(rows[1]["groups"], json!(["audit"]));
+}
+
+#[derive(Clone, Copy)]
+enum ChangeAtStart {
+    MembershipLost,
+    SharingRemoved,
+    DeclarationRemoved,
+    VersionReplaced,
+}
+
+#[test]
+fn a_group_loss_during_the_final_check_cannot_start_a_job() {
+    change_during_start(ChangeAtStart::MembershipLost);
+}
+
+#[test]
+fn a_share_removed_during_the_final_check_cannot_start_a_job() {
+    change_during_start(ChangeAtStart::SharingRemoved);
+}
+
+#[test]
+fn a_declaration_removed_during_the_final_check_cannot_start_a_job() {
+    change_during_start(ChangeAtStart::DeclarationRemoved);
+}
+
+#[test]
+fn a_replacement_version_still_declaring_the_job_runs_the_unspent_attempt() {
+    change_during_start(ChangeAtStart::VersionReplaced);
+}
+
+fn change_during_start(change: ChangeAtStart) {
+    let (at, db) = shared_jobs();
+    let owner = at.tool_credential_for(ADA);
+    let tool = at.tool_credential_for(GRACE);
+    let sql = admin::platform_sql(&at.vm);
+    let holder = admin::platform_sql(&at.vm);
+    schedule_digest(&at, &tool);
+    hold_latest_tool(&holder);
+    sql.batch("UPDATE jobs SET next_at=now()");
+    wait_for_row_lock(&sql, &holder);
+    assert!(observe(&db).is_empty());
+    let update = |action: &str, body: &Value, status| {
+        bearer(&at.vm, &format!("/v1/applications/{APP}/{action}"), &owner)
+            .method("POST")
+            .json(body)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .expect_status(status);
+        holder.batch("ROLLBACK");
+    };
+    match change {
+        ChangeAtStart::MembershipLost => commit_tool_renewal(&at, &holder, GRACE),
+        ChangeAtStart::SharingRemoved => update("sharing", &remove(&[group("devops")]), 200),
+        ChangeAtStart::DeclarationRemoved => {
+            let mut version = version_body_of(fixture());
+            version["declared_access"]["jobs"] = json!(["retry"]);
+            update("versions", &version, 201);
+        }
+        ChangeAtStart::VersionReplaced => {
+            update("versions", &version_body_of(fixture()), 201);
+            let rows = attempts(&db, 1);
+            assert_identity(&rows[0], GRACE);
+            assert_eq!(rows[0]["attempt"], 1);
+            let request = rows[0]["identity"]["request"].as_str().unwrap();
+            assert_eq!(at.vm.records_of_id(request).request["version"], 2);
+            return;
+        }
+    }
+    assert_blocked_before_start(&sql, &db);
+}
+
+fn assert_blocked_before_start(sql: &Sql, db: &OwnDatabase) {
+    let state = wait::until(
+        "lost authorization or unexpected start",
+        WITHIN,
+        POLL,
+        // A disable can block the Job before the worker releases its place.
+        || {
+            sql.value("SELECT state FROM jobs WHERE (state='blocked' AND lease IS NULL) OR attempt IS NOT NULL")
+        },
+    );
+    assert_eq!(state, "blocked");
+    assert!(
+        sql.value("SELECT 1 FROM jobs WHERE attempt IS NULL AND request IS NULL AND lease IS NULL")
+            .is_some()
+    );
+    assert!(observe(db).is_empty());
+}
+
+fn disable_then_enable(at: &Installation, admin_tool: &str) {
+    for action in ["disable", "enable"] {
+        bearer(
+            &at.vm,
+            &format!("/v1/applications/{APP}/{action}"),
+            admin_tool,
+        )
+        .method("POST")
+        .json(&json!({}))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .expect_status(200);
+    }
+}
+
+#[test]
+fn disable_then_enable_cannot_restore_a_waiting_dispatch() {
+    let at = administered(&[]);
+    let admin_tool = at.tool_credential_for(ADA);
+    let db = install_jobs(&at, &admin_tool);
+    let tool = at.tool_credential_for(ADA);
+    let sql = admin::platform_sql(&at.vm);
+    let holder = admin::platform_sql(&at.vm);
+    let schedule = schedule_digest(&at, &tool);
+    hold_latest_tool(&holder);
+    sql.batch("UPDATE jobs SET next_at=now()");
+    wait_for_row_lock(&sql, &holder);
+    disable_then_enable(&at, &admin_tool);
+    holder.batch("ROLLBACK");
+    assert_blocked_before_start(&sql, &db);
+
+    // Only a fresh request from the owner should allow the first tick.
+    let path = format!("{JOBS}/{}", id(&schedule));
+    post_as_tool(&at, &tool, &path, &json!({"action":"resume"})).expect_status(200);
+    sql.batch("UPDATE jobs SET next_at=now()");
+    let rows = attempts(&db, 1);
+    assert_identity(&rows[0], ADA);
+    assert_eq!(rows[0]["attempt"], 1);
+}
+
+#[test]
+fn disable_then_enable_cannot_restore_a_waiting_browser_enqueue() {
+    let at = administered(&[]);
+    let admin_tool = at.tool_credential_for(ADA);
+    let db = install_jobs(&at, &admin_tool);
+    let sql = admin::platform_sql(&at.vm);
+    let holder = admin::platform_sql(&at.vm);
+    let mut browser = at.browser_as(ADA);
+    at.sign_in(&mut browser, APP, "/");
+    holder.batch("BEGIN; SET LOCAL lock_timeout='1s'; SELECT 1 FROM sessions FOR UPDATE");
+    let (response, waiter) = std::thread::scope(|scope| {
+        let request = scope.spawn(|| at.get_json(&mut browser, APP, "/enqueue"));
+        let waiter = wait_for_row_lock(&sql, &holder);
+        disable_then_enable(&at, &admin_tool);
+        holder.batch("ROLLBACK");
+        (request.join().unwrap(), waiter)
+    });
+    // Disable can answer the request before the transaction finishes.
+    let settled = format!(
+        "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM pg_stat_activity
+          WHERE pid={waiter} AND xact_start IS NOT NULL)"
+    );
+    wait::until(
+        "the stopped enqueue transaction to end",
+        WITHIN,
+        POLL,
+        || sql.value(&settled),
+    );
+    assert!(sql.value("SELECT 1 FROM jobs").is_none());
+    assert!(observe(&db).is_empty());
+    assert_ne!(response.status, 200);
+}
+
+#[test]
+fn a_group_loss_during_browser_enqueue_cannot_create_work() {
+    let (at, db) = shared_jobs();
+    let sql = admin::platform_sql(&at.vm);
+    let holder = admin::platform_sql(&at.vm);
+    let mut browser = at.browser_as(GRACE);
+    at.sign_in(&mut browser, APP, "/");
+    holder.batch(&format!(
+        "BEGIN; SET LOCAL lock_timeout='1s';
+        SELECT 1 FROM sessions WHERE user_id='{GRACE}' FOR UPDATE"
+    ));
+    let response = std::thread::scope(|scope| {
+        let request = scope.spawn(|| at.get_json(&mut browser, APP, "/enqueue"));
+        wait_for_row_lock(&sql, &holder);
+        at.provider.set_groups(GRACE, &["audit"]);
+        let changed = holder.batch(&format!(
+            "UPDATE sessions SET groups=ARRAY['audit'], renewed_at=clock_timestamp()
+             WHERE user_id='{GRACE}' RETURNING 1"
+        ));
+        assert_eq!(changed.len(), 1);
+        holder.batch("COMMIT");
+        request.join().unwrap()
+    });
+    assert!((400..500).contains(&response.status), "{}", response.status);
+    assert!(sql.value("SELECT 1 FROM jobs").is_none());
+    assert!(observe(&db).is_empty());
+}
+
+fn post_during_renewal(at: &Installation, user: &str, target: &str, body: &Value) -> Response {
+    let sql = admin::platform_sql(&at.vm);
+    let holder = admin::platform_sql(&at.vm);
+    let tool = at.tool_credential_for(user);
+    hold_latest_tool(&holder);
+    std::thread::scope(|scope| {
+        let request = scope.spawn(|| post_as_tool(at, &tool, target, body));
+        wait_for_row_lock(&sql, &holder);
+        commit_tool_renewal(at, &holder, user);
+        request.join().unwrap()
+    })
+}
+
+#[test]
+fn a_group_loss_during_submit_cannot_create_work() {
+    let (at, db) = shared_jobs();
+    let sql = admin::platform_sql(&at.vm);
+    let schedule = json!({"name":"digest","every_seconds":3600});
+    let response = post_during_renewal(&at, GRACE, JOBS, &schedule);
+    assert_api_error(&response, 404, "not-found");
+    assert!(sql.value("SELECT 1 FROM jobs").is_none());
+    assert!(observe(&db).is_empty());
+}
+
+#[test]
+fn a_group_loss_during_resume_cannot_replace_the_binding() {
+    let (at, db) = shared_jobs();
+    let sql = admin::platform_sql(&at.vm);
+    let original = at.tool_credential_for(GRACE);
+    let job = schedule_digest(&at, &original);
+    let path = format!("{JOBS}/{}", id(&job));
+    post_as_tool(&at, &original, &path, &json!({"action":"pause"})).expect_status(200);
+    sql.batch("CREATE TEMP TABLE paused AS SELECT revision, tool_digest FROM jobs");
+    let response = post_during_renewal(&at, GRACE, &path, &json!({"action":"resume"}));
+    assert_api_error(&response, 404, "not-found");
+    assert!(
+        sql.value(
+            "SELECT 1 FROM jobs j, paused p WHERE j.state='paused' AND j.revision=p.revision
+                AND j.tool_digest IS NOT DISTINCT FROM p.tool_digest"
+        )
+        .is_some()
+    );
+    assert!(observe(&db).is_empty());
+}
+
+#[test]
+fn a_group_change_during_submit_and_resume_preserves_the_owners_access() {
+    let (at, db) = shared_jobs();
+    let sql = admin::platform_sql(&at.vm);
+    let schedule = json!({"name":"digest","every_seconds":3600});
+    let job = post_during_renewal(&at, ADA, JOBS, &schedule)
+        .expect_status(201)
+        .json();
+    assert_eq!(job["user"], ADA);
+    let path = format!("{JOBS}/{}", id(&job));
+    let tool = at.tool_credential_for(ADA);
+    post_as_tool(&at, &tool, &path, &json!({"action":"pause"})).expect_status(200);
+
+    // The next sign-in also changes from finance to audit while waiting.
+    at.provider.set_groups(ADA, &["finance"]);
+    let resumed = post_during_renewal(&at, ADA, &path, &json!({"action":"resume"}))
+        .expect_status(200)
+        .json();
+    assert_eq!(id(&resumed), id(&job));
+    assert_eq!(resumed["state"], "queued");
+    assert!(
+        sql.value(
+            "SELECT 1 FROM jobs WHERE tool_digest=(
+        SELECT digest FROM tool_credentials ORDER BY made DESC LIMIT 1)"
+        )
+        .is_some()
+    );
+    sql.batch("UPDATE jobs SET next_at=now()");
+    let rows = attempts(&db, 1);
+    assert_identity(&rows[0], ADA);
+    assert_eq!(rows[0]["groups"], json!(["audit"]));
+    assert_eq!(rows[0]["attempt"], 1);
 }
 
 // Use the database clock and an independent copy of the deadline. A

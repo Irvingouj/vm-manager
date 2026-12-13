@@ -64,7 +64,7 @@ use crate::oidc;
 use crate::origin::{API_NAME, AUTH_NAME, DASHBOARD_NAME, Reached};
 use crate::request_id::RequestId;
 use crate::sent::Sent;
-use crate::sign_in::{SignIn, SignedIn};
+use crate::sign_in::{SignIn, Stated};
 use crate::user::User;
 
 /// Which surface a request's `Host` names.
@@ -296,7 +296,7 @@ impl Callers for Ingress {
     fn identify(
         &self,
         headers: &HeaderMap,
-        stated: SignedIn,
+        stated: Stated,
     ) -> impl Future<Output = Result<Caller, Unidentified>> + Send {
         self.api.identify(headers, stated)
     }

@@ -422,7 +422,7 @@ impl Database {
         self.shared
             .run_authorized(authorized, move |audit| async move {
                 let Some(pool) = own
-                    .pool(&audit.in_flight.facts.application, Level::Read)
+                    .pool(audit.in_flight.facts.application(), Level::Read)
                     .await
                 else {
                     return audit.failed_unsent(Failed::unavailable()).await;
@@ -533,7 +533,7 @@ impl Work {
                     Level::Read
                 };
                 match own
-                    .pool(&self.audit.in_flight.facts.application, level)
+                    .pool(self.audit.in_flight.facts.application(), level)
                     .await
                 {
                     Some(pool) => pool,
@@ -549,8 +549,8 @@ impl Work {
             Err(said) => return said,
         };
         let label = Label {
-            user: &self.audit.in_flight.facts.user.id,
-            application: &self.audit.in_flight.facts.application,
+            user: &self.audit.in_flight.facts.user().id,
+            application: self.audit.in_flight.facts.application(),
             request: &self.audit.in_flight.facts.request,
             actor: self.audit.target.label_actor(self.audit.actor),
         };
@@ -567,7 +567,7 @@ impl Work {
         // is written to the engine process.
         let results = Holding::new(
             &self.statement.results,
-            &self.audit.in_flight.facts.application,
+            self.audit.in_flight.facts.application(),
         );
         let ran = pool
             .run_until(
@@ -591,7 +591,7 @@ impl Work {
             && matches!(self.audit.target, On::Own)
             && outcome.result.is_ok()
         {
-            own.ship(&self.audit.in_flight.facts.application);
+            own.ship(self.audit.in_flight.facts.application());
         }
         let ending = self.ending_of(&outcome);
         self.audit.finish(id, &ending).await;
@@ -627,8 +627,8 @@ impl Audit {
             Err(said) => return said,
         };
         let label = Label {
-            user: &self.in_flight.facts.user.id,
-            application: &self.in_flight.facts.application,
+            user: &self.in_flight.facts.user().id,
+            application: self.in_flight.facts.application(),
             request: &self.in_flight.facts.request,
             actor: Some(self.actor.into()),
         };
@@ -639,7 +639,7 @@ impl Audit {
         let read = tokio::time::timeout_at(
             deadline,
             own.read_history(
-                &self.in_flight.facts.application,
+                self.in_flight.facts.application(),
                 pool,
                 read,
                 label,
@@ -718,7 +718,7 @@ impl Work {
         let written = Verbatim::as_written(&self.statement.sql);
         let results = Holding::new(
             &self.statement.results,
-            &self.audit.in_flight.facts.application,
+            self.audit.in_flight.facts.application(),
         );
         let ran = held
             .run_until(

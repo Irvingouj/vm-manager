@@ -456,7 +456,7 @@ impl Fetch {
             let write = async move {
                 let entry = entry_of(&in_flight.facts, activity, entry_host.as_deref());
                 if let Err(error) = log.refused(&entry, reason).await {
-                    unlogged(&in_flight.facts.application, &error);
+                    unlogged(in_flight.facts.application(), &error);
                 }
                 said
             };
@@ -531,9 +531,9 @@ fn decide(calls: &Calls, target: &Target, from: Option<&str>) -> Option<Refusal>
 fn entry_of<'a>(facts: &'a Facts, activity: Activity, host: Option<&'a str>) -> Entry<'a> {
     Entry {
         request: activity.is_in_flight().then_some(&*facts.request),
-        user: activity.is_in_flight().then_some(&facts.user.id),
-        application: &facts.application,
-        version: VersionNumber::new(facts.version).ok(),
+        user: activity.is_in_flight().then_some(&facts.user().id),
+        application: facts.application(),
+        version: VersionNumber::new(facts.version()).ok(),
         resource: None,
         actor: Actor::User,
         operation: Operation::Fetch,
@@ -663,7 +663,7 @@ impl Work {
                 {
                     Ok(()) => unavailable(),
                     Err(error) => {
-                        unlogged(&self.in_flight.facts.application, &error);
+                        unlogged(self.in_flight.facts.application(), &error);
                         Said::refusal(&redirected(
                             with_host(Refusal::log_unavailable(None), Some(&text)),
                             from,
@@ -676,7 +676,7 @@ impl Work {
             if let Some(refusal) = decision {
                 let entry = self.entry(Some(&text));
                 if let Err(error) = self.log.refused(&entry, refusal.reason).await {
-                    unlogged(&self.in_flight.facts.application, &error);
+                    unlogged(self.in_flight.facts.application(), &error);
                 }
                 return Said::refusal(&refusal);
             }
@@ -684,7 +684,7 @@ impl Work {
             let id = match self.log.begin(&entry).await {
                 Ok(id) => id,
                 Err(error) => {
-                    unlogged(&self.in_flight.facts.application, &error);
+                    unlogged(self.in_flight.facts.application(), &error);
                     return Said::refusal(&redirected(
                         with_host(Refusal::log_unavailable(None), Some(&text)),
                         from,
@@ -717,7 +717,7 @@ impl Work {
                 Hop::Refused(refusal) => {
                     if let Err(error) = self.log.finish_refused(id, refusal.reason, elapsed()).await
                     {
-                        unlogged(&self.in_flight.facts.application, &error);
+                        unlogged(self.in_flight.facts.application(), &error);
                     }
                     let refusal = refusal.redirected_from(from.as_deref());
                     return Said::refusal(&refusal);
@@ -797,7 +797,7 @@ impl Work {
                             if host.is_some() {
                                 let entry = self.entry(host.as_deref());
                                 if let Err(error) = self.log.refused(&entry, refusal.reason).await {
-                                    unlogged(&self.in_flight.facts.application, &error);
+                                    unlogged(self.in_flight.facts.application(), &error);
                                 }
                             }
                             return Said::refusal(&refusal);
@@ -810,7 +810,7 @@ impl Work {
 
     async fn finish(&self, id: i64, ending: &Ending<'_>) {
         if let Err(error) = self.log.finish(id, ending).await {
-            unlogged(&self.in_flight.facts.application, &error);
+            unlogged(self.in_flight.facts.application(), &error);
         }
     }
 
@@ -829,7 +829,7 @@ impl Work {
         let place = tokio::select! {
             biased;
             () = bodies.ended() => return Err(NotPlaced::ended(&self.in_flight)),
-            place = self.calls.program.place(&self.in_flight.facts.application) => place,
+            place = self.calls.program.place(self.in_flight.facts.application()) => place,
         };
         let Some(place) = place else {
             return Err(NotPlaced::Unavailable);
@@ -848,7 +848,7 @@ impl Work {
         let authentication = if let Some(name) = &self.binding {
             let denied = || Hop::Refused(Box::new(secret_unavailable(self.target.authority())));
             if self.calls.itself.list_of() == ListOf::LocalRun
-                || !self.in_flight.facts.declared.secrets.contains(name)
+                || !self.in_flight.facts.declared().secrets.contains(name)
                 || self.headers.iter().any(|(header, _)| {
                     request::credential(header) || header == crate::secrets::API_KEY
                 })
@@ -856,7 +856,7 @@ impl Work {
                 return denied();
             }
             let lookup = self.calls.secrets.header(
-                &self.in_flight.facts.application,
+                self.in_flight.facts.application(),
                 name,
                 self.target.authority(),
             );
@@ -878,7 +878,7 @@ impl Work {
         let connected = tokio::select! {
             biased;
             () = bodies.ended() => return Hop::Ended,
-            connected = wire::connect(&self.target, &self.calls.private, &self.calls.program, &self.in_flight.facts.application, &tls, overall) => connected,
+            connected = wire::connect(&self.target, &self.calls.private, &self.calls.program, self.in_flight.facts.application(), &tls, overall) => connected,
         };
         let stream = match connected {
             Ok(stream) => stream,

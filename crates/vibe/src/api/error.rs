@@ -1204,19 +1204,7 @@ impl IntoResponse for Answer {
     }
 }
 
-/// Why the first step, who is calling, refuses.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum Unidentified {
-    /// Nobody is signed in, or what was presented signs nobody in.
-    #[error("not signed in")]
-    NotSignedIn,
-    /// The platform database cannot be reached.
-    #[error(transparent)]
-    Database(#[from] DbError),
-    /// The identity provider cannot be asked for the Groups.
-    #[error("the company's sign-in cannot be asked")]
-    SignInUnreachable,
-}
+use crate::api_login::Unidentified;
 
 impl Unidentified {
     /// The JSON answer; `None` for the plain-text `401`, which is the same

@@ -106,3 +106,16 @@ The `share_operations` test keeps 64 statements of one Application running on on
 In `host_call_refused_bodies`, eight requests each made 16,000 refused Storage puts. The three measured increases were 11,852, 11,224 and 12,952 KiB with strings and 5,736, 4,936 and 3,600 KiB with streams. Both the program and tests ran under the rig's caps.
 
 Reproduce with `RUST_TEST_NOCAPTURE=1 VIBE_BIN=/absolute/path/to/vibe scripts/test-capped.sh gateway_costs`. For the candidate also run `share_operations` and `host_call_refused_bodies` through the same script. Local logs in `/tmp/vm-functional/155-{compare,repeat,final,pair-baseline}.log`.
+
+## Foreground authority and scheduling
+
+For [Restrict Job enqueue to fresh foreground authority](https://github.com/Irvingouj/vm-manager/issues/156), use five alternating pairs of the same debug builds. Run `VIBE_TEST_THREADS=1 RUST_TEST_NOCAPTURE=1 VIBE_BIN=/absolute/path/to/vibe scripts/test-capped.sh jobs_contention`. Keep the contention and single-client tests separate. The first repeats the earlier four-client queue comparison. The second signs in the same User through OIDC in the tool and browser. One Application declares a Job and serves ordinary requests. Submit schedules one hour in the future, then make browser requests, checking the returned identities and request ids. No provider renewals occurred during measurement.
+
+One warmup for each OIDC path precedes 51 timed requests. The table gives the median across five runs in milliseconds, with the range in parentheses. The additional shared allocation for an HTTP request that can enqueue lets the pending submission retain its own signed-in authority and original stop signal. It can release the request's other resources when the handler ends.
+
+| Request | v0.1.8 median | Candidate median | v0.1.8 p95 | Candidate p95 |
+|---|---:|---:|---:|---:|
+| Tool submission | 1.519 (1.513–1.559) | 1.544 (1.527–1.601) | 1.758 (1.732–1.947) | 1.817 (1.712–1.859) |
+| Browser request | 7.986 (7.758–8.092) | 7.975 (7.767–8.346) | 8.695 (8.392–9.086) | 8.682 (8.319–9.451) |
+
+The median submission took 0.025 ms longer. All four ranges overlap across builds. For the stand-in contention case, the median time to complete 104 submissions was 86.453 ms on v0.1.8 and 86.499 ms with the new checks. All runs admitted 99 additional Jobs after the warmup and refused the five over capacity. Local log in `/tmp/vm-functional/156-compare.log`.

@@ -270,6 +270,42 @@ pub fn signs_in_to(name: &str) -> Option<ApplicationName> {
     }
 }
 
+/// A session checked with the cookie for one Application. Looking up
+/// a stored session for a Job cannot produce this evidence.
+pub(crate) struct Browser {
+    application: ApplicationName,
+    session: i64,
+    user: crate::user::User,
+}
+
+pub(crate) struct BrowserSession {
+    pub session: i64,
+    pub user: crate::user::User,
+}
+
+impl Browser {
+    pub(crate) fn application(&self) -> &ApplicationName {
+        &self.application
+    }
+
+    pub(crate) fn user(&self) -> &crate::user::User {
+        &self.user
+    }
+
+    pub(crate) fn into_session(self) -> BrowserSession {
+        BrowserSession {
+            session: self.session,
+            user: self.user,
+        }
+    }
+}
+
+pub(crate) enum BrowserSignIn {
+    Signed(Browser),
+    None,
+    Unavailable,
+}
+
 /// Whether a request asks for a page: a `GET` or `HEAD` whose `Accept` has
 /// `text/html`.
 pub fn asks_for_a_page(parts: &Parts) -> bool {
@@ -419,6 +455,22 @@ impl Oidc {
         };
         let found = self.sessions.application(&digest(value), application).await;
         self.sessions.current(found).await
+    }
+
+    pub(crate) async fn browser(
+        &self,
+        parts: &Parts,
+        application: ApplicationName,
+    ) -> BrowserSignIn {
+        match self.user_of(parts, &application).await {
+            Current::User { user, session } => BrowserSignIn::Signed(Browser {
+                application,
+                session,
+                user,
+            }),
+            Current::None => BrowserSignIn::None,
+            Current::Unavailable => BrowserSignIn::Unavailable,
+        }
     }
 
     /// Step 1: a request to an Application without a session there. A

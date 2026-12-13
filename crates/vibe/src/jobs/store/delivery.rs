@@ -9,10 +9,15 @@ use crate::tool_credentials::Digest;
 
 const LEASE: Duration = Duration::from_secs(20);
 
-pub(crate) enum Start {
-    Begun { event: Event, user: User },
+pub(crate) enum Start<'a> {
+    Begun {
+        event: Event,
+        user: User,
+        pinned: opening::Pinned<'a>,
+    },
     Obsolete,
     AuthorityEnded,
+    Denied(opening::Refusal),
     Deferred(Deferral),
 }
 
@@ -116,7 +121,7 @@ pub(crate) struct Dispatch<'a> {
     user: User,
 }
 
-impl Dispatch<'_> {
+impl<'d> Dispatch<'d> {
     pub(crate) fn application(&self) -> &ApplicationName {
         &self.claim.application
     }
@@ -125,12 +130,39 @@ impl Dispatch<'_> {
         &self.user
     }
 
-    pub(crate) fn name(&self) -> &JobName {
-        &self.claim.input.name
+    pub(crate) async fn open<'a>(
+        self,
+        opening: opening::Opening<'a>,
+    ) -> Result<CheckedDispatch<'a, 'd>, opening::Denied<Self>> {
+        match opening.job(self.application(), &self.user).await {
+            Ok(pinned) => Ok(CheckedDispatch {
+                dispatch: self,
+                pinned,
+            }),
+            Err(reason) => Err(opening::Denied {
+                reason,
+                source: self,
+            }),
+        }
     }
+}
 
-    pub(crate) async fn begin(self, database: &PlatformDatabase, request: &RequestId) -> Start {
-        let Self { claim, user } = self;
+/// Neither another request's pin nor a caller-supplied User can be
+/// substituted between admission and the locked decision.
+pub(crate) struct CheckedDispatch<'a, 'd> {
+    dispatch: Dispatch<'d>,
+    pinned: opening::Pinned<'a>,
+}
+
+impl<'a> CheckedDispatch<'a, '_> {
+    pub(crate) async fn begin(self, database: &PlatformDatabase, request: &RequestId) -> Start<'a> {
+        let Self {
+            dispatch: Dispatch { claim, user },
+            pinned,
+        } = self;
+        if !pinned.serving().declared.jobs.contains(&claim.input.name) {
+            return Start::Denied(opening::Refusal::Missing);
+        }
         let Ok(fresh) = crate::random::uuid().map(RunId::from) else {
             return Start::Deferred(Deferral::Dispatch);
         };
@@ -156,10 +188,14 @@ impl Dispatch<'_> {
             let tx = client.transaction().await?;
             tx.batch_execute(platform_db::statement_timeout(WAIT).sql()).await?;
             failure = Deferral::Authorization;
-            let Some(locked) = claim.authority.lock(&tx, &claim.user).await? else {
+            let Some(locked) = claim.authority.lock(&tx, &user).await? else {
                 return Ok(Start::AuthorityEnded);
             };
             failure = Deferral::Dispatch;
+            if locked.changed.is_some() {
+                // Admit the new membership from scratch on the next check.
+                return Ok(Start::Deferred(Deferral::Dispatch));
+            }
             // Use one post-lock instant for the reservation and the
             // authority. A missing eligible row means the claim lost its
             // right to start, independently of the sign-in's lifetime.
@@ -183,8 +219,20 @@ impl Dispatch<'_> {
             if !column::<bool>(&row, "authorized")? {
                 return Ok(Start::AuthorityEnded);
             }
+            // Both rows are now locked. Dropping the transaction rolls back
+            // the provisional start and leaves this attempt unspent.
+            let current = match pinned.current(&user) {
+                Ok(serving) => serving,
+                Err(refused) => return Ok(Start::Denied(refused)),
+            };
+            if !current.declared.jobs.contains(&claim.input.name) {
+                return Ok(Start::Denied(opening::Refusal::Missing));
+            }
+            if current.version != pinned.serving().version {
+                return Ok(Start::Deferred(Deferral::Dispatch));
+            }
             tx.commit().await?;
-            Ok(Start::Begun { event: Event { input: Arc::clone(&claim.input), attempt }, user })
+            Ok(Start::Begun { event: Event { input: Arc::clone(&claim.input), attempt }, user, pinned })
         }).await;
         result.unwrap_or(Start::Deferred(failure))
     }

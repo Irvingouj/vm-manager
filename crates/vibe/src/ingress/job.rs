@@ -26,6 +26,15 @@ pub(crate) enum JobOutcome {
 }
 
 impl JobOutcome {
+    fn denied(reason: Refusal) -> Self {
+        match reason {
+            Refusal::Missing => Self::Missing,
+            Refusal::NotShared => Self::NotShared,
+            Refusal::Disabled => Self::Disabled,
+            Refusal::Unknown => Self::Deferred(Deferral::Dispatch),
+        }
+    }
+
     pub(crate) fn result(self) -> ResultOfRun {
         match self {
             Self::Missing | Self::NotShared | Self::Disabled | Self::Interrupted => {
@@ -85,20 +94,12 @@ impl Ingress {
                         .then_some(job.application()),
                     ..known
                 };
-                return answer(
-                    &known,
-                    match refusal {
-                        Refusal::Missing => JobOutcome::Missing,
-                        Refusal::NotShared => JobOutcome::NotShared,
-                        Refusal::Disabled => JobOutcome::Disabled,
-                        Refusal::Unknown => JobOutcome::Deferred(Deferral::Dispatch),
-                    },
-                );
+                return answer(&known, JobOutcome::denied(refusal));
             }
         };
         let prepared = match admitted.start(database, &self.domain).await {
             Ok(prepared) => prepared,
-            Err(NotStarted::Undeclared) => return answer(&known, JobOutcome::Missing),
+            Err(NotStarted::Denied(refusal)) => return answer(&known, JobOutcome::denied(refusal)),
             Err(NotStarted::Obsolete) => return answer(&known, JobOutcome::Obsolete),
             Err(NotStarted::AuthorityEnded) => return answer(&known, JobOutcome::AuthorityEnded),
             Err(NotStarted::Deferred(cause)) => return answer(&known, JobOutcome::Deferred(cause)),

@@ -178,7 +178,7 @@ impl Files {
     pub(super) fn body_place(&self, in_flight: &InFlight) -> Option<Guard> {
         in_flight
             .bodies
-            .try_guard(&self.storage.open, &in_flight.facts.application)
+            .try_guard(&self.storage.open, in_flight.facts.application())
     }
 
     /// A Storage operation: read, decided and dispatched as every
@@ -367,7 +367,7 @@ impl StorageWork {
                     .audit
                     .in_flight
                     .bodies
-                    .guard(&self.storage.open, &self.audit.in_flight.facts.application)
+                    .guard(&self.storage.open, self.audit.in_flight.facts.application())
                     .await
                 {
                     Place::Made(guard) => Some(Arc::new(guard)),
@@ -710,7 +710,7 @@ impl StorageWork {
         // staging file until it has ended its body, and it counts among the
         // files open at once until then.
         let place = guard.as_ref().map(Arc::clone);
-        let application = self.audit.in_flight.facts.application.clone();
+        let application = self.audit.in_flight.facts.application().clone();
         let task = OwnedTask::spawn(async move {
             let Some(backend) = resource.storage() else {
                 return;
@@ -833,7 +833,7 @@ impl StorageWork {
         checked: Checked,
         until: Until,
     ) -> Result<Done, Failure> {
-        let application = &self.audit.in_flight.facts.application;
+        let application = self.audit.in_flight.facts.application();
         match checked {
             Checked::Head(key) => backend.head(key, until, application).await.map(Done::Head),
             Checked::Get(key, reading) => backend

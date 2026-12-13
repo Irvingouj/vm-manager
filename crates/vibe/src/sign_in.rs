@@ -90,6 +90,33 @@ impl SignedIn {
     }
 }
 
+/// Only the configured stand-in can attest to an identity given in headers.
+pub(crate) struct StandIn(User);
+
+impl StandIn {
+    pub(crate) fn user(&self) -> &User {
+        &self.0
+    }
+
+    pub(crate) fn into_user(self) -> User {
+        self.0
+    }
+}
+
+pub(crate) enum Stated {
+    StandIn(StandIn),
+    Other(SignedIn),
+}
+
+impl Stated {
+    pub(crate) fn into_signed_in(self) -> SignedIn {
+        match self {
+            Self::StandIn(stated) => SignedIn::User(stated.into_user()),
+            Self::Other(other) => other,
+        }
+    }
+}
+
 /// What `sign_in` says of `request`, or the `400` that a malformed sign-in is
 /// answered whatever the address and the path: the one place the stand-in's
 /// headers are refused, for the API's gate and the pages' layer alike.
@@ -101,18 +128,62 @@ pub fn stated(
     sign_in: &dyn SignIn,
     request: &Parts,
 ) -> Result<SignedIn, Box<Response<Full<Bytes>>>> {
+    attest(sign_in, request).map(Stated::into_signed_in)
+}
+
+pub(crate) fn attest(
+    sign_in: &dyn SignIn,
+    request: &Parts,
+) -> Result<Stated, Box<Response<Full<Bytes>>>> {
     match sign_in.user_of(request) {
         SignedIn::Malformed(_) => Err(Box::new(malformed_refusal())),
-        stated => Ok(stated),
+        SignedIn::User(user) if sign_in.is_stand_in() => Ok(Stated::StandIn(StandIn(user))),
+        stated => Ok(Stated::Other(stated)),
     }
 }
 
 /// A way of establishing the User of a request.
-pub trait SignIn: Send + Sync {
+///
+/// A caller can choose the platform's sign-in method.
+///
+/// ```
+/// use vibe::sign_in::{LocalSignIn, NoSignIn, SignIn, StandInSignIn};
+///
+/// fn choose(_: &dyn SignIn) {}
+/// choose(&LocalSignIn);
+/// choose(&StandInSignIn);
+/// choose(&NoSignIn);
+/// ```
+///
+/// A caller cannot treat a local test identity as a verified stand-in.
+///
+/// ```compile_fail,E0277
+/// use vibe::sign_in::{LocalSignIn, SignIn, SignedIn};
+///
+/// struct Unverified;
+///
+/// impl SignIn for Unverified {
+///     fn user_of(&self, parts: &hyper::http::request::Parts) -> SignedIn {
+///         LocalSignIn.user_of(parts)
+///     }
+///
+///     fn is_stand_in(&self) -> bool {
+///         true
+///     }
+/// }
+/// ```
+pub trait SignIn: Send + Sync + sealed::Mode {
     fn user_of(&self, request: &Parts) -> SignedIn;
 
     /// Whether this is the development-only stand-in.
     fn is_stand_in(&self) -> bool;
+}
+
+mod sealed {
+    pub trait Mode {}
+    impl Mode for super::StandInSignIn {}
+    impl Mode for super::LocalSignIn {}
+    impl Mode for super::NoSignIn {}
 }
 
 /// Nobody is signed in.

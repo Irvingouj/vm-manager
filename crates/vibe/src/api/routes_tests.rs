@@ -11,7 +11,7 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 use super::*;
-use crate::sign_in::{SignIn, SignedIn, StandInSignIn};
+use crate::sign_in::{SignIn, StandInSignIn};
 use crate::tool_credentials::{Presented, presented};
 
 struct Callers4;
@@ -24,23 +24,15 @@ impl Callers for Callers4 {
     fn identify(
         &self,
         headers: &HeaderMap,
-        stated: SignedIn,
+        stated: crate::sign_in::Stated,
     ) -> impl Future<Output = Result<Caller, Unidentified>> + Send {
         let presented = presented(headers);
         async move {
             match presented {
-                Presented::Absent => match stated {
-                    SignedIn::User(user) => Ok(Caller::User(user, SignedInWith::Otherwise)),
-                    SignedIn::NotSignedIn | SignedIn::Malformed(_) => {
-                        Err(Unidentified::NotSignedIn)
-                    }
-                },
+                Presented::Absent => Caller::stated(stated),
                 Presented::Present(None) => Err(Unidentified::NotSignedIn),
                 Presented::Setup(digest) => Ok(Caller::Setup(digest)),
-                Presented::Present(Some(digest)) => Ok(Caller::User(
-                    User::new("tool".into(), Vec::new()),
-                    SignedInWith::ToolCredential(digest),
-                )),
+                Presented::Present(Some(digest)) => Ok(Caller::scripted_tool(digest)),
             }
         }
     }

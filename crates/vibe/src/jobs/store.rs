@@ -3,22 +3,25 @@
 
 mod delivery;
 
-pub(crate) use delivery::{Claim, Dispatch, Start};
+pub(crate) use delivery::{CheckedDispatch, Claim, Dispatch, Start};
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_postgres::Row;
 
 use super::model::{Occupancy, Stored, Workflow};
 use super::{Action, Authority, Decision, Every, Job, List, Queue, Run, State, Submit};
+use super::{Management, OneOff};
+use crate::api_login::SignedInWith;
 use crate::calendar::{Interval, Timestamp};
 use crate::job_id::{AttemptNumber, JobId, LeaseId, Revision, RunId};
+use crate::opening::{self, Opened};
 use crate::platform_db::{self, Client, DbError, FromRow, PlatformDatabase, Transaction, column};
-use crate::platform_groups::Reach;
-use crate::registry::{ApplicationName, Found};
+use crate::registry::{ApplicationName, Registry, Stop};
 use crate::request_id::RequestId;
 use crate::resource_name::JobName;
-use crate::user::{User, UserId};
+use crate::user::{GroupsRead, ProviderGroup, User, UserId};
 
 const WAIT: Duration = Duration::from_secs(5);
 const KEEP: Interval = Interval(Duration::from_secs(7 * 24 * 3600));
@@ -30,10 +33,44 @@ struct Binding<'a> {
     groups: Option<&'a [String]>,
 }
 
-/// A stand-in has no expiry. A missing authorization row is always
-/// a refusal, never an unbounded lifetime.
+/// The row lock protects the observed expiry and membership through commit.
+/// Return the Groups themselves only if a renewal changed them while we waited.
 struct LockedAuthority {
     expires_at: Option<Timestamp>,
+    changed: Option<Membership>,
+}
+
+struct Membership {
+    groups: Vec<String>,
+    read: GroupsRead,
+}
+
+impl FromRow for LockedAuthority {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        let groups: Option<Vec<String>> = column(row, "changed")?;
+        let read = column(row, "groups_read")?;
+        Ok(Self {
+            expires_at: Some(column(row, "expires_at")?),
+            changed: groups.map(|groups| Membership { groups, read }),
+        })
+    }
+}
+
+impl LockedAuthority {
+    fn current(self, user: &User) -> std::borrow::Cow<'_, User> {
+        match self.changed {
+            None => std::borrow::Cow::Borrowed(user),
+            Some(Membership { groups, read }) => {
+                // Only a concurrent renewal needs a new User. Keep the original
+                // id and compare sharing against the newly committed Groups.
+                std::borrow::Cow::Owned(
+                    User::new(user.id.clone(), ProviderGroup::all(groups)).read_as(read),
+                )
+            }
+        }
+    }
 }
 
 impl Authority {
@@ -42,31 +79,40 @@ impl Authority {
     async fn lock(
         self,
         tx: &Transaction<'_>,
-        user: &UserId,
+        user: &User,
     ) -> Result<Option<LockedAuthority>, DbError> {
         let row = match self {
-            Self::StandIn => return Ok(Some(LockedAuthority { expires_at: None })),
+            Self::StandIn => {
+                return Ok(Some(LockedAuthority {
+                    expires_at: None,
+                    changed: None,
+                }));
+            }
             Self::Tool(digest) => {
                 tx.query_opt(
-                    "SELECT expires_at FROM tool_credentials WHERE digest=$1 AND user_id=$2 FOR SHARE",
-                    &[&digest.bytes().as_slice(), &user.as_str()],
+                    "SELECT expires_at, groups_read,
+                        CASE WHEN groups <> $3 OR groups_read <> $4 THEN groups END AS changed
+                     FROM tool_credentials WHERE digest=$1 AND user_id=$2 FOR SHARE",
+                    &[
+                        &digest.bytes().as_slice(),
+                        &user.id.as_str(),
+                        &user.groups,
+                        &user.groups_read,
+                    ],
                 )
                 .await?
             }
             Self::Session(id) => {
                 tx.query_opt(
-                    "SELECT ends_at AS expires_at FROM sessions WHERE id=$1 AND user_id=$2 FOR SHARE",
-                    &[&id, &user.as_str()],
+                    "SELECT ends_at AS expires_at, groups_read,
+                        CASE WHEN groups <> $3 OR groups_read <> $4 THEN groups END AS changed
+                     FROM sessions WHERE id=$1 AND user_id=$2 FOR SHARE",
+                    &[&id, &user.id.as_str(), &user.groups, &user.groups_read],
                 )
                 .await?
             }
         };
-        row.map(|row| {
-            Ok(LockedAuthority {
-                expires_at: Some(column(&row, "expires_at")?),
-            })
-        })
-        .transpose()
+        row.as_ref().map(LockedAuthority::from_row).transpose()
     }
 
     fn binding<'a>(&'a self, user: &'a User) -> Binding<'a> {
@@ -223,14 +269,79 @@ fn valid_payload(payload: &str) -> bool {
     payload.len() <= 16 * 1024 && crate::open::whole_json(payload.as_bytes()).is_ok()
 }
 
-impl Queue<'_> {
-    fn admits(&self, app: &ApplicationName, user: &User, job: &JobName) -> bool {
-        matches!(self.registry.find(app), Found::Known(kept)
-            if !kept.disabled()
-                && kept.opens(user, &self.registry.membership()) == Reach::In
-                && kept.serving().is_some_and(|version| version.declared.jobs.contains(job)))
+/// Only a Job declared by the Version that ran can reach the queue.
+pub(crate) struct Enqueue {
+    opened: Arc<Opened>,
+    input: OneOff,
+}
+
+impl OneOff {
+    pub(crate) fn authorize(self, opened: &Arc<Opened>) -> Option<Enqueue> {
+        opened
+            .subject()
+            .declared
+            .jobs
+            .contains(&self.name)
+            .then(|| Enqueue {
+                opened: Arc::clone(opened),
+                input: self,
+            })
+    }
+}
+
+impl Enqueue {
+    pub(crate) fn stopped(&self) -> bool {
+        self.opened.stop().is_stopped()
+    }
+}
+
+enum Applicant<'a> {
+    Management(Management<'a>),
+    Foreground(&'a Opened),
+}
+
+impl Applicant<'_> {
+    fn application(&self) -> &ApplicationName {
+        match self {
+            Self::Management(login) => login.application,
+            Self::Foreground(opened) => &opened.subject().application,
+        }
     }
 
+    fn user(&self) -> &User {
+        match self {
+            Self::Management(login) => &login.caller.record().user,
+            Self::Foreground(opened) => &opened.subject().user,
+        }
+    }
+
+    fn authority(&self) -> Authority {
+        match self {
+            Self::Management(login) => match login.caller.record().with {
+                SignedInWith::ToolCredential(digest) => Authority::Tool(digest),
+                SignedInWith::Otherwise => Authority::StandIn,
+            },
+            Self::Foreground(opened) => match opened.binding() {
+                opening::BrowserBinding::Session(id) => Authority::Session(*id),
+                opening::BrowserBinding::StandIn => Authority::StandIn,
+            },
+        }
+    }
+
+    fn stop(&self) -> Option<&Arc<Stop>> {
+        match self {
+            Self::Management(_) => None,
+            Self::Foreground(opened) => Some(opened.stop()),
+        }
+    }
+
+    fn admits(&self, registry: &Registry, user: &User, job: &JobName) -> bool {
+        opening::current(registry, self.application(), user, self.stop())
+            .is_ok_and(|serving| serving.declared.jobs.contains(job))
+    }
+}
+
+impl Queue<'_> {
     pub(crate) async fn list(&self, app: &ApplicationName, user: &UserId) -> Result<List, DbError> {
         within(self.database, async |client: &mut Client| {
             let rows = client.query(
@@ -245,11 +356,29 @@ impl Queue<'_> {
 
     pub(crate) async fn submit(
         &self,
-        app: &ApplicationName,
-        user: &User,
-        authority: Authority,
+        management: Management<'_>,
         input: Submit,
     ) -> Result<Decision, DbError> {
+        self.insert(Applicant::Management(management), input).await
+    }
+
+    pub(crate) async fn enqueue(&self, offer: Enqueue) -> Result<Decision, DbError> {
+        let Enqueue { opened, input } = offer;
+        self.insert(
+            Applicant::Foreground(&opened),
+            Submit {
+                name: input.name,
+                payload_json: input.payload_json,
+                every_seconds: None,
+            },
+        )
+        .await
+    }
+
+    async fn insert(&self, applicant: Applicant<'_>, input: Submit) -> Result<Decision, DbError> {
+        let app = applicant.application();
+        let user = applicant.user();
+        let authority = applicant.authority();
         if !valid_payload(&input.payload_json) {
             return Ok(Decision::Invalid);
         }
@@ -264,12 +393,12 @@ impl Queue<'_> {
             .map_err(|_| DbError::unexpected("a Job's interval"))?;
         within(self.database, async |client: &mut Client| {
             let tx = writing(client).await?;
-            let Some(locked) = authority.lock(&tx, &user.id).await? else {
+            let Some(locked) = authority.lock(&tx, user).await? else {
                 return Ok(Decision::NotAllowed);
             };
             let clock = tx.query_one("SELECT clock_timestamp() AS observed", &[]).await?;
             let now = column(&clock, "observed")?;
-            if locked.expires_at.is_some_and(|expiry| expiry <= now) || !self.admits(app, user, &input.name) {
+            if locked.expires_at.is_some_and(|expiry| expiry <= now) || !applicant.admits(self.registry, &locked.current(user), &input.name) {
                 return Ok(Decision::NotAllowed);
             }
             let workflow = Workflow::new(input.every_seconds, now)
@@ -290,6 +419,11 @@ impl Queue<'_> {
             ).await?;
             let Some(row) = inserted else { return Ok(Decision::Full) };
             let job = Job::from_row(&row)?;
+            // INSERT can wait too. A stopped foreground request loses its
+            // provisional write even if the same Version serves again.
+            if applicant.stop().is_some_and(|stop| stop.is_stopped()) {
+                return Ok(Decision::NotAllowed);
+            }
             tx.commit().await?;
             Ok(Decision::Accepted(job))
         }).await
@@ -297,12 +431,14 @@ impl Queue<'_> {
 
     pub(crate) async fn change(
         &self,
-        app: &ApplicationName,
-        user: &User,
-        authority: Authority,
+        management: Management<'_>,
         id: &JobId,
         action: Action,
     ) -> Result<Decision, DbError> {
+        let applicant = Applicant::Management(management);
+        let app = applicant.application();
+        let user = applicant.user();
+        let authority = applicant.authority();
         within(self.database, async |client: &mut Client| {
             let tx = writing(client).await?;
             let Some(row) = tx.query_opt(
@@ -322,13 +458,14 @@ impl Queue<'_> {
             // survives any management write, even cancellation.
             let (binding, expires_at) = match action {
                 Action::Resume => {
-                    let Some(locked) = authority.lock(&tx, &user.id).await? else {
+                    let Some(locked) = authority.lock(&tx, user).await? else {
                         return Ok(Decision::NotAllowed);
                     };
-                    if !self.admits(app, user, &column(&row, "name")?) {
+                    let expires_at = locked.expires_at;
+                    if !applicant.admits(self.registry, &locked.current(user), &column(&row, "name")?) {
                         return Ok(Decision::NotAllowed);
                     }
-                    (Some(authority.binding(user)), locked.expires_at)
+                    (Some(authority.binding(user)), expires_at)
                 }
                 Action::Cancel | Action::Pause => (None, None),
             };

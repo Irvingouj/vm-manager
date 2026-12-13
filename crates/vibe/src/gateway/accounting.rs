@@ -156,7 +156,7 @@ impl Operations {
         let share = match work.refusal() {
             Some(_) => OperationShare::AuditOnly,
             None => {
-                let application = &work.audit().in_flight.facts.application;
+                let application = work.audit().in_flight.facts.application();
                 let place = tokio::select! {
                     biased;
                     place = self.shares.place(application, deadline) => place,
@@ -210,7 +210,7 @@ trait Dispatched: Send + Sync + 'static {
         let resource = self.audit().target.name();
         log::report(&OperationsBusy {
             what: Busy::Operation {
-                application: &self.audit().in_flight.facts.application,
+                application: self.audit().in_flight.facts.application(),
                 resource,
                 own_database: matches!(self.audit().target, On::Own),
             },
@@ -255,9 +255,9 @@ impl Audit {
         let facts = &self.in_flight.facts;
         Entry {
             request: self.activity.is_in_flight().then_some(&*facts.request),
-            user: self.activity.is_in_flight().then_some(&facts.user.id),
-            application: &facts.application,
-            version: VersionNumber::new(facts.version).ok(),
+            user: self.activity.is_in_flight().then_some(&facts.user().id),
+            application: facts.application(),
+            version: VersionNumber::new(facts.version()).ok(),
             resource: self.target.name(),
             actor: self.actor.into(),
             operation: self.operation,
@@ -270,7 +270,7 @@ impl Audit {
 
     fn unlogged(&self, error: &crate::platform_db::DbError) {
         self.target
-            .unlogged(&self.in_flight.facts.application, error);
+            .unlogged(self.in_flight.facts.application(), error);
     }
 
     pub(super) async fn begin(&self) -> Result<i64, Said> {

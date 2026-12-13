@@ -54,6 +54,14 @@ A transaction id must resolve in its own request before the Gateway can check Gr
 
 The platform supplies one runtime and one set of budgets to the Gateway. A Job submission must take both places immediately so it cannot join the wait for Resource execution. A transaction retains its connection and its own bounded command queue. An outbound call has its own bounds. A redirect retains the call's places and requires a new decision and entry. A response body that continues after the headers keeps the places until its pump ends.
 
+## Evidence for opening an Application, 2026-12-13
+
+Chosen by the agent for [Restrict Job enqueue to fresh foreground authority](https://github.com/Irvingouj/vm-manager/issues/156). `opening` owns the shared registry lookup and access decision so both the Request runner and the Job store can check access without depending on each other. The runner still owns preparation. A Job dispatch must consume its opening before it can start. The Gateway borrows the resulting request identity through read-only accessors. The signed User, Application, Version and declaration travel as one value.
+
+The installation's sign-in implementations form a closed set. Only the development stand-in can attest to the headers. An Application cookie check and an API credential check issue different evidence. A lookup during Job delivery grants neither of those rights. See ADR 0044 for the locked checks.
+
+The Gateway checks the one-off's name against the original declaration before reserving places. A signed handler declaring Jobs shares its opening through one `Arc`. Every accepted enqueue holds a reference through the queue write. It can finish without retaining the request's streams or transactions and without copying Groups. A signed handler declaring no Jobs needs no such allocation. Its malformed arguments still take priority over a missing declaration. The scripted tool login used by the API gate tests exists only in test builds.
+
 ## How to check it
 
 [Testing Decisions](https://github.com/Irvingouj/vm-manager/issues/22) and [the repository rules](../../AGENTS.md) extend the existing test seams for this work in two places.

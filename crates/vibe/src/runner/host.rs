@@ -24,7 +24,6 @@ use crate::oplog::{Operation, Outcome};
 use crate::task::OwnedTask;
 
 use super::{AnswerBody, InFlight};
-use crate::jobs::Origin;
 
 pub struct RequestProgram {
     pub(super) collected: Arc<Collected>,
@@ -180,9 +179,10 @@ impl RequestProgram {
     /// request, by the program's own word; for a request, as the engine
     /// process says.
     fn activity(&self, head: &CallHead) -> Activity {
-        match self.in_flight.facts.origin {
-            Origin::Load => Activity::Ended,
-            Origin::Local | Origin::Foreground(_) | Origin::Job => head.active,
+        if self.in_flight.facts.is_load() {
+            Activity::Ended
+        } else {
+            head.active
         }
     }
 
@@ -715,8 +715,8 @@ impl RequestProgram {
         let in_flight = activity.is_in_flight();
         log::report(&HostCallRecord {
             request: in_flight.then_some(&*self.in_flight.facts.request),
-            application: &self.in_flight.facts.application,
-            user: in_flight.then_some(self.in_flight.facts.user.id.as_str()),
+            application: self.in_flight.facts.application(),
+            user: in_flight.then_some(self.in_flight.facts.user().id.as_str()),
             operation,
             outcome: if refused.is_some() {
                 Outcome::Refused

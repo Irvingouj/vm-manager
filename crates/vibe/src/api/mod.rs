@@ -37,10 +37,11 @@ use axum::Router;
 use hyper::HeaderMap;
 
 use crate::administrators::Standing;
+pub use crate::api_login::SignedInWith;
+pub(crate) use crate::api_login::{Caller, Unidentified};
 use crate::api_path::ApiPattern;
 use crate::app_logs::Logs;
 use crate::oidc::Oidc;
-use crate::oidc::sessions::Outcome as Renewed;
 use crate::oplog::OperationLog;
 use crate::origin::Public;
 use crate::platform_db::DbError;
@@ -49,9 +50,9 @@ use crate::registry::Registry;
 use crate::resource_name::ResourceName;
 use crate::resources::{ResourceKind, Resources};
 use crate::route_table;
-use crate::sign_in::SignedIn;
+use crate::sign_in::Stated;
 use crate::storage::Storage;
-use crate::tool_credentials::{self, Digest, Presented, ToolCredentials};
+use crate::tool_credentials::{Digest, ToolCredentials};
 use crate::user::{ProviderGroup, User};
 mod admin;
 mod administrators;
@@ -78,9 +79,9 @@ pub(crate) use admin::{
 };
 pub use administrators::made_on_host;
 pub(crate) use applications::ListChanged;
-pub(crate) use error::{ApiError, Unidentified};
+pub(crate) use error::ApiError;
+pub(crate) use extract::Callers;
 use extract::{Administrators, Anyone, ApiRoute, Finished, SetupOrAdministrators, Then, Users};
-pub(crate) use extract::{Caller, Callers};
 pub(crate) use forms::{DescribeIn, GroupIn, LimitIn};
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
 pub(crate) use inputs::group_segment;
@@ -108,15 +109,6 @@ pub struct Signing {
     /// The path of the Dashboard's page that asks before everyone is given
     /// `write` on a Resource (`dashboard::path::everyone_write`).
     pub everyone_write_page: fn(&str) -> String,
-}
-
-/// How the request's User was signed in.
-#[derive(Clone, Copy, Debug)]
-pub enum SignedInWith {
-    /// With a tool credential, named by its digest.
-    ToolCredential(Digest),
-    /// Otherwise (for now: the stand-in).
-    Otherwise,
 }
 
 /// The largest request body the API reads; past it the answer is `413`.
@@ -302,44 +294,19 @@ impl Api {
     pub(crate) async fn identify(
         &self,
         headers: &HeaderMap,
-        stated: SignedIn,
+        stated: Stated,
     ) -> Result<Caller, Unidentified> {
-        match tool_credentials::presented(headers) {
-            Presented::Absent => stated
-                .into_user()
-                .map(|user| Caller::User(user, SignedInWith::Otherwise))
-                .ok_or(Unidentified::NotSignedIn),
-            Presented::Present(None) => Err(Unidentified::NotSignedIn),
-            Presented::Setup(digest) => Ok(Caller::Setup(digest)),
-            Presented::Present(Some(digest)) => self
-                .tool_user(digest)
-                .await
-                .map(|user| Caller::User(user, SignedInWith::ToolCredential(digest))),
-        }
+        crate::api_login::identify(
+            &self.credentials,
+            self.signing.oidc.as_deref(),
+            headers,
+            stated,
+        )
+        .await
     }
 
     pub(crate) async fn tool_user(&self, digest: Digest) -> Result<User, Unidentified> {
-        match self.credentials.user_of(digest).await {
-            Ok(Some(found)) if !found.due => Ok(found.user),
-            Ok(Some(_)) => self.renewed(digest).await,
-            Ok(None) => Err(Unidentified::NotSignedIn),
-            Err(error) => Err(Unidentified::Database(error)),
-        }
-    }
-
-    /// The User of a tool credential from a sign-in found due, its Groups
-    /// read again (crate::oidc::sessions); else the refusal: `401` when it
-    /// ended, `503` when the provider (or the connection) cannot be asked.
-    async fn renewed(&self, digest: Digest) -> Result<User, Unidentified> {
-        let outcome = match &self.signing.oidc {
-            Some(oidc) => oidc.renew_tool(*digest.bytes()).await,
-            None => Renewed::Unavailable,
-        };
-        match outcome {
-            Renewed::User(user) => Ok(user),
-            Renewed::None => Err(Unidentified::NotSignedIn),
-            Renewed::Unavailable => Err(Unidentified::SignInUnreachable),
-        }
+        crate::api_login::tool_user(&self.credentials, self.signing.oidc.as_deref(), digest).await
     }
 }
 

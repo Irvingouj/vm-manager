@@ -386,15 +386,18 @@ async fn serve(
 // ---- The program's side ----------------------------------------------------
 
 fn in_flight() -> Arc<InFlight> {
-    let facts = Facts {
-        request: Arc::from("request-1"),
-        user: User::new(UserId::new("alice").unwrap(), Vec::new()),
-        origin: crate::jobs::Origin::Local,
-        application: ApplicationName::new(APPLICATION).unwrap(),
-        version: 1,
-        declared: Arc::new(Declared::default()),
-        content_length: None,
-    };
+    let facts = Facts::local(
+        Arc::from("request-1"),
+        crate::sign_in::ChosenTestUser(User::new(UserId::new("alice").unwrap(), Vec::new())),
+        &crate::registry::Serving {
+            application: ApplicationName::new(APPLICATION).unwrap(),
+            version: 1,
+            declared: Arc::new(Declared::default()),
+            bundle: Arc::from(""),
+            site: None,
+        },
+        None,
+    );
     Arc::new(InFlight::new(facts, Arc::new(Stop::default())))
 }
 
@@ -413,8 +416,8 @@ fn pool(database: &Scripted, size: usize) -> Pool {
 
 fn label(in_flight: &InFlight) -> Label<'_> {
     Label {
-        user: &in_flight.facts.user.id,
-        application: &in_flight.facts.application,
+        user: &in_flight.facts.user().id,
+        application: in_flight.facts.application(),
         request: &in_flight.facts.request,
         actor: None,
     }

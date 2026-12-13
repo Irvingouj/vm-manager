@@ -1,23 +1,31 @@
-//! Measure concurrent admissions to one User's queue. Every submission is
+//! Measure queue admission and foreground requests. Every submission is
 //! scheduled an hour away so runtime activity cannot distort the timings.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use blackbox::api::{marked_bundle, version_body};
 use blackbox::people::{alice, bob, installer};
-use blackbox::{assert_api_error, scenario};
-use serde_json::json;
+use blackbox::sessions::{ADA, Installation, post_as_tool};
+use blackbox::{Response, assert_api_error, scenario};
+use serde_json::{Value, json};
+
+const PATH: &str = "/v1/applications/dispatch/jobs";
+
+fn job_version() -> Value {
+    let mut version = version_body(&marked_bundle("queue"));
+    version["declared_access"]["jobs"] = json!(["digest"]);
+    version
+}
 
 #[test]
 fn concurrent_submissions_share_a_single_users_queue_bound() {
-    const PATH: &str = "/v1/applications/dispatch/jobs";
     let vm = scenario::vm();
     let owner = vm.api_as(&installer());
     owner.create_application("dispatch").expect_status(201);
     owner.share_with_everyone("dispatch");
-    let mut version = version_body(&marked_bundle("queue"));
-    version["declared_access"]["jobs"] = json!(["digest"]);
-    owner.send_version("dispatch", &version).expect_status(201);
+    owner
+        .send_version("dispatch", &job_version())
+        .expect_status(201);
     let body = json!({"name":"digest", "every_seconds":3600});
     let submit = || {
         let api = vm.api_as(&alice());
@@ -54,4 +62,62 @@ fn concurrent_submissions_share_a_single_users_queue_bound() {
     let listed = vm.api_as(&alice()).get(PATH).expect_status(200).json();
     assert_eq!(listed["jobs"].as_array().unwrap().len(), 100);
     vm.api_as(&bob()).post(PATH, &body).expect_status(201);
+}
+
+/// Time only the round trip. Verify the warmup and every measured answer.
+fn measure(label: &str, mut request: impl FnMut() -> Response, verify: impl Fn(&Response)) {
+    verify(&request());
+    let mut samples = [Duration::ZERO; 51];
+    for sample in &mut samples {
+        let start = Instant::now();
+        let response = request();
+        *sample = start.elapsed();
+        verify(&response);
+    }
+    samples.sort_unstable();
+    println!(
+        "Jobs OIDC {label} warm n=51 median={:.3}ms p95={:.3}ms",
+        samples[25].as_secs_f64() * 1e3,
+        samples[48].as_secs_f64() * 1e3
+    );
+}
+
+#[test]
+fn oidc_tool_submissions_and_ordinary_browser_requests_by_the_same_owner() {
+    let at = Installation::start(&[]);
+    let tool = at.tool_credential_for(ADA);
+    post_as_tool(&at, &tool, "/v1/applications", &json!({"name":"dispatch"})).expect_status(201);
+    post_as_tool(
+        &at,
+        &tool,
+        "/v1/applications/dispatch/versions",
+        &job_version(),
+    )
+    .expect_status(201);
+    let mut browser = at.browser_as(ADA);
+    at.sign_in(&mut browser, "dispatch", "/");
+    let body = json!({"name":"digest", "every_seconds":3600});
+    measure(
+        "tool submission",
+        || post_as_tool(&at, &tool, PATH, &body),
+        |response| {
+            let job = response.expect_status(201).json();
+            assert_eq!(job["user"], ADA);
+            assert_eq!(job["state"], "queued");
+            assert_eq!(job["name"], "digest");
+            assert_eq!(job["every_seconds"], 3600);
+        },
+    );
+    measure(
+        "browser",
+        || at.get_json(&mut browser, "dispatch", "/"),
+        |response| {
+            let page = response.expect_status(200).json();
+            assert_eq!(page["marker"], "queue");
+            assert_eq!(page["user"]["id"], ADA);
+            assert_eq!(page["whoami"]["ok"]["user"], page["user"]);
+            assert_eq!(page["whoami"]["ok"]["request"], response.request_id());
+        },
+    );
+    assert!(at.provider.grants("refresh_token").is_empty());
 }

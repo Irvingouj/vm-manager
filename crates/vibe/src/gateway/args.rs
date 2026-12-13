@@ -50,19 +50,8 @@ impl Args {
 
     /// Move the payload into the queue request. This shape cannot supply
     /// an interval, credentials, an Application, or a User.
-    pub(super) fn enqueue(self) -> Option<crate::jobs::Submit> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Enqueue {
-            name: crate::resource_name::JobName,
-            payload_json: String,
-        }
-        let input: Enqueue = object(self.0)?;
-        Some(crate::jobs::Submit {
-            name: input.name,
-            payload_json: input.payload_json,
-            every_seconds: None,
-        })
+    pub(super) fn enqueue(self) -> Option<crate::jobs::OneOff> {
+        object(self.0)
     }
 }
 

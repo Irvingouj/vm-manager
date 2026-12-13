@@ -177,7 +177,7 @@ impl ResourceCalls {
         facts: &Facts,
         activity: Activity,
     ) -> (On, Option<Refusal>) {
-        let deciding = facts.user.deciding();
+        let deciding = facts.user().deciding();
         let user = deciding.id;
         let groups = deciding.groups;
         match target {
@@ -206,7 +206,7 @@ impl ResourceCalls {
                 // declared or registered as the other kind is as if not
                 // declared or not registered, and the refusal says so.
                 let found = self.resources.get(name);
-                let declaration = facts.declared.resources.get(name).copied();
+                let declaration = facts.declared().resources.get(name).copied();
                 let kinds = Kinds {
                     asked: kind,
                     declared: declaration.map(|d| d.kind).filter(|k| *k != kind),
@@ -246,7 +246,7 @@ impl ResourceCalls {
                             reason,
                             needed,
                             name,
-                            &facts.user.id,
+                            &facts.user().id,
                             resource.as_deref(),
                             kinds,
                         )),

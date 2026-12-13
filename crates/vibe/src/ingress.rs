@@ -75,9 +75,8 @@ use crate::app_logs::{Logs, Observation};
 use crate::body_streams::REQUEST_BODY_FAILED;
 use crate::boundary::{Asked, BodyAsked, BodyMessage, EndLimit};
 use crate::cookies;
-use crate::jobs::Authority;
 use crate::log;
-use crate::oidc::sessions::Current;
+use crate::oidc::BrowserSignIn;
 use crate::oidc::{Oidc, asks_for_a_page, pages, signs_in_to};
 use crate::origin::{AUTH_NAME, Public};
 use crate::registry::{ApplicationName, Registry};
@@ -87,7 +86,8 @@ use crate::runner::RequestRunner;
 use crate::runner::admission::{Admission, Foreground};
 use crate::sent::{Sent, SentControl};
 use crate::sign_in::{
-    ChosenTestUser, RESERVED_HEADER_PREFIX, SignIn, SignedIn, not_signed_in_refusal,
+    ChosenTestUser, RESERVED_HEADER_PREFIX, SignIn, SignedIn, Stated as SignInEvidence,
+    not_signed_in_refusal,
 };
 use crate::task::OwnedTask;
 use crate::theme::own;
@@ -345,59 +345,61 @@ impl Ingress {
         name: Option<&str>,
         port: Option<u16>,
     ) -> Result<User, Box<Response<Full<Bytes>>>> {
-        self.foreground(parts, stated, name, port)
-            .await
-            .map(Foreground::into_user)
+        if let Some(oidc) = self.oidc.as_ref().filter(|o| o.connected().is_some()) {
+            let browser = Self::browser(oidc, parts, name, port).await?;
+            return Ok(browser.into_session().user);
+        }
+        stated
+            .into_user()
+            .ok_or_else(|| Box::new(not_signed_in_refusal()))
+    }
+
+    async fn browser(
+        oidc: &Oidc,
+        parts: &Parts,
+        name: Option<&str>,
+        port: Option<u16>,
+    ) -> Result<crate::oidc::Browser, Box<Response<Full<Bytes>>>> {
+        let current = match name.and_then(signs_in_to) {
+            Some(name) => oidc.browser(parts, name).await,
+            None => BrowserSignIn::None,
+        };
+        match current {
+            BrowserSignIn::Signed(browser) => Ok(browser),
+            BrowserSignIn::None => Err(Box::new(
+                oidc.not_signed_in(parts, name, port)
+                    .unwrap_or_else(not_signed_in_refusal),
+            )),
+            BrowserSignIn::Unavailable => Err(Box::new(unavailable())),
+        }
     }
 
     async fn foreground(
         &self,
         parts: &Parts,
-        stated: SignedIn,
+        stated: SignInEvidence,
         name: Option<&str>,
         port: Option<u16>,
     ) -> Result<Foreground, Box<Response<Full<Bytes>>>> {
-        match self.oidc.as_ref().filter(|o| o.connected().is_some()) {
-            Some(oidc) => {
-                let current = match name.and_then(signs_in_to) {
-                    Some(name) => oidc.user_of(parts, &name).await,
-                    None => Current::None,
-                };
-                match current {
-                    Current::User { user, session } => Ok(Foreground::Signed {
-                        user,
-                        authority: Authority::Session(session),
-                    }),
-                    Current::None => Err(Box::new(
-                        oidc.not_signed_in(parts, name, port)
-                            .unwrap_or_else(not_signed_in_refusal),
-                    )),
-                    Current::Unavailable => Err(Box::new(unavailable())),
-                }
-            }
-            // On an Application's address a tool credential is no sign-in.
-            None => {
-                let user = stated
-                    .into_user()
-                    .ok_or_else(|| Box::new(not_signed_in_refusal()))?;
-                if self.sign_in.is_stand_in() {
-                    return Ok(Foreground::Signed {
-                        user,
-                        authority: Authority::StandIn,
-                    });
-                }
-                // Only the local run can install a test identity. Any
-                // mismatch on a serving installation fails closed.
+        if let Some(oidc) = self.oidc.as_ref().filter(|o| o.connected().is_some()) {
+            return Self::browser(oidc, parts, name, port)
+                .await
+                .map(Foreground::Browser);
+        }
+        // The local run alone installs a test identity. An installation
+        // cannot acquire local access from a header or a tool credential.
+        match stated {
+            SignInEvidence::StandIn(verified) => Ok(Foreground::StandIn(verified)),
+            SignInEvidence::Other(SignedIn::User(user))
                 if !self.decides_opening
                     && parts
                         .extensions
                         .get::<ChosenTestUser>()
-                        .is_some_and(|chosen| chosen.0 == user)
-                {
-                    return Ok(Foreground::Local(ChosenTestUser(user)));
-                }
-                Err(Box::new(not_signed_in_refusal()))
+                        .is_some_and(|chosen| chosen.0 == user) =>
+            {
+                Ok(Foreground::Local(ChosenTestUser(user)))
             }
+            SignInEvidence::Other(_) => Err(Box::new(not_signed_in_refusal())),
         }
     }
 

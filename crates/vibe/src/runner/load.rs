@@ -68,16 +68,7 @@ impl RequestRunner {
         };
         // The host adapter forces every load call to Activity::Ended.
         // These facts can never produce an admitted request.
-        let facts = Facts {
-            origin: crate::jobs::Origin::Load,
-            request: Arc::from(format!("load-{number}")),
-            // The adapter may outlive this borrow of the load's sender.
-            user: sender.clone(),
-            application: application.clone(),
-            version: 0,
-            declared: Arc::default(),
-            content_length: None,
-        };
+        let facts = Facts::load(Arc::from(format!("load-{number}")), sender, application);
         let in_flight = Arc::new(InFlight::new(facts, Arc::default()));
         let loading = self.load_in(&in_flight, key, bundle, limit, set).await;
         end_request(&in_flight);
@@ -99,8 +90,8 @@ impl RequestRunner {
             job: None,
             request: facts.request.to_string(),
             version: key.clone(),
-            user_id: facts.user.id.clone(),
-            groups: facts.user.groups.clone(),
+            user_id: facts.user().id.clone(),
+            groups: facts.user().groups.clone(),
             method: RequestMethod::Get,
             url: String::new(),
             headers: Vec::new(),
@@ -178,7 +169,7 @@ impl RequestRunner {
                 } => {
                     log::report(&PrintedRecord {
                         request: None,
-                        application: &facts.application,
+                        application: facts.application(),
                         user: None,
                         level,
                         message: &message,
@@ -227,15 +218,15 @@ impl RequestRunner {
             let cut = crate::boundary::cut_line(&mut thrown.error, UNCAUGHT_BYTES);
             log::report(&UncaughtRecord {
                 request: None,
-                application: &facts.application,
-                user: facts.user.id.as_str(),
+                application: facts.application(),
+                user: facts.user().id.as_str(),
                 error: &thrown.error,
                 truncated: cut,
             });
         }
         log::report(&VersionNotLoaded {
-            application: &facts.application,
-            user: facts.user.id.as_str(),
+            application: facts.application(),
+            user: facts.user().id.as_str(),
             reason: not_loaded.reason(),
             limit: match &not_loaded {
                 NotLoaded::NotFinished(limit) => Some(*limit),

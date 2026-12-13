@@ -37,7 +37,7 @@ pub(super) struct Identified {
 }
 
 pub(super) struct Checked<'a> {
-    admitted: Admitted<'a, Foreground>,
+    admitted: Admitted<'a>,
     method: RequestMethod,
     stated_length: Option<u64>,
     pub(super) port: Option<u16>,
@@ -56,7 +56,7 @@ impl Ingress {
                 own(StatusCode::BAD_REQUEST, "Bad request: no Host header.\n"),
             ));
         };
-        let stated = match crate::sign_in::stated(&*self.sign_in, parts) {
+        let stated = match crate::sign_in::attest(&*self.sign_in, parts) {
             Ok(stated) => stated,
             Err(refusal) => return Break(finish(known, *refusal)),
         };
@@ -215,11 +215,7 @@ enum StaticFrom<'a> {
 }
 
 impl Ingress {
-    async fn static_file(
-        &self,
-        parts: &Parts,
-        admitted: &Admitted<'_, Foreground>,
-    ) -> Option<Response<Sent>> {
+    async fn static_file(&self, parts: &Parts, admitted: &Admitted<'_>) -> Option<Response<Sent>> {
         if !matches!(parts.method, Method::GET | Method::HEAD) {
             return None;
         }

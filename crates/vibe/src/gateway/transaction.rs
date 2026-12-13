@@ -295,7 +295,7 @@ pub(super) async fn run(
         On::Own => {
             own_pool = opened
                 .own
-                .pool(&opened.in_flight.facts.application, opened.level)
+                .pool(opened.in_flight.facts.application(), opened.level)
                 .await;
             if let Some(pool) = &own_pool {
                 Arc::clone(pool)
@@ -363,9 +363,9 @@ impl Opened {
     fn entry<'a>(&'a self, operation: Operation, transaction: Option<&'a str>) -> Entry<'a> {
         Entry {
             request: Some(&self.in_flight.facts.request),
-            user: Some(&self.in_flight.facts.user.id),
-            application: &self.in_flight.facts.application,
-            version: VersionNumber::new(self.in_flight.facts.version).ok(),
+            user: Some(&self.in_flight.facts.user().id),
+            application: self.in_flight.facts.application(),
+            version: VersionNumber::new(self.in_flight.facts.version()).ok(),
             resource: self.target.name(),
             actor: self.actor.into(),
             operation,
@@ -386,7 +386,7 @@ impl Opened {
             .await
         {
             self.target
-                .unlogged(&self.in_flight.facts.application, &error);
+                .unlogged(self.in_flight.facts.application(), &error);
         }
         ended_answer(reason)
     }
@@ -403,7 +403,7 @@ impl Opened {
             Ok(()) => Said::failure(&failure),
             Err(error) => {
                 self.target
-                    .unlogged(&self.in_flight.facts.application, &error);
+                    .unlogged(self.in_flight.facts.application(), &error);
                 Said::refusal(&Refusal::log_unavailable(self.target.name()))
             }
         }
@@ -428,14 +428,14 @@ impl Opened {
             Ok(entry) => entry,
             Err(failure) => {
                 self.target
-                    .unlogged(&self.in_flight.facts.application, &failure);
+                    .unlogged(self.in_flight.facts.application(), &failure);
                 held.release();
                 return Err(Said::refusal(&Refusal::log_unavailable(self.target.name())));
             }
         };
         let label = Label {
-            user: &self.in_flight.facts.user.id,
-            application: &self.in_flight.facts.application,
+            user: &self.in_flight.facts.user().id,
+            application: self.in_flight.facts.application(),
             request: &self.in_flight.facts.request,
             actor: self.target.label_actor(self.actor),
         };
@@ -451,7 +451,7 @@ impl Opened {
                 };
                 if let Err(failure) = self.log.finish(entry, &ending).await {
                     self.target
-                        .unlogged(&self.in_flight.facts.application, &failure);
+                        .unlogged(self.in_flight.facts.application(), &failure);
                 }
                 held.halt(reason).await;
                 return Err(ended_answer(reason));
@@ -473,7 +473,7 @@ impl Opened {
         };
         if let Err(failure) = self.log.finish(entry, &ending).await {
             self.target
-                .unlogged(&self.in_flight.facts.application, &failure);
+                .unlogged(self.in_flight.facts.application(), &failure);
         }
         match began_in {
             Ok(_) => Ok(held),
@@ -496,7 +496,7 @@ impl Opened {
             Ok(entry) => entry,
             Err(failure) => {
                 self.target
-                    .unlogged(&self.in_flight.facts.application, &failure);
+                    .unlogged(self.in_flight.facts.application(), &failure);
                 // Not committed: nothing is done that cannot be logged.
                 held.finish(Finish::Rollback).await.ok();
                 return Said::refusal(&Refusal::log_unavailable(self.target.name()));
@@ -516,7 +516,7 @@ impl Opened {
         // answered: asked for now, not waited for (blackbox/CONTRACT.md,
         // "Shipping: When").
         if commit && !aborted && ended.is_ok() && self.target.name().is_none() {
-            self.own.ship(&self.in_flight.facts.application);
+            self.own.ship(self.in_flight.facts.application());
         }
         let (outcome, failure) = match &ended {
             Ok(()) if aborted => (Outcome::Failed, Some(Failed::transaction_aborted())),
@@ -533,7 +533,7 @@ impl Opened {
         };
         if let Err(failure) = self.log.finish(entry, &ending).await {
             self.target
-                .unlogged(&self.in_flight.facts.application, &failure);
+                .unlogged(self.in_flight.facts.application(), &failure);
         }
         match &failure {
             Some(failure) => Said::failure(failure),
@@ -547,7 +547,7 @@ impl Opened {
         let entry = self.entry(Operation::Rollback, Some(&self.id));
         if let Err(failure) = self.log.whole(&entry, Outcome::Allowed, Some(why)).await {
             self.target
-                .unlogged(&self.in_flight.facts.application, &failure);
+                .unlogged(self.in_flight.facts.application(), &failure);
         }
     }
 }

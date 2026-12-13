@@ -6,7 +6,7 @@ mod schedule;
 mod store;
 pub(crate) use model::{Deferral, ResultOfRun};
 pub(crate) use schedule::Every;
-pub(crate) use store::{Claim, Dispatch, Start};
+pub(crate) use store::{CheckedDispatch, Claim, Dispatch, Start};
 
 use std::sync::Arc;
 
@@ -16,18 +16,17 @@ use crate::boundary::JobEvent;
 use crate::calendar::Timestamp;
 use crate::job_id::{AttemptNumber, JobId, RunId};
 use crate::platform_db::PlatformDatabase;
-use crate::registry::Registry;
+use crate::registry::{ApplicationName, Registry};
 use crate::request_id::RequestId;
 use crate::resource_name::JobName;
 use crate::tool_credentials::Digest;
 use crate::user::UserId;
 
-/// Only a foreground request can provide the authority for enqueue.
-pub(crate) enum Origin {
-    Load,
-    Local,
-    Foreground(Authority),
-    Job,
+/// The API can manage work for a tool sign-in or the installation's
+/// own stand-in. A browser session never grants management authority.
+pub(crate) struct Management<'a> {
+    pub application: &'a ApplicationName,
+    pub caller: &'a crate::api_login::Manager,
 }
 
 #[derive(Clone, Copy)]
@@ -91,6 +90,13 @@ words! {
         Resume => "resume",
         Cancel => "cancel",
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OneOff {
+    name: JobName,
+    payload_json: String,
 }
 
 #[derive(Serialize, Deserialize)]

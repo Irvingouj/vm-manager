@@ -38,27 +38,18 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 
-use super::error::{ApiError, BodyProblem, Bound, Unavailable, Unidentified};
-use super::{
-    ApiHost, BODY_READ_TIMEOUT, MAX_BODY_BYTES, MAX_BODY_BYTES_NOT_SIGNED_IN, SignedInWith,
-};
+use super::error::{ApiError, BodyProblem, Bound, Unavailable};
+use super::{ApiHost, BODY_READ_TIMEOUT, MAX_BODY_BYTES, MAX_BODY_BYTES_NOT_SIGNED_IN};
 use crate::administrators::Standing;
 use crate::body::{self, ReadFailure};
 use crate::log::RequestFacts;
 use crate::open::TracedError;
 use crate::route_table::{Head, Taking};
-use crate::sign_in::{SignIn, SignedIn};
+use crate::sign_in::{SignIn, Stated};
 use crate::tool_credentials::Digest;
 use crate::user::User;
 
-/// Who is calling, as [`Callers::identify`] finds them.
-pub(crate) enum Caller {
-    /// A User, signed in so.
-    User(User, SignedInWith),
-    /// Someone with a setup credential, by its SHA-256: only `PUT /v1/oidc`
-    /// takes it.
-    Setup(Digest),
-}
+use crate::api_login::{Caller, Manager, Record, SignedUser, Unidentified};
 
 /// What the gate needs of the program to say who is calling: the sign-in the
 /// program uses, the readers of the credentials, and who is a Platform
@@ -73,7 +64,7 @@ pub(crate) trait Callers: Send + Sync + 'static {
     fn identify(
         &self,
         headers: &HeaderMap,
-        stated: SignedIn,
+        stated: Stated,
     ) -> impl Future<Output = Result<Caller, Unidentified>> + Send;
 
     /// Whether `user` is a Platform administrator now, known.
@@ -105,12 +96,6 @@ impl<S: Send + Sync> FromRequestParts<S> for RequestId {
             .cloned()
             .ok_or(ApiError::Internal)
     }
-}
-
-/// A User the gate found, and how they signed in.
-pub(crate) struct SignedUser {
-    pub(crate) user: User,
-    pub(crate) with: SignedInWith,
 }
 
 /// Who is calling, as the gate leaves it in the request's extensions.
@@ -337,17 +322,17 @@ pub(crate) async fn gate<H: Callers>(
 ) -> Response {
     let (mut parts, body) = request.into_parts();
     let level = gate.level_of(&parts.method);
-    let stated = match crate::sign_in::stated(gate.host.sign_in(), &parts) {
+    let stated = match crate::sign_in::attest(gate.host.sign_in(), &parts) {
         Ok(stated) => stated,
         Err(refusal) => return (*refusal).map(Body::new),
     };
     let identity = if gate.reads_identity() {
         match gate.host.identify(&parts.headers, stated).await {
-            Ok(Caller::User(user, with)) => {
+            Ok(Caller::User(user)) => {
                 if let Some(facts) = parts.extensions.get::<Arc<RequestFacts>>() {
-                    facts.know_user(user.id.as_str());
+                    facts.know_user(user.record().user.id.as_str());
                 }
-                Identity::User(Arc::new(SignedUser { user, with }))
+                Identity::User(Arc::new(user))
             }
             Ok(Caller::Setup(digest)) => Identity::Setup(digest),
             Err(refused) => return refused.into_response(),
@@ -386,7 +371,7 @@ pub(crate) async fn gate<H: Callers>(
     if level.needs_administrator()
         && let Identity::User(user) = &identity
     {
-        match gate.host.standing(&user.user) {
+        match gate.host.standing(&user.record().user) {
             Standing::Administrator => {}
             Standing::NotAnAdministrator => return ApiError::NotAnAdministrator.into_response(),
             Standing::NotKnown => {
@@ -406,10 +391,19 @@ pub(crate) async fn gate<H: Callers>(
 pub(crate) struct Signed(Arc<SignedUser>);
 
 impl std::ops::Deref for Signed {
-    type Target = SignedUser;
+    type Target = Record;
 
-    fn deref(&self) -> &SignedUser {
-        &self.0
+    fn deref(&self) -> &Record {
+        self.0.record()
+    }
+}
+
+impl Signed {
+    pub(super) fn manager(&self) -> Result<&Manager, ApiError> {
+        match &*self.0 {
+            SignedUser::Verified(login) => Ok(login),
+            SignedUser::Local(_) => Err(ApiError::NotSignedIn),
+        }
     }
 }
 
@@ -429,9 +423,9 @@ impl<S: Send + Sync> FromRequestParts<S> for Signed {
 pub(crate) struct Administrator(Signed);
 
 impl std::ops::Deref for Administrator {
-    type Target = SignedUser;
+    type Target = Record;
 
-    fn deref(&self) -> &SignedUser {
+    fn deref(&self) -> &Record {
         &self.0
     }
 }
@@ -825,21 +819,15 @@ mod tests {
         fn identify(
             &self,
             headers: &HeaderMap,
-            stated: SignedIn,
+            stated: crate::sign_in::Stated,
         ) -> impl Future<Output = Result<Caller, Unidentified>> + Send {
             let presented = presented(headers);
             async move {
                 match presented {
-                    Presented::Absent => match stated.into_user() {
-                        Some(user) => Ok(Caller::User(user, SignedInWith::Otherwise)),
-                        None => Err(Unidentified::NotSignedIn),
-                    },
+                    Presented::Absent => Caller::stated(stated),
                     Presented::Present(None) => Err(Unidentified::NotSignedIn),
                     Presented::Setup(digest) => Ok(Caller::Setup(digest)),
-                    Presented::Present(Some(digest)) => Ok(Caller::User(
-                        User::new("tool".into(), Vec::new()),
-                        SignedInWith::ToolCredential(digest),
-                    )),
+                    Presented::Present(Some(digest)) => Ok(Caller::scripted_tool(digest)),
                 }
             }
         }

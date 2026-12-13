@@ -6,22 +6,123 @@ use std::sync::{Arc, OnceLock};
 use super::{Activity, RequestCalls, Transactions};
 use crate::body_streams::BodyStreams;
 use crate::executor::{Cancelled, GiveUp};
-use crate::jobs::Origin;
+use crate::opening::{Opened, Subject};
 use crate::outbound::Turns;
-use crate::registry::{ApplicationName, Declared, Stop};
+use crate::registry::{ApplicationName, Declared, Serving, Stop};
+use crate::sign_in::ChosenTestUser;
 use crate::storage::bodies::{Bodies, EndSignal, Held};
 use crate::user::User;
 
 /// The Trusted context and declared input length. A load carries its
 /// sender for attribution and has no authority to act for a request.
 pub(crate) struct Facts {
-    pub origin: Origin,
+    origin: Origin,
     pub request: Arc<str>,
-    pub user: User,
-    pub application: ApplicationName,
-    pub version: u64,
-    pub declared: Arc<Declared>,
     pub content_length: Option<u64>,
+}
+
+pub(super) enum Origin {
+    Foreground(Arc<Opened>),
+    WithoutJobs(Subject),
+    Job(Subject),
+    Load(Subject),
+    Local(Subject),
+}
+
+impl Facts {
+    pub(crate) fn local(
+        request: Arc<str>,
+        chosen: ChosenTestUser,
+        serving: &Serving,
+        content_length: Option<u64>,
+    ) -> Self {
+        Self {
+            request,
+            content_length,
+            origin: Origin::Local(Subject::of(chosen.0, serving)),
+        }
+    }
+
+    pub(crate) fn load(request: Arc<str>, sender: &User, application: &ApplicationName) -> Self {
+        // The load adapter can outlive its borrow of the sender and name.
+        let subject = Subject {
+            user: sender.clone(),
+            application: application.clone(),
+            version: 0,
+            declared: Arc::default(),
+        };
+        Self {
+            request,
+            origin: Origin::Load(subject),
+            content_length: None,
+        }
+    }
+
+    pub(crate) fn job(request: Arc<str>, user: User, serving: &Serving) -> Self {
+        Self {
+            request,
+            origin: Origin::Job(Subject::of(user, serving)),
+            content_length: None,
+        }
+    }
+
+    pub(crate) fn foreground(
+        request: Arc<str>,
+        opened: Opened,
+        content_length: Option<u64>,
+    ) -> Self {
+        // Allocate a shared proof only for a handler that declares Jobs.
+        // Its enqueue can outlive the handler without keeping the request's
+        // streams and transactions, or copying the User and Groups.
+        let origin = if opened.subject().declared.jobs.is_empty() {
+            Origin::WithoutJobs(opened.into_subject())
+        } else {
+            Origin::Foreground(Arc::new(opened))
+        };
+        Self {
+            request,
+            content_length,
+            origin,
+        }
+    }
+
+    pub(super) fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
+    fn subject(&self) -> &Subject {
+        match &self.origin {
+            Origin::Foreground(opened) => opened.subject(),
+            Origin::WithoutJobs(subject)
+            | Origin::Job(subject)
+            | Origin::Local(subject)
+            | Origin::Load(subject) => subject,
+        }
+    }
+
+    pub(crate) fn user(&self) -> &User {
+        &self.subject().user
+    }
+
+    pub(crate) fn application(&self) -> &ApplicationName {
+        &self.subject().application
+    }
+
+    pub(crate) fn version(&self) -> u64 {
+        self.subject().version
+    }
+
+    pub(super) fn declared(&self) -> &Declared {
+        &self.subject().declared
+    }
+
+    pub(crate) fn is_load(&self) -> bool {
+        matches!(self.origin, Origin::Load(_))
+    }
+
+    pub(crate) fn is_job(&self) -> bool {
+        matches!(self.origin, Origin::Job(_))
+    }
 }
 
 pub struct InFlight {
@@ -159,10 +260,10 @@ impl std::fmt::Debug for InFlight {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InFlight")
             .field("request", &self.facts.request)
-            .field("user", &self.facts.user)
-            .field("application", &self.facts.application)
-            .field("version", &self.facts.version)
-            .field("declared", &self.facts.declared)
+            .field("user", self.facts.user())
+            .field("application", self.facts.application())
+            .field("version", &self.facts.version())
+            .field("declared", self.facts.declared())
             .finish_non_exhaustive()
     }
 }

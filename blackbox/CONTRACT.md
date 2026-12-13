@@ -5319,3 +5319,19 @@ A host call has one operation kind throughout admission, body reservation, dispa
 Keep the current priority of refusals, request and Application shares, argument and result byte bounds, waits, and independent per-operation Grants. A shared budget is the same budget even when two calls use different kinds of Resources. A body returned on an immediate refusal stays with its caller. A pending call owns the places and arguments it still uses. The result's reservation lasts through delivery to the engine. Preserve the existing reasons and attribution in the Operation log and the Application's Logs, including cancellation and the cases with no entry.
 
 A refusal cannot lose its Operation log entry solely because 64 operations of its own Application are running. An audit of a refused database or Storage operation needs a program place only. A refusal during a request still waits for the write. A refusal with no request in flight still answers immediately. Preserve the existing behavior when the program itself is full or the Operation log fails. Only a call authorized to run may reach the Resource, and it still needs its Application's share.
+
+### Which requests may create Jobs
+
+Only a signed-in foreground request admitted to the Application can enqueue a one-off through Application code. Its authority belongs to that User and Application. A load, a local test User and a running Job have no enqueue authority. The API's management authority and the Application's browser session remain independent. Existing refusal priority, messages and stand-in rules still apply.
+
+If renewal changes the original sign-in's Groups while an attempt waits for the final authorization check, no code may start with the previous Groups. Leave the occurrence eligible for a fresh check without spending an attempt. The next decision uses the new Groups, including for sharing and each operation's Grant. Submission and resume must also check the live binding before admitting work. A sign-out, an expired authorization or loss of access cannot be repaired by finding another sign-in.
+
+Likewise, a committed change to Application access or the serving Version while a worker waits for its final lock cannot leave it free to start on the earlier decision. Recheck eligibility after the wait and before committing the attempt. A lost declaration prevents execution. The replacement Version may still run a declared Job through fresh admission.
+
+For an otherwise valid submission or resume through the API, losing Application access during this wait gets the same `404 not-found` as missing access at the start. It cannot create work or replace the paused Job's authority. Where the renewed Groups still allow access, the same live sign-in can still submit or resume.
+
+Disabling an Application ends the authority of its current foreground requests and interrupts dispatch. Re-enabling it before the authorization lock is released cannot restore a stopped request's right to enqueue. A worker already waiting at that lock is blocked without consuming an attempt, even if the same Version serves again. The owner can resume through a fresh admission.
+
+A Rust caller may select the platform's existing sign-in methods. It cannot supply a new implementation that labels local test identities as verified stand-in Users. This restriction applies to the unpublished platform crate. Header names and accepted sign-in methods on the wire are unchanged.
+
+Compare the cost of this check with the same User signing in through OIDC on both builds. Measure successful submissions through the tool credential and ordinary browser requests to an Application that declares a Job. Use future schedules so execution does not compete with the measurement. These timings carry no threshold.

@@ -54,9 +54,9 @@ impl Presentation {
                 request: Arc::clone(&facts.request),
                 // The request record owns this bounded copy after code
                 // exits. The Application's name shares its Arc.
-                user: facts.user.id.clone(),
-                application: facts.application.clone(),
-                version: facts.version,
+                user: facts.user().id.clone(),
+                application: facts.application().clone(),
+                version: facts.version(),
                 collected: Arc::default(),
             },
             stop: Arc::clone(stop),
@@ -324,7 +324,7 @@ impl RequestRunner {
 
         let streams = Arc::new(BodyStreams::new());
         let Some((request, request_body)) =
-            split_request(invocation, &in_flight.facts.application, &streams)
+            split_request(invocation, in_flight.facts.application(), &streams)
         else {
             end_request(&in_flight);
             return complete(Outcome::Failed);
@@ -341,8 +341,8 @@ impl RequestRunner {
             request: in_flight.facts.request.to_string(),
             version: version.clone(),
             // The engine's copy of the User: its thread owns what it is told.
-            user_id: in_flight.facts.user.id.clone(),
-            groups: in_flight.facts.user.groups.clone(),
+            user_id: in_flight.facts.user().id.clone(),
+            groups: in_flight.facts.user().groups.clone(),
             method: request.method,
             url: request.url,
             headers: request.headers,
@@ -364,7 +364,7 @@ impl RequestRunner {
         let deadline = set.request_time();
         // A Job's lease guard needs its own request id to cancel the
         // engine even if the program task has already taken the request.
-        let running = matches!(in_flight.facts.origin, crate::jobs::Origin::Job).then(|| {
+        let running = in_flight.facts.is_job().then(|| {
             LoanGuard::new(
                 Arc::clone(&self.engine),
                 in_flight.facts.request.to_string(),
@@ -862,8 +862,8 @@ fn record_printed(facts: &Facts, collected: &Collected, line: Line, phase: Print
     let in_request = matches!(phase, PrintPhase::Request);
     log::report(&PrintedRecord {
         request: in_request.then_some(&*facts.request),
-        application: &facts.application,
-        user: in_request.then_some(facts.user.id.as_str()),
+        application: facts.application(),
+        user: in_request.then_some(facts.user().id.as_str()),
         level,
         message: &message,
         truncated: cut,
@@ -876,14 +876,14 @@ fn record_printed(facts: &Facts, collected: &Collected, line: Line, phase: Print
 }
 
 fn record_uncaught(facts: &Facts, collected: &Collected, reason: &str, cut: Cut) {
-    if matches!(facts.origin, crate::jobs::Origin::Job) {
+    if facts.is_job() {
         // An unhandled rejection can embed the private event.
         return;
     }
     log::report(&UncaughtRecord {
         request: Some(&facts.request),
-        application: &facts.application,
-        user: facts.user.id.as_str(),
+        application: facts.application(),
+        user: facts.user().id.as_str(),
         error: reason,
         truncated: cut,
     });

@@ -575,7 +575,7 @@ impl Gateway for PlatformGateway {
         // bytes, before the arguments are sent.
         match in_flight
             .calls
-            .take(&self.held, &in_flight.facts.application, size)
+            .take(&self.held, in_flight.facts.application(), size)
         {
             // The guard travels with the call's arguments: into the work
             // that runs the operation, and so into the future that waits
@@ -620,11 +620,11 @@ impl Gateway for PlatformGateway {
             _ if in_flight.stop.is_stopped() => Decision::refused(&Refusal::application_disabled()),
             Route::Whoami => Decision::allowed(Said::ok(&wire::Whoami {
                 user: wire::Who {
-                    id: in_flight.facts.user.id.as_str(),
-                    groups: &in_flight.facts.user.groups,
+                    id: in_flight.facts.user().id.as_str(),
+                    groups: &in_flight.facts.user().groups,
                 },
-                application: &in_flight.facts.application,
-                version: in_flight.facts.version,
+                application: in_flight.facts.application(),
+                version: in_flight.facts.version(),
                 request: &in_flight.facts.request,
             })),
             Route::Unknown => Decision::refused(&Refusal::unknown_operation(command.word)),

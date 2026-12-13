@@ -5,7 +5,7 @@ use super::inputs::{AppName, Named, PathName};
 use super::{Api, ApiError, ApiHost, FormProblem, SignedInWith};
 use crate::answer::Answer;
 use crate::job_id::JobId;
-use crate::jobs::{Authority, Change, Decision, Queue, Submit};
+use crate::jobs::{Change, Decision, Management, Queue, Submit};
 use axum::extract::State;
 use hyper::StatusCode;
 use std::sync::Arc;
@@ -36,12 +36,19 @@ impl Api {
         }
     }
 
-    fn authority(&self, signed: &Signed) -> Result<Authority, ApiError> {
-        match signed.with {
-            SignedInWith::ToolCredential(digest) => Ok(Authority::Tool(digest)),
-            SignedInWith::Otherwise if self.signing.stand_in => Ok(Authority::StandIn),
-            SignedInWith::Otherwise => Err(ApiError::NotSignedIn),
+    fn management<'a>(
+        &self,
+        signed: &'a Signed,
+        application: &'a crate::registry::ApplicationName,
+    ) -> Result<Management<'a>, ApiError> {
+        let caller = signed.manager()?;
+        if matches!(caller.record().with, SignedInWith::Otherwise) && !self.signing.stand_in {
+            return Err(ApiError::NotSignedIn);
         }
+        Ok(Management {
+            application,
+            caller,
+        })
     }
 }
 
@@ -83,7 +90,7 @@ pub(super) async fn submit<H: ApiHost>(
     let input = body.read().map_err(|_| invalid(Submit::FORM))?;
     let result = api
         .jobs()
-        .submit(&app, &signed.user, api.authority(&signed)?, input)
+        .submit(api.management(&signed, &app)?, input)
         .await?;
     answer(result, StatusCode::CREATED, Submit::FORM)
 }
@@ -99,13 +106,7 @@ pub(super) async fn change<H: ApiHost>(
     let change = body.read().map_err(|_| invalid(Change::FORM))?;
     let result = api
         .jobs()
-        .change(
-            &app,
-            &signed.user,
-            api.authority(&signed)?,
-            &id,
-            change.action,
-        )
+        .change(api.management(&signed, &app)?, &id, change.action)
         .await?;
     answer(result, StatusCode::OK, Change::FORM)
 }
