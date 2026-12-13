@@ -5295,3 +5295,9 @@ Only a held Job reservation checked against the original User can reach internal
 Keep the existing request observations. For an attempt given to Application code, retain the request id, Application, Version and User in the request record, Usage, Operation log and Change history wherever those facts are currently recorded. The existing log method and path remain `POST` and `/`, with 204 on success, 500 for a thrown handler and the current refusal and interruption statuses. A Job that fails and succeeds on retry counts twice for Usage with the same User. A refusal before Application code receives work does not add Usage. No credential or private payload appears in these records. These compatibility fields do not authorize dispatch.
 
 The durable start precedes the Request runner's capacity check. When there is no room for a started Job, the attempt spends its number, follows the normal retry policy and records 503. It has no Application log entry or Usage. A Job stopped by the request time limit has run code. Its request record has 500 and the time limit, and it counts for Usage.
+
+### Preparing an Application request
+
+Ingress can hand the Request runner only work prepared for this User, Application, serving Version and request id. Preparation is consumed once. The installation checks sign-in and origin before lookup, sharing before disabled state, and disabled state before the serving Version. Keep the method refusal ahead of the stated body bound, and that bound ahead of a static file. The local run keeps its test User and local file rules.
+
+A refusal or static answer has no right to execute code. It starts no engine, reads no request body and spends no execution capacity. The request record still names what was known at the point of the answer. A static stream keeps its own stop signal. For a handler, keep the existing body demand, stream, disable, cancellation, Usage and log rules. A Job reaches execution only after its durable start.

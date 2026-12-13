@@ -2080,3 +2080,118 @@ fn the_scheduler_neither_builds_http_requests_nor_interprets_http_responses() {
     }
     assert!(checked > 0, "Scheduler source not found");
 }
+
+/// The runner consumes the prepared work. Neither the Version nor the
+/// Trusted context can be supplied independently at the call.
+fn consumes_prepared(signature: &syn::Signature) -> bool {
+    let mut args = signature.inputs.iter();
+    let (Some(syn::FnArg::Receiver(receiver)), Some(syn::FnArg::Typed(work)), None) =
+        (args.next(), args.next(), args.next())
+    else {
+        return false;
+    };
+    receiver.reference.is_some()
+        && receiver.mutability.is_none()
+        && matches!(work.ty.as_ref(), syn::Type::Path(ty)
+            if ty.path.segments.last().is_some_and(|s| s.ident == "Prepared"))
+}
+
+#[test]
+fn a_borrow_or_a_separate_version_is_not_prepared_work() {
+    let accepts = |sig| consumes_prepared(&syn::parse_str(sig).unwrap());
+    assert!(accepts("fn run(&self, work: Prepared)"));
+    assert!(accepts(
+        "async fn run(&self, work: admission::Prepared<'_>)"
+    ));
+    assert!(!accepts("fn run(&self, work: &Prepared)"));
+    assert!(!accepts("fn run(&self, work: Prepared, version: Serving)"));
+    assert!(!accepts("fn run(&self, invocation: Invocation)"));
+}
+
+#[test]
+fn the_request_runner_consumes_one_prepared_input_private_to_the_runner() {
+    use syn::{ImplItem, Item, Path, Token, Type, Visibility, punctuated::Punctuated};
+
+    let copies = |path: &Path| {
+        path.segments
+            .last()
+            .is_some_and(|s| s.ident == "Clone" || s.ident == "Copy")
+    };
+    let mut runs = 0;
+    let mut declarations = 0;
+    for (file, code) in sources() {
+        if file != "crates/vibe/src/runner.rs" && !file.starts_with("crates/vibe/src/runner/") {
+            continue;
+        }
+        for item in syn::parse_file(&code).expect("runner parses").items {
+            match item {
+                Item::Impl(block) => {
+                    let Type::Path(ty) = block.self_ty.as_ref() else {
+                        continue;
+                    };
+                    let Some(name) = ty.path.segments.last() else {
+                        continue;
+                    };
+                    if let Some((_, path, _)) = block.trait_ {
+                        assert!(
+                            !(name.ident == "Prepared" && copies(&path)),
+                            "{file}: Prepared is single use"
+                        );
+                    } else if name.ident == "RequestRunner" {
+                        for item in block.items {
+                            if let ImplItem::Fn(method) = item
+                                && method.sig.ident == "run"
+                            {
+                                assert!(
+                                    consumes_prepared(&method.sig),
+                                    "{file}: RequestRunner::run must take &self and one owned Prepared"
+                                );
+                                runs += 1;
+                            }
+                        }
+                    }
+                }
+                Item::Struct(work) if work.ident == "Prepared" => {
+                    declarations += 1;
+                    for attr in work
+                        .attrs
+                        .iter()
+                        .filter(|attr| attr.path().is_ident("derive"))
+                    {
+                        let traits = attr
+                            .parse_args_with(Punctuated::<Path, Token![,]>::parse_terminated)
+                            .unwrap();
+                        assert!(!traits.iter().any(copies), "{file}: Prepared is single use");
+                    }
+                    let child = file.starts_with("crates/vibe/src/runner/")
+                        && file != "crates/vibe/src/runner/mod.rs";
+                    for field in work.fields {
+                        let inside = match field.vis {
+                            Visibility::Inherited => true,
+                            Visibility::Restricted(v) => {
+                                v.path.is_ident("self")
+                                    || (child && v.path.is_ident("super"))
+                                    || v.path
+                                        .segments
+                                        .iter()
+                                        .map(|s| &s.ident)
+                                        .eq(["crate", "runner"])
+                            }
+                            Visibility::Public(_) => false,
+                        };
+                        assert!(
+                            inside,
+                            "{file}: a Prepared field is visible outside the runner"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(runs, 1, "expected one RequestRunner::run");
+    assert_eq!(
+        declarations, 1,
+        "expected one Prepared struct in the runner"
+    );
+}

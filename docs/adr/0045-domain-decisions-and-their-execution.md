@@ -18,6 +18,14 @@ The [functional Rust refactoring](../architecture/functional-rust-refactoring.md
 
 **Transfer responsibility with the value.** Keep one owner of a permit, lease, transaction, task or stream. Move responsibility to the response when it outlives Application code. Release synchronous resources on drop and keep bounded asynchronous cleanup under an owner with a deadline. Reconcile uncertain commits with durable records after a crash. Preserve process isolation, the direction of dependencies, and Limits (ADRs 0024, 0026 and 0042).
 
+## Admission and preparation, 2026-12-13
+
+Chosen by the agent for [Require prepared work for Ingress execution](https://github.com/Irvingouj/vm-manager/issues/152). Ingress identifies the User and checks the HTTP origin first. Admission belongs under the Request runner so that only the runner can construct its execution input. The registry returns a known Application and its stop signal together from one lock acquisition. For a shared Application, admission reads current membership after lookup and supplies observed access to a pure decision. Only the local run with its chosen test User skips sharing. The Application and its Resource Grants still share one read-back deadline.
+
+An admission owns its source and pins one Version, its stop signal and the request id. HTTP checks the method, stated length and static files in that order. A static stream retains the reader and stop signal without creating a Trusted context, a body pump or any transactions. A Job admission consumes a checked reservation and needs both a declaration and a durable start to prepare the event (ADR 0044).
+
+`RequestRunner::run` consumes one `Prepared`. The source determines enqueue authority and the engine input together. Ingress retains the facts for Logs and Usage. A streaming HTTP response takes the pump and stop signal it needs after the handler finishes. A refusal returns the facts known at that step and carries no permission to execute.
+
 ## How to check it
 
 [Testing Decisions](https://github.com/Irvingouj/vm-manager/issues/22) and [the repository rules](../../AGENTS.md) extend the existing test seams for this work in two places.

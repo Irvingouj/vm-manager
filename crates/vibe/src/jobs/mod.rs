@@ -26,7 +26,7 @@ use crate::user::UserId;
 pub(crate) enum Origin {
     Local,
     Foreground(Authority),
-    Job(Event),
+    Job,
 }
 
 #[derive(Clone, Copy)]

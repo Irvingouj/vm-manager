@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use hyper::{Method, StatusCode};
 
-use super::{Answered, Ingress, Known, Prepared, Refusal, answer};
+use super::{Answered, Ingress, Known, answer};
 use crate::boundary::EndLimit;
-use crate::jobs::{Deferral, Dispatch, Origin, Reason, ResultOfRun, Start};
+use crate::jobs::{Deferral, Dispatch, Reason, ResultOfRun};
 use crate::platform_db::PlatformDatabase;
 use crate::request_id::RequestId;
-use crate::runner::{Invocation, Outcome};
+use crate::runner::Outcome;
+use crate::runner::admission::{Denied, NotStarted, Refusal};
 
 pub(crate) enum JobOutcome {
     Missing,
@@ -74,9 +75,12 @@ impl Ingress {
             method: JobOutcome::METHOD.as_str(),
             path: JobOutcome::PATH,
         };
-        let admitted = match self.admit(job.application(), job.user()).await {
+        let admitted = match self.admission(id).job(job).await {
             Ok(admitted) => admitted,
-            Err(refusal) => {
+            Err(Denied {
+                reason: refusal,
+                source: job,
+            }) => {
                 let known = Known {
                     user: Some(job.user().id.as_str()),
                     application: (!matches!(refusal, Refusal::Missing))
@@ -94,26 +98,15 @@ impl Ingress {
                 );
             }
         };
-        if !admitted.serving.declared.jobs.contains(job.name()) {
-            return answer(&known, JobOutcome::Missing);
-        }
-        let Prepared { in_flight, serving } = match job.begin(database, id).await {
-            Start::Begun { event, user } => admitted.prepare(id, user, Origin::Job(event), None),
-            Start::Obsolete => return answer(&known, JobOutcome::Obsolete),
-            Start::AuthorityEnded => return answer(&known, JobOutcome::AuthorityEnded),
-            Start::Deferred(cause) => return answer(&known, JobOutcome::Deferred(cause)),
+        let prepared = match admitted.start(database, &self.domain).await {
+            Ok(prepared) => prepared,
+            Err(NotStarted::Undeclared) => return answer(&known, JobOutcome::Missing),
+            Err(NotStarted::Obsolete) => return answer(&known, JobOutcome::Obsolete),
+            Err(NotStarted::AuthorityEnded) => return answer(&known, JobOutcome::AuthorityEnded),
+            Err(NotStarted::Deferred(cause)) => return answer(&known, JobOutcome::Deferred(cause)),
         };
-        let outcome = self
-            .runner
-            .run(
-                Arc::clone(&in_flight),
-                serving,
-                Invocation::Job {
-                    domain: &self.domain,
-                },
-            )
-            .await
-            .after_stop(&in_flight.stop);
+        let in_flight = Arc::clone(prepared.in_flight());
+        let outcome = self.runner.run(prepared).await.after_stop(&in_flight.stop);
         let ran = outcome.given();
         let result = match outcome {
             Outcome::Answered(_) => JobOutcome::Succeeded,

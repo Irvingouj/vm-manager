@@ -3,6 +3,7 @@
 //! It owns the request, the Gateway calls, logs, transactions, bodies and
 //! cancellation. The engine knows only the messages in `boundary`.
 
+pub(crate) mod admission;
 mod host;
 mod load;
 #[cfg(test)]
@@ -20,10 +21,10 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use crate::app_logs::{Collected, Phase};
 use crate::body_streams::BodyStreams;
 use crate::boundary::{
-    self, AskedSignal, Code, ConsoleLevel, Cut, EndLimit, EngineAnswerBody, EngineEnd,
-    EngineLimits, EngineMessage, EngineRequest, HeaderText, LoadError, LoadWord, PoolLimits,
-    PrintPhase, ProcessEnd, RequestBody as BoundaryBody, RequestHead, RequestMethod, SubmitError,
-    VersionCode, VersionKey,
+    self, Code, ConsoleLevel, Cut, EndLimit, EngineAnswerBody, EngineEnd, EngineLimits,
+    EngineMessage, EngineRequest, HeaderText, LoadError, LoadWord, PoolLimits, PrintPhase,
+    ProcessEnd, RequestBody as BoundaryBody, RequestHead, RequestMethod, SubmitError, VersionCode,
+    VersionKey,
 };
 use crate::engine_processes::ProcessEngine;
 use crate::gateway::{Gateway, Transactions};
@@ -35,6 +36,7 @@ use crate::shares::{Kind, Mentions, Place, Places};
 use crate::storage::bodies::{Bodies, Held};
 use crate::task::{Ended, OwnedTask};
 use crate::user::User;
+use admission::{Invocation, Prepared};
 use host::{RequestProgram, TakenStream};
 
 /// Whose request is in flight, for which Application. Fixed when the
@@ -153,18 +155,6 @@ impl Outcome {
             self
         }
     }
-}
-
-/// A Job's event comes only from its committed start in `InFlight`.
-/// Only an HTTP request can supply a body or its first-read signal.
-pub(crate) enum Invocation<'a> {
-    Http {
-        request: Incoming,
-        asked: AskedSignal,
-    },
-    Job {
-        domain: &'a str,
-    },
 }
 
 /// The `retry-after` of the program's busy answer (blackbox/CONTRACT.md,
@@ -311,12 +301,12 @@ impl RequestRunner {
     }
 
     /// Runs one HTTP request or committed Job attempt to its end.
-    pub(crate) async fn run(
-        &self,
-        in_flight: Arc<InFlight>,
-        serving: Arc<Serving>,
-        invocation: Invocation<'_>,
-    ) -> Outcome {
+    pub(crate) async fn run(&self, prepared: Prepared<'_>) -> Outcome {
+        let Prepared {
+            in_flight,
+            serving,
+            invocation,
+        } = prepared;
         if in_flight.stop.is_stopped() {
             end_request(&in_flight);
             return Outcome::Stopped { given: false };
@@ -401,7 +391,7 @@ impl RequestRunner {
             .await;
             let _sent = answer.send(result);
         });
-        if matches!(in_flight.origin, crate::jobs::Origin::Job(_)) {
+        if matches!(in_flight.origin, crate::jobs::Origin::Job) {
             // A foreground request may outlive its client. A Job must not
             // outlive its lease: dropping this wait aborts the program task,
             // ends transactions and tells the engine to end the request.
@@ -777,6 +767,7 @@ pub struct Incoming {
     /// One header a name, repeated ones joined.
     pub headers: Vec<HeaderText>,
     pub body: IncomingBody,
+    pub stated_length: Option<u64>,
 }
 
 /// The body of a request Ingress hands the runner.
@@ -803,10 +794,8 @@ fn split_request(
     flight: &InFlight,
     streams: &Arc<BodyStreams>,
 ) -> Option<(SplitRequest, BoundaryBody)> {
-    use crate::jobs::Origin;
-
-    let request = match (invocation, &flight.origin) {
-        (Invocation::Job { domain }, Origin::Job(event)) => {
+    let request = match invocation {
+        Invocation::Job { domain, event } => {
             // Retain the existing engine protocol. Only the event selects
             // the Job handler. These fields have no routing authority.
             let host = format!("{}.{}", flight.application, domain);
@@ -830,18 +819,17 @@ fn split_request(
                 BoundaryBody::None,
             ));
         }
-        (Invocation::Http { request, asked }, Origin::Local | Origin::Foreground(_)) => {
+        Invocation::Http { request, asked, .. } => {
             streams.watch_asked(asked);
             request
         }
-        (Invocation::Http { .. }, Origin::Job(_))
-        | (Invocation::Job { .. }, Origin::Local | Origin::Foreground(_)) => return None,
     };
     let Incoming {
         method,
         url,
         headers,
         body,
+        ..
     } = request;
     let body = match body {
         IncomingBody::None => BoundaryBody::None,
@@ -891,7 +879,7 @@ fn record_printed(in_flight: &InFlight, line: Line, phase: PrintPhase) {
 }
 
 fn record_uncaught(in_flight: &InFlight, reason: &str, cut: Cut) {
-    if matches!(in_flight.origin, crate::jobs::Origin::Job(_)) {
+    if matches!(in_flight.origin, crate::jobs::Origin::Job) {
         // An unhandled rejection can embed the private event.
         return;
     }

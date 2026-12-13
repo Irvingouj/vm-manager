@@ -16,9 +16,10 @@ use super::types::{
 
 /// What [`Registry::find_for_request`] answers: the Application as memory
 /// knows it, and its [`Stop`] when memory knows it.
-pub struct ForRequest {
-    pub found: Found,
-    pub stop: Option<Arc<Stop>>,
+pub enum ForRequest {
+    Known { kept: Arc<Kept>, stop: Arc<Stop> },
+    NotKnown,
+    NoSuchApplication,
 }
 
 impl Registry {
@@ -28,14 +29,8 @@ impl Registry {
     pub fn find_for_request(&self, name: &ApplicationName) -> ForRequest {
         let all = self.held.read();
         match all.get(name) {
-            None => ForRequest {
-                found: Found::NoSuchApplication,
-                stop: None,
-            },
-            Some(Held::Unknown { .. }) => ForRequest {
-                found: Found::NotKnown,
-                stop: None,
-            },
+            None => ForRequest::NoSuchApplication,
+            Some(Held::Unknown { .. }) => ForRequest::NotKnown,
             Some(Held::Known(kept)) => {
                 let stop = {
                     let mut stops = self.stops.lock();
@@ -48,9 +43,9 @@ impl Registry {
                         }
                     }
                 };
-                ForRequest {
-                    found: Found::Known(Arc::clone(kept)),
-                    stop: Some(stop),
+                ForRequest::Known {
+                    kept: Arc::clone(kept),
+                    stop,
                 }
             }
         }

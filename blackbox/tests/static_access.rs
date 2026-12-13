@@ -222,3 +222,64 @@ fn a_file_sent_for_a_name_does_not_make_the_application_serve_it_before_a_versio
     let before = get(&vm, "/index.html");
     assert_eq!(before.status, 404, "{}", before.describe());
 }
+
+#[test]
+fn a_static_path_with_an_unsent_body_stops_at_the_first_admission_decision() {
+    use blackbox::body::{BodyEnd, Framing, REQUEST_BODY_BOUND, Raw};
+    use blackbox::engine_process::processes_started;
+    use std::time::Duration;
+
+    let vm = unshared();
+    let started = processes_started(&vm, APP);
+    // Send only headers. Reading even one byte would send 100 Continue.
+    // The largest stated length is one byte past the limit.
+    let check = |who: &blackbox::User, method: &str, length, status, version| {
+        let mut raw = Raw::connect(vm.address());
+        raw.send_head(
+            method,
+            "/app.js",
+            &vm.host_of(APP),
+            Some(who),
+            Framing::Length(length),
+            &[("Expect", "100-continue")],
+        );
+        let head = raw.read_head(Duration::from_secs(5));
+        assert_eq!(
+            head.status, status,
+            "{method} as {} with {length} bytes",
+            who.id
+        );
+        assert_eq!(raw.interims(), 0);
+        let records = vm.records_of_id(&head.request_id());
+        records.assert_no_application_code_ran();
+        let record = &records.request;
+        assert_eq!(record["method"], method);
+        assert_eq!(record["path"], "/app.js");
+        assert_eq!(record["application"], APP);
+        assert_eq!(record["user"], who.id);
+        assert_eq!(record["version"], serde_json::json!(version), "{record}");
+        assert_eq!(record["status"], status);
+        if status == 200 {
+            assert_eq!(record["static"], true);
+            let mut body = Vec::new();
+            assert_eq!(
+                raw.drain_body(Duration::from_secs(5), |chunk| body
+                    .extend_from_slice(chunk)),
+                BodyEnd::Whole
+            );
+            assert_eq!(body, file(&site(), "app.js").bytes);
+        } else {
+            assert!(head.header("etag").is_none());
+            assert!(record.get("static").is_none());
+        }
+    };
+    let over = REQUEST_BODY_BOUND + 1;
+    disable_ok(&vm, APP);
+    check(&carol(), "PURGE", over, 403, None);
+    check(&alice(), "PURGE", over, 503, None);
+    enable_ok(&vm, APP);
+    check(&alice(), "PURGE", over, 405, Some(1));
+    check(&alice(), "GET", over, 413, Some(1));
+    check(&alice(), "GET", REQUEST_BODY_BOUND, 200, Some(1));
+    assert_eq!(processes_started(&vm, APP), started);
+}

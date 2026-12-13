@@ -1427,7 +1427,7 @@ impl PlatformGateway {
             Origin::Local => {
                 return malformed("a local run cannot enqueue a Job on the installation");
             }
-            Origin::Job(_) => return malformed("a Job cannot enqueue another Job"),
+            Origin::Job => return malformed("a Job cannot enqueue another Job"),
         };
         let Some(input) = args.enqueue() else {
             return malformed("give a Job name and JSON payload");

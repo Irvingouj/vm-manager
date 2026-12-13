@@ -20,7 +20,7 @@
 //! Application's session cookie signs a request in ([`Ingress::signed_in`],
 //! which the Dashboard's gate asks too); without, only the
 //! [`SignIn`] counts. Then a request from another origin than the
-//! Application's own is refused ([`from_another_origin`]), whatever the
+//! Application's own is refused ([`crate::origin::from_another_origin`]), whatever the
 //! sign-in; (the Dashboard, `dashboard.<domain>`, is routed by crate::hosts
 //! to crate::dashboard and does not come here under `vibe serve`;) then the Application
 //! as the registry holds it in memory ([`Registry::find`]; read back, or
@@ -49,13 +49,14 @@
 //! a `HEAD`, `204` or `304` answer has no body on the wire
 //! (blackbox/CONTRACT.md, "What an Application is handed").
 
-mod admission;
 mod job;
+mod request;
+mod response;
 
-use admission::{Prepared, Refusal};
 pub(crate) use job::JobOutcome;
 
 use std::error::Error;
+use std::ops::ControlFlow::{Break, Continue};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -64,7 +65,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Body;
-use hyper::header::{CONTENT_LENGTH, HOST, HeaderName, HeaderValue, SET_COOKIE, TRANSFER_ENCODING};
+use hyper::header::{HeaderName, HeaderValue, SET_COOKIE};
 use hyper::http::request::Parts;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use tokio::sync::mpsc;
@@ -72,28 +73,25 @@ use tokio::sync::mpsc;
 use crate::api::Api;
 use crate::app_logs::Logs;
 use crate::body_streams::REQUEST_BODY_FAILED;
-use crate::boundary::{
-    Asked, AskedChannel, BodyAsked, BodyMessage, EndLimit, HeaderText, RequestMethod,
-};
+use crate::boundary::{Asked, BodyAsked, BodyMessage, EndLimit};
 use crate::cookies;
-use crate::jobs::{Authority, Origin};
+use crate::jobs::Authority;
 use crate::log;
 use crate::oidc::sessions::Current;
 use crate::oidc::{Oidc, asks_for_a_page, pages, signs_in_to};
-use crate::origin::{AUTH_NAME, Address, Host, Public, Scheme, from_another_origin};
+use crate::origin::{AUTH_NAME, Public};
 use crate::registry::{ApplicationName, Registry};
 use crate::request_id::RequestId;
 use crate::resources::Resources;
-use crate::runner::{
-    AnswerBody, InFlight, Incoming, IncomingBody, Invocation, Outcome, RequestRunner,
-};
-use crate::sent::{Sent, SentControl, SentStream};
+use crate::runner::admission::{Admission, Foreground};
+use crate::runner::{InFlight, RequestRunner};
+use crate::sent::{Sent, SentControl};
 use crate::sign_in::{
-    RESERVED_HEADER_PREFIX, SignIn, SignedIn, not_signed_in_refusal, remove_reserved_headers,
+    ChosenTestUser, RESERVED_HEADER_PREFIX, SignIn, SignedIn, not_signed_in_refusal,
 };
 use crate::task::OwnedTask;
 use crate::theme::own;
-use crate::tool_credentials::{self, ToolCredentials};
+use crate::tool_credentials::ToolCredentials;
 use crate::user::User;
 
 /// The header that names a request, in every answer and every record.
@@ -135,14 +133,6 @@ impl LimitPage {
             }
         }
     }
-}
-
-/// Where the bytes of a static file are read from.
-enum StaticFrom {
-    /// The platform database (`vibe serve`).
-    Database,
-    /// The project's disk (the local run).
-    Disk(std::path::PathBuf),
 }
 
 /// Marks, in a response's extensions (never sent), an answer a static file
@@ -357,7 +347,7 @@ impl Ingress {
     ) -> Result<User, Box<Response<Full<Bytes>>>> {
         self.foreground(parts, stated, name, port)
             .await
-            .map(|(user, _)| user)
+            .map(Foreground::into_user)
     }
 
     async fn foreground(
@@ -366,7 +356,7 @@ impl Ingress {
         stated: SignedIn,
         name: Option<&str>,
         port: Option<u16>,
-    ) -> Result<(User, Origin), Box<Response<Full<Bytes>>>> {
+    ) -> Result<Foreground, Box<Response<Full<Bytes>>>> {
         match self.oidc.as_ref().filter(|o| o.connected().is_some()) {
             Some(oidc) => {
                 let current = match name.and_then(signs_in_to) {
@@ -374,9 +364,10 @@ impl Ingress {
                     None => Current::None,
                 };
                 match current {
-                    Current::User { user, session } => {
-                        Ok((user, Origin::Foreground(Authority::Session(session))))
-                    }
+                    Current::User { user, session } => Ok(Foreground::Signed {
+                        user,
+                        authority: Authority::Session(session),
+                    }),
                     Current::None => Err(Box::new(
                         oidc.not_signed_in(parts, name, port)
                             .unwrap_or_else(not_signed_in_refusal),
@@ -385,64 +376,37 @@ impl Ingress {
                 }
             }
             // On an Application's address a tool credential is no sign-in.
-            None => stated
-                .into_user()
-                .map(|user| {
-                    (
+            None => {
+                let user = stated
+                    .into_user()
+                    .ok_or_else(|| Box::new(not_signed_in_refusal()))?;
+                if self.sign_in.is_stand_in() {
+                    return Ok(Foreground::Signed {
                         user,
-                        if self.sign_in.is_stand_in() {
-                            Origin::Foreground(Authority::StandIn)
-                        } else {
-                            Origin::Local
-                        },
-                    )
-                })
-                .ok_or_else(|| Box::new(not_signed_in_refusal())),
+                        authority: Authority::StandIn,
+                    });
+                }
+                // Only the local run can install a test identity. Any
+                // mismatch on a serving installation fails closed.
+                if !self.decides_opening
+                    && parts
+                        .extensions
+                        .get::<ChosenTestUser>()
+                        .is_some_and(|chosen| chosen.0 == user)
+                {
+                    return Ok(Foreground::Local(ChosenTestUser(user)));
+                }
+                Err(Box::new(not_signed_in_refusal()))
+            }
         }
     }
 
-    /// The answer of a `GET` or `HEAD` to a file of the serving Version: its
-    /// head decided by `crate::static_site`, its body (none for a `HEAD`, a
-    /// `304`, a `412` or a `416`) read from the platform database as it is
-    /// sent. Nothing of the Application's code runs and no engine process
-    /// is asked for.
-    fn static_answer(
-        &self,
-        method: &Method,
-        request: &HeaderMap,
-        found: crate::static_site::Matched<'_>,
-        from: StaticFrom,
-        in_flight: &InFlight,
-        control: Option<&SentControl>,
-    ) -> Response<Sent> {
-        let crate::static_site::Matched { path, file } = found;
-        let reply = crate::static_site::reply(path, file, request);
-        let mut response = match (reply.body, method) {
-            (Some(span), &Method::GET) if span.length > 0 => {
-                let crate::static_serve::Streaming { chunks, reader } = match from {
-                    StaticFrom::Database => crate::static_serve::body(
-                        Arc::clone(&self.registry),
-                        in_flight.application.clone(),
-                        file.clone(),
-                        span,
-                    ),
-                    StaticFrom::Disk(place) => crate::static_serve::disk_body(place, span),
-                };
-                Response::new(Sent::Stream(SentStream::new(
-                    chunks,
-                    control.cloned(),
-                    Some(Arc::clone(&in_flight.stop)),
-                    vec![reader],
-                )))
-            }
-            _ => Response::new(Sent::Whole(Full::new(Bytes::new()))),
-        };
-        *response.status_mut() = reply.status;
-        for (name, value) in reply.headers {
-            response.headers_mut().insert(name, value);
+    fn admission<'a>(&'a self, id: &'a RequestId) -> Admission<'a> {
+        Admission {
+            id,
+            registry: &self.registry,
+            resources: &self.resources,
         }
-        response.extensions_mut().insert(StaticServed);
-        response
     }
 
     /// Answers one request of an Application (or one no router takes), off
@@ -456,10 +420,6 @@ impl Ingress {
         B::Error: Into<Box<dyn Error + Send + Sync>>,
     {
         let (mut parts, body) = request.into_parts();
-        // The connection's side of a body being sent, put there by
-        // crate::server; absent in the local run's in-process requests,
-        // which have no connection to end.
-        let control = parts.extensions.remove::<SentControl>();
         let known = Known {
             request: id.as_str(),
             application: None,
@@ -469,393 +429,35 @@ impl Ingress {
             path: parts.uri.path(),
         };
 
-        let Some(HostName { name: host, port }) = parts.headers.get(HOST).and_then(host_name)
-        else {
-            return finish(
-                &known,
-                own(StatusCode::BAD_REQUEST, "Bad request: no Host header.\n"),
-            );
+        let identified = match self.identify(&parts, &known).await {
+            Continue(identified) => identified,
+            Break(answer) => return answer,
         };
-        let stated = match crate::sign_in::stated(&*self.sign_in, &parts) {
-            Ok(stated) => stated,
-            Err(refusal) => return finish(&known, *refusal),
+        let checked = match identified.check(self, id, &parts, &known).await {
+            Continue(checked) => checked,
+            Break(answer) => return answer,
         };
-        let name = name_under(&host, &self.domain);
-        let (user, origin) = match self.foreground(&parts, stated, name, port).await {
-            Ok(identity) => identity,
-            Err(refusal) => return finish(&known, *refusal),
-        };
-        // After the sign-in: a request from another origin than the
-        // Application's own is refused, its code not run.
-        if from_another_origin(
-            &parts.method,
-            &parts.headers,
-            &self.public.origin(&host, port),
-        ) {
-            let known = Known {
-                user: Some(user.id.as_str()),
-                ..known
-            };
-            return finish(
-                &known,
-                own(
-                    StatusCode::FORBIDDEN,
-                    "Refused: this request comes from another origin than the Application's own.\n",
-                ),
-            );
-        }
-        let Some(name) = name.and_then(|n| ApplicationName::new(n).ok()) else {
-            return finish(
-                &Known {
-                    user: Some(user.id.as_str()),
-                    ..known
-                },
-                no_application(),
-            );
-        };
-        let admitted = match self.admit(&name, &user).await {
-            Ok(admitted) => admitted,
-            Err(refusal) => {
-                let known = Known {
-                    user: Some(user.id.as_str()),
-                    application: (!matches!(refusal, Refusal::Missing)).then_some(&name),
-                    ..known
-                };
-                let answer = match refusal {
-                    Refusal::Missing => no_application(),
-                    Refusal::Unknown => application_unknown(),
-                    Refusal::NotShared if asks_for_a_page(&parts) => {
-                        self.not_shared_page(&name, user.id.as_str(), port).await
-                    }
-                    Refusal::NotShared => not_shared(&name),
-                    Refusal::Disabled => {
-                        self.disabled_answer(&parts, &name, user.id.as_str(), port)
-                            .await
-                    }
-                };
-                return finish(&known, answer);
-            }
-        };
-        // The request's stated length, read here for the request: a put of
-        // its own body checks the file's bound against it before a byte is
-        // read ("Storage: Bounds"). The `413` it may call for is answered
-        // after every other check, the method's `405` included (below).
-        let stated_length = parts
-            .headers
-            .get(CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|text| text.trim().parse::<u64>().ok());
-        let Prepared { in_flight, serving } = admitted.prepare(id, user, origin, stated_length);
-        let known = Known {
-            user: Some(in_flight.user.id.as_str()),
-            application: Some(&in_flight.application),
-            version: Some(serving.version),
-            ..known
-        };
+        let port = checked.port;
+        let control = parts.extensions.remove::<SentControl>();
+        let request::Handling { prepared, pump } = checked.prepare(self, &mut parts, body);
+        let in_flight = Arc::clone(prepared.in_flight());
 
-        // The seven methods the code is handed, in any case of letters, as
-        // the runtime's request read them before.
-        let Some(http_method) = RequestMethod::of(&parts.method.as_str().to_ascii_uppercase())
-        else {
-            return finish(
-                &known,
-                own(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed.\n"),
-            );
-        };
-        // A stated length over the bound is `413` before the code runs
-        // (blackbox/CONTRACT.md, "What an Application is handed"), after
-        // every other check: a request that is not signed in, not shared
-        // with its User, to an Application that is disabled or not there,
-        // or with a method the platform does not hand on, is answered as
-        // that, whatever length it states. A body that states none has its
-        // bound checked as it is read, by the pump: it fails the stream,
-        // and the request is answered `413` when the answer has not been
-        // decided yet.
-        if stated_length.is_some_and(|stated| {
-            stated > u64::try_from(MAX_REQUEST_BODY_BYTES).unwrap_or(u64::MAX)
-        }) {
-            return finish(
-                &known,
-                own(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "The request body is too large.\n",
-                ),
-            );
-        }
-        // A `GET` or `HEAD` that a static file of the serving Version
-        // answers is answered here, after everything above and before the
-        // code is asked (blackbox/CONTRACT.md, "Static files: Serving").
-        if matches!(parts.method, Method::GET | Method::HEAD) {
-            let wants = crate::static_site::Wants::of(&parts.headers);
-            if let Some(folder) = parts
-                .extensions
-                .get::<crate::static_serve::LocalFolder>()
-                .cloned()
-            {
-                // The local run: the folder as it is on the disk now.
-                if let Some(located) = folder.0.find(parts.uri.path(), wants)
-                    && let Ok(file) = crate::static_serve::Disk::describe(located.place).await
-                {
-                    let response = self.static_answer(
-                        &parts.method,
-                        &parts.headers,
-                        crate::static_site::Matched {
-                            path: located.path,
-                            file: &file,
-                        },
-                        StaticFrom::Disk(located.place.to_path_buf()),
-                        &in_flight,
-                        control.as_ref(),
-                    );
-                    return finish(&known, response);
-                }
-            } else if let Some(site) = serving.site.as_deref()
-                && let Some(found) = site.lookup(parts.uri.path(), wants)
-            {
-                let response = self.static_answer(
-                    &parts.method,
-                    &parts.headers,
-                    found,
-                    StaticFrom::Database,
-                    &in_flight,
-                    control.as_ref(),
-                );
-                return finish(&known, response);
-            }
-        }
-        // The body is handed to the runtime as a stream, fed from the
-        // connection as the code reads it: nothing is collected here, and
-        // the checks above came before its first byte. A request with no
-        // body (or `content-length: 0`) is `None`, as before. Nothing is
-        // read, and no clock runs, until the body is asked for (the code's
-        // first read, or the response taking it to send): the request's
-        // body streams say when that is, on `asked`.
-        let AskedChannel {
-            signal: asked_tx,
-            asked: asked_rx,
-        } = BodyAsked::channel();
-        let (body, mut pump) = if body.is_end_stream() {
-            (IncomingBody::None, None)
-        } else {
-            // Bound: `BODY_CHUNKS` chunks; when the channel is full the pump
-            // waits, so the connection is read only as the code (or the
-            // body's sending) takes its chunks.
-            let (chunks_tx, chunks_rx) = mpsc::channel(BODY_CHUNKS);
-            let pump = Pump::start(body, chunks_tx, self.max_request_body_bytes, asked_rx);
-            (IncomingBody::Stream(chunks_rx), Some(pump))
-        };
-        remove_reserved_headers(&mut parts.headers);
-        tool_credentials::remove_credentials(&mut parts.headers);
-        cookies::remove_platform_cookies(&mut parts.headers);
-        let path_and_query = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-        let request = Incoming {
-            method: http_method,
-            url: Address {
-                scheme: Scheme::Http,
-                host: Host::Under {
-                    label: serving.application.as_str(),
-                    domain: &self.domain,
-                },
-                port: None,
-                path: path_and_query,
-            }
-            .text(),
-            headers: for_application(&parts.headers),
-            body,
-        };
-
-        // While the code answers, the connection's own life limit waits:
-        // the request's limits bound this time (`request-time` up to 300 s).
+        // The request deadline bounds Application execution. The
+        // connection's own lifetime resumes once the answer is decided.
         let answering = control.as_ref().map(SentControl::answering);
-        let outcome = self
-            .runner
-            .run(
-                Arc::clone(&in_flight),
-                serving,
-                Invocation::Http {
-                    request,
-                    asked: asked_tx,
-                },
-            )
-            .await;
+        let outcome = self.runner.run(prepared).await;
         drop(answering);
-        // How the body ended, when it has: a failure found before the
-        // answer was decided is the platform's to answer for, whatever the
-        // code did; one found later ends the connection, which the client
-        // can tell by the `content-length` it was promised.
-        let body_failed = pump.as_ref().and_then(Pump::ended);
-        let outcome = outcome.after_stop(&in_flight.stop);
-        let ran = outcome.given();
-        let platform_answer = match body_failed {
-            Some(BodyEnd::TooLarge) => Some((
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "The request body is too large.\n",
-            )),
-            Some(BodyEnd::Stalled) => Some((
-                StatusCode::REQUEST_TIMEOUT,
-                "The request body did not arrive in time.\n",
-            )),
-            Some(BodyEnd::Ended | BodyEnd::Gone | BodyEnd::GivenUp) | None => None,
+        let response = self
+            .respond(&parts, port, control, pump, &in_flight, outcome)
+            .await;
+        let known = Known {
+            request: id.as_str(),
+            application: Some(&in_flight.application),
+            version: Some(in_flight.version),
+            user: Some(in_flight.user.id.as_str()),
+            method: parts.method.as_str(),
+            path: parts.uri.path(),
         };
-        // A disable comes first (CONTRACT.md, "What an Application is
-        // handed"): a request to an Application disabled meanwhile is
-        // answered as disabled, also when its body had failed.
-        let mut response = match (outcome, platform_answer) {
-            (Outcome::Stopped { .. }, _) => self
-                .disabled_answer(
-                    &parts,
-                    &in_flight.application,
-                    in_flight.user.id.as_str(),
-                    port,
-                )
-                .await
-                .map(Sent::from),
-            (_, Some((status, text))) => own(status, text).map(Sent::from),
-            (Outcome::Answered(answer), None) => {
-                // An answer with no body on the wire has none, whatever the
-                // code answered (CONTRACT.md, "What an Application is
-                // handed"): nothing is sent, a `204` carries no
-                // `content-length`, and a body given back is not asked for.
-                let bodiless = parts.method == Method::HEAD || matches!(answer.status, 204 | 304);
-                // The length the platform states for a body it sends
-                // itself: a file's size; `None` for the request's own body
-                // given back (its stated one, or none and the body is sent
-                // chunked).
-                let answer_length = match &answer.body {
-                    AnswerBody::Streamed { length, .. } => *length,
-                    AnswerBody::Whole(_) => None,
-                };
-                // What a `HEAD` says of the length the same `GET` would
-                // send is the representation's and frames nothing (no
-                // body follows): the code's `content-length`, when it is
-                // a number, is kept for a `HEAD` (a `204` and a `304`
-                // carry none). CONTRACT.md, "Storage: Reading part of a
-                // file": `serve` answers a `HEAD` with what `GET` would.
-                let head_length = (parts.method == Method::HEAD
-                    && !matches!(answer.status, 204 | 304))
-                .then(|| {
-                    answer
-                        .headers
-                        .iter()
-                        .rev()
-                        .find(|(name, _)| name == CONTENT_LENGTH)
-                        .map(|(_, value)| value.clone())
-                        .filter(|value| {
-                            !value.as_bytes().is_empty()
-                                && value.as_bytes().iter().all(u8::is_ascii_digit)
-                        })
-                })
-                .flatten();
-                let mut response = match answer.body {
-                    AnswerBody::Whole(_) if bodiless => {
-                        Response::new(Sent::Whole(Full::new(Bytes::new())))
-                    }
-                    AnswerBody::Whole(body) => Response::new(Sent::Whole(Full::new(body))),
-                    AnswerBody::Streamed { .. } if bodiless => {
-                        // Not asked for: the runtime closed the stream, and
-                        // the pump (not moved into the response) is dropped
-                        // with the request, so nothing is read from the
-                        // client.
-                        Response::new(Sent::Whole(Full::new(Bytes::new())))
-                    }
-                    AnswerBody::Streamed { chunks, held, .. } => {
-                        // A body the host itself feeds, which the code did
-                        // not read: the host sends it, and what feeds it
-                        // goes on past the request's code — the connection's
-                        // own pump for the request's body given back, the
-                        // file's pump taken over by the answer for a
-                        // Storage file's. The connection watches the sending
-                        // (see crate::sent).
-                        let mut owned = held;
-                        if let Some(task) = pump.as_mut().and_then(Pump::take_task) {
-                            owned.push(task);
-                        }
-                        Response::new(Sent::Stream(SentStream::new(
-                            chunks,
-                            control.clone(),
-                            Some(Arc::clone(&in_flight.stop)),
-                            owned,
-                        )))
-                    }
-                };
-                *response.status_mut() = StatusCode::from_u16(answer.status)
-                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                // How the answer is framed is the platform's: the code's own
-                // framing headers are never sent (CONTRACT.md, "How a
-                // response is framed").
-                copy_headers(response.headers_mut(), &in_flight, answer.headers);
-                if bodiless {
-                    response.headers_mut().remove(CONTENT_LENGTH);
-                    response.headers_mut().remove(TRANSFER_ENCODING);
-                    if let Some(length) = head_length {
-                        response.headers_mut().insert(CONTENT_LENGTH, length);
-                    }
-                } else if matches!(response.body(), Sent::Stream(_)) {
-                    // The host sets `content-length` itself: the file's
-                    // size for a file, whatever the code set; for the
-                    // request's own body given back, the request's stated
-                    // one, and when the request stated none, none — and
-                    // the body is sent chunked.
-                    match answer_length.or(stated_length) {
-                        Some(length) => {
-                            if let Ok(value) = HeaderValue::from_str(&length.to_string()) {
-                                response.headers_mut().insert(CONTENT_LENGTH, value);
-                            }
-                        }
-                        None => {
-                            response.headers_mut().remove(CONTENT_LENGTH);
-                        }
-                    }
-                }
-                response
-            }
-            (Outcome::Failed, None) => own(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "The Application failed. The reason is in the program's log.\n",
-            )
-            .map(Sent::from),
-            (Outcome::Limit(limit), None) => {
-                // The fixed `500`, saying which limit (CONTRACT.md, "A
-                // request ended at a limit"): the header's word is the
-                // engine's, the sentence the page's, with no number.
-                let page = LimitPage(limit);
-                let mut response =
-                    own(StatusCode::INTERNAL_SERVER_ERROR, page.sentence()).map(Sent::from);
-                response
-                    .headers_mut()
-                    .insert(LIMIT_HEADER, HeaderValue::from_static(limit.word()));
-                response.extensions_mut().insert(LimitReached(limit));
-                response
-            }
-            // The busy answer, one for every want of room (the program's,
-            // the Application's share, its engine process's) and for the
-            // wait before a process that fell starts again.
-            (Outcome::RetryAfter(seconds), None) => {
-                let mut response = own(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Busy: try again shortly.\n",
-                )
-                .map(Sent::from);
-                vibe_protocol::wire::retry_after_in(
-                    response.headers_mut(),
-                    std::time::Duration::from_secs(seconds),
-                );
-                response
-            }
-        };
-        // The Application's code was given the request: its log entry,
-        // made now and handed over without waiting, before the request
-        // record. The head is decided now; a body it streams goes on after
-        // this, and the records do not wait for it.
-        if ran {
-            self.account(
-                &in_flight,
-                &parts.method,
-                parts.uri.path(),
-                response.status(),
-            );
-            response.extensions_mut().insert(GivenToCode);
-        }
         finish(&known, response)
     }
 
@@ -904,23 +506,6 @@ pub(crate) fn host_name(value: &HeaderValue) -> Option<HostName> {
 pub(crate) struct HostName {
     pub name: String,
     pub port: Option<u16>,
-}
-
-/// The headers as the code is handed them: one value per name, repeated
-/// headers joined as the Fetch standard joins them.
-fn for_application(headers: &HeaderMap) -> Vec<HeaderText> {
-    headers
-        .keys()
-        .map(|name| HeaderText {
-            name: name.as_str().to_owned(),
-            value: headers
-                .get_all(name)
-                .iter()
-                .map(|value| String::from_utf8_lossy(value.as_bytes()))
-                .collect::<Vec<_>>()
-                .join(", "),
-        })
-        .collect()
 }
 
 /// The `404` of an address that is no Application's, or of one with no
