@@ -48,4 +48,10 @@ Chosen by the agent for [Separate Job names and Secret names from Resource names
 
 The API and the stored Declaration use the same checked elements. `Names<T>` holds an ordered list of up to 32 distinct names, preserving the difference between omission and an empty list. The tool keeps the previous diagnostic even when a Job or Secret name fails the shared spelling rule. The JSON strings and the bytes of a Secret's sealed binding are unchanged.
 
-A damaged name prevents the construction of a Job event. Returning a database error on the earliest such row would roll back the claim and keep selecting that row. Both due selection and recovery instead block that Job as unavailable and release its lease under the row lock, fenced by id, lease and revision. This spends no new attempt and leaves other Jobs eligible. A damaged name still fails an ordinary metadata read.
+A damaged name prevents the construction of a Job event. Returning a database error on the earliest such row would roll back the claim and keep selecting that row. Both due selection and recovery instead block that Job as unavailable and release its lease under the row lock (see the change to this fence below). This spends no new attempt and leaves other Jobs eligible. A damaged name still fails an ordinary metadata read.
+
+## Job identifiers and attempts, 2026-12-13
+
+Chosen by the agent for [Distinguish Job, run, request and lease identities and attempt counters](https://github.com/Irvingouj/vm-manager/issues/145). A Job id names the durable queue entry. Each occurrence has a run id, shared by all its attempts. The `hosts` module gives each request its own `request_id::RequestId`. A lease id identifies one worker reservation. Distinct Rust types keep these UUIDs apart. `uuid::Uuid::parse_str` checks each incoming spelling. Keep the spelling even when the parser accepts another form of the same UUID. The platform database compares text, and an Application may already have used a run id as an idempotency key.
+
+`RunId` and `AttemptNumber` live in the protocol because the Job event carries them to the engine. The program's `job_id` module re-exports them beside the other Job types. The CLI still passes the User's lookup text to the server so a malformed id gets the usual missing-Job answer. No storage or message format changes.

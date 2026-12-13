@@ -4,6 +4,7 @@ use super::extract::{ApiJson, Sends, Signed};
 use super::inputs::{AppName, Named, PathName};
 use super::{Api, ApiError, ApiHost, FormProblem, SignedInWith};
 use crate::answer::Answer;
+use crate::job_id::JobId;
 use crate::jobs::{Authority, Change, Decision, Queue, Submit};
 use axum::extract::State;
 use hyper::StatusCode;
@@ -17,14 +18,10 @@ impl Sends for Change {
     const FORM: &'static str = r#"{"action":"pause" | "resume" | "cancel"}"#;
 }
 
-pub(super) struct JobId(String);
-
 impl PathName for JobId {
     const CAPTURE: &'static str = "id";
     fn read(text: &str) -> Option<Self> {
-        uuid::Uuid::parse_str(text)
-            .ok()
-            .map(|_| Self(text.to_owned()))
+        Self::try_from(text.to_owned()).ok()
     }
     fn missing() -> ApiError {
         ApiError::NoJob
@@ -95,7 +92,7 @@ pub(super) async fn change<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
     Named(AppName(app)): Named<AppName>,
-    Named(JobId(id)): Named<JobId>,
+    Named(id): Named<JobId>,
     body: ApiJson<Change>,
 ) -> Result<Answer, ApiError> {
     let api = host.api();

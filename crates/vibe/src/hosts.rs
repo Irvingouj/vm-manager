@@ -61,6 +61,7 @@ use crate::ingress::{self, Answered, Ingress, Known, REQUEST_ID_HEADER};
 use crate::log::{self, RequestFacts};
 use crate::oidc;
 use crate::origin::{API_NAME, AUTH_NAME, DASHBOARD_NAME, Reached};
+use crate::request_id::RequestId;
 use crate::sent::Sent;
 use crate::sign_in::{SignIn, SignedIn};
 use crate::user::User;
@@ -343,16 +344,14 @@ impl Surfaced {
 /// [`recorded`], as [`direct`] does for an Application's request. The User
 /// of the record is what the surface's gate left in [`RequestFacts`].
 async fn record(State(surface): State<Surfaced>, mut request: Request, next: Next) -> Response {
-    let Ok(id) = crate::random::uuid() else {
+    let Ok(id) = RequestId::fresh() else {
         return surface.without_an_id();
     };
-    let id: Arc<str> = id.to_string().into();
     // What the gate learns of who asked, for the record.
     let facts = Arc::new(RequestFacts::default());
     request.extensions_mut().insert(Arc::clone(&facts));
-    request
-        .extensions_mut()
-        .insert(api::RequestId(Arc::clone(&id)));
+    // Share the Arc with the handler while the request record keeps its id.
+    request.extensions_mut().insert(id.clone());
     // The method and the path are copied because the request moves into the
     // route: once a request, for its record.
     let method = request.method().as_str().to_owned();
@@ -366,7 +365,7 @@ async fn record(State(surface): State<Surfaced>, mut request: Request, next: Nex
             user: facts.user().map(str::to_owned),
         }
     };
-    recorded(id, &method, &path, served).await
+    recorded(&id, &method, &path, served).await
 }
 
 /// An Application's request (and one with no usable `Host`, which
@@ -379,16 +378,15 @@ where
     B: hyper::body::Body<Data = Bytes> + Send + Unpin + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let Ok(id) = crate::random::uuid() else {
+    let Ok(id) = RequestId::fresh() else {
         return ingress::unavailable().map(Sent::from);
     };
-    let id: Arc<str> = id.to_string().into();
     // As in `record`: the request moves into Ingress; once a request, for
     // its record.
     let method = request.method().as_str().to_owned();
     let path = request.uri().path().to_owned();
-    let served = ingress.serve(request, Arc::clone(&id));
-    recorded(id, &method, &path, served).await
+    let served = ingress.serve(request, &id);
+    recorded(&id, &method, &path, served).await
 }
 
 /// What every request answered goes through, once: `served` runs inside the
@@ -396,15 +394,15 @@ where
 /// span goes with the future across awaits, never held as a guard), then
 /// the `request` record is written and the request named on its answer.
 async fn recorded<B>(
-    id: Arc<str>,
+    id: &RequestId,
     method: &str,
     path: &str,
     served: impl Future<Output = Answered<B>>,
 ) -> hyper::Response<B> {
-    let span = log::request_span(&id);
+    let span = log::request_span(id.as_str());
     let answered = tracing::Instrument::instrument(served, span).await;
     let known = Known {
-        request: &id,
+        request: id.as_str(),
         application: answered.application.as_ref(),
         version: answered.version,
         user: answered.user.as_deref(),

@@ -95,8 +95,8 @@ impl Said {
         Self::ok(&Nothing {})
     }
 
-    pub fn enqueued(id: &str) -> Self {
-        Self::of(&Allowed { ok: &id })
+    pub fn enqueued(id: &crate::job_id::JobId) -> Self {
+        Self::of(&Allowed { ok: id })
     }
 
     /// `{ ok: null }`.

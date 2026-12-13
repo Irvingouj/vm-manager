@@ -2,6 +2,17 @@
 //! Resources and Secrets, whose types stay in the program (ADR 0036).
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, thiserror::Error)]
+#[error("invalid UUID")]
+pub struct InvalidId;
+
+/// Keep the original spelling. Distinct texts may parse as the same UUID
+/// but name different rows or idempotency keys.
+pub fn check_id(text: &str) -> Result<(), InvalidId> {
+    Uuid::parse_str(text).map(|_| ()).map_err(|_| InvalidId)
+}
 
 /// The platform uses the Postgres identifier bound for all three names.
 pub const IDENTIFIER_BYTES: usize = 63;

@@ -26,7 +26,8 @@ The compiler holds that boundary; `blackbox/tests/structure_crates.rs` holds it 
 - `user`: a User's id (`UserId`, with `fits_text` and `MAX_NAME_BYTES`, the rule of a short text a person gives); the program's `user` re-exports them beside `User`.
 - `application_name`: an Application's name, its subdomain, and the one rule of it (`ApplicationName`, `is_dns_label`); the names under the domain that are the platform's own (`API_NAME`, `AUTH_NAME`, `DASHBOARD_NAME`, `RESERVED_NAMES`), which the program's `origin` re-exports; the program's `registry` re-exports the type.
 - `task`: a spawned task and the value that owns it; the one place the program calls `tokio::spawn` (`clippy.toml` bans it elsewhere).
-- `identifier`: `JobName` for a Job event and the checked spelling (`Identifier`) shared by Job, Resource and Secret names.
+- `identifier`: `JobName` for a Job event and the checked spelling (`Identifier`) shared by Job, Resource and Secret names. Checks UUID spelling for run, Job, lease and request ids.
+- `job`: the Job event's `RunId` and `AttemptNumber`.
 - `boundary`: the messages shared by the program and an Application's engine, and the words both read (`RequestMethod`, `HostCall`, `PlatformCall`, `FetchCall`, `PrintLevel`, `Activity`; the gateway re-exports `HostCall` and `Activity`). `PoolLimits`, what the program asks of an engine process.
 - `wire`: the channels of an engine process: the h2 builders over any byte stream, their windows, budgets and stream allowances, the framing of a message (a typed head, then its bytes as they are), an exchange on either side (`ask`, `respond`, `Sink`), the protocol's version said in the first word, and `retry_after_in`, the one writer of a `retry-after` in whole seconds.
 <!-- protocol-order:end -->
@@ -64,6 +65,8 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `log`: the program's log, one JSON record per line.
 - `hex`: bytes as lower-case hex, the one encoder.
 - `random`: randomness from the operating system, the one source, and the one error when there is none, and the record of it (`RandomnessFailed`, with what the randomness was for).
+- `request_id`: the `RequestId` that `hosts` makes for each request, shared by API extraction, Ingress and Jobs.
+- `job_id`: the queue handle (`JobId`), `LeaseId` and `Revision`. Re-exports the protocol's run id and attempt number.
 - `disk`: the modes of the program's files and folders by name, and the one write that lands whole or not at all.
 - `http_drive`: driving a hyper client connection beside the answer read from it.
 - `client`: the parts of an HTTP/1.1 client call: TLS with the trust passed in, hyper's handshake, one request and its answer read whole to a bound.
@@ -175,6 +178,7 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | Driving a hyper client connection beside its answer | `http_drive::until_answered` |
 | An HTTP/1.1 client call's handshake, TLS and bounded body | `client` |
 | Postgres's identifier limit, 63 bytes | `vibe_protocol::identifier::IDENTIFIER_BYTES`, re-exported as `platform_db::IDENTIFIER_BYTES` |
+| The spelling of a Job, run, lease or request id | `vibe_protocol::identifier::check_id` checks the original text with `uuid::Uuid::parse_str`. Comparisons use the original spelling. |
 | The spelling of a Job, Secret or Resource name | `vibe_protocol::identifier::Identifier::check` inside each checked name type |
 | A Resource's kind read from its name | `resources::ResourceKind::of` |
 | The reserved names as a refusal says them | `origin::reserved_names_text` |

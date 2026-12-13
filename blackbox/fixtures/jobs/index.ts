@@ -53,6 +53,10 @@ export default defineApp(manifest, {
       attached: sql`(select to_jsonb(i)::text from vm.identity() i)`,
     }).returning({ seq: attempts.seq });
     if (!row) throw new Error("missing observation");
+    if (event.name === "fail" && attempt === 3 &&
+        (event.payload as { key?: string } | null)?.key === "hold-third") {
+      await new Promise<void>((resolve) => setTimeout(resolve, 2400));
+    }
     if (event.name === "fail" || (event.name === "retry" && attempt === 1)) {
       throw new Error("internal-failure-marker " + JSON.stringify(event.payload));
     }

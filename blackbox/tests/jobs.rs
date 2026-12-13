@@ -299,6 +299,42 @@ fn typed_deploy_and_the_signed_in_tools_management_commands() {
 }
 
 #[test]
+fn management_uses_the_exact_spelling_of_the_job_id() {
+    let (vm, _) = installed();
+    let api = vm.api_as(&alice());
+    let schedule = submit(&api, &json!({"name":"digest","every_seconds":3600}));
+    let sql = admin::platform_sql(&vm);
+    let original = id(&schedule);
+    assert_eq!(
+        sql.value("SELECT id::uuid::text FROM jobs").as_deref(),
+        Some(original)
+    );
+    let compact = original.replace('-', "");
+    let pause = json!({"action":"pause"});
+    for unknown in ["bad-id", &compact, "d23f6baf-a393-4400-98df-3f4a99a1865f"] {
+        assert_api_error(
+            &api.post(&format!("{JOBS}/{unknown}"), &pause),
+            404,
+            "not-found",
+        );
+    }
+    change(&api, original, "pause", "paused");
+    assert_eq!(
+        sql.batch("UPDATE jobs SET id=replace(id,'-','') RETURNING 1")
+            .len(),
+        1
+    );
+    assert_eq!(id(&jobs(&api)[0]), compact);
+    let cancel = json!({"action":"cancel"});
+    assert_api_error(
+        &api.post(&format!("{JOBS}/{original}"), &cancel),
+        404,
+        "not-found",
+    );
+    change(&api, &compact, "cancel", "cancelled");
+}
+
+#[test]
 fn no_anonymous_or_caller_selected_authority_and_only_the_owner_controls_work() {
     let (vm, db) = installed();
     let api = vm.api_as(&alice());
@@ -603,15 +639,15 @@ fn a_late_tick_keeps_the_database_instant_with_all_six_fractional_digits() {
 }
 
 /// Only in this test's disposable platform database. Leave unrelated checks intact.
-fn allow_damaged_interval(sql: &blackbox::sql::Sql) {
+fn allow_damaged_number(sql: &blackbox::sql::Sql, column: &str) {
     let constraint = sql
-        .value(
+        .value(&format!(
             "SELECT quote_ident(c.conname)
            FROM pg_constraint c JOIN pg_attribute a ON a.attrelid=c.conrelid
           WHERE c.conrelid='public.jobs'::regclass AND c.contype='c'
-            AND a.attname='every_seconds' AND c.conkey=ARRAY[a.attnum]",
-        )
-        .expect("check on the Job interval");
+            AND a.attname='{column}' AND c.conkey=ARRAY[a.attnum]",
+        ))
+        .expect("check on the Job column");
     sql.batch(&format!(
         "ALTER TABLE public.jobs DROP CONSTRAINT {constraint}"
     ));
@@ -623,7 +659,7 @@ fn an_invalid_stored_interval_is_not_listed_as_a_valid_schedule() {
     let api = vm.api_as(&alice());
     submit(&api, &json!({"name":"digest","every_seconds":3600}));
     let sql = admin::platform_sql(&vm);
-    allow_damaged_interval(&sql);
+    allow_damaged_number(&sql, "every_seconds");
     // The only Job is an hour away, so zero cannot repeat even while red.
     for seconds in [0, -1, 31536001] {
         assert_eq!(
@@ -674,7 +710,7 @@ fn recover_damaged_jobs(damage: Damage) {
     let (queued, running) = match damage {
         Damage::Name => ("name='Bad'", "name='slow/bad'"),
         Damage::Interval => {
-            allow_damaged_interval(&sql);
+            allow_damaged_number(&sql, "every_seconds");
             // While red both can run, but neither recurs for over a year.
             ("every_seconds=31536001", "every_seconds=31536001")
         }
@@ -720,6 +756,169 @@ fn recover_damaged_jobs(damage: Damage) {
             Some("2")
         );
     }
+}
+
+#[test]
+fn malformed_identifiers_and_attempts_are_not_listed_as_valid_work() {
+    let (vm, _) = installed();
+    let api = vm.api_as(&alice());
+    let once = submit(&api, &json!({"name":"digest"}));
+    state(&api, id(&once), "succeeded");
+    let sql = admin::platform_sql(&vm);
+    allow_damaged_number(&sql, "attempt");
+    sql.batch("CREATE TEMP TABLE original AS TABLE jobs");
+    for damage in [
+        "id='broken'",
+        "run_id='broken'",
+        "request='broken'",
+        "attempt=0",
+        "attempt=4",
+    ] {
+        sql.batch(&format!("UPDATE jobs SET {damage}"));
+        let answer = api.get(JOBS);
+        assert!(
+            (500..600).contains(&answer.status),
+            "listed {damage}: {}",
+            answer.describe()
+        );
+        sql.batch(
+            "UPDATE jobs SET (id, run_id, request, attempt) =
+                   (SELECT id, run_id, request, attempt FROM original)",
+        );
+    }
+}
+
+#[test]
+fn damaged_or_exhausted_retries_do_not_dispatch() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let once = submit(&api, &json!({"name":"retry"}));
+    attempts(&db, 1);
+    state(&api, id(&once), "queued");
+    check_damaged_attempts(vm, &db, "attempt=3");
+}
+
+#[test]
+fn expired_workers_with_damaged_identifiers_or_attempts_do_not_dispatch() {
+    let (vm, db) = installed();
+    submit(&vm.api_as(&alice()), &json!({"name":"slow"}));
+    let started = attempts(&db, 1);
+    assert!(started[0]["end"].is_null());
+    check_damaged_attempts(vm, &db, "lease='broken'");
+}
+
+fn check_damaged_attempts(vm: Vm, db: &OwnDatabase, extra_damage: &str) {
+    let sql = admin::platform_sql(&vm);
+    let options = vm.options().clone().platform(vm.platform());
+    drop(vm);
+    allow_damaged_number(&sql, "attempt");
+    sql.batch("CREATE TEMP TABLE original AS TABLE jobs; DELETE FROM jobs");
+    // Give each damaged row a fresh identity but the same real retry or
+    // interrupted state. Even while red there are only seven one-off Jobs.
+    // The fixture succeeds immediately or after one failure on attempt 1.
+    let cases = [
+        "id='broken'",
+        "run_id='broken'",
+        "request='broken'",
+        "revision=-1",
+        "attempt=0",
+        "attempt=4",
+        extra_damage,
+    ];
+    for damage in cases {
+        let created = sql.value(
+            "INSERT INTO jobs (id, application, user_id, name, stand_in_groups, payload_json,
+                               state, next_at, run_id, scheduled_at, request, attempt, outcome,
+                               retry, lease, lease_until, revision)
+             SELECT gen_random_uuid()::text, application, user_id, name, stand_in_groups, payload_json,
+                    state, next_at - interval '1 minute', gen_random_uuid()::text, scheduled_at,
+                    gen_random_uuid()::text, attempt, outcome, retry,
+                    CASE WHEN lease IS NOT NULL THEN gen_random_uuid()::text END,
+                    lease_until - interval '1 day', revision
+             FROM original RETURNING seq",
+        ).unwrap();
+        assert_eq!(
+            sql.batch(&format!(
+                "UPDATE jobs SET {damage} WHERE seq={created} RETURNING 1"
+            ))
+            .len(),
+            1
+        );
+    }
+    let counters = || sql.batch("SELECT seq, attempt FROM jobs WHERE user_id='alice' ORDER BY seq");
+    let attempts_before = counters();
+    assert_eq!(attempts_before.len(), cases.len());
+    let vm = Vm::start(&options);
+    let api = vm.api_as(&bob());
+    let valid = submit(&api, &json!({"name":"digest"}));
+    state(&api, id(&valid), "succeeded");
+    let settled = wait::poll_until(
+        WITHIN,
+        POLL,
+        || {
+            sql.batch("SELECT seq FROM jobs WHERE state='blocked' AND lease IS NULL AND lease_until IS NULL")
+        },
+        |rows| rows.len() == cases.len() || observe(db).len() > 2,
+    );
+    let rows = observe(db);
+    assert_eq!(
+        rows.len(),
+        2,
+        "a damaged Job reached Application code: {rows:?}"
+    );
+    assert_identity(&rows[1], &bob().id);
+    assert_eq!(
+        settled.len(),
+        cases.len(),
+        "some damaged Jobs still hold a slot"
+    );
+    assert_eq!(
+        counters(),
+        attempts_before,
+        "a damaged Job spent an attempt"
+    );
+}
+
+#[test]
+fn an_expired_third_attempt_finishes_without_a_fourth_dispatch() {
+    let (vm, db) = installed();
+    let sql = admin::platform_sql(&vm);
+    let options = vm.options().clone().platform(vm.platform());
+    let payload = json!({"key":"hold-third"}).to_string();
+    let job = submit(
+        &vm.api_as(&alice()),
+        &json!({"name":"fail","payload_json":payload}),
+    );
+    let started = attempts(&db, 3);
+    assert_eq!(started[2]["attempt"], 3);
+    drop(vm);
+    assert_eq!(
+        sql.batch(
+            "UPDATE jobs SET lease_until=now() - interval '1 second'
+                          WHERE state='running' AND attempt=3 RETURNING 1"
+        )
+        .len(),
+        1
+    );
+    let vm = Vm::start(&options);
+    let failed = state(&vm.api_as(&alice()), id(&job), "failed");
+    assert_eq!(failed["last_run"]["attempt"], 3);
+    assert_eq!(failed["last_run"]["id"], started[2]["id"]);
+    assert_eq!(
+        failed["last_run"]["request"],
+        started[2]["identity"]["request"]
+    );
+    assert_eq!(failed.get("next_at"), Some(&Value::Null));
+    assert_eq!(
+        sql.value(
+            "SELECT count(*) FROM jobs WHERE lease IS NULL AND lease_until IS NULL
+             AND stand_in_groups IS NULL AND session_id IS NULL AND tool_digest IS NULL
+             AND payload_json IS NULL"
+        )
+        .as_deref(),
+        Some("1")
+    );
+    assert_eq!(observe(&db), started);
 }
 
 #[test]

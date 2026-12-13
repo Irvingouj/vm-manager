@@ -353,17 +353,17 @@ pub struct EngineLimits {
 /// The payload stays encoded until it enters the guest.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct JobEvent {
-    pub id: String,
+    pub id: crate::job::RunId,
     pub name: crate::identifier::JobName,
     pub payload_json: String,
-    pub attempt: i32,
+    pub attempt: crate::job::AttemptNumber,
     pub scheduled: String,
 }
 
 impl std::fmt::Debug for JobEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JobEvent")
-            .field("id", &self.id)
+            .field("id", &self.id.as_str())
             .finish_non_exhaustive()
     }
 }

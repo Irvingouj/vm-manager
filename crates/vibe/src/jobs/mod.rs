@@ -14,9 +14,11 @@ use tokio_postgres::Row;
 
 use crate::boundary::JobEvent;
 use crate::calendar::{Interval, Timestamp};
+use crate::job_id::{AttemptNumber, JobId, LeaseId, Revision, RunId};
 use crate::platform_db::{self, Client, DbError, FromRow, PlatformDatabase, Transaction, column};
 use crate::platform_groups::Reach;
 use crate::registry::{ApplicationName, Found, Registry};
+use crate::request_id::RequestId;
 use crate::resource_name::JobName;
 use crate::tool_credentials::Digest;
 use crate::user::{User, UserId};
@@ -156,7 +158,7 @@ pub(crate) struct List {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Job {
-    pub id: String,
+    pub id: JobId,
     pub name: JobName,
     pub user: UserId,
     pub state: State,
@@ -169,27 +171,63 @@ pub(crate) struct Job {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Run {
-    id: String,
-    attempt: i32,
-    request: Option<String>,
+    id: RunId,
+    attempt: AttemptNumber,
+    request: RequestId,
     state: State,
 }
 
-impl FromRow for Job {
+/// A run first exists when begin writes all four columns together.
+/// The queue can settle damage under a lock. Metadata reads must refuse it.
+enum History {
+    Empty,
+    Last(Run),
+    Damaged,
+}
+
+impl FromRow for History {
     type Error = DbError;
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
-        let last_run = match column(row, "run_id")? {
-            None => None,
-            Some(id) => Some(Run {
+        let id = column::<Option<String>>(row, "run_id")?.map(RunId::try_from);
+        let attempt = column::<Option<i32>>(row, "attempt")?.map(AttemptNumber::try_from);
+        let request = column::<Option<String>>(row, "request")?.map(RequestId::try_from);
+        Ok(match (id, attempt, request, column(row, "outcome")?) {
+            (None, None, None, None) => Self::Empty,
+            (Some(Ok(id)), Some(Ok(attempt)), Some(Ok(request)), Some(state)) => Self::Last(Run {
                 id,
-                attempt: column(row, "attempt")?,
-                request: column(row, "request")?,
-                state: column(row, "outcome")?,
+                attempt,
+                request,
+                state,
             }),
+            _ => Self::Damaged,
+        })
+    }
+}
+
+struct Managed {
+    job: Job,
+    revision: Revision,
+}
+
+impl FromRow for Managed {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        let last_run = match History::from_row(row)? {
+            History::Empty => None,
+            History::Last(run) => Some(run),
+            History::Damaged => return Err(DbError::unexpected("a Job's last run")),
         };
-        Ok(Self {
-            id: column(row, "id")?,
+        column::<Option<String>>(row, "lease")?
+            .map(LeaseId::try_from)
+            .transpose()
+            .map_err(|_| DbError::unexpected("a Job's lease"))?;
+        let revision = Revision::new(column(row, "revision")?)
+            .ok_or_else(|| DbError::unexpected("a Job's revision"))?;
+        let job = Job {
+            id: JobId::try_from(column::<String>(row, "id")?)
+                .map_err(|_| DbError::unexpected("a Job's id"))?,
             name: column(row, "name")?,
             user: UserId::from_owned(column(row, "user_id")?)
                 .map_err(|_| DbError::unexpected("a Job's User"))?,
@@ -199,7 +237,16 @@ impl FromRow for Job {
                 .map_err(|_| DbError::unexpected("a Job's interval"))?,
             last_run,
             reason: column(row, "reason")?,
-        })
+        };
+        Ok(Self { job, revision })
+    }
+}
+
+impl FromRow for Job {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Managed::from_row(row).map(|stored| stored.job)
     }
 }
 
@@ -242,14 +289,14 @@ async fn read_job(
     tx: &Transaction<'_>,
     app: &ApplicationName,
     user: &UserId,
-    id: &str,
-) -> Result<Option<Job>, DbError> {
+    id: &JobId,
+) -> Result<Option<Managed>, DbError> {
     tx.query_opt(
-        "SELECT id, name, user_id, state, next_at, every_seconds, reason, run_id, attempt, request, outcome
+        "SELECT id, name, user_id, state, next_at, every_seconds, reason, run_id, attempt, request, outcome, lease, revision
          FROM jobs WHERE application=$1 AND user_id=$2 AND id=$3
            AND (ended_at IS NULL OR ended_at > now() - $4::interval) FOR UPDATE",
-        &[&app.as_str(), &user.as_str(), &id, &KEEP],
-    ).await?.as_ref().map(Job::from_row).transpose()
+        &[&app.as_str(), &user.as_str(), &id.as_str(), &KEEP],
+    ).await?.as_ref().map(Managed::from_row).transpose()
 }
 
 async fn trim(tx: &Transaction<'_>, app: &ApplicationName, user: &UserId) -> Result<(), DbError> {
@@ -273,7 +320,7 @@ impl Queue<'_> {
     pub(crate) async fn list(&self, app: &ApplicationName, user: &UserId) -> Result<List, DbError> {
         within(self.database, async |client: &mut Client| {
             let rows = client.query(
-                "SELECT id, name, user_id, state, next_at, every_seconds, reason, run_id, attempt, request, outcome
+                "SELECT id, name, user_id, state, next_at, every_seconds, reason, run_id, attempt, request, outcome, lease, revision
                  FROM jobs j WHERE application=$1 AND user_id=$2
                  AND (ended_at IS NULL OR ended_at > now() - $3::interval) ORDER BY j.seq DESC LIMIT 200",
                 &[&app.as_str(), &user.as_str(), &KEEP],
@@ -294,10 +341,9 @@ impl Queue<'_> {
         {
             return Ok(Decision::Invalid);
         }
-        let Ok(id) = crate::random::uuid() else {
+        let Ok(id) = JobId::fresh() else {
             return Ok(Decision::Unavailable);
         };
-        let id = id.to_string();
         let binding = authority.binding(user);
         let stored = input
             .every_seconds
@@ -322,7 +368,7 @@ impl Queue<'_> {
                         AND count(*) FILTER (WHERE application=$2 AND user_id=$3) < 100
                         FROM jobs WHERE ended_at IS NULL)",
                     &[
-                        &id,
+                        &id.as_str(),
                         &app.as_str(),
                         &user.id.as_str(),
                         &input.name.as_str(),
@@ -339,11 +385,11 @@ impl Queue<'_> {
             if inserted == 0 {
                 return Ok(Decision::Full);
             }
-            let job = read_job(&tx, app, &user.id, &id)
+            let stored_job = read_job(&tx, app, &user.id, &id)
                 .await?
                 .ok_or_else(|| DbError::unexpected("the new Job"))?;
             tx.commit().await?;
-            Ok(Decision::Accepted(job))
+            Ok(Decision::Accepted(stored_job.job))
         })
         .await
     }
@@ -353,12 +399,13 @@ impl Queue<'_> {
         app: &ApplicationName,
         user: &User,
         authority: Authority,
-        id: &str,
+        id: &JobId,
         action: Action,
     ) -> Result<Decision, DbError> {
         within(self.database, async |client: &mut Client| {
             let tx = writing(client).await?;
-            let Some(job) = read_job(&tx, app, &user.id, id).await? else { return Ok(Decision::Missing) };
+            let Some(Managed {job, revision}) = read_job(&tx, app, &user.id, id).await? else { return Ok(Decision::Missing) };
+            let next = revision.next().ok_or_else(|| DbError::unexpected("a Job's revision"))?;
             // Keep a claim even when paused or cancelled. The old worker
             // still occupies a place until it ends or its lease expires.
             match (action, job.state) {
@@ -370,8 +417,8 @@ impl Queue<'_> {
                 (Action::Pause, State::Queued | State::Running) => {
                     tx.execute(
                         "UPDATE jobs SET state=$2, next_at=NULL, reason=NULL, check_after=NULL,
-                          revision=revision+1 WHERE id=$1",
-                        &[&id, &State::Paused],
+                          revision=$3 WHERE id=$1",
+                        &[&id.as_str(), &State::Paused, &next.stored()],
                     ).await?;
                 }
                 (Action::Resume, State::Paused | State::Blocked) => {
@@ -380,17 +427,17 @@ impl Queue<'_> {
                     let delay = job.every_seconds.map_or(Interval(Duration::ZERO), Every::interval);
                     tx.execute(
                         "UPDATE jobs SET state=$2, next_at=clock_timestamp() + $3::interval, reason=NULL, check_after=NULL,
-                          revision=revision+1, tool_digest=$4, session_id=$5, stand_in_groups=$6
+                          revision=$7, tool_digest=$4, session_id=$5, stand_in_groups=$6
                          WHERE id=$1",
-                        &[&id, &State::Queued, &delay, &binding.digest, &binding.session, &binding.groups],
+                        &[&id.as_str(), &State::Queued, &delay, &binding.digest, &binding.session, &binding.groups, &next.stored()],
                     ).await?;
                 }
                 (Action::Cancel, State::Queued | State::Running | State::Paused | State::Blocked) => {
                     tx.execute(
                         "UPDATE jobs SET state=$2, next_at=NULL, reason=NULL, ended_at=clock_timestamp(),
-                          revision=revision+1, tool_digest=NULL, session_id=NULL, stand_in_groups=NULL,
+                          revision=$3, tool_digest=NULL, session_id=NULL, stand_in_groups=NULL,
                           payload_json=NULL WHERE id=$1",
-                        &[&id, &State::Cancelled],
+                        &[&id.as_str(), &State::Cancelled, &next.stored()],
                     ).await?;
                     trim(&tx, app, &user.id).await?;
                 }
@@ -398,7 +445,7 @@ impl Queue<'_> {
             }
             let changed = read_job(&tx, app, &user.id, id).await?.ok_or_else(|| DbError::unexpected("the changed Job"))?;
             tx.commit().await?;
-            Ok(Decision::Accepted(changed))
+            Ok(Decision::Accepted(changed.job))
         }).await
     }
 }

@@ -13,9 +13,9 @@ pub(crate) enum ResultOfRun {
 }
 
 struct Fence {
-    id: String,
-    lease: String,
-    revision: i64,
+    id: JobId,
+    lease: LeaseId,
+    revision: Revision,
 }
 
 pub(crate) struct Claim {
@@ -31,9 +31,9 @@ pub(crate) struct Claim {
 /// The occurrence as scheduled by Postgres, shared by the claim and the
 /// Request runner. The schedule is unrelated to the execution deadline.
 pub(crate) struct Event {
-    id: String,
+    id: RunId,
     pub name: JobName,
-    attempt: i32,
+    attempt: AttemptNumber,
     scheduled: Timestamp,
     payload_json: String,
 }
@@ -56,23 +56,58 @@ impl Event {
 /// settle under the same lock, or this row would win every due selection.
 enum Candidate {
     Ready(Claim),
-    Damaged(Fence),
+    Damaged(i64),
 }
 
 impl FromRow for Candidate {
     type Error = DbError;
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
+        let seq = column(row, "seq")?;
+        let Ok(id) = JobId::try_from(column::<String>(row, "id")?) else {
+            return Ok(Self::Damaged(seq));
+        };
+        let Ok(lease) = LeaseId::try_from(column::<String>(row, "lease")?) else {
+            return Ok(Self::Damaged(seq));
+        };
+        let Some(revision) = Revision::new(column(row, "revision")?) else {
+            return Ok(Self::Damaged(seq));
+        };
         let fence = Fence {
-            id: column(row, "id")?,
-            lease: column(row, "lease")?,
-            revision: column(row, "revision")?,
+            id,
+            lease,
+            revision,
         };
         let Ok(name) = JobName::new(column(row, "name")?) else {
-            return Ok(Self::Damaged(fence));
+            return Ok(Self::Damaged(seq));
         };
         let Ok(every) = Every::optional(column(row, "every_seconds")?) else {
-            return Ok(Self::Damaged(fence));
+            return Ok(Self::Damaged(seq));
+        };
+        let Some(scheduled) = column(row, "scheduled")? else {
+            return Ok(Self::Damaged(seq));
+        };
+        let (id, attempt) = match (column(row, "state")?, History::from_row(row)?) {
+            (_, History::Damaged) => return Ok(Self::Damaged(seq)),
+            (State::Running, History::Last(run)) => (run.id, run.attempt),
+            (State::Queued, history) => match column::<Option<String>>(row, "fresh")? {
+                Some(text) => {
+                    let Ok(id) = RunId::try_from(text) else {
+                        return Ok(Self::Damaged(seq));
+                    };
+                    (id, AttemptNumber::FIRST)
+                }
+                None => {
+                    let History::Last(run) = history else {
+                        return Ok(Self::Damaged(seq));
+                    };
+                    let Some(next) = run.attempt.next() else {
+                        return Ok(Self::Damaged(seq));
+                    };
+                    (run.id, next)
+                }
+            },
+            _ => return Ok(Self::Damaged(seq)),
         };
         let (authority, groups) = match (
             column::<Option<i64>>(row, "session_id")?,
@@ -98,9 +133,9 @@ impl FromRow for Candidate {
             groups,
             every,
             event: Arc::new(Event {
-                id: column(row, "occurrence")?,
-                attempt: column(row, "number")?,
-                scheduled: column(row, "scheduled")?,
+                id,
+                attempt,
+                scheduled,
                 name,
                 payload_json: column(row, "payload_json")?,
             }),
@@ -112,12 +147,14 @@ impl Candidate {
     async fn checked(self, tx: &Transaction<'_>) -> Result<Option<Claim>, DbError> {
         match self {
             Self::Ready(claim) => Ok(Some(claim)),
-            Self::Damaged(fence) => {
+            Self::Damaged(seq) => {
+                // Selection holds this row until commit. Even the id and
+                // lease can be damaged, so use the locked primary key here.
                 tx.execute(
-                    "UPDATE jobs SET state=$4, reason=$5, next_at=NULL, check_after=NULL,
-                       lease=NULL, lease_until=NULL, outcome=CASE WHEN outcome=$6 THEN $4 ELSE outcome END
-                     WHERE id=$1 AND lease=$2 AND revision=$3",
-                    &[&fence.id, &fence.lease, &fence.revision, &State::Blocked, &Reason::Access, &State::Running],
+                    "UPDATE jobs SET state=$2, reason=$3, next_at=NULL, check_after=NULL,
+                       lease=NULL, lease_until=NULL, outcome=CASE WHEN outcome=$4 THEN $2 ELSE outcome END
+                     WHERE seq=$1",
+                    &[&seq, &State::Blocked, &Reason::Access, &State::Running],
                 ).await?;
                 Ok(None)
             }
@@ -146,8 +183,8 @@ impl Claim {
             // Recover one interrupted worker per turn. A crash after
             // begin counts as a failed attempt, even on the final try.
             if let Some(row) = tx.query_opt(
-                "SELECT id, lease, revision, application, user_id, tool_digest, session_id, stand_in_groups,
-                        every_seconds, run_id AS occurrence, attempt AS number, scheduled_at AS scheduled, name, payload_json
+                "SELECT seq, id, lease, revision, application, user_id, tool_digest, session_id, stand_in_groups,
+                        every_seconds, state, run_id, attempt, request, outcome, scheduled_at AS scheduled, name, payload_json
                  FROM jobs j WHERE lease_until <= now() AND state=$1
                  ORDER BY j.lease_until LIMIT 1 FOR UPDATE",
                 &[&State::Running],
@@ -160,19 +197,18 @@ impl Claim {
                  WHERE lease_until <= now() AND state<>$1",
                 &[&State::Running, &State::Failed],
             ).await?;
-            let (Ok(lease), Ok(run)) = (crate::random::uuid(), crate::random::uuid()) else { return Ok(None) };
+            let (Ok(lease), Ok(run)) = (LeaseId::fresh(), crate::random::uuid().map(RunId::from)) else { return Ok(None) };
             let row = tx.query_opt(
                 "UPDATE jobs SET lease=$1, lease_until=clock_timestamp() + $2::interval, check_after=NULL
                  WHERE seq=(SELECT j.seq FROM jobs j WHERE j.state=$3 AND j.lease IS NULL AND j.next_at <= now()
                              AND (j.check_after IS NULL OR j.check_after <= now())
                              ORDER BY j.next_at, j.seq LIMIT 1 FOR UPDATE)
                    AND (SELECT count(*) FROM jobs WHERE lease_until IS NOT NULL) < 4
-                 RETURNING id, lease, revision, application, user_id, tool_digest, session_id, stand_in_groups,
-                           every_seconds, name, payload_json,
-                           CASE WHEN retry THEN run_id ELSE $4 END AS occurrence,
-                           CASE WHEN retry THEN attempt+1 ELSE 1 END AS number,
+                 RETURNING seq, id, lease, revision, application, user_id, tool_digest, session_id, stand_in_groups,
+                           every_seconds, name, payload_json, state, run_id, attempt, request, outcome,
+                           CASE WHEN NOT retry THEN $4::text END AS fresh,
                            CASE WHEN retry THEN scheduled_at ELSE next_at END AS scheduled",
-                &[&lease.to_string(), &Interval(LEASE), &State::Queued, &run.to_string()],
+                &[&lease.as_str(), &Interval(LEASE), &State::Queued, &run.as_str()],
             ).await?;
             let claim = match row {
                 Some(row) => Candidate::from_row(&row)?.checked(&tx).await?,
@@ -186,7 +222,7 @@ impl Claim {
     pub(crate) async fn begin(
         &self,
         database: &PlatformDatabase,
-        request: &str,
+        request: &RequestId,
     ) -> Result<bool, DbError> {
         within(database, async |client: &mut Client| {
             let tx = client.transaction().await?;
@@ -198,7 +234,7 @@ impl Claim {
                 "UPDATE jobs SET state=$4, run_id=$5, attempt=$6, request=$7, outcome=$4, reason=NULL,
                   scheduled_at=CASE WHEN retry THEN scheduled_at ELSE next_at END, retry=false, next_at=NULL
                  WHERE id=$1 AND lease=$2 AND revision=$3 AND lease_until > clock_timestamp()",
-                &[&self.fence.id, &self.fence.lease, &self.fence.revision, &State::Running, &self.event.id, &self.event.attempt, &request],
+                &[&self.fence.id.as_str(), &self.fence.lease.as_str(), &self.fence.revision.stored(), &State::Running, &self.event.id.as_str(), &self.event.attempt.number(), &request.as_str()],
             ).await? == 1;
             tx.commit().await?;
             Ok(begun)
@@ -211,7 +247,11 @@ impl Claim {
                 .execute(
                     "UPDATE jobs SET lease_until=clock_timestamp() + $3::interval
                  WHERE id=$1 AND lease=$2 AND lease_until > clock_timestamp()",
-                    &[&self.fence.id, &self.fence.lease, &Interval(LEASE)],
+                    &[
+                        &self.fence.id.as_str(),
+                        &self.fence.lease.as_str(),
+                        &Interval(LEASE),
+                    ],
                 )
                 .await?
                 == 1)
@@ -231,7 +271,7 @@ impl Claim {
                 // running lease for recovery rather than erasing an attempt.
                 "SELECT id FROM jobs WHERE id=$1 AND lease=$2 AND lease_until > clock_timestamp()
                    AND (NOT $3 OR state<>$4) FOR UPDATE",
-                &[&self.fence.id, &self.fence.lease, &matches!(result, ResultOfRun::Later(_)), &State::Running],
+                &[&self.fence.id.as_str(), &self.fence.lease.as_str(), &matches!(result, ResultOfRun::Later(_)), &State::Running],
             ).await?.is_some() {
                 self.complete(&tx, result).await?;
             }
@@ -269,13 +309,15 @@ impl Claim {
             }
             ResultOfRun::Failed => {
                 outcome = Some(State::Failed);
-                if self.event.attempt < 3 {
+                if self.event.attempt.next().is_some() {
                     retry = true;
-                    delay = Some(Interval(Duration::from_secs(if self.event.attempt == 1 {
-                        1
-                    } else {
-                        5
-                    })));
+                    delay = Some(Interval(Duration::from_secs(
+                        if self.event.attempt == AttemptNumber::FIRST {
+                            1
+                        } else {
+                            5
+                        },
+                    )));
                     State::Queued
                 } else {
                     reason = Some(Reason::Failure);
@@ -298,14 +340,14 @@ impl Claim {
                session_id=CASE WHEN NOT $12 THEN session_id END,
                tool_digest=CASE WHEN NOT $12 THEN tool_digest END
              WHERE id=$1 AND lease=$2 AND revision=$3",
-            &[&self.fence.id, &self.fence.lease, &self.fence.revision, &state, &reason, &delay, &State::Queued,
+            &[&self.fence.id.as_str(), &self.fence.lease.as_str(), &self.fence.revision.stored(), &state, &reason, &delay, &State::Queued,
               &outcome, &State::Blocked, &retry, &State::Running, &terminal, &Interval(Duration::from_secs(5))],
         ).await?;
         if written == 0 {
             tx.execute(
                 "UPDATE jobs SET lease=NULL, lease_until=NULL, outcome=CASE WHEN outcome=$3 THEN $4 ELSE outcome END
                  WHERE id=$1 AND lease=$2",
-                &[&self.fence.id, &self.fence.lease, &State::Running, &outcome],
+                &[&self.fence.id.as_str(), &self.fence.lease.as_str(), &State::Running, &outcome],
             ).await?;
         } else if terminal {
             trim(tx, &self.application, &self.user).await?;

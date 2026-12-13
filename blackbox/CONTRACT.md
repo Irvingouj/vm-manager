@@ -5231,3 +5231,15 @@ A damaged Job name in the queue must not hold up valid due work behind it. Refus
 A recurring interval is an exact whole-second duration in the inclusive range 1 through 31536000 seconds. The API takes a JSON integer and the command takes a whole number of seconds. Omitting the API member requests a one-off. An explicit null, fraction, negative, zero or excess is malformed. The listing always includes `every_seconds`, null for a one-off. These rules also apply to stored intervals. If a damaged database contains an out-of-range value, refuse to list that invalid schedule as valid work, never dispatch it, and let other due work proceed. A damaged Job blocks with `application-unavailable` and releases its worker slot, including during recovery.
 
 Chosen by the agent under ADRs 0024 and 0039, the program keeps the due and scheduled instants as `Timestamp` and takes them from Postgres. Preserve the existing wire member `scheduled` and the event's `scheduledAt` as UTC text with six fractional digits and a trailing Z. This instant identifies when the occurrence was scheduled, even when a worker runs late. The engine treats it as Application data. Execution deadlines across the process boundary remain relative durations.
+
+### Job identity and counters
+
+A Job id names durable work. A run id identifies one occurrence. The request id names one dispatched attempt. A lease id identifies the worker reservation. A revision fences a management change and starts at zero. They have distinct checked Rust types. Callers cannot assign a run id to a Job id or vice versa, or put a Job id into an event's run id. An attempt number denotes exactly 1, 2 or 3. The absence of a run before dispatch has no attempt number.
+
+Preserve the opaque text of accepted Job ids and the existing UUID spelling on storage, API and protocol boundaries. The management path still matches the exact stored text for this Application and User. A malformed or unknown id is not found. Keep attempt numbers as integers and the command's output and exit codes unchanged.
+
+Refuse invalid stored identifiers and counters at the boundary. Do not construct an event, overwrite a newer lease or spend an attempt on damaged work. Do not let it prevent another User's due work from running. A worker recovering a final attempt must be able to settle it without manufacturing attempt four.
+
+Chosen by the agent under ADR 0036, `vibe::job_id::{JobId, RunId}` provide checked `TryFrom<String>` and `as_str()`. These two public types distinguish queue handles from the run ids exposed to Application code. The wire shape remains a string in both cases. A valid noncanonical spelling does not alias another spelling on lookup. Keep request, lease and revision types internal where possible.
+
+As with a damaged schedule, malformed identities or counters required for a due or interrupted occurrence block the damaged row and release its lease under the current lock without incrementing the attempt. Invalid metadata must not be returned as valid work. A valid third attempt interrupted by lease expiry is exhausted. It settles as failed, with no further dispatch, payload or sign-in binding.

@@ -77,6 +77,7 @@ use crate::oidc::{Oidc, asks_for_a_page, pages, signs_in_to};
 use crate::origin::{AUTH_NAME, Address, Host, Public, Scheme, from_another_origin};
 use crate::platform_groups::Reach;
 use crate::registry::{ApplicationName, ForRequest, Found, Registry};
+use crate::request_id::RequestId;
 use crate::resources::{Resources, read_back_deadline};
 use crate::runner::{AnswerBody, InFlight, Incoming, IncomingBody, Outcome, RequestRunner};
 use crate::sent::{Sent, SentControl, SentStream};
@@ -443,7 +444,7 @@ impl Ingress {
     /// handed over in the process (the local run's), under the id `id`.
     /// `crate::hosts::direct` makes the id and the span around it and writes
     /// the `request` record of what it answers, as for every surface.
-    pub(crate) async fn serve<B>(&self, request: Request<B>, id: Arc<str>) -> Answered
+    pub(crate) async fn serve<B>(&self, request: Request<B>, id: &RequestId) -> Answered
     where
         B: Body<Data = Bytes> + Send + Unpin + 'static,
         B::Error: Into<Box<dyn Error + Send + Sync>>,
@@ -454,7 +455,7 @@ impl Ingress {
         // which have no connection to end.
         let control = parts.extensions.remove::<SentControl>();
         let known = Known {
-            request: &id,
+            request: id.as_str(),
             application: None,
             version: None,
             user: None,
@@ -654,7 +655,7 @@ impl Ingress {
             if !serving.declared.jobs.contains(&claim.event.name) {
                 return finish(&known, no_application());
             }
-            match claim.begin(&database, &id).await {
+            match claim.begin(&database, id).await {
                 Ok(true) => {}
                 Ok(false) => return finish(&known, not_signed_in_refusal()),
                 Err(_) => return finish(&known, unavailable()),
@@ -662,7 +663,7 @@ impl Ingress {
         }
         let in_flight = Arc::new(InFlight {
             origin,
-            request: Arc::clone(&id),
+            request: id.shared(),
             user,
             application: serving.application.clone(),
             version: serving.version,

@@ -17,6 +17,7 @@ mod words;
 pub mod application_name;
 pub mod boundary;
 pub mod identifier;
+pub mod job;
 pub mod open;
 pub mod task;
 pub mod user;

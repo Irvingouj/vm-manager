@@ -93,8 +93,7 @@ pub(crate) trait Callers: Send + Sync + 'static {
 /// The id of the request, which its record and the entries of the Operation
 /// log it writes carry: set around the routes of the API, read by the one
 /// handler that writes an entry.
-#[derive(Clone, Debug)]
-pub(crate) struct RequestId(pub(crate) Arc<str>);
+pub(super) use crate::request_id::RequestId;
 
 impl<S: Send + Sync> FromRequestParts<S> for RequestId {
     type Rejection = ApiError;

@@ -209,7 +209,9 @@ pub(super) async fn structure<H: ApiHost>(
     Named(ResourcePath(name)): Named<ResourcePath>,
     request: RequestId,
 ) -> Result<Answer, ApiError> {
-    host.api().structure(&signed.user, &request.0, &name).await
+    host.api()
+        .structure(&signed.user, request.as_str(), &name)
+        .await
 }
 
 impl<'a> ResourceView<'a> {
