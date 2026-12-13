@@ -2,8 +2,11 @@
 //! kept in an in-memory backlog. The API and the gateway share admission.
 
 mod delivery;
+mod schedule;
 pub(crate) use delivery::{Claim, ResultOfRun};
+pub(crate) use schedule::Every;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -25,7 +28,7 @@ const KEEP: Interval = Interval(Duration::from_secs(7 * 24 * 3600));
 pub(crate) enum Origin {
     Local,
     Foreground(Authority),
-    Job(JobEvent),
+    Job(Arc<delivery::Event>),
 }
 
 #[derive(Clone, Copy)]
@@ -115,49 +118,6 @@ words! {
     }
 }
 
-#[derive(Clone, Copy, Serialize)]
-pub(crate) struct Every(i32);
-
-#[derive(Debug, thiserror::Error)]
-#[error("give a whole number of seconds between 1 and 31536000")]
-pub(crate) struct BadInterval;
-
-impl TryFrom<i32> for Every {
-    type Error = BadInterval;
-
-    fn try_from(value: i32) -> Result<Self, BadInterval> {
-        (1..=31_536_000)
-            .contains(&value)
-            .then_some(Self(value))
-            .ok_or(BadInterval)
-    }
-}
-
-impl Every {
-    pub(crate) fn parse(text: &str) -> Result<Self, BadInterval> {
-        Self::try_from(text.parse::<i32>().map_err(|_| BadInterval)?)
-    }
-
-    fn interval(self) -> Interval {
-        Interval(Duration::from_secs(u64::from(self.0.unsigned_abs())))
-    }
-
-    // A submission can omit the interval but cannot send null. A
-    // one-off Job's metadata, on the other hand, always includes null.
-    fn specified<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Self>, D::Error> {
-        Self::try_from(i32::deserialize(d)?)
-            .map(Some)
-            .map_err(serde::de::Error::custom)
-    }
-
-    fn listed<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Self>, D::Error> {
-        Option::<i32>::deserialize(d)?
-            .map(Self::try_from)
-            .transpose()
-            .map_err(serde::de::Error::custom)
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Submit {
@@ -235,7 +195,8 @@ impl FromRow for Job {
                 .map_err(|_| DbError::unexpected("a Job's User"))?,
             state: column(row, "state")?,
             next_at: column(row, "next_at")?,
-            every_seconds: column::<Option<i32>>(row, "every_seconds")?.map(Every),
+            every_seconds: Every::optional(column(row, "every_seconds")?)
+                .map_err(|_| DbError::unexpected("a Job's interval"))?,
             last_run,
             reason: column(row, "reason")?,
         })
@@ -338,6 +299,11 @@ impl Queue<'_> {
         };
         let id = id.to_string();
         let binding = authority.binding(user);
+        let stored = input
+            .every_seconds
+            .map(Every::stored)
+            .transpose()
+            .map_err(|_| DbError::unexpected("a Job's interval"))?;
         let delay = input
             .every_seconds
             .map_or(Interval(Duration::ZERO), Every::interval);
@@ -364,7 +330,7 @@ impl Queue<'_> {
                         &binding.digest,
                         &binding.session,
                         &binding.groups,
-                        &input.every_seconds.map(|e| e.0),
+                        &stored,
                         &State::Queued,
                         &delay,
                     ],

@@ -24,19 +24,39 @@ pub(crate) struct Claim {
     pub user: UserId,
     pub authority: Authority,
     pub groups: Vec<String>,
-    pub event: JobEvent,
+    pub event: Arc<Event>,
     every: Option<Every>,
 }
 
-/// Both recovery and a new claim read a locked row. A damaged name must
+/// The occurrence as scheduled by Postgres, shared by the claim and the
+/// Request runner. The schedule is unrelated to the execution deadline.
+pub(crate) struct Event {
+    id: String,
+    pub name: JobName,
+    attempt: i32,
+    scheduled: Timestamp,
+    payload_json: String,
+}
+
+impl Event {
+    pub(crate) fn wire(&self) -> JobEvent {
+        // The engine request owns its bounded copy independently of the
+        // lease, which stays with the worker for renewal and completion.
+        JobEvent {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            attempt: self.attempt,
+            scheduled: self.scheduled.text(),
+            payload_json: self.payload_json.clone(),
+        }
+    }
+}
+
+/// Both recovery and a new claim read a locked row. A damaged Job must
 /// settle under the same lock, or this row would win every due selection.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one locked row at a time, 272 bytes inline on x86_64. Avoid a heap allocation for every valid claim"
-)]
 enum Candidate {
     Ready(Claim),
-    InvalidName(Fence),
+    Damaged(Fence),
 }
 
 impl FromRow for Candidate {
@@ -49,7 +69,10 @@ impl FromRow for Candidate {
             revision: column(row, "revision")?,
         };
         let Ok(name) = JobName::new(column(row, "name")?) else {
-            return Ok(Self::InvalidName(fence));
+            return Ok(Self::Damaged(fence));
+        };
+        let Ok(every) = Every::optional(column(row, "every_seconds")?) else {
+            return Ok(Self::Damaged(fence));
         };
         let (authority, groups) = match (
             column::<Option<i64>>(row, "session_id")?,
@@ -66,7 +89,6 @@ impl FromRow for Candidate {
             (None, None, Some(groups)) => (Authority::StandIn, groups),
             _ => return Err(DbError::unexpected("a Job's sign-in")),
         };
-        let scheduled: Timestamp = column(row, "scheduled")?;
         Ok(Self::Ready(Claim {
             fence,
             application: column(row, "application")?,
@@ -74,14 +96,14 @@ impl FromRow for Candidate {
                 .map_err(|_| DbError::unexpected("a Job's User"))?,
             authority,
             groups,
-            every: column::<Option<i32>>(row, "every_seconds")?.map(Every),
-            event: JobEvent {
+            every,
+            event: Arc::new(Event {
                 id: column(row, "occurrence")?,
                 attempt: column(row, "number")?,
-                scheduled: scheduled.text(),
+                scheduled: column(row, "scheduled")?,
                 name,
                 payload_json: column(row, "payload_json")?,
-            },
+            }),
         }))
     }
 }
@@ -90,7 +112,7 @@ impl Candidate {
     async fn checked(self, tx: &Transaction<'_>) -> Result<Option<Claim>, DbError> {
         match self {
             Self::Ready(claim) => Ok(Some(claim)),
-            Self::InvalidName(fence) => {
+            Self::Damaged(fence) => {
                 tx.execute(
                     "UPDATE jobs SET state=$4, reason=$5, next_at=NULL, check_after=NULL,
                        lease=NULL, lease_until=NULL, outcome=CASE WHEN outcome=$6 THEN $4 ELSE outcome END

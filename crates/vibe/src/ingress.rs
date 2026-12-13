@@ -474,19 +474,16 @@ impl Ingress {
             Err(refusal) => return finish(&known, *refusal),
         };
         let name = name_under(&host, &self.domain);
-        let dispatch = parts.extensions.remove::<Dispatch>();
-        let (user, origin) = if let Some(dispatch) = &dispatch {
-            if Some(dispatch.claim.application.as_str()) != name
-                || dispatch.user.id != dispatch.claim.user
-            {
+        let dispatch;
+        let (user, origin) = if let Some(job) = parts.extensions.remove::<Dispatch>() {
+            if Some(job.claim.application.as_str()) != name || job.user.id != job.claim.user {
                 return finish(&known, no_application());
             }
-            // Ingress owns the User and the bounded event for this attempt.
-            (
-                dispatch.user.clone(),
-                Origin::Job(dispatch.claim.event.clone()),
-            )
+            let event = Arc::clone(&job.claim.event);
+            dispatch = Some((job.claim, job.database));
+            (job.user, Origin::Job(event))
         } else {
+            dispatch = None;
             match self.foreground(&parts, stated, name, port).await {
                 Ok(identity) => identity,
                 Err(refusal) => return finish(&known, *refusal),
@@ -653,11 +650,11 @@ impl Ingress {
             .get(CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok())
             .and_then(|text| text.trim().parse::<u64>().ok());
-        if let Some(dispatch) = dispatch {
-            if !serving.declared.jobs.contains(&dispatch.claim.event.name) {
+        if let Some((claim, database)) = dispatch {
+            if !serving.declared.jobs.contains(&claim.event.name) {
                 return finish(&known, no_application());
             }
-            match dispatch.claim.begin(&dispatch.database, &id).await {
+            match claim.begin(&database, &id).await {
                 Ok(true) => {}
                 Ok(false) => return finish(&known, not_signed_in_refusal()),
                 Err(_) => return finish(&known, unavailable()),

@@ -329,7 +329,7 @@ impl RequestRunner {
         let head = RequestHead {
             // A separate process owns this bounded copy of the event.
             job: match &in_flight.origin {
-                crate::jobs::Origin::Job(event) => Some(Box::new(event.clone())),
+                crate::jobs::Origin::Job(event) => Some(Box::new(event.wire())),
                 _ => None,
             },
             request: in_flight.request.to_string(),

@@ -120,7 +120,7 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `groups`: the Groups of the platform as Platform administrators keep them: made, described, their members changed and removed with every entry that names them, each in one transaction, and put in the memories that decide by them (`platform_groups`, `administrators`, `resources`, `registry`) once committed.
 - `sent`: the body a response sends.
 - `app_logs`: Logs: what Applications printed and did not catch.
-- `jobs`: durable User-bound Jobs (ADR 0044): admission, schedules, attempts, leases and fenced completion. The API and gateway share the same queue.
+- `jobs`: durable User-bound Jobs (ADR 0044): admission, schedules, attempts, leases and fenced completion. The API and gateway share the same queue. `schedule::Every` checks recurring intervals. `delivery::Event` holds the scheduled `Timestamp` until the Request runner asks for the engine message.
 - `gateway`: where every operation from Application code enters the host, and is decided; `NoRequestGateway`, which refuses every operation `no-request`, for the load on the Builder's machine.
 - `runner`: the Request runner, and the load of a bundle with no request (`load.rs`: `RequestRunner::load_bundle`, the one place a bundle is loaded, which the registry asks through `load::Loader` and the tool calls for `vibe check`).
 - `oidc`: OIDC sign-in and sessions.

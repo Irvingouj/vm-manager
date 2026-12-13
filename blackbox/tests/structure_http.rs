@@ -505,6 +505,30 @@ fn the_readers_read_what_they_should() {
         .map(|(name, _)| name)
         .collect();
     assert_eq!(found, ["V"], "a type read from a text has no members");
+    let text = r#"
+#[derive(Deserialize, Serialize)]
+#[serde(try_from = "i32", into = "u64")]
+struct Checked(i32);
+#[derive(Deserialize)]
+struct Object {
+    number: Checked,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(into = "i32")]
+struct WritesNumber {
+    number: i32,
+}
+#[derive(Deserialize)]
+#[serde(try_from = "Object")]
+struct ReadsObject {
+    number: i32,
+}
+"#;
+    let found: Vec<String> = read_structs(text)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(found, ["Object", "WritesNumber", "ReadsObject"]);
 
     let error = "impl E {\n    fn reason(&self) -> &'static str {\n        match self {\n            A | B => \"x-y\",\n            C => \"z\",\n        }\n    }\n}\n";
     let (reasons, function) = reasons_of(error);
@@ -838,10 +862,11 @@ fn read_structs(code: &str) -> Vec<(String, &str)> {
         let to = rest.find("\n}").map_or(rest.len(), |end| end + 2);
         let declaration = &code[from..at + "struct ".len() + to];
         let attributes = &code[from..at];
-        // A type read from a text (`from = "String"`, `try_from = "String"`)
-        // has no members to refuse and holds nothing that is an object.
-        let from_text = attributes.contains("from = \"String\"");
-        if attributes.contains("derive(") && attributes.contains("Deserialize") && !from_text {
+        // Serde's `from` and `try_from` use the input type's shape. A string
+        // or integer has no members to refuse. `into` only affects writing.
+        let from_scalar =
+            attributes.contains("from = \"String\"") || attributes.contains("from = \"i32\"");
+        if attributes.contains("derive(") && attributes.contains("Deserialize") && !from_scalar {
             found.push((name, declaration));
         }
     }

@@ -234,6 +234,12 @@ fn typed_deploy_and_the_signed_in_tools_management_commands() {
     owner.share_with_everyone(APP);
 
     let machine = signed_in_as(&vm, &bob());
+    for invalid in ["0", "-1", "31536001", "1.5"] {
+        let run = machine.run(&[
+            "jobs", "schedule", APP, "digest", "--every", invalid, "--json",
+        ]);
+        assert!(run.code.is_some_and(|c| c != 0), "{}", run.describe());
+    }
     let payload = json!({"key":"cli","private":PRIVATE}).to_string();
     let schedule = machine
         .run(&[
@@ -242,7 +248,7 @@ fn typed_deploy_and_the_signed_in_tools_management_commands() {
             APP,
             "digest",
             "--every",
-            "3600",
+            "31536000",
             "--payload",
             &payload,
             "--json",
@@ -250,7 +256,7 @@ fn typed_deploy_and_the_signed_in_tools_management_commands() {
         .ok_json();
     private(&schedule.to_string());
     assert_eq!(schedule["user"], bob().id);
-    assert_eq!(schedule["every_seconds"], 3600);
+    assert_eq!(schedule["every_seconds"], 31536000);
     assert_eq!(schedule.get("last_run"), Some(&Value::Null));
     assert!(schedule["next_at"].is_string());
     let job = id(&schedule);
@@ -286,6 +292,7 @@ fn typed_deploy_and_the_signed_in_tools_management_commands() {
     let all = machine.run(&["jobs", "list", APP, "--json"]).ok_json();
     private(&all.to_string());
     assert_eq!(all["jobs"][0]["id"], once["id"]);
+    assert_eq!(all["jobs"][0].get("every_seconds"), Some(&Value::Null));
     assert_eq!(all["jobs"][1]["id"], schedule["id"]);
     assert_eq!(observe(&own(&vm, APP))[0]["key"], "cli");
     assert!(jobs(&owner).is_empty());
@@ -309,6 +316,8 @@ fn no_anonymous_or_caller_selected_authority_and_only_the_owner_controls_work() 
         ("credential", json!("fake")),
         ("application", json!("other")),
         ("url", json!("https://example.invalid")),
+        ("every_seconds", Value::Null),
+        ("every_seconds", json!(-1)),
         ("every_seconds", json!(0)),
         ("every_seconds", json!(1.5)),
         ("every_seconds", json!(31536001)),
@@ -578,7 +587,78 @@ fn a_cancelled_retry_stays_cancelled_while_another_users_retry_succeeds() {
 }
 
 #[test]
+fn a_late_tick_keeps_the_database_instant_with_all_six_fractional_digits() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let job = submit(&api, &json!({"name":"digest","every_seconds":31536000}));
+    let sql = admin::platform_sql(&vm);
+    // Leave a missed tick just over an hour late, with leading zeros in its fraction. It must survive the engine crossing.
+    let due = sql.value(
+        "UPDATE jobs SET next_at = date_trunc('hour', now()) - interval '1 hour' + interval '7 microseconds'
+         RETURNING to_char(next_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
+    ).unwrap();
+    let rows = attempts(&db, 1);
+    assert_eq!(rows[0]["scheduledAt"], due);
+    change(&api, id(&job), "cancel", "cancelled");
+}
+
+/// Only in this test's disposable platform database. Leave unrelated checks intact.
+fn allow_damaged_interval(sql: &blackbox::sql::Sql) {
+    let constraint = sql
+        .value(
+            "SELECT quote_ident(c.conname)
+           FROM pg_constraint c JOIN pg_attribute a ON a.attrelid=c.conrelid
+          WHERE c.conrelid='public.jobs'::regclass AND c.contype='c'
+            AND a.attname='every_seconds' AND c.conkey=ARRAY[a.attnum]",
+        )
+        .expect("check on the Job interval");
+    sql.batch(&format!(
+        "ALTER TABLE public.jobs DROP CONSTRAINT {constraint}"
+    ));
+}
+
+#[test]
+fn an_invalid_stored_interval_is_not_listed_as_a_valid_schedule() {
+    let (vm, _) = installed();
+    let api = vm.api_as(&alice());
+    submit(&api, &json!({"name":"digest","every_seconds":3600}));
+    let sql = admin::platform_sql(&vm);
+    allow_damaged_interval(&sql);
+    // The only Job is an hour away, so zero cannot repeat even while red.
+    for seconds in [0, -1, 31536001] {
+        assert_eq!(
+            sql.batch(&format!(
+                "UPDATE jobs SET every_seconds={seconds} RETURNING 1"
+            ))
+            .len(),
+            1
+        );
+        let answer = api.get(JOBS);
+        assert!(
+            (500..600).contains(&answer.status),
+            "listed {seconds}: {}",
+            answer.describe()
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Damage {
+    Name,
+    Interval,
+}
+
+#[test]
 fn damaged_names_neither_dispatch_nor_hold_up_other_users_after_restart() {
+    recover_damaged_jobs(Damage::Name);
+}
+
+#[test]
+fn damaged_intervals_neither_dispatch_nor_hold_up_other_users_after_restart() {
+    recover_damaged_jobs(Damage::Interval);
+}
+
+fn recover_damaged_jobs(damage: Damage) {
     let (vm, db) = installed();
     let api = vm.api_as(&alice());
     let sql = admin::platform_sql(&vm);
@@ -591,38 +671,55 @@ fn damaged_names_neither_dispatch_nor_hold_up_other_users_after_restart() {
 
     // Use a real interrupted execution. Advance both deadlines in the
     // private platform database while the scheduler is stopped.
+    let (queued, running) = match damage {
+        Damage::Name => ("name='Bad'", "name='slow/bad'"),
+        Damage::Interval => {
+            allow_damaged_interval(&sql);
+            // While red both can run, but neither recurs for over a year.
+            ("every_seconds=31536001", "every_seconds=31536001")
+        }
+    };
     for update in [
-        "UPDATE jobs SET name='Bad', next_at=now() - interval '1 second'
-         WHERE name='digest' AND state='queued' RETURNING 1",
-        "UPDATE jobs SET name='slow/bad', lease_until=now() - interval '1 second'
-         WHERE name='slow' AND state='running' RETURNING 1",
+        format!(
+            "UPDATE jobs SET {queued}, next_at=now() - interval '1 second'
+         WHERE name='digest' AND state='queued' RETURNING 1"
+        ),
+        format!(
+            "UPDATE jobs SET {running}, lease_until=now() - interval '1 second'
+         WHERE name='slow' AND state='running' RETURNING 1"
+        ),
     ] {
-        assert_eq!(sql.batch(update).len(), 1);
+        assert_eq!(sql.batch(&update).len(), 1);
     }
 
     let vm = Vm::start(&options);
     let api = vm.api_as(&bob());
     let valid = submit(&api, &json!({"name":"transcribe"}));
     state(&api, id(&valid), "succeeded");
-    // Both damaged rows must settle, including the expired worker. Read the
-    // rows directly because a malformed name may prevent listing them.
+    // Read the rows directly because a malformed Job may prevent listing.
+    // A third observation already proves one of the damaged rows ran.
     let blocked = wait::poll_until(
         WITHIN,
         POLL,
-        || {
-            sql.value(
-                "SELECT count(*) FROM jobs WHERE state='blocked'
-             AND lease_until IS NULL AND name IN ('Bad','slow/bad')",
-            )
-        },
-        |count| count.as_deref() == Some("2"),
+        || sql.value("SELECT count(*) FROM jobs WHERE state='blocked' AND lease_until IS NULL"),
+        |count| count.as_deref() == Some("2") || observe(&db).len() > 2,
     );
-    assert_eq!(blocked.as_deref(), Some("2"));
     let rows = observe(&db);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[0], started[0]);
     assert_eq!(rows[1]["name"], "transcribe");
     assert_identity(&rows[1], &bob().id);
+    assert_eq!(blocked.as_deref(), Some("2"));
+    if matches!(damage, Damage::Interval) {
+        assert_eq!(
+            sql.value(
+                "SELECT count(*) FROM jobs WHERE state='blocked'
+                    AND reason='application-unavailable' AND every_seconds=31536001"
+            )
+            .as_deref(),
+            Some("2")
+        );
+    }
 }
 
 #[test]

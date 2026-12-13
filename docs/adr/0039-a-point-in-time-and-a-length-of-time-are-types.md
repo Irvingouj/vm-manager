@@ -50,3 +50,9 @@ In `structure_time.rs`, at the time of this decision, each with its reason in th
 - `own_db/provision.rs` `open_owner`: `SELECT (clock_timestamp() + $1::text::interval)::text AS until` is now `SELECT clock_timestamp() + $1::interval AS until`, and the `VALID UNTIL` literal holds `Timestamp::text` (ISO 8601 with `T` and `Z`) where it held Postgres's own text: the same instant.
 
 Every JSON text of a time or a length, log field, cookie attribute, header, command flag, status and reason is as it was; the black-box files named in the work's report pass.
+
+## Job schedule, 2026-12-13
+
+Chosen by the agent for [Parse Job intervals and occurrence timestamps at the boundary](https://github.com/Irvingouj/vm-manager/issues/144). `jobs::schedule::Every` holds a private `Duration` of 1 through 31,536,000 whole seconds. Tool arguments, JSON and stored rows use the same checked conversion. The API and the existing integer column still carry whole seconds. Omission at submission means one-off, which the listing shows with a null interval. A damaged interval fails a metadata read. Due selection and lease recovery block that Job under the same fence as a damaged name (ADR 0036).
+
+The database clock continues to decide when work is due. The claim and Ingress share the event, including the selected `Timestamp`. When the Request runner hands work to the engine, `Event::wire` writes that instant once as UTC with six fractional digits and a trailing `Z`. The engine gives this Application data to the handler as `scheduledAt`. It has no role in measuring the remaining execution duration (ADR 0024).

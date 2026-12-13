@@ -82,7 +82,7 @@ The product owner's decision of 2026-11-30: what runs in another process is a cr
 
 **Room for more hosts** is three things kept, and nothing built (chosen by the agent):
 
-- No message of the protocol carries something that means something on one machine only: no process id, no local path, no file descriptor, no shared memory; a Version's code and every body cross the channel as bytes; a time on the wire is a length of time, not a clock's reading.
+- No message of the protocol carries something that means something on one machine only: no process id, no local path, no file descriptor, no shared memory; a Version's code and every body cross the channel as bytes; an execution deadline crosses the wire as a length of time remaining. A Job event carries its scheduled instant as Application data (addendum below).
 - The protocol's functions take any byte stream. The socket pairs, the process ids, the signals, the exit codes and the reading of a process's memory stay behind the program's one seam for starting a process (`engine_processes/spawn.rs`) and beside it (`memory.rs`): running an engine process on another host replaces that seam.
 - The protocol's version is said in the engine process's first word, and a version the program does not speak is refused.
 
@@ -136,3 +136,9 @@ On a release build the crossing adds about 0.15 to 0.25 ms to a request and abou
 So a first request pays about 5 ms for the start of its process on a release build (10.0 ms against the 4.7 ms of a request to a running one). Sixty-four idle engine processes cost the program about 3% of one core (the memory reader and the signs of life together; they were not told apart) and hold about 1.8 GB between them. All 20 runs of the unbounded code ended with `reason` `memory`; none was seen over the 2 GiB limit (2,147 MB), as sampled, and the program's own memory did not grow with the engine process's.
 
 **Which limit holds on which system.** Linux: the program's reader ends the process at 2 GiB, as measured above. macOS: the limit is not held in this version ("The memory limit", above). The release pipeline's trial on macOS (a rehearsal on this branch, run 46555053777) builds the tool there and sends one request with `vibe request`, which runs the project's code in an engine process as the local run does on Linux; it was answered. That is all that was tried on macOS: no number above was measured there.
+
+## Job event time, 2026-12-13
+
+Chosen by the agent for [Parse Job intervals and occurrence timestamps at the boundary](https://github.com/Irvingouj/vm-manager/issues/144). A process measures an execution deadline on its own clock. Only the remaining duration can travel between processes. This rule applies to time limits and waits.
+
+A Job's `scheduledAt` tells Application code when an occurrence was due, including when execution is late. Postgres supplies that instant (ADR 0039). The Request runner takes the existing `JobEvent` message with `scheduled` in UTC text. The engine passes the text to the handler unchanged and never uses it to set a timeout or to decide whether work is due. Neither the wire version nor the engine's clock dependencies change.
