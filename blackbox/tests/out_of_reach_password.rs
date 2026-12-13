@@ -381,6 +381,74 @@ fn a_client_that_goes_away_leaves_the_role_closed_within_15_seconds() {
 }
 
 #[test]
+fn a_disconnected_deploy_finishes_before_a_competing_migration_at_the_same_position() {
+    use blackbox::history::{Change, assert_change, history, row_json};
+    use blackbox::out_of_reach::record_of_migrations;
+    use blackbox::postgres::Platform;
+    use blackbox::{INSTALLER, VmOptions, assert_api_error};
+    use serde_json::json;
+
+    // One capped program at a time. Even while red, each migration
+    // changes one row and the first waits at most four seconds in SQL.
+    let options = VmOptions::new()
+        .memory_cap_mib(768)
+        .platform(&Platform::fresh_with_limited_role());
+    let own = Own::start_with(&options);
+    let db = own.install(APP, &base());
+    let before = record_of_migrations(&db);
+    let name = "0004_rename";
+    let first = base_and(&[Migration::new(
+        name,
+        &[
+            "UPDATE parents SET name = 'first' WHERE id = 1;",
+            "SELECT pg_sleep(4);",
+        ],
+    )]);
+    let competing = base_and(&[Migration::new(
+        name,
+        &["UPDATE parents SET name = 'second' WHERE id = 1;"],
+    )]);
+    let sending = version_request(&own, APP, &first, Duration::from_millis(1500));
+    assert!(
+        sending.try_send().is_err(),
+        "expected the first sender to disconnect"
+    );
+    wait_for_the_slow_migration(&db, Duration::from_secs(3));
+    assert_eq!(row_json(&db, "parents", "id=1")["name"], "made by 0000");
+    assert_api_error(&own.send(APP, &competing), 409, "migrations-diverged");
+    assert!(!can_log_in(&db, &db.owner));
+    assert!(!has_password(&db));
+    assert!(sessions_of(&db, &db.owner).is_empty());
+    assert_eq!(own.version_numbers(APP), [1, 2]);
+    let applied = record_of_migrations(&db);
+    assert_eq!(applied.len(), before.len() + 1);
+    assert!(before.iter().all(|row| applied.contains(row)));
+    let changes = history(&db);
+    assert_eq!(changes.len(), 1);
+    assert_change(
+        &changes[0],
+        &Change::by_migration(INSTALLER, name)
+            .on("public", "parents")
+            .update(
+                json!({"id":1}),
+                json!({"id":1, "name":"made by 0000"}),
+                json!({"id":1, "name":"first"}),
+                json!(["name"]),
+            ),
+        "only the disconnected sender's migration",
+    );
+    let own = Own {
+        vm: own.vm.restart(),
+    };
+    assert_eq!(own.serving(&alice(), APP), 2);
+    assert_eq!(row_json(&db, "parents", "id=1")["name"], "first");
+    assert_api_error(&own.send(APP, &competing), 409, "migrations-diverged");
+    assert_eq!(own.send_ok(APP, &first)["number"], 3);
+    assert_eq!(record_of_migrations(&db), applied);
+    assert_eq!(history(&db), changes);
+}
+
+#[test]
 fn two_first_versions_sent_at_once_make_one_own_database_and_one_set_of_roles() {
     let own = start();
     let mut wrong = Vec::new();

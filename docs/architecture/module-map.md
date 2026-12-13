@@ -116,7 +116,7 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `usage`: how many requests each User made of each Application, by day.
 - `structure`: the Structure puller, and `TableName` (`schema` and `name` of a table, written as the pair `[schema, name]`), which the Own-database provisioner and the tool name tables with.
 - `setup`: the setup credential.
-- `own_db`: the Own-database provisioner and migrator.
+- `own_db`: the Own-database provisioner and migrator. `migrate::plan` pairs checked statements with the Version and rechecks the record under lock. `migrate` runs migration statements and tracks rewrites. `migrate::transaction` owns the transaction through rollback or verified commit and settlement.
 - `resources`: the Resources and their Grants, in memory in step with the platform database.
 - `registry`: the Application registry: Applications, Contributors, Versions, the serving Version, and the static files of a name (`registry/static_files.rs`: staged, held for a name, listed by a Version, swept an hour after they were sent when no Version lists them). `ForRequest::Known` pairs the Application, Version selection and stop signal under the same registry lock.
 - `static_serve`: the body of a static file, sent as it is read in chunks of at most 64 KiB through a bounded queue and a task the body owns: from the platform database a piece at a time (`vibe serve`), or from the project's disk (`Disk`, the local run's folder, read as it is at each request).

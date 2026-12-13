@@ -5365,3 +5365,11 @@ The host may use a Secret only on the outbound call it checked. The serving Vers
 A successful lookup gives no caller a readable value or a reusable authentication header. The platform adds authentication privately when it sends the request over the checked connection. Redirects of a call with a Secret stop at the first response. An ordinary fetch never inherits authentication from another call. Rotation and removal apply to subsequent lookups with no redeployment. Preserve the Operation log, refusal priority, limits and the stored sealed form.
 
 A running request keeps its Version's declaration across a deploy. A later call in that request reads the current binding, including any rotation. New requests see the new Version's declaration. Each Job attempt uses the Version selected for that attempt and the Job owner's identity, with the same Secret and outbound checks as a foreground request.
+
+### Preparing a migration commit
+
+Before any migration runs, validate the entire pending suffix of the Version's list. A plan belongs to that list. Recheck the recorded prefix under the migration lock before using the plan. A competing deployment cannot silently select a different migration with the same position. Each run has a single transaction owner and observes the migration deadline, including waits for locks. A learning run rolls back before a new run starts.
+
+A run can request commit only after applying and checking each migration, checking the record read back, preserving the pending structure and disabling the migration role's password in the transaction. Errors and cancellation keep the existing bounded cleanup, refusal text, Change history and previous serving Version guarantees. The separate timeout for closing the role still applies.
+
+The parser has an owner even when a migration exhausts its deadline. Bound outstanding parses to the same eight places as deployments. Do not start a ninth parse or let a late result apply any SQL.

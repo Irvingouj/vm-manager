@@ -403,6 +403,10 @@ pub struct OwnDatabases {
     /// itself within its time limits; any still running are ended when
     /// this is dropped. Held only to spawn or reap, never across an await.
     preparing: Mutex<JoinSet<()>>,
+    /// At most PREPARING blocking parses, including any whose deadline
+    /// expired while the parser was in one migration. The next submission
+    /// reaps completed tasks. A full set refuses new work immediately.
+    parsing: Mutex<JoinSet<()>>,
     /// What every shipment needs ([`relay`]).
     courier: Arc<relay::Courier>,
     /// The shipments running, at most one per own database ([`relay`]):
@@ -515,6 +519,7 @@ impl OwnDatabases {
                 clock: 0,
             }),
             preparing: Mutex::new(JoinSet::new()),
+            parsing: Mutex::new(JoinSet::new()),
             courier: Arc::new(relay::Courier::new(
                 Arc::clone(&platform),
                 address.host().to_owned(),

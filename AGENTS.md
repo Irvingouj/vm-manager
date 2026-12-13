@@ -131,6 +131,8 @@ Job transitions are pure decisions in `jobs::model::Workflow` (ADR 0044). Supply
 
 Keep authority tied to the User who presented it. Job management writes require `api_login::Manager`. Only `opening::Opened` can authorize enqueue through Application code. A stored sign-in reference gives neither capability. Recheck the locked sign-in's User and Groups and current Application access, stop signal and declaration before committing an attempt. Keep Grants current at each operation.
 
+Keep each migration's checked statements with the Version that supplied them. Only `own_db::migrate::transaction` owns the write transaction. A learning run rolls back before retry. Only a consumed `ReadyToCommit` can commit, holding the comparison turn through settlement (ADR 0045). Keep blocking parses in the bounded set owned by `OwnDatabases` even after a caller times out.
+
 Use an Application Secret only through `credentials::application::Sender` (ADR 0043). Carry the subject issued for the selected Version through the call. Keep the target, checked address, TLS connection and header together in the one-use send. The Gateway gets the answer and logs the host. Never return an authenticated request or header to the caller.
 
 When a write changes authority kept in memory, its owner must survive until publication or make the affected decisions unknown on cancellation (ADR 0045). Keep `platform_db::PendingWrite` outside the timeout for an explicit transaction that publishes synchronously. Use the writer's existing owner where it also keeps audit or cleanup duties.

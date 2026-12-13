@@ -12,6 +12,8 @@
 //! made by a later migration are usable at once by both actors. A restart
 //! keeps the own database and which migrations were applied.
 
+use std::time::Instant;
+
 use blackbox::assert_api_error;
 use blackbox::own_database::{
     ACTORS, Migration, Own, first_tables, helpers, more_tables, own_execute, own_query, standard,
@@ -106,9 +108,12 @@ fn several_pending_migrations_are_all_applied_in_order() {
             r#"ALTER TABLE "items" ALTER COLUMN "extra" SET DEFAULT 'filled';"#,
         ],
     );
-    own.send_ok(
-        "board",
-        &[first_tables(), helpers(), more_tables(), uses_it],
+    let list = [first_tables(), helpers(), more_tables(), uses_it];
+    let start = Instant::now();
+    own.send_ok("board", &list);
+    eprintln!(
+        "pending migrations took {:.3}ms",
+        start.elapsed().as_secs_f64() * 1e3
     );
     assert!(db.has_table("extras"), "got {:?}", db.tables());
     assert_eq!(

@@ -1712,3 +1712,193 @@ fn text_built_by_operators_and_quoting_by_hand_are_found() {
     assert_eq!(found.verbatims.len(), 2);
     assert!(found.texts.is_empty(), "{:?}", found.texts);
 }
+
+/// The migration write transaction has one exit that commits. Check its
+/// owner here. The real database tests establish what was verified before
+/// that owner was created.
+#[derive(Default)]
+struct MigrationRun {
+    ready_types: usize,
+    commits: usize,
+    outside: usize,
+    detached: usize,
+    ready_impl: bool,
+    owned: bool,
+}
+
+impl MigrationRun {
+    fn commit(&mut self) {
+        self.commits += 1;
+        if !self.owned {
+            self.outside += 1;
+        }
+    }
+
+    fn gated(&self) -> bool {
+        self.ready_types == 1 && self.commits == 1 && self.outside == 0
+    }
+}
+
+impl<'ast> Visit<'ast> for MigrationRun {
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        let local = match &item.vis {
+            syn::Visibility::Inherited => true,
+            syn::Visibility::Restricted(v) => v.path.is_ident("super") || v.path.is_ident("self"),
+            syn::Visibility::Public(_) => false,
+        };
+        if item.ident == "ReadyToCommit"
+            && local
+            && !item.fields.is_empty()
+            && item
+                .fields
+                .iter()
+                .all(|f| matches!(f.vis, syn::Visibility::Inherited))
+        {
+            self.ready_types += 1;
+        }
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if !test_attr(&item.attrs) {
+            visit::visit_item_mod(self, item);
+        }
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        let previous = self.ready_impl;
+        self.ready_impl = matches!(&*item.self_ty, Type::Path(ty)
+            if ty.path.segments.last().is_some_and(|s| s.ident == "ReadyToCommit"));
+        visit::visit_item_impl(self, item);
+        self.ready_impl = previous;
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        let previous = self.owned;
+        self.owned = self.ready_impl
+            && item.sig.inputs.len() == 1
+            && item
+                .sig
+                .receiver()
+                .is_some_and(|r| r.reference.is_none() && r.colon_token.is_none());
+        visit::visit_impl_item_fn(self, item);
+        self.owned = previous;
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        let previous = self.owned;
+        self.owned = false;
+        if !test_attr(&item.attrs) {
+            visit::visit_item_fn(self, item);
+        }
+        self.owned = previous;
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast ExprMethodCall) {
+        if call.method == "commit" {
+            self.commit();
+        }
+        visit::visit_expr_method_call(self, call);
+    }
+
+    fn visit_use_rename(&mut self, import: &'ast syn::UseRename) {
+        if import.ident == "spawn_blocking" {
+            self.detached += 1;
+        }
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast ExprCall) {
+        if let Expr::Path(p) = strip(&call.func)
+            && let Some(last) = p.path.segments.last()
+        {
+            if last.ident == "commit" {
+                self.commit();
+            }
+            // A JoinSet owns its blocking work. A free spawn returns a
+            // handle that can silently detach when the deadline expires.
+            if last.ident == "spawn_blocking"
+                && !p.path.segments.iter().any(|s| s.ident == "JoinSet")
+            {
+                self.detached += 1;
+            }
+        }
+        visit::visit_expr_call(self, call);
+    }
+
+    fn visit_lit_str(&mut self, text: &'ast syn::LitStr) {
+        if text
+            .value()
+            .trim()
+            .trim_end_matches(';')
+            .eq_ignore_ascii_case("COMMIT")
+        {
+            self.commit();
+        }
+    }
+}
+
+fn migration_run() -> MigrationRun {
+    let folder = scan_root().join("crates/vibe/src/own_db/migrate");
+    let mut files = vec![folder.with_extension("rs")];
+    if folder.is_dir() {
+        rust_files(&folder, &mut files);
+    }
+    let mut run = MigrationRun::default();
+    for path in files {
+        let tree = syn::parse_file(&fs::read_to_string(path).unwrap()).unwrap();
+        run.visit_file(&tree);
+    }
+    run
+}
+
+#[test]
+fn only_the_owned_verified_migration_can_commit() {
+    let run = migration_run();
+    assert!(
+        run.gated(),
+        "expected one private ReadyToCommit and one migration write transaction commit in a method taking only self. Found {} types, {} commits, {} outside that owner",
+        run.ready_types,
+        run.commits,
+        run.outside
+    );
+}
+
+#[test]
+fn a_timed_out_migration_parser_cannot_detach() {
+    assert_eq!(
+        migration_run().detached,
+        0,
+        "give blocking migration parsing a bounded owner such as a JoinSet"
+    );
+}
+
+#[test]
+fn migration_gates_recognize_a_borrowed_stage_and_a_second_commit() {
+    let scan = |text: &str| {
+        let mut run = MigrationRun::default();
+        run.visit_file(&syn::parse_file(text).unwrap());
+        run
+    };
+    let owned = "pub(super) struct ReadyToCommit(Tx);
+        impl ReadyToCommit { fn finish(self) { self.0.commit(); } }
+        fn parse() { tasks.spawn_blocking(parse_plan); }";
+    assert!(scan(owned).gated());
+    assert_eq!(scan(owned).detached, 0);
+    assert!(!scan(&owned.replace("pub(super)", "pub(crate)")).gated());
+    assert!(!scan(&owned.replace("finish(self)", "finish(&self)")).gated());
+    assert!(!scan(&owned.replace("finish(self)", "finish(self, other: Tx)")).gated());
+    for bypass in [
+        "tx.commit()",
+        "Transaction::commit(tx)",
+        r#"sql("COMMIT;")"#,
+    ] {
+        assert!(!scan(&format!("{owned} fn bypass() {{ {bypass}; }}")).gated());
+    }
+    assert_eq!(
+        scan("fn parse() { tokio::task::spawn_blocking(parse_plan); }").detached,
+        1
+    );
+    assert_eq!(
+        scan("use tokio::task::spawn_blocking as parse;").detached,
+        1
+    );
+}

@@ -72,6 +72,18 @@ Each writer identifies the affected entries under its existing locks. Removing a
 
 The owner adds no database operation, task or heap allocation. Grant and outbound list writes keep their own guards, which also own the audit record or serialize the writer. Sending a Version retains its existing task owner through the end of the write.
 
+## Preparing a migration commit, 2026-12-13
+
+Chosen by the agent for [Order migration validation, planning, application and verification](https://github.com/Irvingouj/vm-manager/issues/158).
+
+The own database's migration turn covers planning, application and role cleanup. The initial record must be a prefix of the Version's list. Before the migration role opens, the parser checks the entire pending suffix. Each checked entry borrows its exact migration and carries its original position and statement ranges. The blocking task receives only the SQL it must parse. Its owner keeps at most eight parses, including those whose callers timed out. A ninth parse fails immediately. A parser that loses its receiver stops between migrations and cannot send SQL.
+
+Each run opens a fresh session with the same deployment deadline. Under the transaction's advisory lock, the migrator compares the record with the Version again. It may skip an additional matching prefix. A mismatch or a shorter record leaves the checked plan unusable. This comparison borrows each name and digest. Each statement still travels with its transaction key and rewrite check. Only an unsteady rewrite needs the line number, so successful statements no longer scan the preceding SQL for line breaks.
+
+Only the transaction module owns the write transaction. A learning run must finish rollback before its observations can reach the next run. The other path consumes the locked run through application, capture checks, record verification and storage of the pending structure. The final statement removes the role's password. Only then can the owner construct `ReadyToCommit`. Its consuming method keeps the comparison turn through commit and settlement. The pending digest still identifies the record to compare if the answer is lost.
+
+The existing 45 second budget includes the turn, parsing, retries, locks and commit. Database cancellation keeps its grace period. Post-commit settlement and closing the role retain their separate ten second bounds. The task sending the Version owns this cleanup even after the caller disconnects.
+
 ## How to check it
 
 [Testing Decisions](https://github.com/Irvingouj/vm-manager/issues/22) and [the repository rules](../../AGENTS.md) extend the existing test seams for this work in two places.

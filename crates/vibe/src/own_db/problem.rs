@@ -42,6 +42,12 @@ impl FromRow for Recorded {
     }
 }
 
+impl Recorded {
+    pub(super) fn matches(&self, migration: &Migration) -> bool {
+        self.name == migration.name && self.sha256 == migration.sha256
+    }
+}
+
 /// Whether `list` begins with exactly `earlier`: the same names and texts,
 /// in the same order.
 pub fn continues(earlier: &[Recorded], list: &[Migration]) -> bool {
@@ -49,7 +55,7 @@ pub fn continues(earlier: &[Recorded], list: &[Migration]) -> bool {
         && earlier
             .iter()
             .zip(list)
-            .all(|(e, m)| e.name == m.name && e.sha256 == m.sha256)
+            .all(|(record, migration)| record.matches(migration))
 }
 
 /// Why a Version's own database could not be prepared.
