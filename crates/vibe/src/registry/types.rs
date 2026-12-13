@@ -18,7 +18,8 @@ pub use crate::application_name::{ApplicationName, NameProblem, is_dns_label};
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Declared {
     pub resources: BTreeMap<String, Declaration>,
-    pub(crate) secrets: crate::secrets::Names,
+    pub(crate) secrets: crate::resource_name::Names,
+    pub(crate) jobs: crate::resource_name::Names,
 }
 
 impl Declared {
@@ -27,7 +28,7 @@ impl Declared {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.resources.is_empty() && self.secrets.is_empty()
+        self.resources.is_empty() && self.secrets.is_empty() && self.jobs.is_empty()
     }
 }
 
@@ -563,8 +564,10 @@ pub struct NewVersion {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeclaredAccess {
     pub resources: BTreeMap<String, Resource>,
-    #[serde(default, skip_serializing_if = "crate::secrets::Names::absent")]
-    pub(crate) secrets: crate::secrets::Names,
+    #[serde(default, skip_serializing_if = "crate::resource_name::Names::absent")]
+    pub(crate) secrets: crate::resource_name::Names,
+    #[serde(default, skip_serializing_if = "crate::resource_name::Names::absent")]
+    pub(crate) jobs: crate::resource_name::Names,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -610,7 +613,9 @@ struct StoredDeclared {
     #[serde(default)]
     resources: BTreeMap<String, StoredEntry>,
     #[serde(default)]
-    secrets: crate::secrets::Names,
+    secrets: crate::resource_name::Names,
+    #[serde(default)]
+    jobs: crate::resource_name::Names,
 }
 
 impl DeclaredAccess {
@@ -646,6 +651,7 @@ impl From<DeclarationRead> for StoredDeclaration {
         };
         Self(DeclaredAccess {
             secrets: stored.secrets,
+            jobs: stored.jobs,
             resources: stored
                 .resources
                 .into_iter()
@@ -687,6 +693,7 @@ impl DeclaredAccess {
         Declared {
             resources,
             secrets: self.secrets.clone(),
+            jobs: self.jobs.clone(),
         }
     }
 }

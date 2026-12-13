@@ -50,6 +50,7 @@ mod deploy;
 mod drizzle;
 mod generate;
 mod groups;
+mod jobs;
 mod limits;
 mod load;
 mod local;
@@ -73,6 +74,7 @@ pub use administrators::WhoArgs;
 pub use check::CheckArgs;
 pub use deploy::DeployArgs;
 pub use generate::GenerateArgs;
+pub use jobs::JobsArgs;
 pub use limits::{LimitResetArgs, LimitSetArgs, LimitsAdminArgs, LimitsAdminCommand, LimitsArgs};
 pub use local::{
     ChangeHistoryArgs, DevArgs, LocalArgs, LocalCommand, OperationLogArgs, RequestArgs, ResetArgs,
@@ -231,6 +233,7 @@ pub enum Command {
     Groups(Output),
     Outbound(OutboundArgs),
     Secrets(SecretsArgs),
+    Jobs(JobsArgs),
     Limits(LimitsArgs),
     Applications(Output),
     Pull(PullArgs),
@@ -553,6 +556,7 @@ pub fn run(command: Command) -> ExitCode {
         Command::Contributors(args) => args.json(),
         Command::Outbound(args) => args.output.json,
         Command::Secrets(args) => args.output.json,
+        Command::Jobs(args) => args.json,
         Command::Limits(args) => args.output.json,
         Command::SignOut(o)
         | Command::Whoami(o)
@@ -588,6 +592,7 @@ pub fn run(command: Command) -> ExitCode {
                     Command::Groups(_) => groups::list().await,
                     Command::Outbound(args) => outbound::list(&args).await,
                     Command::Secrets(args) => secrets::list(&args).await,
+                    Command::Jobs(args) => args.run().await,
                     Command::Limits(args) => limits::list(&args).await,
                     Command::Applications(_) => applications().await,
                     Command::Pull(args) => pull::pull(&args).await,

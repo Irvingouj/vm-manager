@@ -97,6 +97,9 @@ impl Credential {
 pub struct Digest([u8; 32]);
 
 impl Digest {
+    pub(crate) fn stored(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
     fn of(text: &str) -> Self {
         Self(crate::credentials::secret::digest(text))
     }

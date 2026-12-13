@@ -43,11 +43,13 @@ const __vm_platform_glue_5c1e = (function (global) {
   const TypeErrorCtor = TypeError;
   const StringCtor = String;
   const ResponseCtor = Response;
+  const parseJobPayload = JSON.parse;
   const PLATFORM = '__vm_platform';
   const noop = function () {};
   let handler = null;
   let installed = false;
   let user = null;
+  let job = null;
   let outstanding = 0;
   let over = false;
   const later = function (callback) {
@@ -787,7 +789,8 @@ const __vm_platform_glue_5c1e = (function (global) {
   const serve = function (request, runtimeContext) {
     return new PromiseCtor(function (resolve) {
       const fail = function (error) {
-        report(error);
+        // A handler's exception may contain its entire private payload.
+        if (job === null) report(error);
         resolve(failure());
       };
       const start = function () {
@@ -822,11 +825,17 @@ const __vm_platform_glue_5c1e = (function (global) {
         let result;
         try {
           const registered = handler;
-          const fetch = lookUp(registered);
-          if (typeof fetch === 'string') {
-            throw new ErrorCtor(fetch);
+          if (job !== null) {
+            const event = freeze({ id: job.id, name: job.name, attempt: job.attempt,
+              scheduledAt: job.scheduled, payload: parseJobPayload(job.payload_json) });
+            result = apply(registered.job, registered, [event, ctx]);
+          } else {
+            const fetch = lookUp(registered);
+            if (typeof fetch === 'string') {
+              throw new ErrorCtor(fetch);
+            }
+            result = apply(fetch, registered, [request, ctx]);
           }
-          result = apply(fetch, registered, [request, ctx]);
         } catch (error) {
           settled();
           fail(error);
@@ -835,7 +844,9 @@ const __vm_platform_glue_5c1e = (function (global) {
         apply(promiseThen, apply(promiseResolve, PromiseCtor, [result]), [
           function (response) {
             settled();
-            if (response instanceof ResponseCtor) {
+            if (job !== null) {
+              resolve(new ResponseCtor(null, { status: 204 }));
+            } else if (response instanceof ResponseCtor) {
               if (holdsReaderOn(response)) {
                 fail(new ErrorCtor('the response body is a ReadableStream the code still holds a reader on: release the reader before giving the body back'));
                 return;
@@ -861,6 +872,7 @@ const __vm_platform_glue_5c1e = (function (global) {
           return;
         }
         const given = answer.ok.user;
+        job = answer.ok.job;
         freeze(given.groups);
         user = freeze(given);
         later(start);

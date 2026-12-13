@@ -68,6 +68,7 @@ impl RequestRunner {
         };
         let request_id: Arc<str> = Arc::from(format!("load-{number}"));
         let in_flight = Arc::new(InFlight {
+            origin: crate::jobs::Origin::Local,
             request: Arc::clone(&request_id),
             // Copied: the load holds its sender as a request holds its User.
             user: sender.clone(),
@@ -98,6 +99,7 @@ impl RequestRunner {
         set: crate::limits::LimitSet,
     ) -> Loading {
         let head = RequestHead {
+            job: None,
             request: in_flight.request.to_string(),
             version: key.clone(),
             user_id: in_flight.user.id.clone(),

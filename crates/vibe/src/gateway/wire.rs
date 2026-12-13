@@ -95,6 +95,10 @@ impl Said {
         Self::ok(&Nothing {})
     }
 
+    pub fn enqueued(id: &str) -> Self {
+        Self::of(&Allowed { ok: &id })
+    }
+
     /// `{ ok: null }`.
     #[must_use]
     pub fn ok_null() -> Self {

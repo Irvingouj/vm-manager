@@ -276,6 +276,40 @@ To rotate the credential, repeat `set`. To stop its use, run `vibe admin secret 
 
 If a call fails with `secret-unavailable`, check the Version's declaration, the Secret's registration and the exact host and port. Local runs cannot use an installation's Secrets. `host-not-listed` means the administrator needs to check `vibe outbound`. A redirect returns the first response; the platform does not send the credential to a second destination.
 
+## Run work in the background
+
+Declare `jobs: ["transcribe", "digest"]` beside `resources` in `manifest.ts`. Give `defineApp` a `job` handler beside `fetch`. The handler gets a fresh Trusted context for the **same User** who requested the work.
+
+```ts
+export default defineApp(manifest, {
+  async fetch(request, ctx) {
+    if (request.method !== "POST") return new Response("Send a POST", { status: 405 });
+    const id = await ctx.user().enqueue("transcribe", { key: "meeting.m4a" });
+    return Response.json({ id }, { status: 202 });
+  },
+  async job(event, ctx) {
+    console.log(event.name, event.id, event.attempt, ctx.user().id);
+    // Resolve when the work is complete. Throw to request a retry.
+  },
+});
+```
+
+Pass a Storage key rather than the recording itself. Payloads must fit in 16 KiB of JSON. Do not put credentials in them. A local run cannot queue work on the installation. To try the handler, deploy the project, then run:
+
+```sh
+vibe jobs run hello transcribe --payload '{"key":"meeting.m4a"}'
+vibe jobs schedule hello digest --every 3600
+vibe jobs list hello
+```
+
+The schedule waits an hour for its first run and an hour after each successful run. Use the Job id from the list with `vibe jobs pause hello <id>`, `vibe jobs resume hello <id>` or `vibe jobs cancel hello <id>`. Each person sees and manages only their own Jobs. Pausing or cancelling prevents future attempts; it cannot undo an effect already made. Once a one-off starts running it can be cancelled but not paused.
+
+Work started from the tool uses that tool sign-in, independent of the browser. Signing out of the tool or letting its credential expire ends that authority. Work enqueued from the Application uses the initiating browser session. If a Job is blocked, check sign-in, sharing and the current Version's declarations. Only the original User can resume it.
+
+Each attempt uses the Version serving when it starts and the usual request Limits. Write the handler so that repeating the same `event.id` is safe: an interruption after a database write or an external call can cause another attempt. Use that id as an idempotency key. Each occurrence gets at most three attempts, with retry delays of one and five seconds. After the last failure, inspect `vibe jobs list hello --json` and submit new work if appropriate. Missed intervals coalesce instead of running a backlog.
+
+The installation runs up to four Jobs at once. Each User can have up to 100 live Jobs per Application, each Application up to 1,000, and the installation up to 10,000. Paused and blocked Jobs count until cancelled. The list keeps the most recent 100 finished Jobs per User per Application for up to seven days.
+
 ## What next
 
 - `vibe --help` lists every command, and `vibe <command> --help` says what each one does.

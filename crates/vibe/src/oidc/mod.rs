@@ -324,6 +324,14 @@ impl Oidc {
         self.sessions.renew_tool(digest).await
     }
 
+    pub(crate) async fn job_session(
+        &self,
+        id: i64,
+    ) -> Result<Current, crate::platform_db::DbError> {
+        let found = self.sessions.by_id(id).await?;
+        Ok(self.sessions.current(Ok(found)).await)
+    }
+
     fn scheme(&self) -> Scheme {
         self.public.scheme()
     }

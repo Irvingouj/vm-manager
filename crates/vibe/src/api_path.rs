@@ -35,6 +35,8 @@ words! {
         Applications => "/v1/applications",
         Application => "/v1/applications/{name}",
         Secrets => "/v1/applications/{name}/secrets",
+        Jobs => "/v1/applications/{name}/jobs",
+        Job => "/v1/applications/{name}/jobs/{id}",
         Secret => "/v1/applications/{name}/secrets/{binding}",
         Versions => "/v1/applications/{name}/versions",
         Version => "/v1/applications/{name}/versions/{number}",
@@ -83,6 +85,11 @@ pub(crate) enum ApiPath<'a> {
     Oidc,
     Applications,
     Application(&'a str),
+    Jobs(&'a str),
+    Job {
+        application: &'a str,
+        id: &'a str,
+    },
     Secrets {
         application: &'a str,
     },
@@ -161,6 +168,8 @@ impl ApiPath<'_> {
             Self::Applications => ApiPattern::Applications,
             Self::Application(_) => ApiPattern::Application,
             Self::Secrets { .. } => ApiPattern::Secrets,
+            Self::Jobs(_) => ApiPattern::Jobs,
+            Self::Job { .. } => ApiPattern::Job,
             Self::Secret { .. } => ApiPattern::Secret,
             Self::Versions(_) => ApiPattern::Versions,
             Self::Version(..) => ApiPattern::Version,
@@ -246,6 +255,7 @@ impl fmt::Display for ApiPath<'_> {
         let number;
         let (first, second): (Option<&str>, Option<&str>) = match self {
             Self::Application(a)
+            | Self::Jobs(a)
             | Self::Secrets { application: a }
             | Self::Versions(a)
             | Self::StaticMissing(a)
@@ -270,6 +280,7 @@ impl fmt::Display for ApiPath<'_> {
                 (Some(a), Some(number.as_str()))
             }
             Self::GroupAccess { resource, group } => (Some(resource), Some(group)),
+            Self::Job { application, id } => (Some(application), Some(id)),
             Self::Secret {
                 application,
                 binding,
@@ -427,6 +438,11 @@ mod tests {
                 application: name,
                 binding: group,
             },
+            ApiPath::Jobs(name),
+            ApiPath::Job {
+                application: name,
+                id: group,
+            },
             ApiPath::Disable(name),
             ApiPath::Enable(name),
             ApiPath::AdminApplications,
@@ -469,14 +485,15 @@ mod tests {
                     word,
                     &get(
                         |matched: MatchedPath, parts: axum::http::request::Parts| async move {
-                            let seen: Vec<String> =
-                                ["name", "number", "group", "entry", "sha256", "binding"]
-                                    .iter()
-                                    .filter_map(|capture| {
-                                        route_table::segment(&parts, capture)
-                                            .map(|part| format!("{capture}={part}"))
-                                    })
-                                    .collect();
+                            let seen: Vec<String> = [
+                                "name", "number", "group", "entry", "sha256", "binding", "id",
+                            ]
+                            .iter()
+                            .filter_map(|capture| {
+                                route_table::segment(&parts, capture)
+                                    .map(|part| format!("{capture}={part}"))
+                            })
+                            .collect();
                             format!("{} {}", matched.as_str(), seen.join(" "))
                         },
                     ),
@@ -559,6 +576,9 @@ mod tests {
                     }
                     ApiPath::Secret { .. } => {
                         format!("name={} binding={}", encoded(name), encoded(group))
+                    }
+                    ApiPath::Job { .. } => {
+                        format!("name={} id={}", encoded(name), encoded(group))
                     }
                     ApiPath::OutboundHost(_) => format!("entry={}", encoded(name)),
                     ApiPath::Me

@@ -101,6 +101,8 @@ enum Command {
     Outbound(tool::OutboundArgs),
     /// List an Application's Secret names, destinations and schemes.
     Secrets(tool::SecretsArgs),
+    /// Run, schedule and manage your own Jobs.
+    Jobs(tool::JobsArgs),
     /// The limits of every request here (its time, CPU, memory, calls,
     /// response and statements), each with its unit and default, and who
     /// set it.
@@ -464,6 +466,7 @@ fn main() -> ExitCode {
         Some(Command::Groups(output)) => tool::run(tool::Command::Groups(output)),
         Some(Command::Outbound(args)) => tool::run(tool::Command::Outbound(args)),
         Some(Command::Secrets(args)) => tool::run(tool::Command::Secrets(args)),
+        Some(Command::Jobs(args)) => tool::run(tool::Command::Jobs(args)),
         Some(Command::Limits(args)) => tool::run(tool::Command::Limits(args)),
         Some(Command::Applications(output)) => tool::run(tool::Command::Applications(output)),
         Some(Command::Pull(args)) => tool::run(tool::Command::Pull(args)),
@@ -771,6 +774,7 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
         });
         // The platform's own surfaces are routed in `hosts` (ADR 0030), as
         // `server::serve` does; the program stops on the first signal.
+        let scheduler = vibe::scheduler::start(Arc::clone(&ingress), Arc::clone(&database));
         server::serve_until(
             vec![listener],
             Arc::new(vibe::hosts::Hosts::new(Arc::clone(&ingress))),
@@ -781,6 +785,7 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
             },
         )
         .await;
+        drop(scheduler);
         ingress.runner.stop(SERVER_STOP_WAIT).await;
         watching.shutdown().await;
         storage.files.stop(vibe::storage::files::STOP_WAIT).await;

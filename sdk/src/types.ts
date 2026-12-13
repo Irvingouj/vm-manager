@@ -63,6 +63,7 @@ export interface Manifest {
   readonly resources: { readonly [name: string]: ResourceDeclaration };
   /** Names only. An administrator binds each Secret to one HTTPS host. */
   readonly secrets?: readonly string[];
+  readonly jobs?: readonly string[];
   /**
    * The folder of the project whose files the Application serves at their
    * paths, with no code run (blackbox/CONTRACT.md, "Static files").
@@ -641,7 +642,9 @@ export interface UserIdentity {
 }
 
 /** Acting as the User of the request: the Resources declared in manifest.ts, and the own database. */
-export interface ActingAsUser<R extends Declarations, S extends string = never> extends UserIdentity {
+export interface ActingAsUser<R extends Declarations, S extends string = never, J extends string = never> extends UserIdentity {
+  /** Queue one occurrence for this User. Not available from inside a job. */
+  enqueue(name: J, payload?: unknown): Promise<string>;
   /** Call the bound service as this User. Redirects are returned, never followed. */
   secret(name: S): { fetch(url: string, init?: RequestInit): Promise<Response> };
   /** A shared database declared in manifest.ts (kind "postgres"), with this User's Access. */
@@ -665,20 +668,31 @@ export interface ActingAsApplication {
 }
 
 /** Made by the platform for each request; Application code cannot make one. */
-export interface TrustedContext<M extends Manifest> {
+export interface TrustedContext<M extends Manifest, J extends JobName<M> = JobName<M>> {
   readonly [contextBrand]: "TrustedContext";
   /** The User of the request in flight. */
-  user(): ActingAsUser<M["resources"], M extends { readonly secrets: readonly (infer S extends string)[] } ? S : never>;
+  user(): ActingAsUser<M["resources"], M extends { readonly secrets: readonly (infer S extends string)[] } ? S : never, J>;
   /** The Application acting as itself. */
   app(): ActingAsApplication;
 }
 
+type JobName<M> = M extends { readonly jobs: readonly (infer J extends string)[] } ? J : never;
+
+export interface JobEvent<M extends Manifest> {
+  /** Stable across attempts. Use for idempotent effects. */
+  readonly id: string;
+  readonly name: JobName<M>;
+  readonly payload: unknown;
+  readonly attempt: number;
+  readonly scheduledAt: string;
+}
+
 export interface Handlers<M extends Manifest> {
+  job?(event: JobEvent<M>, ctx: TrustedContext<M, never>): void | Promise<void>;
   fetch(request: Request, ctx: TrustedContext<M>): Response | Promise<Response>;
 }
 
 /** The Application, as src/index.ts exports it by default. */
-export interface App<M extends Manifest> {
+export interface App<M extends Manifest> extends Handlers<M> {
   readonly manifest: M;
-  fetch(request: Request, ctx: TrustedContext<M>): Response | Promise<Response>;
 }

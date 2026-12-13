@@ -33,6 +33,7 @@ type NoOtherStaticMember<M> = M extends { readonly static: infer S }
 export function defineApp<const M extends Manifest>(manifest: M, handlers: Handlers<M>): App<M> {
   const app = {
     manifest,
+    ...(handlers.job === undefined ? {} : { job: handlers.job.bind(handlers) }),
     fetch(request: Request, ctx: TrustedContext<M>) {
       return handlers.fetch(request, ctx);
     },

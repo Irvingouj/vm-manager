@@ -613,6 +613,7 @@ import { tasks } from "./db/schema.ts";
 const manifest = defineManifest({
   name: "requests",
   description: "calls everything the SDK can ask the host",
+  jobs: ["digest"],
   resources: { devops: { kind: "postgres", access: "write" }, marketing: { kind: "storage", access: "write" } },
 });
 const problems: string[] = [];
@@ -633,6 +634,10 @@ export default defineApp(manifest, {
     await attempt("history key", async () => ctx.user().ownDb().history(tasks, { id: 1 }));
     await attempt("history before", async () => ctx.user().ownDb().history(tasks, undefined, { before: "5" }));
     await attempt("history key and before", async () => ctx.user().ownDb().history(tasks, { id: 1 }, { before: "5" }));
+    await attempt("enqueue", async () => {
+      const id = await ctx.user().enqueue("digest", { team: "ops" });
+      if (id !== "job-1") problems.push("enqueue did not return the job id");
+    });
     const files = ctx.user().storage("marketing");
     await attempt("head", async () => files.head("a"));
     await attempt("get", async () => files.get("a"));
@@ -670,6 +675,7 @@ export default defineManifest({ name: "requests", description: "x", resources: {
           case "tx.commit":
           case "tx.rollback": return samples.deletes[0];
           case "history": return samples.histories[0];
+          case "enqueue": return { ok: "job-1" };
           case "storage.head": return { ok: samples.heads.find((h) => h.ok !== null).ok };
           case "storage.get": return { ok: { ...samples.files[0], body: new ReadableStream() } };
           case "storage.put": return { ok: samples.infos[0] };
@@ -688,6 +694,11 @@ export default defineManifest({ name: "requests", description: "x", resources: {
       const said = await reply.json();
       for (const problem of said.problems) problems.push(`requests: a call of the check's Application failed: ${problem}`);
       const made = new Set(sent.map((call) => shape(call.operation, call.args)));
+      const enqueue = sent.find((call) => call.operation === "enqueue");
+      const expected = samples.requests.find((call) => call.operation === "enqueue");
+      if (!enqueue || !expected || enqueue.args.name !== expected.args.name || enqueue.args.payload_json !== expected.args.payload_json) {
+        problems.push("requests: enqueue must send the declared name and the JSON payload as text");
+      }
       for (const call of made) {
         if (!wanted.has(call)) problems.push(`requests: the SDK sends \`${call}\`, which the host's readers did not take (wire-samples.json, requests): the host's argument names and the SDK's differ`);
       }

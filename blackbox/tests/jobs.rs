@@ -1,0 +1,925 @@
+//! Scheduled and background work. Observe dispatch through the Application's
+//! writes, independently of the scheduler's account of what it did.
+
+use std::collections::HashSet;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use blackbox::api::{assert_recent_rfc3339, parse_rfc3339};
+use blackbox::deploy::{commit_all, deploy_ok, deploy_project, hand_written, own, signed_in};
+use blackbox::history::history_where;
+use blackbox::local::{Local, OUTSIDER, Requested, local_project};
+use blackbox::logs::logs;
+use blackbox::oidc::{Outage, Provider};
+use blackbox::own_database::OwnDatabase;
+use blackbox::people::{administrator, alice, bob, dana, installer};
+use blackbox::project::{checked_project, manifest_ts, pulled_by_hand};
+use blackbox::resources::revoke;
+use blackbox::scenario::{self, READERS, RESOURCE, Scenario};
+use blackbox::sdk::{self, Built, SDK_REQUEST_TIMEOUT, TempProject, version_body_of};
+use blackbox::sealed::{Dump, Markers};
+use blackbox::sessions::{ADA, Installation, ada, oidc_options, post_as_tool, wait_past};
+use blackbox::sharing::{everyone, remove};
+use blackbox::tool::{Machine, bearer, signed_in_as};
+use blackbox::tool_sign_ins::{Challenge, Decision};
+use blackbox::{Api, Response, User, Vm, admin, assert_api_error, limits, wait};
+use serde_json::{Value, json};
+
+const APP: &str = "dispatch";
+const JOBS: &str = "/v1/applications/dispatch/jobs";
+const MANIFEST: &str = include_str!("../fixtures/jobs/manifest.ts");
+const MIGRATION: &str = include_str!("../fixtures/jobs/attempts.sql");
+const PRIVATE: &str = "job-payload-private-marker";
+const POLL: Duration = Duration::from_millis(80);
+const WITHIN: Duration = Duration::from_secs(25);
+
+fn project_files(project: &TempProject) {
+    project
+        .write("manifest.ts", MANIFEST)
+        .write("src/index.ts", include_str!("../fixtures/jobs/index.ts"));
+}
+
+fn fixture() -> &'static Built {
+    static BUILT: OnceLock<Result<Built, String>> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let project = checked_project("dispatch");
+            project_files(&project);
+            project.write("migrations/0000_attempts.sql", MIGRATION);
+            sdk::build(&project.dir)
+        })
+        .as_ref()
+        .unwrap()
+}
+
+fn installed() -> (Vm, OwnDatabase) {
+    let vm = scenario::vm();
+    let db = sdk::install(&vm, fixture());
+    (vm, db)
+}
+
+fn observe(db: &OwnDatabase) -> Vec<Value> {
+    db.column(
+        "SELECT (observation::jsonb || jsonb_build_object(
+            'identity', attached::jsonb, 'start', extract(epoch from started),
+            'end', extract(epoch from finished)))::text FROM attempts ORDER BY seq",
+    )
+    .iter()
+    .map(|row| serde_json::from_str(row).unwrap())
+    .collect()
+}
+
+fn attempts(db: &OwnDatabase, count: usize) -> Vec<Value> {
+    let rows = wait::poll_until(WITHIN, POLL, || observe(db), |rows| rows.len() >= count);
+    assert_eq!(rows.len(), count, "dispatches: {rows:?}");
+    rows
+}
+
+fn id(job: &Value) -> &str {
+    job["id"].as_str().filter(|s| !s.is_empty()).unwrap()
+}
+
+fn private(text: &str) {
+    for marker in [PRIVATE, "internal-failure-marker"] {
+        assert!(!text.contains(marker), "exposed {marker}");
+    }
+}
+
+fn list(answer: &Response) -> Vec<Value> {
+    private(&answer.text());
+    let jobs = answer.expect_status(200).json();
+    jobs["jobs"].as_array().unwrap().clone()
+}
+
+fn jobs(api: &Api<'_>) -> Vec<Value> {
+    list(&api.get(JOBS))
+}
+
+fn find(all: Vec<Value>, job: &str) -> Value {
+    all.into_iter().find(|j| id(j) == job).expect("job listed")
+}
+
+fn await_state(job: &str, state: &str, mut read: impl FnMut() -> Vec<Value>) -> Value {
+    let seen = wait::poll_until(WITHIN, POLL, || find(read(), job), |j| j["state"] == state);
+    assert_eq!(seen["state"], state, "job: {seen}");
+    if matches!(state, "failed" | "blocked") {
+        assert!(seen["reason"].as_str().is_some_and(|s| !s.is_empty()));
+    } else {
+        assert_eq!(seen.get("reason"), Some(&Value::Null));
+    }
+    seen
+}
+
+fn state(api: &Api<'_>, job: &str, wanted: &str) -> Value {
+    await_state(job, wanted, || jobs(api))
+}
+
+fn submit(api: &Api<'_>, body: &Value) -> Value {
+    let response = api.post(JOBS, body);
+    private(&response.text());
+    let job = response.expect_status(201).json();
+    assert_eq!(job["name"], body["name"]);
+    assert_eq!(job.get("every_seconds"), Some(&body["every_seconds"]));
+    assert!(job.get("payload_json").is_none() && job.get("payload").is_none());
+    job
+}
+
+fn change(api: &Api<'_>, job: &str, action: &str, expected: &str) -> Value {
+    let updated = api
+        .post(&format!("{JOBS}/{job}"), &json!({"action":action}))
+        .expect_status(200)
+        .json();
+    assert_eq!(id(&updated), job);
+    assert_eq!(updated["state"], expected);
+    private(&updated.to_string());
+    updated
+}
+
+fn enqueue(vm: &Vm, user: &User, payload: &Value) -> Response {
+    vm.request(APP, "/enqueue")
+        .as_user(user)
+        .method("POST")
+        .json(payload)
+        .timeout(SDK_REQUEST_TIMEOUT)
+        .send()
+}
+
+fn assert_identity(row: &Value, user: &str) {
+    assert_eq!(row["calls"], 1, "reused Application code");
+    assert_eq!(row["user"], user, "SDK identity");
+    assert_eq!(row["identity"]["user_id"], user, "vm.identity()");
+    assert_eq!(row["identity"]["application"], APP);
+    assert_eq!(row["identity"]["actor"], "user");
+    assert!(row["identity"]["request"].is_string());
+    assert_recent_rfc3339(&row["scheduledAt"], 90, "job event");
+}
+
+#[test]
+fn the_manifest_and_server_check_the_names_independently() {
+    let project = checked_project("job-names");
+    let vm = scenario::vm();
+    let owner = vm.api_as(&installer());
+    owner.create_application(APP).expect_status(201);
+    let mut version = blackbox::api::version_body(&blackbox::fixture_bundle("honest.js"));
+    let names = |count| json!((0..count).map(|n| format!("job_{n}")).collect::<Vec<_>>());
+    let manifest = |jobs: &str| {
+        project
+            .write(
+                "manifest.ts",
+                &manifest_ts(APP, "{}")
+                    .replace("resources: {},", &format!("resources: {{}}, jobs: {jobs},")),
+            )
+            .manifest()
+    };
+    for invalid in [
+        json!(["sync", "sync"]),
+        json!(["Bad"]),
+        json!(["other/path"]),
+        json!(["a".repeat(64)]),
+        json!([false]),
+        json!("sync"),
+        names(33),
+    ] {
+        version["declared_access"]["jobs"] = invalid.clone();
+        owner.send_version(APP, &version).expect_status(400);
+        assert_eq!(manifest(&invalid.to_string()).code, Some(2), "{invalid}");
+    }
+    assert_eq!(manifest("Array.of('work')").code, Some(2));
+    let valid = names(32);
+    let run = manifest(&valid.to_string());
+    assert_eq!(run.code, Some(0), "{}", run.describe());
+    assert_eq!(run.json().unwrap()["declared_access"]["jobs"], valid);
+    let mut version = version_body_of(fixture());
+    version["declared_access"]["jobs"] = valid;
+    owner.send_version(APP, &version).expect_status(201);
+}
+
+#[test]
+fn the_api_lists_no_work_for_an_older_application_and_refuses_undeclared_jobs() {
+    let vm = Vm::with_stand_in(&[(APP, "honest.js")]);
+    let api = vm.api_as(&alice());
+    vm.api_request(JOBS).send().expect_status(401);
+    assert!(jobs(&api).is_empty());
+    let refused = api.post(JOBS, &json!({"name":"digest"}));
+    assert!((400..500).contains(&refused.status));
+    assert!(jobs(&api).is_empty());
+}
+
+#[test]
+fn jobs_list_requires_sign_in_and_works_before_a_first_schedule() {
+    let vm = Vm::with_stand_in(&[(APP, "honest.js")]);
+    let machine = Machine::new();
+    let list = ["jobs", "list", APP, "--json"];
+    machine.run(&list).json_error(4, "not-signed-in");
+    machine.sign_in(&vm, &alice());
+    assert_eq!(machine.run(&list).ok_json(), json!({"jobs":[]}));
+}
+
+#[test]
+fn typed_deploy_and_the_signed_in_tools_management_commands() {
+    let vm = scenario::vm();
+    let builder = signed_in(&vm);
+    let project = deploy_project("deploy-jobs", APP);
+    project_files(&project);
+    hand_written(&builder, &project, "attempts", MIGRATION);
+    commit_all(&project.dir, "Record scheduled attempts");
+    deploy_ok(&builder, &project.dir);
+    let owner = vm.api_as(&dana());
+    let version = owner.get_version(APP, 1).expect_status(200).json();
+    assert_eq!(
+        version["declared_access"]["jobs"],
+        fixture().declared_access["jobs"]
+    );
+    owner.share_with_everyone(APP);
+
+    let machine = signed_in_as(&vm, &bob());
+    let payload = json!({"key":"cli","private":PRIVATE}).to_string();
+    let schedule = machine
+        .run(&[
+            "jobs",
+            "schedule",
+            APP,
+            "digest",
+            "--every",
+            "3600",
+            "--payload",
+            &payload,
+            "--json",
+        ])
+        .ok_json();
+    private(&schedule.to_string());
+    assert_eq!(schedule["user"], bob().id);
+    assert_eq!(schedule["every_seconds"], 3600);
+    assert_eq!(schedule.get("last_run"), Some(&Value::Null));
+    assert!(schedule["next_at"].is_string());
+    let job = id(&schedule);
+    for (action, status) in [
+        ("pause", "paused"),
+        ("resume", "queued"),
+        ("cancel", "cancelled"),
+    ] {
+        let after = machine.run(&["jobs", action, APP, job, "--json"]).ok_json();
+        assert_eq!(id(&after), job);
+        assert_eq!(after["state"], status);
+        assert_eq!(find(jobs(&vm.api_as(&bob())), job), after);
+        private(&after.to_string());
+        if action == "pause" {
+            let text = machine.run(&["jobs", "list", APP]).ok_text();
+            assert!(text.contains(job) && text.contains("paused"));
+            private(&text);
+        }
+    }
+    let once = machine
+        .run(&[
+            "jobs",
+            "run",
+            APP,
+            "digest",
+            "--payload",
+            &payload,
+            "--json",
+        ])
+        .ok_json();
+    private(&once.to_string());
+    state(&vm.api_as(&bob()), id(&once), "succeeded");
+    let all = machine.run(&["jobs", "list", APP, "--json"]).ok_json();
+    private(&all.to_string());
+    assert_eq!(all["jobs"][0]["id"], once["id"]);
+    assert_eq!(all["jobs"][1]["id"], schedule["id"]);
+    assert_eq!(observe(&own(&vm, APP))[0]["key"], "cli");
+    assert!(jobs(&owner).is_empty());
+}
+
+#[test]
+fn no_anonymous_or_caller_selected_authority_and_only_the_owner_controls_work() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let body = json!({"name":"digest","every_seconds":31536000});
+    vm.api_request(JOBS).send().expect_status(401);
+    vm.api_request(JOBS)
+        .method("POST")
+        .json(&body)
+        .send()
+        .expect_status(401);
+    for (field, value) in [
+        ("user", json!("bob")),
+        ("groups", json!(["admins"])),
+        ("credential", json!("fake")),
+        ("application", json!("other")),
+        ("url", json!("https://example.invalid")),
+        ("every_seconds", json!(0)),
+        ("every_seconds", json!(1.5)),
+        ("every_seconds", json!(31536001)),
+        ("payload_json", json!("not JSON")),
+        ("payload_json", json!({"user":"bob"})),
+    ] {
+        let mut bad = body.clone();
+        bad[field] = value;
+        assert_api_error(&api.post(JOBS, &bad), 400, "malformed");
+    }
+    assert!((400..500).contains(&api.post(JOBS, &json!({"name":"missing"})).status));
+    assert!(jobs(&api).is_empty());
+    let schedule = submit(&api, &body);
+    let path = format!("{JOBS}/{}", id(&schedule));
+    let pause = json!({"action":"pause"});
+    vm.api_request(&path)
+        .method("POST")
+        .json(&pause)
+        .send()
+        .expect_status(401);
+    for other in [bob(), installer(), administrator()] {
+        let stranger = vm.api_as(&other);
+        assert!(jobs(&stranger).is_empty());
+        for action in ["pause", "resume", "cancel"] {
+            assert_api_error(
+                &stranger.post(&path, &json!({"action":action})),
+                404,
+                "not-found",
+            );
+        }
+    }
+    let owner = vm.api_as(&installer());
+    owner.create_application("other").expect_status(201);
+    owner.share_with_everyone("other");
+    owner
+        .send_version("other", &version_body_of(fixture()))
+        .expect_status(201);
+    let elsewhere = format!("/v1/applications/other/jobs/{}", id(&schedule));
+    assert_api_error(&api.post(&elsewhere, &pause), 404, "not-found");
+    for bad in [
+        json!({"action":"resume","user":"bob"}),
+        json!({"action":"run"}),
+    ] {
+        assert_api_error(&api.post(&path, &bad), 400, "malformed");
+    }
+    assert_eq!(jobs(&api), [schedule]);
+
+    let fake = json!({"id":"forged","name":"digest","attempt":1,"payload":{"user":"bob"}});
+    let response = vm
+        .request(APP, "/_vm/job")
+        .as_user(&alice())
+        .method("POST")
+        .header("x-vm-job", "digest")
+        .json(&fake)
+        .send();
+    if response.status == 200 {
+        assert_eq!(response.json()["route"], "fetch");
+    }
+    assert!(observe(&db).is_empty(), "HTTP dispatched a job directly");
+}
+
+#[test]
+fn enqueue_returns_before_completion_and_each_users_effects_agree_across_both_logs() {
+    let (vm, db) = installed();
+    let alice = alice().in_groups(&["staff"]);
+    let api = vm.api_as(&alice);
+    let slow = vm
+        .request(APP, "/slow")
+        .as_user(&bob())
+        .timeout(SDK_REQUEST_TIMEOUT)
+        .send()
+        .expect_status(200)
+        .json();
+    assert!(
+        observe(&db).iter().all(|row| row["end"].is_null()),
+        "request waited for the work to finish"
+    );
+    let payload = json!({"key":"audio-12","user":"bob","groups":["admins"],"private":PRIVATE});
+    let answer = enqueue(&vm, &alice, &payload);
+    let accepted = answer.expect_status(200).json();
+    let job = state(&api, id(&accepted), "succeeded");
+    assert_eq!(job["name"], "transcribe");
+    assert_eq!(job["user"], alice.id);
+    assert_eq!(job.get("next_at"), Some(&Value::Null));
+    assert_ne!(job["last_run"]["request"], answer.request_id());
+    let other = state(&vm.api_as(&bob()), id(&slow), "succeeded");
+    assert_eq!(jobs(&api), std::slice::from_ref(&job));
+    assert_eq!(jobs(&vm.api_as(&bob())), std::slice::from_ref(&other));
+    let rows = observe(&db);
+    assert_eq!(rows.len(), 2);
+    let changes = history_where(&db, "h.table_name='attempts' AND h.kind='insert'");
+    assert_eq!(changes.len(), 2);
+    let log = vm.api_as(&administrator()).operation_log_entries();
+    for (work, who) in [(&job, &alice), (&other, &bob())] {
+        let run = &work["last_run"];
+        let row = rows.iter().find(|r| r["id"] == run["id"]).unwrap();
+        assert_identity(row, &who.id);
+        assert_eq!(row["groups"], json!(who.groups));
+        assert_eq!(row["name"], work["name"]);
+        assert_eq!(row["attempt"], 1);
+        assert_eq!(run["attempt"], 1);
+        assert_eq!(run["request"], row["identity"]["request"]);
+        if work == &job {
+            assert_eq!(row["key"], "audio-12");
+        } else {
+            assert_eq!(row["size"], 4, "omitted payload is null");
+        }
+        let change = changes
+            .iter()
+            .find(|c| c["request"] == run["request"])
+            .unwrap();
+        assert_eq!(change["user_id"], who.id);
+        assert_eq!(change["actor"], "user");
+        assert!(log.iter().any(|entry| entry["request"] == run["request"]
+            && entry["user"] == who.id
+            && entry["application"] == APP
+            && entry["actor"] == "user"
+            && entry["own_database"] == true
+            && entry["operation"] == "execute"
+            && entry["outcome"] == "allowed"));
+    }
+    assert_ne!(id(&job["last_run"]), id(&other["last_run"]));
+    private(&json!(log).to_string());
+    private(&json!(changes).to_string());
+}
+
+#[test]
+fn enqueue_requires_a_request_a_current_declaration_and_room_for_the_payload() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let denied = vm
+        .request(APP, "/enqueue")
+        .header("accept", "application/json")
+        .send();
+    assert_ne!(denied.status, 200);
+    vm.request(APP, "/undeclared")
+        .as_user(&alice())
+        .send()
+        .expect_status(403);
+    let too_big = json!("a".repeat(16383)); // 16 KiB plus one, counting quotes.
+    assert_api_error(
+        &api.post(
+            JOBS,
+            &json!({"name":"digest","payload_json":too_big.to_string()}),
+        ),
+        400,
+        "malformed",
+    );
+    enqueue(&vm, &alice(), &too_big).expect_status(403);
+    assert!(jobs(&api).is_empty());
+
+    let full = json!("a".repeat(16382));
+    let once = enqueue(&vm, &alice(), &full).expect_status(200).json();
+    state(&api, id(&once), "succeeded");
+    assert_eq!(observe(&db)[0]["size"], 16384);
+    let recursive = submit(&api, &json!({"name":"recurse"}));
+    state(&api, id(&recursive), "succeeded");
+    assert_eq!(jobs(&api).len(), 2);
+    assert_eq!(observe(&db).len(), 2);
+
+    // Same compiled code, different server-side declaration: the SDK
+    // believes transcribe is allowed. Only a host check can stop it.
+    let mut v = version_body_of(fixture());
+    v["declared_access"]["jobs"] = json!(["digest"]);
+    vm.api_as(&installer())
+        .send_version(APP, &v)
+        .expect_status(201);
+    enqueue(&vm, &alice(), &Value::Null).expect_status(403);
+    assert_eq!(jobs(&api).len(), 2);
+}
+
+#[test]
+fn a_local_request_explains_why_it_cannot_enqueue_on_the_signed_in_installation() {
+    let (vm, db) = installed();
+    let local = Local::new();
+    local.machine.sign_in(&vm, &installer());
+    let project = local_project(&local.machine, APP, &[]);
+    project_files(&project);
+    let run = local.request(&project.dir, "/enqueue", OUTSIDER, &[]);
+    let response = Requested::of(&run);
+    assert_eq!(response.status(), 403);
+    assert!(
+        response.text().to_lowercase().contains("local"),
+        "{}",
+        response.text()
+    );
+    assert!(jobs(&vm.api_as(&installer())).is_empty());
+    assert!(observe(&db).is_empty());
+}
+
+#[test]
+fn retry_after_restart_keeps_the_occurrence_and_user_but_gets_a_fresh_request_and_version() {
+    let (vm, db) = installed();
+    let user = alice().in_groups(&[READERS]);
+    let job = submit(
+        &vm.api_as(&user),
+        &json!({"name":"fail","payload_json":json!({"private":PRIVATE}).to_string()}),
+    );
+    // The five-second backoff leaves time to restart with no dispatch in flight.
+    let before = attempts(&db, 2);
+    let pending = state(&vm.api_as(&user), id(&job), "queued");
+    assert_eq!(pending["last_run"]["id"], before[0]["id"]);
+    assert_eq!(pending["last_run"]["attempt"], 2);
+    vm.api_as(&installer())
+        .send_version(APP, &version_body_of(fixture()))
+        .expect_status(201);
+    let vm = vm.restart();
+    let api = vm.api_as(&user);
+    let failed = state(&api, id(&job), "failed");
+    assert_eq!(failed["last_run"]["attempt"], 3);
+    assert_eq!(failed["last_run"]["state"], "failed");
+    assert_eq!(failed.get("next_at"), Some(&Value::Null));
+    let rows = observe(&db);
+    assert_eq!(rows.len(), 3);
+    let log = vm.api_as(&administrator()).operation_log_entries();
+    let mut requests = HashSet::new();
+    for (index, row) in rows.iter().enumerate() {
+        assert_identity(row, &user.id);
+        assert_eq!(row["groups"], json!([READERS]));
+        assert_eq!(row["id"], failed["last_run"]["id"]);
+        assert_eq!(row["attempt"], index + 1);
+        assert_eq!(row["scheduledAt"], rows[0]["scheduledAt"]);
+        let request = &row["identity"]["request"];
+        assert!(requests.insert(request.as_str().unwrap()));
+        let version = if index == 2 { 2 } else { 1 };
+        assert!(log.iter().any(|entry| entry["request"] == *request
+            && entry["user"] == user.id
+            && entry["version"] == version));
+    }
+    let elapsed = |a: usize, b: usize| {
+        rows[b]["start"].as_f64().unwrap() - rows[a]["start"].as_f64().unwrap()
+    };
+    assert!(
+        elapsed(0, 1) >= 0.95 && elapsed(1, 2) >= 4.95,
+        "retry too early: {rows:?}"
+    );
+    private(&json!(log).to_string());
+    private(
+        &logs(&vm.api_as(&installer()), APP, "")
+            .expect_status(200)
+            .text(),
+    );
+    for line in vm.lines() {
+        private(&line.raw);
+    }
+}
+
+#[test]
+fn a_cancelled_retry_stays_cancelled_while_another_users_retry_succeeds() {
+    let (vm, db) = installed();
+    let alice = vm.api_as(&alice());
+    let bob = vm.api_as(&bob());
+    let cancel = submit(&alice, &json!({"name":"retry"}));
+    attempts(&db, 1);
+    change(&alice, id(&cancel), "cancel", "cancelled");
+    let keep = submit(&bob, &json!({"name":"retry"}));
+    let success = state(&bob, id(&keep), "succeeded");
+    let rows = observe(&db);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(find(jobs(&alice), id(&cancel))["state"], "cancelled");
+    for row in &rows[1..] {
+        assert_identity(row, keep["user"].as_str().unwrap());
+        assert_eq!(row["id"], success["last_run"]["id"]);
+    }
+    assert_eq!(rows[1]["attempt"], 1);
+    assert_eq!(rows[2]["attempt"], 2);
+}
+
+#[test]
+fn an_interrupted_execution_is_recovered_with_the_same_run_id() {
+    let (vm, db) = installed();
+    let job = submit(&vm.api_as(&alice()), &json!({"name":"slow"}));
+    let started = attempts(&db, 1);
+    assert!(started[0]["end"].is_null());
+    let vm = vm.restart();
+    let api = vm.api_as(&alice());
+    // Allow for the old worker's lease as well as the new execution.
+    let recovered = wait::poll_until(
+        Duration::from_secs(120),
+        Duration::from_millis(300),
+        || find(jobs(&api), id(&job)),
+        |current| current["state"] == "succeeded",
+    );
+    assert_eq!(recovered["state"], "succeeded", "{recovered}");
+    let rows = observe(&db);
+    assert!(rows.len() >= 2 && rows.len() <= 3);
+    assert!(rows.last().unwrap()["end"].is_number());
+    for row in &rows {
+        assert_eq!(row["id"], started[0]["id"]);
+        assert_eq!(row["identity"]["user_id"], alice().id);
+    }
+}
+
+#[test]
+fn revoking_sharing_stops_the_retry_and_the_owner_can_still_cancel() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&bob());
+    let job = submit(&api, &json!({"name":"retry"}));
+    attempts(&db, 1);
+    vm.api_as(&installer())
+        .change_sharing(APP, &remove(&[everyone()]))
+        .expect_status(200);
+    state(&api, id(&job), "blocked");
+    let refused = api.post(JOBS, &json!({"name":"digest"}));
+    assert!((400..500).contains(&refused.status));
+    change(&api, id(&job), "cancel", "cancelled");
+    assert_eq!(observe(&db).len(), 1);
+}
+
+#[test]
+fn recurring_work_stops_when_disabled_or_no_longer_declared_and_does_not_resume_itself() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&bob());
+    let schedule = submit(&api, &json!({"name":"digest","every_seconds":1}));
+    let job = id(&schedule);
+    let first = attempts(&db, 1);
+    assert_identity(&first[0], &bob().id);
+    admin::disable_ok(&vm, APP);
+    state(&api, job, "blocked");
+    admin::enable_ok(&vm, APP);
+    wait_past(Instant::now(), Duration::from_secs(1));
+    assert_eq!(observe(&db).len(), 1);
+    change(&api, job, "resume", "queued");
+    attempts(&db, 2);
+    let mut version = version_body_of(fixture());
+    version["declared_access"]["jobs"] = json!(["transcribe"]);
+    vm.api_as(&installer())
+        .send_version(APP, &version)
+        .expect_status(201);
+    state(&api, job, "blocked");
+    assert_eq!(observe(&db).len(), 2);
+}
+
+#[test]
+fn a_grant_is_checked_at_each_scheduled_operation() {
+    let s = Scenario::start();
+    s.register(RESOURCE);
+    s.grant(RESOURCE, READERS, "read");
+    let project = checked_project("jobs-shared");
+    pulled_by_hand(&project, RESOURCE);
+    project
+        .write(
+            "manifest.ts",
+            &MANIFEST.replace(
+                "resources: {}",
+                r#"resources: { devops: { kind: "postgres", access: "read" } }"#,
+            ),
+        )
+        .write("src/index.ts", include_str!("../fixtures/jobs/shared.ts"));
+    sdk::install(&s.vm, &sdk::build(&project.dir).unwrap());
+    let user = alice().in_groups(&[READERS]);
+    let api = s.vm.api_as(&user);
+    let job = submit(&api, &json!({"name":"digest","every_seconds":1}));
+    let operation = |outcome: &str| {
+        wait::until(outcome, WITHIN, POLL, || {
+            s.log().into_iter().find(|entry| {
+                entry["application"] == APP
+                    && entry["user"] == user.id
+                    && entry["resource"] == RESOURCE
+                    && entry["operation"] == "query"
+                    && entry["outcome"] == outcome
+            })
+        })
+    };
+    let allowed = operation("allowed");
+    revoke(&s.admin(), RESOURCE, READERS).expect_status(200);
+    let refused = operation("refused");
+    assert_eq!(refused["reason"], "no-grant");
+    assert_ne!(allowed["request"], refused["request"]);
+    change(&api, id(&job), "cancel", "cancelled");
+}
+
+#[test]
+fn pausing_a_running_one_off_is_refused_so_resume_cannot_replay_the_effect() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let job = submit(&api, &json!({"name":"slow"}));
+    let first = attempts(&db, 1);
+    assert!(first[0]["end"].is_null());
+    assert_eq!(find(jobs(&api), id(&job))["state"], "running");
+    let path = format!("{JOBS}/{}", id(&job));
+    let pause = api.post(&path, &json!({"action":"pause"}));
+    assert!((400..500).contains(&pause.status), "{}", pause.describe());
+    let done = state(&api, id(&job), "succeeded");
+    assert_eq!(done["last_run"]["id"], first[0]["id"]);
+    let resume = api.post(&path, &json!({"action":"resume"}));
+    assert!((400..500).contains(&resume.status), "{}", resume.describe());
+    let rows = observe(&db);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["end"].is_number());
+}
+
+#[test]
+fn ticks_do_not_overlap_and_pause_and_cancel_hold_across_due_times() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let began = Instant::now();
+    let schedule = submit(&api, &json!({"name":"slow","every_seconds":1}));
+    let job = id(&schedule);
+    assert_eq!(schedule["state"], "queued");
+    assert!(parse_rfc3339(schedule["next_at"].as_str().unwrap()).is_some());
+    let first = attempts(&db, 1);
+    assert!(
+        began.elapsed() >= Duration::from_millis(950),
+        "immediate first tick"
+    );
+    assert_eq!(first[0]["scheduledAt"], schedule["next_at"]);
+    let rows = attempts(&db, 2);
+    assert_ne!(rows[0]["id"], rows[1]["id"]);
+    assert!(rows[0]["end"].as_f64().unwrap() <= rows[1]["start"].as_f64().unwrap());
+    change(&api, job, "pause", "paused");
+    wait_past(Instant::now(), Duration::from_secs(3));
+    assert_eq!(observe(&db).len(), 2);
+    assert_eq!(find(jobs(&api), job)["state"], "paused");
+    change(&api, job, "resume", "queued");
+    attempts(&db, 3);
+    change(&api, job, "cancel", "cancelled");
+    wait_past(Instant::now(), Duration::from_secs(3));
+    assert_eq!(observe(&db).len(), 3);
+    assert_eq!(find(jobs(&api), job)["state"], "cancelled");
+}
+
+#[test]
+fn concurrent_jobs_are_bounded_and_later_jobs_are_not_dropped() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let other = vm.api_as(&bob());
+    for issuer in [&api, &other, &api, &other, &api, &other] {
+        submit(issuer, &json!({"name":"slow"}));
+    }
+    for issuer in [&api, &other] {
+        assert!(wait::eventually(WITHIN, || {
+            let all = jobs(issuer);
+            all.len() == 3 && all.iter().all(|j| j["state"] == "succeeded")
+        }));
+    }
+    let rows = observe(&db);
+    assert_eq!(rows.len(), 6);
+    for row in &rows {
+        let start = row["start"].as_f64().unwrap();
+        let active = rows
+            .iter()
+            .filter(|r| r["start"].as_f64().unwrap() <= start && r["end"].as_f64().unwrap() > start)
+            .count();
+        assert!(active <= 4, "too many jobs at once: {active}");
+    }
+}
+
+#[test]
+fn the_ordinary_execution_time_limit_also_ends_a_job() {
+    let (vm, db) = installed();
+    limits::set(&vm, "request-time", 1);
+    let api = vm.api_as(&alice());
+    let job = submit(&api, &json!({"name":"slow"}));
+    state(&api, id(&job), "failed");
+    let rows = observe(&db);
+    assert!(!rows.is_empty() && rows.iter().all(|row| row["end"].is_null()));
+}
+
+#[test]
+fn live_job_capacity_is_per_user_shared_with_enqueue_and_returned_on_cancellation() {
+    let (vm, _) = installed();
+    let api = vm.api_as(&alice());
+    let body = json!({"name":"digest","every_seconds":3600});
+    let mut ids = Vec::new();
+    for _ in 0..100 {
+        ids.push(id(&submit(&api, &body)).to_owned());
+    }
+    assert_api_error(&api.post(JOBS, &body), 409, "too-many");
+    enqueue(&vm, &alice(), &Value::Null).expect_status(403);
+    assert_eq!(jobs(&api).len(), 100);
+    submit(&vm.api_as(&bob()), &body);
+    change(&api, &ids[0], "cancel", "cancelled");
+    ids.push(id(&submit(&api, &body)).to_owned());
+    assert_api_error(&api.post(JOBS, &body), 409, "too-many");
+    for job in &ids[1..] {
+        change(&api, job, "cancel", "cancelled");
+    }
+    assert!(wait::eventually(WITHIN, || jobs(&api).len() <= 100));
+    assert_eq!(jobs(&vm.api_as(&bob())).len(), 1);
+}
+
+fn connected() -> (Installation, OwnDatabase) {
+    let at = Installation::start_with(&[], &[ada()], &["--session-renewal", "2"]);
+    let credential = at.tool_credential_for(ADA);
+    post_as_tool(&at, &credential, "/v1/applications", &json!({"name":APP})).expect_status(201);
+    post_as_tool(
+        &at,
+        &credential,
+        &format!("/v1/applications/{APP}/versions"),
+        &version_body_of(fixture()),
+    )
+    .expect_status(201);
+    let db = own(&at.vm, APP);
+    (at, db)
+}
+
+#[test]
+fn tool_sign_out_blocks_its_schedule_even_with_another_live_login_until_resume() {
+    let (at, db) = connected();
+    let machine = Machine::new();
+    at.sign_in_tool(&machine, ADA);
+    let credential = machine.kept_credential(&at.vm);
+    let observer = at.tool_credential_for(ADA);
+    let schedule = machine
+        .run(&["jobs", "schedule", APP, "digest", "--every", "2", "--json"])
+        .ok_json();
+    let job = id(&schedule);
+    let read = || list(&bearer(&at.vm, JOBS, &observer).send());
+    machine.run(&["sign-out"]).expect_code(0);
+    bearer(&at.vm, JOBS, &credential).send().expect_status(401);
+    await_state(job, "blocked", read);
+    assert!(observe(&db).is_empty());
+    let path = format!("{JOBS}/{job}");
+    post_as_tool(&at, &observer, &path, &json!({"action":"resume"})).expect_status(200);
+    let rows = attempts(&db, 1);
+    assert_identity(&rows[0], ADA);
+    post_as_tool(&at, &observer, &path, &json!({"action":"cancel"})).expect_status(200);
+}
+
+#[test]
+fn browser_sign_out_ends_its_own_retries_but_not_the_tool_confirmed_in_that_browser() {
+    let (at, db) = connected();
+    let mut browser = at.browser_as(ADA);
+    at.sign_in(&mut browser, APP, "/");
+    let challenge = Challenge::fresh();
+    let port = blackbox::postgres::free_port().unwrap();
+    let address = at.tool_address(&challenge.challenge, Some(port), "job-test");
+    let steps = at.walk_tool_to_page(&mut browser, &address);
+    let confirmed =
+        at.answer_tool_page(&mut browser, steps.last().unwrap(), Decision::Confirm, None);
+    let grant = at.grant_of(&confirmed, port);
+    let signed_in = at.post_tool_sign_in(challenge.verifier(), Some(&grant));
+    let body = signed_in.expect_status(201).json();
+    let tool = body["credential"].as_str().unwrap();
+    let schedule = post_as_tool(&at, tool, JOBS, &json!({"name":"digest","every_seconds":3}))
+        .expect_status(201)
+        .json();
+    let accepted = at
+        .get_json(&mut browser, APP, "/retry")
+        .expect_status(200)
+        .json();
+    let first = attempts(&db, 1);
+    assert_eq!(first[0]["name"], "retry");
+    assert_identity(&first[0], ADA);
+    at.sign_out(&mut browser).response.expect_status(200);
+    at.provider.set_groups(ADA, &["audit"]);
+    // Do not poll with the tool until the schedule has run. Its own
+    // dispatch, not a list request, must renew the identity and Groups.
+    let rows = attempts(&db, 2);
+    assert_eq!(rows[1]["name"], "digest");
+    assert_identity(&rows[1], ADA);
+    assert_eq!(rows[1]["groups"], json!(["audit"]));
+    assert!(!at.provider.grants("refresh_token").is_empty());
+    let all = list(&bearer(&at.vm, JOBS, tool).send());
+    let blocked = find(all.clone(), id(&accepted));
+    assert_eq!(blocked["state"], "blocked");
+    assert!(blocked["reason"].is_string());
+    assert_eq!(find(all.clone(), id(&schedule))["user"], ADA);
+    let mut sensitive = at.provider.issued();
+    sensitive.push(tool.to_owned());
+    at.assert_none_in_log(&sensitive, "background dispatch");
+    let markers = sensitive
+        .iter()
+        .fold(Markers::default(), |m, value| m.and("authority", value));
+    assert!(markers.found_in(&json!(all).to_string()).is_empty());
+    assert!(
+        Dump::of(at.vm.platform()).where_found(&markers).is_empty(),
+        "platform database contains a credential or provider token"
+    );
+}
+
+#[test]
+fn the_provider_must_answer_renewal_before_a_scheduled_dispatch() {
+    let (at, db) = connected();
+    let tool = at.tool_credential_for(ADA);
+    let schedule = post_as_tool(
+        &at,
+        &tool,
+        JOBS,
+        &json!({"name":"digest","every_seconds":3}),
+    )
+    .expect_status(201)
+    .json();
+    at.provider.set_outage(Outage::Close);
+    at.assert_logged("identity-provider-unanswered", &[("call", json!("token"))]);
+    assert!(observe(&db).is_empty(), "ran on stale Groups");
+    at.provider.set_outage(Outage::None);
+    // The failed credential is itself in backoff. Read with another login
+    // of the same User before the scheduler's next authorization check.
+    let observer = at.tool_credential_for(ADA);
+    let job = find(list(&bearer(&at.vm, JOBS, &observer).send()), id(&schedule));
+    assert_eq!(job["state"], "queued", "{job}");
+    assert_eq!(job["reason"], "authorization-unavailable", "{job}");
+    assert!(job["next_at"].is_string());
+    at.provider.disable(ADA);
+    wait_past(Instant::now(), Duration::from_secs(3));
+    assert!(observe(&db).is_empty(), "ran after the User was disabled");
+}
+
+#[test]
+fn a_stand_in_schedule_cannot_survive_a_switch_to_oidc_as_a_trusted_user() {
+    let options = oidc_options();
+    let vm = Vm::start(&options.clone().stand_in_sign_in());
+    let db = sdk::install(&vm, fixture());
+    submit(
+        &vm.api_as(&bob()),
+        &json!({"name":"digest","every_seconds":2}),
+    );
+    let options = options.platform(vm.platform());
+    drop(vm);
+    let at = Installation::from(Provider::start(&[ada()]), &options);
+    wait_past(Instant::now(), Duration::from_secs(3));
+    assert!(observe(&db).is_empty());
+    assert!(list(&bearer(&at.vm, JOBS, &at.tool_credential_for(ADA)).send()).is_empty());
+}

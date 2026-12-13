@@ -265,6 +265,7 @@ interface Declared {
 
 /** What the User of a request is given: who, and handles on the Resources and the own database as the User. */
 interface UserSide {
+  enqueue(name: string, payload?: unknown): Promise<string>;
   secret(name: string): { fetch(url: string, init?: RequestInit): Promise<Response> };
   readonly id: string;
   readonly groups: readonly string[];
@@ -323,6 +324,13 @@ function context(raw: RawContext, structures: Declared): Built {
       return freeze({
         id: who.id,
         groups: who.groups,
+        async enqueue(name: string, payload: unknown = null) {
+          const payload_json = JSON.stringify(payload);
+          if (payload_json === undefined) throw new TypeError("A job payload must be JSON");
+          const id = await run("enqueue", { name, payload_json });
+          if (typeof id !== "string") throw new Error("The platform refused the job");
+          return id;
+        },
         secret: (name: string) => freeze({
           async fetch(url: string, init?: RequestInit) {
             return raw.fetchWithSecret(name, url, init).catch(fetchRejection);
@@ -414,6 +422,12 @@ export function serve(app: unknown, structures?: Structures) {
     access: freeze(resources !== null && typeof resources === "object" ? { ...resources } : {}),
   });
   return freeze({
+    async job(event: unknown, raw: RawContext): Promise<void> {
+      const handler = memberOf(app, "job");
+      if (typeof handler !== "function") throw new Error("The Application has no job handler");
+      const result: unknown = Reflect.apply(handler, app, [event, context(raw, declared)]);
+      await result;
+    },
     async fetch(request: Request, raw: RawContext): Promise<unknown> {
       const handler = memberOf(app, "fetch");
       if (typeof handler !== "function") {

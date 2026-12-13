@@ -378,6 +378,128 @@ Options:
 ```
 
 
+## Scheduled and background work
+
+### `vibe jobs`
+
+```text
+Run, schedule and manage your own Jobs
+
+Usage: vibe jobs [OPTIONS] <COMMAND>
+
+Commands:
+  run       Queue one occurrence now
+  schedule  Queue recurring work, starting after the first interval
+  list      List your Jobs, newest first
+  pause     Stop future occurrences and retries
+  resume    Resume paused or blocked work with this sign-in
+  cancel    Permanently stop future occurrences and retries
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+### `vibe jobs run`
+
+```text
+Queue one occurrence now
+
+Usage: vibe jobs run [OPTIONS] <APPLICATION> <NAME>
+
+Arguments:
+  <APPLICATION>  The Application, by name
+  <NAME>         Name declared in the Manifest
+
+Options:
+      --payload <JSON>  At most 16 KiB of JSON [default: null]
+      --json            Print exactly one JSON object on standard output
+  -h, --help            Print help
+```
+
+### `vibe jobs schedule`
+
+```text
+Queue recurring work, starting after the first interval
+
+Usage: vibe jobs schedule [OPTIONS] --every <SECONDS> <APPLICATION> <NAME>
+
+Arguments:
+  <APPLICATION>  The Application, by name
+  <NAME>         Name declared in the Manifest
+
+Options:
+      --payload <JSON>   At most 16 KiB of JSON [default: null]
+      --every <SECONDS>  Whole seconds between occurrences (1 to 31536000)
+      --json             Print exactly one JSON object on standard output
+  -h, --help             Print help
+```
+
+### `vibe jobs list`
+
+```text
+List your Jobs, newest first
+
+Usage: vibe jobs list [OPTIONS] <APPLICATION>
+
+Arguments:
+  <APPLICATION>  The Application, by name
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+### `vibe jobs pause`
+
+```text
+Stop future occurrences and retries
+
+Usage: vibe jobs pause [OPTIONS] <APPLICATION> <ID>
+
+Arguments:
+  <APPLICATION>  The Application, by name
+  <ID>           Job id from `vibe jobs list`
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+### `vibe jobs resume`
+
+```text
+Resume paused or blocked work with this sign-in
+
+Usage: vibe jobs resume [OPTIONS] <APPLICATION> <ID>
+
+Arguments:
+  <APPLICATION>  The Application, by name
+  <ID>           Job id from `vibe jobs list`
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+### `vibe jobs cancel`
+
+```text
+Permanently stop future occurrences and retries
+
+Usage: vibe jobs cancel [OPTIONS] <APPLICATION> <ID>
+
+Arguments:
+  <APPLICATION>  The Application, by name
+  <ID>           Job id from `vibe jobs list`
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+
 ## Sharing and Contributors
 
 ### `vibe applications`
@@ -1325,6 +1447,7 @@ Commands:
   groups        The Groups of the platform, by name, with their descriptions: the Groups Platform administrators keep here, which can be named where access is given
   outbound      The hosts Applications may call, as the Platform administrators listed them, and who added each
   secrets       List an Application's Secret names, destinations and schemes
+  jobs          Run, schedule and manage your own Jobs
   limits        The limits of every request here (its time, CPU, memory, calls, response and statements), each with its unit and default, and who set it
   applications  The Applications you contribute to and those shared with you: name, description, address, and which is which
   show          An Application: its address, serving Version, Contributors and whom it is shared with

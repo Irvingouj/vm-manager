@@ -28,6 +28,9 @@ cmd() {
   for c in operation-log change-history reset; do cmd local "$c"; done
   sec "Deploying"
   for c in deploy versions go-back logs; do cmd "$c"; done
+  sec "Scheduled and background work"
+  cmd jobs
+  for c in run schedule list pause resume cancel; do cmd jobs "$c"; done
   sec "Sharing and Contributors"
   for c in applications show share unshare contributors; do cmd "$c"; done
   cmd contributors add; cmd contributors remove

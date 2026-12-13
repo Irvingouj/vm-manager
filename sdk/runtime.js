@@ -220,6 +220,15 @@ function context(raw, structures) {
             return freeze({
                 id: who.id,
                 groups: who.groups,
+                async enqueue(name, payload = null) {
+                    const payload_json = JSON.stringify(payload);
+                    if (payload_json === undefined)
+                        throw new TypeError("A job payload must be JSON");
+                    const id = await run("enqueue", { name, payload_json });
+                    if (typeof id !== "string")
+                        throw new Error("The platform refused the job");
+                    return id;
+                },
                 secret: (name) => freeze({
                     async fetch(url, init) {
                         return raw.fetchWithSecret(name, url, init).catch(fetchRejection);
@@ -302,6 +311,13 @@ export function serve(app, structures) {
         access: freeze(resources !== null && typeof resources === "object" ? { ...resources } : {}),
     });
     return freeze({
+        async job(event, raw) {
+            const handler = memberOf(app, "job");
+            if (typeof handler !== "function")
+                throw new Error("The Application has no job handler");
+            const result = Reflect.apply(handler, app, [event, context(raw, declared)]);
+            await result;
+        },
         async fetch(request, raw) {
             const handler = memberOf(app, "fetch");
             if (typeof handler !== "function") {

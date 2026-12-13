@@ -8,59 +8,18 @@ use hyper::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 
 use crate::application_name::ApplicationName;
-use crate::bounded::AtMost;
 use crate::credentials::Vault;
 use crate::credentials::secret::{Secret, digest};
 use crate::platform_db::{self, Client, DbError, FromRow, PlatformDatabase, column};
+use crate::resource_name::MAX_NAMES;
 use crate::resource_name::ResourceName;
 
-pub(crate) const MAX_NAMES: usize = 32;
 pub(crate) const MAX_BYTES: usize = 4096;
 const WAIT: Duration = Duration::from_secs(10);
 pub(crate) const API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 
 fn row_limit() -> i64 {
     i64::try_from(MAX_NAMES).unwrap_or(i64::MAX)
-}
-
-type NameList = AtMost<MAX_NAMES, ResourceName>;
-
-/// A Version's declarations, preserving order and an explicitly empty list.
-/// Only an omitted field means `None`: JSON null is not a list.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "NameList")]
-pub(crate) struct Names(Option<Vec<ResourceName>>);
-
-#[derive(Debug, thiserror::Error)]
-#[error("duplicate Secret name")]
-pub(crate) struct DuplicateName;
-
-impl TryFrom<NameList> for Names {
-    type Error = DuplicateName;
-
-    fn try_from(AtMost(names): NameList) -> Result<Self, DuplicateName> {
-        let mut seen = std::collections::BTreeSet::new();
-        if names.iter().any(|name| !seen.insert(name)) {
-            return Err(DuplicateName);
-        }
-        Ok(Self(Some(names)))
-    }
-}
-
-impl Names {
-    pub(crate) fn absent(&self) -> bool {
-        self.0.is_none()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.as_ref().is_none_or(Vec::is_empty)
-    }
-
-    pub(crate) fn contains(&self, name: &ResourceName) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|declared| declared.contains(name))
-    }
 }
 
 pub(crate) fn valid(value: &[u8]) -> bool {

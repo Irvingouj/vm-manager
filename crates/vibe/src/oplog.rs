@@ -705,7 +705,7 @@ impl Operation {
         match call {
             HostCall::Query => Some(Self::Query),
             HostCall::Execute => Some(Self::Execute),
-            HostCall::Sql | HostCall::Whoami => None,
+            HostCall::Sql | HostCall::Whoami | HostCall::Enqueue => None,
             HostCall::History => Some(Self::History),
             HostCall::TxBegin => Some(Self::Begin),
             HostCall::TxCommit => Some(Self::Commit),

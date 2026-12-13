@@ -332,7 +332,7 @@ struct Policy {
     others: Who,
 }
 
-const POLICY: [Policy; 42] = {
+const POLICY: [Policy; 44] = {
     use Who::{Admin, Anyone, SetupOrAdmin, User};
     [
         Policy {
@@ -447,6 +447,18 @@ const POLICY: [Policy; 42] = {
             uri: "/v1/applications/a/secrets/speech",
             pattern: "/v1/applications/{name}/secrets/{binding}",
             taken: &[("PUT", Admin), ("DELETE", Admin)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/jobs",
+            pattern: "/v1/applications/{name}/jobs",
+            taken: &[("GET", User), ("POST", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/jobs/123",
+            pattern: "/v1/applications/{name}/jobs/{id}",
+            taken: &[("POST", User)],
             others: User,
         },
         Policy {

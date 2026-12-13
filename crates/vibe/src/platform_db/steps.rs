@@ -911,6 +911,48 @@ pub const STEPS: &[Step] = &[
         );
     ",
     },
+    Step {
+        number: 27,
+        name: "Scheduled and background work belongs to one User",
+        sql: "
+        CREATE TABLE jobs (
+            seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            id text UNIQUE NOT NULL,
+            application text NOT NULL REFERENCES applications(name) ON DELETE CASCADE,
+            user_id text NOT NULL,
+            name text NOT NULL,
+            payload_json text CHECK (octet_length(payload_json) <= 16384),
+            tool_digest bytea,
+            session_id bigint,
+            stand_in_groups text[],
+            every_seconds integer CHECK (every_seconds BETWEEN 1 AND 31536000),
+            state text NOT NULL,
+            reason text,
+            next_at timestamptz,
+            ended_at timestamptz,
+            run_id text,
+            attempt integer CHECK (attempt BETWEEN 1 AND 3),
+            scheduled_at timestamptz,
+            request text,
+            outcome text,
+            retry boolean NOT NULL DEFAULT false,
+            lease text,
+            lease_until timestamptz,
+            check_after timestamptz,
+            revision bigint NOT NULL DEFAULT 0,
+            CHECK (num_nonnulls(tool_digest, session_id, stand_in_groups) =
+                   CASE WHEN ended_at IS NULL THEN 1 ELSE 0 END),
+            CHECK ((lease IS NULL) = (lease_until IS NULL))
+        );
+        CREATE INDEX jobs_owner ON jobs (application, user_id, seq DESC);
+        CREATE INDEX jobs_live ON jobs (application, user_id) WHERE ended_at IS NULL;
+        CREATE INDEX jobs_due ON jobs (next_at, seq) WHERE next_at IS NOT NULL;
+        CREATE INDEX jobs_leased ON jobs (lease_until) WHERE lease_until IS NOT NULL;
+        CREATE INDEX jobs_retention ON jobs (ended_at) WHERE ended_at IS NOT NULL;
+        CREATE INDEX jobs_terminal ON jobs (application, user_id, ended_at DESC, seq DESC)
+            WHERE ended_at IS NOT NULL;
+    ",
+    },
 ];
 
 /// The advisory lock every step's transaction takes first: "vm steps".

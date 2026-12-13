@@ -391,6 +391,7 @@ fn in_flight() -> Arc<InFlight> {
     Arc::new(InFlight {
         request: Arc::from("request-1"),
         user: User::new(UserId::new("alice").unwrap(), Vec::new()),
+        origin: crate::jobs::Origin::Local,
         application: ApplicationName::new(APPLICATION).unwrap(),
         version: 1,
         declared: Arc::new(Declared::default()),

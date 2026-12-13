@@ -1,0 +1,25 @@
+---
+status: proposed
+---
+
+# Every Job runs as one User
+
+The product owner brought scheduled and background work forward and requires **both** to be bound to a User. This is the identity rule for “Scheduled and background work: every run belongs to one User” (#138). The lifetime of unattended authorization is open in #139. The choices below are the agent's.
+
+## Identity and consent
+
+The platform, not a payload or an Application's Manifest, chooses the User from the authenticated request. The binding includes the Application, User and a reference to the authorization used. A reference is not a credential: neither the payload nor a Version contains a bearer token, refresh token or session cookie.
+
+- A User scheduling work or submitting it with the tool consents to execution using that tool sign-in. This sign-in already has its own lifetime, revocation and renewal at the provider, independent of the browser. It is not extended by scheduling work. No new long-lived credential is issued.
+- One-off work enqueued through the SDK uses the platform session of the initiating User. It cannot silently borrow a different session or an existing tool credential. A stand-in identity is for installations using that stand-in only.
+- At **every attempt**, validate the authorization against the original User, apply the sign-in rules for fresh directory membership, resolve current platform Groups and check Application access. Never continue on the strength of an old Group list after renewal is due. If the authority ends, block execution. Only the same User may resume with a fresh sign-in. Prevent ambient elevation: no fallback to the deployer, an administrator or an Application identity.
+
+This means the work of a person whose access is removed stops, even if the work was valid when submitted. Authorization to a Resource is still checked at each operation. A Job's User may inspect and cancel their own work even after losing access to the Application; that does not grant authority to run it.
+
+## Execution and delivery
+
+Keep the queue in the platform database so that the tool can return when work is durable. Each attempt runs the serving Version and must still be declared by that Version. Use the ordinary execution boundary, fresh Trusted context, request Limits, Operation log and Change history. An internal dispatch is distinct from any outside request. The handler is not an HTTP route.
+
+A recurring Job records the next due time. Missed occurrences coalesce so that a long outage does not start a storm of work. Keep active work, stored payloads, attempts, retained results and concurrency bounded. A run id identifies one occurrence across restarts and retries, while request ids distinguish attempts. Use a durable claim and fence its completion so that stale work cannot overwrite a later decision. A crash after an external effect but before recording success may repeat the effect. Applications should pass the run id to services that support idempotency or record it with their database changes.
+
+In-memory timers alone would lose work on restart. Keeping a User id and Groups without a live authorization would preserve revoked privileges. Running as a Contributor would make audit records attribute work to the wrong person. None are acceptable.

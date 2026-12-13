@@ -250,6 +250,7 @@ pub(crate) enum Sealing {
 /// What is full: which list holds the most it may.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Full {
+    Jobs,
     Secrets,
     Resources,
     Grants,
@@ -363,6 +364,8 @@ pub(crate) enum ApiError {
     /// `404`: no Application of this name.
     #[error("no such Application")]
     NoApplication,
+    #[error("no such Job")]
+    NoJob,
     /// `404`: no Resource of this name.
     #[error("no such Resource")]
     NoResource,
@@ -641,6 +644,7 @@ impl ApiError {
             Self::NoToolCredential
             | Self::OidcNotConnected
             | Self::NoPath
+            | Self::NoJob
             | Self::NoApplication
             | Self::NoResource
             | Self::NoGroup
@@ -714,6 +718,7 @@ impl ApiError {
             Self::NoToolCredential
             | Self::OidcNotConnected
             | Self::NoPath
+            | Self::NoJob
             | Self::NoApplication
             | Self::NoResource
             | Self::NoGroup
@@ -793,7 +798,7 @@ impl ApiError {
             ),
             Self::NoToolCredential => "this request was not signed in with a tool credential, so there is none to end: send it with the credential in `Authorization: Bearer`".to_owned(),
             Self::OidcNotConnected => "OIDC is not connected: a Platform administrator connects it with `vibe admin connect-oidc`".to_owned(),
-            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/secrets, /v1/applications/<name>/secrets/<binding>, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/versions/<number>/static, /v1/applications/<name>/static/missing, /v1/applications/<name>/static/files/<sha256>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/resources/<name>/location, /v1/outbound-hosts, /v1/outbound-hosts/<entry>, /v1/operation-log, /v1/administrators, /v1/groups, /v1/groups/<name>, /v1/groups/<name>/members, /v1/directory-groups, /v1/limits and /v1/limits/<name>".to_owned(),
+            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/secrets, /v1/applications/<name>/secrets/<binding>, /v1/applications/<name>/jobs, /v1/applications/<name>/jobs/<id>, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/versions/<number>/static, /v1/applications/<name>/static/missing, /v1/applications/<name>/static/files/<sha256>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/resources/<name>/location, /v1/outbound-hosts, /v1/outbound-hosts/<entry>, /v1/operation-log, /v1/administrators, /v1/groups, /v1/groups/<name>, /v1/groups/<name>/members, /v1/directory-groups, /v1/limits and /v1/limits/<name>".to_owned(),
             Self::NoVersion => "no such Version: list the Application's Versions at /v1/applications/<name>/versions".to_owned(),
             Self::StandInSignIn => "this installation was started with --stand-in-sign-in, which cannot be on together with OIDC: start it without the stand-in to connect OIDC".to_owned(),
             Self::NoSecretKey(Sealing::ApplicationSecret) => "start the program with VIBE_SECRET_KEY before setting an Application Secret".to_owned(),
@@ -906,7 +911,8 @@ impl ApiError {
                 "the installation holds the {} Groups of the platform it may hold: remove one before making another; nothing was changed",
                 crate::platform_groups::MAX_GROUPS
             ),
-            Self::TooMany(Full::Secrets) => format!("this Application already has {} Secrets: remove one before setting another", crate::secrets::MAX_NAMES),
+            Self::TooMany(Full::Jobs) => "the live Job limit has been reached: finish or cancel work before submitting more".to_owned(),
+            Self::TooMany(Full::Secrets) => format!("this Application already has {} Secrets: remove one before setting another", crate::resource_name::MAX_NAMES),
             Self::TooMany(Full::Hosts) => format!(
                 "the list holds {} hosts already, the most it takes: remove one with `vibe admin outbound remove <host>`, then add this one",
                 crate::outbound::MOST
@@ -975,6 +981,7 @@ impl ApiError {
                 "the body is larger than 16 MiB: send a smaller bundle".to_owned()
             }
             Self::TimedOut => "the body did not arrive in time: send it again".to_owned(),
+            Self::NoJob => "no such Job for this User and Application".to_owned(),
             Self::NoApplication => {
                 "no such Application: create it with POST /v1/applications".to_owned()
             }

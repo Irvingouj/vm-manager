@@ -152,6 +152,7 @@ words! {
         TxCommit => "tx.commit",
         TxRollback => "tx.rollback",
         Whoami => "whoami",
+        Enqueue => "enqueue",
         StorageHead => "storage.head",
         StorageGet => "storage.get",
         StoragePut => "storage.put",
@@ -348,8 +349,28 @@ pub struct EngineLimits {
     pub operations: u64,
 }
 
+/// Supplied by the scheduler alone, never extracted from an HTTP request.
+/// The payload stays encoded until it enters the guest.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct JobEvent {
+    pub id: String,
+    pub name: String,
+    pub payload_json: String,
+    pub attempt: i32,
+    pub scheduled: String,
+}
+
+impl std::fmt::Debug for JobEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobEvent")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RequestHead {
+    pub job: Option<Box<JobEvent>>,
     pub request: String,
     pub version: VersionKey,
     pub user_id: UserId,

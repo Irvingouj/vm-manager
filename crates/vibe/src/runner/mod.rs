@@ -39,6 +39,7 @@ use host::{RequestProgram, TakenStream};
 /// Whose request is in flight, for which Application. Fixed when the
 /// request starts; the program speaks for it, and for nothing else.
 pub struct InFlight {
+    pub(crate) origin: crate::jobs::Origin,
     /// The request's id, as in `x-vm-request-id` and the log.
     pub request: Arc<str>,
     pub user: User,
@@ -326,6 +327,11 @@ impl RequestRunner {
         // keeps the original request identity and the rest of InFlight.
         // A process transport needs these independent, serializable values.
         let head = RequestHead {
+            // A separate process owns this bounded copy of the event.
+            job: match &in_flight.origin {
+                crate::jobs::Origin::Job(event) => Some(Box::new(event.clone())),
+                _ => None,
+            },
             request: in_flight.request.to_string(),
             version: version.clone(),
             // The engine's copy of the User: its thread owns what it is told.
@@ -369,6 +375,17 @@ impl RequestRunner {
             .await;
             let _sent = answer.send(result);
         });
+        if matches!(in_flight.origin, crate::jobs::Origin::Job(_)) {
+            // A foreground request may outlive its client. A Job must not
+            // outlive its lease: dropping this wait aborts the program task,
+            // ends transactions and tells the engine to end the request.
+            let mut running =
+                LoanGuard::new(Arc::clone(&self.engine), in_flight.request.to_string());
+            let outcome = reply.await.unwrap_or(Outcome::Failed);
+            running.running();
+            drop(task);
+            return outcome;
+        }
         self.own_program_task(task);
         reply.await.unwrap_or(Outcome::Failed)
     }
@@ -811,6 +828,10 @@ fn record_printed(in_flight: &InFlight, line: Line, phase: PrintPhase) {
 }
 
 fn record_uncaught(in_flight: &InFlight, reason: &str, cut: Cut) {
+    if matches!(in_flight.origin, crate::jobs::Origin::Job(_)) {
+        // An unhandled rejection can embed the private event.
+        return;
+    }
     log::report(&UncaughtRecord {
         request: Some(&in_flight.request),
         application: &in_flight.application,

@@ -662,6 +662,7 @@ fn request(id: &str) -> EngineRequest {
     EngineRequest {
         head: RequestHead {
             request: id.to_owned(),
+            job: None,
             version: VersionKey {
                 application: ApplicationName::from(APPLICATION),
                 version: Code::Version(1),

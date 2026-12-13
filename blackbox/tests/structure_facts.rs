@@ -557,6 +557,7 @@ fn the_sdk_sends_only_operations_the_gateway_dispatches() {
         }
     }
     let expected: BTreeSet<String> = [
+        "enqueue",
         "sql",
         "history",
         "tx.begin",

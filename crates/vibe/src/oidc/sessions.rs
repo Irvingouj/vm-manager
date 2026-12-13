@@ -526,6 +526,23 @@ impl Sessions {
         self.renewal.lists.settle(binding, outcome);
     }
 
+    /// A Job refers to the platform session, not its cookie.
+    pub(super) async fn by_id(&self, id: i64) -> Result<Option<Found>, DbError> {
+        let renewal = Interval(self.renewal.renewal);
+        let row = self
+            .database
+            .pool()
+            .run(async |client: &mut Client| {
+                client.query_opt(
+                "SELECT id, user_id, groups, groups_read, renewed_at + $2::interval <= now() AS due
+                 FROM sessions WHERE id=$1 AND ends_at > now()",
+                &[&id, &renewal],
+            ).await.map_err(DbError::from)
+            })
+            .await?;
+        row.as_ref().map(Found::from_row).transpose()
+    }
+
     /// The platform session of a cookie, if it has not ended.
     pub async fn platform(&self, digest: &[u8; 32]) -> Result<Option<Found>, DbError> {
         let renewal = Interval(self.renewal.renewal);

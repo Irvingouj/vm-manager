@@ -1140,6 +1140,13 @@
     },
     {
       "args": {
+        "name": "digest",
+        "payload_json": "{\"team\":\"ops\"}"
+      },
+      "operation": "enqueue"
+    },
+    {
+      "args": {
         "as": "user",
         "key": "reports/q3.pdf",
         "resource": "marketing"

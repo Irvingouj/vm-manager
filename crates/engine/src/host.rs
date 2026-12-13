@@ -44,6 +44,7 @@ pub fn event_deadline() -> tokio::time::Instant {
 }
 
 pub struct EngineHostOps {
+    job: Option<Box<boundary::JobEvent>>,
     request: String,
     user_id: UserId,
     groups: Vec<String>,
@@ -90,6 +91,8 @@ impl EngineHostOps {
             // The runtime owns its handler apart from the request: the small
             // identity fields are copied in.
             request: head.request.clone(),
+            // Like the User, this bounded event belongs to the handler.
+            job: head.job.clone(),
             user_id: head.user_id.clone(),
             groups: head.groups.clone(),
             program,
@@ -168,6 +171,7 @@ impl EngineHostOps {
     fn begin_answer(&self) -> Open {
         said(&OkAnswer {
             ok: BeginOk {
+                job: self.job.as_deref(),
                 user: BeginUser {
                     id: self.user_id.as_str(),
                     groups: &self.groups,
@@ -594,6 +598,7 @@ struct OkAnswer<T> {
 /// What `begin` gives the glue: the request's User.
 #[derive(Serialize)]
 struct BeginOk<'a> {
+    job: Option<&'a boundary::JobEvent>,
     user: BeginUser<'a>,
 }
 

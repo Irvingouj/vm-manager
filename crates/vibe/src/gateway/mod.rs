@@ -666,6 +666,8 @@ impl Operations {
 
 /// The platform's operations.
 pub struct PlatformGateway {
+    database: Arc<crate::platform_db::PlatformDatabase>,
+    registry: std::sync::Weak<crate::registry::Registry>,
     resources: Arc<Resources>,
     /// The file threads, the budget of bodies and the cursors' key.
     storage: Arc<crate::storage::Storage>,
@@ -740,12 +742,16 @@ impl PlatformGateway {
         log: Arc<OperationLog>,
         outbound: Arc<crate::outbound::Outbound>,
         secrets: Arc<crate::secrets::Secrets>,
+        database: Arc<crate::platform_db::PlatformDatabase>,
+        registry: std::sync::Weak<crate::registry::Registry>,
         outbound_private: crate::outbound::PrivateRanges,
         itself: crate::outbound::Itself,
         mentions: Arc<crate::shares::Mentions>,
         runtime: Handle,
     ) -> Self {
         Self {
+            database,
+            registry,
             resources,
             storage,
             own,
@@ -1413,6 +1419,54 @@ impl PlatformGateway {
     }
 }
 
+impl PlatformGateway {
+    fn enqueue(&self, flight: &Arc<InFlight>, args: Args, held: Option<Guard>) -> Decision {
+        use crate::jobs::{Decision as Submitted, Origin, Queue};
+        let authority = match flight.origin {
+            Origin::Foreground(authority) => authority,
+            Origin::Local => {
+                return malformed("a local run cannot enqueue a Job on the installation");
+            }
+            Origin::Job(_) => return malformed("a Job cannot enqueue another Job"),
+        };
+        let Some(input) = args.enqueue() else {
+            return malformed("give a Job name and JSON payload");
+        };
+        if !flight.declared.jobs.contains(&input.name) {
+            return malformed("the Version did not declare this Job");
+        }
+        let (Some(registry), Ok(permit), Some(place)) = (
+            self.registry.upgrade(),
+            Arc::clone(&self.operations.permits).try_acquire_owned(),
+            self.operations.shares.try_place(&flight.application),
+        ) else {
+            return call_unavailable();
+        };
+        let database = Arc::clone(&self.database);
+        let flight = Arc::clone(flight);
+        Decision::pending(None, async move {
+            let _guards = (held, permit, place);
+            if flight.stop.is_stopped() {
+                return Said::refusal(&Refusal::application_disabled());
+            }
+            let queue = Queue {
+                database: &database,
+                registry: &registry,
+            };
+            match queue
+                .submit(&flight.application, &flight.user, authority, input)
+                .await
+            {
+                Ok(Submitted::Accepted(job)) => Said::enqueued(&job.id),
+                Ok(Submitted::Invalid | Submitted::NotAllowed | Submitted::Missing) => {
+                    Failed::malformed("give a declared Job name and at most 16 KiB of JSON").into()
+                }
+                _ => Failed::unavailable().into(),
+            }
+        })
+    }
+}
+
 impl Gateway for PlatformGateway {
     fn admit(&self, in_flight: &Arc<InFlight>, size: u64) -> Admit {
         // The engine decided this request's limits before it copied or
@@ -1461,6 +1515,12 @@ impl Gateway for PlatformGateway {
     ) -> Decision {
         let held = Some(held);
         let call = HostCall::of(operation);
+        if call == Some(HostCall::Enqueue) {
+            if activity.has_ended() {
+                return Decision::refused(&Refusal::no_request());
+            }
+            return self.enqueue(in_flight, Args::of(args), held);
+        }
         if let Some(op) = call.and_then(storage::Op::of_call) {
             // Owned: a put's body is moved on, never copied.
             return self.storage(op, in_flight, activity, Args::of(args), held, place);
@@ -1499,7 +1559,8 @@ impl Gateway for PlatformGateway {
             // and are named here so that a new `HostCall` without an arm is
             // a compile error, not an `unknown-operation` at run time.
             Some(
-                HostCall::StorageHead
+                HostCall::Enqueue
+                | HostCall::StorageHead
                 | HostCall::StorageGet
                 | HostCall::StoragePut
                 | HostCall::StorageDelete

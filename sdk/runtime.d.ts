@@ -23,6 +23,7 @@ export interface Structures {
  * is made only of a bundle that loads: The SDK").
  */
 export declare function serve(app: unknown, structures?: Structures): Readonly<{
+    job(event: unknown, raw: RawContext): Promise<void>;
     fetch(request: Request, raw: RawContext): Promise<unknown>;
 }> | undefined;
 export {};

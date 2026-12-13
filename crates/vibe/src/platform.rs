@@ -274,6 +274,8 @@ impl Platform {
             Arc::clone(&log),
             Arc::clone(&outbound),
             Arc::clone(&secrets),
+            Arc::clone(&database),
+            Arc::downgrade(&registry),
             outbound_private,
             itself,
             Arc::clone(&mentions),

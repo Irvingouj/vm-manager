@@ -298,6 +298,10 @@ mod tests {
             history(json!({ "key": { "id": "1" } })),
             history(json!({ "before": "5" })),
             history(json!({ "key": { "id": "1" }, "before": "5" })),
+            (
+                "enqueue",
+                json!({ "name": "digest", "payload_json": r#"{"team":"ops"}"# }),
+            ),
             file("storage.head", json!({ "key": "reports/q3.pdf" })),
             file("storage.get", json!({ "key": "reports/q3.pdf" })),
             file(
@@ -358,6 +362,7 @@ mod tests {
                     "tx.begin" => Begin::read(&read).is_ok(),
                     "tx.commit" | "tx.rollback" => read_end(&read).is_ok(),
                     "history" => read_history(&read).is_ok(),
+                    "enqueue" => read.enqueue().is_some(),
                     "storage.put" => read_storage(Shape::Put, read, &sealer).is_ok(),
                     "storage.list" => read_storage(Shape::List, read, &sealer).is_ok(),
                     "storage.get" => read_storage(Shape::Get, read, &sealer).is_ok(),

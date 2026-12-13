@@ -47,6 +47,23 @@ impl Args {
     pub fn of(args: impl Into<Open>) -> Self {
         Self(args.into())
     }
+
+    /// Move the payload into the queue request. This shape cannot supply
+    /// an interval, credentials, an Application, or a User.
+    pub(super) fn enqueue(self) -> Option<crate::jobs::Submit> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Enqueue {
+            name: crate::resource_name::ResourceName,
+            payload_json: String,
+        }
+        let input: Enqueue = object(self.0)?;
+        Some(crate::jobs::Submit {
+            name: input.name,
+            payload_json: input.payload_json,
+            every_seconds: None,
+        })
+    }
 }
 
 // ------------------------------------------------------------------- problems
@@ -221,10 +238,16 @@ where
     T: Deserialize<'de>,
     I: IntoDeserializer<'de, serde_json::Error>,
 {
+    object(args).ok_or(Malformed(shape))
+}
+
+fn object<'de, T, I>(args: I) -> Option<T>
+where
+    T: Deserialize<'de>,
+    I: IntoDeserializer<'de, serde_json::Error>,
+{
     let args = args.into_deserializer();
-    ObjectOnly::<T>::deserialize(args)
-        .map(|only| only.0)
-        .map_err(|_| Malformed(shape))
+    ObjectOnly::<T>::deserialize(args).ok().map(|only| only.0)
 }
 
 // ------------------------------------------------------------ member readers

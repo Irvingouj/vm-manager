@@ -9,6 +9,7 @@ export interface TakenManifest {
             readonly access: DeclaredAccess;
         }>>;
         readonly secrets?: readonly string[];
+        readonly jobs?: readonly string[];
     };
     /** Present only when the Manifest has `static` ("Static files: The Manifest"). */
     readonly static?: {

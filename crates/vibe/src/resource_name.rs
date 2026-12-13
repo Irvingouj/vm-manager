@@ -2,7 +2,49 @@
 //! They live apart from `resources` so that the modules before it (`storage`,
 //! `structure`) can hold the types; `resources` re-exports them.
 
+use crate::bounded::AtMost;
 use crate::user::fits_text;
+
+pub(crate) const MAX_NAMES: usize = 32;
+type NameList = AtMost<MAX_NAMES, ResourceName>;
+
+/// A Version's Secret or Job names, preserving order and an explicitly
+/// empty list. Only an omitted field means `None`: null is not a list.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "NameList")]
+pub(crate) struct Names(Option<Vec<ResourceName>>);
+
+#[derive(Debug, thiserror::Error)]
+#[error("duplicate name")]
+pub(crate) struct DuplicateName;
+
+impl TryFrom<NameList> for Names {
+    type Error = DuplicateName;
+
+    fn try_from(AtMost(names): NameList) -> Result<Self, DuplicateName> {
+        let mut seen = std::collections::BTreeSet::new();
+        if names.iter().any(|name| !seen.insert(name)) {
+            return Err(DuplicateName);
+        }
+        Ok(Self(Some(names)))
+    }
+}
+
+impl Names {
+    pub(crate) fn absent(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.as_ref().is_none_or(Vec::is_empty)
+    }
+
+    pub(crate) fn contains(&self, name: &ResourceName) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|declared| declared.contains(name))
+    }
+}
 
 /// A text that is no Resource's name.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]

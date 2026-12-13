@@ -17,6 +17,7 @@ export function defineManifest(manifest) {
 export function defineApp(manifest, handlers) {
     const app = {
         manifest,
+        ...(handlers.job === undefined ? {} : { job: handlers.job.bind(handlers) }),
         fetch(request, ctx) {
             return handlers.fetch(request, ctx);
         },

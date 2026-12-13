@@ -38,6 +38,10 @@ _Avoid_: File system, bucket, drive, volume (the mount is the installation's, no
 A named credential for one Application and one HTTPS destination. A Version declares it by name. The platform authenticates a call on the User's behalf without giving the credential to Application code.
 _Avoid_: Environment variable, Grant, service account
 
+**Job**:
+Work for one Application, bound to the User who requested it. A one-off Job runs in the background. A recurring Job has a schedule. Each occurrence has one run id across attempts; each attempt has a fresh Trusted context and request id for the same User.
+_Avoid_: System job, service account, anonymous task
+
 **Key**:
 The name of one file of a Storage Resource: segments separated by `/`. There are no directories; a folder is the keys that begin with `<folder>/` and exists only while one of them does.
 _Avoid_: Path, file name

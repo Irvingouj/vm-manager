@@ -62,6 +62,7 @@ mod extract;
 mod forms;
 mod groups;
 mod inputs;
+mod jobs;
 mod limits;
 mod outbound;
 mod queries;
@@ -310,18 +311,19 @@ impl Api {
                 .ok_or(Unidentified::NotSignedIn),
             Presented::Present(None) => Err(Unidentified::NotSignedIn),
             Presented::Setup(digest) => Ok(Caller::Setup(digest)),
-            Presented::Present(Some(digest)) => match self.credentials.user_of(digest).await {
-                Ok(Some(found)) if !found.due => Ok(Caller::User(
-                    found.user,
-                    SignedInWith::ToolCredential(digest),
-                )),
-                Ok(Some(_)) => self
-                    .renewed(digest)
-                    .await
-                    .map(|user| Caller::User(user, SignedInWith::ToolCredential(digest))),
-                Ok(None) => Err(Unidentified::NotSignedIn),
-                Err(error) => Err(Unidentified::Database(error)),
-            },
+            Presented::Present(Some(digest)) => self
+                .tool_user(digest)
+                .await
+                .map(|user| Caller::User(user, SignedInWith::ToolCredential(digest))),
+        }
+    }
+
+    pub(crate) async fn tool_user(&self, digest: Digest) -> Result<User, Unidentified> {
+        match self.credentials.user_of(digest).await {
+            Ok(Some(found)) if !found.due => Ok(found.user),
+            Ok(Some(_)) => self.renewed(digest).await,
+            Ok(None) => Err(Unidentified::NotSignedIn),
+            Err(error) => Err(Unidentified::Database(error)),
         }
     }
 
@@ -432,6 +434,18 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
             .get(Users, applications::show::<H>)
             .refusing(Then::Application)
             .finish(),
+    );
+    table.register(
+        ApiPattern::Jobs,
+        &route()
+            .small()
+            .get(Users, jobs::list::<H>)
+            .post(Users, jobs::submit::<H>)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::Job,
+        &route().small().post(Users, jobs::change::<H>).finish(),
     );
     table.register(
         ApiPattern::Secrets,

@@ -70,6 +70,7 @@ use crate::boundary::{
 };
 use crate::cookies;
 use crate::gateway::Transactions;
+use crate::jobs::{Authority, Claim, Origin};
 use crate::log;
 use crate::oidc::sessions::Current;
 use crate::oidc::{Oidc, asks_for_a_page, pages, signs_in_to};
@@ -347,6 +348,18 @@ impl Ingress {
         name: Option<&str>,
         port: Option<u16>,
     ) -> Result<User, Box<Response<Full<Bytes>>>> {
+        self.foreground(parts, stated, name, port)
+            .await
+            .map(|(user, _)| user)
+    }
+
+    async fn foreground(
+        &self,
+        parts: &Parts,
+        stated: SignedIn,
+        name: Option<&str>,
+        port: Option<u16>,
+    ) -> Result<(User, Origin), Box<Response<Full<Bytes>>>> {
         match self.oidc.as_ref().filter(|o| o.connected().is_some()) {
             Some(oidc) => {
                 let current = match name.and_then(signs_in_to) {
@@ -354,7 +367,9 @@ impl Ingress {
                     None => Current::None,
                 };
                 match current {
-                    Current::User { user, .. } => Ok(user),
+                    Current::User { user, session } => {
+                        Ok((user, Origin::Foreground(Authority::Session(session))))
+                    }
                     Current::None => Err(Box::new(
                         oidc.not_signed_in(parts, name, port)
                             .unwrap_or_else(not_signed_in_refusal),
@@ -365,6 +380,16 @@ impl Ingress {
             // On an Application's address a tool credential is no sign-in.
             None => stated
                 .into_user()
+                .map(|user| {
+                    (
+                        user,
+                        if self.sign_in.is_stand_in() {
+                            Origin::Foreground(Authority::StandIn)
+                        } else {
+                            Origin::Local
+                        },
+                    )
+                })
                 .ok_or_else(|| Box::new(not_signed_in_refusal())),
         }
     }
@@ -449,9 +474,23 @@ impl Ingress {
             Err(refusal) => return finish(&known, *refusal),
         };
         let name = name_under(&host, &self.domain);
-        let user = match self.signed_in(&parts, stated, name, port).await {
-            Ok(user) => user,
-            Err(refusal) => return finish(&known, *refusal),
+        let dispatch = parts.extensions.remove::<Dispatch>();
+        let (user, origin) = if let Some(dispatch) = &dispatch {
+            if Some(dispatch.claim.application.as_str()) != name
+                || dispatch.user.id != dispatch.claim.user
+            {
+                return finish(&known, no_application());
+            }
+            // Ingress owns the User and the bounded event for this attempt.
+            (
+                dispatch.user.clone(),
+                Origin::Job(dispatch.claim.event.clone()),
+            )
+        } else {
+            match self.foreground(&parts, stated, name, port).await {
+                Ok(identity) => identity,
+                Err(refusal) => return finish(&known, *refusal),
+            }
         };
         // After the sign-in: a request from another origin than the
         // Application's own is refused, its code not run.
@@ -614,7 +653,22 @@ impl Ingress {
             .get(CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok())
             .and_then(|text| text.trim().parse::<u64>().ok());
+        if let Some(dispatch) = dispatch {
+            let Ok(job) = crate::resource_name::ResourceName::new(&dispatch.claim.event.name)
+            else {
+                return finish(&known, no_application());
+            };
+            if !serving.declared.jobs.contains(&job) {
+                return finish(&known, no_application());
+            }
+            match dispatch.claim.begin(&dispatch.database, &id).await {
+                Ok(true) => {}
+                Ok(false) => return finish(&known, not_signed_in_refusal()),
+                Err(_) => return finish(&known, unavailable()),
+            }
+        }
         let in_flight = Arc::new(InFlight {
+            origin,
             request: Arc::clone(&id),
             user,
             application: serving.application.clone(),
@@ -938,6 +992,9 @@ impl Ingress {
         // made now and handed over without waiting, before the request
         // record. The head is decided now; a body it streams goes on after
         // this, and the records do not wait for it.
+        if matches!(in_flight.origin, Origin::Job(_)) {
+            response.extensions_mut().insert(Attempted);
+        }
         if ran {
             self.logs.request_ended(
                 &in_flight,
@@ -953,6 +1010,19 @@ impl Ingress {
         finish(&known, response)
     }
 }
+
+/// Internal request extension; no path, header or body constructs one.
+#[derive(Clone)]
+pub(crate) struct Dispatch {
+    pub user: User,
+    pub claim: Arc<Claim>,
+    pub database: Arc<crate::platform_db::PlatformDatabase>,
+}
+
+/// Present on every reply after the durable start, including a runner
+/// refusal. Before it a transient failure spends no attempt.
+#[derive(Clone)]
+pub(crate) struct Attempted;
 
 /// The one label a lower-case `host` has under `domain` (`api` for
 /// `api.<domain>`); `None` for the domain itself, for a deeper name and for
