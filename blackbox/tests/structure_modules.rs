@@ -1,8 +1,8 @@
 //! The modules of each of the three crates of the executable (`vibe`,
 //! `vibe-protocol`, `vibe-engine`) depend one way only
 //! (`docs/architecture/module-map.md`): a module depends on modules listed
-//! before it in that crate's list, except inside a cycle the file allows by
-//! name.
+//! before it in that crate's list, except for individual directed dependencies
+//! named in the map.
 //!
 //! The file is the one statement of the orders; this test reads it and the
 //! sources (`crates/vibe/src`, `crates/protocol/src`, `crates/engine/src`)
@@ -26,30 +26,40 @@ use std::path::Path;
 mod support;
 use support::{root, rust_files};
 
-/// The names in backticks at the head of each `- ` line between the two
-/// markers `<!-- <name>:begin -->` and `<!-- <name>:end -->`, line by line.
-fn marked_lines(map: &str, name: &str) -> Vec<Vec<String>> {
+/// Entries between a pair of markers in the module map.
+fn marked_lines<'a>(map: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
     let begin = format!("<!-- {name}:begin -->");
     let end = format!("<!-- {name}:end -->");
-    let from = map
-        .find(&begin)
+    let (_, rest) = map
+        .split_once(&begin)
         .unwrap_or_else(|| panic!("no {begin} in the map"));
-    let to = map
-        .find(&end)
+    let (section, _) = rest
+        .split_once(&end)
         .unwrap_or_else(|| panic!("no {end} in the map"));
-    map[from + begin.len()..to]
+    section
         .lines()
-        .filter(|line| line.starts_with("- "))
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
         .map(|line| {
-            // The names are before the first colon: "- `a`, `b`: why".
-            let head = line.split(": ").next().unwrap();
-            head.split('`')
-                .skip(1)
-                .step_by(2)
-                .map(str::to_owned)
-                .collect()
+            line.strip_prefix("- ")
+                .unwrap_or_else(|| panic!("expected a list entry in the map, got {line}"))
         })
-        .collect()
+}
+
+fn entry(line: &str) -> &str {
+    let (names, reason) = line
+        .split_once(": ")
+        .unwrap_or_else(|| panic!("missing explanation for {line}"));
+    assert!(!reason.trim().is_empty(), "missing explanation for {line}");
+    names
+}
+
+/// Compare sorted lists so even a repeated exception fails. The observed
+/// entries have one canonical spelling, with the direction included.
+fn exceptions<'a>(map: &'a str, name: &str) -> Vec<&'a str> {
+    let mut entries: Vec<_> = marked_lines(map, name).map(entry).collect();
+    entries.sort_unstable();
+    entries
 }
 
 /// A module's code: its lines without comments, up to the test module that
@@ -186,13 +196,14 @@ fn depends_only_on_modules_listed_before(krate: &Crate) {
     let map_path = repository.join("docs/architecture/module-map.md");
     let map = fs::read_to_string(&map_path).unwrap();
     let order: Vec<String> = marked_lines(&map, krate.order)
-        .into_iter()
-        .map(|mut names| {
-            assert_eq!(names.len(), 1, "one module a line of the order: {names:?}");
-            names.remove(0)
+        .map(entry)
+        .map(|name| {
+            name.strip_prefix('`')
+                .and_then(|name| name.strip_suffix('`'))
+                .unwrap_or_else(|| panic!("expected a module name, got {name}"))
+                .to_owned()
         })
         .collect();
-    let cycles = marked_lines(&map, krate.cycles);
     let dependences = dependences(&repository.join(krate.source));
     let source = krate.source;
 
@@ -213,60 +224,20 @@ fn depends_only_on_modules_listed_before(krate: &Crate) {
         .enumerate()
         .map(|(index, name)| (name.as_str(), index))
         .collect();
-    let together = |a: &str, b: &str| {
-        cycles
-            .iter()
-            .any(|cycle| cycle.iter().any(|m| m == a) && cycle.iter().any(|m| m == b))
-    };
-    for cycle in &cycles {
-        for module in cycle {
-            assert!(
-                place.contains_key(module.as_str()),
-                "an allowed cycle names {module}, which is not a module of {source}"
-            );
-        }
-    }
-    let mut wrong = Vec::new();
+    let mut backwards = Vec::new();
     for (module, named) in &dependences {
         for other in named {
-            if place[other.as_str()] > place[module.as_str()] && !together(module, other) {
-                wrong.push(format!("{module} -> {other}"));
+            if place[other.as_str()] > place[module.as_str()] {
+                backwards.push(format!("`{module}` → `{other}`"));
             }
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "a module of {source} depends on a module listed after it in \
-         docs/architecture/module-map.md: {wrong:?}. Either what is depended on is in the \
-         wrong module (move it to one both may reach), or the module's place in the list is \
-         wrong; the file says how to tell."
+    backwards.sort_unstable();
+    assert_eq!(
+        backwards,
+        exceptions(&map, krate.cycles),
+        "backward dependencies in {source} must exactly match the directed exceptions in docs/architecture/module-map.md. Move shared code earlier and remove obsolete exceptions."
     );
-}
-
-fn allowed_cycles_are_still_cycles(krate: &Crate) {
-    // An exception that is no longer needed is taken out of the file, so
-    // that the list of them only shrinks.
-    let repository = root();
-    let map = fs::read_to_string(repository.join("docs/architecture/module-map.md")).unwrap();
-    let order: Vec<String> = marked_lines(&map, krate.order)
-        .into_iter()
-        .flatten()
-        .collect();
-    let place = |name: &str| order.iter().position(|m| m == name).unwrap();
-    let dependences = dependences(&repository.join(krate.source));
-    for cycle in marked_lines(&map, krate.cycles) {
-        let backwards = cycle.iter().any(|module| {
-            dependences[module]
-                .iter()
-                .any(|other| cycle.contains(other) && place(other) > place(module))
-        });
-        assert!(
-            backwards,
-            "the modules {cycle:?} of {} no longer depend on each other against the order: \
-             take the line out of docs/architecture/module-map.md",
-            krate.source
-        );
-    }
 }
 
 #[test]
@@ -275,20 +246,39 @@ fn a_module_depends_only_on_modules_listed_before_it() {
 }
 
 #[test]
-fn an_allowed_cycle_is_still_a_cycle() {
-    allowed_cycles_are_still_cycles(&PROGRAM);
+fn only_the_exact_directed_exceptions_are_accepted() {
+    let expected = ["`a` → `b`", "`a` → `c`"];
+    let matches = |entries: &str| {
+        let map = format!("<!-- edges:begin -->\n{entries}\n<!-- edges:end -->");
+        exceptions(&map, "edges") == expected
+    };
+    assert!(matches("- `a` → `c`: why\n- `a` → `b`: uses `x`"));
+    for invalid in [
+        "- `a` → `b`: missing one",
+        "- `a` → `b`: why\n- `a` → `c`: why\n- `a` → `c`: duplicate",
+        "- `b` → `a`: reversed\n- `a` → `c`: why",
+        "- `a` → `b`: why\n- `a` → `d`: unknown",
+        "- `a` → `b`: why\n- `a` → `c`: why\n- `b` → `c`: stale",
+        "- `a`, `b`, `c`: group",
+    ] {
+        assert!(!matches(invalid), "accepted {invalid}");
+    }
+}
+
+#[test]
+#[should_panic(expected = "missing explanation")]
+fn an_exception_needs_a_reason() {
+    entry("`a` → `b`");
 }
 
 #[test]
 fn a_module_of_the_protocol_depends_only_on_modules_listed_before_it() {
     depends_only_on_modules_listed_before(&PROTOCOL);
-    allowed_cycles_are_still_cycles(&PROTOCOL);
 }
 
 #[test]
 fn a_module_of_the_engine_depends_only_on_modules_listed_before_it() {
     depends_only_on_modules_listed_before(&ENGINE);
-    allowed_cycles_are_still_cycles(&ENGINE);
 }
 
 #[test]

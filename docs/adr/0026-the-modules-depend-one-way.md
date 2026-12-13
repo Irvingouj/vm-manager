@@ -31,3 +31,9 @@ A cycle that size means no module can be read, changed or given to an agent with
 ## What it does not do
 
 It is about the top-level modules of one package. It says nothing of what happens inside a module, of the `blackbox` crate (which depends on no product crate, a rule of its own), or of the SDK.
+
+## Addendum of 2026-12-13
+
+The engine split in ADR 0024 left two groups with cycles. A group exception allowed a new dependency inside the group to go unnoticed. For example, Logs could begin depending on the Gateway while both still used the Request runner.
+
+Chosen by the agent for [Record the Rust design, measure execution and pin existing dependency exceptions](https://github.com/Irvingouj/vm-manager/issues/142). The [module map](../architecture/module-map.md) now lists each exceptional direction with its reason. In each product crate, `structure_modules` compares the sorted list of observed dependencies against the order with the sorted list of exceptions. Each dependency must occur exactly once in the list. A reversed, unknown or obsolete entry fails too. The definition of a dependency stays the same. See the [starting measurements](../architecture/functional-baseline.md) for the three directions still present at v0.1.8.

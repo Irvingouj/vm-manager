@@ -101,6 +101,7 @@ fn requests_held_by_their_code_are_answered_disabled_within_a_second_and_their_c
     let held = Duration::from_millis(HELD_MS);
     for (what, (response, at)) in [("plain", &plain_answer), ("page", &page_answer)] {
         let after = at.saturating_duration_since(disabled_at);
+        println!("disable reply to held reply ({what}) {after:?}");
         assert!(
             after <= IN_FLIGHT_ALLOWED && at.duration_since(started) < held,
             "{what}: expected the request in flight answered within 1 s of the disable's `200` ({IN_FLIGHT_ALLOWED:?} allowed on a loaded machine), it was answered {after:?} after it\n{}",
@@ -231,6 +232,7 @@ fn an_open_transaction_is_rolled_back_and_a_running_statement_cancelled() {
     });
     for (what, (response, at)) in [("the transaction", &a), ("the statement", &b)] {
         let after = at.saturating_duration_since(disabled_at);
+        println!("disable reply to held reply ({what}) {after:?}");
         assert!(
             after <= IN_FLIGHT_ALLOWED
                 && at.duration_since(started) < Duration::from_millis(HELD_MS),

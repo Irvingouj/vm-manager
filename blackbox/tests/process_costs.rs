@@ -4,13 +4,9 @@
 //! and an engine process that has answered one request and has none in flight
 //! holds at most 128 MiB.
 //!
-//! Only the fresh Application is timed: a request after an early fall waits
-//! the wait of "An Application that falls again and again", which is not the
-//! cost of a start. Nothing here is hostile. One program of this file at a
-//! time. Red now: the time passes today (the code runs in the program), and
-//! each test fails at the wait for the Application's
-//! `application-process-started` record, which nothing writes yet. Each takes
-//! a few seconds when green.
+//! Compare cold starts with repeated requests to one warm Application.
+//! The warm samples are descriptive. Only cold requests have a time limit
+//! in this contract. Nothing here is hostile. One program at a time.
 
 use std::time::{Duration, Instant};
 
@@ -48,6 +44,7 @@ fn the_first_request_to_an_application_whose_process_is_not_running_is_answered_
             "expected the first request to {name:?} to start its engine process"
         );
     }
+    println!("cold /plain {took:?}");
     let slow: Vec<_> = took
         .iter()
         .filter(|(_, t)| *t > Duration::from_secs(2))
@@ -56,6 +53,21 @@ fn the_first_request_to_an_application_whose_process_is_not_running_is_answered_
         slow.is_empty(),
         "expected the first request to each fresh Application to be answered within 2 seconds, these were not (all: {took:?}): {slow:?}"
     );
+
+    // Nearest ranks for 101 sequential requests to the same engine.
+    let mut warm = [Duration::ZERO; 101];
+    for sample in &mut warm {
+        let began = Instant::now();
+        let answered = vm
+            .request("cost-a", "/plain")
+            .as_user(&alice())
+            .timeout(Duration::from_secs(30))
+            .send();
+        *sample = began.elapsed();
+        answered.expect_status(200);
+    }
+    warm.sort_unstable();
+    println!("warm /plain n=101 median={:?} p95={:?}", warm[50], warm[95]);
 }
 
 #[test]
@@ -70,6 +82,7 @@ fn an_engine_process_that_answered_one_request_and_has_none_in_flight_holds_at_m
     // A second after the answer: a pause, not a wait for anything.
     std::thread::sleep(Duration::from_secs(1));
     let held = resident_bytes(pid).expect("the engine process's memory can be read");
+    println!("idle engine resident plus swap bytes={held}");
     assert!(
         held <= 128 * 1024 * 1024,
         "expected an engine process with one answered request and none in flight to hold at most 128 MiB (resident and swap), it holds {} MiB",

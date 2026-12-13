@@ -13,6 +13,7 @@ The compiler holds that boundary; `blackbox/tests/structure_crates.rs` holds it 
 **A module depends only on modules listed before it.** The list below is in that order: what is at the top knows nothing of the program, what is at the bottom puts the program together.
 
 - A new module is added to the list at the place its dependences allow. The check fails for a module that is not listed, and for a listed one that no longer exists.
+- Each exception below names one dependency from an earlier module to a later one. The check compares these lines exactly with the dependencies against the order. Remove a line as soon as its dependency goes away (ADR 0026).
 - A new dependence that points down the list (on a later module) fails the check. Either the thing depended on is in the wrong module (move it up to where both can reach it: that is how `hex`, `task`, `answer` and the names in `origin` came to be), or the module's place in the list is wrong and can change without making a cycle.
 - What counts as a dependence: a path beginning `crate::<module>` in a module's code, outside comments and outside its `#[cfg(test)]` module at the end of a file.
 - `main.rs` is above everything and is not in the list.
@@ -43,7 +44,7 @@ The compiler holds that boundary; `blackbox/tests/structure_crates.rs` holds it 
 <!-- engine-order:end -->
 
 <!-- engine-cycles:begin -->
-- `host`, `local`: the threads (`local`) hand each request to the host (`host::EngineHostOps`), and the host reserves a call's size against the request's bound, which the threads keep (`local::RequestCallBounds`). They were one module, `engine`, before the engine became a crate of its own.
+- `host` → `local`: the host reserves a call's size against the request's bound (`local::RequestCallBounds`) and holds the reservation (`local::RequestCallHold`).
 <!-- engine-cycles:end -->
 
 ## The order of `vibe`
@@ -132,12 +133,11 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `tool`: the same program run as the Builder's command-line tool.
 <!-- module-order:end -->
 
-## Cycles that are allowed, and why
-
-The modules of one line may depend on each other in any direction. Nothing else may.
+## Dependencies against the order in `vibe`
 
 <!-- module-cycles:begin -->
-- `app_logs`, `gateway`, `runner`: a request in flight (`runner::InFlight`) is what the gateway decides an operation against and what Logs collects into, and the runner starts both. The runner is being split by ADR 0024 (a process per Application); the cycle is taken apart after that work, not across it.
+- `app_logs` → `runner`: The Logs writer takes the collected entries and the request's identity from `runner::InFlight`.
+- `gateway` → `runner`: operations borrow `runner::InFlight` for the Trusted context and the resources held for a request.
 <!-- module-cycles:end -->
 
 ## Who owns which state

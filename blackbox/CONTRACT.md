@@ -5211,3 +5211,9 @@ ADR 0044. The product owner requires both kinds of work, including every retry, 
 ### Delivery
 
 Persist work in the platform database. A due occurrence may be repeated after a crash, so make effects idempotent using the run id. At most one attempt of a job at a time. Coalesce missed ticks to one, never replay a backlog. Chosen by the agent: at most 4 executions at once per installation; at most 100 live jobs per User per Application, 1000 per Application and 10000 for the installation (`409 too-many`). Keep at most 100 terminal jobs per User per Application for up to 7 days. Recover interrupted attempts after a bounded lease. No more than 3 attempts of an occurrence; retry failure after 1 and 5 seconds. A definitive loss of authority blocks the job without automatic retry. Successful recurring work queues the next occurrence. Application code and all effects stay within the same ordinary operation limits. The User can see the state and reason without the payload, provider response, exception text or credentials.
+
+## Functional Rust architecture
+
+The module order and exceptions in [the module map](../docs/architecture/module-map.md) are checked for each product crate. Each exception names **one directed dependency** from an earlier module to a later module, written as `source` → `target` with a reason. The complete set must equal the observed backward dependencies. A group of modules grants no blanket exception. Missing, duplicate, reversed, unknown and obsolete exceptions fail the check.
+
+The comparison workload uses real requests. Record cold and warm latency, idle engine resident memory plus swap, and elapsed time from an administrator's disable response to the replies to held requests. Keep the existing limits, bounded fixtures and assertions. Measurements describe a particular run and impose no new timing thresholds.

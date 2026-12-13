@@ -1,0 +1,28 @@
+---
+status: accepted
+---
+
+# Domain decisions and their execution
+
+The [functional Rust refactoring](../architecture/functional-rust-refactoring.md) starts with Jobs. A retry has one meaning for the Scheduler, the owner resuming a Job and a worker recovering a lease. If each determines the next attempt from its own subset of columns, a resume can lose the occurrence or skip the retry deadline. Technical decisions below were chosen by the agent.
+
+## Decision
+
+**Give each decision one home.** Parse incoming and stored values into domain types at the boundary. Keep constructors private where callers could bypass a rule. A row can contain valid columns in an impossible combination. Reject that combination before making a decision. Keep existing encodings and refusal words in their adapters (ADRs 0029, 0032 and 0036–0040).
+
+**Separate what can happen from the work of making it happen.** A pure function takes domain values, including observed time and generated identifiers where needed, and returns a specific next state or refusal. Keep the clock, randomness, logging, network and database in the caller. The caller retains the lock or uses a conditional write that proves the observations still apply. For Jobs, use database time and fence writes by lease and revision. A failed fence gives the previous worker no right to change a replacement's state.
+
+**Choose a representation that enforces the order.** Use exhaustive enums for states read at runtime. A Job's schedule, its occurrence and each attempt have different lifetimes. A paused Job can still have a worker, so model occupancy independently. For a sequence the compiler can check, make the next step consume the preceding result. For instance, execution accepts only prepared work. Keep each such interface local to the feature. A shared state machine framework would obscure which transitions and resources each feature allows.
+
+**Bind permission to the checked facts.** Only the component that performed a check may issue its proof. Borrow the proof within that scope or consume it once with the exact operation and target it approves. Keep authorization live where it can change. In particular a Job's next attempt checks the original User again, and each Resource operation checks its Grant (ADR 0044). A Secret stays hidden until the platform sends an approved call to the bound destination (ADRs 0033 and 0043).
+
+**Transfer responsibility with the value.** Keep one owner of a permit, lease, transaction, task or stream. Move responsibility to the response when it outlives Application code. Release synchronous resources on drop and keep bounded asynchronous cleanup under an owner with a deadline. Reconcile uncertain commits with durable records after a crash. Preserve process isolation, the direction of dependencies, and Limits (ADRs 0024, 0026 and 0042).
+
+## How to check it
+
+[Testing Decisions](https://github.com/Irvingouj/vm-manager/issues/22) and [the repository rules](../../AGENTS.md) extend the existing test seams for this work in two places.
+
+- Directly test **pure Job transitions**. Tables cover exact instants at a retry boundary. Generate bounded, reproducible sequences of events and check independent invariants after each step. For example, keep a history of dispatched attempts by occurrence and check the budget, stable scheduled time and distinct request ids. Include the event sequence in a failure. Derive expectations independently of the transition functions.
+- Use **paired Rust examples** for critical identifier, execution order, authority and ownership boundaries. Compile the permitted use. Change just the operation under test, such as interchanging a Job id and a run id, and check the expected compiler rejection. A broken import must fail the test suite. Keep examples with the product interface and preserve its visibility.
+
+Start with deterministic enumeration and Rust's own compiler diagnostics. Consider a generator with shrinking or a diagnostic harness when a concrete case needs it. These checks supplement real Application, Postgres and HTTP observations. The compiler cannot establish freshness, crash recovery, timing or contention. Keep the black-box rig independent, retain its caps, and check cost against the [baseline](../architecture/functional-baseline.md).
