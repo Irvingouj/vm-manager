@@ -5373,3 +5373,11 @@ Before any migration runs, validate the entire pending suffix of the Version's l
 A run can request commit only after applying and checking each migration, checking the record read back, preserving the pending structure and disabling the migration role's password in the transaction. Errors and cancellation keep the existing bounded cleanup, refusal text, Change history and previous serving Version guarantees. The separate timeout for closing the role still applies.
 
 The parser has an owner even when a migration exhausts its deadline. Bound outstanding parses to the same eight places as deployments. Do not start a ninth parse or let a late result apply any SQL.
+
+### A migration commit whose answer is lost
+
+A missing commit reply cannot establish rollback. Compare the durable record of migrations with the expected record before reapplying anything or promoting pending structure. A committed suffix cannot run again. A suffix that rolled back may be applied on the next deployment. A conflicting record still fails the existing continuation check. If the outcome cannot yet be established, keep pending evidence for recovery and preserve the serving Version. The next successful deployment or restart must agree with the database, including structure, Change history and migration order.
+
+When the platform loses the migration transaction's reply it preserves the existing refusal and does not publish a Version on that basis. While time remains, try to resolve the result from a fresh session after the transaction has ended, still holding the turn for comparing structure. A matching record settles the pending structure. If the read cannot finish in time the durable evidence is still there on the next comparison. Failure of the settlement itself keeps the existing log and recovery behavior. No successful commit incurs an extra round trip to establish its outcome.
+
+Settlement can promote only the pending structure for the migration record that was confirmed. If the pending record changed before settlement, leave it untouched and report `own-database-structure-not-kept` for the missing promotion.

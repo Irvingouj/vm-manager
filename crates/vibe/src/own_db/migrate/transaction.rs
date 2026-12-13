@@ -3,18 +3,36 @@
 //! comparison turn and a role with its password removed.
 
 use std::ops::ControlFlow;
+use std::time::Duration;
 
 use tokio::sync::MutexGuard;
+use tokio::time::Instant;
+use tokio_postgres::error::{Severity, SqlState};
+use tokio_postgres::{Error, IsolationLevel};
 
 use crate::executor::RewriteToken;
 use crate::platform_db::{Client, Transaction};
 
-use super::plan::Pending;
+use super::plan::{Evidence, Pending};
 use super::{
     Budget, CLOSE_TIMEOUT, Deployment, FromRow, Learnt, MIGRATIONS_LOCK, Migration, OwnDatabases,
-    Problem, REWRITE_END, Ran, Rewrites, Round, Session, StructureNotKept, TransactionKey, log,
-    read_record, record_digest, steps, structure_rows, timed_out, unavailable,
+    Problem, REWRITE_END, Ran, Rewrites, Round, Session, StructureNotKept, TransactionKey,
+    ensure_time, failed, log, read_record, record_digest, steps, structure_rows, timed_out,
+    unavailable, within,
 };
+
+/// A lost reply must leave time for closing the migration role.
+const RECOVERY_LIMIT: Duration = Duration::from_secs(2);
+
+async fn lock(transaction: &Transaction<'_>) -> Result<(), Error> {
+    transaction
+        .execute(
+            "SELECT pg_catalog.pg_advisory_xact_lock($1)",
+            &[&MIGRATIONS_LOCK],
+        )
+        .await?;
+    Ok(())
+}
 
 pub(super) async fn attempt(
     client: &mut Client,
@@ -61,12 +79,7 @@ impl<'c, 'a> Locked<'c, 'a> {
             cancel: client.cancel_token(),
         };
         let transaction = budget.host(client.transaction()).await?;
-        budget
-            .host(transaction.execute(
-                "SELECT pg_catalog.pg_advisory_xact_lock($1)",
-                &[&MIGRATIONS_LOCK],
-            ))
-            .await?;
+        budget.host(lock(&transaction)).await?;
         let applied = budget.host(read_record(&transaction)).await?;
         let Some(pending) = deployment.plan.under_lock(&applied)? else {
             // Nothing to write. Release the lock with this transaction.
@@ -172,6 +185,7 @@ impl<'c, 'a> Applied<'c, 'a> {
             owner: self.locked.owner,
             deployment: self.locked.deployment,
             last: self.last,
+            pending: self.locked.pending,
             digest: record_digest(record.iter().map(|row| &row.recorded)),
         })
     }
@@ -181,6 +195,7 @@ struct Verified<'c, 'a> {
     owner: Owner<'c>,
     deployment: &'a Deployment<'a>,
     last: &'a Migration,
+    pending: Pending<'a>,
     digest: String,
 }
 
@@ -193,6 +208,7 @@ impl<'c, 'a> Verified<'c, 'a> {
             owner,
             deployment,
             last,
+            pending,
             digest,
         } = self;
         let known = deployment.known;
@@ -223,39 +239,148 @@ impl<'c, 'a> Verified<'c, 'a> {
             .await?;
         Ok(ReadyToCommit {
             owner,
-            deployment,
-            databases,
             last,
-            digest,
-            _comparing: comparing,
+            pending,
+            settlement: Settlement {
+                deployment,
+                databases,
+                digest,
+                _comparing: comparing,
+            },
         })
     }
 }
 
 struct ReadyToCommit<'c, 'a> {
     owner: Owner<'c>,
-    deployment: &'a Deployment<'a>,
-    databases: &'a OwnDatabases,
     last: &'a Migration,
-    digest: String,
-    _comparing: MutexGuard<'a, ()>,
+    pending: Pending<'a>,
+    settlement: Settlement<'a>,
+}
+
+/// The reply determines what we can tell the sender. A fresh reading
+/// can resolve the database state without changing that answer.
+enum Commit {
+    Acknowledged,
+    RolledBack(Problem),
+    Uncertain(Problem),
+}
+
+impl Commit {
+    fn reply(result: Option<Result<(), Error>>, last: &Migration) -> Self {
+        match result {
+            Some(Ok(())) => Self::Acknowledged,
+            Some(Err(error)) if rejected(&error) => Self::RolledBack(failed(last, &error)),
+            Some(Err(error)) => Self::Uncertain(unavailable(&error)),
+            None => Self::Uncertain(timed_out()),
+        }
+    }
+}
+
+/// A FATAL response can arrive after local commit. A connection error
+/// (SQLSTATE class 08) or unknown statement completion says nothing about
+/// rollback either. Never expose a disconnect message as a migration error.
+fn rejected(error: &Error) -> bool {
+    error.as_db_error().is_some_and(|db| {
+        db.parsed_severity() == Some(Severity::Error)
+            && !db.code().code().starts_with("08")
+            && !matches!(
+                *db.code(),
+                SqlState::T_R_STATEMENT_COMPLETION_UNKNOWN
+                    | SqlState::ADMIN_SHUTDOWN
+                    | SqlState::CRASH_SHUTDOWN
+                    | SqlState::CANNOT_CONNECT_NOW
+            )
+    })
 }
 
 impl ReadyToCommit<'_, '_> {
     async fn finish(self) -> Result<(), Problem> {
-        // Attribute any deferred failure to the last migration. For an
-        // unknown result the pending comparison stays in place.
-        self.owner
-            .budget
-            .migration(self.last, self.owner.transaction.commit())
-            .await?;
-        let known = self.deployment.known;
-        let settled = tokio::time::timeout(
-            CLOSE_TIMEOUT,
-            self.databases.settle_pending(known.number, &self.digest),
+        let budget = self.owner.budget;
+        ensure_time(budget.deadline)?;
+        let reply = within(
+            budget.deadline,
+            &budget.cancel,
+            self.owner.transaction.commit(),
         )
-        .await
-        .unwrap_or_else(|_| Err(Problem::timed_out(steps::STRUCTURE_KEEP, CLOSE_TIMEOUT)));
+        .await;
+        match Commit::reply(reply, self.last) {
+            Commit::Acknowledged => {
+                self.settlement.settle(Instant::now() + CLOSE_TIMEOUT).await;
+                Ok(())
+            }
+            Commit::RolledBack(problem) => Err(problem),
+            Commit::Uncertain(problem) => {
+                let until = budget.deadline.min(Instant::now() + RECOVERY_LIMIT);
+                self.settlement.reconcile(&self.pending, until).await;
+                Err(problem)
+            }
+        }
+    }
+}
+
+/// Keep comparisons out between the pending write and the end of any
+/// recovery attempt. A digest qualifies every promotion of pending data.
+struct Settlement<'a> {
+    deployment: &'a Deployment<'a>,
+    databases: &'a OwnDatabases,
+    digest: String,
+    _comparing: MutexGuard<'a, ()>,
+}
+
+impl Settlement<'_> {
+    async fn reconcile(&self, pending: &Pending<'_>, until: Instant) {
+        if ensure_time(until).is_err() {
+            return;
+        }
+        let evidence = match tokio::time::timeout_at(until, self.read_back(pending)).await {
+            Ok(Ok(evidence)) => evidence,
+            Ok(Err(_)) | Err(_) => Evidence::Inconclusive,
+        };
+        match evidence {
+            Evidence::Complete => self.settle(until).await,
+            // A rollback leaves the previous structure in force. An
+            // inconclusive read leaves the digest for a later comparison.
+            Evidence::Previous | Evidence::Inconclusive => {}
+        }
+    }
+
+    async fn read_back(&self, pending: &Pending<'_>) -> Result<Evidence, Problem> {
+        let known = self.deployment.known;
+        let names = self.databases.names(known.number)?;
+        let mut connection = self.databases.connect_platform(&names, known).await?;
+        let transaction = connection
+            .client_mut()
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .read_only()
+            .start()
+            .await
+            .map_err(|e| unavailable(&e))?;
+        // The previous session may still be committing. The snapshot
+        // for the record must be taken after the lock wait has ended.
+        lock(&transaction).await.map_err(|e| unavailable(&e))?;
+        let record = read_record(&transaction)
+            .await
+            .map_err(|e| unavailable(&e))?;
+        transaction.rollback().await.map_err(|e| unavailable(&e))?;
+        Ok(pending.evidence(&record))
+    }
+
+    async fn settle(&self, until: Instant) {
+        let known = self.deployment.known;
+        let remaining = until.saturating_duration_since(Instant::now());
+        let timed_out = || Problem::timed_out(steps::STRUCTURE_KEEP, remaining);
+        let settled = if remaining.is_zero() {
+            Err(timed_out())
+        } else {
+            tokio::time::timeout_at(
+                until,
+                self.databases.settle_pending(known.number, &self.digest),
+            )
+            .await
+            .unwrap_or_else(|_| Err(timed_out()))
+        };
         match settled {
             Ok(()) => known.mark_compared(),
             Err(problem) => log::report(&StructureNotKept {
@@ -263,6 +388,5 @@ impl ReadyToCommit<'_, '_> {
                 problem: problem.step(),
             }),
         }
-        Ok(())
     }
 }

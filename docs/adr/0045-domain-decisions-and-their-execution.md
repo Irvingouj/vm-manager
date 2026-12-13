@@ -84,6 +84,18 @@ Only the transaction module owns the write transaction. A learning run must fini
 
 The existing 45 second budget includes the turn, parsing, retries, locks and commit. Database cancellation keeps its grace period. Post-commit settlement and closing the role retain their separate ten second bounds. The task sending the Version owns this cleanup even after the caller disconnects.
 
+## Losing the answer to a migration commit, 2026-12-13
+
+Chosen by the agent for [Reconcile unknown migration commits before settlement](https://github.com/Irvingouj/vm-manager/issues/159).
+
+The reply to COMMIT controls the Version's answer. An acknowledgement permits publication and requires no further read. A definite SQL rejection means rollback. A timeout, broken connection, fatal response or SQLSTATE reporting uncertain completion leaves the outcome unknown. Even a successful read after losing the reply preserves the refusal and the previous serving Version.
+
+While holding the comparison turn, the migrator can spend at most two seconds of the remaining migration budget on recovery, including opening the connection and settling the pending structure. This short limit leaves the role's independent cleanup bound unchanged. The platform role opens a fresh read-only transaction at READ COMMITTED and takes the same advisory lock as the writer. A separate statement then observes the record after the writer has finished. The read transaction ends before settlement.
+
+Compare positions, names, recorded hashes and hashes of the stored SQL against the same plan used before commit. The complete expected list confirms commit. The exact prior prefix confirms rollback. A different record or an unavailable reading cannot establish either outcome. Recovery never runs migration SQL. The next deployment still checks the recorded prefix under lock before applying a suffix.
+
+Only a matching record can promote the pending structure. Immediate settlement and a later comparison after interruption use the same conditional update keyed by Application and pending digest. A rollback leaves the previous structure in force. An uncertain outcome retains the existing durable evidence for the next comparison. This uses the stored digest and schema already in v0.1.8.
+
 ## How to check it
 
 [Testing Decisions](https://github.com/Irvingouj/vm-manager/issues/22) and [the repository rules](../../AGENTS.md) extend the existing test seams for this work in two places.

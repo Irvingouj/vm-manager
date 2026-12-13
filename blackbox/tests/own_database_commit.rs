@@ -1,0 +1,254 @@
+//! Control the reply after Postgres has committed locally and is waiting
+//! for synchronous replication. Only a disposable, private Postgres and
+//! its migration role participate. Each run writes one row, creates one
+//! table and runs one capped program at a time.
+
+use std::time::Duration;
+
+use blackbox::changed_outside::capture_checks;
+use blackbox::history::{APP, Change, SHIPPED_WITHIN, assert_change, history_tables};
+use blackbox::lost_answer::HeldPostgres;
+use blackbox::out_of_reach::version_request;
+use blackbox::own_database::{Migration, Own, comment_of, literal};
+use blackbox::people::alice;
+use blackbox::sql::Sql;
+use blackbox::{INSTALLER, Request, Response, VmOptions, assert_api_error, wait};
+use serde_json::json;
+
+const NAME: &str = "0001_change";
+const POLL: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    LostReply,
+    Disconnected,
+    Superseded,
+    SupersededWithLostReply,
+}
+
+impl Scenario {
+    fn superseded(self) -> bool {
+        matches!(self, Self::Superseded | Self::SupersededWithLostReply)
+    }
+}
+
+#[test]
+fn the_pending_structure_is_settled_before_answering_a_lost_commit() {
+    deploy(Scenario::LostReply);
+}
+
+#[test]
+fn losing_the_commit_and_the_read_back_keeps_the_evidence_for_recovery() {
+    deploy(Scenario::Disconnected);
+}
+
+#[test]
+fn a_confirmed_commit_cannot_promote_a_superseded_pending_record() {
+    deploy(Scenario::Superseded);
+}
+
+#[test]
+fn a_lost_reply_cannot_promote_a_superseded_pending_record() {
+    deploy(Scenario::SupersededWithLostReply);
+}
+
+fn deploy(scenario: Scenario) {
+    let postgres = HeldPostgres::start();
+    // HeldPostgres normally holds platform writes too. Restore the rig's
+    // asynchronous default before the platform opens any connection.
+    postgres
+        .superuser()
+        .batch("ALTER ROLE CURRENT_USER RESET synchronous_commit");
+    let platform = postgres.platform("vm_platform_commit");
+    let own = Own::start_with(&VmOptions::new().memory_cap_mib(768).platform(&platform));
+    own.create(APP);
+    own.send_ok(APP, &[history_tables()]);
+    let state = Sql::connect(platform.url()).unwrap();
+    let db = state
+        .value(&format!(
+            "SELECT datname FROM pg_database WHERE shobj_description(oid, 'pg_database') = {}",
+            literal(&comment_of(APP))
+        ))
+        .expect("the Application's own database");
+    assert!(
+        db.starts_with("vm_platform_commit_app_")
+            && db.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    );
+    let list = [
+        history_tables(),
+        Migration::new(
+            NAME,
+            &[
+                "CREATE TABLE added (id integer PRIMARY KEY);",
+                "SET LOCAL synchronous_commit = on;",
+                "UPDATE parents SET name = 'committed once' WHERE id = 1;",
+            ],
+        ),
+    ];
+    let request = version_request(&own, APP, &list, Duration::from_secs(45));
+    let (reply, pending) = interrupt(&postgres, &state, &db, request, scenario);
+    let app = Sql::connect(&postgres.postgres().url(&db)).unwrap();
+    let record = || app.batch("SELECT m::text FROM vm.migrations m ORDER BY 1");
+    let committed = record();
+    assert_eq!(committed.len(), 2);
+    assert_eq!(
+        app.value("SELECT name FROM parents WHERE id=1").as_deref(),
+        Some("committed once")
+    );
+    assert_eq!(
+        app.value("SELECT count(*) FROM added").as_deref(),
+        Some("0")
+    );
+    let serving = if scenario == Scenario::Superseded {
+        reply.expect_status(201);
+        assert_eq!(own.version_numbers(APP), [1, 2]);
+        2
+    } else {
+        assert_api_error(&reply, 503, "unavailable");
+        assert_eq!(own.version_numbers(APP), [1]);
+        1
+    };
+    if scenario.superseded() {
+        own.vm.records_of(&reply);
+        let events = own
+            .vm
+            .records()
+            .into_iter()
+            .filter(|r| r["event"] == "own-database-structure-not-kept" && r["application"] == APP)
+            .count();
+        assert_eq!(events, 1, "the missing promotion must be reported once");
+    }
+    assert_eq!(own.serving(&alice(), APP), serving);
+    let conflicting = [
+        history_tables(),
+        Migration::new(NAME, &["UPDATE parents SET name = 'other';"]),
+    ];
+    assert_api_error(&own.send(APP, &conflicting), 409, "migrations-diverged");
+    let own = Own {
+        vm: own.vm.restart(),
+    };
+    assert_eq!(own.send_ok(APP, &list)["number"], serving + 1);
+    assert_eq!(own.serving(&alice(), APP), serving + 1);
+    assert_eq!(record(), committed);
+    assert!(capture_checks(&own, APP).is_empty());
+    assert_eq!(
+        state
+            .value("SELECT count(*) FROM own_database_states WHERE pending IS NOT NULL")
+            .as_deref(),
+        Some("0")
+    );
+    assert_history(&app, &state);
+    assert_eq!(
+        pending,
+        scenario != Scenario::LostReply,
+        "pending at the deployment reply"
+    );
+}
+
+/// A local COMMIT is durable while SyncRep still holds its reply.
+/// For a lost reply terminate only that backend before releasing the hold.
+fn interrupt(
+    postgres: &HeldPostgres,
+    state: &Sql,
+    db: &str,
+    request: Request,
+    scenario: Scenario,
+) -> (Response, bool) {
+    postgres.hold();
+    let pending = || {
+        state
+            .value("SELECT (pending IS NOT NULL)::text FROM own_database_states")
+            .expect("the installation tracks one Application")
+            == "true"
+    };
+    let answer = std::thread::scope(|scope| {
+        let sender = scope.spawn(move || request.try_send());
+        let waiting = wait::poll_until(
+            Duration::from_secs(8),
+            POLL,
+            || {
+                state.value(&format!(
+                    "SELECT pid::text FROM pg_stat_activity
+                WHERE datname='{db}' AND usename='{db}_owner'
+                AND wait_event='SyncRep' AND query ILIKE 'COMMIT%'"
+                ))
+            },
+            |pid| pid.is_some() || sender.is_finished(),
+        );
+        if let Some(pid) = waiting.as_ref() {
+            assert!(pending(), "the pending structure must precede COMMIT");
+            if scenario == Scenario::Disconnected {
+                state.batch(&format!("ALTER DATABASE {db} ALLOW_CONNECTIONS false"));
+            }
+            if scenario.superseded() {
+                state.batch(
+                    "CREATE TEMP TABLE original AS
+                       SELECT pending, pending_record,
+                         CASE WHEN left(pending_record,1) = '0' THEN '1' ELSE '0' END
+                           || substr(pending_record, 2) AS replacement
+                       FROM own_database_states;
+                     UPDATE own_database_states SET pending_record = original.replacement FROM original"
+                );
+            }
+            if scenario == Scenario::Superseded {
+                postgres.let_through();
+            } else {
+                let pid = pid.parse::<i32>().unwrap();
+                assert_eq!(
+                    state
+                        .value(&format!("SELECT pg_terminate_backend({pid})::text"))
+                        .as_deref(),
+                    Some("true")
+                );
+            }
+        } else {
+            postgres.let_through();
+        }
+        let reply = sender.join().unwrap().expect("deployment reply");
+        assert!(
+            waiting.is_some(),
+            "no held COMMIT, deployment answered {}",
+            reply.status
+        );
+        reply
+    });
+    // Observe before any request can cause a new comparison.
+    let observed = pending();
+    if scenario.superseded() {
+        // Restore only if both the substituted digest and structure survived untouched.
+        let restored = state.batch("UPDATE own_database_states s SET pending_record = o.pending_record FROM original o
+             WHERE s.pending_record = o.replacement AND s.pending::text = o.pending::text RETURNING 1");
+        assert_eq!(
+            restored.len(),
+            1,
+            "the replacement evidence must survive settlement"
+        );
+    }
+    if scenario != Scenario::Superseded {
+        postgres.let_through();
+    }
+    if scenario == Scenario::Disconnected {
+        state.batch(&format!("ALTER DATABASE {db} ALLOW_CONNECTIONS true"));
+    }
+    (answer, observed)
+}
+
+fn assert_history(app: &Sql, state: &Sql) {
+    assert!(wait::eventually_every(SHIPPED_WITHIN, POLL, || {
+        app.value("SELECT count(*) FROM vm.outbox").as_deref() == Some("0")
+    }));
+    let changes = state.batch("SELECT to_jsonb(h)::text FROM change_history h ORDER BY h.id");
+    assert_eq!(changes.len(), 1);
+    assert_change(
+        &serde_json::from_str(changes[0][0].as_deref().unwrap()).unwrap(),
+        &Change::by_migration(INSTALLER, NAME)
+            .on("public", "parents")
+            .update(
+                json!({"id":1}),
+                json!({"id":1,"name":"made by 0000"}),
+                json!({"id":1,"name":"committed once"}),
+                json!(["name"]),
+            ),
+        "committed once despite a missing acknowledgement",
+    );
+}

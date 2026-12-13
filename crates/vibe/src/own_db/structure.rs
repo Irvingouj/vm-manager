@@ -93,7 +93,7 @@ impl OwnDatabases {
                 pending: Some((pending, pending_record)),
                 ..
             }) if pending_record == record => {
-                self.keep(known.number, &pending).await?;
+                self.settle_pending(known.number, &record).await?;
                 pending
             }
             Some(kept) => kept.tables,
@@ -266,7 +266,8 @@ impl OwnDatabases {
     /// The migrations whose record is `record` were committed: what was
     /// pending is what the own database is.
     pub(super) async fn settle_pending(&self, number: i64, record: &str) -> Result<(), Problem> {
-        self.platform
+        let changed = self
+            .platform
             .pool()
             .run(async |client: &mut Client| {
                 client
@@ -280,8 +281,12 @@ impl OwnDatabases {
                     .map_err(DbError::from)
             })
             .await
-            .map(|_| ())
-            .map_err(|e| Problem::unavailable(steps::STRUCTURE_KEEP, &e))
+            .map_err(|e| Problem::unavailable(steps::STRUCTURE_KEEP, &e))?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err(Problem::internal(steps::STRUCTURE_KEEP))
+        }
     }
 
     /// Keeps what `number`'s own database's structure is now, read as its

@@ -77,6 +77,14 @@ impl<'m> Statement<'m> {
     }
 }
 
+/// Only a complete record passes verification. In a fresh session the
+/// exact prior prefix also establishes that the suffix was rolled back.
+pub(super) enum Evidence {
+    Complete,
+    Previous,
+    Inconclusive,
+}
+
 /// Always nonempty. Application and recording visit exactly the same
 /// checked entries, with positions relative to the original Version.
 pub(super) struct Pending<'a> {
@@ -98,9 +106,13 @@ impl<'a> Pending<'a> {
         std::iter::once(self.first).chain(self.rest)
     }
 
-    pub(super) fn verify(&self, record: &[AppliedRow]) -> Result<(), Problem> {
-        if record.len() == self.expected.len()
-            && record
+    pub(super) fn evidence(&self, record: &[AppliedRow]) -> Evidence {
+        let len = record.len();
+        if len != self.expected.len() && len != self.first.position {
+            return Evidence::Inconclusive;
+        }
+        let matches =
+            record
                 .iter()
                 .zip(self.expected)
                 .enumerate()
@@ -108,13 +120,24 @@ impl<'a> Pending<'a> {
                     usize::try_from(row.place) == Ok(index)
                         && row.recorded.matches(expected)
                         && row.sql_sha256 == expected.sha256
-                })
-        {
-            Ok(())
+                });
+        if !matches {
+            Evidence::Inconclusive
+        } else if len == self.expected.len() {
+            Evidence::Complete
         } else {
-            Err(Problem::internal(steps::MIGRATE.said(
-                "applying migrations: the record of migrations did not read back as written",
-            )))
+            Evidence::Previous
+        }
+    }
+
+    pub(super) fn verify(&self, record: &[AppliedRow]) -> Result<(), Problem> {
+        match self.evidence(record) {
+            Evidence::Complete => Ok(()),
+            Evidence::Previous | Evidence::Inconclusive => {
+                Err(Problem::internal(steps::MIGRATE.said(
+                    "applying migrations: the record of migrations did not read back as written",
+                )))
+            }
         }
     }
 }
