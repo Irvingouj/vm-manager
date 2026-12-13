@@ -415,8 +415,11 @@ impl Queue<'_> {
                     return Ok(Decision::Invalid);
                 }
                 (Action::Pause, State::Queued | State::Running) => {
+                    // A paused Job needs no authority recheck. Keep a
+                    // pending retry's original due time there until resume.
                     tx.execute(
-                        "UPDATE jobs SET state=$2, next_at=NULL, reason=NULL, check_after=NULL,
+                        "UPDATE jobs SET state=$2, next_at=NULL, reason=NULL,
+                          check_after=CASE WHEN retry THEN next_at END,
                           revision=$3 WHERE id=$1",
                         &[&id.as_str(), &State::Paused, &next.stored()],
                     ).await?;
@@ -431,16 +434,21 @@ impl Queue<'_> {
                     if !authority.live(&tx, &user.id).await? || !self.admits(app, user, &job.name) { return Ok(Decision::NotAllowed); }
                     let binding = authority.binding(user);
                     let delay = job.every_seconds.map_or(Interval(Duration::ZERO), Every::interval);
+                    // v0.1.8 discarded the due time on pause. Such a retry
+                    // is eligible now, even for a recurring Job.
                     tx.execute(
-                        "UPDATE jobs SET state=$2, next_at=clock_timestamp() + $3::interval, reason=NULL, check_after=NULL,
+                        "UPDATE jobs SET state=$2, reason=NULL, check_after=NULL,
+                          next_at=CASE WHEN state=$8 AND retry THEN coalesce(check_after, clock_timestamp())
+                                       ELSE clock_timestamp() + $3::interval END,
                           revision=$7, tool_digest=$4, session_id=$5, stand_in_groups=$6
                          WHERE id=$1",
-                        &[&id.as_str(), &State::Queued, &delay, &binding.digest, &binding.session, &binding.groups, &next.stored()],
+                        &[&id.as_str(), &State::Queued, &delay, &binding.digest, &binding.session, &binding.groups,
+                          &next.stored(), &State::Paused],
                     ).await?;
                 }
                 (Action::Cancel, State::Queued | State::Running | State::Paused | State::Blocked) => {
                     tx.execute(
-                        "UPDATE jobs SET state=$2, next_at=NULL, reason=NULL, ended_at=clock_timestamp(),
+                        "UPDATE jobs SET state=$2, next_at=NULL, check_after=NULL, reason=NULL, ended_at=clock_timestamp(),
                           revision=$3, tool_digest=NULL, session_id=NULL, stand_in_groups=NULL,
                           payload_json=NULL WHERE id=$1",
                         &[&id.as_str(), &State::Cancelled, &next.stored()],

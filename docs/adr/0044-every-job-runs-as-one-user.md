@@ -37,3 +37,11 @@ Chosen by the agent for [Retain a one-off occurrence across disable and resume](
 When attempts remain, the one-off blocks until its User successfully resumes it with current authority. A retry keeps the run id, scheduled instant and payload. It advances the attempt and receives a fresh request id. Interrupting a running third attempt ends the Job as failed and releases its payload and binding. A third attempt still waiting to start remains available.
 
 A pending one-off with a run history always belongs to that occurrence. v0.1.8 could leave the retry flag clear on blocked or already resumed work. Repair it on claim, before choosing the run and schedule. A legacy blocked one-off with three spent attempts remains cancellable and returns the usual invalid-action response on resume. Recurring Jobs still use their retry flag to distinguish a retry from a new tick.
+
+## Pausing a retry, 2026-12-13
+
+Chosen by the agent for [Keep the retry deadline through pause and immediate resume](https://github.com/Irvingouj/vm-manager/issues/147). A retry's original due time is a lower bound, even across a pause. Postgres moves that instant from `next_at` into `check_after` on pause. A paused Job has no visible due time and cannot be claimed. Resume moves the saved instant back unchanged. An overdue retry is immediately eligible, including for a recurring Job. Repeated pauses and restarts preserve the same instant.
+
+For queued work, `check_after` still delays a fresh eligibility check after a transient outage. Paused work needs no such check. Resume requires a live sign-in and current Application access, and dispatch checks eligibility again. Cancellation clears both times. Resuming a blocked Job or a schedule with no retry keeps its existing timing.
+
+v0.1.8 discarded the due time on pause. The scheduled instant records when the occurrence was due and cannot establish when an attempt failed. Treat a paused retry with no saved deadline as due on successful resume. No schema change is needed.

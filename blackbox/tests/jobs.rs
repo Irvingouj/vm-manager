@@ -601,6 +601,175 @@ fn retry_after_restart_keeps_the_occurrence_and_user_but_gets_a_fresh_request_an
     }
 }
 
+fn pause_retry(api: &Api<'_>, job: &str, spent: usize) -> Value {
+    let pending = wait::poll_until(
+        WITHIN,
+        POLL,
+        || find(jobs(api), job),
+        |j| j["state"] == "queued" && j["last_run"]["attempt"] == spent,
+    );
+    assert_eq!(pending["last_run"]["attempt"], spent, "{pending}");
+    assert_eq!(pending["last_run"]["state"], "failed", "{pending}");
+    let paused = change(api, job, "pause", "paused");
+    assert_eq!(paused.get("next_at"), Some(&Value::Null));
+    assert_eq!(paused["last_run"], pending["last_run"]);
+    pending
+}
+
+/// Compare the Application's committed observation to the *original* due
+/// instant. Both timestamps come from Postgres, measured in microseconds.
+fn check_retry_start(db: &OwnDatabase, pending: &Value, resumed: &Value, spent: usize) {
+    let rows = attempts(db, spent + 1);
+    let retry = &rows[spent];
+    assert_eq!(retry["attempt"], spent + 1);
+    assert_eq!(retry["id"], pending["last_run"]["id"]);
+    assert_eq!(retry["scheduledAt"], rows[0]["scheduledAt"]);
+    assert_ne!(retry["identity"]["request"], pending["last_run"]["request"]);
+    let due = admin::micros(pending["next_at"].as_str().unwrap()).unwrap();
+    let starts = db.column(
+        "SELECT (extract(epoch FROM started) * 1000000)::bigint
+                            FROM attempts ORDER BY seq",
+    );
+    let started = starts[spent].parse::<i128>().unwrap();
+    assert!(
+        started >= due,
+        "attempt {} ran {} µs early, pending {pending}, resumed {resumed}",
+        spent + 1,
+        due - started
+    );
+    assert_eq!(resumed["last_run"], pending["last_run"]);
+}
+
+#[test]
+fn immediate_resume_cannot_shorten_the_five_second_backoff() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let job = submit(&api, &json!({"name":"fail"}));
+    let pending = pause_retry(&api, id(&job), 2);
+    let resumed = change(&api, id(&job), "resume", "queued");
+    check_retry_start(&db, &pending, &resumed, 2);
+    assert_eq!(resumed["next_at"], pending["next_at"]);
+}
+
+#[test]
+fn immediate_resume_cannot_shorten_the_one_second_backoff() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let job = submit(&api, &json!({"name":"retry"}));
+    let pending = pause_retry(&api, id(&job), 1);
+    let resumed = change(&api, id(&job), "resume", "queued");
+    check_retry_start(&db, &pending, &resumed, 1);
+    assert_eq!(resumed["next_at"], pending["next_at"]);
+}
+
+#[test]
+fn repeating_pause_and_resume_across_restart_keeps_the_original_deadline() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let job = submit(&api, &json!({"name":"fail"}));
+    let pending = pause_retry(&api, id(&job), 2);
+    let first = change(&api, id(&job), "resume", "queued");
+    assert_eq!(first["next_at"], pending["next_at"]);
+    pause_retry(&api, id(&job), 2);
+    let vm = vm.restart();
+    let api = vm.api_as(&alice());
+    assert_eq!(
+        find(jobs(&api), id(&job)).get("next_at"),
+        Some(&Value::Null)
+    );
+    let resumed = change(&api, id(&job), "resume", "queued");
+    check_retry_start(&db, &pending, &resumed, 2);
+    assert_eq!(resumed["next_at"], pending["next_at"]);
+}
+
+#[test]
+fn an_overdue_retry_is_ready_on_resume_without_another_backoff() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let job = submit(&api, &json!({"name":"fail"}));
+    let pending = pause_retry(&api, id(&job), 2);
+    wait_past(Instant::now(), Duration::from_secs(5));
+    assert_eq!(observe(&db).len(), 2);
+    let began = Instant::now();
+    let resumed = change(&api, id(&job), "resume", "queued");
+    check_retry_start(&db, &pending, &resumed, 2);
+    // Allow ordinary scheduler and rig delays, short of another 5 s wait.
+    assert!(
+        began.elapsed() < Duration::from_secs(4),
+        "resumed {resumed}"
+    );
+}
+
+#[test]
+fn a_recurring_retry_does_not_wait_for_a_new_schedule_interval() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let job = submit(&api, &json!({"name":"retry","every_seconds":7}));
+    let pending = pause_retry(&api, id(&job), 1);
+    let began = Instant::now();
+    let resumed = change(&api, id(&job), "resume", "queued");
+    check_retry_start(&db, &pending, &resumed, 1);
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "resumed {resumed}"
+    );
+    assert_eq!(resumed["next_at"], pending["next_at"]);
+    change(&api, id(&job), "cancel", "cancelled");
+}
+
+#[test]
+fn a_paused_recurring_retry_from_v0_1_8_without_a_deadline_is_due_on_resume() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let sql = admin::platform_sql(&vm);
+    let job = submit(&api, &json!({"name":"retry","every_seconds":3600}));
+    // Bring the first tick forward. An hour between ticks makes waiting for
+    // a new interval distinguishable from dispatching the pending retry.
+    sql.batch("UPDATE jobs SET next_at=now()");
+    let pending = pause_retry(&api, id(&job), 1);
+    let changed = sql.batch(
+        "UPDATE jobs SET next_at=NULL, check_after=NULL
+         WHERE state='paused' AND retry RETURNING 1",
+    );
+    assert_eq!(changed.len(), 1);
+    let vm = vm.restart();
+    let api = vm.api_as(&alice());
+    let resumed = change(&api, id(&job), "resume", "queued");
+    let due = admin::micros(resumed["next_at"].as_str().unwrap()).unwrap();
+    let now = sql
+        .value("SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint")
+        .unwrap()
+        .parse::<i128>()
+        .unwrap();
+    assert!(due <= now, "legacy retry delayed on resume: {resumed}");
+    let rows = attempts(&db, 2);
+    assert_eq!(rows[1]["attempt"], 2);
+    assert_eq!(rows[1]["id"], pending["last_run"]["id"]);
+    assert_eq!(rows[1]["scheduledAt"], rows[0]["scheduledAt"]);
+    change(&api, id(&job), "cancel", "cancelled");
+}
+
+#[test]
+fn cancelling_a_paused_retry_discards_its_deadline_payload_and_authority() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let payload = json!({"key":"discard"}).to_string();
+    let job = submit(&api, &json!({"name":"retry","payload_json":payload}));
+    pause_retry(&api, id(&job), 1);
+    change(&api, id(&job), "cancel", "cancelled");
+    let sql = admin::platform_sql(&vm);
+    assert_eq!(
+        sql.value(
+            "SELECT count(*) FROM jobs WHERE state='cancelled'
+          AND next_at IS NULL AND check_after IS NULL AND payload_json IS NULL
+          AND stand_in_groups IS NULL AND session_id IS NULL AND tool_digest IS NULL"
+        )
+        .as_deref(),
+        Some("1")
+    );
+    assert_eq!(observe(&db).len(), 1);
+}
+
 #[test]
 fn a_cancelled_retry_stays_cancelled_while_another_users_retry_succeeds() {
     let (vm, db) = installed();

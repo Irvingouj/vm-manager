@@ -5251,3 +5251,9 @@ When an Application is disabled after a one-off attempt has started, its Job blo
 Disabling an Application before dispatch does not spend an attempt. If a third attempt is still pending it remains eligible after resume. An interruption after the third attempt has started exhausts the one-off Job. Settle it as failed with no payload, sign-in binding, lease or next due time. A previously stored exhausted blocked one-off cannot be resumed into new work. Preserve cancellation, at-least-once effects and the refusal of pause while a one-off is running.
 
 Chosen by the agent, the usual invalid-action response (400) also applies to resume of a legacy blocked one-off that has already spent its third attempt. The owner can still cancel it. A pending one-off saved by the previous version just after resume also retains its prior occurrence, even if the old retry flag was cleared. No pending one-off with a run history is a first dispatch.
+
+### Pausing while a retry is pending
+
+A pause removes the visible next due time. Resume of a pending retry keeps the retry's original earliest start, whether the Job is a one-off or recurring. This holds after restart and repeated management actions. An immediate resume cannot shorten the one- or five-second backoff. When the deadline has passed the retry is due immediately. Do not wait another backoff or a new schedule interval. The original scheduledAt, run id and spent attempt count survive. The User may still cancel at any point.
+
+Chosen by the agent for compatibility, a paused retry from v0.1.8 with no surviving deadline becomes eligible immediately upon successful resume. The scheduled instant alone cannot establish when the attempt failed. Cancelling a paused retry removes its saved deadline along with its payload and authorization.
