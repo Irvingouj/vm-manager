@@ -74,7 +74,7 @@ async fn run(ingress: Arc<Ingress>, database: Arc<PlatformDatabase>, claim: Clai
 
 async fn current<'a>(ingress: &Ingress, claim: &'a Claim) -> Result<Dispatch<'a>, ResultOfRun> {
     let ended = ResultOfRun::Blocked(Reason::Authority);
-    let connected = ingress.oidc.as_ref().filter(|o| o.connected().is_some());
+    let connected = ingress.oidc.as_ref().filter(|o| o.uses_oidc());
     let user = match claim.authority {
         Authority::StandIn if ingress.sign_in.is_stand_in() && connected.is_none() => {
             // Stand-in only: this attempt owns the User, the lease retains

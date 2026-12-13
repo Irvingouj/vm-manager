@@ -388,8 +388,13 @@ pub fn give_up_held(postgres: &HeldPostgres, request: Request, what: &str) {
 /// The client disconnects before the server's own write timeout. Read
 /// concurrently while the old value is still visible in Postgres. An
 /// owner can still be waiting for the commit or already doing read-back.
-/// The caller checks the very next decision after the change lands.
-pub fn abandon_write(postgres: &HeldPostgres, write: Request, read: Request, what: &str) {
+/// Return that concurrent answer once the held commit has landed.
+pub fn abandon_write(
+    postgres: &HeldPostgres,
+    write: Request,
+    read: Request,
+    what: &str,
+) -> Response {
     give_up_held(postgres, write, what);
     let concurrent = read.timeout(QUICK).try_send();
     postgres.assert_waiting(1, what);
@@ -398,9 +403,10 @@ pub fn abandon_write(postgres: &HeldPostgres, write: Request, read: Request, wha
     let answer = concurrent.unwrap_or_else(|e| panic!("{what}: concurrent read failed: {e}"));
     assert!(
         matches!(answer.status, 200 | 503),
-        "{what}: unexpected concurrent answer: {}",
-        answer.describe()
+        "{what}: unexpected concurrent status {}",
+        answer.status
     );
+    answer
 }
 
 /// Sends the request `make` builds until it is answered something but `503`

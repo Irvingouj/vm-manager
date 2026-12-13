@@ -5343,3 +5343,17 @@ A request that disappears during a commit can lose the database reply just as a 
 When a write is known to have been refused, the previous decision still applies. Keep the same limits, audit records, failure responses, Grant checks and independent access of unaffected Users and Applications.
 
 The same holds for a go-back that changes which Version serves and which Declared access applies. Once its commit settles, the first new request uses the serving Version in the database. A lost creation still follows the existing rule for a missing Application.
+
+### A connection or sign-in that loses its caller
+
+A change of the OIDC connection has the same effects on sign-in when its client disconnects as when the answer arrives. After a lost reply, the running program must recover the connection and its Platform administrator additions from the platform database. While the outcome is unknown, starting a sign-in returns `503` until the connection is known again. A known refusal keeps the previous connection and its setup credential rules. A confirmed replacement takes effect without restart.
+
+In particular, a callback already exchanging its code with the old provider cannot create a browser session, an awaiting tool sign-in or a binding after a replacement invalidates it. Treat a callback that can no longer establish current authority as unavailable, with no credential issued. Keep independent browser and tool sessions when the issuer and client id stay the same, with renewal under the new settings.
+
+A browser or tool callback that binds pending addresses and then loses its caller during commit still changes every affected list if it commits. No authority is inferred from a pending entry alone. The next decision uses settled membership, Platform administrators, Grants and Application lists, with the usual temporary unavailability during read-back. Recovery is bounded and does not add database reads to ordinary requests that have no sign-in or renewal to do.
+
+If a tool is exchanging an already confirmed sign-in while the provider changes, that exchange can finish first. Any credential it created under the old provider has ended by the time the replacement commits. If the replacement wins, the old sign-in can no longer be exchanged.
+
+A refresh token stays with the provider that issued it. Renewal racing a replacement cannot send that token to a different issuer or client, revive an ended session or restore a revoked credential.
+
+While a connection commit is uncertain, a first connection leaves the sign-in method unknown. In that case `GET /v1/installation` returns `503` `unavailable`. During a replacement it still answers `200` with `oidc` and the same sign-in address, since either possible result uses OIDC. A valid attempt to exchange a confirmed tool sign-in during recovery returns `503` `unavailable` without consuming the confirmation. Once settings are known, a confirmation that survived a same-provider update still works. A rejected or unconfigured installation keeps its normal responses.

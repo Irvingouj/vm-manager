@@ -269,6 +269,8 @@ pub(crate) enum Stopped {
 /// Why something is answered `503` `unavailable`, in words.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Unavailable {
+    /// A first connection lost its reply and the settings are being read back.
+    ConnectionUnknown,
     /// The readings for Platform administrators that may run at once run.
     ReadingsBusy,
     /// A reading passed its time in the platform database.
@@ -948,6 +950,7 @@ impl ApiError {
             Self::PullFailed(PullFailed::Unreachable(name)) => format!(
                 "the shared database of {name} cannot be reached or does not take the platform's login now: try again shortly; if it goes on, tell its owner"
             ),
+            Self::Unavailable(Unavailable::ConnectionUnknown) => crate::oidc::connection::CHECKING_CONNECTION.to_owned(),
             Self::Unavailable(Unavailable::ReadingsBusy) => "readings for Platform administrators are running: try again shortly".to_owned(),
             Self::Unavailable(Unavailable::ReadingTookTooLong) => "the reading took too long (more than 10 seconds in the platform database) and was ended: narrow it, with since and until or another filter, and read again".to_owned(),
             Self::Unavailable(Unavailable::VersionsBusy) => "too many Versions are being applied at once on the platform: nothing of this one was applied; send it again shortly".to_owned(),

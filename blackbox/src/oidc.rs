@@ -373,6 +373,7 @@ struct State {
     /// even of a browser signed in here.
     ask_who: bool,
     token_delay: Duration,
+    token_requests_received: usize,
     oversize_jwks: bool,
     token_answer: TokenAnswer,
     token_status: Option<TokenStatus>,
@@ -510,6 +511,7 @@ impl Provider {
             deny: false,
             ask_who: false,
             token_delay: Duration::ZERO,
+            token_requests_received: 0,
             oversize_jwks: false,
             token_answer: TokenAnswer::Normal,
             token_status: None,
@@ -679,6 +681,12 @@ impl Provider {
     /// How long the token endpoint waits before answering.
     pub fn token_delay(&self, delay: Duration) {
         self.shared.lock().token_delay = delay;
+    }
+
+    /// Includes exchanges held by the delay. The request log records
+    /// exchanges only when their answers are ready.
+    pub fn token_requests_received(&self) -> usize {
+        self.shared.lock().token_requests_received
     }
 
     /// Whether the JWKS is padded to more than 1 MiB.
@@ -1474,7 +1482,11 @@ fn client_auth(recorded: &Recorded) -> (String, Option<String>, Option<String>) 
 }
 
 fn token(recorded: &mut Recorded, shared: &Shared) -> Answer {
-    let delay = shared.lock().token_delay;
+    let delay = {
+        let mut state = shared.lock();
+        state.token_requests_received += 1;
+        state.token_delay
+    };
     if !delay.is_zero() {
         thread::sleep(delay);
     }

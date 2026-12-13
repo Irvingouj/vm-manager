@@ -98,7 +98,7 @@ pub(crate) trait SignInHost: Send + Sync + 'static {
 
 impl SignInHost for Oidc {
     fn is_connected(&self) -> bool {
-        self.connected().is_some()
+        self.uses_oidc()
     }
 
     fn auth_origin(&self, port: Option<u16>) -> String {
@@ -119,7 +119,9 @@ impl SignInHost for Oidc {
         port: Option<u16>,
         params: SignInParams,
     ) -> Option<Answer> {
-        let connected = self.connected()?;
+        let Some(connected) = self.connected() else {
+            return Some(pages::unavailable(&self.domain, None));
+        };
         Some(Oidc::sign_in(self, &connected, parts, port, params).await)
     }
 
@@ -129,8 +131,10 @@ impl SignInHost for Oidc {
         port: Option<u16>,
         params: CallbackParams,
     ) -> Option<Answer> {
-        let connected = self.connected()?;
-        Some(self.callback_step(&connected, parts, port, params).await)
+        let Some(pin) = self.live.pin() else {
+            return Some(pages::unavailable(&self.domain, None));
+        };
+        Some(self.callback_step(&pin, parts, port, params).await)
     }
 
     async fn tool_begin(
@@ -139,7 +143,9 @@ impl SignInHost for Oidc {
         port: Option<u16>,
         query: Result<ToolParams, FormError>,
     ) -> Option<Answer> {
-        let connected = self.connected()?;
+        let Some(connected) = self.connected() else {
+            return Some(pages::unavailable(&self.domain, None));
+        };
         Some(Oidc::tool_begin(self, &connected, parts, port, query).await)
     }
 

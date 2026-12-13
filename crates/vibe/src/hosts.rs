@@ -274,7 +274,7 @@ impl Hosts {
                 .ingress
                 .oidc
                 .as_ref()
-                .is_some_and(|oidc| oidc.connected().is_some()),
+                .is_some_and(|oidc| oidc.uses_oidc()),
             dashboard: self.ingress.decides_opening,
         };
         self.routers

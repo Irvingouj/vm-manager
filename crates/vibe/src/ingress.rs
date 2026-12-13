@@ -267,7 +267,7 @@ impl Ingress {
         port: Option<u16>,
         limit: Option<Duration>,
     ) -> Person {
-        if self.oidc.as_ref().is_some_and(|o| o.connected().is_some()) {
+        if self.oidc.as_ref().is_some_and(|o| o.uses_oidc()) {
             // A page of the platform's own, not a request of the
             // Application's: one read, bounded by the pool's own limits and
             // by `limit` when given.
@@ -345,7 +345,7 @@ impl Ingress {
         name: Option<&str>,
         port: Option<u16>,
     ) -> Result<User, Box<Response<Full<Bytes>>>> {
-        if let Some(oidc) = self.oidc.as_ref().filter(|o| o.connected().is_some()) {
+        if let Some(oidc) = self.oidc.as_ref().filter(|o| o.uses_oidc()) {
             let browser = Self::browser(oidc, parts, name, port).await?;
             return Ok(browser.into_session().user);
         }
@@ -381,7 +381,7 @@ impl Ingress {
         name: Option<&str>,
         port: Option<u16>,
     ) -> Result<Foreground, Box<Response<Full<Bytes>>>> {
-        if let Some(oidc) = self.oidc.as_ref().filter(|o| o.connected().is_some()) {
+        if let Some(oidc) = self.oidc.as_ref().filter(|o| o.uses_oidc()) {
             return Self::browser(oidc, parts, name, port)
                 .await
                 .map(Foreground::Browser);

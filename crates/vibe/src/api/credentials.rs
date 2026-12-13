@@ -13,7 +13,7 @@ use super::{Api, ApiHost, SignedInWith};
 use crate::answer::Answer;
 use crate::log;
 use crate::oidc::connection::{
-    self as oidc_connection, By, ConnectionBody, FORM as CONNECTION_FORM, NotConnected,
+    self as oidc_connection, By, ConnectionBody, FORM as CONNECTION_FORM, NotConnected, Status,
 };
 use crate::oidc::directory::NamedGroup;
 use crate::oidc::tool::TakeBody;
@@ -84,8 +84,14 @@ pub(super) async fn me<H: ApiHost>(
 }
 
 /// `GET /v1/installation`, by anyone: how to sign in.
-pub(super) async fn installation<H: ApiHost>(State(host): State<Arc<H>>) -> Answer {
-    Answer::json(StatusCode::OK, &host.api().installation_facts())
+pub(super) async fn installation<H: ApiHost>(
+    State(host): State<Arc<H>>,
+) -> Result<Answer, ApiError> {
+    let facts = host
+        .api()
+        .installation_facts()
+        .ok_or(ApiError::Unavailable(Unavailable::ConnectionUnknown))?;
+    Ok(Answer::json(StatusCode::OK, &facts))
 }
 
 /// `POST /v1/tool-sign-ins`, by anyone. The body is read once the program
@@ -220,24 +226,30 @@ impl Api {
 
     /// What `GET /v1/installation` answers: the domain, how people sign in
     /// (`oidc`, `stand-in` or `none`), and with OIDC the sign-in address.
-    pub(crate) fn installation_facts(&self) -> InstallationView<'_> {
-        let connected = self.signing.oidc.as_ref().and_then(|o| o.connected());
-        let (sign_in, address) = match connected {
-            Some(_) => (
+    /// A first connection whose reply was lost leaves the sign-in method unknown.
+    pub(crate) fn installation_facts(&self) -> Option<InstallationView<'_>> {
+        let status = self
+            .signing
+            .oidc
+            .as_ref()
+            .map_or(Status::NotConfigured, |oidc| oidc.status());
+        let (sign_in, address) = match status {
+            Status::RecoveringFirst => return None,
+            Status::Ready | Status::RecoveringReplacement => (
                 SignInWay::Oidc,
                 Some(self.signing.public.origin(
                     &format!("{}.{}", crate::origin::AUTH_NAME, self.domain),
                     None,
                 )),
             ),
-            None if self.signing.stand_in => (SignInWay::StandIn, None),
-            None => (SignInWay::Nobody, None),
+            Status::NotConfigured if self.signing.stand_in => (SignInWay::StandIn, None),
+            Status::NotConfigured => (SignInWay::Nobody, None),
         };
-        InstallationView {
+        Some(InstallationView {
             domain: &self.domain,
             sign_in,
             sign_in_address: address,
-        }
+        })
     }
 
     /// The OIDC connection as `GET /v1/oidc` reads it; `None` when OIDC is

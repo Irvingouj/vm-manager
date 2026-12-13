@@ -48,7 +48,7 @@ use sha2::{Digest, Sha256};
 
 use std::time::Duration;
 
-use super::connection::Connected;
+use super::connection::{CHECKING_CONNECTION, Connected, Pinned, Status};
 use super::pages::{self, Person};
 use super::provider::Tokens;
 use super::sessions::log_database;
@@ -355,6 +355,7 @@ impl Oidc {
     /// answer, and the page asks.
     pub(super) async fn tool_awaiting(
         &self,
+        pin: &Pinned,
         under_way: &ToolUnderWay,
         browser: &[u8; 32],
         tokens: &Tokens,
@@ -372,7 +373,6 @@ impl Oidc {
         };
         let claims = &tokens.claims;
         let port = under_way.port.map(i32::from);
-        let mut binding = None;
         let stored = self
             .database
             .pool()
@@ -382,11 +382,11 @@ impl Oidc {
                 let transaction = client.transaction().await?;
                 // A pending address of any list is bound here, as at a
                 // sign-in of the browser.
-                binding = Some(
-                    self.sessions
-                        .person_signed_in(&transaction, claims, &tokens.told)
-                        .await?,
-                );
+                let binding = self
+                    .sessions
+                    .sign_in(transaction, pin, claims, &tokens.told)
+                    .await?;
+                let transaction = binding.transaction();
                 transaction
                     .execute(
                         "DELETE FROM tool_sign_ins
@@ -422,13 +422,11 @@ impl Oidc {
                         &[&claims.sub.as_str(), &MAX_AWAITING],
                     )
                     .await?;
-                transaction.commit().await?;
-                Ok(())
+                binding.commit().await
             })
             .await;
-        self.sessions.settle(binding, stored.as_ref().map(|_| ()));
         match stored {
-            Ok(()) => self.sessions.keep_seen(&tokens.told).await,
+            Ok(()) => self.sessions.keep_seen(pin, &tokens.told).await,
             Err(error) => {
                 log_database(&error);
                 return pages::unavailable(&self.domain, None);
@@ -671,7 +669,8 @@ impl Oidc {
         {
             return not_confirmed();
         }
-        if self.connected().is_none() {
+        let status = self.status();
+        if status == Status::NotConfigured {
             return not_confirmed();
         }
         let challenge: [u8; 32] = Sha256::digest(verifier.as_str().as_bytes()).into();
@@ -698,6 +697,15 @@ impl Oidc {
         }) else {
             return not_confirmed();
         };
+        // Check the challenge and grant as usual, but leave a valid
+        // confirmation untouched if the connection is being read back.
+        if status.recovering() || self.status().recovering() {
+            return Answer::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                RefusalReason::Unavailable,
+                CHECKING_CONNECTION,
+            );
+        }
         let user =
             User::new(taken.user, ProviderGroup::all(taken.groups)).read_as(taken.groups_read);
         let refresh = taken

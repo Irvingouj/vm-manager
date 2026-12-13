@@ -57,7 +57,7 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `clock`: the one reader of the system clock, microseconds and milliseconds since 1970, an error when it cannot be read.
 - `throttle`: "at most once in this time": when something was last done.
 - `wait`: waiting for something outside the program (a process, a server, a lock, a file): `until(deadline, pause, probe)`, the one polling loop; what happens inside the program wakes its waiter instead.
-- `read_back`: reading a table back into memory after a write whose answer was lost: one owned task a table, asked again and again until it has an answer (`ReadBack`, `ReadsBack`); the outbound list and the limits hold their tables this way.
+- `read_back`: reading a table back into memory after a write whose answer was lost: one owned task a table, asked again and again until it has an answer (`ReadBack`, `ReadsBack`); the outbound list, the limits and the OIDC connection hold their tables this way.
 - `words`: a closed set of words as a column stores it: `sql_words!`, `listed!`, and `Stored` and `UnknownWord`, which read a set that lives in another crate; `words!` and `sql_name!` are `vibe-protocol`'s, taken by `#[macro_use] extern crate vibe_protocol` (ADR 0036). The names with rules have one home each: `application_name::ApplicationName` (re-exported by `registry`), `resource_name::ResourceName` and `resource_name::Group` (re-exported by `resources`).
 - `scheme`: the URL schemes the program speaks (`Scheme`: `https`, `http`), one set, which `origin` re-exports and `config` reads a scheme by.
 - `hidden`: a value never shown: the one secret type, overwritten when dropped, and the one comparison of secrets.
@@ -155,7 +155,7 @@ State that lives in memory beside the platform database, and the one module that
 | Applications, their lists, Versions, the serving Version, disabled | `registry` | a write installs after its commit; a lost answer forgets the entry and the next request reads it back (an epoch and three generations decide whether a reading may be installed) |
 | Resources, Grants, a Resource's reach (its pool or its directory) | `resources` | the same outline with one revision a Resource; a writer's turn a Resource |
 | The hosts Applications may call | `outbound` | one writer at a time; after a lost answer the whole list is read again |
-| The OIDC connection | `oidc::connection` | replaced whole when it is changed |
+| The OIDC connection | `oidc::connection` | `Live` publishes settings by generation. A lost reply triggers bounded read-back. `sessions::Binding` owns the transaction that checks the pinned connection before a sign-in takes effect (ADR 0018) |
 | The directory asked for a person's Groups, a Google key's token, the directory Groups seen | `oidc::directory` (the asking and its throttles in the connection in use; the token in memory under one lock, one asker at a time; the Groups seen in the table `directory_groups`) | the token is asked again a minute before it ends and forgotten on a `401`; the seen Groups are written after a sign-in's or a renewal's transaction, never in it |
 | The administrators' list | `administrators::Administrators` | a generation in the platform database, raised by every change under a row lock; a change installs after its commit, a binding at a sign-in or renewal after its own, and a follower reads the generation every second and the list again when it moved (a change by `vibe setup administrator` from another process); a lost answer makes the list unknown, and a decision refused with `503`, until it is read again |
 | Sessions, tool credentials, tool sign-ins | the platform database (`oidc::sessions`, `tool_credentials`, `oidc::tool`); in memory only the renewals under way and the marks of those not answered (`oidc::sessions`, at most `MAX_UNANSWERED`) | nothing is cached; a mark goes when the `Retry-After` of a `503` has passed |
@@ -208,7 +208,7 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | The URL schemes the program speaks | `scheme::Scheme` (re-exported by `origin`) |
 | A limit of a request: its name, unit, default, least and most, a value in its range, the set a request or a statement takes once | `limits::{LimitName, LimitValue, LimitSet}` (`LimitName::range` is the one table), held by `limits::Installation` and read with `Current::now` |
 | Which limit ended a request (`x-vm-limit`, the `request` record's `limit`, an entry's `limits`) | `vibe_protocol::boundary::EndLimit` from the engine; the header's name `ingress::LIMIT_HEADER`, its sentence `ingress::LimitPage` |
-| A table held in memory read back after a write whose answer was lost | `read_back::ReadBack` (the outbound list, the limits) |
+| A table held in memory read back after a write whose answer was lost | `read_back::ReadBack` (the outbound list, the limits, the OIDC connection) |
 | An Application's name read with the rule of `shaped` (a name that may be one of the platform's own) | `vibe_protocol::application_name::shaped_member` (`#[serde(deserialize_with = ..)]`) |
 | An API answer and the error body's shape | `answer::Answer` |
 | A refusal of the axum-routed API: its status, `reason`, `Allow` on a `405`, `Retry-After` on a `503` | `api::ApiError` (`api/error.rs`); an `Answer` as a response, `api::answered` |

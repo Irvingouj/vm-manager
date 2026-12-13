@@ -76,7 +76,7 @@ use crate::origin::{AUTH_NAME, DASHBOARD_NAME, Public, Scheme};
 use crate::platform_db::PlatformDatabase;
 use crate::registry::{ApplicationName, Registry};
 use crate::tool_credentials::ToolCredentials;
-use connection::{Connected, Live};
+use connection::{Connected, Live, Pinned};
 use directory::{Asked, Stopped, Told};
 use provider::{Configuration, Problem, Tokens};
 use sessions::{Current, Outcome, Sessions, log_database};
@@ -93,6 +93,7 @@ type Answer = Response<Full<Bytes>>;
 /// OIDC sign-in, put together: what the program holds with an
 /// installation's key, connected or not.
 pub struct Oidc {
+    read_back: crate::read_back::ReadBack,
     /// The connection in use, if any.
     live: Arc<Live>,
     sessions: Sessions,
@@ -336,6 +337,7 @@ impl Oidc {
             with.lifetime,
         );
         Ok(Self {
+            read_back: crate::read_back::ReadBack::default(),
             live,
             sessions,
             states: States::new(key)?,
@@ -355,6 +357,16 @@ impl Oidc {
         self.live.get()
     }
 
+    /// During recovery keep handling OIDC traffic here, even if the lost
+    /// write was the installation's first connection.
+    pub(crate) fn uses_oidc(&self) -> bool {
+        self.status() != connection::Status::NotConfigured
+    }
+
+    pub(crate) fn status(&self) -> connection::Status {
+        self.live.status()
+    }
+
     /// The renewal of a tool credential from a sign-in, found due.
     pub async fn renew_tool(&self, digest: [u8; 32]) -> Outcome {
         self.sessions.renew_tool(digest).await
@@ -364,6 +376,9 @@ impl Oidc {
         &self,
         id: i64,
     ) -> Result<Current, crate::platform_db::DbError> {
+        if self.status().recovering() {
+            return Ok(Current::Unavailable);
+        }
         let found = self.sessions.by_id(id).await?;
         Ok(self.sessions.current(Ok(found)).await)
     }
@@ -462,6 +477,9 @@ impl Oidc {
         parts: &Parts,
         application: ApplicationName,
     ) -> BrowserSignIn {
+        if self.status().recovering() {
+            return BrowserSignIn::Unavailable;
+        }
         match self.user_of(parts, &application).await {
             Current::User { user, session } => BrowserSignIn::Signed(Browser {
                 application,
@@ -657,11 +675,12 @@ impl Oidc {
     /// Step 3, for the sign-in of an Application or of the tool.
     async fn callback_step(
         &self,
-        connected: &Connected,
+        pin: &Pinned,
         parts: &Parts,
         port: Option<u16>,
         query: CallbackParams,
     ) -> Answer {
+        let connected = pin.connection();
         // Until the `state` opens, it is not known which Application the
         // sign-in was for: these pages link nowhere.
         let Given::Short(state) = given(&query.state) else {
@@ -709,7 +728,7 @@ impl Oidc {
                     .exchanged(connected, &query, &tool.verifier(), &tool.nonce(), port)
                     .await
                 {
-                    Ok(tokens) => self.tool_awaiting(&tool, &browser, &tokens).await,
+                    Ok(tokens) => self.tool_awaiting(pin, &tool, &browser, &tokens).await,
                     Err(problem) => {
                         pages::tool_failed(&self.domain, problem.status(), &problem.to_string())
                     }
@@ -743,6 +762,7 @@ impl Oidc {
         let session = match self
             .sessions
             .begin(
+                pin,
                 &value.digest(),
                 &tokens.claims,
                 &tokens.told,

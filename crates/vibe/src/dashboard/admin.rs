@@ -894,7 +894,9 @@ impl Ingress {
         notice: Option<AdministratorsNotice>,
         form: &AdministratorForm,
     ) -> Answer {
-        let facts = self.api.installation_facts();
+        let Some(facts) = self.api.installation_facts() else {
+            return pages::unavailable(viewer);
+        };
         let connection = if facts.sign_in == crate::sign_in::SignInWay::Oidc {
             let connection = match self.api.oidc_connection().await {
                 Ok(connection) => connection,

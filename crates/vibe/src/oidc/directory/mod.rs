@@ -739,7 +739,11 @@ pub async fn seen(database: &PlatformDatabase, query: Option<&str>) -> Result<Se
 /// (Postgres 18, `EXPLAIN ANALYZE`, measured 2026-12-03); longer ids read
 /// more pages. It runs only when a sign-in or renewal added a Group never
 /// seen.
-pub async fn keep_seen(database: &PlatformDatabase, told: &Told) -> Result<(), DbError> {
+pub(super) async fn keep_seen(
+    database: &PlatformDatabase,
+    pin: &super::connection::Pinned,
+    told: &Told,
+) -> Result<(), DbError> {
     let Told::Seen(groups) = told else {
         return Ok(());
     };
@@ -759,6 +763,8 @@ pub async fn keep_seen(database: &PlatformDatabase, told: &Told) -> Result<(), D
                     "WITH told AS (
                          INSERT INTO directory_groups (group_id, display_name, address)
                          SELECT * FROM unnest($1::text[], $2::text[], $3::text[])
+                         WHERE EXISTS (SELECT 1 FROM oidc_connection
+                                        WHERE id = 1 AND generation = $5 FOR SHARE)
                          ORDER BY 1
                          ON CONFLICT (group_id) DO UPDATE
                              SET display_name = excluded.display_name,
@@ -770,7 +776,13 @@ pub async fn keep_seen(database: &PlatformDatabase, told: &Told) -> Result<(), D
                          RETURNING xmax = 0 AS added
                      )
                      SELECT count(*) FILTER (WHERE added) AS added FROM told",
-                    &[&ids, &names, &addresses, &Interval(SEEN_GOOD_FOR)],
+                    &[
+                        &ids,
+                        &names,
+                        &addresses,
+                        &Interval(SEEN_GOOD_FOR),
+                        &pin.generation(),
+                    ],
                 )
                 .await?;
             let added: i64 = crate::platform_db::column(&row, "added")?;

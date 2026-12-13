@@ -55,8 +55,8 @@ use crate::platform_groups::{Followed, GroupsMemory, Held, Losses, Reach, Taken,
 use crate::task::OwnedTask;
 use crate::user::{ProviderGroup, User, UserId};
 use crate::who::{
-    Address, AdministratorsBound, Asked, Entry, EntryKind, EntryView, GroupsBound, Named, Person,
-    administrators_named, person_of, unknown_group,
+    Address, Asked, Entry, EntryKind, EntryView, GroupsBound, Named, Person, administrators_named,
+    person_of, unknown_group,
 };
 
 /// The most entries the list holds.
@@ -677,7 +677,7 @@ impl Administrators {
                 let transaction = client.transaction().await?;
                 let applied = apply(&transaction, by, change, Empty::LastAdministrator).await?;
                 if let Applied::Made(made) = &applied {
-                    let list = self.pending_list(made.generation, made.named());
+                    let list = self.pending_change(made);
                     pending.commit(transaction, |_| list.publish()).await?;
                 }
                 Ok(applied)
@@ -686,15 +686,10 @@ impl Administrators {
         pending.answer(applied)
     }
 
-    /// A change committed in a transaction of this program's: put in
-    /// memory.
-    pub fn made(&self, made: &Made) {
-        self.install(made.generation, made.named());
-    }
-
-    /// A binding at a sign-in, committed: put in memory.
-    pub fn bound(&self, bound: AdministratorsBound) {
-        self.install(bound.generation, bound.named.into());
+    /// The list as the transaction leaves it, ready for publication once
+    /// the commit is confirmed.
+    pub(crate) fn pending_change(&self, made: &Made) -> PendingList<'_> {
+        self.pending_list(made.generation, made.named())
     }
 
     /// Capture the loss count while the transaction still holds the
@@ -714,11 +709,6 @@ impl Administrators {
     pub fn lost(&self) {
         self.held.lost();
         self.wake.notify_one();
-    }
-
-    /// Takes `named` at `generation`, unless memory holds it or a later one.
-    fn install(&self, generation: i64, named: Arc<[Named]>) {
-        self.held.write().take(generation, named);
     }
 
     /// The generation memory holds, `None` when it is unknown.

@@ -4,7 +4,7 @@
 //! (crate::credentials::seal, [`Use::ClientSecret`](super::seal::Use)).
 //!
 //! **Live.** The running program holds the connection in use in [`Live`]: a
-//! `std` lock held only to clone or replace an `Arc`, never across an
+//! short lock held only to clone or replace an `Arc`, never across an
 //! await. A connection made (`PUT /v1/oidc`) is stored first, then put in
 //! use with a fresh [`Provider`] (nothing of the earlier one's kept
 //! configuration or keys); each request takes the connection in use when
@@ -26,6 +26,7 @@
 //! new settings (the renewal takes the connection in use when it runs).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::RwLock;
 
@@ -49,7 +50,8 @@ use crate::credentials::secret::ClientSecret;
 use crate::hidden::HiddenText;
 use crate::log;
 use crate::open::ObjectOnly;
-use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
+use crate::platform_db::{DbError, FromRow, PendingWrite, PlatformDatabase, Transaction, column};
+use crate::read_back::{Read, ReadsBack};
 use crate::trust::ConfigError;
 use crate::user::UserId;
 use crate::who::{Address, Asked as WhoAsked, Entry, EntryIn, EntryView, Takes};
@@ -489,24 +491,149 @@ impl Connected {
     }
 }
 
-/// The connection in use, with its generation.
-#[derive(Default)]
-pub struct Live(RwLock<Option<(i64, Arc<Connected>)>>);
+/// The settings used for an exchange stay paired with their stored
+/// generation. Only Live can issue a snapshot to a callback or renewal.
+pub(super) struct Pinned {
+    generation: i64,
+    connected: Arc<Connected>,
+}
 
-impl Live {
-    pub fn get(&self) -> Option<Arc<Connected>> {
-        self.0
-            .read()
-            .as_ref()
-            .map(|(_, connected)| Arc::clone(connected))
+impl Pinned {
+    pub(super) fn connection(&self) -> &Connected {
+        &self.connected
     }
 
-    /// Puts `connected` in use, unless one of a later generation is.
-    fn set(&self, generation: i64, connected: Arc<Connected>) {
-        let mut current = self.0.write();
-        if current.as_ref().is_none_or(|(g, _)| generation > *g) {
-            *current = Some((generation, connected));
+    pub(super) fn generation(&self) -> i64 {
+        self.generation
+    }
+
+    /// Acquire after any binding locks and before the session row. A
+    /// replacement takes the generation and connection locks in that order.
+    pub(super) async fn lock(&self, transaction: &Transaction<'_>) -> Result<(), DbError> {
+        let row = transaction
+            .query_opt(
+                "SELECT generation FROM oidc_connection WHERE id = 1 AND generation = $1 FOR SHARE",
+                &[&self.generation],
+            )
+            .await?;
+        row.ok_or_else(|| DbError::unexpected("the OIDC connection changed during sign-in"))?;
+        Ok(())
+    }
+}
+
+/// A loss can recur at the same generation if an earlier attempt rolled
+/// back. The read-back must still belong to this particular loss.
+struct Loss {
+    generation: i64,
+}
+
+#[derive(Default)]
+enum State {
+    #[default]
+    NotConfigured,
+    Ready(Pinned),
+    Unknown(Arc<Loss>),
+}
+
+pub(crate) const CHECKING_CONNECTION: &str =
+    "the platform is checking the OIDC connection after a change: try again shortly";
+
+/// Routing can distinguish an installation with no provider from one
+/// waiting to learn which settings committed, without seeing any settings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Status {
+    NotConfigured,
+    Ready,
+    RecoveringFirst,
+    RecoveringReplacement,
+}
+
+impl Status {
+    pub(super) fn recovering(self) -> bool {
+        match self {
+            Self::NotConfigured | Self::Ready => false,
+            Self::RecoveringFirst | Self::RecoveringReplacement => true,
         }
+    }
+}
+
+#[derive(Default)]
+pub struct Live(RwLock<State>);
+
+impl Live {
+    pub(super) fn get(&self) -> Option<Arc<Connected>> {
+        self.pin().map(|pin| pin.connected)
+    }
+
+    pub(super) fn pin(&self) -> Option<Pinned> {
+        match &*self.0.read() {
+            State::Ready(current) => Some(Pinned {
+                generation: current.generation,
+                connected: Arc::clone(&current.connected),
+            }),
+            State::NotConfigured | State::Unknown(_) => None,
+        }
+    }
+
+    pub(super) fn status(&self) -> Status {
+        match &*self.0.read() {
+            State::NotConfigured => Status::NotConfigured,
+            State::Ready(_) => Status::Ready,
+            // Generation one is the initial INSERT. Either outcome of
+            // any subsequent write still leaves OIDC configured.
+            State::Unknown(loss) if loss.generation == 1 => Status::RecoveringFirst,
+            State::Unknown(_) => Status::RecoveringReplacement,
+        }
+    }
+
+    fn set(&self, current: Pinned) {
+        let mut state = self.0.write();
+        if state.accepts(current.generation) {
+            *state = State::Ready(current);
+        }
+    }
+
+    fn lost(&self, generation: i64) {
+        let mut state = self.0.write();
+        if state.accepts(generation) {
+            *state = State::Unknown(Arc::new(Loss { generation }));
+        }
+    }
+}
+
+impl State {
+    fn accepts(&self, generation: i64) -> bool {
+        match self {
+            Self::NotConfigured => true,
+            Self::Ready(current) => generation > current.generation,
+            Self::Unknown(lost) => generation >= lost.generation,
+        }
+    }
+}
+
+impl ReadsBack for Oidc {
+    async fn read_back(&self) -> Read {
+        let loss = match &*self.live.0.read() {
+            State::Unknown(loss) => Arc::clone(loss),
+            _ => return Read::Done,
+        };
+        let Ok(stored) = self.read_settled().await else {
+            return Read::Again;
+        };
+        let recovered = match stored {
+            None => State::NotConfigured,
+            Some(stored) => match self.open_stored(&stored) {
+                Ok(Some(connection)) => State::Ready(connection),
+                Ok(None) | Err(_) => return Read::Again,
+            },
+        };
+        let mut state = self.live.0.write();
+        if let State::Unknown(current) = &*state
+            && Arc::ptr_eq(current, &loss)
+        {
+            *state = recovered;
+        }
+        Read::Done
     }
 }
 
@@ -755,18 +882,57 @@ impl Oidc {
     /// start; `false` when its client secret or its directory's key does
     /// not open with this installation's key (it was made under another).
     pub fn take_stored(&self, stored: &Stored) -> Result<bool, ConfigError> {
+        let Some(connection) = self.open_stored(stored)? else {
+            return Ok(false);
+        };
+        self.live.set(connection);
+        Ok(true)
+    }
+
+    /// Every replacement locks this permanent row before touching the
+    /// settings, even for the first INSERT. Read the connection in a fresh
+    /// statement snapshot while the lock is held.
+    async fn read_settled(&self) -> Result<Option<Stored>, DbError> {
+        self.database
+            .pool()
+            .run(async |client: &mut Client| {
+                let transaction = client.transaction().await?;
+                // A read that took only locks need not wait for replication.
+                transaction
+                    .batch_execute("SET LOCAL synchronous_commit = off")
+                    .await?;
+                transaction
+                    .query_one(
+                        "SELECT generation FROM administrators_generation
+                          WHERE id = 1 FOR SHARE NOWAIT",
+                        &[],
+                    )
+                    .await?;
+                let row = transaction
+                    .query_opt(
+                        concat!("SELECT ", COLUMNS!(), " FROM oidc_connection WHERE id = 1"),
+                        &[],
+                    )
+                    .await?;
+                transaction.commit().await?;
+                row.as_ref().map(Stored::from_row).transpose()
+            })
+            .await
+    }
+
+    fn open_stored(&self, stored: &Stored) -> Result<Option<Pinned>, ConfigError> {
         let Some(secret) = self
             .client_secrets
             .open_bytes(&stored.client_secret, &binding())
             .and_then(|plain| String::from_utf8(plain).ok())
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let directory = match &stored.directory {
             None => None,
             Some(directory) => match self.stored_directory(directory) {
                 Some(setting) => Some(setting),
-                None => return Ok(false),
+                None => return Ok(None),
             },
         };
         let connected = Connected::new(
@@ -779,8 +945,10 @@ impl Oidc {
             },
             directory,
         )?;
-        self.live.set(stored.generation, Arc::new(connected));
-        Ok(true)
+        Ok(Some(Pinned {
+            generation: stored.generation,
+            connected: Arc::new(connected),
+        }))
     }
 
     /// The directory of a stored connection, its key opened; none when it
@@ -818,7 +986,11 @@ impl Oidc {
     /// `PUT /v1/oidc`, once who asks has been let through and the program
     /// can take a connection: the body (`400`), the provider (`422`), then
     /// the connection stored and put in use. A refusal changes nothing.
-    pub async fn connect(&self, body: ConnectionBody, by: By<'_>) -> Result<Answer, NotConnected> {
+    pub async fn connect(
+        self: &Arc<Self>,
+        body: ConnectionBody,
+        by: By<'_>,
+    ) -> Result<Answer, NotConnected> {
         let asked = match check_body(body) {
             Ok(asked) => asked,
             Err(refused) => return Ok(refused),
@@ -914,27 +1086,16 @@ impl Oidc {
             add: asked.administrators,
             remove: Vec::new(),
         };
-        // A lost answer of this write makes the list's memory unknown when
-        // the connection named anyone: they may be on the list now, and are
-        // answered `503`, not `403` on a guess, until the follower has read
-        // it again.
-        let names_anyone = !change.add.is_empty();
         let directory = DirectoryRow {
             columns: columns.as_ref(),
             sealed: sealed_key.as_deref(),
         };
-        let (stored, made) =
-            match store(&self.database, &connected, &sealed, &directory, by, change).await {
-                Ok(Storing::Stored(stored, made)) => (*stored, made),
-                Ok(Storing::NotConnected(why)) => return Err(why),
-                Err(error) => {
-                    if names_anyone {
-                        self.administrators.lost();
-                    }
-                    return Ok(Answer::unavailable(&error));
-                }
-            };
-        self.administrators.made(&made);
+        self.read_back.ensure(self, Duration::from_millis(200));
+        let (stored, made) = match store(self, connected, &sealed, &directory, by, change).await {
+            Ok(Storing::Stored(stored, made)) => (*stored, made),
+            Ok(Storing::NotConnected(why)) => return Err(why),
+            Err(error) => return Ok(Answer::unavailable(&error)),
+        };
         log::report(&OidcConnected {
             issuer: &stored.issuer,
             client_id: &stored.client_id,
@@ -942,17 +1103,10 @@ impl Oidc {
         });
         made.report(by.name());
         let view = stored.view().with_administrators(&made.list);
-        self.live.set(stored.generation, Arc::new(connected));
         Ok(Answer::json(StatusCode::OK, &view))
     }
 }
 
-/// Stores the connection in one transaction: the setup credential used up
-/// (refused when it is not live any more), the entries it names added to
-/// the administrators' list (refused when the list would be empty or past
-/// its bound, or an address is two people's), the connection written, and
-/// when the issuer or the client id changed, what came from the earlier
-/// one deleted (the list stays).
 /// The directory's columns, owned: taken before the setting goes into the
 /// connection in use. Copied once a connection, a few short texts.
 struct Owned {
@@ -986,9 +1140,15 @@ struct DirectoryRow<'a> {
     sealed: Option<&'a [u8]>,
 }
 
+/// Stores the connection in one transaction: the setup credential used up
+/// (refused when it is not live any more), the entries it names added to
+/// the administrators' list (refused when the list would be empty or past
+/// its bound, or an address is two people's), the connection written, and
+/// when the issuer or the client id changed, what came from the earlier
+/// one deleted (the list stays).
 async fn store(
-    database: &PlatformDatabase,
-    connected: &Connected,
+    oidc: &Oidc,
+    connected: Connected,
     sealed: &[u8],
     directory: &DirectoryRow<'_>,
     by: By<'_>,
@@ -1002,9 +1162,19 @@ async fn store(
     let key_id = columns.and_then(|c| c.key_id.as_ref()).map(Kid::as_str);
     let token_uri = columns.and_then(|c| c.token_uri.as_ref()).map(Url::as_str);
     let subject = columns.and_then(|c| c.subject.as_deref());
-    let settings = &connected.settings;
     let by_name = by.name();
-    database
+    let names_anyone = !change.add.is_empty();
+    let mut pending = PendingWrite::new(None, |generation| {
+        if names_anyone {
+            oidc.administrators.lost();
+        }
+        if let Some(generation) = generation {
+            oidc.live.lost(*generation);
+            oidc.read_back.later();
+        }
+    });
+    let result = oidc
+        .database
         .pool()
         .run(async |client: &mut Client| {
             let transaction = client.transaction().await?;
@@ -1046,6 +1216,7 @@ async fn store(
                     return Err(DbError::unexpected("an entry the body's reader took"));
                 }
             };
+            let settings = &connected.settings;
             let earlier = transaction
                 .query_opt(
                     "SELECT issuer, client_id, directory_kind, directory_endpoint,
@@ -1126,17 +1297,31 @@ async fn store(
             if changed {
                 for statement in [
                     "DELETE FROM sessions",
-                    "DELETE FROM tool_credentials WHERE from_sign_in",
+                    // An exchange consumes the sign-in before inserting a
+                    // credential. Wait for it here, then the next statement
+                    // sees its new credential too.
                     "DELETE FROM tool_sign_ins",
+                    "DELETE FROM tool_credentials WHERE from_sign_in",
                 ] {
                     transaction.execute(statement, &[]).await?;
                 }
             }
             let stored = Stored::from_row(&row)?;
-            transaction.commit().await?;
+            let list = oidc.administrators.pending_change(&made);
+            pending.affected = Some(stored.generation);
+            pending
+                .commit(transaction, |_| {
+                    list.publish();
+                    oidc.live.set(Pinned {
+                        generation: stored.generation,
+                        connected: Arc::new(connected),
+                    });
+                })
+                .await?;
             Ok(Storing::Stored(Box::new(stored), made))
         })
-        .await
+        .await;
+    pending.answer(result)
 }
 
 #[cfg(test)]

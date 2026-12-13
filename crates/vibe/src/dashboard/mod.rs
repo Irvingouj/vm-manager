@@ -99,7 +99,7 @@ impl Ingress {
     /// and has no sign-out.
     pub(crate) async fn standing(&self, user: User, port: Option<u16>) -> Standing {
         let admin = self.api.administrator_standing(&user);
-        if self.oidc.as_ref().is_some_and(|o| o.connected().is_some()) {
+        if self.oidc.as_ref().is_some_and(|o| o.uses_oidc()) {
             let name = self
                 .registry
                 .person_name(user.id.as_str())

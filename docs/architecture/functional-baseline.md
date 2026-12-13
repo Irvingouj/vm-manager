@@ -119,3 +119,17 @@ One warmup for each OIDC path precedes 51 timed requests. The table gives the me
 | Browser request | 7.986 (7.758–8.092) | 7.975 (7.767–8.346) | 8.695 (8.392–9.086) | 8.682 (8.319–9.451) |
 
 The median submission took 0.025 ms longer. All four ranges overlap across builds. For the stand-in contention case, the median time to complete 104 submissions was 86.453 ms on v0.1.8 and 86.499 ms with the new checks. All runs admitted 99 additional Jobs after the warmup and refused the five over capacity. Local log in `/tmp/vm-functional/156-compare.log`.
+
+## OIDC connection recovery
+
+For [Recover sign-in authority after an interrupted connection or binding](https://github.com/Irvingouj/vm-manager/issues/168), repeat the five alternating pairs above. After each run use the same binary and one test thread for two isolated capped cases. Select `a_browser_without_a_session_goes_through_the_identity_provider_and_lands_signed_in` in `oidc_sign_in` and `post_tool_sign_ins_answers_the_credential_once_the_sign_in_is_confirmed` in `tool_browser_sign_in` using a Cargo runner that appends the case name to the test command. The test harness reports elapsed seconds including setup and teardown. These times do not isolate the cost of checking the connection generation under lock.
+
+| Measurement | v0.1.8 median (range) | Candidate median (range) |
+|---|---:|---:|
+| Browser sign-in case, s | 1.70 (1.65–1.70) | 1.70 (1.65–1.70) |
+| Tool sign-in case, s | 0.84 (0.84–0.89) | 0.84 (0.84–0.84) |
+| Warm browser request, ms | 7.797 (7.708–8.012) | 8.057 (7.723–8.111) |
+| Warm tool submission, ms | 1.521 (1.508–1.542) | 1.551 (1.520–1.565) |
+| 104 concurrent submissions, ms | 87.015 (84.695–89.169) | 85.973 (83.427–107.668) |
+
+The two sign-in medians were unchanged at this precision. Warm medians increased by 0.260 and 0.030 ms. The ranges overlap, with one slower candidate contention run. An ordinary request makes no additional query for recovery. The connection reader wakes only on loss. Local log in `/tmp/vm-functional/168-compare.log`.
