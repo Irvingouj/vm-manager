@@ -531,20 +531,14 @@ fn the_sdk_sends_only_operations_the_gateway_dispatches() {
         .and_then(|(_, rest)| rest.split_once("\n    }"))
         .map(|(block, _)| block)
         .unwrap_or_default();
-    // And every variant has its arm, as before this was an enum: named in
-    // the dispatch (`gateway/mod.rs`) or in `storage::Op::of_call`. The
-    // dispatch's match has no catch-all over `HostCall`, so the compiler
-    // holds it too; this holds it when the arm is only a name.
-    let dispatch = format!(
-        "{}{}",
-        support::code_of(&read("crates/vibe/src/gateway/mod.rs")),
-        support::code_of(&read("crates/vibe/src/gateway/storage.rs"))
-    );
+    // The Gateway matches HostCall exhaustively in one place. Require
+    // every variant to be named there even if a catch-all is added.
+    let dispatch = support::code_of(&read("crates/vibe/src/gateway/mod.rs"));
     for line in block.lines() {
         if let Some((variant, _)) = line.trim().split_once(" => ") {
             assert!(
                 dispatch.contains(&format!("HostCall::{variant}")),
-                "HostCall::{variant} has no arm in gateway/mod.rs or gateway/storage.rs"
+                "HostCall::{variant} has no arm in gateway/mod.rs"
             );
         }
     }

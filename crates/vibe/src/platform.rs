@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use crate::app_logs::{self, Logs, Writer};
 use crate::executor;
-use crate::gateway::{Gateway, PlatformGateway};
+use crate::gateway::{Accounting, Gateway, JobSubmission, OutboundCalls, PlatformGateway};
 use crate::oplog::OperationLog;
 use crate::outbound::{Outbound, PrivateRanges};
 use crate::own_db::OwnDatabases;
@@ -272,14 +272,18 @@ impl Platform {
             Arc::clone(&storage),
             Arc::clone(&own),
             Arc::clone(&log),
-            Arc::clone(&outbound),
-            Arc::clone(&secrets),
-            Arc::clone(&database),
-            Arc::downgrade(&registry),
-            outbound_private,
-            itself,
-            Arc::clone(&mentions),
-            tokio::runtime::Handle::current(),
+            OutboundCalls::new(
+                Arc::clone(&outbound),
+                Arc::clone(&secrets),
+                outbound_private,
+                itself,
+                Arc::clone(&mentions),
+            ),
+            JobSubmission {
+                database: Arc::clone(&database),
+                registry: Arc::downgrade(&registry),
+            },
+            Accounting::new(tokio::runtime::Handle::current(), Arc::clone(&mentions)),
         ));
         let as_gateway: Arc<dyn Gateway> = Arc::clone(&gateway) as Arc<dyn Gateway>;
         let runner = Arc::new(

@@ -124,7 +124,7 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `sent`: the body a response sends.
 - `app_logs`: Logs and the bounded collector. `Observation` gives the writer only the request id, User id, Application, Version and collected records.
 - `jobs`: durable User-bound Jobs (ADR 0044). The API and gateway share the same queue. `schedule::Every` checks recurring intervals. `model::Workflow` decides which transition is legal, the occurrence to continue and when to run. `store` maps rows and owns capacity, authority checks, leases and fenced writes. A committed start supplies an `Event` with the scheduled `Timestamp` until the Request runner asks for the engine message.
-- `gateway`: where every operation from Application code enters the host, and is decided; `NoRequestGateway`, which refuses every operation `no-request`, for the load on the Builder's machine. `request` separates fixed `Facts` from `InFlight` resources. `RequestEnd` borrows a disable signal and a read-only view of the request's end.
+- `gateway`: where every operation from Application code enters the host, and is decided; `NoRequestGateway`, which refuses every operation `no-request`, for the load on the Builder's machine. `request` separates fixed `Facts` from `InFlight` resources. `RequestEnd` borrows a disable signal and a read-only view of the request's end. `CommandKind` classifies a binding at the call head. `access` decides Resource access and `accounting` admits the resulting work or its refusal. `database` handles statements, transactions and Change history. `storage` handles file operations, `fetch` the checks and places for outbound calls, and `enqueue` Job submission.
 - `runner`: the Request runner, and the load of a bundle with no request (`load.rs`: `RequestRunner::load_bundle`, the one place a bundle is loaded, which the registry asks through `load::Loader` and the tool calls for `vibe check`). `admission` binds the source, request id, serving Version and stop signal. It owns lookup, the access decision, Resource read-back, Job declaration and durable start before constructing the Trusted context. Only a consumed `Prepared` can run (ADR 0045). The host adapter shares the bounded collector with the presentation. The runner returns the outcome and presentation together in `Completed`.
 - `oidc`: OIDC sign-in and sessions.
 - `api`: the platform's API at `api.<domain>`. Every route is a handler registered once in `api::routes` through `ApiRoute` (`api/mod.rs`); `extract.rs` is the gate and the extractors, `inputs.rs` the path and query extractors, `queries.rs` the query types, `forms.rs` the body types, `error.rs` the refusals, `wire.rs` the shared views, and `applications.rs`, `resources.rs`, `admin.rs`, `outbound.rs`, `credentials.rs` a family of handlers each. There is no hand router (`route.rs`) and no hand query reader in `api/`: the query is read by the top-level `query.rs`, the one reader of both surfaces.
@@ -163,6 +163,7 @@ State that lives in memory beside the platform database, and the one module that
 | How many entries of Logs were dropped and not yet told, by Application | `app_logs::Dropped` | in memory only; added when the queue is full or a batch is not written, taken by the next entry kept for that Application, which carries the count into its record |
 | Connections to shared and own databases | `executor`, `own_db` | bounded pools, a share an Application |
 | Requests in flight, bodies held | `gateway::InFlight`, `storage::bodies`, `sent` | The program task owns its permits and ends request resources. A streamed answer takes its reader tasks and stop signal. |
+| Gateway budgets and operations | `gateway::accounting` | `platform` creates the argument and result budgets and the operations owner once. Guards release the bytes with the argument or answer. The operations owner drains its tasks. |
 
 The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and left as they are").
 
@@ -182,7 +183,7 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | The spelling of a Job, Secret or Resource name | `vibe_protocol::identifier::Identifier::check` inside each checked name type |
 | A Resource's kind read from its name | `resources::ResourceKind::of` |
 | The reserved names as a refusal says them | `origin::reserved_names_text` |
-| The `as` argument of a gateway call | `gateway::read_actor` |
+| The `as` argument of a gateway call | `gateway::args::actor_member` |
 | A point in time (the clock, a column, RFC 3339 text and its one JSON form); calendar arithmetic | `calendar::{Timestamp, Interval, civil, rfc3339}` |
 | Reading a bounded body within the caller's timeout | `body::read` |
 | The largest form body the Dashboard and tool sign-in read, and the time to send it | `body::MAX_FORM_BYTES`, `page_input::FORM_READ_TIMEOUT` |

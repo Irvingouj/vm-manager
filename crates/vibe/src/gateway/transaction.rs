@@ -45,10 +45,11 @@ use authz::AccessLevel;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
+use super::database::Work;
 use super::request::{InFlight, RequestEnd, ended_why};
 use super::vocabulary::{FailureKind, LimitWord};
 use super::wire::Begun;
-use super::{Activity, Failed, On, Refusal, Said, Work};
+use super::{Activity, Failed, On, Refusal, Said};
 use crate::executor::{Cancelled, Finish, GiveUp, Held, Isolation, Label, Level, Pool};
 use crate::log;
 use crate::oplog::{Ending, Entry, Operation, OperationLog, Outcome};
@@ -232,10 +233,13 @@ pub(super) enum Command {
 
 /// What became of the transaction after a statement.
 pub(super) enum After {
-    Open,
+    Open(Said),
     /// Over, for this reason; its connection is given up already, or (the
     /// request ended before the statement was sent) still clean in it.
-    Ended(&'static str),
+    Ended {
+        answer: Said,
+        why: &'static str,
+    },
 }
 
 /// A transaction about to begin: everything its task needs.
@@ -323,13 +327,12 @@ pub(super) async fn run(
         };
         match command {
             Command::Statement { work, reply } => {
-                let (answer, after) = work.run_in_transaction(&mut held, cap, end).await;
-                let why = match after {
-                    After::Open => {
+                let (answer, why) = match work.run_in_transaction(&mut held, cap, end).await {
+                    After::Open(answer) => {
                         reply.send(answer).ok();
                         continue;
                     }
-                    After::Ended(why) => why,
+                    After::Ended { answer, why } => (answer, why),
                 };
                 // Closed before anything is answered: a use of the id
                 // after this answer is `no-transaction`.

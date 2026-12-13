@@ -742,7 +742,7 @@ const BARE_SECRET_FIELDS: [(&str, usize); 11] = [
     // `EntryBounds.key`: a registry entry's key, a name (`LoginIn.password` is a `Hidden` now).
     ("crates/vibe/src/api/forms.rs", 1),
     // A Storage object's key in a call of Application code: a name, not a secret.
-    ("crates/vibe/src/gateway/args.rs", 2),
+    ("crates/vibe/src/gateway/args.rs", 1),
     // `Info.key`: a Storage object's key.
     ("crates/vibe/src/gateway/wire.rs", 1),
     // Sealed bytes of the client secret (ciphertext).

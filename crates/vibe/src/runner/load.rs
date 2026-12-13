@@ -349,7 +349,7 @@ mod tests {
             &self,
             in_flight: &Arc<InFlight>,
             activity: Activity,
-            operation: &str,
+            operation: crate::gateway::Command<'_>,
             args: Open,
             held: Guard,
             place: Option<crate::storage::Guard>,

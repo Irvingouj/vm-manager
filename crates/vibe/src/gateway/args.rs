@@ -399,11 +399,28 @@ pub enum Target<'a> {
     Tx(&'a str),
 }
 
+/// A transaction id must first be resolved against this request's open
+/// transactions before an operation can ask for a Grant.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Resolved<'a> {
+    Own,
+    Resource(&'a str),
+}
+
+impl<'a> From<Resolved<'a>> for Target<'a> {
+    fn from(target: Resolved<'a>) -> Self {
+        match target {
+            Resolved::Own => Self::Own,
+            Resolved::Resource(name) => Self::Resource(name),
+        }
+    }
+}
+
 /// The target of arguments that name `own` or `resource`.
-fn target_of<'a>(own: Option<Own>, resource: Option<&'a str>) -> Result<Target<'a>, Malformed> {
+fn target_of<'a>(own: Option<Own>, resource: Option<&'a str>) -> Result<Resolved<'a>, Malformed> {
     match (own, resource) {
-        (Some(Own), None) => Ok(Target::Own),
-        (None, Some(name)) => Ok(Target::Resource(name)),
+        (Some(Own), None) => Ok(Resolved::Own),
+        (None, Some(name)) => Ok(Resolved::Resource(name)),
         (Some(Own), Some(_)) | (None, None) => Err(Malformed(Problem::Target)),
     }
 }
@@ -460,7 +477,7 @@ impl<'a> Call<'a> {
                 (Target::Tx(id), authz::Actor::User)
             }
             None => (
-                target_of(own, resource)?,
+                target_of(own, resource)?.into(),
                 actor.unwrap_or(authz::Actor::User),
             ),
         };
@@ -516,7 +533,7 @@ struct BeginWire<'a> {
 /// (`"read"` or `"write"`) and, optionally, `isolation`.
 #[derive(Debug)]
 pub struct Begin<'a> {
-    pub target: Target<'a>,
+    pub target: Resolved<'a>,
     pub actor: authz::Actor,
     pub access: authz::AccessLevel,
     pub isolation: Option<Isolation>,
@@ -1119,8 +1136,10 @@ struct ListWireArgs {
 /// are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
-    /// head, delete.
+    /// head.
     Key,
+    /// delete uses the same wire shape as head.
+    Delete,
     /// get: a key, a range, a condition.
     Get,
     Put,
@@ -1129,10 +1148,13 @@ pub enum Shape {
 
 /// What a Storage operation asks, its arguments read.
 pub enum Asked {
-    /// head, delete.
-    Key(String),
+    Head(String),
+    Delete(String),
     /// get.
-    Get { file: String, reading: Reading },
+    Get {
+        file: String,
+        reading: Reading,
+    },
     Put {
         key: String,
         body: PutBody,
@@ -1157,16 +1179,21 @@ pub struct StorageArgs {
 /// is moved in, and a put's text is moved on from it, never copied.
 pub fn read_storage(shape: Shape, args: Args, cursors: &Sealer) -> Result<StorageArgs, Malformed> {
     match shape {
-        Shape::Key => {
+        Shape::Key | Shape::Delete => {
             let wire: KeyWireArgs = read(args.0, Problem::StorageShape)?;
             let resource = got(wire.resource)?;
             got(wire._own)?;
             let actor = got(wire.actor)?;
             let key = got(wire.key)?;
+            let operation = if shape == Shape::Delete {
+                Asked::Delete
+            } else {
+                Asked::Head
+            };
             Ok(StorageArgs {
                 resource: resource.ok_or(Malformed(Problem::StorageResource))?,
                 actor: actor.unwrap_or(authz::Actor::User),
-                asked: Asked::Key(key.ok_or(Malformed(Problem::FileKey))?),
+                asked: operation(key.ok_or(Malformed(Problem::FileKey))?),
             })
         }
         Shape::Get => {

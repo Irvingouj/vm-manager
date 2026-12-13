@@ -1,7 +1,7 @@
 //! The five Storage operations (blackbox/CONTRACT.md, "Storage: Through the
 //! raw interface"), as the host runs them, in the contract's order:
 //!
-//! 1. the arguments are read ([`read`]): malformed is answered so, with
+//! 1. the arguments are read ([`read_storage`]): malformed is answered so, with
 //!    nothing logged or touched. A put's `body` is one of the kinds the
 //!    raw interface takes, as the platform's glue (`vibe-engine`'s
 //!    `prelude.js`) hands it: a string, `null` (an empty file), or a
@@ -15,7 +15,7 @@
 //!    `cursor` is opened with the key the platform database keeps
 //!    (crate::storage::cursor);
 //! 2. the Authorization decision, against Resources of kind `storage` only
-//!    ([`PlatformGateway::decide_kind`]);
+//!    ([`ResourceCalls::decide_kind`]);
 //! 3. in a task of its own (as every operation): a refusal's entry; then
 //!    the key's rules (`invalid-key`, a whole `failed` entry, nothing
 //!    touched), a put's body past the file bound before a byte is read
@@ -34,9 +34,9 @@
 //!
 //! The bounds of bodies open at once (16 a request, 128 an Application,
 //! 512 the program)
-//! are the request's [`Bodies`] (crate::gateway::InFlight) and the
-//! program's [`Open`] (crate::storage::Storage): an operation that opens
-//! one waits up to [`WAIT`] for a place, then fails `unavailable`.
+//! are the request's [`crate::storage::bodies::Bodies`] (crate::gateway::InFlight) and the
+//! program's [`crate::storage::bodies::Open`] (crate::storage::Storage): an operation that opens
+//! one waits up to [`crate::storage::bodies::WAIT`] for a place, then fails `unavailable`.
 //!
 //! The statement written in the entry is the operation's word and its key
 //! (crate::storage::key::quoted); no entry holds a file's contents, content
@@ -50,29 +50,26 @@ use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
 
 use super::Guard as CallGuard;
+use super::accounting::{Audit, Intent};
 use super::args::{Args, Asked, PutBody, Shape, read_storage};
-use super::request::{InFlight, RequestEnd, ended_why};
-use super::vocabulary::{FailureKind, HostCall, LimitWord};
+use super::request::{InFlight, ended_why};
+use super::vocabulary::{FailureKind, LimitWord};
 use super::wire::{self, Stream};
 use super::{
-    APPLICATION_DISABLED, Activity, Busy, Decision, Dispatched, Failed, On, OperationLogFailed,
-    OperationsBusy, PlatformGateway, Refusal, Said, Target, malformed,
+    APPLICATION_DISABLED, Activity, Decision, Failed, On, Refusal, Resolved, ResourceCalls, Said,
+    malformed,
 };
-use crate::application_name::ApplicationName;
 use crate::body_streams::{BodyStreams, StreamId};
 use crate::boundary::BodyMessage;
 use crate::calendar::Seconds;
 use crate::http_read::Taking;
-use crate::log;
-use crate::oplog::{Ending, Entry, Operation, OperationLog, Outcome};
-use crate::resources::ResourceKind;
+use crate::oplog::{Ending, Operation, Outcome};
 use crate::storage::bodies::Place;
 use crate::storage::{
     BODY_FAILED, Backend, Delimiter, FILE_BYTES, Failure, Got, Guard, Key, ListQuery, Metadata,
     OPERATION_TIME, Opened, Page, RangeFrom, Read, Reading, Source, Storage, Until, key as keys,
 };
 use crate::task::OwnedTask;
-use crate::version_number::VersionNumber;
 
 words! {
     /// One of the five operations; its word is the one its statement text
@@ -87,18 +84,6 @@ words! {
 }
 
 impl Op {
-    /// The Storage operation a host call is, if it is one.
-    pub(super) fn of_call(call: HostCall) -> Option<Self> {
-        match call {
-            HostCall::StorageHead => Some(Self::Head),
-            HostCall::StorageGet => Some(Self::Get),
-            HostCall::StoragePut => Some(Self::Put),
-            HostCall::StorageDelete => Some(Self::Delete),
-            HostCall::StorageList => Some(Self::List),
-            _ => None,
-        }
-    }
-
     /// What the Operation log calls it.
     fn operation(self) -> Operation {
         match self {
@@ -113,7 +98,8 @@ impl Op {
     /// The shape of its arguments.
     fn shape(self) -> Shape {
         match self {
-            Self::Head | Self::Delete => Shape::Key,
+            Self::Head => Shape::Key,
+            Self::Delete => Shape::Delete,
             Self::Get => Shape::Get,
             Self::Put => Shape::Put,
             Self::List => Shape::List,
@@ -149,11 +135,26 @@ impl NotChecked {
     }
 }
 
+impl Asked {
+    fn operation(&self) -> Op {
+        match self {
+            Self::Head(_) => Op::Head,
+            Self::Delete(_) => Op::Delete,
+            Self::Get { .. } => Op::Get,
+            Self::Put { .. } => Op::Put,
+            Self::List { .. } => Op::List,
+        }
+    }
+}
+
 /// The entry's statement: the word and the key, or the prefix and the
 /// delimiter.
 fn statement(op: Op, asked: &Asked) -> String {
     match asked {
-        Asked::Key(key) | Asked::Get { file: key, .. } | Asked::Put { key, .. } => {
+        Asked::Head(key)
+        | Asked::Delete(key)
+        | Asked::Get { file: key, .. }
+        | Asked::Put { key, .. } => {
             format!("{} {}", op.word(), keys::quoted(key))
         }
         Asked::List {
@@ -168,17 +169,28 @@ fn statement(op: Op, asked: &Asked) -> String {
     }
 }
 
-impl PlatformGateway {
+pub(super) struct Files {
+    pub(super) shared: ResourceCalls,
+    pub(super) storage: Arc<Storage>,
+}
+
+impl Files {
+    pub(super) fn body_place(&self, in_flight: &InFlight) -> Option<Guard> {
+        in_flight
+            .bodies
+            .try_guard(&self.storage.open, &in_flight.facts.application)
+    }
+
     /// A Storage operation: read, decided and dispatched as every
     /// operation is. The call's guard travels into the work, with its
     /// arguments; a call answered at once here drops it, holding nothing.
-    pub(super) fn storage(
+    pub(super) fn operate(
         &self,
         op: Op,
         in_flight: &Arc<InFlight>,
         activity: Activity,
         args: Args,
-        held: Option<CallGuard>,
+        held: CallGuard,
         place: Option<Guard>,
     ) -> Decision {
         let read = match read_storage(op.shape(), args, &self.storage.cursors) {
@@ -205,146 +217,72 @@ impl PlatformGateway {
                 return malformed(super::args::Problem::BodyKinds.words());
             }
         }
+        let op = read.asked.operation();
         let decided = Instant::now();
-        let (on, refusal) = self.decide_kind(
-            op.needed(),
-            read.actor,
-            Target::Resource(&read.resource),
-            ResourceKind::Storage,
+        let authorized = match self.shared.authorize(
             in_flight,
             activity,
-        );
+            Intent {
+                actor: read.actor,
+                target: Resolved::Resource(&read.resource),
+                needed: op.needed(),
+                operation: op.operation(),
+                statement: statement(op, &read.asked),
+                transaction: None,
+            },
+            held,
+        ) {
+            Ok(authorized) => authorized,
+            Err(decision) => return decision,
+        };
         // A put holds its place among the bodies open at once from its
         // decision on, before its first byte ("Storage: Bounds"), and a
         // get takes its own in the order it is decided: taken here,
         // inside the code's call, so that the operations of one request
         // reach the registry in their own order; one that finds none free
-        // waits in its task (up to [`WAIT`], ended by the request's end).
+        // waits in its task (up to [`crate::storage::bodies::WAIT`], ended by the request's end).
         // The place may have been taken when the call's head was admitted
-        // ([`Gateway::body_place`]): a call refused here gives it back.
-        let pre_taken = match (refusal.is_none(), op.opens_a_body()) {
-            (true, true) => place.or_else(|| {
-                in_flight
-                    .bodies
-                    .try_guard(&self.storage.open, &in_flight.facts.application)
-            }),
-            _ => None,
+        // ([`super::Gateway::body_place`]): a call refused here gives it back.
+        let pre_taken = if op.opens_a_body() {
+            place.or_else(|| self.body_place(in_flight))
+        } else {
+            None
         };
-        // A stream the glue named is the put's from here on, inside the
-        // code's call, so the code can neither read it nor race the put
-        // for it. Taken only when the put is allowed (a refused operation
-        // touches nothing: the stream is dropped, and with it the code's
-        // body — the glue had it locked or taken, so the code cannot read
-        // it either way).
-        let mut taken: Option<mpsc::Receiver<BodyMessage>> = None;
-        if refusal.is_none()
-            && let Asked::Put { body, .. } = &read.asked
+        // Transfer the stream only after authorization. Another put may
+        // already have taken it since the initial body check.
+        let taken = if let Asked::Put {
+            body: PutBody::Native(id) | PutBody::Pumped { id, .. },
+            ..
+        } = &read.asked
         {
-            let streams = in_flight.streams();
-            match body {
-                PutBody::Empty | PutBody::Text(_) | PutBody::Busy => {}
-                PutBody::Native(id) => match streams.and_then(|streams| streams.take(*id)) {
-                    Some(chunks) => taken = Some(chunks),
-                    // Another put of this request took it first.
-                    None => {
-                        return malformed(
-                            "`body` is a ReadableStream that was already given to another put of this request",
-                        );
-                    }
-                },
-                PutBody::Pumped { id, .. } => match streams.and_then(|streams| streams.take(*id)) {
-                    Some(chunks) => taken = Some(chunks),
-                    None => {
-                        return malformed(
-                            "`body` is a ReadableStream that was already given to another put of this request",
-                        );
-                    }
-                },
-            }
-        }
-        let work = StorageWork {
-            op,
-            in_flight: Arc::clone(in_flight),
-            activity,
-            actor: read.actor,
-            target: on,
-            statement: statement(op, &read.asked),
-            refusal,
-            asked: Some(read.asked),
-            taken,
-            pre_taken,
-            _held: held,
-            log: Arc::clone(&self.log),
-            storage: Arc::clone(&self.storage),
-            until: Until::new(decided + OPERATION_TIME),
+            let Some(chunks) = in_flight.streams().and_then(|streams| streams.take(*id)) else {
+                return malformed(
+                    "`body` is a ReadableStream that was already given to another put of this request",
+                );
+            };
+            Some(chunks)
+        } else {
+            None
         };
-        if activity.has_ended() {
-            return self.refused_unawaited_with(work, StorageWork::run);
-        }
-        self.dispatch(work, StorageWork::run)
+        let storage = Arc::clone(&self.storage);
+        let until = Until::new(decided + OPERATION_TIME);
+        self.shared.run_authorized(authorized, move |audit| {
+            StorageWork {
+                audit,
+                storage,
+                until,
+            }
+            .run(read.asked, taken, pre_taken)
+        })
     }
 }
 
-/// A Storage operation, decided, to be logged and run.
+/// The operation retains only its audit and backend handles after moving
+/// the decoded arguments and any reserved body into execution.
 pub(super) struct StorageWork {
-    op: Op,
-    in_flight: Arc<InFlight>,
-    activity: Activity,
-    actor: authz::Actor,
-    target: On,
-    statement: String,
-    refusal: Option<Refusal>,
-    /// Taken by [`StorageWork::run`].
-    asked: Option<Asked>,
-    /// A put's body as a stream: the receiver taken in the code's call.
-    taken: Option<mpsc::Receiver<BodyMessage>>,
-    /// The place among the bodies open at once, taken at the decision
-    /// when one was free then.
-    pre_taken: Option<Guard>,
-    /// The call's place among what its request and the program hold of
-    /// calls not yet answered: read by no one, only held — given back
-    /// with this work, here or in the task that runs the operation.
-    _held: Option<CallGuard>,
-    log: Arc<OperationLog>,
+    audit: Audit,
     storage: Arc<Storage>,
-    /// 10 seconds from the decision: head, get, delete and list.
     until: Until,
-}
-
-impl Dispatched for StorageWork {
-    fn refusal(&self) -> Option<&Refusal> {
-        self.refusal.as_ref()
-    }
-
-    fn on(&self) -> &On {
-        &self.target
-    }
-
-    fn busy(&self) -> Said {
-        log::report(&OperationsBusy {
-            what: Busy::Operation {
-                application: &self.in_flight.facts.application,
-                resource: self.target.name(),
-                own_database: false,
-            },
-        });
-        self.not_run()
-    }
-
-    fn not_run(&self) -> Said {
-        match &self.refusal {
-            Some(refusal) => Said::refusal(refusal),
-            None => Failed::unavailable().into(),
-        }
-    }
-
-    fn application(&self) -> &ApplicationName {
-        &self.in_flight.facts.application
-    }
-
-    fn ended_by(&self) -> Option<RequestEnd<'_>> {
-        Some(self.in_flight.request_end(self.activity))
-    }
 }
 
 /// What a backend's operation answered, by operation (a put is answered
@@ -385,94 +323,32 @@ pub(super) fn info_of(metadata: &Metadata) -> wire::Info<'_> {
 }
 
 impl StorageWork {
-    fn entry(&self) -> Entry<'_> {
-        Entry {
-            request: self
-                .activity
-                .is_in_flight()
-                .then_some(&*self.in_flight.facts.request),
-            user: self
-                .activity
-                .is_in_flight()
-                .then_some(&self.in_flight.facts.user.id),
-            application: &self.in_flight.facts.application,
-            version: VersionNumber::new(self.in_flight.facts.version).ok(),
-            resource: self.target.name(),
-            actor: self.actor.into(),
-            operation: self.op.operation(),
-            statement: Some(&self.statement),
-            transaction: None,
-            host: None,
-            through: self.target.through(),
-        }
-    }
-
-    /// An allowed operation that ends before the directory is touched: its
-    /// whole entry, `failed` with `error`, and `answer`.
-    async fn failed_unsent(&self, failure: Failed) -> Said {
-        match self.log.failed(&self.entry(), failure.entry_word()).await {
-            Ok(()) => Said::failure(&failure),
-            Err(error) => {
-                self.unlogged(&error);
-                Said::refusal(&Refusal::log_unavailable(self.target.name()))
-            }
-        }
-    }
-
-    fn unlogged(&self, error: &crate::platform_db::DbError) {
-        log::report(&OperationLogFailed {
-            application: &self.in_flight.facts.application,
-            resource: self.target.name(),
-            own_database: false,
-            error: error.to_string(),
-        });
-    }
-
-    async fn finish(&self, id: i64, ending: &Ending<'_>) {
-        if let Err(error) = self.log.finish(id, ending).await {
-            self.unlogged(&error);
-        }
-    }
-
-    /// The same, with the statement the operation found out only now.
-    async fn finish_stating(&self, id: i64, statement: &str, ending: &Ending<'_>) {
-        if let Err(error) = self.log.finish_stating(id, statement, ending).await {
-            self.unlogged(&error);
-        }
-    }
-
-    async fn run(mut self) -> Said {
-        if let Some(refusal) = &self.refusal {
-            if let Err(error) = self.log.refused(&self.entry(), refusal.reason).await {
-                self.unlogged(&error);
-            }
-            return Said::refusal(refusal);
-        }
-        let resource = match &self.target {
+    async fn run(
+        self,
+        asked: Asked,
+        taken: Option<mpsc::Receiver<BodyMessage>>,
+        pre_taken: Option<Guard>,
+    ) -> Said {
+        let resource = match &self.audit.target {
             On::Resource {
                 resource: Some(resource),
                 ..
             } => Arc::clone(resource),
             // Allowed means registered as Storage: not reached.
             On::Resource { resource: None, .. } | On::Own => {
-                return self.failed_unsent(Failed::unavailable()).await;
+                return self.audit.failed_unsent(Failed::unavailable()).await;
             }
-        };
-        let Some(asked) = self.asked.take() else {
-            return self.failed_unsent(Failed::unavailable()).await;
         };
         // The key's rules, then a put's bound and its stream: before the
         // entry is begun, with nothing touched.
-        let checked = match self.check(asked) {
+        let opens_a_body = asked.operation().opens_a_body();
+        let checked = match self.check(asked, taken) {
             Ok(checked) => checked,
-            Err(NotChecked { failed }) => return self.failed_unsent(failed).await,
+            Err(NotChecked { failed }) => return self.audit.failed_unsent(failed).await,
         };
-        let id = match self.log.begin(&self.entry()).await {
+        let id = match self.audit.begin().await {
             Ok(id) => id,
-            Err(error) => {
-                self.unlogged(&error);
-                return Said::refusal(&Refusal::log_unavailable(self.target.name()));
-            }
+            Err(said) => return said,
         };
         // Handed to the directory: `duration_ms` runs from here, the
         // waits for a place and for a file thread included.
@@ -480,35 +356,39 @@ impl StorageWork {
         let elapsed = || Some(started.elapsed());
         // An operation that opens a body holds the place it took at its
         // decision, or waits for one among those open at once, up to
-        // [`WAIT`], then fails `unavailable` and touches nothing — and is
+        // [`crate::storage::bodies::WAIT`], then fails `unavailable` and touches nothing — and is
         // given up at once when its request ends or its Application is
         // disabled meanwhile.
-        let guard = match self.op.opens_a_body() {
+        let guard = match opens_a_body {
             false => None,
-            true => match self.pre_taken.take() {
+            true => match pre_taken {
                 Some(guard) => Some(Arc::new(guard)),
                 None => match self
+                    .audit
                     .in_flight
                     .bodies
-                    .guard(&self.storage.open, &self.in_flight.facts.application)
+                    .guard(&self.storage.open, &self.audit.in_flight.facts.application)
                     .await
                 {
                     Place::Made(guard) => Some(Arc::new(guard)),
                     Place::Ended => {
-                        let error = ended_why(&self.in_flight.stop);
-                        self.finish(id, &failed_ending(error, elapsed())).await;
-                        return if self.in_flight.stop.is_stopped() {
+                        let error = ended_why(&self.audit.in_flight.stop);
+                        self.audit
+                            .finish(id, &failed_ending(error, elapsed()))
+                            .await;
+                        return if self.audit.in_flight.stop.is_stopped() {
                             Said::refusal(&Refusal::application_disabled())
                         } else {
                             Failed::unavailable().into()
                         };
                     }
                     Place::Waited => {
-                        self.finish(
-                            id,
-                            &failed_ending(FailureKind::Unavailable.word(), elapsed()),
-                        )
-                        .await;
+                        self.audit
+                            .finish(
+                                id,
+                                &failed_ending(FailureKind::Unavailable.word(), elapsed()),
+                            )
+                            .await;
                         return Failed::unavailable().into();
                     }
                 },
@@ -518,11 +398,12 @@ impl StorageWork {
             Checked::Put(put) => self.run_put(resource, put, id, elapsed, guard).await,
             checked => {
                 let Some(backend) = resource.storage() else {
-                    self.finish(
-                        id,
-                        &failed_ending(FailureKind::Unavailable.word(), elapsed()),
-                    )
-                    .await;
+                    self.audit
+                        .finish(
+                            id,
+                            &failed_ending(FailureKind::Unavailable.word(), elapsed()),
+                        )
+                        .await;
                     return Failed::unavailable().into();
                 };
                 self.run_open(&backend, checked, id, elapsed, guard).await
@@ -532,28 +413,23 @@ impl StorageWork {
 
     /// The key's rules and a put's bound: `Err` is a failure before
     /// anything is touched, with its entry's `error` and its answer.
-    fn check(&mut self, asked: Asked) -> Result<Checked, NotChecked> {
+    fn check(
+        &self,
+        asked: Asked,
+        taken: Option<mpsc::Receiver<BodyMessage>>,
+    ) -> Result<Checked, NotChecked> {
         let invalid = |rule: keys::Rule| NotChecked::new(Failed::invalid_key(rule));
-        match (self.op, asked) {
-            (op, Asked::Key(key)) => match Key::new(key) {
-                Ok(key) => Ok(match op {
-                    Op::Delete => Checked::Delete(key),
-                    _ => Checked::Head(key),
-                }),
-                Err(rule) => Err(invalid(rule)),
-            },
-            (_, Asked::Get { file, reading }) => match Key::new(file) {
-                Ok(key) => Ok(Checked::Get(key, reading)),
-                Err(rule) => Err(invalid(rule)),
-            },
-            (
-                _,
-                Asked::Put {
-                    key,
-                    body,
-                    content_type,
-                },
-            ) => match Key::new(key) {
+        match asked {
+            Asked::Head(key) => Key::new(key).map(Checked::Head).map_err(invalid),
+            Asked::Delete(key) => Key::new(key).map(Checked::Delete).map_err(invalid),
+            Asked::Get { file, reading } => Key::new(file)
+                .map(|key| Checked::Get(key, reading))
+                .map_err(invalid),
+            Asked::Put {
+                key,
+                body,
+                content_type,
+            } => match Key::new(key) {
                 Err(rule) => Err(invalid(rule)),
                 Ok(key) => {
                     // A put whose body was none of the kinds the glue
@@ -573,7 +449,7 @@ impl StorageWork {
                             // past the bound (the get that opened it
                             // refused to).
                             let known = self.request_body_length(id);
-                            let Some(chunks) = self.taken.take() else {
+                            let Some(chunks) = taken else {
                                 return Err(NotChecked::new(Failed::unavailable()));
                             };
                             (
@@ -585,7 +461,7 @@ impl StorageWork {
                             )
                         }
                         PutBody::Pumped { id: _, length } => {
-                            let Some(chunks) = self.taken.take() else {
+                            let Some(chunks) = taken else {
                                 return Err(NotChecked::new(Failed::unavailable()));
                             };
                             (length, Source::Stream { chunks, length })
@@ -603,15 +479,12 @@ impl StorageWork {
                     }))
                 }
             },
-            (
-                _,
-                Asked::List {
-                    prefix,
-                    delimiter,
-                    limit,
-                    after,
-                },
-            ) => match keys::check_prefix(&prefix) {
+            Asked::List {
+                prefix,
+                delimiter,
+                limit,
+                after,
+            } => match keys::check_prefix(&prefix) {
                 Ok(()) => Ok(Checked::List(ListQuery {
                     prefix,
                     delimiter,
@@ -628,11 +501,12 @@ impl StorageWork {
     /// must check (the get that opened it already held the bound).
     fn request_body_length(&self, id: u64) -> Option<u64> {
         if self
+            .audit
             .in_flight
             .streams()
             .is_some_and(|streams| streams.request_body() == Some(id))
         {
-            self.in_flight.facts.content_length
+            self.audit.in_flight.facts.content_length
         } else {
             None
         }
@@ -651,27 +525,20 @@ impl StorageWork {
         guard: Option<Arc<Guard>>,
     ) -> Said {
         let deadline = tokio::time::Instant::from_std(self.until.deadline());
-        let stop = Arc::clone(&self.in_flight.stop);
-        let activity = self.activity;
+        let stop = &self.audit.in_flight.stop;
         let until = self.until.clone();
-        let stopped = async move {
-            if activity.is_in_flight() {
-                stop.stopped().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
         let call = self.call(backend, checked, until);
         let ran = tokio::select! {
             biased;
-            () = stopped => None,
+            () = stop.stopped() => None,
             done = tokio::time::timeout_at(deadline, call) => Some(done.unwrap_or(Err(Failure::Time))),
         };
         let duration = elapsed();
         let Some(done) = ran else {
             // Disabled meanwhile: given up.
             self.until.give_up();
-            self.finish(id, &failed_ending(APPLICATION_DISABLED, duration))
+            self.audit
+                .finish(id, &failed_ending(APPLICATION_DISABLED, duration))
                 .await;
             return Said::refusal(&Refusal::application_disabled());
         };
@@ -701,11 +568,13 @@ impl StorageWork {
                 // A range is said in the statement as it was read,
                 // resolved against the size.
                 match taking {
-                    Taking::Whole => self.finish(id, &ended).await,
+                    Taking::Whole => self.audit.finish(id, &ended).await,
                     Taking::Part(span) => {
-                        let said =
-                            format!("{} range {} {}", self.statement, span.offset, span.length);
-                        self.finish_stating(id, &said, &ended).await;
+                        let said = format!(
+                            "{} range {} {}",
+                            self.audit.statement, span.offset, span.length
+                        );
+                        self.audit.finish_stating(id, &said, &ended).await;
                     }
                 }
                 // A get always opened a body and so always holds a place;
@@ -736,8 +605,8 @@ impl StorageWork {
                     duration,
                     began_nothing: false,
                 };
-                let said = format!("{} {}", self.statement, why.word());
-                self.finish_stating(id, &said, &ended).await;
+                let said = format!("{} {}", self.audit.statement, why.word());
+                self.audit.finish_stating(id, &said, &ended).await;
                 Said::ok(&wire::Unserved {
                     info: info_of(&metadata),
                     not_served: why,
@@ -745,7 +614,8 @@ impl StorageWork {
             }
             Ok(Done::Get(Some(Got::NotSatisfiable(metadata)))) => {
                 let failure = Failed::range_not_satisfiable(metadata.size);
-                self.finish(id, &failed_ending(failure.entry_word(), duration))
+                self.audit
+                    .finish(id, &failed_ending(failure.entry_word(), duration))
                     .await;
                 Said::failure(&failure)
             }
@@ -758,12 +628,13 @@ impl StorageWork {
                     duration,
                     began_nothing: false,
                 };
-                self.finish(id, &ending).await;
+                self.audit.finish(id, &ending).await;
                 answer
             }
             Err(failure) => {
                 let failed = failed(failure);
-                self.finish(id, &failed_ending(failed.entry_word(), duration))
+                self.audit
+                    .finish(id, &failed_ending(failed.entry_word(), duration))
                     .await;
                 Said::failure(&failed)
             }
@@ -785,7 +656,7 @@ impl StorageWork {
         reader: std::sync::Arc<dyn crate::storage::Reader>,
         guard: Arc<Guard>,
     ) -> Option<Said> {
-        let streams = self.in_flight.streams()?;
+        let streams = self.audit.in_flight.streams()?;
         let id = streams.create()?;
         streams.mark_program_fed(id);
         let pump = body_pump(
@@ -793,11 +664,14 @@ impl StorageWork {
             Arc::clone(streams),
             id,
             guard,
-            Arc::clone(&self.in_flight.bodies),
+            Arc::clone(&self.audit.in_flight.bodies),
         );
         // The length with the pump: the `content-length` the platform states
         // for a body it sends itself (the bytes of the range).
-        self.in_flight.bodies.hold(id, pump, Some(span.length));
+        self.audit
+            .in_flight
+            .bodies
+            .hold(id, pump, Some(span.length));
         // The glue turns the marker into the ReadableStream it names.
         Some(Said::ok(&wire::Opened {
             info: info_of(&metadata),
@@ -830,13 +704,13 @@ impl StorageWork {
         elapsed: impl Fn() -> Option<Duration>,
         guard: Option<Arc<Guard>>,
     ) -> Said {
-        let given_up = self.in_flight.bodies.given_up();
+        let given_up = self.audit.in_flight.bodies.given_up();
         let (answer_tx, answer_rx) = oneshot::channel();
         // The put's place is the task's too: a put given up still holds its
         // staging file until it has ended its body, and it counts among the
         // files open at once until then.
         let place = guard.as_ref().map(Arc::clone);
-        let application = self.in_flight.facts.application.clone();
+        let application = self.audit.in_flight.facts.application.clone();
         let task = OwnedTask::spawn(async move {
             let Some(backend) = resource.storage() else {
                 return;
@@ -862,14 +736,16 @@ impl StorageWork {
         // future being dropped (the program stopping, the task cancelled):
         // the registry gives a put whose request ended its bound to remove
         // its staging file and ends it after.
-        let Some(put_id) = self.in_flight.bodies.own_put(task) else {
+        let Some(put_id) = self.audit.in_flight.bodies.own_put(task) else {
             // The request was over before the put started: it never does.
-            let error = ended_why(&self.in_flight.stop);
-            self.finish(id, &failed_ending(error, elapsed())).await;
+            let error = ended_why(&self.audit.in_flight.stop);
+            self.audit
+                .finish(id, &failed_ending(error, elapsed()))
+                .await;
             drop(guard);
             return Failed::unavailable().into();
         };
-        let ended = self.in_flight.bodies.ended();
+        let ended = self.audit.in_flight.bodies.ended();
         let mut answer_rx = answer_rx;
         let answer = tokio::select! {
             biased;
@@ -896,13 +772,13 @@ impl StorageWork {
             // file (or, if it cannot within the bound, is ended by the
             // registry and what is left is what the Resource's next load
             // clears).
-            let error = ended_why(&self.in_flight.stop);
-            self.finish(id, &failed_ending(error, duration)).await;
+            let error = ended_why(&self.audit.in_flight.stop);
+            self.audit.finish(id, &failed_ending(error, duration)).await;
             drop(guard);
             return Failed::unavailable().into();
         };
         // The task ended (its answer is here): the registry lets it go.
-        self.in_flight.bodies.release_put(put_id);
+        self.audit.in_flight.bodies.release_put(put_id);
         drop(guard);
         match answer {
             Ok(Ok(metadata)) => {
@@ -913,7 +789,7 @@ impl StorageWork {
                     duration,
                     began_nothing: false,
                 };
-                self.finish(id, &ending).await;
+                self.audit.finish(id, &ending).await;
                 Said::ok(&info_of(&metadata))
             }
             // The backend's `Stopped` is the put given up: its body saw
@@ -923,13 +799,14 @@ impl StorageWork {
             // seen, though the request is over; the entry says what ended
             // it, whichever arm of the select came first.
             Ok(Err(Failure::Stopped)) => {
-                let error = ended_why(&self.in_flight.stop);
-                self.finish(id, &failed_ending(error, duration)).await;
+                let error = ended_why(&self.audit.in_flight.stop);
+                self.audit.finish(id, &failed_ending(error, duration)).await;
                 Failed::unavailable().into()
             }
             Ok(Err(failure)) => {
                 let failed = failed(failure);
-                self.finish(id, &failed_ending(failed.entry_word(), duration))
+                self.audit
+                    .finish(id, &failed_ending(failed.entry_word(), duration))
                     .await;
                 Said::failure(&failed)
             }
@@ -938,12 +815,12 @@ impl StorageWork {
             // which is the put given up. Any other way of ending
             // without an answer is its own code's, which cannot.
             Err(_) => {
-                let error = if self.in_flight.bodies.is_ended() {
-                    ended_why(&self.in_flight.stop)
+                let error = if self.audit.in_flight.bodies.is_ended() {
+                    ended_why(&self.audit.in_flight.stop)
                 } else {
                     FailureKind::Unavailable.word()
                 };
-                self.finish(id, &failed_ending(error, duration)).await;
+                self.audit.finish(id, &failed_ending(error, duration)).await;
                 Failed::unavailable().into()
             }
         }
@@ -956,7 +833,7 @@ impl StorageWork {
         checked: Checked,
         until: Until,
     ) -> Result<Done, Failure> {
-        let application = &self.in_flight.facts.application;
+        let application = &self.audit.in_flight.facts.application;
         match checked {
             Checked::Head(key) => backend.head(key, until, application).await.map(Done::Head),
             Checked::Get(key, reading) => backend
@@ -974,7 +851,7 @@ impl StorageWork {
                 // Sealed for this Resource, prefix and delimiter.
                 let cursor = page.next.as_ref().map(|next| {
                     self.storage.cursors.seal(
-                        self.target.name().unwrap_or_default(),
+                        self.audit.target.name().unwrap_or_default(),
                         &prefix,
                         delimiter,
                         next,

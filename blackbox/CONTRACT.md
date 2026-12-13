@@ -5312,4 +5312,10 @@ A disable and the ordinary end of a request keep their existing effects on unfin
 
 Logs and Gateway operations work independently of how the Request runner drives the engine. A call retains the original User, Application, Version, declaration and request id through completion. The Gateway borrows the facts and holds the resources it needs for the call. It has no access to the Application's printed lines or to the engine. Ending a request still cancels unfinished calls and rolls back open transactions. The host continues to report Limits, Logs and Operation log entries under the same request id, including when the request ends before a call.
 
+### Gateway admission and accounting
+
+A host call has one operation kind throughout admission, body reservation, dispatch and accounting. The Gateway takes a typed command at its boundary. An unknown word retains its original spelling for the existing refusal. A call to the outbound binding keeps its own protocol and destination rules.
+
+Keep the current priority of refusals, request and Application shares, argument and result byte bounds, waits, and independent per-operation Grants. A shared budget is the same budget even when two calls use different kinds of Resources. A body returned on an immediate refusal stays with its caller. A pending call owns the places and arguments it still uses. The result's reservation lasts through delivery to the engine. Preserve the existing reasons and attribution in the Operation log and the Application's Logs, including cancellation and the cases with no entry.
+
 A refusal cannot lose its Operation log entry solely because 64 operations of its own Application are running. An audit of a refused database or Storage operation needs a program place only. A refusal during a request still waits for the write. A refusal with no request in flight still answers immediately. Preserve the existing behavior when the program itself is full or the Operation log fails. Only a call authorized to run may reach the Resource, and it still needs its Application's share.

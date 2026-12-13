@@ -256,7 +256,7 @@ const REPLACE_ALLOWED: [(&str, &str, usize, &str); 1] = [(
 /// as it is.
 const VERBATIM_ALLOWED: [(&str, &str, usize, &str); 7] = [
     (
-        "crates/vibe/src/gateway/mod.rs",
+        "crates/vibe/src/gateway/database.rs",
         "run_in_transaction",
         1,
         "by design: an Application's statement, checked by `check` and sent as it was written",

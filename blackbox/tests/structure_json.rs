@@ -1092,10 +1092,11 @@ const VALUE_METHODS: [&str; 8] = [
 /// (an `Open` each), have none. Since 2026-11-30 a header the platform sets
 /// or drops is compared as `http`'s `HeaderName` and a method is
 /// `http::Method`: `fetch.rs` 9 to 7, `outbound/request.rs` 3 to 2.
-const GATEWAY_AS_STR: [(&str, usize); 4] = [
+const GATEWAY_AS_STR: [(&str, usize); 6] = [
+    ("crates/vibe/src/gateway/access.rs", 1), // UserId for NoGrant
+    ("crates/vibe/src/gateway/database.rs", 1), // SQLSTATE
     ("crates/vibe/src/gateway/fetch.rs", 7),
-    // 3 (5 before): the identity label holds the `UserId` itself.
-    ("crates/vibe/src/gateway/mod.rs", 3),
+    ("crates/vibe/src/gateway/mod.rs", 1), // UserId for whoami
     ("crates/vibe/src/gateway/storage.rs", 1),
     ("crates/vibe/src/outbound/request.rs", 2),
 ];
@@ -1103,8 +1104,8 @@ const GATEWAY_AS_STR: [(&str, usize); 4] = [
 /// `.get(` by file in the gateway, literal or not: a `HashMap`, a `OnceCell`,
 /// a `HeaderMap`; none of the files that hold a `Value`.
 const GATEWAY_GET: [(&str, usize); 4] = [
+    ("crates/vibe/src/gateway/access.rs", 2), // Resources and the Version's declaration
     ("crates/vibe/src/gateway/fetch.rs", 2),
-    ("crates/vibe/src/gateway/mod.rs", 2),
     // The two OnceLock reads shared by fetch and storage.
     ("crates/vibe/src/gateway/request.rs", 2),
     ("crates/vibe/src/gateway/storage.rs", 1),

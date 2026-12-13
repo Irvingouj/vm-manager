@@ -12,10 +12,11 @@ use crate::body_streams::{self, BodyStreams};
 use crate::boundary::{
     self, Activity, Admission, BindingCall, BodyFate, BodyHandoff, BodyMarkerKind, BodyMessage,
     BodyReceiver, CallAnswer, CallBody, CallDecision, CallHead, FetchCall, Given, HeldAnswer,
-    HostCall, Permit, Program, ProgramFuture,
+    Permit, Program, ProgramFuture,
 };
 use crate::gateway::{
-    Admit, Decision, Failed, FetchDecision, Gateway, Guard, LIMIT, LimitWord, Ready, Refusal, Said,
+    Admit, CommandKind, Decision, Failed, FetchDecision, Gateway, Guard, LIMIT, LimitWord, Ready,
+    Refusal, Said,
 };
 use crate::log;
 use crate::open::Open;
@@ -130,6 +131,9 @@ struct PendingCallBody {
 /// and, for an operation that opens a body, its place among the bodies the
 /// request has open.
 struct Held {
+    /// The permit and its original head travel together. Only an unknown
+    /// spelling still needs to borrow the head on invocation.
+    kind: CommandKind,
     call: Guard,
     place: Option<crate::storage::Guard>,
     decide: Decide,
@@ -268,12 +272,12 @@ impl RequestProgram {
     /// the operation as its Operation log entry names it (`operation` when
     /// the gateway said it, else the call's name), none for a bound of the
     /// request's calls.
-    fn noted(&self, head: &CallHead, answer: Open, operation: Option<Operation>) -> Open {
+    fn noted(&self, answer: Open, operation: Option<Operation>) -> Open {
         if let Some(word) = crate::gateway::limit_answered(&answer) {
             let operation = if word.is_the_request_s() {
                 None
             } else {
-                operation.or_else(|| operation_of(head))
+                operation
             };
             self.collected.limit(word.into(), operation);
         }
@@ -285,25 +289,29 @@ impl RequestProgram {
         match self.settle(head) {
             Settled::Answered(answer) => {
                 decide.done();
-                Admission::Answer(self.noted(head, answer, None))
+                Admission::Answer(self.noted(answer, operation_of(head)))
             }
             Settled::Fetch => Admission::Take(Some(Permit::new(decide))),
             Settled::Sized(size) => {
                 // The place among the request's open bodies, now, in the
                 // order the calls were made: before anything that waits.
+                let kind = CommandKind::parse(&head.operation);
                 let place = match self.activity(head) {
-                    Activity::InFlight => self.gateway.body_place(&self.in_flight, &head.operation),
+                    Activity::InFlight => self
+                        .gateway
+                        .body_place(&self.in_flight, kind.command(&head.operation)),
                     Activity::Ended => None,
                 };
                 match self.take_place(head, size).await {
                     Ok(call) => Admission::Take(Some(Permit::new(Held {
+                        kind,
                         call,
                         place,
                         decide,
                     }))),
                     Err(answer) => {
                         decide.done();
-                        Admission::Answer(self.noted(head, answer, None))
+                        Admission::Answer(self.noted(answer, kind.operation()))
                     }
                 }
             }
@@ -324,7 +332,7 @@ impl RequestProgram {
         let size = match self.settle(&head) {
             Settled::Answered(answer) => {
                 // Counted as decided when the permit (if any) is dropped.
-                return never_asked(self.noted(&head, answer, None));
+                return never_asked(self.noted(answer, operation_of(&head)));
             }
             Settled::Fetch => {
                 let mut decide = match permit.and_then(Permit::into_held::<Decide>) {
@@ -357,7 +365,7 @@ impl RequestProgram {
                 self.forget_idle_body_locks();
                 // An outbound call's answer holds nothing of the results.
                 return HeldAnswer::bare(CallAnswer {
-                    answer: self.noted(&head, answer.await.answer, Some(Operation::Fetch)),
+                    answer: self.noted(answer.await.answer, Some(Operation::Fetch)),
                     bodies,
                 });
             }
@@ -366,6 +374,7 @@ impl RequestProgram {
         // The place was taken when the head came, before the arguments were
         // sent; a program that was not asked takes it now.
         let Held {
+            kind,
             call: held,
             place,
             mut decide,
@@ -375,16 +384,16 @@ impl RequestProgram {
                 let decide = self.deciding(&head);
                 match self.take_place(&head, size).await {
                     Ok(call) => Held {
+                        kind: CommandKind::parse(&head.operation),
                         call,
                         place: None,
                         decide,
                     },
-                    Err(answer) => return never_asked(self.noted(&head, answer, None)),
+                    Err(answer) => return never_asked(self.noted(answer, operation_of(&head))),
                 }
             }
         };
-        let takes_body =
-            activity.is_in_flight() && HostCall::of(&head.operation) == Some(HostCall::StoragePut);
+        let takes_body = activity.is_in_flight() && kind.takes_body();
         let (pending, body_locks) = if takes_body {
             let body_locks = self.lock_call_bodies(&bodies).await;
             (self.prepare_call_bodies(&mut args, bodies), body_locks)
@@ -401,7 +410,7 @@ impl RequestProgram {
         } = self.gateway.operate(
             &self.in_flight,
             activity,
-            &head.operation,
+            kind.command(&head.operation),
             args,
             held,
             place,
@@ -416,7 +425,7 @@ impl RequestProgram {
         // engine process's writer, and is given back after the write.
         HeldAnswer {
             answer: CallAnswer {
-                answer: self.noted(&head, answer, operation),
+                answer: self.noted(answer, operation.or(kind.operation())),
                 bodies,
             },
             held,
@@ -1007,7 +1016,7 @@ fn operation_of(head: &CallHead) -> Option<Operation> {
     if head.binding != boundary::APPLICATION_BINDING {
         return None;
     }
-    HostCall::of(&head.operation).and_then(Operation::of_call)
+    CommandKind::parse(&head.operation).operation()
 }
 
 #[cfg(test)]

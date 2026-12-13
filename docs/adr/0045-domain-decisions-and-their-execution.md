@@ -46,6 +46,14 @@ Chosen by the agent for [Share Gateway admission and accounting across typed ope
 
 A refusal during a request still waits for its entry. A free place takes precedence over cancellation, and the five-second wait, original refusal reason and program saturation record still apply. Without a request, the host answers immediately and attempts the entry only if a program place is free.
 
+## Gateway admission and ownership, 2026-12-13
+
+Chosen by the agent for [Share Gateway admission and accounting across typed operations](https://github.com/Irvingouj/vm-manager/issues/155). The host classifies each Application binding when it accepts the call head. The permit keeps that classification through argument delivery. The same command determines the operation recorded at a limit, the place reserved for a Storage body and the operation dispatched. An unknown binding borrows the original word from the head when the Gateway answers it.
+
+A transaction id must resolve in its own request before the Gateway can check Grants. The decision takes only an own database or a named Resource. Every statement gets a fresh decision. Only an authorized call can enter Resource execution. A refusal carries its reason and the information needed for its Operation log entry.
+
+The platform supplies one runtime and one set of budgets to the Gateway. A Job submission must take both places immediately so it cannot join the wait for Resource execution. A transaction retains its connection and its own bounded command queue. An outbound call has its own bounds. A redirect retains the call's places and requires a new decision and entry. A response body that continues after the headers keeps the places until its pump ends.
+
 ## How to check it
 
 [Testing Decisions](https://github.com/Irvingouj/vm-manager/issues/22) and [the repository rules](../../AGENTS.md) extend the existing test seams for this work in two places.

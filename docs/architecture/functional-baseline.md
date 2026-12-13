@@ -87,3 +87,22 @@ Measured for [Separate request facts from the resources in flight](https://githu
 For heap activity, three pairs alternated which build ran first. Each ran `process_costs` with one test thread. An executable wrapper loaded glibc's `libmemusage.so` into `vibe serve` only, using `MEMUSAGE_NO_TIMER=1`, `MEMUSAGE_BUFFER_SIZE=256` and a separate binary trace per process. Exclude the idle test and count the 24-byte samples after the two header records for the process serving three cold and 101 warm requests. Include startup and fixture installation. The initial single-record buffer triggered a profiler assertion on v0.1.8. Discard that series and use only the six successful buffered runs.
 
 Median recorded heap changes were 66,816 (range 66,816–67,072) and 67,072 (66,560–67,072) respectively. The median difference is one buffer. The final partial buffer can be missing when the harness stops the process. These counts describe activity including frees and reallocations. They cannot establish a change in allocations per request. The request's stateless call handle now lives inline, while the collector needs shared ownership through response presentation. Local logs are `/tmp/vm-functional/153-compare.log` and `153-heap-buffered.log`.
+
+## Gateway calls under load and after revocation
+
+For [Share Gateway admission and accounting across typed operations](https://github.com/Irvingouj/vm-manager/issues/155), run `gateway_costs` against the same debug builds used above. Each series sends a warm-up request followed by 101 requests from the same User to the same Application. Each runs one query. Revoke the Group's Grant and repeat with the same statement. Time the HTTP exchange, including the answer. Outside the timed series, match all 204 request ids against Logs and the Operation log. Each request must have one entry in each and the correct outcome. The test separately checks the priority of `no-request` over an unknown call name.
+
+Use six pairs, alternating which build runs first. The table gives the median across the six runs, in milliseconds, with the range in parentheses.
+
+| Request | v0.1.8 median | Candidate median | v0.1.8 p95 | Candidate p95 |
+|---|---:|---:|---:|---:|
+| Query allowed | 10.226 (9.893–10.308) | 10.139 (9.778–10.475) | 11.119 (10.614–11.292) | 11.085 (10.841–11.584) |
+| Query refused after revocation | 9.452 (9.151–9.785) | 9.300 (9.189–9.627) | 10.063 (9.636–10.597) | 10.084 (9.721–10.627) |
+
+In the first three pairs the candidate took 0.20–0.48 ms longer at the median for a permitted query. Repeating with the order reversed gave medians 0.22–0.53 ms lower. These observations do not establish a consistent latency change.
+
+The `share_operations` test keeps 64 statements of one Application running on one shared database registered as eight Resources. A permitted query and a permitted Storage call both reached the five-second wait bound in 5.013 seconds each. Another Application still got its answer in under two seconds. With the same 64 places occupied, v0.1.8 lost both entries for a pair of refused calls. The candidate recorded both. In a separate case four Applications filled the 256 program places, and a fifth reached the bound in 5.015 seconds.
+
+In `host_call_refused_bodies`, eight requests each made 16,000 refused Storage puts. The three measured increases were 11,852, 11,224 and 12,952 KiB with strings and 5,736, 4,936 and 3,600 KiB with streams. Both the program and tests ran under the rig's caps.
+
+Reproduce with `RUST_TEST_NOCAPTURE=1 VIBE_BIN=/absolute/path/to/vibe scripts/test-capped.sh gateway_costs`. For the candidate also run `share_operations` and `host_call_refused_bodies` through the same script. Local logs in `/tmp/vm-functional/155-{compare,repeat,final,pair-baseline}.log`.

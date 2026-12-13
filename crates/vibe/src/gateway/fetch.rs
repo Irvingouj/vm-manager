@@ -2,7 +2,7 @@
 //! (blackbox/CONTRACT.md, "Outbound calls"; ADR 0020).
 //!
 //! **Decided in the call, run in a task.** What can be decided from memory
-//! is decided inside the Application's own call ([`PlatformGateway::fetch`],
+//! is decided inside the Application's own call ([`Fetch::fetch_call`],
 //! in the order the contract gives: no request, disabled, malformed, not
 //! `https:`, the platform itself, a host not on the list); the rest is a
 //! task on the gateway's [`Operations`], which writes the Operation log entry
@@ -16,6 +16,7 @@
 //! **Every redirect is a call.** The task decides each hop again, writes an
 //! entry for it, and follows at most five.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,12 +30,13 @@ use hyper::{Method, Request};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 
+use super::accounting::Immediate;
 use super::request::{Facts, InFlight, ended_reason, ended_why};
 use super::vocabulary::{FailureKind, LimitWord, Reason};
 use super::wire::{Fetched, FetchedHeader, Stream, Why};
 use super::{
     Activity, Busy, Decision, Failed, MALFORMED, OperationLogFailed, Operations, OperationsBusy,
-    PlatformGateway, Refusal, Said,
+    Refusal, Said,
 };
 use crate::body_streams::{BodyStreams, StreamId};
 use crate::boundary::BodyMessage;
@@ -86,17 +88,17 @@ struct Admitted {
 }
 
 /// What the program holds for outbound calls.
-pub(super) struct Calls {
+pub(crate) struct Calls {
     secrets: Arc<crate::secrets::Secrets>,
-    pub(super) list: Arc<Outbound>,
-    pub(super) private: PrivateRanges,
-    pub(super) program: Program,
-    pub(super) tasks: Arc<Semaphore>,
-    pub(super) itself: Itself,
+    list: Arc<Outbound>,
+    private: PrivateRanges,
+    program: Program,
+    tasks: Arc<Semaphore>,
+    itself: Itself,
 }
 
 impl Calls {
-    pub(super) fn new(
+    pub(crate) fn new(
         list: Arc<Outbound>,
         secrets: Arc<crate::secrets::Secrets>,
         private: PrivateRanges,
@@ -223,12 +225,15 @@ struct Work {
     redirect: Redirect,
     body: Payloads,
     target: Target,
-    /// The refusal the call's decision found, for the first hop.
-    refusal: Option<Refusal>,
     /// Whether the call found a place, or failed before it began
     /// (`unavailable`).
     placement: Placement,
-    admitted: Option<Arc<Admitted>>,
+}
+
+/// A redirect reuses its call's places and checks the new destination.
+enum Turn {
+    First(Arc<Admitted>),
+    Redirect { from: String, holding: Holding },
 }
 
 /// What a call holds while it is under way: its turn among its request's
@@ -239,7 +244,13 @@ struct Holding {
     _admitted: Arc<Admitted>,
 }
 
-impl PlatformGateway {
+pub(super) struct Fetch {
+    pub(super) calls: Arc<Calls>,
+    pub(super) operations: Arc<Operations>,
+    pub(super) log: Arc<OperationLog>,
+}
+
+impl Fetch {
     /// The call's place among its request's 72 and the program's 4,096, or
     /// `None` when there is none: the call is answered `unavailable` at
     /// once, with nothing allocated, spawned or written for it.
@@ -379,16 +390,17 @@ impl PlatformGateway {
             binding,
             body: payloads,
             target,
-            refusal: None,
             placement: if unavailable {
                 Placement::Unavailable
             } else {
                 Placement::Placed
             },
-            admitted: Some(admitted),
         };
         FetchDecision {
-            decision: Decision::pending(None, self.run_work(work)),
+            decision: Decision::pending(
+                None,
+                self.spawn_answer(work.run(Arc::clone(&admitted)), admitted),
+            ),
             host: Some(text),
         }
     }
@@ -441,7 +453,6 @@ impl PlatformGateway {
         } else {
             let log = Arc::clone(&self.log);
             let in_flight = Arc::clone(in_flight);
-            let held = Arc::clone(&admitted);
             let write = async move {
                 let entry = entry_of(&in_flight.facts, activity, entry_host.as_deref());
                 if let Err(error) = log.refused(&entry, reason).await {
@@ -456,13 +467,13 @@ impl PlatformGateway {
                 // while no event runs. Its entry is written meanwhile; past
                 // the operations at once it is not, and the program's log
                 // says so.
-                match Arc::clone(&self.operations.permits).try_acquire_owned() {
-                    Ok(permit) => self.operations.spawn(async move {
+                match self.operations.try_place(Immediate::AuditOnly) {
+                    Some(permit) => self.operations.spawn(async move {
                         drop(write.await);
                         drop(permit);
-                        drop(held);
+                        drop(admitted);
                     }),
-                    Err(_) => log::report(&OperationsBusy {
+                    None => log::report(&OperationsBusy {
                         what: Busy::Problem {
                             problem: "the entry of a refused fetch was not written",
                         },
@@ -479,40 +490,30 @@ impl PlatformGateway {
     ///
     /// The call stays counted (`admitted`) until the answer has been given:
     /// the future the code's answer comes from holds it until it resolves.
-    fn spawn_answer(
+    fn spawn_answer<F>(
         &self,
-        future: impl Future<Output = Said> + Send + 'static,
+        future: F,
         admitted: Arc<Admitted>,
-    ) -> Pending {
-        let operations: Arc<Operations> = Arc::clone(&self.operations);
+    ) -> impl Future<Output = Said> + Send + use<F>
+    where
+        F: Future<Output = Said> + Send + 'static,
+    {
         let (reply, answer) = oneshot::channel();
-        operations.spawn(async move {
+        self.operations.spawn(async move {
             // The Application may have stopped waiting; the entry is
             // complete either way.
             reply.send(future.await).ok();
         });
-        Box::pin(async move {
+        async move {
             let answered = match tokio::time::timeout(ANSWER_BACKSTOP, answer).await {
                 Ok(Ok(answer)) => answer,
                 Ok(Err(_)) | Err(_) => unavailable(),
             };
             drop(admitted);
             answered
-        })
-    }
-
-    fn run_work(&self, work: Work) -> Pending {
-        let Some(admitted) = work.admitted.as_ref().map(Arc::clone) else {
-            return Box::pin(std::future::ready(unavailable()));
-        };
-        self.spawn_answer(work.run(), admitted)
+        }
     }
 }
-
-use std::future::Future;
-
-/// An answer not yet made.
-type Pending = std::pin::Pin<Box<dyn Future<Output = Said> + Send>>;
 
 /// The decision of memory on a call to `target`.
 fn decide(calls: &Calls, target: &Target, from: Option<&str>) -> Option<Refusal> {
@@ -641,12 +642,14 @@ impl Work {
         }
     }
 
-    async fn run(mut self) -> Said {
-        let mut from: Option<String> = None;
+    async fn run(mut self, admitted: Arc<Admitted>) -> Said {
+        let mut turn = Turn::First(admitted);
         let mut redirects = 0_u32;
-        let mut holding: Option<Holding> = None;
-        let mut first = true;
         loop {
+            let from: Option<&str> = match &turn {
+                Turn::First(_) => None,
+                Turn::Redirect { from, .. } => Some(from),
+            };
             let decided = Instant::now();
             let text = self.target.text.clone();
             if self.placement == Placement::Unavailable {
@@ -663,17 +666,13 @@ impl Work {
                         unlogged(&self.in_flight.facts.application, &error);
                         Said::refusal(&redirected(
                             with_host(Refusal::log_unavailable(None), Some(&text)),
-                            from.as_deref(),
+                            from,
                         ))
                     }
                 };
             }
-            let decision = if first {
-                first = false;
-                self.refusal.take()
-            } else {
-                decide(&self.calls, &self.target, from.as_deref())
-            };
+            // The first destination was checked in fetch_call.
+            let decision = from.and_then(|origin| decide(&self.calls, &self.target, Some(origin)));
             if let Some(refusal) = decision {
                 let entry = self.entry(Some(&text));
                 if let Err(error) = self.log.refused(&entry, refusal.reason).await {
@@ -688,14 +687,15 @@ impl Work {
                     unlogged(&self.in_flight.facts.application, &error);
                     return Said::refusal(&redirected(
                         with_host(Refusal::log_unavailable(None), Some(&text)),
-                        from.as_deref(),
+                        from,
                     ));
                 }
             };
             let elapsed = || Some(decided.elapsed());
-            if holding.is_none() {
-                match self.take_places().await {
-                    Ok(places) => holding = Some(places),
+            let (from, holding) = match turn {
+                Turn::Redirect { from, holding } => (Some(from), holding),
+                Turn::First(admitted) => match self.take_places(admitted).await {
+                    Ok(places) => (None, places),
                     Err(error) => {
                         self.finish(id, &failed_ending(error.as_str(), elapsed()))
                             .await;
@@ -705,8 +705,8 @@ impl Work {
                             self.ended_answer().await
                         };
                     }
-                }
-            }
+                },
+            };
             let hop = self.hop(decided).await;
             let head = match hop {
                 Hop::Ended => {
@@ -744,9 +744,6 @@ impl Work {
                         began_nothing: false,
                     };
                     self.finish(id, &ended).await;
-                    let Some(holding) = holding.take() else {
-                        return unavailable();
-                    };
                     return self.answer(
                         *head,
                         holding,
@@ -770,7 +767,6 @@ impl Work {
                     // goes with the head.
                     drop(head);
                     redirects += 1;
-                    from = Some(text);
                     self.method = method;
                     if body == request::BodyAfter::Dropped {
                         self.body = Payloads::None;
@@ -790,11 +786,14 @@ impl Work {
                                 self.headers.retain(|(name, _)| !request::credential(name));
                             }
                             self.target = next;
+                            turn = Turn::Redirect {
+                                from: text,
+                                holding,
+                            };
                         }
                         Err(host) => {
                             // Not `https:`: a call of its own, refused.
-                            let refusal =
-                                not_https(host.as_deref()).redirected_from(from.as_deref());
+                            let refusal = not_https(host.as_deref()).redirected_from(Some(&text));
                             if host.is_some() {
                                 let entry = self.entry(host.as_deref());
                                 if let Err(error) = self.log.refused(&entry, refusal.reason).await {
@@ -816,12 +815,9 @@ impl Work {
     }
 
     /// Its turn among its request's, then its place among the program's.
-    async fn take_places(&mut self) -> Result<Holding, NotPlaced> {
-        let Some(admitted) = self.admitted.take() else {
-            return Err(NotPlaced::Unavailable);
-        };
+    async fn take_places(&self, admitted: Arc<Admitted>) -> Result<Holding, NotPlaced> {
         let enrolled = &admitted.enrolled;
-        let bodies = Arc::clone(&self.in_flight.bodies);
+        let bodies = &self.in_flight.bodies;
         let turn = tokio::select! {
             biased;
             () = bodies.ended() => return Err(NotPlaced::ended(&self.in_flight)),
