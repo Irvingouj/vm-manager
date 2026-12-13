@@ -4,19 +4,20 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use hyper::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
 use crate::application_name::ApplicationName;
 use crate::credentials::Vault;
 use crate::credentials::secret::{Secret, digest};
+use crate::outbound::target::Target;
+use crate::outbound::{Program, request, wire};
 use crate::platform_db::{self, Client, DbError, FromRow, PlatformDatabase, column};
-use crate::resource_name::MAX_NAMES;
-use crate::resource_name::SecretName;
+use crate::resource_name::{MAX_NAMES, SecretName};
+use crate::serving::Verifier;
 
 pub(crate) const MAX_BYTES: usize = 4096;
 const WAIT: Duration = Duration::from_secs(10);
-pub(crate) const API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 
 fn row_limit() -> i64 {
     i64::try_from(MAX_NAMES).unwrap_or(i64::MAX)
@@ -103,13 +104,10 @@ pub(crate) enum Changed {
 pub struct Secrets {
     database: Arc<PlatformDatabase>,
     vault: Option<Arc<Vault>>,
+    verifier: Verifier,
 }
 
 impl Secrets {
-    pub(crate) fn new(database: Arc<PlatformDatabase>, vault: Option<Arc<Vault>>) -> Self {
-        Self { database, vault }
-    }
-
     async fn run<T>(
         &self,
         operation: impl AsyncFnOnce(&mut Client) -> Result<T, DbError>,
@@ -198,12 +196,23 @@ impl Secrets {
 
     /// No connection to the service is made until this succeeds. A missing
     /// key, a bad row and a request to another host all give the same answer.
-    pub(crate) async fn header(
+    async fn authentication(
         &self,
-        app: &ApplicationName,
+        destination: &wire::Destination,
+        message: &wire::Message<'_>,
         name: &SecretName,
-        host: &str,
-    ) -> Option<(HeaderName, HeaderValue)> {
+    ) -> Option<wire::Authentication> {
+        if !destination.installation()
+            || !message.subject.declares_secret(&self.verifier, name)
+            || message
+                .headers
+                .iter()
+                .any(|(header, _)| request::credential(header) || header == wire::API_KEY)
+        {
+            return None;
+        }
+        let app = message.subject.application();
+        let host = destination.authority();
         let vault = self.vault.as_ref()?;
         let stored = self
             .run(async |client: &mut Client| {
@@ -227,17 +236,92 @@ impl Secrets {
         let value = vault
             .application_secrets
             .open(&stored.sealed, &stored.binding.bound(stored.application_id))?;
-        let text = value.expose();
-        if !valid(text.as_bytes()) {
+        if !valid(value.expose().as_bytes()) {
             return None;
         }
-        match stored.binding.kind {
-            SecretKind::Bearer => Some((AUTHORIZATION, value.bearer()?)),
-            SecretKind::ApiKey => {
-                let mut header = HeaderValue::from_str(text).ok()?;
-                header.set_sensitive(true);
-                Some((API_KEY, header))
-            }
+        Some(match stored.binding.kind {
+            SecretKind::Bearer => wire::Authentication::Bearer(value.into_hidden()),
+            SecretKind::ApiKey => wire::Authentication::ApiKey(value.into_hidden()),
+        })
+    }
+}
+
+/// The configured network and credential store are paired once at
+/// assembly. Management can neither open a value nor change that pairing.
+pub(crate) struct Sender {
+    secrets: Arc<Secrets>,
+    network: Arc<wire::Network>,
+}
+
+impl Sender {
+    pub(crate) fn new(
+        database: Arc<PlatformDatabase>,
+        vault: Option<Arc<Vault>>,
+        verifier: Verifier,
+        network: wire::Network,
+    ) -> Self {
+        Self {
+            secrets: Arc::new(Secrets {
+                database,
+                vault,
+                verifier,
+            }),
+            network: Arc::new(network),
         }
+    }
+
+    pub(crate) fn management(&self) -> Arc<Secrets> {
+        Arc::clone(&self.secrets)
+    }
+
+    pub(crate) fn program(&self) -> &Program {
+        self.network.program()
+    }
+
+    pub(crate) fn check(&self, target: Target) -> Result<Hop, wire::Denied> {
+        let destination = self.network.check(target)?;
+        Ok(Hop {
+            destination,
+            secrets: Arc::clone(&self.secrets),
+        })
+    }
+}
+
+/// One use of an allowed destination, including a fresh binding lookup
+/// for the exact request when authentication is required.
+pub(crate) struct Hop {
+    destination: wire::Destination,
+    secrets: Arc<Secrets>,
+}
+
+pub(crate) enum Refused {
+    Secret,
+    Network(wire::Failure),
+}
+
+impl Hop {
+    pub(crate) fn authority(&self) -> &str {
+        self.destination.authority()
+    }
+
+    pub(crate) async fn send(
+        self,
+        message: wire::Message<'_>,
+        binding: Option<&SecretName>,
+        overall: Instant,
+    ) -> Result<wire::Head, Refused> {
+        let authentication = match binding {
+            Some(name) => Some(
+                self.secrets
+                    .authentication(&self.destination, &message, name)
+                    .await
+                    .ok_or(Refused::Secret)?,
+            ),
+            None => None,
+        };
+        self.destination
+            .send(message, authentication, overall)
+            .await
+            .map_err(Refused::Network)
     }
 }

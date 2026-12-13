@@ -22,12 +22,12 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
+use hyper::Method;
 use hyper::header::{
     CONNECTION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION, CONTENT_TYPE,
-    HOST, HeaderMap, HeaderName, HeaderValue, LOCATION, TRANSFER_ENCODING, USER_AGENT,
+    HeaderMap, HeaderName, HeaderValue, LOCATION, TRANSFER_ENCODING,
 };
-use hyper::{Method, Request};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::Instant;
 
 use super::accounting::Immediate;
@@ -40,13 +40,16 @@ use super::{
 };
 use crate::body_streams::{BodyStreams, StreamId};
 use crate::boundary::BodyMessage;
+use crate::credentials::application::{Hop as Destination, Refused, Sender};
 use crate::log;
 use crate::open::Open;
 use crate::oplog::{Actor, Ending, Entry, Operation, OperationLog, Outcome};
+use crate::outbound::ListOf;
 use crate::outbound::request::{self, Args, BodyArg, Redirect};
 use crate::outbound::target::{self, Target};
-use crate::outbound::wire::{self, Failed as Exchanged, NotConnected, Payload};
-use crate::outbound::{Itself, ListOf, Outbound, PrivateRanges, Program};
+use crate::outbound::wire::{
+    self, Failed as Exchanged, Failure as WireFailure, NotConnected, Payloads,
+};
 use crate::registry::ApplicationName;
 use crate::storage::bodies::Bodies;
 use crate::task::OwnedTask;
@@ -89,29 +92,15 @@ struct Admitted {
 
 /// What the program holds for outbound calls.
 pub(crate) struct Calls {
-    secrets: Arc<crate::secrets::Secrets>,
-    list: Arc<Outbound>,
-    private: PrivateRanges,
-    program: Program,
+    sender: Sender,
     tasks: Arc<Semaphore>,
-    itself: Itself,
 }
 
 impl Calls {
-    pub(crate) fn new(
-        list: Arc<Outbound>,
-        secrets: Arc<crate::secrets::Secrets>,
-        private: PrivateRanges,
-        itself: Itself,
-        mentions: Arc<crate::shares::Mentions>,
-    ) -> Self {
+    pub(crate) fn new(sender: Sender) -> Self {
         Self {
-            secrets,
-            list,
-            private,
-            program: Program::new(mentions),
+            sender,
             tasks: Arc::new(Semaphore::new(MOST_TASKS)),
-            itself,
         }
     }
 }
@@ -186,15 +175,10 @@ fn limit(which: LimitWord) -> Failed {
     Failed::limit(which)
 }
 
-/// What a call does with its body on a later hop.
-enum Payloads {
-    None,
-    Text(Bytes),
-    /// A stream: given to the first hop, and not to another.
-    Stream {
-        chunks: Option<mpsc::Receiver<BodyMessage>>,
-        length: Option<u64>,
-    },
+/// A Secret is never replayed, even on a redirect to the same origin.
+enum Mode {
+    Secret(crate::resource_name::SecretName),
+    Plain(Redirect),
 }
 
 /// Whether a call found a place to run.
@@ -215,16 +199,14 @@ enum Reached {
 
 /// A call decided, and what its task needs.
 struct Work {
-    binding: Option<crate::resource_name::SecretName>,
+    mode: Mode,
     in_flight: Arc<InFlight>,
     activity: Activity,
     log: Arc<OperationLog>,
     calls: Arc<Calls>,
     method: Method,
     headers: Vec<(HeaderName, HeaderValue)>,
-    redirect: Redirect,
     body: Payloads,
-    target: Target,
     /// Whether the call found a place, or failed before it began
     /// (`unavailable`).
     placement: Placement,
@@ -317,10 +299,13 @@ impl Fetch {
                 };
             }
         };
-        let text = target.text.clone();
-        if let Some(refusal) = self.decide_hop(&target, None) {
-            return self.refused_call(in_flight, activity, &refusal, Some(text), admitted);
-        }
+        let destination = match self.calls.sender.check(target) {
+            Ok(destination) => destination,
+            Err(wire::Denied { host, reason }) => {
+                let refusal = denied(reason, &host);
+                return self.refused_call(in_flight, activity, &refusal, Some(host), admitted);
+            }
+        };
         // The body's stream is the call's from here on, inside the code's
         // call, so that the code can neither read it nor race the call for
         // it. Taken only for a call that is allowed.
@@ -373,6 +358,8 @@ impl Fetch {
                 }
             }
         };
+        // The host-call record keeps its own copy while the hop moves to a task.
+        let text = destination.authority().to_owned();
         let work = Work {
             in_flight: Arc::clone(in_flight),
             activity,
@@ -380,16 +367,8 @@ impl Fetch {
             calls: Arc::clone(&self.calls),
             method,
             headers,
-            // Never replay a credential, even on the same origin or when
-            // the raw caller explicitly requested `follow`.
-            redirect: if binding.is_some() {
-                Redirect::Manual
-            } else {
-                redirect
-            },
-            binding,
+            mode: binding.map_or(Mode::Plain(redirect), Mode::Secret),
             body: payloads,
-            target,
             placement: if unavailable {
                 Placement::Unavailable
             } else {
@@ -399,7 +378,7 @@ impl Fetch {
         FetchDecision {
             decision: Decision::pending(
                 None,
-                self.spawn_answer(work.run(Arc::clone(&admitted)), admitted),
+                self.spawn_answer(work.run(Arc::clone(&admitted), destination), admitted),
             ),
             host: Some(text),
         }
@@ -414,13 +393,6 @@ impl Fetch {
         } else {
             in_flight.bodies.length_of(id)
         }
-    }
-
-    /// `Some(refusal)` when the call to `target` is refused by what memory
-    /// knows: the platform itself, a host not on the list. `from` is the
-    /// host of the redirect that sent it.
-    fn decide_hop(&self, target: &Target, from: Option<&str>) -> Option<Refusal> {
-        decide(&self.calls, target, from)
     }
 
     /// A refused call: its answer, and its entry written before it is
@@ -515,17 +487,11 @@ impl Fetch {
     }
 }
 
-/// The decision of memory on a call to `target`.
-fn decide(calls: &Calls, target: &Target, from: Option<&str>) -> Option<Refusal> {
-    let text = target.text.as_str();
-    let found = if target.is_platform(&calls.itself) {
-        Some(platform_itself(text))
-    } else if !calls.list.allows(target.host_str(), target.port) {
-        Some(not_listed(text, calls.itself.list_of()))
-    } else {
-        None
-    };
-    found.map(|refusal| refusal.redirected_from(from))
+fn denied(reason: wire::Denial, text: &str) -> Refusal {
+    match reason {
+        wire::Denial::Platform => platform_itself(text),
+        wire::Denial::NotListed(list) => not_listed(text, list),
+    }
 }
 
 fn entry_of<'a>(facts: &'a Facts, activity: Activity, host: Option<&'a str>) -> Entry<'a> {
@@ -642,7 +608,7 @@ impl Work {
         }
     }
 
-    async fn run(mut self, admitted: Arc<Admitted>) -> Said {
+    async fn run(mut self, admitted: Arc<Admitted>, mut destination: Destination) -> Said {
         let mut turn = Turn::First(admitted);
         let mut redirects = 0_u32;
         loop {
@@ -651,7 +617,8 @@ impl Work {
                 Turn::Redirect { from, .. } => Some(from),
             };
             let decided = Instant::now();
-            let text = self.target.text.clone();
+            // Redirect refusals identify this host even after consuming the hop.
+            let text = destination.authority().to_owned();
             if self.placement == Placement::Unavailable {
                 // No place for the call: its whole entry, failed, and the
                 // answer at once.
@@ -670,15 +637,6 @@ impl Work {
                         ))
                     }
                 };
-            }
-            // The first destination was checked in fetch_call.
-            let decision = from.and_then(|origin| decide(&self.calls, &self.target, Some(origin)));
-            if let Some(refusal) = decision {
-                let entry = self.entry(Some(&text));
-                if let Err(error) = self.log.refused(&entry, refusal.reason).await {
-                    unlogged(self.in_flight.facts.application(), &error);
-                }
-                return Said::refusal(&refusal);
             }
             let entry = self.entry(Some(&text));
             let id = match self.log.begin(&entry).await {
@@ -707,7 +665,7 @@ impl Work {
                     }
                 },
             };
-            let hop = self.hop(decided).await;
+            let hop = self.hop(decided, destination, &text).await;
             let head = match hop {
                 Hop::Ended => {
                     let error = ended_why(&self.in_flight.stop);
@@ -765,6 +723,7 @@ impl Work {
                     self.finish(id, &ended).await;
                     // The redirect's own body is not read: its connection
                     // goes with the head.
+                    let same_origin = to.as_ref().is_ok_and(|next| head.target.same_origin(next));
                     drop(head);
                     redirects += 1;
                     self.method = method;
@@ -782,10 +741,23 @@ impl Work {
                     }
                     match to {
                         Ok(next) => {
-                            if !self.target.same_origin(&next) {
+                            if !same_origin {
                                 self.headers.retain(|(name, _)| !request::credential(name));
                             }
-                            self.target = next;
+                            destination = match self.calls.sender.check(next) {
+                                Ok(destination) => destination,
+                                Err(wire::Denied { host, reason }) => {
+                                    let refusal =
+                                        denied(reason, &host).redirected_from(Some(&text));
+                                    let entry = self.entry(Some(&host));
+                                    if let Err(error) =
+                                        self.log.refused(&entry, refusal.reason).await
+                                    {
+                                        unlogged(self.in_flight.facts.application(), &error);
+                                    }
+                                    return Said::refusal(&refusal);
+                                }
+                            };
                             turn = Turn::Redirect {
                                 from: text,
                                 holding,
@@ -829,7 +801,7 @@ impl Work {
         let place = tokio::select! {
             biased;
             () = bodies.ended() => return Err(NotPlaced::ended(&self.in_flight)),
-            place = self.calls.program.place(self.in_flight.facts.application()) => place,
+            place = self.calls.sender.program().place(self.in_flight.facts.application()) => place,
         };
         let Some(place) = place else {
             return Err(NotPlaced::Unavailable);
@@ -842,88 +814,48 @@ impl Work {
     }
 
     /// One call: the connection, the request and the answer's headers.
-    async fn hop(&mut self, decided: Instant) -> Hop {
+    async fn hop(&mut self, decided: Instant, destination: Destination, host: &str) -> Hop {
         let overall = self.cut_short(decided + HEAD_TIME);
-        let bodies = Arc::clone(&self.in_flight.bodies);
-        let authentication = if let Some(name) = &self.binding {
-            let denied = || Hop::Refused(Box::new(secret_unavailable(self.target.authority())));
-            if self.calls.itself.list_of() == ListOf::LocalRun
-                || !self.in_flight.facts.declared().secrets.contains(name)
-                || self.headers.iter().any(|(header, _)| {
-                    request::credential(header) || header == crate::secrets::API_KEY
-                })
-            {
-                return denied();
-            }
-            let lookup = self.calls.secrets.header(
-                self.in_flight.facts.application(),
-                name,
-                self.target.authority(),
-            );
-            tokio::select! {
-                biased;
-                () = bodies.ended() => return Hop::Ended,
-                found = tokio::time::timeout_at(overall, lookup) => match found {
-                    Ok(Some(header)) => Some(header),
-                    Ok(None) => return denied(),
-                    Err(_) => return Hop::Failed(limit(LimitWord::Time)),
-                },
-            }
-        } else {
-            None
+        let binding = match &self.mode {
+            Mode::Secret(name) => Some(name),
+            Mode::Plain(_) => None,
         };
-        let Ok(tls) = crate::trust::client_config() else {
-            return Hop::Failed(Failed::unreachable(Why::Tls));
+        let message = wire::Message {
+            subject: self.in_flight.facts.subject(),
+            method: &self.method,
+            headers: &self.headers,
+            body: &mut self.body,
         };
-        let connected = tokio::select! {
+        let sent = tokio::select! {
             biased;
-            () = bodies.ended() => return Hop::Ended,
-            connected = wire::connect(&self.target, &self.calls.private, &self.calls.program, self.in_flight.facts.application(), &tls, overall) => connected,
+            () = self.in_flight.bodies.ended() => return Hop::Ended,
+            result = tokio::time::timeout_at(overall, destination.send(message, binding, overall)) => result,
         };
-        let stream = match connected {
-            Ok(stream) => stream,
-            Err(NotConnected::NotAllowed) => {
-                return Hop::Refused(Box::new(address_not_allowed(self.target.authority())));
+        let failure = match sent {
+            Err(_) => return Hop::Failed(limit(LimitWord::Time)),
+            Ok(Ok(head)) => return Hop::Head(Box::new(head)),
+            Ok(Err(Refused::Secret)) => return Hop::Refused(Box::new(secret_unavailable(host))),
+            Ok(Err(Refused::Network(failure))) => failure,
+        };
+        match failure {
+            WireFailure::Connect(NotConnected::NotAllowed) => {
+                Hop::Refused(Box::new(address_not_allowed(host)))
             }
-            Err(NotConnected::Dns) => return Hop::Failed(Failed::unreachable(Why::Dns)),
-            Err(NotConnected::Connect) => {
-                return Hop::Failed(Failed::unreachable(Why::Connect));
+            WireFailure::Connect(NotConnected::Dns) => Hop::Failed(Failed::unreachable(Why::Dns)),
+            WireFailure::Connect(NotConnected::Connect) => {
+                Hop::Failed(Failed::unreachable(Why::Connect))
             }
-            Err(NotConnected::Tls) => return Hop::Failed(Failed::unreachable(Why::Tls)),
-            Err(NotConnected::Time) => return Hop::Failed(limit(LimitWord::Time)),
-        };
-        let payload = match &mut self.body {
-            Payloads::None => Payload::empty(),
-            Payloads::Text(bytes) => Payload::whole(bytes.clone()),
-            Payloads::Stream { chunks, length } => match chunks.take() {
-                Some(chunks) => Payload::stream(chunks, *length),
-                None => Payload::empty(),
-            },
-        };
-        let uploaded = payload.failed();
-        let Some(mut request) = self.build(payload) else {
-            return Hop::Failed(Failed::unreachable(Why::Protocol));
-        };
-        if let Some((name, value)) = authentication {
-            request.headers_mut().insert(name, value);
-        }
-        let exchange = tokio::time::timeout_at(overall, wire::exchange(stream, request, &uploaded));
-        let exchanged = tokio::select! {
-            biased;
-            () = bodies.ended() => return Hop::Ended,
-            exchanged = exchange => exchanged,
-        };
-        match exchanged {
-            Err(_) => Hop::Failed(limit(LimitWord::Time)),
-            Ok(Err(Exchanged::Protocol)) => Hop::Failed(Failed::unreachable(Why::Protocol)),
-            Ok(Err(Exchanged::Headers)) => Hop::Failed(limit(LimitWord::Headers)),
-            Ok(Err(Exchanged::BodyTooLarge)) => Hop::Failed(limit(LimitWord::Bytes)),
-            Ok(Err(Exchanged::BodyFailed)) => Hop::Failed(Failed::body_failed()),
+            WireFailure::Connect(NotConnected::Tls) => Hop::Failed(Failed::unreachable(Why::Tls)),
+            WireFailure::Connect(NotConnected::Time) => Hop::Failed(limit(LimitWord::Time)),
+            WireFailure::Exchange(Exchanged::Protocol) => {
+                Hop::Failed(Failed::unreachable(Why::Protocol))
+            }
+            WireFailure::Exchange(Exchanged::Headers) => Hop::Failed(limit(LimitWord::Headers)),
+            WireFailure::Exchange(Exchanged::BodyTooLarge) => Hop::Failed(limit(LimitWord::Bytes)),
+            WireFailure::Exchange(Exchanged::BodyFailed) => Hop::Failed(Failed::body_failed()),
             // The body's source went away without a word: its request
-            // ended, or its engine process did. The call is given up as
-            // one whose request ended, whichever the program saw first.
-            Ok(Err(Exchanged::BodyGone)) => Hop::Ended,
-            Ok(Ok(head)) => Hop::Head(Box::new(head)),
+            // ended, or its engine process did.
+            WireFailure::Exchange(Exchanged::BodyGone) => Hop::Ended,
         }
     }
 
@@ -936,30 +868,6 @@ impl Work {
         self.in_flight
             .deadline()
             .map(|ends| ends.checked_sub(BEFORE_THE_END).unwrap_or(ends))
-    }
-
-    /// The request for this hop.
-    fn build(&self, payload: Payload) -> Option<Request<Payload>> {
-        let mut builder = Request::builder()
-            // One of the seven methods `request::read` takes, a variant with
-            // no allocation: the clone copies a tag.
-            .method(self.method.clone())
-            .uri(self.target.target())
-            .header(HOST, self.target.authority());
-        let mut sets_agent = false;
-        for (name, value) in &self.headers {
-            if request::platform_sets(name) {
-                continue;
-            }
-            if name == USER_AGENT {
-                sets_agent = true;
-            }
-            builder = builder.header(name, value);
-        }
-        if !sets_agent {
-            builder = builder.header(USER_AGENT, "vibe");
-        }
-        builder.body(payload).ok()
     }
 
     /// What the answer's head says to do.
@@ -980,10 +888,10 @@ impl Work {
         let Some(location) = redirect_location(status, headers) else {
             return Next::Answer;
         };
-        match self.redirect {
-            Redirect::Manual => Next::Answer,
-            Redirect::Error => Next::Fail(Failed::redirect()),
-            Redirect::Follow => {
+        match self.mode {
+            Mode::Secret(_) | Mode::Plain(Redirect::Manual) => Next::Answer,
+            Mode::Plain(Redirect::Error) => Next::Fail(Failed::redirect()),
+            Mode::Plain(Redirect::Follow) => {
                 if redirects >= MOST_REDIRECTS {
                     return Next::Fail(limit(LimitWord::Redirects));
                 }
@@ -993,7 +901,7 @@ impl Work {
                 {
                     return Next::Fail(Failed::body_not_replayable());
                 }
-                let to = match self.target.url.join(location) {
+                let to = match head.target.url().join(location) {
                     Ok(next) => target::read(next.as_str()),
                     Err(_) => Err(None),
                 };
@@ -1007,6 +915,7 @@ impl Work {
     /// connection and what the call holds.
     fn answer(&self, head: wire::Head, holding: Holding, reached: Reached) -> Said {
         let wire::Head {
+            target,
             response,
             connection,
         } = head;
@@ -1055,7 +964,7 @@ impl Work {
             status: status.as_u16(),
             status_text: status.canonical_reason().unwrap_or(""),
             headers,
-            url: self.target.url.as_str(),
+            url: target.url().as_str(),
             redirected: reached == Reached::ByRedirect,
             body: stream.map(|stream| Stream { stream }),
         })

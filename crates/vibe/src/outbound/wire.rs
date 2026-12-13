@@ -20,9 +20,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use crate::boundary::BodyMessage;
 use bytes::Bytes;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper::header::{AUTHORIZATION, HOST, HeaderName, HeaderValue, USER_AGENT};
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use rustls::ClientConfig;
@@ -32,10 +32,12 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, Sleep};
 use tokio_rustls::client::TlsStream;
 
-use super::address;
 use super::limits::NotResolved;
 use super::target::{Target, Where};
-use super::{PrivateRanges, Program};
+use super::{Itself, ListOf, Outbound, PrivateRanges, Program, address, request};
+use crate::boundary::BodyMessage;
+use crate::hidden::HiddenText;
+use crate::serving::Subject;
 
 /// The longest resolving the name and connecting, TLS included, may take.
 pub const CONNECT_TIME: Duration = Duration::from_secs(10);
@@ -49,6 +51,193 @@ pub const MOST_BODY_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 /// The most headers of an answer, and the most bytes of them together.
 pub const MOST_HEADERS: usize = 100;
 pub const MOST_HEADER_BYTES: usize = 64 * 1024;
+
+/// One network policy for the life of the sender. An approved hop keeps
+/// the policy that checked its name through DNS, address checks and TLS.
+pub(crate) struct Network {
+    list: Arc<Outbound>,
+    private: PrivateRanges,
+    program: Program,
+    itself: Itself,
+}
+
+pub(crate) struct Denied {
+    pub host: String,
+    pub reason: Denial,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Denial {
+    Platform,
+    NotListed(ListOf),
+}
+
+impl Network {
+    pub(crate) fn new(
+        list: Arc<Outbound>,
+        private: PrivateRanges,
+        itself: Itself,
+        program: Program,
+    ) -> Self {
+        Self {
+            list,
+            private,
+            itself,
+            program,
+        }
+    }
+
+    pub(crate) fn program(&self) -> &Program {
+        &self.program
+    }
+
+    pub(crate) fn check(self: &Arc<Self>, target: Target) -> Result<Destination, Denied> {
+        if target.is_platform(&self.itself) {
+            return Err(Denied {
+                host: target.into_authority(),
+                reason: Denial::Platform,
+            });
+        }
+        if !self.list.allows(target.host_str(), target.port()) {
+            return Err(Denied {
+                host: target.into_authority(),
+                reason: Denial::NotListed(self.itself.list_of()),
+            });
+        }
+        Ok(Destination {
+            network: Arc::clone(self),
+            target,
+        })
+    }
+}
+
+pub(crate) const API_KEY: HeaderName = HeaderName::from_static("x-api-key");
+
+pub(crate) enum Authentication {
+    Bearer(HiddenText),
+    ApiKey(HiddenText),
+}
+
+pub(crate) enum Payloads {
+    None,
+    Text(Bytes),
+    Stream {
+        chunks: Option<mpsc::Receiver<BodyMessage>>,
+        length: Option<u64>,
+    },
+}
+
+impl Payloads {
+    fn take(&mut self) -> Payload {
+        match self {
+            Self::None => Payload::empty(),
+            // Bytes shares the immutable body with a possible later hop.
+            Self::Text(bytes) => Payload::whole(bytes.clone()),
+            Self::Stream { chunks, length } => match chunks.take() {
+                Some(chunks) => Payload::stream(chunks, *length),
+                None => Payload::empty(),
+            },
+        }
+    }
+}
+
+/// Only a fresh policy check creates another destination. No socket, TLS
+/// parameters or replacement URL are supplied by the sender.
+pub(crate) struct Destination {
+    network: Arc<Network>,
+    target: Target,
+}
+
+pub(crate) struct Message<'a> {
+    pub subject: &'a Subject,
+    pub method: &'a hyper::Method,
+    pub headers: &'a [(HeaderName, HeaderValue)],
+    pub body: &'a mut Payloads,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Failure {
+    #[error(transparent)]
+    Connect(#[from] NotConnected),
+    #[error(transparent)]
+    Exchange(#[from] Failed),
+}
+
+impl Destination {
+    pub(crate) fn authority(&self) -> &str {
+        self.target.authority()
+    }
+
+    pub(crate) fn installation(&self) -> bool {
+        self.network.itself.list_of() == ListOf::Installation
+    }
+
+    pub(crate) async fn send(
+        self,
+        message: Message<'_>,
+        authentication: Option<Authentication>,
+        overall: Instant,
+    ) -> Result<Head, Failure> {
+        let tls = crate::trust::client_config().map_err(|_| NotConnected::Tls)?;
+        let stream = connect(
+            &self.target,
+            &self.network.private,
+            &self.network.program,
+            message.subject.application(),
+            &tls,
+            overall,
+        )
+        .await?;
+        // Start the upload stall clock only after connecting.
+        let request = build(&self.target, message, authentication).ok_or(Failed::Protocol)?;
+        let uploaded = request.body().failed();
+        Ok(exchange(stream, request, self.target, &uploaded).await?)
+    }
+}
+
+/// Build the request at the last possible moment. No authenticated
+/// request or header is returned outside the wire implementation.
+fn build(
+    target: &Target,
+    message: Message<'_>,
+    authentication: Option<Authentication>,
+) -> Option<Request<Payload>> {
+    let Message {
+        method,
+        headers,
+        body,
+        ..
+    } = message;
+    let mut builder = Request::builder()
+        // One of the seven supported HTTP methods. The clone copies a tag.
+        .method(method.clone())
+        .uri(target.target())
+        .header(HOST, target.authority());
+    let mut sets_agent = false;
+    for (name, value) in headers {
+        if request::platform_sets(name) {
+            continue;
+        }
+        if name == USER_AGENT {
+            sets_agent = true;
+        }
+        builder = builder.header(name, value);
+    }
+    if !sets_agent {
+        builder = builder.header(USER_AGENT, "vibe");
+    }
+    let mut request = builder.body(body.take()).ok()?;
+    match authentication {
+        Some(Authentication::Bearer(value)) => {
+            request.headers_mut().insert(AUTHORIZATION, value.bearer()?);
+        }
+        Some(Authentication::ApiKey(value)) => {
+            request.headers_mut().insert(API_KEY, value.api_key()?);
+        }
+        None => {}
+    }
+    Some(request)
+}
 
 /// Why a connection was not made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -73,7 +262,7 @@ pub enum NotConnected {
 /// The connection, to an address that was checked, up to its TLS.
 ///
 /// `overall` is when the call's own 30 seconds end.
-pub async fn connect(
+async fn connect(
     target: &Target,
     private: &PrivateRanges,
     program: &Program,
@@ -89,10 +278,16 @@ pub async fn connect(
             fail
         }
     };
-    let addresses: Vec<IpAddr> = match &target.host {
+    let addresses: Vec<IpAddr> = match target.host() {
         Where::Address(address) => vec![*address],
         Where::Name(name) => program
-            .resolve(application, name, target.port, address::MOST_ADDRESSES, by)
+            .resolve(
+                application,
+                name,
+                target.port(),
+                address::MOST_ADDRESSES,
+                by,
+            )
             .await
             .map_err(|why| match why {
                 NotResolved::Time => late(NotConnected::Dns),
@@ -105,14 +300,14 @@ pub async fn connect(
     if address::refuses(&addresses, private) {
         return Err(NotConnected::NotAllowed);
     }
-    let server_name = match &target.host {
+    let server_name = match target.host() {
         Where::Address(address) => ServerName::IpAddress((*address).into()),
         Where::Name(name) => ServerName::try_from(name.clone()).map_err(|_| NotConnected::Tls)?,
     };
     tokio::time::timeout_at(by, async {
         let mut last = NotConnected::Connect;
         for address in &addresses {
-            let socket = SocketAddr::new(*address, target.port);
+            let socket = SocketAddr::new(*address, target.port());
             match TcpStream::connect(socket).await {
                 Ok(stream) => {
                     // A call is a request and its answer: nothing waits
@@ -164,21 +359,32 @@ const UPLOAD_GONE: u8 = 3;
 
 /// The answer's status and headers, and what remains to be read.
 pub struct Head {
+    pub(crate) target: Target,
     pub response: Response<Incoming>,
     /// The connection, driven by whoever reads the body.
     pub connection: Connection,
 }
 
 /// The HTTP connection hyper drives, boxed.
-pub type Connection =
-    Pin<Box<hyper::client::conn::http1::Connection<TokioIo<TlsStream<TcpStream>>, Payload>>>;
+pub struct Connection {
+    inner: Pin<Box<hyper::client::conn::http1::Connection<TokioIo<TlsStream<TcpStream>>, Payload>>>,
+}
+
+impl Future for Connection {
+    type Output = Result<(), hyper::Error>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.inner.as_mut().poll(cx)
+    }
+}
 
 /// Sends `request` on `stream` and waits for the answer's headers. The
 /// connection is driven here beside the answer; it is handed back with the
 /// head, to be driven beside the body.
-pub async fn exchange(
+async fn exchange(
     stream: TlsStream<TcpStream>,
     request: Request<Payload>,
+    target: Target,
     uploaded: &Arc<AtomicU8>,
 ) -> Result<Head, Failed> {
     let crate::client::Handshaken {
@@ -193,7 +399,9 @@ pub async fn exchange(
     )
     .await
     .map_err(|_| Failed::Protocol)?;
-    let mut connection: Connection = Box::pin(connection);
+    let mut connection = Connection {
+        inner: Box::pin(connection),
+    };
     let sent = sender.send_request(request);
     tokio::pin!(sent);
     let mut over = false;
@@ -211,6 +419,7 @@ pub async fn exchange(
     };
     match response {
         Ok(response) => Ok(Head {
+            target,
             response,
             connection,
         }),

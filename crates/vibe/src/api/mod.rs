@@ -126,7 +126,7 @@ pub struct Api {
     resources: Arc<Resources>,
     /// The one list of hosts Applications may call, from memory.
     outbound: Arc<crate::outbound::Outbound>,
-    secrets: Arc<crate::secrets::Secrets>,
+    secrets: Arc<crate::credentials::application::Secrets>,
     /// The installation's limits, from memory.
     limits: Arc<crate::limits::Installation>,
     /// The storage root and the file threads, for registering a Storage
@@ -199,7 +199,7 @@ impl Api {
         registry: Arc<Registry>,
         resources: Arc<Resources>,
         outbound: Arc<crate::outbound::Outbound>,
-        secrets: Arc<crate::secrets::Secrets>,
+        secrets: Arc<crate::credentials::application::Secrets>,
         limits: Arc<crate::limits::Installation>,
         storage: Arc<Storage>,
         log: Arc<OperationLog>,

@@ -95,7 +95,7 @@ impl<'a> Prepared<'a> {
 impl Admitted<'_> {
     pub(crate) fn user(&self) -> &User {
         match &self.source {
-            Http::Signed(opened) => &opened.subject().user,
+            Http::Signed(opened) => opened.subject().user(),
             Http::Local(chosen) => &chosen.0,
         }
     }
@@ -143,7 +143,7 @@ impl AdmittedJob<'_, '_> {
                 user,
                 pinned,
             } => {
-                let facts = Facts::job(self.id.shared(), user, pinned.serving());
+                let facts = Facts::job(self.id.shared(), pinned.subject(user));
                 Ok(Prepared::new(
                     pinned,
                     facts,

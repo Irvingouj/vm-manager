@@ -5357,3 +5357,11 @@ If a tool is exchanging an already confirmed sign-in while the provider changes,
 A refresh token stays with the provider that issued it. Renewal racing a replacement cannot send that token to a different issuer or client, revive an ended session or restore a revoked credential.
 
 While a connection commit is uncertain, a first connection leaves the sign-in method unknown. In that case `GET /v1/installation` returns `503` `unavailable`. During a replacement it still answers `200` with `oidc` and the same sign-in address, since either possible result uses OIDC. A valid attempt to exchange a confirmed tool sign-in during recovery returns `503` `unavailable` without consuming the confirmation. Once settings are known, a confirmation that survived a same-provider update still works. A rejected or unconfigured installation keeps its normal responses.
+
+### Sending an approved Application Secret
+
+The host may use a Secret only on the outbound call it checked. The serving Version of that Application must declare the name. The exact normalized HTTPS host and port must match the binding and pass the ordinary outbound checks. Only an address checked for this call may receive it. A checked destination cannot be edited, exchanged or used for a second request. A conflict, a missing binding, a bad sealed value or a local run still fails before contacting the destination.
+
+A successful lookup gives no caller a readable value or a reusable authentication header. The platform adds authentication privately when it sends the request over the checked connection. Redirects of a call with a Secret stop at the first response. An ordinary fetch never inherits authentication from another call. Rotation and removal apply to subsequent lookups with no redeployment. Preserve the Operation log, refusal priority, limits and the stored sealed form.
+
+A running request keeps its Version's declaration across a deploy. A later call in that request reads the current binding, including any rotation. New requests see the new Version's declaration. Each Job attempt uses the Version selected for that attempt and the Job owner's identity, with the same Secret and outbound checks as a foreground request.

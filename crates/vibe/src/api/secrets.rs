@@ -12,10 +12,10 @@ use super::forms::FormProblem;
 use super::inputs::{AppName, BindingPath, Named};
 use super::wire::{RemovedSecret, SecretsView, SetSecret};
 use crate::answer::Answer;
+use crate::credentials::application::{Binding, Change, Changed};
 use crate::credentials::secret::Secret;
 use crate::log;
 use crate::outbound::Entry;
-use crate::secrets::{Binding, Change, Changed};
 
 impl Sends for SetSecret {
     const FORM: &'static str =
@@ -77,7 +77,9 @@ pub(super) async fn set<H: ApiHost>(
     };
     let input = body.read().map_err(|_| invalid())?;
     let entry = Entry::parse(&input.host).map_err(|_| invalid())?;
-    if entry.text().starts_with("*.") || !crate::secrets::valid(input.value.as_str().as_bytes()) {
+    if entry.text().starts_with("*.")
+        || !crate::credentials::application::valid(input.value.as_str().as_bytes())
+    {
         return Err(invalid());
     }
     let binding = Binding {

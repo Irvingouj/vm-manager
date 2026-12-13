@@ -14,48 +14,7 @@ use crate::user::{User, UserId};
 
 pub use crate::application_name::{ApplicationName, NameProblem, is_dns_label};
 
-/// One snapshot of all three namespaces, shared by the requests of a Version.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Declared {
-    pub resources: BTreeMap<String, Declaration>,
-    pub(crate) secrets: Names<SecretName>,
-    pub(crate) jobs: Names<JobName>,
-}
-
-impl Declared {
-    pub(crate) fn iter(&self) -> std::collections::btree_map::Iter<'_, String, Declaration> {
-        self.resources.iter()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.resources.is_empty() && self.secrets.is_empty() && self.jobs.is_empty()
-    }
-}
-
-/// One Resource a Version declares: its kind and its Access level.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Declaration {
-    pub kind: ResourceKind,
-    pub level: AccessLevel,
-}
-
-/// The Version that serves an Application: what the Request runner runs.
-/// Shared, never copied, between the registry and the requests running it.
-#[derive(Debug)]
-pub struct Serving {
-    /// Shared with every request running it (`ApplicationName`'s text is an
-    /// `Arc`'s).
-    pub application: crate::application_name::ApplicationName,
-    pub version: u64,
-    /// One classic script that registers
-    /// `globalThis.default = { fetch(request, ctx) }`.
-    pub bundle: Arc<str>,
-    /// Its Declared access.
-    pub declared: Arc<Declared>,
-    /// Its static files, when it has any: matched in memory at each
-    /// request (blackbox/CONTRACT.md, "Static files").
-    pub site: Option<Arc<crate::static_site::Site>>,
-}
+pub use crate::serving::{Declaration, Declared, Serving};
 
 /// The most Contributors an Application has.
 pub const MAX_CONTRIBUTORS: i64 = 100;

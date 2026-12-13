@@ -133,7 +133,7 @@ use types::Lists;
 
 pub use admin::{AdminApplication, SwitchChange, Switched};
 pub use applications::BoundLists;
-pub use memory::ForRequest;
+pub use memory::{ForRequest, Known};
 pub use static_files::{PIECE_BYTES, ReceiveError, Received, STALLED_AFTER, VersionStatic};
 pub use types::{
     ApplicationName, ApplicationRecord, Asked, Change, Changed, Created, Declaration, Declared,
@@ -144,6 +144,7 @@ pub use types::{
 };
 
 pub struct Registry {
+    issuer: crate::serving::Issuer,
     database: Arc<PlatformDatabase>,
     own: Arc<OwnDatabases>,
     /// What memory holds of every Application, by name: one entry per
@@ -171,6 +172,10 @@ pub struct Registry {
 }
 
 impl Registry {
+    pub(crate) fn verifier(&self) -> crate::serving::Verifier {
+        self.issuer.verifier()
+    }
+
     /// Gives the registry what loads a bundle sent to be a Version; the
     /// first one given stays.
     pub fn use_loader(&self, loader: Arc<dyn crate::load::Loader>) {
@@ -278,6 +283,7 @@ impl Registry {
             ));
         }
         Ok(Self {
+            issuer: crate::serving::Issuer::default(),
             database,
             own,
             held: RwLock::new(held),

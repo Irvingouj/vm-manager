@@ -20,3 +20,15 @@ The following choices are the agent's. Who may set and remove Secrets is open in
 The configured service receives the credential and can disclose it, including in its response. The administrator must trust the entire destination, not just one path. A Contributor can deploy code that uses every operation the credential authorizes on that service. Choose a narrow service credential; for authority limited to a business operation, use a separately governed Integration. This arrangement does not give an Application the ability to sign arbitrary bodies or use a credential offline.
 
 Returning a string to Application code would make it trivial to write the value to a log or return it to any User. Automatically attaching a header to ordinary `fetch` would grant the credential to requests that never asked to use it, including a proxy forwarding a User's request. Both alternatives are rejected.
+
+## Sending one request to the checked destination
+
+Chosen by the agent for [Bind Secret use to the approved outbound destination](https://github.com/Irvingouj/vm-manager/issues/157).
+
+The trust boundary is platform assembly and the registry's selection of a serving Version. Each registry keeps a private issuer. Assembly gives the corresponding verifier to the sender alongside the installation's database, vault and outbound policy. The issuer and verifier share one allocation for the registry's lifetime. Creating another pair cannot produce evidence accepted by that sender.
+
+The registry pairs its issuer with a Version from the same lookup that supplies its lists and stop signal. The request retains the selected Application, Version and declaration as one immutable subject. For a Version declaring Secrets this costs one extra shared reference per installed request. A local run and a bundle load have no evidence. The sender compares the allocation identities and checks the name in that snapshot. This preserves the declaration of an in-flight request across a deployment without reading the Version again.
+
+The Gateway checks the list and platform address before taking a body. Each allowed hop owns an immutable destination. Sending consumes the hop and performs the credential checks, including a fresh read of the exact binding, before any DNS lookup or connection. Only the credentials module can derive the Application Secret key or open the sealed value. The salt, authenticated fields and stored bytes are unchanged.
+
+The wire implementation resolves the name, checks every address, connects to a checked address, verifies TLS and builds the request from the same target. It adds a sensitive header just before sending. The connection returned with the response can only be driven to completion. The Gateway keeps cancellation, time limits, accounting and the Operation log around the complete operation. A plain redirect needs a fresh destination check. A Secret call ends with the first response.

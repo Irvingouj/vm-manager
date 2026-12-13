@@ -1,7 +1,19 @@
 import { defineApp } from "@vm/sdk";
 import manifest from "../manifest.ts";
 
+async function waitForDeploy(target: string) {
+  const ready = await fetch(new URL("/hold", target).href);
+  await ready.text();
+}
+
 export default defineApp(manifest, {
+  async job(event, ctx) {
+    const target = String(event.payload);
+    if (event.attempt === 1) await waitForDeploy(target);
+    const response = await ctx.user().secret("speech").fetch(target);
+    await response.text();
+  },
+
   async fetch(request, ctx) {
     const url = new URL(request.url);
     const target = url.searchParams.get("target") ?? "";
@@ -28,6 +40,16 @@ export default defineApp(manifest, {
 
     let response: Response;
     switch (url.pathname) {
+      case "/during-deploy":
+        await waitForDeploy(target);
+        response = await service.fetch(target);
+        break;
+      case "/alternate":
+        await (await service.fetch(target)).text();
+        await (await fetch(target)).text();
+        await (await user.secret("backup").fetch(target)).text();
+        response = await fetch(target);
+        break;
       case "/forward":
         response = await fetch(target, { headers: request.headers });
         break;

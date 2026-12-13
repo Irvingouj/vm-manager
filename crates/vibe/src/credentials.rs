@@ -5,10 +5,10 @@
 //! database.
 //!
 //! [`Vault`] holds keys derived from the installation's key, one for each use
-//! (crate::credentials::seal): [`Use::ResourceConnection`] and
-//! [`Use::OwnDatabasePassword`] and [`Use::ApplicationSecret`]. Nothing here has a `Display`, and a `Debug` of what
-//! holds a secret shows `<hidden>` (or nothing): a connection, a password and
-//! the key are values that do not print.
+//! (crate::credentials::seal). The vault holds [`Use::ResourceConnection`],
+//! [`Use::OwnDatabasePassword`] and the private Application Secret key.
+//! A connection, a password and the key have no `Display`. Their `Debug`
+//! shows `<hidden>` or nothing.
 //!
 //! **Bound to its row.** A Resource's connection is sealed with
 //! [`resource_connection_bound`] as the associated data: a fixed label, the
@@ -55,6 +55,7 @@ use key::{InstallationKey, KeyProblem};
 use seal::{Sealer, Use};
 use secret::digest;
 
+pub mod application;
 pub mod key;
 pub mod seal;
 pub mod secret;
@@ -100,7 +101,7 @@ pub const OWN_FORM_PREFIX: &str = "vm-sealed-1:";
 pub struct Vault {
     resources: Sealer,
     own_databases: Sealer,
-    pub(crate) application_secrets: Sealer,
+    application_secrets: Sealer,
 }
 
 impl Vault {
@@ -110,7 +111,7 @@ impl Vault {
         Ok(Self {
             resources: Sealer::new(key, Use::ResourceConnection)?,
             own_databases: Sealer::new(key, Use::OwnDatabasePassword)?,
-            application_secrets: Sealer::new(key, Use::ApplicationSecret)?,
+            application_secrets: Sealer::application_secret(key)?,
         })
     }
 

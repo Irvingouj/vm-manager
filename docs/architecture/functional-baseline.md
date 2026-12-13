@@ -133,3 +133,14 @@ For [Recover sign-in authority after an interrupted connection or binding](https
 | 104 concurrent submissions, ms | 87.015 (84.695–89.169) | 85.973 (83.427–107.668) |
 
 The two sign-in medians were unchanged at this precision. Warm medians increased by 0.260 and 0.030 ms. The ranges overlap, with one slower candidate contention run. An ordinary request makes no additional query for recovery. The connection reader wakes only on loss. Local log in `/tmp/vm-functional/168-compare.log`.
+
+### Outbound calls with a Secret
+
+[Bind Secret use to the approved outbound destination](https://github.com/Irvingouj/vm-manager/issues/157) uses the same fixture and server with both debug binaries. Run `scripts/test-capped.sh secrets_calls` with `RUST_TEST_NOCAPTURE=1` and each `VIBE_BIN`. For timing, isolate `ordinary_fetch_never_inherits` with the Cargo test runner. The Application makes a bearer call, a plain call, an API key call and another plain call in one request. The origin checks every header. Each sample follows one warm-up and reports the median and p95 of 21 requests.
+
+Five pairs, alternating which runs first, gave the following medians and ranges in milliseconds. Both ranges overlap for each measure.
+
+| Build | Median | p95 |
+| --- | --- | --- |
+| v0.1.8 | 50.531 (50.508–50.632) | 50.966 (50.776–51.129) |
+| Checked destination | 50.501 (50.480–50.571) | 50.900 (50.835–51.086) |

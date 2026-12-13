@@ -6,8 +6,9 @@ use tokio_postgres::error::SqlState;
 use crate::log;
 use crate::oidc::Browser;
 use crate::platform_groups::Reach;
-use crate::registry::{ApplicationName, Declared, ForRequest, Kept, Registry, Serving, Stop};
+use crate::registry::{ApplicationName, ForRequest, Known, Registry, Serving, Stop};
 use crate::resources::{Resources, read_back_deadline};
+use crate::serving::{Selection, Subject};
 use crate::sign_in::{ChosenTestUser, StandIn};
 use crate::user::User;
 
@@ -36,25 +37,6 @@ impl Foreground {
             Self::Browser(browser) => browser.user(),
             Self::StandIn(stated) => stated.user(),
             Self::Local(chosen) => &chosen.0,
-        }
-    }
-}
-
-pub(crate) struct Subject {
-    pub user: User,
-    pub application: ApplicationName,
-    pub version: u64,
-    pub declared: Arc<Declared>,
-}
-
-impl Subject {
-    pub(crate) fn of(user: User, serving: &Serving) -> Self {
-        Self {
-            user,
-            // Both the name and declaration share storage with the Version.
-            application: serving.application.clone(),
-            version: serving.version,
-            declared: Arc::clone(&serving.declared),
         }
     }
 }
@@ -117,13 +99,17 @@ pub(crate) struct Opening<'a> {
 
 pub(crate) struct Pinned<'a> {
     registry: &'a Registry,
-    serving: Arc<Serving>,
+    selection: Selection<'a>,
     stop: Arc<Stop>,
 }
 
 impl Pinned<'_> {
     pub(crate) fn serving(&self) -> &Serving {
-        &self.serving
+        self.selection.serving()
+    }
+
+    pub(crate) fn subject(&self, user: User) -> Subject {
+        self.selection.subject(user)
     }
 
     pub(crate) fn stop(&self) -> &Arc<Stop> {
@@ -132,7 +118,7 @@ impl Pinned<'_> {
 
     pub(crate) fn into_version(self) -> Version {
         Version {
-            serving: self.serving,
+            serving: self.selection.into_serving(),
             stop: self.stop,
         }
     }
@@ -140,7 +126,7 @@ impl Pinned<'_> {
     pub(crate) fn current(&self, user: &User) -> Result<Arc<Serving>, Refusal> {
         current(
             self.registry,
-            &self.serving.application,
+            &self.serving().application,
             user,
             Some(&self.stop),
         )
@@ -160,11 +146,11 @@ pub(crate) fn current(
         ForRequest::NoSuchApplication => return Err(Refusal::Missing),
         ForRequest::NotKnown => return Err(Refusal::Unknown),
     };
-    let serving = authorize(&kept, kept.opens(user, &registry.membership()))?;
+    let serving = authorize(&kept, kept.entry().opens(user, &registry.membership()))?;
     if original.is_some_and(|previous| !Arc::ptr_eq(previous, &stop)) || stop.is_stopped() {
         return Err(Refusal::Disabled);
     }
-    Ok(serving)
+    Ok(serving.into_serving())
 }
 
 impl<'a> Opening<'a> {
@@ -202,7 +188,7 @@ impl<'a> Opening<'a> {
                 });
             }
         };
-        let subject = Subject::of(user, &pinned.serving);
+        let subject = pinned.subject(user);
         let stop = Arc::clone(&pinned.stop);
         Ok(HttpOpening {
             pinned,
@@ -226,7 +212,7 @@ impl<'a> Opening<'a> {
         &self,
         name: &ApplicationName,
         deadline: &mut Option<tokio::time::Instant>,
-    ) -> ForRequest {
+    ) -> ForRequest<'a> {
         let first = self.registry.find_for_request(name);
         if !matches!(first, ForRequest::NotKnown) {
             return first;
@@ -255,14 +241,18 @@ impl<'a> Opening<'a> {
             ForRequest::NoSuchApplication => return Err(Refusal::Missing),
         };
         let reach = match access {
-            Access::Shared(user) => kept.opens(user, &self.registry.membership()),
+            Access::Shared(user) => kept.entry().opens(user, &self.registry.membership()),
             Access::Local => Reach::In,
         };
-        let serving = authorize(&kept, reach)?;
+        let selection = authorize(&kept, reach)?;
+        let selection = match access {
+            Access::Shared(_) => selection,
+            Access::Local => selection.local(),
+        };
         drop(kept);
         if self.resources.any_grants_unknown() {
             let until = *deadline.get_or_insert_with(read_back_deadline);
-            for declared in serving.declared.resources.keys() {
+            for declared in selection.serving().declared.resources.keys() {
                 if let Some(resource) = self.resources.get(declared)
                     && !resource.grants_known()
                 {
@@ -272,7 +262,7 @@ impl<'a> Opening<'a> {
         }
         Ok(Pinned {
             registry: self.registry,
-            serving,
+            selection,
             stop,
         })
     }
@@ -280,11 +270,11 @@ impl<'a> Opening<'a> {
 
 /// Only someone with access learns that an Application is disabled
 /// or that no Version serves.
-fn authorize(kept: &Kept, reach: Reach) -> Result<Arc<Serving>, Refusal> {
+fn authorize<'a>(kept: &Known<'a>, reach: Reach) -> Result<Selection<'a>, Refusal> {
     match reach {
         Reach::Unknown => Err(Refusal::Unknown),
         Reach::Out => Err(Refusal::NotShared),
-        Reach::In if kept.disabled() => Err(Refusal::Disabled),
-        Reach::In => kept.serving().map(Arc::clone).ok_or(Refusal::Missing),
+        Reach::In if kept.entry().disabled() => Err(Refusal::Disabled),
+        Reach::In => kept.select().ok_or(Refusal::Missing),
     }
 }

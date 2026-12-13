@@ -816,6 +816,8 @@ fn a_macro_that_makes_fields_is_one_the_scanner_reads() {
 /// is the other reader; it cannot be told from any `as_str` without types and
 /// is not counted.
 const EXPOSE_CALLS: [(&str, usize); 23] = [
+    // Validate the opened Application Secret at lookup before sending.
+    ("crates/vibe/src/credentials/application.rs", 1),
     // `InstallationKey::expose` hands the key's bytes on to the sealing; `to_base64` writes them as text for the local run's file `secret-key` (mode 0600).
     ("crates/vibe/src/credentials/key.rs", 2),
     // the key the sealing's keys are derived from, and the token that is sealed.
@@ -853,8 +855,6 @@ const EXPOSE_CALLS: [(&str, usize); 23] = [
     ("crates/vibe/src/platform_db/address.rs", 1),
     // `Login::password`: where a check connects with it; the login is written out only through `sealed_form`.
     ("crates/vibe/src/resources/connection.rs", 1),
-    // Check the opened Application Secret and build a sensitive header for its bound host.
-    ("crates/vibe/src/secrets.rs", 1),
     // the random part of the setup credential.
     ("crates/vibe/src/setup.rs", 1),
     // the grant the browser hands the tool's port, checked for its form (its body is `SignInBody`, written by `hidden::store`).

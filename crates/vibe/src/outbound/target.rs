@@ -1,7 +1,46 @@
+//! A caller can inspect the authority of a checked target.
+//!
+//! ```
+//! use vibe::outbound::target::Target;
+//!
+//! fn inspect(target: &Target) {
+//!     let _ = target.authority();
+//! }
+//! ```
+//!
+//! Even an exclusive borrow cannot change the port after the check.
+//!
+//! ```compile_fail,E0616
+//! use vibe::outbound::target::Target;
+//!
+//! fn redirect(target: &mut Target) {
+//!     target.port = 8443;
+//! }
+//! ```
+//!
+//! The outbound sender keeps the exchange of a raw request over a stream private.
+//!
+//! ```
+//! use vibe::outbound::target;
+//!
+//! fn inspect(checked: &target::Target) {
+//!     let _ = checked.authority();
+//! }
+//! ```
+//!
+//! ```compile_fail,E0603
+//! use vibe::outbound::target;
+//! use vibe::outbound::wire::exchange;
+//!
+//! fn inspect(checked: &target::Target) {
+//!     let _ = checked.authority();
+//! }
+//! ```
+//!
 //! The address an outbound call goes to, read once (blackbox/CONTRACT.md,
 //! "Outbound calls: Who may call what"): `https:` only, with no user or
 //! password, and a host. What the Operation log, the refusals and the
-//! program's records say of the address is [`Target::text`] and nothing
+//! program's records say of the address is [`Target::authority`] and nothing
 //! more: the host, and its port when it is not 443, in lower case.
 
 use std::net::IpAddr;
@@ -20,17 +59,16 @@ pub const MOST_HOST_BYTES: usize = 253;
 
 /// Where a call goes: an address read as `https:` with a host. No `Debug`:
 /// the path and the query may hold a secret.
-#[derive(Clone)]
 pub struct Target {
     /// The address, without its fragment.
-    pub url: Url,
+    url: Url,
     /// The host: a name (lower case, `xn--` for names outside ASCII), or an
     /// address.
-    pub host: Where,
-    pub port: u16,
+    host: Where,
+    port: u16,
     /// The host and its port when not 443, as the Operation log and a
     /// refusal write it: `api.example.com:8443`, `[2001:db8::7]`.
-    pub text: String,
+    text: String,
 }
 
 /// What the host of an address is.
@@ -99,6 +137,16 @@ fn written(url: &Url) -> Option<String> {
 }
 
 impl Target {
+    pub(super) fn host(&self) -> &Where {
+        &self.host
+    }
+    pub(super) fn port(&self) -> u16 {
+        self.port
+    }
+    pub(crate) fn url(&self) -> &Url {
+        &self.url
+    }
+
     /// The host for `Host:` and for the list: an address in brackets, a
     /// name as it is. Without the port.
     pub fn host_str(&self) -> &str {
@@ -109,6 +157,10 @@ impl Target {
     /// not 443.
     pub fn authority(&self) -> &str {
         &self.text
+    }
+
+    pub(super) fn into_authority(self) -> String {
+        self.text
     }
 
     /// The request target: the path and the query, as the address has them.

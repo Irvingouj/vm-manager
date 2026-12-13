@@ -279,7 +279,7 @@ impl OneOff {
     pub(crate) fn authorize(self, opened: &Arc<Opened>) -> Option<Enqueue> {
         opened
             .subject()
-            .declared
+            .declared()
             .jobs
             .contains(&self.name)
             .then(|| Enqueue {
@@ -304,14 +304,14 @@ impl Applicant<'_> {
     fn application(&self) -> &ApplicationName {
         match self {
             Self::Management(login) => login.application,
-            Self::Foreground(opened) => &opened.subject().application,
+            Self::Foreground(opened) => opened.subject().application(),
         }
     }
 
     fn user(&self) -> &User {
         match self {
             Self::Management(login) => &login.caller.record().user,
-            Self::Foreground(opened) => &opened.subject().user,
+            Self::Foreground(opened) => opened.subject().user(),
         }
     }
 

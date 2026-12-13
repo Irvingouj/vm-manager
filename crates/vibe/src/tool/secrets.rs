@@ -12,10 +12,10 @@ use super::theirs::Theirs;
 use super::{Done, Ending, Exit, Output, call, get_signed_in, not_success, shaped, signed_in};
 use crate::api::wire::{RemovedSecret, SecretsView, SetSecret};
 use crate::api_path::ApiPath;
+use crate::credentials::application::{Binding, MAX_BYTES, SecretKind, valid};
 use crate::hidden::HiddenText;
 use crate::registry::ApplicationName;
 use crate::resource_name::SecretName;
-use crate::secrets::{Binding, MAX_BYTES, SecretKind, valid};
 
 #[derive(clap::Args)]
 pub struct SecretsArgs {

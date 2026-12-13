@@ -45,7 +45,7 @@ use authz::AccessLevel;
 pub(crate) struct SetSecret {
     pub host: String,
     #[serde(deserialize_with = "secret_kind")]
-    pub kind: crate::secrets::SecretKind,
+    pub kind: crate::credentials::application::SecretKind,
     #[serde(serialize_with = "crate::hidden::store")]
     pub value: crate::hidden::HiddenText,
 }
@@ -54,14 +54,14 @@ pub(crate) struct SetSecret {
 // object with a unit variant as its key.
 fn secret_kind<'de, D: serde::Deserializer<'de>>(
     d: D,
-) -> Result<crate::secrets::SecretKind, D::Error> {
-    crate::secrets::SecretKind::of(&String::deserialize(d)?)
+) -> Result<crate::credentials::application::SecretKind, D::Error> {
+    crate::credentials::application::SecretKind::of(&String::deserialize(d)?)
         .ok_or_else(|| serde::de::Error::custom("unknown Secret kind"))
 }
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SecretsView {
-    pub secrets: Vec<crate::secrets::Binding>,
+    pub secrets: Vec<crate::credentials::application::Binding>,
 }
 
 #[derive(Serialize, Deserialize)]

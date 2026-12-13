@@ -6,9 +6,10 @@ use std::sync::{Arc, OnceLock};
 use super::{Activity, RequestCalls, Transactions};
 use crate::body_streams::BodyStreams;
 use crate::executor::{Cancelled, GiveUp};
-use crate::opening::{Opened, Subject};
+use crate::opening::Opened;
 use crate::outbound::Turns;
 use crate::registry::{ApplicationName, Declared, Serving, Stop};
+use crate::serving::Subject;
 use crate::sign_in::ChosenTestUser;
 use crate::storage::bodies::{Bodies, EndSignal, Held};
 use crate::user::User;
@@ -39,18 +40,12 @@ impl Facts {
         Self {
             request,
             content_length,
-            origin: Origin::Local(Subject::of(chosen.0, serving)),
+            origin: Origin::Local(Subject::local(chosen.0, serving)),
         }
     }
 
     pub(crate) fn load(request: Arc<str>, sender: &User, application: &ApplicationName) -> Self {
-        // The load adapter can outlive its borrow of the sender and name.
-        let subject = Subject {
-            user: sender.clone(),
-            application: application.clone(),
-            version: 0,
-            declared: Arc::default(),
-        };
+        let subject = Subject::load(sender, application);
         Self {
             request,
             origin: Origin::Load(subject),
@@ -58,10 +53,10 @@ impl Facts {
         }
     }
 
-    pub(crate) fn job(request: Arc<str>, user: User, serving: &Serving) -> Self {
+    pub(crate) fn job(request: Arc<str>, subject: Subject) -> Self {
         Self {
             request,
-            origin: Origin::Job(Subject::of(user, serving)),
+            origin: Origin::Job(subject),
             content_length: None,
         }
     }
@@ -74,7 +69,7 @@ impl Facts {
         // Allocate a shared proof only for a handler that declares Jobs.
         // Its enqueue can outlive the handler without keeping the request's
         // streams and transactions, or copying the User and Groups.
-        let origin = if opened.subject().declared.jobs.is_empty() {
+        let origin = if opened.subject().declared().jobs.is_empty() {
             Origin::WithoutJobs(opened.into_subject())
         } else {
             Origin::Foreground(Arc::new(opened))
@@ -90,7 +85,7 @@ impl Facts {
         &self.origin
     }
 
-    fn subject(&self) -> &Subject {
+    pub(super) fn subject(&self) -> &Subject {
         match &self.origin {
             Origin::Foreground(opened) => opened.subject(),
             Origin::WithoutJobs(subject)
@@ -101,19 +96,19 @@ impl Facts {
     }
 
     pub(crate) fn user(&self) -> &User {
-        &self.subject().user
+        self.subject().user()
     }
 
     pub(crate) fn application(&self) -> &ApplicationName {
-        &self.subject().application
+        self.subject().application()
     }
 
     pub(crate) fn version(&self) -> u64 {
-        self.subject().version
+        self.subject().version()
     }
 
     pub(super) fn declared(&self) -> &Declared {
-        &self.subject().declared
+        self.subject().declared()
     }
 
     pub(crate) fn is_load(&self) -> bool {

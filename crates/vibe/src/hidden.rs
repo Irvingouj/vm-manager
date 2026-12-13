@@ -87,6 +87,23 @@ impl<T: Zeroize + AsRef<[u8]>> Hidden<T> {
 }
 
 impl HiddenText {
+    /// A bearer value for a call. Wipe the temporary prefixed bytes after
+    /// the sensitive header has its own copy.
+    pub(crate) fn bearer(&self) -> Option<hyper::header::HeaderValue> {
+        let text = zeroize::Zeroizing::new(format!("Bearer {}", self.as_str()));
+        Self::sensitive_header(&text)
+    }
+
+    pub(crate) fn api_key(&self) -> Option<hyper::header::HeaderValue> {
+        Self::sensitive_header(self.as_str())
+    }
+
+    fn sensitive_header(text: &str) -> Option<hyper::header::HeaderValue> {
+        let mut value = hyper::header::HeaderValue::from_str(text).ok()?;
+        value.set_sensitive(true);
+        Some(value)
+    }
+
     /// The text as a `&str`, where it is sent, hashed or sealed.
     pub fn as_str(&self) -> &str {
         self.0.as_str()

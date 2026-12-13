@@ -2,7 +2,9 @@
 //! same SDK bundle is also submitted directly with different declarations,
 //! so a check only in the SDK cannot satisfy the Version tests.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use blackbox::admin;
 use blackbox::deploy::{commit_all, deploy_ok, deploy_project, project_tree, signed_in};
@@ -10,7 +12,7 @@ use blackbox::http::form_encode;
 use blackbox::local::{Local, OUTSIDER, Requested, dev_json, local_project, write_dev_json};
 use blackbox::logs::{go_back, logs};
 use blackbox::outbound::{
-    OPEN_LOOPBACK, Origin, Outbound, Reply, Seen, Setup, allow_on, assert_fetch_entry,
+    OPEN_LOOPBACK, Origin, Outbound, Reply, SOON, Seen, Setup, allow_on, assert_fetch_entry,
 };
 use blackbox::people::{administrator, bob, dana, installer};
 use blackbox::project::checked_project;
@@ -19,7 +21,7 @@ use blackbox::sdk::{self, Built, SDK_REQUEST_TIMEOUT, TempProject, version_body_
 use blackbox::sealed::{Dump, another_key};
 use blackbox::secrets::{APP, Dummy, NAME, binding_table, create};
 use blackbox::tool::signed_in_as;
-use blackbox::{Request, Response, Vm};
+use blackbox::{Request, Response, Vm, wait};
 use serde_json::json;
 
 const TARGET: &str = "/private-path-marker?audio=query-marker";
@@ -133,6 +135,118 @@ fn api_key(seen: &Seen, key: &Dummy) {
         "expected exactly one correct API key"
     );
     assert!(seen.header("authorization").is_none());
+}
+
+fn hold_for_deploy(origin: &Origin) -> impl FnOnce() {
+    let released = Arc::new(AtomicBool::new(false));
+    let ready = Arc::clone(&released);
+    origin.script(move |seen| {
+        if seen.target == "/hold" {
+            wait::until("Version deployed", SOON, Duration::from_millis(10), || {
+                ready.load(Ordering::Acquire).then_some(())
+            });
+        }
+        Reply::new(200)
+    });
+    move || released.store(true, Ordering::Release)
+}
+
+fn omit_speech(vm: &Vm) {
+    let mut undeclared = version_body_of(fixture());
+    undeclared["declared_access"]["secrets"] = json!(["backup"]);
+    vm.api_as(&installer())
+        .send_version(APP, &undeclared)
+        .expect_status(201);
+}
+
+#[test]
+fn a_running_request_keeps_its_declaration_but_reads_the_rotated_binding() {
+    let (o, origin) = listed();
+    let first = Dummy::fresh();
+    let current = Dummy::fresh();
+    first.set(&o.vm, APP, NAME, &origin.host(), "bearer");
+    let release = hold_for_deploy(&origin);
+    let pending = request(&o.vm, APP, "/during-deploy", &origin.url(TARGET));
+    let answer = std::thread::scope(|scope| {
+        let sending = scope.spawn(move || pending.send());
+        assert_eq!(origin.the_request().target, "/hold");
+        omit_speech(&o.vm);
+        current.set(&o.vm, APP, NAME, &origin.host(), "api-key");
+        release();
+        sending.join().unwrap()
+    });
+    assert_eq!(answer.status, 200);
+    let log = entries_for(
+        o.vm.api_as(&administrator()).operation_log_entries(),
+        &answer,
+    );
+    assert_eq!(log.len(), 2);
+    assert!(log.iter().all(|entry| entry["version"] == 1));
+    refused(&call(&o.vm, &origin), "secret-unavailable");
+    let calls = origin.requests();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].header("authorization").is_none() && calls[0].header("x-api-key").is_none());
+    assert_eq!(calls[1].target, TARGET);
+    api_key(&calls[1], &current);
+    first.absent_from_log(&o.vm);
+    current.absent_from_log(&o.vm);
+}
+
+#[test]
+fn a_job_rechecks_the_secret_declaration_as_its_owner_on_each_attempt() {
+    let (o, origin) = listed();
+    let key = Dummy::fresh();
+    key.set(&o.vm, APP, NAME, &origin.host(), "bearer");
+    omit_speech(&o.vm);
+    let release = hold_for_deploy(&origin);
+    let owner = o.vm.api_as(&bob());
+    let jobs = format!("/v1/applications/{APP}/jobs");
+    let body = json!({"name":"transcribe","payload_json":json!(origin.url(TARGET)).to_string()});
+    let job = owner.post(&jobs, &body).expect_status(201).json();
+    assert_eq!(origin.the_request().target, "/hold");
+    // Only the retry may use Version 3's newly declared Secret.
+    o.vm.api_as(&installer())
+        .send_version(APP, &version_body_of(fixture()))
+        .expect_status(201);
+    release();
+    let listed = wait::poll_until(
+        SOON,
+        Duration::from_millis(80),
+        || owner.get(&jobs).expect_status(200).json(),
+        |list| list["jobs"][0]["state"] == "succeeded",
+    );
+    let done = &listed["jobs"][0];
+    assert_eq!(done["id"], job["id"]);
+    assert_eq!(done["state"], "succeeded");
+    assert_eq!(done["last_run"]["attempt"], 2);
+    let calls = origin.requests();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].target, TARGET);
+    bearer(&calls[1], &key);
+    let entries = o.vm.api_as(&administrator()).operation_log_entries();
+    let (retry, original): (Vec<_>, Vec<_>) = entries
+        .iter()
+        .filter(|entry| entry["operation"] == "fetch")
+        .partition(|entry| entry["request"] == done["last_run"]["request"]);
+    assert_eq!(retry.len(), 1);
+    assert_eq!(original.len(), 2);
+    assert_eq!(original[0]["request"], original[1]["request"]);
+    let host = origin.host();
+    assert_eq!(retry[0]["version"], 3);
+    assert_fetch_entry(retry[0], "allowed", Some(&host), None, None, "retry");
+    assert!(original.iter().all(|e| e["version"] == 2));
+    assert!(original.iter().any(|e| e["outcome"] == "allowed"));
+    assert!(
+        original
+            .iter()
+            .any(|e| e["outcome"] == "refused" && e["reason"] == "secret-unavailable")
+    );
+    for entry in original.into_iter().chain(retry) {
+        assert_eq!(entry["user"], bob().id);
+        assert_eq!(entry["application"], APP);
+        assert_eq!(entry["host"], host);
+    }
+    key.absent_from_log(&o.vm);
 }
 
 #[test]
@@ -253,9 +367,7 @@ fn the_same_bundle_cannot_borrow_another_applications_name_or_a_previous_declara
     bearer(&origin.requests()[1], &first);
 
     let owner = vm.api_as(&installer());
-    let mut undeclared = version_body_of(fixture());
-    undeclared["declared_access"]["secrets"] = json!(["backup"]);
-    owner.send_version(APP, &undeclared).expect_status(201);
+    omit_speech(vm);
     refused(&call(vm, &origin), "secret-unavailable");
     owner.send_bundle(APP, &fixture().bundle).expect_status(201);
     let current = Dummy::fresh();
@@ -323,6 +435,72 @@ fn conflicts_are_refused_and_ordinary_fetch_forwarding_incoming_headers_never_op
     for (_, value) in sent.headers {
         key.absent("ordinary fetch", &value);
     }
+}
+
+#[test]
+fn ordinary_fetch_never_inherits_authentication_between_calls_in_one_request() {
+    let (o, origin) = listed();
+    let host = origin.host();
+    let speech = Dummy::fresh();
+    let backup = Dummy::fresh();
+    speech.set(&o.vm, APP, NAME, &host, "bearer");
+    backup.set(&o.vm, APP, "backup", &host, "api-key");
+    let url = format!("https://{}{TARGET}", host.to_ascii_uppercase());
+    let alternating = request(&o.vm, APP, "/alternate", &url);
+    let verify = |answer: &Response| {
+        assert_eq!(answer.status, 200);
+        speech.absent("Application response", &answer.text());
+        backup.absent("Application response", &answer.text());
+    };
+    let warmup = alternating.send();
+    verify(&warmup);
+    let entries = entries_for(
+        o.vm.api_as(&administrator()).operation_log_entries(),
+        &warmup,
+    );
+    assert_eq!(entries.len(), 4);
+    for entry in entries {
+        speech.absent("Operation log", &entry.to_string());
+        backup.absent("Operation log", &entry.to_string());
+        assert_fetch_entry(
+            &entry,
+            "allowed",
+            Some(&host),
+            None,
+            None,
+            "alternating calls",
+        );
+    }
+
+    // Time only the round trips. All 22 requests use the same destination.
+    let mut samples = [Duration::ZERO; 21];
+    for sample in &mut samples {
+        let start = Instant::now();
+        let answer = alternating.send();
+        *sample = start.elapsed();
+        verify(&answer);
+    }
+    let calls = origin.requests();
+    assert_eq!(calls.len(), (samples.len() + 1) * 4);
+    for [first, after_speech, second, after_backup] in calls.as_chunks::<4>().0 {
+        bearer(first, &speech);
+        api_key(second, &backup);
+        for ordinary in [after_speech, after_backup] {
+            assert!(ordinary.header("authorization").is_none());
+            assert!(ordinary.header("x-api-key").is_none());
+            for (_, value) in &ordinary.headers {
+                speech.absent("ordinary fetch", value);
+                backup.absent("ordinary fetch", value);
+            }
+        }
+    }
+    speech.absent_from_log(&o.vm);
+    backup.absent_from_log(&o.vm);
+    samples.sort_unstable();
+    eprintln!(
+        "Secrets two credentialed and two ordinary fetches warm n=21 median={:?} p95={:?}",
+        samples[10], samples[19]
+    );
 }
 
 #[test]

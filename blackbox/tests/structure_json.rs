@@ -1095,7 +1095,7 @@ const VALUE_METHODS: [&str; 8] = [
 const GATEWAY_AS_STR: [(&str, usize); 6] = [
     ("crates/vibe/src/gateway/access.rs", 1), // UserId for NoGrant
     ("crates/vibe/src/gateway/database.rs", 1), // SQLSTATE
-    ("crates/vibe/src/gateway/fetch.rs", 7),
+    ("crates/vibe/src/gateway/fetch.rs", 6),
     ("crates/vibe/src/gateway/mod.rs", 1), // UserId for whoami
     ("crates/vibe/src/gateway/storage.rs", 1),
     ("crates/vibe/src/outbound/request.rs", 2),

@@ -96,22 +96,7 @@ use self::connection::sealed;
 use self::read_back::GrantOfResource;
 use self::resource::{Database, Grants, Reach, ReportedOnce, Texts, unserved};
 
-words! {
-    /// The kinds of Resource there are, as the manifest, the API, the
-    /// refusals and the `kind` column write them.
-    ResourceKind {
-        Postgres => "postgres",
-        Storage => "storage",
-    }
-}
-
-// No CHECK holds the column (`resources.kind`), but only these two words are
-// ever written (`register.rs`); one outside them fails the read, it is not
-// taken for a database.
-sql_words!(
-    ResourceKind,
-    "a Resource of a kind the program does not know"
-);
+pub use crate::serving::ResourceKind;
 
 /// A Resource as [`RESOURCE_COLUMNS!`] read it, before the vault opens its
 /// connection ([`Resources::resource_of`]).

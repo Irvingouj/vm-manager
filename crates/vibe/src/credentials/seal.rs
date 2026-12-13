@@ -59,7 +59,6 @@ pub enum Use {
     ClientSecret,
     ResourceConnection,
     OwnDatabasePassword,
-    ApplicationSecret,
 }
 
 impl Use {
@@ -71,7 +70,6 @@ impl Use {
             Self::ClientSecret => b"vm: the OIDC connection's client secret",
             Self::ResourceConnection => b"vm: a database Resource's connection",
             Self::OwnDatabasePassword => b"vm: an own database's password",
-            Self::ApplicationSecret => b"vm: an Application Secret for an outbound call",
         }
     }
 }
@@ -85,7 +83,16 @@ impl Sealer {
     /// The key of `purpose`, derived from the installation's key. The
     /// error is a message for the operator.
     pub fn new(key: &InstallationKey, purpose: Use) -> Result<Self, KeyProblem> {
-        let prk = Salt::new(HKDF_SHA256, purpose.salt()).extract(key.expose());
+        Self::derive(key, purpose.salt())
+    }
+
+    /// No public Use can derive the key for Application Secrets.
+    pub(super) fn application_secret(key: &InstallationKey) -> Result<Self, KeyProblem> {
+        Self::derive(key, b"vm: an Application Secret for an outbound call")
+    }
+
+    fn derive(key: &InstallationKey, salt: &[u8]) -> Result<Self, KeyProblem> {
+        let prk = Salt::new(HKDF_SHA256, salt).extract(key.expose());
         let okm = prk
             .expand(&[b"AES-256-GCM, form 1"], &AES_256_GCM)
             .map_err(|_| KeyProblem::Sealing("a key for sealing cannot be derived".to_owned()))?;

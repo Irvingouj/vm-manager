@@ -55,10 +55,11 @@ impl Secret {
     /// marked sensitive (a directory asked for a person's Groups); none
     /// when the token is no header's text.
     pub fn bearer(&self) -> Option<hyper::header::HeaderValue> {
-        let text = zeroize::Zeroizing::new(format!("Bearer {}", self.0.as_str()));
-        let mut value = hyper::header::HeaderValue::from_str(&text).ok()?;
-        value.set_sensitive(true);
-        Some(value)
+        self.0.bearer()
+    }
+
+    pub(super) fn into_hidden(self) -> HiddenText {
+        self.0
     }
 
     /// The secret itself, for a body that sends it (written through

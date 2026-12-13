@@ -16,17 +16,36 @@ use super::types::{
 
 /// What [`Registry::find_for_request`] answers: the Application as memory
 /// knows it, and its [`Stop`] when memory knows it.
-pub enum ForRequest {
-    Known { kept: Arc<Kept>, stop: Arc<Stop> },
+pub enum ForRequest<'a> {
+    Known { kept: Known<'a>, stop: Arc<Stop> },
     NotKnown,
     NoSuchApplication,
+}
+
+/// Only the registry can pair its issuer with a Version. The snapshot
+/// comes from the same lookup as its lists and stop signal.
+pub struct Known<'a> {
+    kept: Arc<Kept>,
+    issuer: &'a crate::serving::Issuer,
+}
+
+impl<'a> Known<'a> {
+    pub fn entry(&self) -> &Kept {
+        &self.kept
+    }
+
+    pub(crate) fn select(&self) -> Option<crate::serving::Selection<'a>> {
+        self.kept
+            .serving()
+            .map(|serving| self.issuer.select(serving))
+    }
 }
 
 impl Registry {
     /// [`Registry::find`], with the Application's [`Stop`] when memory
     /// knows it: both read under one lock, so that a disable put into
     /// memory after this fires the one answered.
-    pub fn find_for_request(&self, name: &ApplicationName) -> ForRequest {
+    pub fn find_for_request(&self, name: &ApplicationName) -> ForRequest<'_> {
         let all = self.held.read();
         match all.get(name) {
             None => ForRequest::NoSuchApplication,
@@ -44,7 +63,10 @@ impl Registry {
                     }
                 };
                 ForRequest::Known {
-                    kept: Arc::clone(kept),
+                    kept: Known {
+                        kept: Arc::clone(kept),
+                        issuer: &self.issuer,
+                    },
                     stop,
                 }
             }
