@@ -22,6 +22,7 @@ mod pool;
 mod prepared;
 mod sql;
 pub mod steps;
+mod write;
 
 use std::time::Duration;
 
@@ -36,6 +37,7 @@ pub use prepared::{Client, Prepared, Transaction};
 #[doc(hidden)]
 pub(crate) use sql::__shown;
 pub(crate) use sql::{Ident, Literal, Statement, Verbatim, sql};
+pub(crate) use write::PendingWrite;
 
 use crate::log;
 

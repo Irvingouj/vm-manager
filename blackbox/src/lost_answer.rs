@@ -385,6 +385,24 @@ pub fn give_up_held(postgres: &HeldPostgres, request: Request, what: &str) {
     postgres.assert_waiting(waiting, what);
 }
 
+/// The client disconnects before the server's own write timeout. Read
+/// concurrently while the old value is still visible in Postgres. An
+/// owner can still be waiting for the commit or already doing read-back.
+/// The caller checks the very next decision after the change lands.
+pub fn abandon_write(postgres: &HeldPostgres, write: Request, read: Request, what: &str) {
+    give_up_held(postgres, write, what);
+    let concurrent = read.timeout(QUICK).try_send();
+    postgres.assert_waiting(1, what);
+    postgres.let_through();
+    postgres.wait_until_none_waiting(what);
+    let answer = concurrent.unwrap_or_else(|e| panic!("{what}: concurrent read failed: {e}"));
+    assert!(
+        matches!(answer.status, 200 | 503),
+        "{what}: unexpected concurrent answer: {}",
+        answer.describe()
+    );
+}
+
 /// Sends the request `make` builds until it is answered something but `503`
 /// (allowed for a short while: the program is finding the Resource out),
 /// within 5 s. A `409` at any point fails.

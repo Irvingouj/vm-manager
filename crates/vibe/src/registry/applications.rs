@@ -6,7 +6,7 @@ use tokio_postgres::Row;
 use tokio_postgres::types::Json;
 
 use crate::calendar::Finite;
-use crate::platform_db::{DbError, FromRow, all, column};
+use crate::platform_db::{DbError, FromRow, PendingWrite, all, column};
 use crate::user::User;
 
 use super::Registry;
@@ -353,8 +353,9 @@ impl Registry {
         let bound = change.list.bound();
         let contributors = change.list == List::Contributors;
         let platform = self.membership().groups_of(by.id.as_str());
-        let changed = self
-            .database
+        let mut pending =
+            PendingWrite::new(name, |name| self.after_lost(name, LostWrite::OfExisting));
+        let changed = self.database
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
@@ -459,7 +460,9 @@ impl Registry {
                 let application = record_of(&transaction, Key::Id(id)).await?.ok_or_else(|| {
                     DbError::unexpected("an Application gone while it was locked")
                 })?;
-                transaction.commit().await?;
+                pending.commit(transaction, |name| {
+                    self.install_lists(name, Lists::of(&application), ListsWrittenBy::Change);
+                }).await?;
                 Ok(Changed::Changed {
                     application: Box::new(application),
                     added,
@@ -467,27 +470,7 @@ impl Registry {
                 })
             })
             .await;
-        match changed {
-            Ok(Changed::Changed {
-                application,
-                added,
-                removed,
-            }) => {
-                self.install_lists(name, Lists::of(&application), ListsWrittenBy::Change);
-                Ok(Changed::Changed {
-                    application,
-                    added,
-                    removed,
-                })
-            }
-            Ok(refused) => Ok(refused),
-            Err(error) => {
-                // The commit may have happened without its answer arriving
-                // (the Application was found under its lock).
-                self.after_lost(name, LostWrite::OfExisting);
-                Err(error)
-            }
-        }
+        pending.answer(changed)
     }
 }
 

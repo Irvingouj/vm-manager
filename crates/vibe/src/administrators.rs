@@ -48,8 +48,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use crate::log;
-use crate::platform_db::{Client, DbError, FromRow, PlatformDatabase, Prepared, all, column};
-use crate::platform_groups::{Followed, GroupsMemory, Held, Reach, members_of_all};
+use crate::platform_db::{
+    Client, DbError, FromRow, PendingWrite, PlatformDatabase, Prepared, all, column,
+};
+use crate::platform_groups::{Followed, GroupsMemory, Held, Losses, Reach, Taken, members_of_all};
 use crate::task::OwnedTask;
 use crate::user::{ProviderGroup, User, UserId};
 use crate::who::{
@@ -121,6 +123,27 @@ pub struct Administrators {
     groups: Arc<GroupsMemory>,
     /// Wakes the follower at once when memory became unknown.
     wake: Notify,
+}
+
+/// The whole list under the generation lock. A delayed confirmation cannot
+/// put an old list back over a loss reported since we released that lock.
+pub(crate) struct PendingList<'a> {
+    administrators: &'a Administrators,
+    generation: i64,
+    named: Arc<[Named]>,
+    before: Losses,
+}
+
+impl PendingList<'_> {
+    pub(crate) fn publish(self) {
+        if let Taken::LostMeanwhile =
+            self.administrators
+                .held
+                .take(self.generation, self.named, self.before)
+        {
+            self.administrators.wake.notify_one();
+        }
+    }
 }
 
 /// The task that follows the list: owned by whoever started the program;
@@ -646,24 +669,21 @@ impl Administrators {
     /// to. Made, it is in memory before this answers; when the answer of
     /// the write is lost, memory is unknown until the follower reads it.
     pub async fn change(&self, by: By<'_>, change: Change) -> Result<Applied, DbError> {
+        let mut pending = PendingWrite::new(self, |administrators| administrators.lost());
         let applied = self
             .database
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
                 let applied = apply(&transaction, by, change, Empty::LastAdministrator).await?;
-                if let Applied::Made(_) = &applied {
-                    transaction.commit().await?;
+                if let Applied::Made(made) = &applied {
+                    let list = self.pending_list(made.generation, made.named());
+                    pending.commit(transaction, |_| list.publish()).await?;
                 }
                 Ok(applied)
             })
             .await;
-        match &applied {
-            Ok(Applied::Made(made)) => self.made(made),
-            Ok(_) => {}
-            Err(_) => self.lost(),
-        }
-        applied
+        pending.answer(applied)
     }
 
     /// A change committed in a transaction of this program's: put in
@@ -677,11 +697,15 @@ impl Administrators {
         self.install(bound.generation, bound.named.into());
     }
 
-    /// A change of the list committed by another writer of this program
-    /// (the removal of a Group of the platform), with the list as its
-    /// transaction left it at `generation`: put in memory.
-    pub fn list_changed(&self, generation: i64, named: Vec<Named>) {
-        self.install(generation, named.into());
+    /// Capture the loss count while the transaction still holds the
+    /// generation lock. The follower checks the same count on read-back.
+    pub(crate) fn pending_list(&self, generation: i64, named: Arc<[Named]>) -> PendingList<'_> {
+        PendingList {
+            administrators: self,
+            generation,
+            named,
+            before: self.held.losses(),
+        }
     }
 
     /// A write of the list whose answer was lost: memory is unknown until

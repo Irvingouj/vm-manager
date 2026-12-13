@@ -35,11 +35,11 @@
 use std::thread;
 use std::time::Duration;
 
-use blackbox::api::{marked_bundle, version_body};
+use blackbox::api::{marked_bundle, version_body, version_body_declaring};
 use blackbox::holders::directory_group;
 use blackbox::lost_answer::{
-    CREW, HeldPostgres, LOST_WRITE_TIMEOUT, assert_503_retry, call, call_request, crew,
-    host_call_of, host_call_refused, marker, quickly,
+    CREW, HeldPostgres, LOST_WRITE_TIMEOUT, abandon_write, assert_503_retry, call, call_request,
+    crew, host_call_of, host_call_refused, marker, quickly,
 };
 use blackbox::lost_answer::{answer_of, assert_lost, insert_note};
 use blackbox::people::{administrator, installer, visitor};
@@ -638,6 +638,56 @@ fn served_once_settled(vm: &Vm, application: &str, never: u64, context: &str) {
             ),
         );
     }
+}
+
+#[test]
+fn a_go_back_after_disconnect_uses_the_older_declaration_on_the_first_request() {
+    let postgres = HeldPostgres::start();
+    let platform = postgres.platform("vm_platform_abandon_go_back");
+    let s = Scenario::start_with(&VmOptions::new().platform(&platform));
+    s.register(UNCHANGED);
+    s.grant(UNCHANGED, CREW, "read");
+    // Identical code in both Versions. Only Version 2 declares this Resource.
+    s.install("board", "operations.js", &[]);
+    let owner = s.vm.api_as(&installer());
+    let second = version_body_declaring(
+        &blackbox::fixture_bundle("operations.js"),
+        &[(UNCHANGED, "read")],
+    );
+    owner.send_version("board", &second).expect_status(201);
+    let user = visitor().in_groups(&[CREW]);
+    let query = op("query", &select_one(UNCHANGED));
+    let (before, answer) = s.one(&user, "board", &query);
+    assert_rows(&answer, &["one"], &json!([[1]]), "before the go-back");
+    assert_eq!(s.entry_of(&before)["version"], 2);
+
+    abandon_write(
+        &postgres,
+        lost_write(
+            &s.vm,
+            &installer(),
+            "/v1/applications/board/go-back",
+            &json!({"from":2, "to":1}),
+        ),
+        owner.request("/v1/applications/board"),
+        "a go-back to a Version with no Declared access",
+    );
+    let first = quickly(
+        &s.vm,
+        &call_request(&s.vm, &user, "board", &query),
+        "first request after go-back",
+    );
+    assert_eq!(s.vm.records_of(&first).request["version"], 1);
+    assert_refusal(
+        &answer_of(&s.vm, &first, "after go-back"),
+        "not-declared",
+        &json!({"resource":UNCHANGED}),
+        "the Grant still holds but Version 1 does not declare the Resource",
+    );
+    let entry = s.entry_of(&first);
+    assert_eq!(entry["version"], 1);
+    assert_eq!(entry["reason"], "not-declared");
+    assert_eq!(serving_version(&s.vm, "board"), 1);
 }
 
 #[test]

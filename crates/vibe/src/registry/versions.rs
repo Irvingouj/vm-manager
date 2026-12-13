@@ -6,7 +6,7 @@ use tokio_postgres::types::Json;
 
 use crate::load::Loading;
 use crate::own_db::{NotToTheEnd, Problem, continues};
-use crate::platform_db::{DbError, FromRow, column};
+use crate::platform_db::{DbError, FromRow, PendingWrite, column};
 use crate::registry::{ApplicationName, Standing};
 use crate::user::User;
 
@@ -425,6 +425,8 @@ impl Registry {
         // row matches, and the answer is what serves.
         let from_stored = i32::try_from(from.get()).unwrap_or(0);
         let to_stored = i32::try_from(to.get()).unwrap_or(0);
+        let mut pending =
+            PendingWrite::new(name, |name| self.after_lost(name, LostWrite::OfExisting));
         let switched = self
             .database
             .pool()
@@ -481,23 +483,15 @@ impl Registry {
                     declared,
                     site: not_found.map(|not_found| Arc::new(Site::new(not_found, files))),
                 };
-                transaction.commit().await?;
-                Ok(Some((serving, generation, migrations_not_undone)))
+                pending.commit(transaction, |name| {
+                    self.install_serving(name, serving, generation);
+                }).await?;
+                Ok(Some(migrations_not_undone))
             })
             .await;
-        let switched = match switched {
-            Ok(switched) => switched,
-            Err(error) => {
-                // The commit may land after this answer: forgotten at once
-                // (the API found the Application before).
-                self.after_lost(name, LostWrite::OfExisting);
-                return Err(error);
-            }
-        };
-        let Some((serving, generation, migrations_not_undone)) = switched else {
+        let Some(migrations_not_undone) = pending.answer(switched)? else {
             return self.not_gone_back(name, from).await;
         };
-        self.install_serving(name, serving, generation);
         Ok(WentBack::WentBack {
             migrations_not_undone,
         })

@@ -5,7 +5,7 @@ use tokio_postgres::types::Json;
 
 use crate::calendar::{Day, Finite, Timestamp};
 use crate::log;
-use crate::platform_db::{DbError, FromRow, all, column};
+use crate::platform_db::{DbError, FromRow, PendingWrite, all, column};
 
 use super::Registry;
 use super::rows::{Key, disabled_of, number_of, record_of};
@@ -43,8 +43,8 @@ impl Registry {
     /// no such Application; else the Application and whether it changed.
     ///
     /// Its COMMIT is sent only once the `UPDATE` (which takes the row's
-    /// lock) has answered; a failure or the end of `limit` forgets the
-    /// Application at once, as every write whose answer is lost does.
+    /// lock) has answered. Losing the answer to COMMIT forgets the
+    /// Application at once.
     pub async fn set_disabled(
         &self,
         name: &ApplicationName,
@@ -52,6 +52,14 @@ impl Registry {
         by: &str,
         limit: std::time::Duration,
     ) -> Result<Option<Switched>, DbError> {
+        let mut pending = PendingWrite::new(name, |name| {
+            let lost = if matches!(self.find(name), Found::NoSuchApplication) {
+                LostWrite::OfCreation
+            } else {
+                LostWrite::OfExisting
+            };
+            self.after_lost(name, lost);
+        });
         let write = self.database.pool().run(async |client: &mut Client| {
             let transaction = client.transaction().await?;
             let row = if switch == Switch::Disable {
@@ -82,32 +90,28 @@ impl Registry {
                 .map(|row| column(row, "disabled_generation"))
                 .transpose()?;
             let record = record_of(&transaction, Key::Name(name)).await?;
-            transaction.commit().await?;
-            Ok((generation, record))
+            let change = if let Some(generation) = generation {
+                pending
+                    .commit(transaction, |name| {
+                        self.install_disabled(name, switch, generation);
+                    })
+                    .await?;
+                SwitchChange::Made
+            } else {
+                transaction.commit().await?;
+                SwitchChange::AlreadyThere
+            };
+            Ok((change, record))
         });
-        let written = match tokio::time::timeout(limit, write).await {
-            Ok(written) => written,
+        let result = match tokio::time::timeout(limit, write).await {
+            Ok(result) => result,
             Err(_) => Err(DbError::timed_out("disabling or enabling", limit)),
         };
-        let (generation, record) = match written {
-            Ok(written) => written,
-            Err(error) => {
-                // The commit may land after this answer: forgotten at once.
-                let lost = if matches!(self.find(name), Found::NoSuchApplication) {
-                    LostWrite::OfCreation
-                } else {
-                    LostWrite::OfExisting
-                };
-                self.after_lost(name, lost);
-                return Err(error);
-            }
-        };
+        let (change, record) = pending.answer(result)?;
         let Some(record) = record else {
             return Ok(None);
         };
-        let changed = generation.is_some();
-        if let Some(generation) = generation {
-            self.install_disabled(name, switch, generation);
+        if let SwitchChange::Made = change {
             if switch == Switch::Disable {
                 log::report(&ApplicationDisabled {
                     application: name.as_str(),
@@ -122,11 +126,7 @@ impl Registry {
         }
         Ok(Some(Switched {
             application: record,
-            change: if changed {
-                SwitchChange::Made
-            } else {
-                SwitchChange::AlreadyThere
-            },
+            change,
         }))
     }
 

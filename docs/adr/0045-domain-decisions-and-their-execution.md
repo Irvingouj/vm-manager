@@ -62,6 +62,16 @@ The installation's sign-in implementations form a closed set. Only the developme
 
 The Gateway checks the one-off's name against the original declaration before reserving places. A signed handler declaring Jobs shares its opening through one `Arc`. Every accepted enqueue holds a reference through the queue write. It can finish without retaining the request's streams or transactions and without copying Groups. A signed handler declaring no Jobs needs no such allocation. Its malformed arguments still take priority over a missing declaration. The scripted tool login used by the API gate tests exists only in test builds.
 
+## Cancellation during an authorization write, 2026-12-13
+
+Chosen by the agent for [Keep authorization current when a write loses its caller](https://github.com/Irvingouj/vm-manager/issues/165). Postgres can finish a commit after the client disconnects. In that case the request future can disappear while waiting for the reply, bypassing its ordinary error handling.
+
+For changes to Group membership, Group removal, changes to Platform administrators and changes to an Application's lists, disable or serving Version through a go-back, keep a `platform_db::PendingWrite` outside the timed operation. It consumes the transaction and arms recovery immediately before sending COMMIT. A confirmed write publishes synchronously. If the caller goes away during that wait, dropping the owner immediately makes the affected decisions unknown. Database errors, including errors before commit, retain the same conservative recovery. An ordinary refusal leaves earlier decisions in place.
+
+Each writer identifies the affected entries under its existing locks. Removing a Group uses the Resource ids and Application lists already in hand. A change to the administrators' list samples the loss count while holding the generation lock so a delayed confirmation cannot overwrite a subsequent loss. The existing follower and read-back paths retain their generation and loss checks. A lost creation still leaves an absent Application absent.
+
+The owner adds no database operation, task or heap allocation. Grant and outbound list writes keep their own guards, which also own the audit record or serialize the writer. Sending a Version retains its existing task owner through the end of the write.
+
 ## How to check it
 
 [Testing Decisions](https://github.com/Irvingouj/vm-manager/issues/22) and [the repository rules](../../AGENTS.md) extend the existing test seams for this work in two places.

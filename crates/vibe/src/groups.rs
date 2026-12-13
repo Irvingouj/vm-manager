@@ -29,11 +29,13 @@ use authz::AccessLevel;
 use serde::{Deserialize, Serialize};
 use tokio_postgres::Row;
 
-use crate::administrators::{Administrators, Change};
+use crate::administrators::{Administrators, Change, PendingList};
 use crate::application_name::ApplicationName;
 use crate::calendar::Timestamp;
 use crate::log;
-use crate::platform_db::{Client, DbError, FromRow, PlatformDatabase, Prepared, all, column};
+use crate::platform_db::{
+    Client, DbError, FromRow, PendingWrite, PlatformDatabase, Prepared, all, column,
+};
 use crate::platform_groups::{Description, MAX_GROUPS, MAX_MEMBERS, users_of};
 use crate::registry::{BoundLists, List, Registry};
 use crate::resource_name::{Group, ResourceName};
@@ -607,48 +609,57 @@ async fn raise_groups<C: Prepared>(client: &C, to: i64) -> Result<(), DbError> {
     Ok(())
 }
 
-/// What a removal may have changed, known before its commit: what is made
-/// unknown when the commit's answer is lost.
+/// What a removal reached under its locks. On a database error, forget
+/// only those entries. On confirmation the same lists go into memory.
 #[derive(Default)]
 struct Touched {
+    administrators: bool,
     resource_ids: Vec<i64>,
-    lists: Option<BoundLists>,
-    /// The generation of the administrators' list it was writing, when it
-    /// took the list's entry.
-    list: Option<i64>,
-}
-
-/// What a removal committed, to put in memory.
-struct Committed {
-    group: GroupRead,
-    groups_from: i64,
-    groups_to: i64,
-    list: Option<ListAfter>,
-    gone: Vec<GrantGone>,
     lists: BoundLists,
 }
 
-/// The administrators' list as a removal left it.
-struct ListAfter {
-    generation: i64,
-    named: Vec<Named>,
+impl Touched {
+    fn forget(&self, groups: &Groups) {
+        groups.administrators.groups_lost();
+        if self.administrators {
+            groups.administrators.lost();
+        }
+        groups.resources.removal_lost(&self.resource_ids);
+        groups.registry.binding_lost(&self.lists);
+    }
 }
 
-/// A removal in its transaction: committed, or refused (rolled back).
-enum Removing {
-    Committed(Box<Committed>),
-    Refused(Removed),
+/// The changes to publish together on confirmation.
+struct Removal<'a> {
+    groups_from: i64,
+    groups_to: i64,
+    list: Option<PendingList<'a>>,
+    gone: Vec<GrantGone>,
 }
 
-/// A change of members in its transaction.
-enum Changing {
-    Committed {
-        group: Box<GroupRead>,
-        added: Vec<Entry>,
-        removed: Vec<Entry>,
-        moved: Option<Moved>,
-    },
-    Refused(MembersChanged),
+impl Removal<'_> {
+    fn publish(self, groups: &Groups, group: &GroupRead, by: &str, touched: &mut Touched) {
+        let name = group.name.as_str();
+        groups
+            .administrators
+            .groups_changed(self.groups_from, self.groups_to, |members| {
+                members.without_group(name)
+            });
+        if let Some(list) = self.list {
+            list.publish();
+        }
+        // The response keeps the Group's name while the Grant lookup needs
+        // a Named holder.
+        groups
+            .resources
+            .holder_removed(&Named::PlatformGroup(group.name.clone()), &self.gone);
+        groups.registry.bound(std::mem::take(&mut touched.lists));
+        log::report(&GroupRemoved {
+            group: name,
+            by,
+            named_by: &group.named_by,
+        });
+    }
 }
 
 /// The Groups' generation a change moved, and the members by id of the
@@ -828,14 +839,16 @@ impl Groups {
         change: Change,
         by: &str,
     ) -> Result<MembersChanged, DbError> {
-        let changing = self
-            .database
+        let mut pending = PendingWrite::new(&self.administrators, |administrators| {
+            administrators.groups_lost()
+        });
+        let changed = self.database
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
                 let generations = locked_generations(&transaction).await?;
                 let Some(row) = group_row(&transaction, name, RowLock::Change).await? else {
-                    return Ok(Changing::Refused(MembersChanged::NotFound));
+                    return Ok(MembersChanged::NotFound);
                 };
                 let mut add: Vec<Named> = Vec::with_capacity(change.add.len());
                 for asked in change.add {
@@ -844,9 +857,7 @@ impl Groups {
                         Asked::Email(email) => match person_of(&transaction, &email).await? {
                             Person::One(named) => add.push(named),
                             Person::Several => {
-                                return Ok(Changing::Refused(MembersChanged::AmbiguousEmail(
-                                    email,
-                                )));
+                                return Ok(MembersChanged::AmbiguousEmail(email));
                             }
                             Person::Nobody => match Address::from_owned(email) {
                                 Ok(address) => add.push(Named::Pending(address)),
@@ -867,9 +878,7 @@ impl Groups {
                             match person_of(&transaction, &email).await? {
                                 Person::One(named) => remove.push(named),
                                 Person::Several => {
-                                    return Ok(Changing::Refused(
-                                        MembersChanged::AmbiguousEmail(email),
-                                    ));
+                                    return Ok(MembersChanged::AmbiguousEmail(email));
                                 }
                                 Person::Nobody => {}
                             }
@@ -881,9 +890,7 @@ impl Groups {
                 }
                 // At most 100 by 100.
                 if let Some(same) = add.iter().find(|a| remove.contains(a)) {
-                    return Ok(Changing::Refused(MembersChanged::SameInBoth(
-                        same.stored_name().to_owned(),
-                    )));
+                    return Ok(MembersChanged::SameInBoth(same.stored_name().to_owned()));
                 }
                 let removed = if remove.is_empty() {
                     Vec::new()
@@ -943,7 +950,7 @@ impl Groups {
                     .await?;
                 let count: i64 = column(&counted, "count")?;
                 if count > MAX_MEMBERS {
-                    return Ok(Changing::Refused(MembersChanged::TooMany(added)));
+                    return Ok(MembersChanged::TooMany(added));
                 }
                 let moved = if added.is_empty() && removed.is_empty() {
                     None
@@ -957,62 +964,43 @@ impl Groups {
                     })
                 };
                 let read = whole(&transaction, row).await?;
-                transaction.commit().await?;
-                Ok(Changing::Committed {
+                if let Some(moved) = moved {
+                    let name = read.name.as_str();
+                    pending.commit(transaction, |administrators| {
+                        administrators.groups_changed(moved.from, moved.to, |members| {
+                            members.with_group(name, moved.users.iter().map(String::as_str))
+                        });
+                        log::report(&GroupMembersChanged {
+                            group: name,
+                            by,
+                            added: added.iter().map(EntryView::of).collect(),
+                            removed: removed.iter().map(EntryView::of).collect(),
+                        });
+                    }).await?;
+                } else {
+                    transaction.commit().await?;
+                }
+                Ok(MembersChanged::Changed {
                     group: Box::new(read),
                     added,
                     removed,
-                    moved,
                 })
             })
             .await;
-        match changing {
-            Ok(Changing::Committed {
-                group,
-                added,
-                removed,
-                moved,
-            }) => {
-                if let Some(moved) = moved {
-                    let name = group.name.as_str();
-                    self.administrators
-                        .groups_changed(moved.from, moved.to, |members| {
-                            members.with_group(name, moved.users.iter().map(String::as_str))
-                        });
-                    log::report(&GroupMembersChanged {
-                        group: name,
-                        by,
-                        added: added.iter().map(EntryView::of).collect(),
-                        removed: removed.iter().map(EntryView::of).collect(),
-                    });
-                }
-                Ok(MembersChanged::Changed {
-                    group,
-                    added,
-                    removed,
-                })
-            }
-            Ok(Changing::Refused(refused)) => Ok(refused),
-            Err(error) => {
-                // The commit may have happened without its answer.
-                self.administrators.groups_lost();
-                Err(error)
-            }
-        }
+        pending.answer(changed)
     }
 
     /// Removes the Group `name`, by `by`, with every entry that names it,
     /// in one transaction: in every memory before this answers.
     pub async fn remove(&self, name: &str, by: &str) -> Result<Removed, DbError> {
-        let mut touched = Touched::default();
-        let removing = self
-            .database
+        let mut pending = PendingWrite::new(Touched::default(), |touched| touched.forget(self));
+        let removed = self.database
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
                 let generations = locked_generations(&transaction).await?;
                 let Some(row) = group_row(&transaction, name, RowLock::Remove).await? else {
-                    return Ok(Removing::Refused(Removed::NotFound));
+                    return Ok(Removed::NotFound);
                 };
                 let group_name = row.name.as_str().to_owned();
                 // No entry naming it can be written from here on (its row
@@ -1042,14 +1030,14 @@ impl Groups {
                     && administrators_left(&transaction, kind, &row.name).await? == 0
                 {
                     let entries = administrators_entry_of(&transaction, &row.name).await?;
-                    return Ok(Removing::Refused(Removed::LastAdministrator(entries)));
+                    return Ok(Removed::LastAdministrator(entries));
                 }
                 if !naming.contributing.is_empty() {
                     let left =
                         left_without_contributor(&transaction, &naming.contributing, kind, &row.name)
                             .await?;
                     if !left.is_empty() {
-                        return Ok(Removing::Refused(Removed::LastContributor(left)));
+                        return Ok(Removed::LastContributor(left));
                     }
                 }
                 let members = members_of(&transaction, row.id).await?;
@@ -1059,13 +1047,12 @@ impl Groups {
                     created_by: row.created_by,
                     created_at: row.created_at,
                     members,
-                    // Copied once a removal: what the answer and the record
-                    // say, beside what is removed by it.
-                    named_by: naming.named_by.clone(),
+                    named_by: naming.named_by,
                 };
                 // The administrators' entry.
-                let list = if naming.named_by.administrators {
-                    touched.list = Some(generations.list);
+                let touched = &mut pending.affected;
+                touched.administrators = group.named_by.administrators;
+                let list = if touched.administrators {
                     transaction
                         .execute(
                             "DELETE FROM administrators WHERE kind = $1 AND name = $2",
@@ -1079,24 +1066,24 @@ impl Groups {
                             &[&generation],
                         )
                         .await?;
-                    Some(ListAfter {
+                    Some(self.administrators.pending_list(
                         generation,
-                        named: crate::who::administrators_named(&transaction).await?,
-                    })
+                        crate::who::administrators_named(&transaction).await?.into(),
+                    ))
                 } else {
                     None
                 };
                 // Each Grant, as a revoke takes it: the Resource's counter
                 // raised from the one sequence.
-                touched.resource_ids.clone_from(&naming.resource_ids);
                 // Two statements for every Resource at once.
-                let gone = if naming.resource_ids.is_empty() {
+                touched.resource_ids = naming.resource_ids;
+                let gone = if touched.resource_ids.is_empty() {
                     Vec::new()
                 } else {
                     transaction
                         .execute(
                             "DELETE FROM grants WHERE resource_id = ANY($1) AND kind = $2 AND name = $3",
-                            &[&naming.resource_ids, &kind, &group_name],
+                            &[&touched.resource_ids, &kind, &group_name],
                         )
                         .await?;
                     let raised = transaction
@@ -1104,7 +1091,7 @@ impl Groups {
                             "UPDATE resources SET grants_revision = nextval('grant_revisions')
                               WHERE id = ANY($1)
                              RETURNING id, grants_revision",
-                            &[&naming.resource_ids],
+                            &[&touched.resource_ids],
                         )
                         .await?;
                     all::<Raised>(&raised)?
@@ -1116,7 +1103,7 @@ impl Groups {
                         .collect()
                 };
                 // Each entry of an Application's lists.
-                let lists = if naming.application_ids.is_empty() {
+                touched.lists = if naming.application_ids.is_empty() {
                     BoundLists::default()
                 } else {
                     transaction
@@ -1134,67 +1121,24 @@ impl Groups {
                         .await?;
                     Registry::lists_bound(&transaction, &naming.application_ids).await?
                 };
-                let lists = touched.lists.insert(lists);
                 transaction
                     .execute("DELETE FROM platform_groups WHERE id = $1", &[&row.id])
                     .await?;
                 let groups_to = generations.groups.saturating_add(1);
                 raise_groups(&transaction, groups_to).await?;
-                transaction.commit().await?;
-                Ok(Removing::Committed(Box::new(Committed {
-                    group,
+                let removal = Removal {
                     groups_from: generations.groups,
                     groups_to,
                     list,
                     gone,
-                    lists: std::mem::take(lists),
-                })))
+                };
+                pending.commit(transaction, |touched| {
+                    removal.publish(self, &group, by, touched);
+                }).await?;
+                Ok(Removed::Removed(Box::new(group)))
             })
             .await;
-        match removing {
-            Ok(Removing::Committed(committed)) => {
-                let Committed {
-                    group,
-                    groups_from,
-                    groups_to,
-                    list,
-                    gone,
-                    lists,
-                } = *committed;
-                let name = group.name.as_str();
-                self.administrators
-                    .groups_changed(groups_from, groups_to, |members| {
-                        members.without_group(name)
-                    });
-                if let Some(list) = list {
-                    self.administrators
-                        .list_changed(list.generation, list.named);
-                }
-                self.resources
-                    .holder_removed(&Named::PlatformGroup(group.name.clone()), &gone);
-                self.registry.bound(lists);
-                log::report(&GroupRemoved {
-                    group: name,
-                    by,
-                    named_by: &group.named_by,
-                });
-                Ok(Removed::Removed(Box::new(group)))
-            }
-            Ok(Removing::Refused(refused)) => Ok(refused),
-            Err(error) => {
-                // The commit may have happened without its answer: what it
-                // was changing is unknown in each memory until read again.
-                self.administrators.groups_lost();
-                if touched.list.is_some() {
-                    self.administrators.lost();
-                }
-                self.resources.removal_lost(&touched.resource_ids);
-                if let Some(lists) = &touched.lists {
-                    self.registry.binding_lost(lists);
-                }
-                Err(error)
-            }
-        }
+        pending.answer(removed)
     }
 }
 

@@ -23,7 +23,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox::lost_answer::{HeldPostgres, QUICK, SETTLE};
+use blackbox::lost_answer::{HeldPostgres, QUICK, SETTLE, abandon_write};
 use blackbox::people::{alice, bob, carol};
 use blackbox::sharing::{
     TRACED, add, assert_cannot_open, assert_opens, create_unshared, keys, remove, share_ok, user,
@@ -162,6 +162,38 @@ fn settle(vm: &Vm, refused: &User, opener: &User, context: &str) {
             o.describe()
         )
     });
+}
+
+#[test]
+fn unsharing_after_disconnect_removes_access() {
+    remove_after_disconnect("sharing");
+}
+
+#[test]
+fn removing_a_contributor_after_disconnect_removes_access() {
+    remove_after_disconnect("contributors");
+}
+
+fn remove_after_disconnect(list: &str) {
+    let (postgres, _options, vm) = with_board(&format!("vm_platform_abandon_{list}"));
+    let owner = alice().in_groups(&["staff"]);
+    let api = vm.api_as(&owner);
+    let path = format!("/v1/applications/{APP}/{list}");
+    api.post(&path, &add(&[user("bob")])).expect_status(200);
+    assert_opens(&vm, &bob(), APP, "before");
+    abandon_write(
+        &postgres,
+        api.request(&path)
+            .method("POST")
+            .json(&remove(&[user("bob")])),
+        api.request(&format!("/v1/applications/{APP}")),
+        list,
+    );
+    settle(&vm, &bob(), &owner, "after disconnect");
+    assert_cannot_open(&vm, &bob(), APP, "after settlement");
+    let application = lists(&vm);
+    assert_eq!(keys(&application["contributors"]), ["user:alice"]);
+    assert_eq!(application["shared_with"], json!([]));
 }
 
 #[test]

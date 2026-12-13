@@ -21,7 +21,9 @@ use blackbox::administrators::{
     Entry, PATH, add_on_host, change_body, code_of, keys, list_of, shown,
 };
 use blackbox::dashboard::{Dashboard, stand_in_options};
-use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, lose_held, quickly};
+use blackbox::lost_answer::{
+    HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, abandon_write, lose_held, quickly,
+};
 use blackbox::people::{administrator, alice, bob, carol};
 use blackbox::postgres::Platform;
 use blackbox::sharing::expected;
@@ -121,6 +123,34 @@ fn settled(vm: &Vm, user: &User, what: &str) -> Response {
             answer.describe()
         )
     })
+}
+
+#[test]
+fn an_administrator_removed_after_disconnect_cannot_keep_their_authority() {
+    let postgres = HeldPostgres::start();
+    let vm = with_list(
+        &postgres,
+        "vm_platform_abandon_administrator",
+        &[&alice(), &bob()],
+        list_alone,
+    );
+    vm.api_as(&bob()).get(PATH).expect_status(200);
+    abandon_write(
+        &postgres,
+        lost_change(&vm, &alice(), &change_body(&[], &[Entry::user("bob")])),
+        vm.api_as(&bob()).request(PATH),
+        "removing an administrator",
+    );
+    blackbox::assert_api_error(
+        &settled(&vm, &bob(), "bob removed"),
+        403,
+        "not-an-administrator",
+    );
+    assert_eq!(keys(&list_of(&vm, &alice())), expected(&["user:alice"]));
+    Dashboard::new(&vm, &bob())
+        .navigation("GET", INSTALLATION)
+        .send()
+        .expect_status(403);
 }
 
 #[test]

@@ -24,8 +24,8 @@ use blackbox::administrators::{Entry, change_body, change_ok};
 use blackbox::dashboard::Dashboard;
 use blackbox::groups::{add_users, create_ok, grant_ok, group_path, members_path};
 use blackbox::lost_answer::{
-    HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, answer_of, assert_503_retry, call, call_request,
-    host_call_refused, lose_held, quickly, who,
+    HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, abandon_write, answer_of, assert_503_retry, call,
+    call_request, host_call_refused, lose_held, quickly, who,
 };
 use blackbox::people::{administrator, alice, bob, carol};
 use blackbox::postgres::Platform;
@@ -276,6 +276,95 @@ fn assert_in(s: &Scenario, reader: &str, user: &User, what: &str) {
         200,
         "{what}"
     );
+}
+
+/// Ask each affected decision separately. A stale success must fail on
+/// the first observation even if a later read would repair the memory.
+fn assert_lost_rights(s: &Scenario, user: &User) {
+    let decisions = wait::poll_until(
+        SETTLE,
+        Duration::from_millis(200),
+        || {
+            let query = call(
+                &s.vm,
+                user,
+                "board",
+                &op("query", &who()),
+                "after disconnect",
+            );
+            let grant = query["refused"]["refusal"]["reason"].clone();
+            let app = open(&s.vm, user, APP);
+            let admin = s.vm.api_as(user).get("/v1/administrators");
+            assert!(
+                (grant == "no-grant" || grant == "grants-unknown")
+                    && matches!(app.status, 403 | 503)
+                    && matches!(admin.status, 403 | 503),
+                "after commit: query {query}, Application {}, administrators {}",
+                app.status,
+                admin.status
+            );
+            (grant, app.status, admin.status)
+        },
+        |(grant, app, admin)| grant == "no-grant" && *app == 403 && *admin == 403,
+    );
+    assert_eq!(decisions, (json!("no-grant"), 403, 403));
+}
+
+#[test]
+fn a_member_removed_after_disconnect_loses_every_right_the_group_gave() {
+    let postgres = HeldPostgres::start();
+    let (s, reader) = world(
+        &postgres.platform("vm_platform_abandon_member"),
+        &["bob", "carol"],
+    );
+    assert_in(&s, &reader, &bob(), "before");
+    abandon_write(
+        &postgres,
+        lost_members(&s.vm, &json!({"remove":[{"user":"bob"}]})),
+        s.vm.api_as(&bob()).request("/v1/me"),
+        "removing a member",
+    );
+    assert_lost_rights(&s, &bob());
+    assert_out(&s, &bob(), "bob was removed");
+    assert_in(&s, &reader, &carol(), "carol remained a member");
+}
+
+#[test]
+fn a_group_removed_after_disconnect_cannot_leave_rights_to_its_namesake() {
+    let postgres = HeldPostgres::start();
+    let (s, reader) = world(&postgres.platform("vm_platform_abandon_group"), &["bob"]);
+    change_ok(
+        &s.vm,
+        &administrator(),
+        &change_body(&[Entry::user(&administrator().id)], &[]),
+    );
+    let owner = s.vm.api_as(&alice().in_groups(&["staff"]));
+    blackbox::sharing::contributors_ok(&owner, &s.vm, APP, &json!({"add":[platform_group(CREW)]}));
+    assert_in(&s, &reader, &bob(), "before");
+    abandon_write(
+        &postgres,
+        s.admin().request(&group_path(CREW)).method("DELETE"),
+        owner.request(&format!("/v1/applications/{APP}")),
+        "removing a Group with dependent entries",
+    );
+    assert_lost_rights(&s, &bob());
+    assert_out(&s, &bob(), "the Group was removed");
+    assert_api_error(
+        &blackbox::groups::show(&s.vm, &administrator(), CREW),
+        404,
+        "not-found",
+    );
+    let application = owner.application(APP);
+    for list in ["shared_with", "contributors"] {
+        assert!(
+            !blackbox::sharing::keys(&application[list])
+                .contains(&"platform-group:crew".to_owned())
+        );
+    }
+    assert!(blackbox::holders::grants_on(&s.admin(), RESOURCE).is_empty());
+    create_ok(&s.vm, CREW, None);
+    add_users(&s.vm, CREW, &["bob"]);
+    assert_lost_rights(&s, &bob());
 }
 
 #[test]

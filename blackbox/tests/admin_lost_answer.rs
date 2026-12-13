@@ -22,7 +22,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::admin::{self, IN_FLIGHT_ALLOWED, assert_disabled_plain, disable, disable_ok};
-use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, QUICK, SETTLE, assert_503_retry};
+use blackbox::lost_answer::{
+    HeldPostgres, LOST_WRITE_TIMEOUT, QUICK, SETTLE, abandon_write, assert_503_retry,
+};
 use blackbox::people::{administrator, alice, bob, installer, wanda};
 use blackbox::scenario::{READERS, RESOURCE, Scenario, WRITERS, lines};
 use blackbox::sharing::{TRACED, add, user};
@@ -116,8 +118,31 @@ fn a_disable_whose_answer_is_lost_serves_nobody_on_a_guess_and_settles_disabled(
     );
     meanwhile(&vm, "while the disable's commit waits");
     postgres.let_through();
+    assert_disable_settled(&vm);
+}
+
+#[test]
+fn a_disable_that_lands_after_disconnect_stops_serving_the_application() {
+    let (postgres, vm) = with_board("vm_platform_abandon_disable");
+    open(&vm).expect_status(200);
+    let admin = vm.api_as(&administrator());
+    abandon_write(
+        &postgres,
+        admin
+            .request("/v1/applications/board/disable")
+            .method("POST")
+            .json(&json!({})),
+        admin.request("/v1/applications/board"),
+        "a disable",
+    );
+    assert_disable_settled(&vm);
+    admin::enable_ok(&vm, "board");
+    open(&vm).expect_status(200);
+}
+
+fn assert_disable_settled(vm: &Vm) {
     let settled = wait::within(SETTLE, Duration::from_millis(200), || {
-        let response = open_quickly(&vm, "once commits go through");
+        let response = open_quickly(vm, "once commits go through");
         assert!(
             response.status == 503,
             "expected `503` until settled and then the disabled answer; never served\n{}",

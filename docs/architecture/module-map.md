@@ -239,6 +239,7 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | One-minute log mention throttling | `log::MENTION_EVERY` and `log::Mention` |
 | An Application's name and its rule | `registry::check_name` |
 | A Resource's kind and access level names | `resources` |
+| Publishing a change in authority on commit and invalidating it on cancellation | `platform_db::PendingWrite` owns the commit. The writer supplies the affected entries and the memory updates (ADR 0045) |
 | Taking a connection to the platform database, with its three timeouts | `platform_db::Pool::run` |
 | A fixed statement prepared once per connection, in a client or a transaction | `platform_db::Client`, `Transaction` and `Prepared` (`platform_db/prepared.rs`); built-at-run-time text through `Transaction::unprepared()` |
 | The tool's transport to the installation | `tool::client` |

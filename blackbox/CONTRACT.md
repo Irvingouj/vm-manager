@@ -5335,3 +5335,11 @@ Disabling an Application ends the authority of its current foreground requests a
 A Rust caller may select the platform's existing sign-in methods. It cannot supply a new implementation that labels local test identities as verified stand-in Users. This restriction applies to the unpublished platform crate. Header names and accepted sign-in methods on the wire are unchanged.
 
 Compare the cost of this check with the same User signing in through OIDC on both builds. Measure successful submissions through the tool credential and ordinary browser requests to an Application that declares a Job. Use future schedules so execution does not compete with the measurement. These timings carry no threshold.
+
+### A caller goes away during an authorization write
+
+A request that disappears during a commit can lose the database reply just as a request that times out can. A change to a Group's membership, removal of a Group and its entries, a change of Platform administrators or a change to Application access must leave the affected decisions either up to date or unavailable until the existing read-back can establish the outcome. A concurrent read cannot restore a value from before the write. Once the database settles, the program uses the committed state without a restart.
+
+When a write is known to have been refused, the previous decision still applies. Keep the same limits, audit records, failure responses, Grant checks and independent access of unaffected Users and Applications.
+
+The same holds for a go-back that changes which Version serves and which Declared access applies. Once its commit settles, the first new request uses the serving Version in the database. A lost creation still follows the existing rule for a missing Application.

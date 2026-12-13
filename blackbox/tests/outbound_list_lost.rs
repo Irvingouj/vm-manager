@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use blackbox::admin;
 use blackbox::assert_api_error;
-use blackbox::lost_answer::{HeldPostgres, QUICK};
+use blackbox::lost_answer::{HeldPostgres, QUICK, abandon_write};
 use blackbox::outbound_surface::{
     HOSTS, assert_deleted, assert_put_answer, hosts, path_of, request,
 };
@@ -157,6 +157,22 @@ fn wait_until(vm: &Vm, what: &str, every: impl Fn(&[String]), settled: impl Fn(&
         )
     });
     eprintln!("{what}: settled after {:?}", began.elapsed());
+}
+
+#[test]
+fn a_host_removed_after_disconnect_does_not_return_to_the_list() {
+    let (postgres, vm) = on("vm_platform_abandon_outbound");
+    blackbox::outbound_surface::add(&vm, "api.example.com");
+    blackbox::outbound_surface::add(&vm, "kept.example.com");
+    let admin = administrator();
+    abandon_write(
+        &postgres,
+        request(&vm, Some(&admin), "DELETE", &path_of("api.example.com")),
+        request(&vm, Some(&admin), "GET", HOSTS),
+        "removing an outbound host",
+    );
+    assert_eq!(rows_in_table(&vm), 1);
+    assert_eq!(hosts(&vm), ["kept.example.com"]);
 }
 
 #[test]
