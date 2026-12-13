@@ -186,13 +186,14 @@ impl Claim {
                     EXISTS (SELECT FROM jobs WHERE next_at <= now() AND lease IS NULL
                             AND (check_after IS NULL OR check_after <= now()))
                  OR EXISTS (SELECT FROM jobs WHERE lease_until <= now())
-                 OR EXISTS (SELECT FROM jobs WHERE ended_at <= now() - $1::interval)",
+                 OR EXISTS (SELECT FROM jobs WHERE lease IS NULL AND ended_at <= now() - $1::interval)",
                 &[&KEEP],
             ).await?.is_none() { return Ok(None); }
             let tx = writing(client).await?;
             tx.execute(
                 "DELETE FROM jobs WHERE seq IN (SELECT j.seq FROM jobs j
-                    WHERE j.ended_at <= now() - $1::interval ORDER BY j.ended_at LIMIT 128)",
+                    WHERE j.lease IS NULL AND j.ended_at <= now() - $1::interval
+                    ORDER BY j.ended_at LIMIT 128)",
                 &[&KEEP],
             ).await?;
             // Recover one interrupted worker per turn. A crash after
@@ -251,9 +252,10 @@ impl Claim {
             }
             failure = Deferral::Dispatch;
             let begun = tx.execute(
-                "UPDATE jobs SET state=$4, run_id=$5, attempt=$6, request=$7, outcome=$4, reason=NULL,
-                  scheduled_at=CASE WHEN retry THEN scheduled_at ELSE next_at END, retry=false, next_at=NULL
-                 WHERE id=$1 AND lease=$2 AND revision=$3 AND lease_until > clock_timestamp()",
+                concat!(include_str!("live_lease.sql"),
+                    "UPDATE jobs SET state=$4, run_id=$5, attempt=$6, request=$7, outcome=$4, reason=NULL,
+                      scheduled_at=CASE WHEN retry THEN scheduled_at ELSE next_at END, retry=false, next_at=NULL
+                     WHERE seq=(SELECT seq FROM held WHERE revision=$3)"),
                 &[&self.fence.id.as_str(), &self.fence.lease.as_str(), &self.fence.revision.stored(), &State::Running, &self.event.id.as_str(), &self.event.attempt.number(), &request.as_str()],
             ).await? == 1;
             tx.commit().await?;
@@ -266,8 +268,13 @@ impl Claim {
         within(database, async |client: &mut Client| {
             Ok(client
                 .execute(
-                    "UPDATE jobs SET lease_until=clock_timestamp() + $3::interval
-                 WHERE id=$1 AND lease=$2 AND lease_until > clock_timestamp()",
+                    // Management may have changed the revision while
+                    // the worker still occupies an installation place.
+                    concat!(
+                        include_str!("live_lease.sql"),
+                        "UPDATE jobs SET lease_until=clock_timestamp() + $3::interval
+                         WHERE seq=(SELECT seq FROM held)"
+                    ),
                     &[
                         &self.fence.id.as_str(),
                         &self.fence.lease.as_str(),
@@ -287,13 +294,23 @@ impl Claim {
     ) -> Result<(), DbError> {
         within(database, async |client: &mut Client| {
             let tx = writing(client).await?;
-            if let Some(row) = tx.query_opt(
-                // If begin committed but its answer was lost, leave its
-                // running lease for recovery rather than erasing an attempt.
-                "SELECT state FROM jobs WHERE id=$1 AND lease=$2 AND lease_until > clock_timestamp()
-                   AND (NOT $3 OR state<>$4) FOR UPDATE",
-                &[&self.fence.id.as_str(), &self.fence.lease.as_str(), &matches!(result, ResultOfRun::Later(_)), &State::Running],
-            ).await? {
+            if let Some(row) = tx
+                .query_opt(
+                    // If begin committed but its answer was lost, leave its
+                    // running lease for recovery rather than erasing an attempt.
+                    concat!(
+                        include_str!("live_lease.sql"),
+                        "SELECT state FROM held WHERE NOT $3 OR state<>$4"
+                    ),
+                    &[
+                        &self.fence.id.as_str(),
+                        &self.fence.lease.as_str(),
+                        &matches!(result, ResultOfRun::Later(_)),
+                        &State::Running,
+                    ],
+                )
+                .await?
+            {
                 self.complete(&tx, column(&row, "state")?, result).await?;
             }
             tx.commit().await?;

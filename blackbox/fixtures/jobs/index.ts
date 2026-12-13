@@ -72,7 +72,8 @@ export default defineApp(manifest, {
       throw new Error("accepted recursive work");
     }
     if (event.name === "slow") {
-      await new Promise<void>((resolve) => setTimeout(resolve, 2400));
+      const hold = attempt === 1 && (event.payload as { key?: string } | null)?.key === "hold-heartbeat";
+      await new Promise<void>((resolve) => setTimeout(resolve, hold ? 8000 : 2400));
       await db.update(attempts).set({ finished: sql`clock_timestamp()` })
         .where(eq(attempts.seq, row.seq));
     }

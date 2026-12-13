@@ -300,10 +300,12 @@ async fn read_job(
 }
 
 async fn trim(tx: &Transaction<'_>, app: &ApplicationName, user: &UserId) -> Result<(), DbError> {
+    // A cancellation may still own one of the four worker places.
+    // Count it inside the history bound and trim unoccupied results first.
     tx.execute(
-        "DELETE FROM jobs WHERE seq IN (
+        "DELETE FROM jobs WHERE lease IS NULL AND seq IN (
              SELECT j.seq FROM jobs j WHERE j.application=$1 AND j.user_id=$2 AND j.ended_at IS NOT NULL
-             ORDER BY j.ended_at DESC, j.seq DESC OFFSET 100)",
+             ORDER BY (j.lease IS NOT NULL) DESC, j.ended_at DESC, j.seq DESC OFFSET 100)",
         &[&app.as_str(), &user.as_str()],
     ).await?;
     Ok(())

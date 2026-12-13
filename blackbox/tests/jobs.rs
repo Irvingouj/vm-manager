@@ -1424,6 +1424,206 @@ fn ticks_do_not_overlap_and_pause_and_cancel_hold_across_due_times() {
 }
 
 #[test]
+fn a_resumed_tick_waits_for_the_previous_worker_without_losing_its_due_time() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let job = submit(&api, &json!({"name":"slow","every_seconds":1}));
+    let first = attempts(&db, 1);
+    assert!(first[0]["end"].is_null());
+    change(&api, id(&job), "pause", "paused");
+    let resumed = change(&api, id(&job), "resume", "queued");
+    let rows = attempts(&db, 2);
+    assert!(rows[0]["end"].as_f64().unwrap() <= rows[1]["start"].as_f64().unwrap());
+    assert_eq!(rows[1]["scheduledAt"], resumed["next_at"]);
+    assert_ne!(rows[0]["id"], rows[1]["id"]);
+    assert_eq!(rows[1]["attempt"], 1);
+    change(&api, id(&job), "cancel", "cancelled");
+    let sql = admin::platform_sql(&vm);
+    wait::until("cancelled worker finishing", WITHIN, POLL, || {
+        sql.value(
+            "SELECT 1 FROM jobs WHERE state='cancelled' AND lease IS NULL
+                   AND lease_until IS NULL AND next_at IS NULL",
+        )
+    });
+    let rows = observe(&db);
+    assert_eq!(rows.len(), 2);
+    assert!(rows[1]["end"].is_number());
+}
+
+#[test]
+fn a_late_completion_cannot_release_or_change_a_replacement_lease() {
+    let (vm, db) = installed();
+    let sql = admin::platform_sql(&vm);
+    let job = submit(&vm.api_as(&alice()), &json!({"name":"slow"}));
+    let first = attempts(&db, 1);
+    // Change the reservation alone. A check of the revision alone would
+    // still let the old worker end the replacement's attempt.
+    let replacement = sql
+        .value(
+            "UPDATE jobs SET lease=gen_random_uuid()::text, lease_until=now()+interval '2 minutes'
+         WHERE state='running' RETURNING to_jsonb(jobs)::text",
+        )
+        .expect("replace the reservation during execution");
+    vm.wait_for_record("old worker answered", |r| {
+        r["event"] == "request" && r["request"] == first[0]["identity"]["request"]
+    });
+    // Settlement follows the request record. Keep checking across several
+    // scheduler polls, with no replacement worker actually running here.
+    wait::rounds(10, POLL, |_| {
+        let unchanged = sql
+            .try_with_params(
+                "SELECT 1 FROM jobs WHERE id=$1 AND to_jsonb(jobs)::text=$2",
+                &[id(&job), &replacement],
+            )
+            .unwrap();
+        assert_eq!(unchanged, 1, "the old worker changed its replacement");
+    });
+    let rows = observe(&db);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["end"].is_number());
+}
+
+#[test]
+fn management_during_execution_survives_restart_and_held_places_limit_other_work() {
+    let (vm, db) = installed();
+    let sql = admin::platform_sql(&vm);
+    let api = vm.api_as(&alice());
+    let schedule = json!({"name":"slow","every_seconds":3600});
+    let paused = submit(&api, &schedule);
+    let cancelled = submit(&api, &schedule);
+    let also_cancelled = submit(&api, &schedule);
+    sql.batch("UPDATE jobs SET next_at=now()");
+    let started = attempts(&db, 3);
+    assert!(started.iter().all(|row| row["end"].is_null()));
+    change(&api, id(&paused), "pause", "paused");
+    for job in [&cancelled, &also_cancelled] {
+        change(&api, id(job), "cancel", "cancelled");
+    }
+    // The fourth place is reserved before dispatch. Keep that schedule
+    // well in the future so its handler cannot mask another observation.
+    let reserved = submit(&api, &json!({"name":"digest","every_seconds":3600}));
+    let options = vm.options().clone().platform(vm.platform());
+    drop(vm);
+    assert_eq!(
+        sql.batch(
+            "UPDATE jobs SET lease_until=now()+interval '2 minutes'
+         WHERE lease IS NOT NULL AND state IN ('paused','cancelled') RETURNING 1"
+        )
+        .len(),
+        3
+    );
+    assert_eq!(
+        sql.batch(
+            "UPDATE jobs SET lease=gen_random_uuid()::text, lease_until=now()+interval '2 minutes'
+         WHERE state='queued' AND attempt IS NULL RETURNING 1"
+        )
+        .len(),
+        1
+    );
+    let vm = Vm::start(&options);
+    let other = vm.api_as(&bob());
+    let ready = submit(&other, &json!({"name":"transcribe"}));
+    wait::rounds(10, POLL, |_| {
+        assert_eq!(find(jobs(&other), id(&ready))["state"], "queued");
+    });
+    assert_eq!(observe(&db), started, "a fifth worker ran");
+    assert_eq!(
+        sql.batch(
+            "UPDATE jobs SET lease_until=now()-interval '1 second'
+         WHERE lease IS NOT NULL RETURNING 1"
+        )
+        .len(),
+        4
+    );
+    state(&other, id(&ready), "succeeded");
+    wait::until("expired reservations released", WITHIN, POLL, || {
+        sql.value("SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE lease IS NOT NULL)")
+    });
+    let owner = vm.api_as(&alice());
+    for (job, expected) in [
+        (&paused, "paused"),
+        (&cancelled, "cancelled"),
+        (&also_cancelled, "cancelled"),
+    ] {
+        let current = find(jobs(&owner), id(job));
+        assert_eq!(current["state"], expected);
+        assert_eq!(current["last_run"]["attempt"], 1);
+        assert_eq!(current.get("next_at"), Some(&Value::Null));
+    }
+    assert_eq!(find(jobs(&owner), id(&reserved))["state"], "queued");
+    let rows = observe(&db);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_identity(&rows[3], &bob().id);
+}
+
+#[test]
+fn trimming_cancelled_history_keeps_occupied_places_inside_the_bound() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let sql = admin::platform_sql(&vm);
+    let occupied = submit(&api, &json!({"name":"slow","payload_json":"42"}));
+    attempts(&db, 1);
+    change(&api, id(&occupied), "cancel", "cancelled");
+    let lease = sql
+        .value(
+            "UPDATE jobs SET ended_at=now()-interval '1 day'
+         WHERE state='cancelled' AND payload_json IS NULL AND session_id IS NULL
+           AND tool_digest IS NULL AND stand_in_groups IS NULL RETURNING lease",
+        )
+        .expect("cancellation retains only the worker's reservation");
+    // Seed 99 later results in one statement. They are all terminal,
+    // so none can run. Only the first real cancellation has a worker.
+    sql.batch(
+        "INSERT INTO jobs (id, application, user_id, name, state, ended_at, revision, retry)
+        SELECT gen_random_uuid()::text, application, user_id, name, state,
+               now()-n*interval '1 second', revision, false
+        FROM jobs CROSS JOIN generate_series(1,99) AS n",
+    );
+    let oldest = sql
+        .value("SELECT id FROM jobs WHERE lease IS NULL ORDER BY ended_at LIMIT 1")
+        .unwrap();
+    let extra = submit(&api, &json!({"name":"digest","every_seconds":3600}));
+    change(&api, id(&extra), "cancel", "cancelled");
+    let retained = jobs(&api);
+    assert_eq!(retained.len(), 100);
+    assert!(retained.iter().any(|j| id(j) == id(&occupied)));
+    assert!(retained.iter().all(|j| id(j) != oldest));
+    assert_eq!(
+        sql.value("SELECT count(*) FROM jobs").as_deref(),
+        Some("100")
+    );
+    assert_eq!(
+        sql.value("SELECT lease FROM jobs WHERE lease IS NOT NULL"),
+        Some(lease)
+    );
+    assert!(observe(&db)[0]["end"].is_null(), "worker already finished");
+}
+
+#[test]
+fn a_cancelled_job_older_than_seven_days_is_not_visible_even_while_occupied() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let sql = admin::platform_sql(&vm);
+    let old = submit(&api, &json!({"name":"slow"}));
+    attempts(&db, 1);
+    change(&api, id(&old), "cancel", "cancelled");
+    let lease = sql
+        .value("UPDATE jobs SET ended_at=now()-interval '8 days' RETURNING lease")
+        .unwrap();
+    let extra = submit(&api, &json!({"name":"digest","every_seconds":3600}));
+    let cancelled = change(&api, id(&extra), "cancel", "cancelled");
+    wait::rounds(6, POLL, |_| {
+        assert_eq!(jobs(&api), std::slice::from_ref(&cancelled));
+        assert_eq!(
+            sql.value("SELECT lease FROM jobs WHERE lease IS NOT NULL")
+                .as_ref(),
+            Some(&lease)
+        );
+    });
+    assert!(observe(&db)[0]["end"].is_null(), "worker already finished");
+}
+
+#[test]
 fn concurrent_jobs_are_bounded_and_later_jobs_are_not_dropped() {
     let (vm, db) = installed();
     let api = vm.api_as(&alice());
@@ -1603,18 +1803,130 @@ fn hold_tool_credentials(holder: &Sql) {
     holder.batch("BEGIN; SELECT 1 FROM tool_credentials FOR UPDATE");
 }
 
-fn wait_for_credential_lock(sql: &Sql, holder: &Sql) {
+fn wait_for_row_lock(sql: &Sql, holder: &Sql) {
     let pid = holder.value("SELECT pg_backend_pid()").unwrap();
     let blocked = format!(
         "SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
            AND {pid}=ANY(pg_blocking_pids(pid))"
     );
-    wait::until(
-        "the scheduler waiting for the credential",
-        WITHIN,
-        POLL,
-        || sql.value(&blocked),
+    wait::until("the scheduler waiting for a row lock", WITHIN, POLL, || {
+        sql.value(&blocked)
+    });
+}
+
+fn release_after_expiry(sql: &Sql, row: &Sql) {
+    wait_for_row_lock(sql, row);
+    assert!(
+        sql.value("SELECT 1 FROM jobs WHERE lease_until>clock_timestamp()")
+            .is_some()
     );
+    wait::until("lease deadline", Duration::from_secs(4), POLL, || {
+        sql.value("SELECT 1 FROM jobs WHERE lease_until<=clock_timestamp()")
+    });
+    row.batch("ROLLBACK");
+}
+
+#[test]
+fn a_reservation_expired_during_settlement_cannot_commit_the_success() {
+    let (vm, db) = installed();
+    let sql = admin::platform_sql(&vm);
+    let row = admin::platform_sql(&vm);
+    let api = vm.api_as(&alice());
+    let job = submit(&api, &json!({"name":"slow"}));
+    let first = attempts(&db, 1);
+    sql.batch("UPDATE jobs SET lease_until=clock_timestamp()+interval '4 seconds'");
+    row.batch("BEGIN; SET LOCAL lock_timeout='1s'; SELECT 1 FROM jobs FOR UPDATE");
+    vm.wait_for_record("worker finished before lease expired", |r| {
+        r["event"] == "request" && r["request"] == first[0]["identity"]["request"]
+    });
+    release_after_expiry(&sql, &row);
+    assert_retried_once(&api, &job, &db);
+}
+
+#[test]
+fn a_heartbeat_cannot_revive_a_lease_expired_while_waiting_for_the_row() {
+    let (vm, db) = installed();
+    let sql = admin::platform_sql(&vm);
+    let row = admin::platform_sql(&vm);
+    let api = vm.api_as(&alice());
+    let job = submit(
+        &api,
+        &json!({"name":"slow","payload_json":json!({"key":"hold-heartbeat"}).to_string()}),
+    );
+    attempts(&db, 1);
+    // The handler holds the first attempt for eight seconds. Let the
+    // five-second heartbeat wait for the row until after its lease ends.
+    sql.batch(
+        "CREATE TABLE renewed (lease text);
+         CREATE FUNCTION record_renewal() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN INSERT INTO renewed VALUES (NEW.lease); RETURN NEW; END $$;
+         CREATE TRIGGER record_renewal AFTER UPDATE ON jobs FOR EACH ROW
+           WHEN (OLD.lease=NEW.lease AND OLD.lease_until<NEW.lease_until)
+           EXECUTE FUNCTION record_renewal();
+         UPDATE jobs SET lease_until=clock_timestamp()+interval '6 seconds'",
+    );
+    row.batch("BEGIN; SET LOCAL lock_timeout='1s'; SELECT 1 FROM jobs FOR UPDATE");
+    release_after_expiry(&sql, &row);
+    assert!(observe(&db)[0]["end"].is_null());
+    state(&api, id(&job), "succeeded");
+    assert!(
+        sql.value("SELECT 1 FROM renewed").is_none(),
+        "an expired lease was renewed"
+    );
+    assert_retried_once(&api, &job, &db);
+}
+
+fn assert_retried_once(api: &Api<'_>, job: &Value, db: &OwnDatabase) {
+    let done = state(api, id(job), "succeeded");
+    assert_eq!(done["last_run"]["attempt"], 2);
+    let rows = observe(db);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["id"], rows[0]["id"]);
+    assert_eq!(rows[1]["scheduledAt"], rows[0]["scheduledAt"]);
+    assert_eq!(rows[1]["attempt"], 2);
+}
+
+#[test]
+fn a_reservation_expired_during_the_final_check_cannot_start_an_attempt() {
+    let (at, db) = connected();
+    let sql = admin::platform_sql(&at.vm);
+    let holder = admin::platform_sql(&at.vm);
+    let tool = at.tool_credential_for(ADA);
+    post_as_tool(
+        &at,
+        &tool,
+        JOBS,
+        &json!({"name":"digest","every_seconds":3600}),
+    )
+    .expect_status(201);
+    // Record the lease *at the write*. A valid replacement can run soon
+    // after expiry, so merely counting Application effects misses this race.
+    sql.batch(
+        "CREATE TABLE started_by (lease text);
+               CREATE FUNCTION record_start() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN INSERT INTO started_by VALUES (NEW.lease); RETURN NEW; END $$;
+               CREATE TRIGGER record_start AFTER UPDATE ON jobs FOR EACH ROW
+                 WHEN (OLD.state='queued' AND NEW.state='running') EXECUTE FUNCTION record_start()",
+    );
+    hold_tool_credentials(&holder);
+    sql.batch("UPDATE jobs SET next_at=now()");
+    wait_for_row_lock(&sql, &holder);
+    let row = admin::platform_sql(&at.vm);
+    let expired = sql
+        .value(
+            "UPDATE jobs SET lease_until=clock_timestamp()+interval '2 seconds'
+         WHERE state='queued' RETURNING lease",
+        )
+        .expect("a reservation during authorization");
+    // Block the start itself without changing the row. An UPDATE can
+    // evaluate its condition before waiting for this lock.
+    row.batch("BEGIN; SET LOCAL lock_timeout='1s'; SELECT 1 FROM jobs FOR UPDATE");
+    holder.batch("ROLLBACK");
+    release_after_expiry(&sql, &row);
+    let rows = attempts(&db, 1);
+    assert_eq!(rows[0]["attempt"], 1);
+    let started = sql.value("SELECT lease FROM started_by").unwrap();
+    assert_ne!(expired, started, "the expired worker dispatched");
 }
 
 #[test]
@@ -1633,7 +1945,7 @@ fn pausing_while_the_final_authorization_check_waits_refuses_the_stale_start() {
     .json();
     hold_tool_credentials(&holder);
     sql.batch("UPDATE jobs SET next_at=now()");
-    wait_for_credential_lock(&sql, &holder);
+    wait_for_row_lock(&sql, &holder);
     // Make the same decision as pause through a separate connection. This
     // avoids waiting on the very tool sign-in held for the dispatch check.
     let paused = sql.batch(
@@ -1713,7 +2025,7 @@ fn check_tool_recovery(fault: ToolOutage) {
     sql.batch("UPDATE jobs SET next_at=now()");
     let original = occurrence(&sql);
     if matches!(fault, ToolOutage::FinalCheck) {
-        wait_for_credential_lock(&sql, &holder);
+        wait_for_row_lock(&sql, &holder);
     }
     if matches!(fault, ToolOutage::Provider) {
         at.assert_logged("identity-provider-unanswered", &[("call", json!("token"))]);

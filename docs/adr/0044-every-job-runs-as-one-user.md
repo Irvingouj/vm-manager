@@ -55,3 +55,11 @@ A separate dispatch deferral covers a failed start write without attributing it 
 When the durable state permits deferral, release the lease and set the next check five seconds ahead. Preserve the occurrence's due time and attempt history. If a commit succeeded but the reply was lost, the locked row is already running. Leave it for lease recovery so the attempt still counts.
 
 A start that updates zero rows has lost its reservation. Its request record retains the existing refusal status of 401. Carry the obsolete reservation as a distinct outcome so the scheduler can release only its own lease. The newer management decision and the User's sign-in remain untouched.
+
+## Lease checks and terminal retention, 2026-12-13
+
+Chosen by the agent for [Fence Job settlement and recovery by lease and revision](https://github.com/Irvingouj/vm-manager/issues/149). An expiry predicate in a locking query can pass before the worker waits for the row. Start, renewal and settlement now use the same SQL in `jobs/live_lease.sql`. A materialized query locks the row by Job and lease id. Only its result is tested against the database clock. This keeps each check in its original statement and adds no database round trips.
+
+A matching revision is required to start or choose the next due time. A worker may still occupy a place after pause, resume or cancellation. It can renew its own unexpired lease, then release it and report its outstanding attempt's outcome. An expired worker leaves settlement to recovery. A replacement lease has a different id. The twenty-second lease, five-second heartbeat and installation limit of four places are unchanged.
+
+Cancellation immediately removes the payload and authorization. Count a still occupied cancellation among the 100 terminal rows retained per Application and User. Keep the occupied rows first and then the newest remaining results. The seven-day visibility cutoff applies even while a worker holds the row. Both the cleanup probe and the bounded delete skip occupied results. After release or expiry recovery, the next cleanup can delete them.

@@ -5265,3 +5265,13 @@ When the scheduler cannot read the Job's original tool authorization or browser 
 A transient failure to persist a start is a different outcome. If no start committed, leave the occurrence eligible for a later check, release the reservation where possible and do not report the failure as an authorization outage. If the result of the write is unknown, recover from durable state. No provider message, credential or database error text enters the Job's metadata.
 
 A reservation made obsolete by management while the final authority check is waiting is a refused start. Preserve the existing 401 status in its request record. It has no right to dispatch, spend an attempt or overwrite the newer decision. This refusal says nothing about whether the User's sign-in is still valid.
+
+### A worker's reservation during Job management
+
+A worker holds one of four installation-wide places until the attempt ends or its lease expires. A reservation before dispatch also counts. Pausing or cancelling changes eligibility immediately. Neither action promises to undo committed effects. A paused recurring Job may be resumed while a worker is still occupied. The next tick must wait for that worker. A one-off cannot be paused while running.
+
+Only the current unexpired lease and the matching management revision allow a worker to start an attempt or choose what to schedule next. A worker whose revision changed may settle only its own outstanding attempt's outcome and release its own reservation. It cannot replace a management decision or reset its due time. Neither an expired worker nor its completion can renew, change or release a replacement's lease. After a restart recover expired occupancy without reviving cancelled work or scheduling a paused Job. Keep the original attempt budget.
+
+Terminal history trimming must preserve the same occupancy bound. While a cancelled Job still holds a reservation, count it among the 100 retained terminal rows and discard the oldest eligible result in preference to dropping the reservation. Payload and authority are still removed at cancellation. Preserve the seven-day limit on visible history.
+
+The installation uses 20-second reservations, renewed at five-second intervals while the worker still owns the work. Check expiry against the database clock after obtaining the row lock. This applies to starting, renewing and settling. A lock wait cannot give an expired worker more time.
