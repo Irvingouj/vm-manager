@@ -1,0 +1,104 @@
+# Vibe Manager: functional, type-driven Rust refactoring
+
+**Goal:** Make business rules local, execution order explicit and invalid operations hard to express. A maintainer changing a retry rule should need the Jobs model, its policy and its tests. They should not have to reconstruct the rule from SQL, HTTP responses and the scheduler.
+
+**Starting point:** `9a3a496` (v0.1.8). This is an implementation plan, not a change to the external contract. Start at the first unfinished phase below. On resumption, check the working tree, recent commits and linked tickets against the handoff at the end.
+
+Read [the vision](../vision.md), [the glossary](../../CONTEXT.md), [the repository rules](../../AGENTS.md), [the module map](module-map.md) and [the black-box contract](../../blackbox/CONTRACT.md). Use ADRs 0024, 0026, 0033, 0036–0044 for the existing constraints. Earlier refactoring work is recorded in [progress.md](progress.md) and [task-pool.md](task-pool.md).
+
+## How to design a module
+
+1. **Describe its invariant.** Write what callers are allowed to do and what they can observe. Hide representation and constructors. A smaller interface should remove decisions from callers.
+2. **Parse once.** Convert transport and database representations to validated domain types. Different meanings get different types even when the parser is shared. Keep compatibility conversions at the edges. Reject inconsistent stored states explicitly.
+3. **Decide with pure functions.** Pass time, generated identifiers and observations as values. Given the same state and event, obtain the same new state or refusal. Return a small, domain-specific decision. Keep I/O, logging, randomness, clocks and task creation in the caller that executes it.
+4. **Choose the right state model.** Use exhaustive enums with variant-specific data for states recovered at runtime. Use consuming methods and typestate for linear protocols known at compile time. Model independent dimensions separately when they can coexist. Avoid a generic state-machine framework.
+5. **Grant narrow capabilities.** Only the checking module may construct evidence of permission. Tie it to the actual User, Application, Version, operation and destination as applicable. Borrow it for a scope or consume it once. Recheck revocable facts where they matter; a Rust type cannot prove that a database row is still current.
+6. **Express responsibility through ownership.** A permit, lease, transaction, stream or task has a named owner. Transfer ownership explicitly. Use RAII for synchronous release and bounded, owned work for asynchronous cleanup. A process crash still needs durable recovery.
+7. **Compose small concrete interfaces.** Prefer functions, concrete types and exhaustive enums. Introduce a trait where interchangeable implementations or dependency direction justify it. Avoid global contexts, pass-through wrappers, speculative generics and unbounded lists of effects. Keep the existing crate and process boundaries unless an ADR establishes a need to change them.
+
+Logical flow within a feature: **decode → obtain facts → decide → execute atomically where required → translate outcome**. The pure core depends on domain values, never on Postgres, HTTP, V8 or a particular async runtime. A transaction may obtain facts and apply a decision under the same lock or conditional write. Do not introduce a read/decide/write race.
+
+## Delivery order and acceptance criteria
+
+Each phase can take several independently verifiable tickets. Keep types and interfaces close to their first use. File and type names below are design sketches. Choose names in the repository's vocabulary.
+
+### [ ] 0. Record the design and establish a baseline
+
+- Check existing issues before creating a milestone map and small, ordered tickets. Link each by title. Record the design choices in ADRs, reconcile them with existing Rust rules and update the module map as dependencies change.
+- Capture the starting dependency cycle, change hotspots and relevant latency, memory and cancellation measurements. Use `ingress::serve`, `own_db::migrate::run`, `engine_processes::handle_invoke`, `PlatformGateway` and `Api` as starting points. Line counts are review prompts, never gates.
+- Define which pure decisions merit direct tests. The existing Testing Decisions restrict tests below the black-box seam. Establish any extension there and in the repository rules **before** adding such tests. Continue with black-box coverage meanwhile.
+- **Done when:** the first Jobs tickets have observable acceptance criteria, a safe verification path and a baseline for comparison.
+
+### [ ] 1. Introduce domain types through Jobs
+
+- Distinguish `JobId`, `RunId`, `RequestId`, `LeaseId`, `Revision`, `AttemptNumber`, `JobName` and `SecretName` at the interfaces that need them. Reuse name validation without making unrelated names interchangeable.
+- Represent a schedule interval by a validated `Duration` and a point in time by `Timestamp`. Keep seconds, opaque text and wire timestamps compatible. Resolve the distinction between the Job event's `scheduledAt` data and protocol deadlines explicitly in the relevant ADR.
+- **Done when:** callers cannot exchange Job and run identifiers, raw row readers cannot bypass validation, and existing commands, JSON, protocol and stored data still work. Avoid a repository-wide mechanical type replacement.
+
+### [ ] 2. Make Jobs the reference state machine
+
+Start with `crates/vibe/src/jobs/{mod,delivery}.rs`, `scheduler.rs`, database step 27, ADR 0044 and `blackbox/tests/jobs.rs`. Land the two reproduced regressions as focused fixes with permanent red-then-green tests before broad extraction.
+
+| Sequence to exercise through the real program | Required observation |
+| --- | --- |
+| One-off commits an effect → Application disabled during execution → blocked → enabled → owner resumes | If retried, the same occurrence keeps `event.id` and `scheduledAt`, advances the attempt within its budget and receives a fresh request id. Never silently start a new one-off. |
+| Second failure → pause during backoff → immediate resume | The third attempt cannot start before the original five-second deadline. Check actual Application observations, not only queue metadata. |
+| Authorization lookup temporarily fails → recovers | No stale execution, no spent attempt, visible `authorization-unavailable` when the queue can record it. Distinguish unrelated operational failures. |
+| Cancel or pause → old worker finishes or lease expires | Stale completion cannot revive work, overwrite a newer decision or free another worker's lease. |
+| Restart, Version change, access revocation or missed ticks | Recover within bounds, coalesce missed occurrences and check current authority, access and declaration before every attempt. |
+
+Separate **Job** (owner, Application, schedule), **occurrence** (run id and scheduled time) and **attempt** (number, request id and outcome). Model pending first work, a pending retry and the next recurring occurrence distinctly. Paused and blocked states retain the continuation they need. Terminal states discard payload and authority. A paused or cancelled Job may still have an outstanding worker: model lease occupancy separately.
+
+Put legal transitions and refusals in one pure decision module. A possible interface is `decide(state, event, facts) -> Result<Transition, Rejection>`. Keep retry and scheduling arithmetic pure. The store owns row conversion, transactions, due selection, capacity, lease renewal and conditional writes fenced by lease and revision. Keep the installation-wide limits and original time source. If more durable data is needed, use a new migration and verify upgrade and recovery from v0.1.8 rows; never rewrite an applied step. Document the rollback boundary before changing storage.
+
+**Done when:** all sequences above pass, including the attempt limit and interruption of the final attempt. Scheduled and background Jobs always run as their original User, including retries. Resume may refresh only that same User's authority. Delivery remains at least once where documented; stable identifiers support deduplication, not exactly-once external effects.
+
+### [ ] 3. Share execution without synthetic HTTP
+
+- Replace the internal `POST /` and status/header inference in `scheduler::dispatch` with typed HTTP and Job inputs and typed outcomes. Distinguish refusal before dispatch, temporary inability to start, an interrupted attempt and a completed attempt.
+- Use one admission path for current sharing, enabled state, serving Version, Trusted context, Limits and the Request runner. Only trusted internal dispatch may invoke a Job. Keep the durable start check immediately before handing off the attempt.
+- **Done when:** Scheduler needs no HTTP status, header or extension to decide delivery. HTTP cannot forge a Job. Check request logging, Usage, Operation log and Change history against the contract; any accounting change is a separate product decision.
+
+### [ ] 4. Give Ingress explicit stages
+
+- Separate identification, Application lookup, authorization, preparation, execution and response mapping in `ingress.rs`. Preserve refusal priority, static files, body limits, streaming, cancellation and disable races. Only prepared work can reach execution.
+- Separate immutable identity and Version facts from resource ownership, lifecycle and observation in `runner::InFlight`. Give each caller only the part it needs.
+- **Done when:** the top-level flow exposes ordering, HTTP details stay at the edge, and rejected work cannot acquire execution-only capabilities.
+
+### [ ] 5. Compose the Gateway
+
+- Give database, Storage, outbound and Job operations their own typed inputs, decisions and dependencies. Share admission, per-Application budgets, cancellation and result accounting once.
+- Break the `app_logs` / `gateway` / `runner` cycle documented in the module map by moving shared facts and ownership to their natural lower-level home. Tighten the dependency check when the exception disappears.
+- **Done when:** a domain policy change is local, resource bounds still hold under contention, and the cycle is gone without a catch-all context.
+
+### [ ] 6. Encode authority and Secret use as capabilities
+
+- Build on `authz::decide`. Give only foreground work an enqueue capability. Keep User and Group freshness checks and per-operation Grants. Preserve independent tool and browser authority, with no identity fallback.
+- Bind approved calls to the exact checked HTTPS host, port, resolved destination, Application and Version. Keep Secret injection private and late. Preserve ordinary outbound checks, conflicting-header refusal, redirect handling, rotation and write-only storage.
+- **Done when:** internal callers cannot skip required checks, reuse approval for a different target or obtain a clear Secret. Verify `jobs`, `secrets_calls`, `secrets_management`, `secrets_sealed` and `secrets_versions` plus affected neighbors.
+
+### [ ] 7. Model migration commit and recovery
+
+- Split `own_db::migrate::run` into validation, planning, applying, verification, pending-record persistence, commit and settlement. Keep transaction ownership, deadline propagation, role cleanup, serialization and cancellation explicit.
+- Distinguish confirmed commit, confirmed rollback and unknown outcome. Reconcile uncertain commits against the durable migration record before deciding what to apply.
+- **Done when:** interrupted deployment and concurrent Version changes preserve the recorded structure and migration history. Exercise `deploy_migrations`, `own_database_migrations`, `own_database_failing_migrations` and `history_migrations`.
+
+### [ ] 8. Model engine and stream lifetimes
+
+- Separate engine lifecycle, invocation, body transfer and recovery in `engine_processes`, `runner`, `body_streams` and `sent`. Represent ownership transfer when a response stream outlives Application code.
+- **Done when:** cancellation, overload, crash and restart release the right resources once. Compare latency, memory, allocations and contention with the baseline. Exercise `process_costs`, `process_ends`, `process_restart`, `limits_races` and affected hostile cases under caps.
+
+### [ ] 9. Thin the adapters and assembly
+
+- Keep HTTP and tool decoding, refusal presentation and response encoding at the edges. Reuse domain commands and outcomes. Compose installation and local dependencies explicitly in `platform`, `main` and `tool/local`; preserve their different permissions.
+- **Done when:** policy is not duplicated in API, CLI or startup code. Verify CLI text and exit codes, HTTP shapes, local behavior and installation behavior. Publish before/after evidence for dependency direction, change locality and runtime cost.
+
+## Verification and handoff
+
+Follow the ticket loop in `AGENTS.md`: specify the contract, have a test agent demonstrate red, then a different implementation agent make it green, one agent at a time. For behavior-preserving changes, first characterize the existing behavior; use a failing check for the missing invariant or architectural constraint. Review every diff and fix findings before closing. Keep fixes distinguishable from mechanical moves.
+
+Use the real binary and Postgres for persistence, races and authorization. Where Testing Decisions allow, add pure decision tables, generated event sequences with independent invariants and compile-fail examples for critical public interfaces. Evaluate `proptest` and `trybuild` only where they earn their cost. Prefer compiler enforcement to new source scanners.
+
+Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and the affected tests through `scripts/test-capped.sh` (for example, `scripts/test-capped.sh jobs`). Include applicable structure tests when changing modules, facts, dependencies or ADRs. Follow the repository's scope and memory limits; full gates require an explicit request. Record evidence and log paths. Keep each ticket independently reviewable and reversible. Use `product-decision` issues for product choices.
+
+**Handoff:** Planning only. No phase complete. Start with Phase 0 and the Jobs regression tickets. After each ticket, update this paragraph and the phase checkboxes with the last verified result, ticket title/link, commit, remaining work and next action. Do not depend on chat history or temporary reproduction files.
