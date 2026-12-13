@@ -3,7 +3,7 @@
 
 mod delivery;
 mod schedule;
-pub(crate) use delivery::{Claim, ResultOfRun};
+pub(crate) use delivery::{Claim, Deferral, ResultOfRun, Start};
 pub(crate) use schedule::Every;
 
 use std::sync::Arc;

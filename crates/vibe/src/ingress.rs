@@ -70,7 +70,7 @@ use crate::boundary::{
 };
 use crate::cookies;
 use crate::gateway::Transactions;
-use crate::jobs::{Authority, Claim, Origin};
+use crate::jobs::{Authority, Claim, Origin, ResultOfRun, Start};
 use crate::log;
 use crate::oidc::sessions::Current;
 use crate::oidc::{Oidc, asks_for_a_page, pages, signs_in_to};
@@ -656,9 +656,18 @@ impl Ingress {
                 return finish(&known, no_application());
             }
             match claim.begin(&database, id).await {
-                Ok(true) => {}
-                Ok(false) => return finish(&known, not_signed_in_refusal()),
-                Err(_) => return finish(&known, unavailable()),
+                Start::Begun => {}
+                Start::AuthorityEnded => return finish(&known, not_signed_in_refusal()),
+                Start::Obsolete => {
+                    let mut response = not_signed_in_refusal();
+                    response.extensions_mut().insert(ResultOfRun::Obsolete);
+                    return finish(&known, response);
+                }
+                Start::Deferred(cause) => {
+                    let mut response = unavailable();
+                    response.extensions_mut().insert(ResultOfRun::Later(cause));
+                    return finish(&known, response);
+                }
             }
         }
         let in_flight = Arc::new(InFlight {

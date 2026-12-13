@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 
 use crate::api::Unidentified;
 use crate::ingress::{Dispatch, Ingress};
-use crate::jobs::{Authority, Claim, Reason, ResultOfRun};
+use crate::jobs::{Authority, Claim, Deferral, Reason, ResultOfRun};
 use crate::oidc::sessions::Current;
 use crate::platform_db::PlatformDatabase;
 use crate::task::OwnedTask;
@@ -89,11 +89,11 @@ async fn current(ingress: &Ingress, claim: &Claim) -> Result<User, ResultOfRun> 
             Ok(user) => user,
             Err(Unidentified::NotSignedIn) => return Err(ended),
             Err(Unidentified::SignInUnreachable) => {
-                return Err(ResultOfRun::Later(Some(Reason::AuthorizationUnavailable)));
+                return Err(ResultOfRun::Later(Deferral::Authorization));
             }
             Err(Unidentified::Database(error)) => {
                 unavailable(&error);
-                return Err(ResultOfRun::Later(None));
+                return Err(ResultOfRun::Later(Deferral::Authorization));
             }
         },
         Authority::Session(id) => {
@@ -104,12 +104,12 @@ async fn current(ingress: &Ingress, claim: &Claim) -> Result<User, ResultOfRun> 
                 .job_session(id)
                 .await
                 .inspect_err(unavailable)
-                .map_err(|_| ResultOfRun::Later(None))?
+                .map_err(|_| ResultOfRun::Later(Deferral::Authorization))?
             {
                 Current::User { user, .. } => user,
                 Current::None => return Err(ended),
                 Current::Unavailable => {
-                    return Err(ResultOfRun::Later(Some(Reason::AuthorizationUnavailable)));
+                    return Err(ResultOfRun::Later(Deferral::Authorization));
                 }
             }
         }
@@ -144,6 +144,9 @@ async fn dispatch(
         return ResultOfRun::Blocked(Reason::Access);
     };
     let response = crate::hosts::direct(ingress, request).await;
+    if let Some(&result) = response.extensions().get::<ResultOfRun>() {
+        return result;
+    }
     match response.status() {
         StatusCode::NO_CONTENT => ResultOfRun::Succeeded,
         StatusCode::UNAUTHORIZED => ResultOfRun::Blocked(Reason::Authority),
@@ -160,6 +163,6 @@ async fn dispatch(
         {
             ResultOfRun::Failed
         }
-        _ => ResultOfRun::Later(None),
+        _ => ResultOfRun::Later(Deferral::Dispatch),
     }
 }

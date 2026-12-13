@@ -20,6 +20,7 @@ use blackbox::sdk::{self, Built, SDK_REQUEST_TIMEOUT, TempProject, version_body_
 use blackbox::sealed::{Dump, Markers};
 use blackbox::sessions::{ADA, Installation, ada, oidc_options, post_as_tool, wait_past};
 use blackbox::sharing::{everyone, remove};
+use blackbox::sql::Sql;
 use blackbox::tool::{Machine, bearer, signed_in_as};
 use blackbox::tool_sign_ins::{Challenge, Decision};
 use blackbox::{Api, Response, User, Vm, admin, assert_api_error, limits, wait};
@@ -1569,6 +1570,258 @@ fn browser_sign_out_ends_its_own_retries_but_not_the_tool_confirmed_in_that_brow
     assert!(
         Dump::of(at.vm.platform()).where_found(&markers).is_empty(),
         "platform database contains a credential or provider token"
+    );
+}
+
+/// Read only scheduling facts. In particular, the sign-in table itself
+/// may be unavailable, so do not depend on a working sign-in to check them.
+fn occurrence(sql: &Sql) -> String {
+    sql.value(
+        "SELECT jsonb_build_array(next_at, scheduled_at, run_id, request, attempt)::text FROM jobs",
+    )
+    .expect("one Job")
+}
+
+fn assert_deferred(sql: &Sql, original: &str, expected_reason: &str) {
+    let reason = wait::until("release and defer without starting", WITHIN, POLL, || {
+        sql.value(
+            "SELECT coalesce(reason, '') FROM jobs WHERE state='queued'
+                   AND check_after > now() AND lease IS NULL AND lease_until IS NULL",
+        )
+    });
+    assert_eq!(reason, expected_reason);
+    assert_eq!(
+        occurrence(sql),
+        original,
+        "a check spent or moved the attempt"
+    );
+}
+
+fn hold_tool_credentials(holder: &Sql) {
+    // A plain read still works. Only a reader requiring the live
+    // credential's row lock before dispatch must wait.
+    holder.batch("BEGIN; SELECT 1 FROM tool_credentials FOR UPDATE");
+}
+
+fn wait_for_credential_lock(sql: &Sql, holder: &Sql) {
+    let pid = holder.value("SELECT pg_backend_pid()").unwrap();
+    let blocked = format!(
+        "SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+           AND {pid}=ANY(pg_blocking_pids(pid))"
+    );
+    wait::until(
+        "the scheduler waiting for the credential",
+        WITHIN,
+        POLL,
+        || sql.value(&blocked),
+    );
+}
+
+#[test]
+fn pausing_while_the_final_authorization_check_waits_refuses_the_stale_start() {
+    let (at, db) = connected();
+    let sql = admin::platform_sql(&at.vm);
+    let holder = admin::platform_sql(&at.vm);
+    let tool = at.tool_credential_for(ADA);
+    let schedule = post_as_tool(
+        &at,
+        &tool,
+        JOBS,
+        &json!({"name":"digest","every_seconds":3600}),
+    )
+    .expect_status(201)
+    .json();
+    hold_tool_credentials(&holder);
+    sql.batch("UPDATE jobs SET next_at=now()");
+    wait_for_credential_lock(&sql, &holder);
+    // Make the same decision as pause through a separate connection. This
+    // avoids waiting on the very tool sign-in held for the dispatch check.
+    let paused = sql.batch(
+        "SET lock_timeout='1s';
+         UPDATE jobs SET state='paused', next_at=NULL, revision=revision+1
+          WHERE state='queued' AND lease IS NOT NULL AND attempt IS NULL RETURNING 1",
+    );
+    holder.batch("ROLLBACK");
+    assert_eq!(paused.len(), 1);
+    let record = at.assert_logged(
+        "request",
+        &[("method", json!("POST")), ("path", json!("/"))],
+    );
+    wait::until("release of the obsolete reservation", WITHIN, POLL, || {
+        sql.value("SELECT 1 FROM jobs WHERE lease IS NULL AND lease_until IS NULL")
+    });
+    // The original credential still works after the refused dispatch.
+    let current = find(list(&bearer(&at.vm, JOBS, &tool).send()), id(&schedule));
+    assert_eq!(current["state"], "paused");
+    for field in ["next_at", "last_run", "reason"] {
+        assert_eq!(current.get(field), Some(&Value::Null), "{current}");
+    }
+    assert!(observe(&db).is_empty());
+    assert_eq!(record["status"], 401, "{record}");
+}
+
+#[derive(Clone, Copy)]
+enum ToolOutage {
+    Lookup,
+    FinalCheck,
+    Provider,
+}
+
+#[test]
+fn an_unreadable_tool_authorization_defers_the_job() {
+    check_tool_recovery(ToolOutage::Lookup);
+}
+
+#[test]
+fn a_timeout_checking_the_live_tool_authorization_at_start_defers_the_job() {
+    check_tool_recovery(ToolOutage::FinalCheck);
+}
+
+#[test]
+fn renewal_after_a_provider_outage_uses_current_groups_without_spending_an_attempt() {
+    check_tool_recovery(ToolOutage::Provider);
+}
+
+fn check_tool_recovery(fault: ToolOutage) {
+    let (at, db) = connected();
+    let sql = admin::platform_sql(&at.vm);
+    let holder = admin::platform_sql(&at.vm);
+    let tool = at.tool_credential_for(ADA);
+    let began = Instant::now();
+    let schedule = post_as_tool(
+        &at,
+        &tool,
+        JOBS,
+        &json!({"name":"digest","every_seconds":3600}),
+    )
+    .expect_status(201)
+    .json();
+    at.provider.set_groups(ADA, &["audit"]);
+    match fault {
+        ToolOutage::Lookup => {
+            sql.batch("ALTER TABLE tool_credentials RENAME TO unavailable_credentials");
+        }
+        ToolOutage::FinalCheck => {
+            hold_tool_credentials(&holder);
+        }
+        ToolOutage::Provider => {
+            wait_past(began, Duration::from_secs(2));
+            at.provider.set_outage(Outage::Close);
+        }
+    }
+    // First tick now, subsequent ticks an hour apart even while red.
+    sql.batch("UPDATE jobs SET next_at=now()");
+    let original = occurrence(&sql);
+    if matches!(fault, ToolOutage::FinalCheck) {
+        wait_for_credential_lock(&sql, &holder);
+    }
+    if matches!(fault, ToolOutage::Provider) {
+        at.assert_logged("identity-provider-unanswered", &[("call", json!("token"))]);
+    }
+    assert_deferred(&sql, &original, "authorization-unavailable");
+    assert!(observe(&db).is_empty(), "ran on stale Groups");
+    // Let renewal become due before restoring the original authorization.
+    if matches!(fault, ToolOutage::Lookup) {
+        wait_past(began, Duration::from_secs(2));
+    }
+    match fault {
+        ToolOutage::Lookup => {
+            sql.batch("ALTER TABLE unavailable_credentials RENAME TO tool_credentials");
+        }
+        ToolOutage::FinalCheck => {
+            holder.batch("ROLLBACK");
+        }
+        ToolOutage::Provider => at.provider.set_outage(Outage::None),
+    }
+    // No intervening tool request can renew the scheduler's sign-in.
+    let rows = attempts(&db, 1);
+    assert_identity(&rows[0], ADA);
+    assert_eq!(rows[0]["groups"], json!(["audit"]));
+    assert_eq!(rows[0]["attempt"], 1);
+    let read = || list(&bearer(&at.vm, JOBS, &tool).send());
+    let recovered = wait::until("next recurring occurrence", WITHIN, POLL, || {
+        let job = find(read(), id(&schedule));
+        (job["last_run"]["state"] == "succeeded").then_some(job)
+    });
+    assert_eq!(recovered["state"], "queued");
+    assert_eq!(recovered.get("reason"), Some(&Value::Null));
+    assert_eq!(
+        recovered["last_run"]["request"],
+        rows[0]["identity"]["request"]
+    );
+    at.assert_none_in_log(&[tool], "Job authorization");
+}
+
+#[test]
+fn an_unreadable_browser_session_defers_a_retry_and_preserves_the_first_attempt() {
+    let (at, db) = connected();
+    let sql = admin::platform_sql(&at.vm);
+    let mut browser = at.browser_as(ADA);
+    at.sign_in(&mut browser, APP, "/");
+    let began = Instant::now();
+    at.get_json(&mut browser, APP, "/retry").expect_status(200);
+    let first = attempts(&db, 1);
+    assert_identity(&first[0], ADA);
+    assert_eq!(first[0]["groups"], json!(["finance"]));
+    wait::until("first failure", WITHIN, POLL, || {
+        sql.value("SELECT 1 FROM jobs WHERE retry AND attempt=1 AND state='queued'")
+    });
+    let original = occurrence(&sql);
+    sql.batch("ALTER TABLE sessions RENAME TO unavailable_sessions");
+    at.provider.set_groups(ADA, &["audit"]);
+    assert_deferred(&sql, &original, "authorization-unavailable");
+    wait_past(began, Duration::from_secs(2));
+    assert_eq!(observe(&db), first, "retried with no session");
+    sql.batch("ALTER TABLE unavailable_sessions RENAME TO sessions");
+    let rows = attempts(&db, 2);
+    assert_identity(&rows[1], ADA);
+    assert_eq!(rows[1]["groups"], json!(["audit"]));
+    assert_eq!(rows[1]["attempt"], 2);
+    assert_eq!(rows[1]["id"], first[0]["id"]);
+    assert_eq!(rows[1]["scheduledAt"], first[0]["scheduledAt"]);
+    assert_ne!(
+        rows[1]["identity"]["request"],
+        first[0]["identity"]["request"]
+    );
+}
+
+#[test]
+fn an_uncommitted_start_is_not_a_failure_of_the_users_authorization() {
+    let (vm, db) = installed();
+    let api = vm.api_as(&alice());
+    let sql = admin::platform_sql(&vm);
+    // A sequence records the failed start even when its transaction rolls
+    // back. The queue remains writable for the release and next check.
+    sql.batch(
+        "CREATE SEQUENCE start_seen;
+               CREATE FUNCTION refuse_start() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                   PERFORM nextval('start_seen');
+                   RAISE EXCEPTION 'start-fault-marker';
+                 END $$;
+               CREATE TRIGGER refuse_start BEFORE UPDATE ON jobs FOR EACH ROW
+                 WHEN (NEW.state='running') EXECUTE FUNCTION refuse_start()",
+    );
+    let job = submit(&api, &json!({"name":"digest"}));
+    let original = occurrence(&sql);
+    wait::until("attempt to persist start", WITHIN, POLL, || {
+        sql.value("SELECT 1 FROM start_seen WHERE is_called")
+    });
+    assert_deferred(&sql, &original, "");
+    let pending = find(jobs(&api), id(&job));
+    assert_eq!(pending.get("last_run"), Some(&Value::Null));
+    assert_eq!(pending.get("reason"), Some(&Value::Null));
+    assert_eq!(pending["next_at"], job["next_at"]);
+    assert!(!pending.to_string().contains("start-fault-marker"));
+    assert!(observe(&db).is_empty());
+    sql.batch("DROP TRIGGER refuse_start ON jobs");
+    let recovered = state(&api, id(&job), "succeeded");
+    let rows = attempts(&db, 1);
+    assert_identity(&rows[0], &alice().id);
+    assert_eq!(rows[0]["attempt"], 1);
+    assert_eq!(
+        rows[0]["identity"]["request"],
+        recovered["last_run"]["request"]
     );
 }
 

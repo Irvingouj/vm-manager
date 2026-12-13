@@ -5,11 +5,26 @@ use super::*;
 
 pub(crate) const LEASE: Duration = Duration::from_secs(20);
 
+#[derive(Clone, Copy)]
 pub(crate) enum ResultOfRun {
+    Obsolete,
     Succeeded,
     Failed,
     Blocked(Reason),
-    Later(Option<Reason>),
+    Later(Deferral),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Deferral {
+    Authorization,
+    Dispatch,
+}
+
+pub(crate) enum Start {
+    Begun,
+    Obsolete,
+    AuthorityEnded,
+    Deferred(Deferral),
 }
 
 struct Fence {
@@ -222,17 +237,19 @@ impl Claim {
         }).await
     }
 
-    pub(crate) async fn begin(
-        &self,
-        database: &PlatformDatabase,
-        request: &RequestId,
-    ) -> Result<bool, DbError> {
-        within(database, async |client: &mut Client| {
+    pub(crate) async fn begin(&self, database: &PlatformDatabase, request: &RequestId) -> Start {
+        // The pool or the outer timeout can drop this future during any
+        // await. Keep the active operation outside it so a timed-out live
+        // check and an unanswered commit have distinct meanings.
+        let mut failure = Deferral::Dispatch;
+        let result = within(database, async |client: &mut Client| {
             let tx = client.transaction().await?;
             tx.batch_execute(platform_db::statement_timeout(WAIT).sql()).await?;
+            failure = Deferral::Authorization;
             if !self.authority.live(&tx, &self.user).await? {
-                return Ok(false);
+                return Ok(Start::AuthorityEnded);
             }
+            failure = Deferral::Dispatch;
             let begun = tx.execute(
                 "UPDATE jobs SET state=$4, run_id=$5, attempt=$6, request=$7, outcome=$4, reason=NULL,
                   scheduled_at=CASE WHEN retry THEN scheduled_at ELSE next_at END, retry=false, next_at=NULL
@@ -240,8 +257,9 @@ impl Claim {
                 &[&self.fence.id.as_str(), &self.fence.lease.as_str(), &self.fence.revision.stored(), &State::Running, &self.event.id.as_str(), &self.event.attempt.number(), &request.as_str()],
             ).await? == 1;
             tx.commit().await?;
-            Ok(begun)
-        }).await
+            Ok(if begun { Start::Begun } else { Start::Obsolete })
+        }).await;
+        result.unwrap_or(Start::Deferred(failure))
     }
 
     pub(crate) async fn extend(&self, database: &PlatformDatabase) -> Result<bool, DbError> {
@@ -297,8 +315,21 @@ impl Claim {
         let mut reason = None;
         let mut outcome = None;
         let state = match result {
+            ResultOfRun::Obsolete => {
+                // The reservation lost its right to start. Release only
+                // this lease, leaving management's decision intact.
+                tx.execute(
+                    "UPDATE jobs SET lease=NULL, lease_until=NULL WHERE id=$1 AND lease=$2",
+                    &[&self.fence.id.as_str(), &self.fence.lease.as_str()],
+                )
+                .await?;
+                return Ok(());
+            }
             ResultOfRun::Later(why) => {
-                reason = why;
+                reason = match why {
+                    Deferral::Authorization => Some(Reason::AuthorizationUnavailable),
+                    Deferral::Dispatch => None,
+                };
                 State::Queued
             }
             ResultOfRun::Blocked(why) => {

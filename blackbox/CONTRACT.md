@@ -5257,3 +5257,11 @@ Chosen by the agent, the usual invalid-action response (400) also applies to res
 A pause removes the visible next due time. Resume of a pending retry keeps the retry's original earliest start, whether the Job is a one-off or recurring. This holds after restart and repeated management actions. An immediate resume cannot shorten the one- or five-second backoff. When the deadline has passed the retry is due immediately. Do not wait another backoff or a new schedule interval. The original scheduledAt, run id and spent attempt count survive. The User may still cancel at any point.
 
 Chosen by the agent for compatibility, a paused retry from v0.1.8 with no surviving deadline becomes eligible immediately upon successful resume. The scheduled instant alone cannot establish when the attempt failed. Cancelling a paused retry removes its saved deadline along with its payload and authorization.
+
+### Temporary failure to check a Job's authority
+
+When the scheduler cannot read the Job's original tool authorization or browser session, or cannot renew the User's Groups at the provider, it must leave that occurrence queued without dispatch. If the platform database can record this decision, release the reservation and expose `authorization-unavailable` until the next check. Keep the due instant and any prior attempt unchanged. No Application code or effects are allowed on the strength of stale Groups. Check again after the existing bounded delay. A recovered authorization must still identify the original User, with current Groups and access. A definitively expired or revoked sign-in blocks the Job.
+
+A transient failure to persist a start is a different outcome. If no start committed, leave the occurrence eligible for a later check, release the reservation where possible and do not report the failure as an authorization outage. If the result of the write is unknown, recover from durable state. No provider message, credential or database error text enters the Job's metadata.
+
+A reservation made obsolete by management while the final authority check is waiting is a refused start. Preserve the existing 401 status in its request record. It has no right to dispatch, spend an attempt or overwrite the newer decision. This refusal says nothing about whether the User's sign-in is still valid.

@@ -45,3 +45,13 @@ Chosen by the agent for [Keep the retry deadline through pause and immediate res
 For queued work, `check_after` still delays a fresh eligibility check after a transient outage. Paused work needs no such check. Resume requires a live sign-in and current Application access, and dispatch checks eligibility again. Cancellation clears both times. Resuming a blocked Job or a schedule with no retry keeps its existing timing.
 
 v0.1.8 discarded the due time on pause. The scheduled instant records when the occurrence was due and cannot establish when an attempt failed. Treat a paused retry with no saved deadline as due on successful resume. No schema change is needed.
+
+## Unavailable authorization checks, 2026-12-13
+
+Chosen by the agent for [Distinguish temporary Job authorization failure from other failures](https://github.com/Irvingouj/vm-manager/issues/148). A failed lookup of the original tool authorization or browser session, an unavailable provider and an unanswered final check of the live authorization all defer dispatch. Record `authorization-unavailable` when the queue is writable. A definite end of the sign-in still blocks the Job. Every new check must authenticate the original User and obtain current Groups.
+
+A separate dispatch deferral covers a failed start write without attributing it to the User's sign-in. The pool or the outer timeout can cancel the start transaction at any await. The caller retains the active operation across that cancellation. Only the final authorization lookup, including its wait for a share lock, counts as an authorization check in this transaction. An internal typed value carries the cause from Ingress to the scheduler.
+
+When the durable state permits deferral, release the lease and set the next check five seconds ahead. Preserve the occurrence's due time and attempt history. If a commit succeeded but the reply was lost, the locked row is already running. Leave it for lease recovery so the attempt still counts.
+
+A start that updates zero rows has lost its reservation. Its request record retains the existing refusal status of 401. Carry the obsolete reservation as a distinct outcome so the scheduler can release only its own lease. The newer management decision and the User's sign-in remain untouched.
