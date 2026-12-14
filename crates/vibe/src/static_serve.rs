@@ -41,9 +41,10 @@ const UNREADABLE: &str = "a piece of the file could not be read";
 
 /// A body being read: the queue its chunks come on, and the task that reads
 /// them, which the body owns.
+#[derive(Debug)]
 pub(crate) struct Streaming {
     pub chunks: mpsc::Receiver<BodyMessage>,
-    pub reader: OwnedTask,
+    _reader: OwnedTask,
 }
 
 /// The body of `file` for `span`.
@@ -61,7 +62,7 @@ pub(crate) fn body(
     });
     Streaming {
         chunks: queue,
-        reader: task,
+        _reader: task,
     }
 }
 
@@ -214,7 +215,7 @@ pub(crate) fn disk_body(place: PathBuf, span: Span) -> Streaming {
     });
     Streaming {
         chunks: queue,
-        reader: task,
+        _reader: task,
     }
 }
 

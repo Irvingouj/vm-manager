@@ -17,7 +17,7 @@
 //! entry for it, and follows at most five.
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -38,7 +38,7 @@ use super::{
     Activity, Busy, Decision, Failed, MALFORMED, OperationLogFailed, Operations, OperationsBusy,
     Refusal, Said,
 };
-use crate::body_streams::{BodyStreams, StreamId};
+use crate::body_streams::{StreamId, Writer};
 use crate::boundary::BodyMessage;
 use crate::credentials::application::{Hop as Destination, Refused, Sender};
 use crate::log;
@@ -928,17 +928,16 @@ impl Work {
             let Some(streams) = self.in_flight.streams() else {
                 return unavailable();
             };
-            let Some(id) = streams.create() else {
+            let Some(writer) = streams.writer() else {
                 return unavailable();
             };
-            streams.mark_program_fed(id);
+            let id = writer.id();
             let pump = pump(
-                Arc::clone(streams),
-                id,
+                writer,
                 body,
                 connection,
                 holding,
-                Arc::clone(&self.in_flight.bodies),
+                Arc::downgrade(&self.in_flight.bodies),
                 self.deadline(),
             );
             self.in_flight.bodies.hold(id, pump, length);
@@ -983,11 +982,14 @@ fn redirect_location(status: u16, headers: &HeaderMap) -> Option<&str> {
 /// Waits until one second before the request's own end, while the code
 /// still holds the body (a body that was handed to the response to be sent,
 /// or that the request's end ended, is not cut by it).
-async fn cut_at(cap: Option<Instant>, bodies: &Bodies, id: StreamId) {
+async fn cut_at(cap: Option<Instant>, bodies: &Weak<Bodies>, id: StreamId) {
     match cap {
         Some(cap) => {
             tokio::time::sleep_until(cap).await;
-            if bodies.is_ended() || !bodies.holds(id) {
+            if bodies
+                .upgrade()
+                .is_none_or(|bodies| bodies.is_ended() || !bodies.holds(id))
+            {
                 std::future::pending::<()>().await;
             }
         }
@@ -1001,7 +1003,7 @@ async fn cut_at(cap: Option<Instant>, bodies: &Bodies, id: StreamId) {
 async fn held_up<T>(
     wait: impl Future<Output = T>,
     cap: Option<Instant>,
-    bodies: &Bodies,
+    bodies: &Weak<Bodies>,
     id: StreamId,
 ) -> Result<T, HeldUp> {
     tokio::select! {
@@ -1016,10 +1018,9 @@ async fn held_up<T>(
 /// bytes keep being taken: each further piece taken has [`wire::STALL`] to
 /// come, so that a slow taker is waited for and one that takes nothing is
 /// not.
-async fn drained(streams: &BodyStreams, id: StreamId, bodies: &Bodies) {
-    let Some(sender) = streams.feed(id) else {
-        return;
-    };
+async fn drained(writer: &Writer, bodies: &Weak<Bodies>) {
+    let sender = &writer.feed;
+    let id = writer.id();
     loop {
         let free = sender.capacity();
         if free >= sender.max_capacity() {
@@ -1044,15 +1045,15 @@ async fn drained(streams: &BodyStreams, id: StreamId, bodies: &Bodies) {
 /// its `content-length`, no byte for 30 seconds, more than 5 GiB) fails the
 /// stream: never ended as if whole.
 fn pump(
-    streams: Arc<BodyStreams>,
-    id: StreamId,
+    writer: Writer,
     mut body: hyper::body::Incoming,
     mut connection: wire::Connection,
     holding: Holding,
-    bodies: Arc<Bodies>,
+    bodies: Weak<Bodies>,
     cap: Option<Instant>,
 ) -> OwnedTask {
     OwnedTask::spawn(async move {
+        let id = writer.id();
         let mut total: u64 = 0;
         let mut over = false;
         let outcome: Result<(), BodyFailed> = 'read: loop {
@@ -1098,7 +1099,7 @@ fn pump(
                         // sent to) has 30 seconds for each piece: a body on
                         // which no byte moves is failed in either direction.
                         match held_up(
-                            streams.write(id, BodyMessage::Chunk(piece)),
+                            writer.feed.send(BodyMessage::Chunk(piece)),
                             cap,
                             &bodies,
                             id,
@@ -1121,18 +1122,20 @@ fn pump(
         };
         match outcome {
             Ok(()) => {
-                drop(held_up(streams.write(id, BodyMessage::End), None, &bodies, id).await);
+                drop(held_up(writer.feed.send(BodyMessage::End), None, &bodies, id).await);
             }
             Err(reason) => {
                 // What was passed before the failure is taken first, so
                 // that a client being sent the body has had it, head
                 // included, when the connection ends short.
-                drained(&streams, id, &bodies).await;
+                drained(&writer, &bodies).await;
                 // The connection that sends them flushes them before it
                 // gives the failure (`SentStream` is pending once first).
                 drop(
                     held_up(
-                        streams.write(id, BodyMessage::Failure(reason.words().to_owned())),
+                        writer
+                            .feed
+                            .send(BodyMessage::Failure(reason.words().to_owned())),
                         None,
                         &bodies,
                         id,
@@ -1147,9 +1150,11 @@ fn pump(
         // The body's place is given back when it was read to its end, or at
         // once when the stream is closed here (cancelled, or the request
         // over); a body being sent empties as the client takes it.
-        drained(&streams, id, &bodies).await;
-        streams.source_finished(id);
-        bodies.release(id);
+        drained(&writer, &bodies).await;
+        writer.finished();
+        if let Some(bodies) = bodies.upgrade() {
+            bodies.release(id);
+        }
         drop(holding);
     })
 }

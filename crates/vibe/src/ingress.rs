@@ -652,7 +652,7 @@ enum BodyEnd {
 /// response when the response is the body itself, so that a body being sent
 /// goes on being read after the code has ended.
 struct Pump {
-    task: Option<OwnedTask>,
+    task: OwnedTask,
     ended: Arc<Mutex<Option<BodyEnd>>>,
 }
 
@@ -669,21 +669,12 @@ impl Pump {
         let task = OwnedTask::spawn(async move {
             read_body(body, chunks, max, reported, asked).await;
         });
-        Self {
-            task: Some(task),
-            ended,
-        }
+        Self { task, ended }
     }
 
     /// How the body ended, once it has; `None` while it is being read.
     fn ended(&self) -> Option<BodyEnd> {
         *self.ended.lock()
-    }
-
-    /// Takes the task, for a body the response sends itself: it must go on
-    /// feeding the body after the request's code has ended.
-    fn take_task(&mut self) -> Option<OwnedTask> {
-        self.task.take()
     }
 }
 

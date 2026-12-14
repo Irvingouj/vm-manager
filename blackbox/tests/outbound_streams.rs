@@ -8,7 +8,7 @@
 //! the Application's memory: the program's resident memory, sampled while
 //! 64 MiB passes, rises by far less.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use blackbox::body::{
     BodyEnd, CHUNK, Checksum, Framing, MIB, Raw, collect, memory_of, pattern_block, peak_rss_during,
@@ -109,6 +109,45 @@ fn a_post_returning_an_outbound_answer_uses_only_that_streams_length() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_head_response_releases_its_unread_outbound_stream_while_the_client_stays_connected() {
+    let (o, origin) = listed();
+    origin.script(|seen| match seen.path() {
+        "/stalled" => Reply::new(200).stalls_after(100, b"discard", Duration::from_secs(30)),
+        _ => Reply::ok(b"next answer"),
+    });
+    let mut raw = Raw::connect_keep_alive(o.vm.address());
+    let host = o.vm.host_of(APP);
+    let within = Duration::from_secs(5);
+    let began = Instant::now();
+    raw.send_head(
+        "HEAD",
+        &format!("/pass?url={}", origin.url("/stalled")),
+        &host,
+        Some(&bob()),
+        Framing::None,
+        &[],
+    );
+    let head = raw.read_head(within);
+    assert_eq!(head.status, 200, "{head:?}");
+    assert_eq!(origin.the_request().method, "GET");
+    assert!(
+        origin.wait_peer_closed(began, within).is_some(),
+        "the unused GET body still has a reader"
+    );
+    let (next, bytes, end) = raw.exchange(
+        "GET",
+        &format!("/pass?url={}", origin.url("/next")),
+        &host,
+        Some(&bob()),
+        None,
+        within,
+    );
+    assert_eq!(next.status, 200, "{next:?}");
+    assert_eq!(end, BodyEnd::Whole);
+    assert_eq!(bytes, b"next answer");
 }
 
 #[test]

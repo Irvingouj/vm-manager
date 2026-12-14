@@ -119,7 +119,7 @@ impl Ingress {
 fn code_response(
     method: &Method,
     control: Option<SentControl>,
-    mut pump: Option<Pump>,
+    pump: Option<Pump>,
     presentation: &Presentation,
     answer: Answer,
 ) -> Response<Sent> {
@@ -129,7 +129,7 @@ fn code_response(
     // `content-length`, and a body given back is not asked for.
     let bodiless = method == Method::HEAD || matches!(answer.status, 204 | 304);
     let answer_length = match &answer.body {
-        AnswerBody::Streamed { length, .. } => *length,
+        AnswerBody::Streamed(stream) => stream.length(),
         AnswerBody::Whole(_) => None,
     };
     // What a `HEAD` says of the length the same `GET` would
@@ -152,34 +152,14 @@ fn code_response(
         })
         .flatten();
     let mut response = match answer.body {
-        AnswerBody::Whole(_) if bodiless => Response::new(Sent::Whole(Full::new(Bytes::new()))),
+        _ if bodiless => Response::new(Sent::Whole(Full::new(Bytes::new()))),
         AnswerBody::Whole(body) => Response::new(Sent::Whole(Full::new(body))),
-        AnswerBody::Streamed { .. } if bodiless => {
-            // Not asked for: the runtime closed the stream, and
-            // the pump (not moved into the response) is dropped
-            // with the request, so nothing is read from the
-            // client.
-            Response::new(Sent::Whole(Full::new(Bytes::new())))
-        }
-        AnswerBody::Streamed { chunks, held, .. } => {
-            // A body the host itself feeds, which the code did
-            // not read: the host sends it, and what feeds it
-            // goes on past the request's code — the connection's
-            // own pump for the request's body given back, the
-            // file's pump taken over by the answer for a
-            // Storage file's. The connection watches the sending
-            // (see crate::sent).
-            let mut owned = held;
-            if let Some(task) = pump.as_mut().and_then(Pump::take_task) {
-                owned.push(task);
-            }
-            Response::new(Sent::Stream(SentStream::new(
-                chunks,
-                control,
-                Some(Arc::clone(&presentation.stop)),
-                owned,
-            )))
-        }
+        AnswerBody::Streamed(stream) => Response::new(Sent::Stream(SentStream::application(
+            stream,
+            pump.map(|pump| pump.task),
+            control,
+            Arc::clone(&presentation.stop),
+        ))),
     };
     *response.status_mut() =
         StatusCode::from_u16(answer.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);

@@ -192,3 +192,24 @@ For [Passing a partially read body to another call](https://github.com/Irvingouj
 | Competing reader and Storage put including setup, seconds | 3.79 (3.79–3.89) | 3.59 (3.54–3.69) |
 
 The resident ranges overlap. The fixture times include startup, disk activity and assertions. The new partial-read tests check exact bytes and headers at the destination, which v0.1.8 could not deliver. Local logs are `/tmp/vm-functional/108-stream-compare.log` and `108-final.log`.
+
+## Sending an unread response
+
+For [Transfer response stream ownership beyond Application execution](https://github.com/Irvingouj/vm-manager/issues/161), repeat the engine and heap comparisons above in three alternating pairs. Also run `outbound_streams` filtered to `an_answer_of_64_mib_given_back_as_the_response` and `body_response` filtered to `a_200_mib_body_given_back_unread` with one test thread per file through `scripts/test-capped.sh`. The first test measures two responses per run, returned directly and wrapped by Application code. The second echoes a request with a stated length. The new POST regression is separate because it fails on v0.1.8.
+
+| Median (range) | v0.1.8 | Single response owner |
+| --- | --- | --- |
+| Peak resident growth, 64 MiB outbound answer, MiB | 5.44 (4.16–6.09) | 3.32 (2.90–4.05) |
+| Both 64 MiB responses including setup, s | 7.09 (7.04–7.14) | 6.98 (6.93–6.98) |
+| 200 MiB echo including setup, s | 9.30 (9.25–9.35) | 9.20 (9.20–9.25) |
+| Warm median, ms | 6.696 (6.383–6.762) | 6.828 (6.424–7.040) |
+| Warm p95, ms | 7.315 (7.011–7.446) | 7.733 (7.085–7.827) |
+| Idle engine resident plus swap, bytes | 48,943,104 (48,906,240–49,217,536) | 49,995,776 (49,942,528–50,167,808) |
+| Serving process growth with 388 held requests, MiB | 19 (19–19) | 19 (19–19) |
+| Refusing the next request, ms | 0.400 (0.399–0.668) | 0.473 (0.452–0.483) |
+| Serving another Application, ms | 11.758 (11.071–11.768) | 11.447 (11.054–11.564) |
+| Disable reply to held reply, ms | 2.030 (1.315–2.292) | 1.811 (1.432–2.155) |
+| Recorded heap changes | 67,328 (66,816–67,328) | 66,048 (65,792–66,048) |
+| Positive size changes | 36,976 (36,640–36,990) | 36,220 (36,090–36,224) |
+
+The streamed answer no longer needs a second queue and forwarding task. Peak growth was lower on all six outbound observations. A queue held up to 1 MiB of chunks. Sampling, allocator retention and the other changes since v0.1.8 also affect the difference. The idle engine remained about 1 MiB larger. The warm latency ranges overlap. Heap counts are the same buffered whole-fixture proxy used above. Local logs are `/tmp/vm-functional/161-compare.log`, `161-heap.log` and `161-stream-compare.log`.

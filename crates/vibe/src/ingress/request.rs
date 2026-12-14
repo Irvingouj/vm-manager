@@ -260,7 +260,7 @@ impl Ingress {
             (Some(span), &Method::GET) if span.length > 0 => {
                 // The stream keeps its own file metadata and stop signal
                 // after the request and its admission have gone away.
-                let crate::static_serve::Streaming { chunks, reader } = match from {
+                let file = match from {
                     StaticFrom::Database(name) => crate::static_serve::body(
                         Arc::clone(&self.registry),
                         name.clone(),
@@ -269,11 +269,10 @@ impl Ingress {
                     ),
                     StaticFrom::Disk(place) => crate::static_serve::disk_body(place, span),
                 };
-                Response::new(Sent::Stream(SentStream::new(
-                    chunks,
+                Response::new(Sent::Stream(SentStream::static_file(
+                    file,
                     parts.extensions.get::<SentControl>().cloned(),
-                    Some(Arc::clone(stop)),
-                    vec![reader],
+                    Arc::clone(stop),
                 )))
             }
             _ => Response::new(Sent::Whole(Full::new(Bytes::new()))),

@@ -28,11 +28,12 @@
 //       as /read, a pause before each chunk
 //   /get-unread { resource, key }
 //       get; the body not read: { answer: { ok: <metadata>, isStream } }
-//   /serve { resource, key, contentLength, headers }
+//   /serve { resource, key, contentLength, headers, leaveOpen }
 //       get; the body given back unread as the response, with the
 //       content-length the code names when one is given and the other
 //       headers of `headers` (the platform sets its own framing for a
-//       file); 404 when no file
+//       file); 404 when no file. With leaveOpen, open that second file
+//       and a transaction and return without closing either.
 //   /read-stall { resource, key, pauseMs }
 //       as /read, but one pause only, of pauseMs, after the first chunk:
 //       a body that is not nearly all in a buffer of the host's yet when
@@ -245,6 +246,12 @@ globalThis.default = {
       case "/serve": {
         const answer = await call("storage.get", { resource: b.resource, key: b.key });
         if (!answer || !answer.ok) return json({ answer }, 404);
+        if (b.leaveOpen) {
+          const other = await call("storage.get", { resource: b.resource, key: b.leaveOpen });
+          if (!other.ok) return json({ other }, 500);
+          const began = await call("tx.begin", { own: true, as: "application", access: "write" });
+          if (!began.ok?.tx) return json({ began }, 500);
+        }
         const headers = { "content-type": answer.ok.content_type, ...(b.headers || {}) };
         if (b.contentLength !== undefined) headers["content-length"] = String(b.contentLength);
         return new Response(answer.ok.body, { headers });

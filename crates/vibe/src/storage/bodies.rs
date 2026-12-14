@@ -100,6 +100,7 @@ pub enum Place {
 /// A body pump the request's registry owns, and what the answer needs to
 /// send the body itself: the task, and the file's size (the
 /// `content-length` the platform states for a body it sends).
+#[derive(Debug)]
 pub struct Held {
     pub task: OwnedTask,
     pub length: Option<u64>,

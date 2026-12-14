@@ -1,12 +1,8 @@
 //! A body the program sends to a client: whole in hand, or streamed.
 //!
-//! Every answer but one is whole: the Application's `Response` collected in
-//! the runner, at most 8 MiB, the platform's own pages and JSON. The one
-//! body that streams is a body the host itself feeds and the Application's
-//! code did not read — today the request's own body given back
-//! (`new Response(request.body)`) — sent from the connection to the client
-//! chunk by chunk, after the code has ended if need be
-//! (blackbox/CONTRACT.md, "What an Application is handed").
+//! A streamed answer sends an unread request body, Storage file or outbound
+//! answer, or a static file. All use the original bounded queue. The source
+//! waits on that queue when the connection stops reading.
 //!
 //! **A body being sent is ended early, the connection closed without a clean
 //! end**, when the client takes no byte for [`NO_BYTE`], when the Application
@@ -15,16 +11,10 @@
 //! [`SentStream`] owns the watchdog that watches the first two; the connection
 //! is ended by [`SentControl::cut`], which [`crate::server`] selects on.
 //!
-//! **Ownership.** Every task here is owned: the watchdog and the body's
-//! source pump (handed in as [`OwnedTask`]s) are aborted when the
-//! [`SentStream`] is dropped, which happens when the connection has sent the
-//! body, or has gone, or has been cut.
-//!
-//! **Bounds.** The chunks come from the runner through a bounded channel
-//! (16 chunks, the runtime's `stream_buffer_size`), each chunk at most
-//! 64 KiB (vendor/VENDORED.md, patch 7): at most about 1 MiB of one body is
-//! held between the source and the connection, however large the body is.
-//! The body is never collected here.
+//! The response owns its source and watchdog. Dropping it aborts both.
+//! An Application stream holds at most 17 messages (the program queue
+//! including the extra place), a static file four. Each piece is at
+//! most 64 KiB.
 
 use std::io;
 use std::pin::Pin;
@@ -35,10 +25,15 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::body::{Body, Frame, SizeHint};
-use tokio::sync::{mpsc, watch};
+#[cfg(test)]
+use tokio::sync::mpsc;
+use tokio::sync::watch;
 
+use crate::body_streams::{BodyStreams, ResponseReader, StreamId};
 use crate::boundary::BodyMessage;
 use crate::registry::Stop;
+use crate::static_serve::Streaming;
+use crate::storage::bodies::{Bodies, Held};
 use crate::task::OwnedTask;
 
 /// How long a client may take no byte of a body being sent before its
@@ -123,50 +118,143 @@ enum Flow {
     Ended,
 }
 
-/// The body the host itself feeds, as the connection sends it.
+/// One unread Application response. Only its own source can supply its
+/// length. Its reader and source always move and end together.
+#[derive(Debug)]
+pub struct ResponseStream {
+    chunks: ResponseReader,
+    source: Source,
+}
+
+#[derive(Debug)]
+enum Source {
+    Request { length: Option<u64> },
+    // The pump and length of a Storage file or outbound answer.
+    Supplied(Held),
+}
+
+impl ResponseStream {
+    pub(crate) fn take(
+        streams: &Arc<BodyStreams>,
+        stream: StreamId,
+        bodies: &Bodies,
+        request_length: Option<u64>,
+    ) -> Option<Self> {
+        let chunks = streams.take_response(stream)?;
+        let source = if chunks.is_request() {
+            Source::Request {
+                length: request_length,
+            }
+        } else {
+            Source::Supplied(bodies.take_for_sending(stream)?)
+        };
+        Some(Self { chunks, source })
+    }
+
+    pub fn length(&self) -> Option<u64> {
+        match &self.source {
+            Source::Request { length } => *length,
+            Source::Supplied(held) => held.length,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Sending {
+    Application {
+        stream: ResponseStream,
+        // Only an echo still needs to read the client's input.
+        _input: Option<OwnedTask>,
+    },
+    Static(Streaming),
+    #[cfg(test)]
+    Bare(mpsc::Receiver<BodyMessage>),
+}
+
+impl Sending {
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<BodyMessage>> {
+        match self {
+            Self::Application { stream, .. } => stream.chunks.poll_recv(cx),
+            Self::Static(file) => file.chunks.poll_recv(cx),
+            #[cfg(test)]
+            Self::Bare(chunks) => chunks.poll_recv(cx),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Watching {
+    progress: watch::Sender<Instant>,
+    control: SentControl,
+    _watchdog: OwnedTask,
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        // The connection's life limit starts again.
+        self.control.done();
+    }
+}
+
+/// The original reader, its source and the connection watchdog.
 #[derive(Debug)]
 pub struct SentStream {
-    /// The chunks, from the runner: at most 16 in the channel (the
-    /// runtime's bound), each at most 64 KiB; an error ends the connection
-    /// without a clean end.
-    chunks: mpsc::Receiver<BodyMessage>,
+    sending: Sending,
     flow: Flow,
-    /// When the last chunk was handed to the connection's writes: the
-    /// watchdog's clock (see [`NO_BYTE`]).
-    progress: watch::Sender<Instant>,
-    /// The connection this body is sent on, to say the sending has ended.
-    control: Option<SentControl>,
-    /// Tasks this body owns and ends with it: the watchdog, and the pump
-    /// that feeds the body's source.
-    owned: Vec<OwnedTask>,
+    watching: Option<Watching>,
 }
 
 impl SentStream {
-    /// A body sent chunk by chunk. `owned` are the tasks that end with it
-    /// (its source pump); with `control` and `stop`, the connection is
-    /// watched and cut when the client takes no byte for [`NO_BYTE`] or the
-    /// Application is disabled.
-    pub fn new(
-        chunks: mpsc::Receiver<BodyMessage>,
+    pub(crate) fn application(
+        stream: ResponseStream,
+        input: Option<OwnedTask>,
         control: Option<SentControl>,
-        stop: Option<Arc<Stop>>,
-        mut owned: Vec<OwnedTask>,
+        stop: Arc<Stop>,
     ) -> Self {
-        let (progress, clock) = watch::channel(Instant::now());
-        if let Some(control) = &control {
-            // The connection's life limit waits while this body is sent
-            // (crate::server): said before the response is handed over.
-            control.sending();
-            if let Some(stop) = stop {
-                owned.push(watchdog(control.clone(), stop, clock));
-            }
-        }
-        Self {
-            chunks,
-            flow: Flow::Flushed,
-            progress,
+        let input = input.filter(|_| matches!(stream.source, Source::Request { .. }));
+        Self::new(
+            Sending::Application {
+                stream,
+                _input: input,
+            },
             control,
-            owned,
+            stop,
+        )
+    }
+
+    pub(crate) fn static_file(
+        file: Streaming,
+        control: Option<SentControl>,
+        stop: Arc<Stop>,
+    ) -> Self {
+        Self::new(Sending::Static(file), control, stop)
+    }
+
+    fn new(sending: Sending, control: Option<SentControl>, stop: Arc<Stop>) -> Self {
+        let watching = control.map(|control| {
+            let (progress, clock) = watch::channel(Instant::now());
+            // Suspend the connection's life limit before handing it the body.
+            control.sending();
+            let task = watchdog(control.clone(), stop, clock);
+            Watching {
+                progress,
+                control,
+                _watchdog: task,
+            }
+        });
+        Self {
+            sending,
+            flow: Flow::Flushed,
+            watching,
+        }
+    }
+
+    #[cfg(test)]
+    fn unwatched(chunks: mpsc::Receiver<BodyMessage>) -> Self {
+        Self {
+            sending: Sending::Bare(chunks),
+            flow: Flow::Flushed,
+            watching: None,
         }
     }
 }
@@ -189,7 +277,7 @@ impl Body for SentStream {
             Flow::Ended => return Poll::Ready(None),
             Flow::Flushed | Flow::Unflushed => {}
         }
-        match this.chunks.poll_recv(cx) {
+        match this.sending.poll_recv(cx) {
             Poll::Pending => {
                 this.flow = Flow::Flushed;
                 Poll::Pending
@@ -197,7 +285,9 @@ impl Body for SentStream {
             Poll::Ready(Some(BodyMessage::Chunk(bytes))) => {
                 this.flow = Flow::Unflushed;
                 // A change the watchdog sees; nothing waits on the send.
-                let _ = this.progress.send_replace(Instant::now());
+                if let Some(watching) = &this.watching {
+                    watching.progress.send_replace(Instant::now());
+                }
                 Poll::Ready(Some(Ok(Frame::data(bytes))))
             }
             // The source said the body ended whole: the one clean end.
@@ -228,19 +318,6 @@ impl Body for SentStream {
 
     fn is_end_stream(&self) -> bool {
         false
-    }
-}
-
-impl Drop for SentStream {
-    fn drop(&mut self) {
-        if let Some(control) = &self.control {
-            // The sending is over (sent, failed, or the connection went):
-            // the connection's life limit starts again.
-            control.done();
-        }
-        // End the tasks this body owns: the watchdog, and the pump that
-        // feeds the body's source.
-        self.owned.clear();
     }
 }
 
@@ -399,7 +476,7 @@ mod tests {
     #[tokio::test]
     async fn a_streamed_body_sends_its_chunks_and_says_when_it_is_over() {
         let (tx, rx) = mpsc::channel(4);
-        let stream = SentStream::new(rx, None, None, Vec::new());
+        let stream = SentStream::unwatched(rx);
         tx.send(BodyMessage::Chunk(Bytes::from_static(b"one")))
             .await
             .unwrap();
@@ -423,7 +500,7 @@ mod tests {
     #[tokio::test]
     async fn a_channel_that_closes_with_no_end_is_a_body_that_ended_early() {
         let (tx, rx) = mpsc::channel(4);
-        let mut body = Sent::Stream(SentStream::new(rx, None, None, Vec::new()));
+        let mut body = Sent::Stream(SentStream::unwatched(rx));
         tx.send(BodyMessage::Chunk(Bytes::from_static(b"one")))
             .await
             .unwrap();
@@ -436,7 +513,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_source_fails_the_body() {
         let (tx, rx) = mpsc::channel(4);
-        let mut body = Sent::Stream(SentStream::new(rx, None, None, Vec::new()));
+        let mut body = Sent::Stream(SentStream::unwatched(rx));
         tx.send(BodyMessage::Failure(
             "the request's body stalled".to_owned(),
         ))
@@ -449,7 +526,7 @@ mod tests {
     #[tokio::test]
     async fn a_failure_right_behind_a_chunk_is_never_a_clean_end() {
         let (tx, rx) = mpsc::channel(4);
-        let mut body = Sent::Stream(SentStream::new(rx, None, None, Vec::new()));
+        let mut body = Sent::Stream(SentStream::unwatched(rx));
         tx.send(BodyMessage::Chunk(Bytes::from_static(b"one")))
             .await
             .unwrap();

@@ -9,9 +9,10 @@ use crate::executor::{Cancelled, GiveUp};
 use crate::opening::Opened;
 use crate::outbound::Turns;
 use crate::registry::{ApplicationName, Declared, Serving, Stop};
+use crate::sent::ResponseStream;
 use crate::serving::Subject;
 use crate::sign_in::ChosenTestUser;
-use crate::storage::bodies::{Bodies, EndSignal, Held};
+use crate::storage::bodies::{Bodies, EndSignal};
 use crate::user::User;
 
 /// The Trusted context and declared input length. A load carries its
@@ -167,8 +168,13 @@ impl InFlight {
         self.ends.get().copied()
     }
 
-    pub(crate) fn take_for_sending(&self, stream: u64) -> Option<Held> {
-        self.bodies.take_for_sending(stream)
+    pub(crate) fn take_for_sending(&self, stream: u64) -> Option<ResponseStream> {
+        ResponseStream::take(
+            self.streams()?,
+            stream,
+            &self.bodies,
+            self.facts.content_length,
+        )
     }
 
     pub(crate) fn end_puts(&self) {
@@ -180,11 +186,11 @@ impl InFlight {
         self.transactions.end();
     }
 
-    pub(crate) fn end(&self, response_stream: Option<u64>) {
+    pub(crate) fn end(&self) {
         self.end_transactions();
         self.bodies.end();
         if let Some(streams) = self.streams() {
-            streams.end_except(response_stream);
+            streams.end();
         }
     }
 

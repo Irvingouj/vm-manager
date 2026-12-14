@@ -1,3 +1,27 @@
+//! A response consumer can inspect the length of a transferred stream.
+//!
+//! ```
+//! use vibe::runner::AnswerBody;
+//!
+//! fn consume(body: AnswerBody) {
+//!     if let AnswerBody::Streamed(stream) = body {
+//!         let _length: Option<u64> = stream.length();
+//!     }
+//! }
+//! ```
+//!
+//! The reader stays with the owner responsible for ending its pumps.
+//!
+//! ```compile_fail,E0616
+//! use vibe::runner::AnswerBody;
+//!
+//! fn consume(body: AnswerBody) {
+//!     if let AnswerBody::Streamed(stream) = body {
+//!         let _reader = stream.chunks;
+//!     }
+//! }
+//! ```
+//!
 //! The program side of one Application request.
 //!
 //! It owns the request, the Gateway calls, logs, transactions, bodies and
@@ -79,16 +103,7 @@ pub enum AnswerBody {
     /// The whole body, at most `response-size` (crate::limits).
     Whole(Bytes),
     /// A body the host itself feeds, given back unread.
-    Streamed {
-        /// The connection's channel (`crate::sent` takes it): its end is
-        /// said (`BodyMessage::End`); a failure, a source gone or a close
-        /// with no word is a body that ended early.
-        chunks: mpsc::Receiver<boundary::BodyMessage>,
-        /// What feeds the body and must outlive the request's code.
-        held: Vec<OwnedTask>,
-        /// The length the platform states, when it knows one.
-        length: Option<u64>,
-    },
+    Streamed(crate::sent::ResponseStream),
 }
 
 /// Only this execution's attribution, observation and stream lifetime
@@ -287,6 +302,8 @@ impl RequestRunner {
             serving,
             invocation,
         } = prepared;
+        let end_guard = RequestEndGuard { in_flight };
+        let in_flight = &end_guard.in_flight;
         let presentation = Presentation::new(&in_flight.facts, &in_flight.stop);
         let collected = Arc::clone(&presentation.observation.collected);
         let complete = |outcome| Completed {
@@ -294,14 +311,12 @@ impl RequestRunner {
             outcome,
         };
         if in_flight.stop.is_stopped() {
-            end_request(&in_flight);
             return complete(Outcome::Stopped { given: false });
         }
         // Its Application's share first, then the program's room: never
         // waited for. A refusal for the share writes its `share-full`.
         let Some(share) = self.request_shares.try_place(&serving.application) else {
             self.request_shares.refused(&serving.application);
-            end_request(&in_flight);
             return complete(Outcome::RetryAfter(BUSY_RETRY));
         };
         let permit = match Arc::clone(&self.program_slots).try_acquire_owned() {
@@ -310,7 +325,6 @@ impl RequestRunner {
                 _share: share,
             },
             Err(_) => {
-                end_request(&in_flight);
                 return complete(Outcome::RetryAfter(BUSY_RETRY));
             }
         };
@@ -324,7 +338,6 @@ impl RequestRunner {
         let Some((request, request_body)) =
             split_request(invocation, in_flight.facts.application(), &streams)
         else {
-            end_request(&in_flight);
             return complete(Outcome::Failed);
         };
         in_flight.attach_streams(streams);
@@ -353,7 +366,7 @@ impl RequestRunner {
             body: request_body,
         };
         let program = Arc::new(RequestProgram::new(
-            Arc::clone(&in_flight),
+            Arc::clone(in_flight),
             Arc::clone(&self.gateway),
             collected,
         ));
@@ -368,7 +381,6 @@ impl RequestRunner {
                 in_flight.facts.request.to_string(),
             )
         });
-        let end_guard = RequestEndGuard::new(in_flight);
         let task = OwnedTask::spawn(async move {
             let result = RequestTask {
                 engine,
@@ -427,24 +439,9 @@ struct Room {
 /// task is dropped first, by its drop.
 struct RequestEndGuard {
     in_flight: Arc<InFlight>,
-    active: bool,
 }
 
 impl RequestEndGuard {
-    fn new(in_flight: Arc<InFlight>) -> Self {
-        Self {
-            in_flight,
-            active: true,
-        }
-    }
-
-    fn finish(&mut self, response_stream: Option<u64>) {
-        if self.active {
-            self.active = false;
-            self.in_flight.end(response_stream);
-        }
-    }
-
     fn end_transactions(&self) {
         self.in_flight.end_transactions();
     }
@@ -485,7 +482,7 @@ impl Drop for LoanGuard {
 
 impl Drop for RequestEndGuard {
     fn drop(&mut self) {
-        self.finish(None);
+        end_request(&self.in_flight);
     }
 }
 
@@ -501,13 +498,12 @@ impl RequestTask {
             request,
             program,
             permit,
-            mut end_guard,
+            end_guard,
         } = self;
         let facts = &end_guard.in_flight.facts;
         let collected = &program.collected;
         let stop = &end_guard.in_flight.stop;
         if stop.is_stopped() {
-            end_guard.finish(None);
             return Outcome::Stopped { given: false };
         }
         // The guard and cancellation messages each own the request id
@@ -540,7 +536,6 @@ impl RequestTask {
                 SubmitError::NotLoaded => {
                     let retry_request = failure.request;
                     if stop.is_stopped() {
-                        end_guard.finish(None);
                         return Outcome::Stopped { given: false };
                     }
                     let code = VersionCode {
@@ -548,7 +543,6 @@ impl RequestTask {
                         code: serving.bundle.to_string(),
                     };
                     if let Err(error) = engine.load_version(code, limit).await {
-                        end_guard.finish(None);
                         if let LoadError::RetryAfter(seconds) = error {
                             return Outcome::RetryAfter(seconds);
                         }
@@ -556,12 +550,10 @@ impl RequestTask {
                         return Outcome::Failed;
                     }
                     if stop.is_stopped() {
-                        end_guard.finish(None);
                         return Outcome::Stopped { given: false };
                     }
                     let remaining = limit.saturating_duration_since(tokio::time::Instant::now());
                     if remaining.is_zero() {
-                        end_guard.finish(None);
                         // Loading the Version took the request's whole limit.
                         log_engine_failure(
                             &serving.application,
@@ -575,19 +567,15 @@ impl RequestTask {
                     request = retry_request;
                 }
                 SubmitError::Busy => {
-                    end_guard.finish(None);
                     return Outcome::RetryAfter(BUSY_RETRY);
                 }
                 SubmitError::RetryAfter(seconds) => {
-                    end_guard.finish(None);
                     return Outcome::RetryAfter(seconds);
                 }
                 SubmitError::Stopped => {
                     if stop.is_stopped() {
-                        end_guard.finish(None);
                         return Outcome::Stopped { given: false };
                     }
-                    end_guard.finish(None);
                     return Outcome::Failed;
                 }
             }
@@ -619,7 +607,6 @@ impl RequestTask {
                     // its time: it is ended at its time.
                     engine.end(request_id.to_string());
                     drop(permit);
-                    end_guard.finish(None);
                     return ended_at(collected, EndLimit::Time);
                 }
                 () = async {
@@ -630,7 +617,6 @@ impl RequestTask {
                     }
                 } => {
                     drop(permit);
-                    end_guard.finish(None);
                     return Outcome::Stopped { given };
                 }
             };
@@ -639,7 +625,6 @@ impl RequestTask {
             };
             let Some(event) = event else {
                 drop(permit);
-                end_guard.finish(None);
                 return if stop_deadline.is_some() {
                     Outcome::Stopped { given }
                 } else {
@@ -679,17 +664,11 @@ impl RequestTask {
                             | EngineEnd::Loaded(_)
                             | EngineEnd::ProcessEnded(_) => true,
                         };
-                        end_guard.finish(None);
                         return Outcome::Stopped {
                             given: stopped_given,
                         };
                     }
-                    let Concluded {
-                        outcome,
-                        response_stream,
-                    } = outcome(ended, collected, &program);
-                    end_guard.finish(response_stream);
-                    return outcome;
+                    return outcome(ended, collected, &program);
                 }
             }
         }
@@ -892,14 +871,7 @@ fn record_uncaught(facts: &Facts, collected: &Collected, reason: &str, cut: Cut)
 /// signal every operation it left under way is given up by (also what the
 /// races below the seam end a request with, `race_tests`).
 fn end_request(in_flight: &InFlight) {
-    in_flight.end(None);
-}
-
-/// How the engine's end is answered, and the stream of the answer's body
-/// that outlives the request, when there is one.
-struct Concluded {
-    outcome: Outcome,
-    response_stream: Option<u64>,
+    in_flight.end();
 }
 
 /// The headers the Application's code gave, read as names and values; one
@@ -915,51 +887,30 @@ fn code_headers(code: Vec<HeaderText>) -> Vec<(HeaderName, HeaderValue)> {
         .collect()
 }
 
-fn outcome(ended: EngineEnd, collected: &Collected, program: &RequestProgram) -> Concluded {
+fn outcome(ended: EngineEnd, collected: &Collected, program: &RequestProgram) -> Outcome {
     match ended {
         EngineEnd::Answered(answer) => {
-            let (body, response_stream) = match answer.body {
-                EngineAnswerBody::Whole(bytes) => (AnswerBody::Whole(bytes), None),
+            let body = match answer.body {
+                EngineAnswerBody::Whole(bytes) => AnswerBody::Whole(bytes),
                 EngineAnswerBody::Unread { stream } => {
                     let Some(body) = program.take_stream(stream) else {
-                        return Concluded {
-                            outcome: Outcome::Failed,
-                            response_stream: None,
-                        };
+                        return Outcome::Failed;
                     };
-                    (body, Some(stream))
+                    body
                 }
             };
-            Concluded {
-                outcome: Outcome::Answered(Answer {
-                    status: answer.status,
-                    headers: code_headers(answer.headers),
-                    body,
-                }),
-                response_stream,
-            }
+            Outcome::Answered(Answer {
+                status: answer.status,
+                headers: code_headers(answer.headers),
+                body,
+            })
         }
-        EngineEnd::Limit(limit) => Concluded {
-            outcome: ended_at(collected, limit),
-            response_stream: None,
-        },
-        // Every request under way in an engine process that ended for its
-        // memory is ended at `memory`.
-        EngineEnd::ProcessEnded(ProcessEnd::Memory) => Concluded {
-            outcome: ended_at(collected, EndLimit::Memory),
-            response_stream: None,
-        },
-        // A load's end never answers a request.
+        EngineEnd::Limit(limit) => ended_at(collected, limit),
+        EngineEnd::ProcessEnded(ProcessEnd::Memory) => ended_at(collected, EndLimit::Memory),
         EngineEnd::Failed | EngineEnd::Loaded(_) | EngineEnd::ProcessEnded(ProcessEnd::Fault) => {
-            Concluded {
-                outcome: Outcome::Failed,
-                response_stream: None,
-            }
+            Outcome::Failed
         }
-        EngineEnd::Stopped { given } => Concluded {
-            outcome: Outcome::Stopped { given },
-            response_stream: None,
-        },
+        EngineEnd::Stopped { given } => Outcome::Stopped { given },
     }
 }
 

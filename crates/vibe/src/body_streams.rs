@@ -18,9 +18,9 @@
 //! a bound of its own refuses it first: 16 files open at once,
 //! "Storage: Bounds"; the calls a request has not had answered; the streams
 //! the engine lets the code make):
-//! - a stream holds at most [`QUEUE`] pieces and one place more, kept for
-//!   its end or its failure; a writer waits for room (the writer's own
-//!   bound on the wait is its business: every writer here has one);
+//! - a stream holds up to [`QUEUE`] + 1 messages. The extra place lets an
+//!   end or a failure follow 16 pieces immediately. It also accepts a 17th
+//!   piece. When full, the writer waits for room under its own bound.
 //! - at most [`MAX_OPEN`] streams are open at once in a request: one more
 //!   is not made ([`BodyStreams::create`] answers none, as when no number
 //!   is left), and the caller refuses what needed it;
@@ -47,7 +47,7 @@
 //! 1,024 calls not yet answered, 16 bodies each.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
@@ -58,9 +58,8 @@ use crate::task::OwnedTask;
 /// A stream's number in its request, as the protocol carries it.
 pub type StreamId = u64;
 
-/// The pieces a stream holds before its writer waits: 16 (and one place
-/// more, for its end or its failure: a stream has one writer, and an end
-/// that does not fit is a reader waiting for a body that ended).
+/// A queue has this many places plus one for the next message, whether
+/// a piece, an end or a failure.
 pub const QUEUE: usize = 16;
 
 /// The most streams open at once in one request.
@@ -92,15 +91,6 @@ pub enum WriteError {
     /// The stream's reader is gone.
     #[error("the stream's reader is gone")]
     Closed,
-}
-
-/// Who feeds a stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fed {
-    /// The program: a file's body, an answer's body, the request's own.
-    ByProgram,
-    /// The code (through the engine process), or not said.
-    Otherwise,
 }
 
 /// Taking the reader also determines whether a whole-body length applies.
@@ -148,30 +138,114 @@ impl Taken {
     }
 }
 
+/// A pump takes the sole sender. Retaining another sender here would
+/// hide a pump that exits without a terminal message.
+enum Sender {
+    Guest(Feed),
+    Program,
+    Closed,
+}
+
 struct Entry {
-    feed: Option<Feed>,
+    feed: Sender,
     reader: Reader,
-    fed: Fed,
+}
+
+/// A program source owns its sender. It can finish its table entry
+/// without keeping the other entries or the request alive.
+pub(crate) struct Writer {
+    stream: StreamId,
+    streams: Weak<BodyStreams>,
+    pub(crate) feed: Feed,
+}
+
+impl Writer {
+    pub(crate) fn id(&self) -> StreamId {
+        self.stream
+    }
+
+    /// A file or outbound pump calls this after its reader has drained.
+    /// The request body stays available until the end of the request.
+    pub(crate) fn finished(self) {
+        if let Some(streams) = self.streams.upgrade() {
+            streams.source_finished(self.stream);
+        }
+    }
+}
+
+/// Only one reader can cross from execution to the client. The writer is
+/// no longer available to calls or cancellation through the open table.
+enum Handoff {
+    Open,
+    Sending(StreamId),
+    Closed,
+}
+
+#[derive(Debug)]
+pub(crate) struct ResponseReader {
+    streams: Weak<BodyStreams>,
+    stream: StreamId,
+    chunks: Chunks,
+    /// The bridge from Ingress travels only with the request's own reader.
+    request: Option<OwnedTask>,
+}
+
+impl ResponseReader {
+    pub(crate) fn is_request(&self) -> bool {
+        self.request.is_some()
+    }
+
+    pub(crate) fn poll_recv(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<BodyMessage>> {
+        self.chunks.poll_recv(cx)
+    }
+}
+
+impl Drop for ResponseReader {
+    fn drop(&mut self) {
+        if let Some(streams) = self.streams.upgrade() {
+            streams.finish_response(self.stream);
+        }
+    }
+}
+
+struct RequestPump {
+    stream: StreamId,
+    task: OwnedTask,
 }
 
 struct State {
     /// The next number; 0 is never one, and the last one is never given.
     next: StreamId,
     open: HashMap<StreamId, Entry>,
+    handoff: Handoff,
     /// The numbers of streams the code made, for the request's whole life.
     guest: HashSet<StreamId>,
     /// The request's own body's stream, when it has one: the one stream
     /// whose taking tells Ingress to read the body from the client.
-    request_body: Option<StreamId>,
+    request: Option<RequestPump>,
     /// The signal that the request's body was asked for.
     asked: Option<AskedSignal>,
-    /// The task that feeds the request's own body from Ingress.
-    request_pump: Option<OwnedTask>,
 }
 
 impl State {
+    fn allocate(&mut self) -> Option<StreamId> {
+        if !matches!(self.handoff, Handoff::Open) || self.open.len() >= MAX_OPEN {
+            return None;
+        }
+        let id = self.next;
+        self.next = id.checked_add(1)?;
+        Some(id)
+    }
+
+    fn request_body(&self) -> Option<StreamId> {
+        self.request.as_ref().map(|pump| pump.stream)
+    }
+
     fn mark_asked_for(&self, stream: StreamId) {
-        if self.request_body == Some(stream)
+        if self.request_body() == Some(stream)
             && let Some(asked) = &self.asked
         {
             asked.give();
@@ -199,10 +273,10 @@ impl BodyStreams {
             state: Mutex::new(State {
                 next: 1,
                 open: HashMap::new(),
+                handoff: Handoff::Open,
                 guest: HashSet::new(),
-                request_body: None,
+                request: None,
                 asked: None,
-                request_pump: None,
             }),
         }
     }
@@ -211,21 +285,36 @@ impl BodyStreams {
     /// open or no number is left.
     pub fn create(&self) -> Option<StreamId> {
         let mut state = self.state.lock();
-        if state.open.len() >= MAX_OPEN {
-            return None;
-        }
-        let id = state.next;
-        state.next = id.checked_add(1)?;
+        let id = state.allocate()?;
         let (feed, chunks) = mpsc::channel(QUEUE.saturating_add(1));
         state.open.insert(
             id,
             Entry {
-                feed: Some(feed),
+                feed: Sender::Guest(feed),
                 reader: Reader::Available(chunks, Extent::Whole),
-                fed: Fed::Otherwise,
             },
         );
         Some(id)
+    }
+
+    /// A writer for a new program-fed stream. Its task sends directly
+    /// through the bounded channel even after execution releases the table.
+    pub(crate) fn writer(self: &Arc<Self>) -> Option<Writer> {
+        let mut state = self.state.lock();
+        let stream = state.allocate()?;
+        let (feed, chunks) = mpsc::channel(QUEUE.saturating_add(1));
+        state.open.insert(
+            stream,
+            Entry {
+                feed: Sender::Program,
+                reader: Reader::Available(chunks, Extent::Whole),
+            },
+        );
+        Some(Writer {
+            stream,
+            streams: Arc::downgrade(self),
+            feed,
+        })
     }
 
     /// Writes a piece into a stream, waiting for room. A stream whose reader
@@ -236,28 +325,29 @@ impl BodyStreams {
             return Ok(());
         }
         if let Some(entry) = self.state.lock().open.get_mut(&stream) {
-            entry.feed = None;
+            entry.feed = Sender::Closed;
         }
         Err(WriteError::Closed)
     }
 
-    /// The writer of a stream, to wait for room in it.
-    pub fn feed(&self, stream: StreamId) -> Option<Feed> {
-        self.state
-            .lock()
-            .open
-            .get(&stream)
+    /// Only the guest bridge writes through the table.
+    pub(crate) fn feed(&self, stream: StreamId) -> Option<Feed> {
+        let state = self.state.lock();
+        match &state.open.get(&stream)?.feed {
             // A sender's clone is a handle to the same channel.
-            .and_then(|entry| entry.feed.clone())
+            Sender::Guest(feed) => Some(feed.clone()),
+            Sender::Program | Sender::Closed => None,
+        }
     }
 
-    /// Whether a stream still has its writer.
-    pub fn has_feed(&self, stream: StreamId) -> bool {
-        self.state
-            .lock()
-            .open
-            .get(&stream)
-            .is_some_and(|entry| entry.feed.is_some())
+    /// Whether this stream still has a registered writer.
+    pub(crate) fn has_feed(&self, stream: StreamId) -> bool {
+        let state = self.state.lock();
+        matches!(state.handoff, Handoff::Sending(id) if id == stream)
+            || state
+                .open
+                .get(&stream)
+                .is_some_and(|entry| !matches!(entry.feed, Sender::Closed))
     }
 
     /// Whether a stream's reader is here, not handed away.
@@ -269,7 +359,7 @@ impl BodyStreams {
             .is_some_and(|entry| matches!(entry.reader, Reader::Available(..)))
     }
 
-    /// Takes a reader without a length hint, as for an unread response.
+    /// Takes a reader without a length hint.
     pub fn take(&self, stream: StreamId) -> Option<Chunks> {
         self.take_for_call(stream, None).map(Taken::into_chunks)
     }
@@ -297,9 +387,9 @@ impl BodyStreams {
         let mut state = self.state.lock();
         let entry = state.open.get_mut(&stream)?;
         let (chunks, _) = entry.reader.take()?;
-        entry.reader = match entry.fed {
-            Fed::ByProgram => Reader::Engine,
-            Fed::Otherwise => Reader::Gone,
+        entry.reader = match entry.feed {
+            Sender::Program => Reader::Engine,
+            Sender::Guest(_) | Sender::Closed => Reader::Gone,
         };
         state.mark_asked_for(stream);
         Some(chunks)
@@ -311,7 +401,7 @@ impl BodyStreams {
         let Some(entry) = state.open.get_mut(&stream) else {
             return false;
         };
-        if !matches!(entry.reader, Reader::Engine) || entry.feed.is_none() {
+        if !matches!(entry.reader, Reader::Engine) {
             return false;
         }
         entry.reader = Reader::Available(rest, Extent::Remainder);
@@ -334,7 +424,7 @@ impl BodyStreams {
     /// The source of a program-fed stream is finished: the stream is
     /// forgotten, unless the engine process reads it (its rest may still be
     /// given to a call; the request's end closes it).
-    pub fn source_finished(&self, stream: StreamId) {
+    fn source_finished(&self, stream: StreamId) {
         let mut state = self.state.lock();
         if state.open.get(&stream).is_some_and(|entry| {
             matches!(
@@ -364,13 +454,14 @@ impl BodyStreams {
             .lock()
             .open
             .get(&stream)
-            .is_some_and(|entry| entry.fed == Fed::ByProgram)
+            .is_some_and(|entry| matches!(entry.feed, Sender::Program))
     }
 
     /// Notes that the program feeds a stream it made.
-    pub fn mark_program_fed(&self, stream: StreamId) {
+    #[cfg(test)]
+    fn mark_program_fed(&self, stream: StreamId) {
         if let Some(entry) = self.state.lock().open.get_mut(&stream) {
-            entry.fed = Fed::ByProgram;
+            entry.feed = Sender::Program;
         }
     }
 
@@ -404,7 +495,7 @@ impl BodyStreams {
 
     /// The request's own body's stream, when it has one.
     pub fn request_body(&self) -> Option<StreamId> {
-        self.state.lock().request_body
+        self.state.lock().request_body()
     }
 
     /// Closes a stream and forgets it.
@@ -414,22 +505,62 @@ impl BodyStreams {
         drop(removed);
     }
 
-    /// Ends the request's streams, except the one being sent as its
-    /// response's body: its writer stays until the response's pump closes
-    /// it.
-    pub fn end_except(&self, response: Option<StreamId>) {
-        let ended = {
+    /// Transfer the original channel exactly once. A reader offered back
+    /// by the engine represents a remainder and cannot be an unread answer.
+    pub(crate) fn take_response(self: &Arc<Self>, stream: StreamId) -> Option<ResponseReader> {
+        let mut state = self.state.lock();
+        if !matches!(state.handoff, Handoff::Open) || state.guest.contains(&stream) {
+            return None;
+        }
+        let entry = state.open.get(&stream)?;
+        if !matches!(entry.feed, Sender::Program)
+            || !matches!(entry.reader, Reader::Available(_, Extent::Whole))
+        {
+            return None;
+        }
+        let Entry {
+            reader: Reader::Available(chunks, _),
+            ..
+        } = state.open.remove(&stream)?
+        else {
+            return None;
+        };
+        state.handoff = Handoff::Sending(stream);
+        state.mark_asked_for(stream);
+        let request = if state.request_body() == Some(stream) {
+            Some(state.request.take()?.task)
+        } else {
+            None
+        };
+        Some(ResponseReader {
+            streams: Arc::downgrade(self),
+            stream,
+            chunks,
+            request,
+        })
+    }
+
+    fn finish_response(&self, stream: StreamId) {
+        let mut state = self.state.lock();
+        if matches!(state.handoff, Handoff::Sending(id) if id == stream) {
+            state.handoff = Handoff::Closed;
+        }
+    }
+
+    /// The response reader and its pumps have already moved out. Nothing
+    /// left in this table survives the request.
+    pub(crate) fn end(&self) {
+        let (ended, pump) = {
             let mut state = self.state.lock();
-            let kept = response.and_then(|stream| state.open.remove(&stream));
-            let ended = std::mem::take(&mut state.open);
-            if let (Some(stream), Some(entry)) = (response, kept) {
-                state.open.insert(stream, entry);
+            if matches!(state.handoff, Handoff::Open) {
+                state.handoff = Handoff::Closed;
             }
-            state.guest.clear();
-            state.request_body = None;
-            ended
+            state.guest = HashSet::new();
+            state.asked = None;
+            (std::mem::take(&mut state.open), state.request.take())
         };
         drop(ended);
+        drop(pump);
     }
 
     /// The signal Ingress waits on before it reads the request's body from
@@ -448,22 +579,13 @@ impl BodyStreams {
         self: &Arc<Self>,
         mut chunks: mpsc::Receiver<BodyMessage>,
     ) -> Option<StreamId> {
-        let stream = self.create()?;
-        self.mark_program_fed(stream);
-        self.state.lock().request_body = Some(stream);
-        // The task holds the table while it feeds it, as the stream's writer
-        // must; it ends when the body ends or its reader goes, and the table
-        // holds its handle until it is dropped.
-        let streams = Arc::clone(self);
+        let writer = self.writer()?;
+        let stream = writer.id();
         let pump = OwnedTask::spawn(async move {
             loop {
                 let ending = match chunks.recv().await {
                     Some(BodyMessage::Chunk(bytes)) => {
-                        if streams
-                            .write(stream, BodyMessage::Chunk(bytes))
-                            .await
-                            .is_err()
-                        {
+                        if writer.feed.send(BodyMessage::Chunk(bytes)).await.is_err() {
                             // The stream's reader is gone.
                             return;
                         }
@@ -475,11 +597,16 @@ impl BodyStreams {
                         BodyMessage::Failure(REQUEST_BODY_FAILED.to_owned())
                     }
                 };
-                drop(streams.write(stream, ending).await);
+                drop(writer.feed.send(ending).await);
                 return;
             }
         });
-        self.state.lock().request_pump = Some(pump);
+        let mut state = self.state.lock();
+        if state.request.is_some() || !matches!(state.handoff, Handoff::Open) {
+            state.open.remove(&stream);
+            return None;
+        }
+        state.request = Some(RequestPump { stream, task: pump });
         Some(stream)
     }
 }
@@ -634,14 +761,29 @@ mod tests {
 
     #[test]
     fn the_end_keeps_only_the_response_s_stream() {
-        let streams = BodyStreams::new();
+        let streams = Arc::new(BodyStreams::new());
+        let stale = streams.create().expect("a stream");
+        streams.mark_program_fed(stale);
+        assert!(streams.take(stale).is_some());
+        assert!(streams.take_response(stale).is_none());
         let kept = streams.create().expect("a stream");
         let gone = streams.create().expect("a stream");
+        let other = streams.create().expect("a stream");
         assert!(streams.mark_guest(gone));
-        streams.end_except(Some(kept));
+        assert!(streams.take_response(gone).is_none());
+        streams.mark_program_fed(kept);
+        streams.mark_program_fed(other);
+        let response = streams.take_response(kept).expect("unread response");
+        assert!(streams.take_response(kept).is_none());
+        assert!(streams.take_response(other).is_none());
+        assert!(streams.take(kept).is_none());
+        streams.end();
         assert!(streams.has_feed(kept));
+        assert!(!streams.has_feed(other));
         assert!(!streams.has_feed(gone));
         assert!(!streams.is_guest(gone));
+        drop(response);
+        assert!(!streams.has_feed(kept));
     }
 
     #[tokio::test]

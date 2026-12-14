@@ -965,11 +965,10 @@ fn no_code_is_included_that_the_scan_does_not_read() {
 }
 
 /// Where a `Drop` writes to something: a count or a flag released, never a
-/// buffer that held a secret (`engine/src/local.rs`: a hold on a bound; `sent.rs`: a
-/// body's control; `shares.rs`: a count of users).
-const WIPES_ALLOWED: [(&str, usize); 3] = [
+/// buffer that held a secret (`engine/src/local.rs` releases a hold on a bound
+/// and `shares.rs` updates a count of users).
+const WIPES_ALLOWED: [(&str, usize); 2] = [
     ("crates/engine/src/local.rs", 1),
-    ("crates/vibe/src/sent.rs", 1),
     ("crates/vibe/src/shares.rs", 1),
 ];
 

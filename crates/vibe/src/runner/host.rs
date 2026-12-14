@@ -138,15 +138,6 @@ struct Held {
     decide: Decide,
 }
 
-/// A stream an answer gave back unread, as the connection takes it: its
-/// bytes, and the task that feeds them, which outlives the request.
-struct TakenStream {
-    /// The connection's channel (`crate::sent`): the body's end is said;
-    /// anything else that ends it is a body that ended early.
-    pub chunks: mpsc::Receiver<BodyMessage>,
-    pub pump: OwnedTask,
-}
-
 log::record_type! {
     /// One host call of Application code, decided: `request` and `user` only
     /// while the request is in flight; `reason` when refused; `host`, the
@@ -812,54 +803,11 @@ impl Program for RequestProgram {
 }
 
 impl RequestProgram {
-    /// Takes a stream the answer gave back unread. Its source pump, and this
-    /// conversion to the connection's byte channel, outlive the request.
+    /// The response takes just this reader and its source.
     pub(super) fn take_stream(&self, stream: u64) -> Option<AnswerBody> {
-        let streams = Arc::clone(self.in_flight.streams()?);
-        let receiver = streams.take(stream)?;
-        // Take the source before the reader can drain it and release its
-        // pump. Only returning the request itself uses its stated length.
-        let source = self.in_flight.take_for_sending(stream);
-        let length = if streams.request_body() == Some(stream) {
-            self.in_flight.facts.content_length
-        } else {
-            source.as_ref().and_then(|source| source.length)
-        };
-        let TakenStream { chunks, pump } = bytes_body(streams, stream, receiver);
-        let mut held = vec![pump];
-        if let Some(source) = source {
-            held.push(source.task);
-        }
-        Some(AnswerBody::Streamed {
-            chunks,
-            held,
-            length,
-        })
-    }
-}
-
-fn bytes_body(
-    streams: Arc<BodyStreams>,
-    stream: u64,
-    mut source: mpsc::Receiver<BodyMessage>,
-) -> TakenStream {
-    let (sender, receiver) = mpsc::channel(body_streams::QUEUE);
-    let pump = OwnedTask::spawn(async move {
-        loop {
-            // The table's messages are the connection's: a piece, the end,
-            // a failure; a source gone (or a closed table stream) is said as
-            // gone, which the connection takes as a body that ended early.
-            let message = source.recv().await.unwrap_or(BodyMessage::Gone);
-            let terminal = !matches!(message, BodyMessage::Chunk(_));
-            if sender.send(message).await.is_err() || terminal {
-                break;
-            }
-        }
-        streams.close(stream);
-    });
-    TakenStream {
-        chunks: receiver,
-        pump,
+        self.in_flight
+            .take_for_sending(stream)
+            .map(AnswerBody::Streamed)
     }
 }
 

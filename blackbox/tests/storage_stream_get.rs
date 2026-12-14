@@ -35,12 +35,17 @@ use std::time::{Duration, Instant};
 use blackbox::User;
 use blackbox::admin::disable_ok;
 use blackbox::body::{BodyEnd, Framing, Head, MIB, Raw, assert_framed_truly, memory_of};
+use blackbox::engine_process::{
+    ended_of, engine_of, get_honouring_retry_after, open_files, signal_engine, wait_for_ended,
+};
 use blackbox::people::wanda;
 use blackbox::sdk::SDK_REQUEST_TIMEOUT;
 use blackbox::storage::{
     CHUNK_BOUND, FILE_WRITERS, MARKETING, STREAM_READ, SparseCheck, Storage, entries_by_request,
     fnv1a, place, place_sparse, post_raw, sampled, sdk_files,
 };
+use blackbox::transactions::the_rollback;
+use blackbox::wait::{eventually, poll_until};
 use serde_json::{Value, json};
 
 /// 300 MiB: a file far past the heap of an Application's context (64 MB),
@@ -184,6 +189,67 @@ fn the_head_is_decided_and_the_get_is_logged_while_the_client_takes_no_byte_of_t
         "expected `duration_ms` to the file's open, not to the body's end: {entry}"
     );
     raw.go_away();
+}
+
+#[test]
+fn a_delayed_response_keeps_only_its_file_across_engine_replacement_and_a_peer_disconnect() {
+    // Three sparse files larger than the read-ahead and socket buffers.
+    // Only the rig's own verified engine child receives a signal.
+    let s = Storage::ready_streams();
+    let dir = s.dir(MARKETING);
+    let within = Duration::from_secs(5);
+    let size = 65 * MIB;
+    place_sparse(&dir.join("kept"), size);
+    place_sparse(&dir.join("unused"), 24 * MIB);
+    place_sparse(&dir.join("abandoned"), 32 * MIB);
+    let open = |key: &str| {
+        let path = dir.join(key);
+        open_files(s.vm.pid())
+            .unwrap()
+            .iter()
+            .any(|fd| std::path::Path::new(&fd.target) == path)
+    };
+
+    let (mut delayed, first) = serve(&s, "kept", &json!({"leaveOpen": "unused"}));
+    assert_eq!(first.status, 200, "{first:?}");
+    assert_eq!(first.content_length(), Some(size));
+    let entries = poll_until(
+        within,
+        Duration::from_millis(100),
+        || entries_by_request(&s, &first.request_id()),
+        |entries| entries.iter().any(|e| e["operation"] == "rollback"),
+    );
+    let begun = entries.iter().find(|e| e["operation"] == "begin").unwrap();
+    let tx = begun["transaction"].as_str().unwrap();
+    let rollback = the_rollback(&entries, tx, "while the response is unread");
+    assert_eq!(rollback["error"], "request-ended", "{rollback}");
+    assert!(eventually(within, || open("kept") && !open("unused")));
+
+    let original = engine_of(&s.vm, STREAM_READ);
+    let ended = ended_of(&s.vm, STREAM_READ).len();
+    signal_engine(&s.vm, original, "KILL");
+    wait_for_ended(&s.vm, STREAM_READ, ended + 1, within);
+    let (ready, _) =
+        get_honouring_retry_after(&s.vm, STREAM_READ, "/whoami-one", &wanda(), within).unwrap();
+    ready.expect_status(200);
+    assert_ne!(engine_of(&s.vm, STREAM_READ), original);
+
+    let (abandoned, second) = serve(&s, "abandoned", &json!({}));
+    assert_eq!(second.status, 200, "{second:?}");
+    assert_eq!(second.content_length(), Some(32 * MIB));
+    assert_ne!(first.request_id(), second.request_id());
+    assert!(open("kept") && open("abandoned"));
+    abandoned.reset();
+    assert!(eventually(within, || !open("abandoned")));
+    assert!(open("kept"));
+
+    let mut check = SparseCheck::new(size);
+    assert_eq!(
+        delayed.drain_body(Duration::from_secs(20), |piece| check.take(piece)),
+        BodyEnd::Whole
+    );
+    check.assert_whole("the delayed response from the previous engine");
+    assert!(eventually(within, || !open("kept")));
 }
 
 #[test]

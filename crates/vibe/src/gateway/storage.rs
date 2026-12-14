@@ -59,7 +59,7 @@ use super::{
     APPLICATION_DISABLED, Activity, Decision, Failed, On, Refusal, Resolved, ResourceCalls, Said,
     malformed,
 };
-use crate::body_streams::{BodyStreams, StreamId, Taken};
+use crate::body_streams::{Taken, Writer};
 use crate::boundary::BodyMessage;
 use crate::calendar::Seconds;
 use crate::http_read::Taking;
@@ -638,14 +638,13 @@ impl StorageWork {
         guard: Arc<Guard>,
     ) -> Option<Said> {
         let streams = self.audit.in_flight.streams()?;
-        let id = streams.create()?;
-        streams.mark_program_fed(id);
+        let writer = streams.writer()?;
+        let id = writer.id();
         let pump = body_pump(
             reader,
-            Arc::clone(streams),
-            id,
+            writer,
             guard,
-            Arc::clone(&self.audit.in_flight.bodies),
+            Arc::downgrade(&self.audit.in_flight.bodies),
         );
         // The length with the pump: the `content-length` the platform states
         // for a body it sends itself (the bytes of the range).
@@ -892,17 +891,16 @@ pub(super) struct Answered {
 /// ended leaves nothing for its id.
 fn body_pump(
     reader: std::sync::Arc<dyn crate::storage::Reader>,
-    streams: Arc<BodyStreams>,
-    id: StreamId,
+    writer: Writer,
     guard: Arc<Guard>,
-    bodies: Arc<crate::storage::bodies::Bodies>,
+    bodies: std::sync::Weak<crate::storage::bodies::Bodies>,
 ) -> OwnedTask {
     OwnedTask::spawn(async move {
         loop {
             let chunk = match reader.read().await {
                 // The file's exact end.
                 Ok(Read::End) => {
-                    drop(streams.write(id, BodyMessage::End).await);
+                    drop(writer.feed.send(BodyMessage::End).await);
                     break;
                 }
                 Ok(Read::Chunk(bytes)) => bytes,
@@ -910,8 +908,9 @@ fn body_pump(
                 // not be read: the stream fails, never ended as if whole.
                 Ok(Read::Failed) | Err(_) => {
                     drop(
-                        streams
-                            .write(id, BodyMessage::Failure(BODY_FAILED.to_owned()))
+                        writer
+                            .feed
+                            .send(BodyMessage::Failure(BODY_FAILED.to_owned()))
                             .await,
                     );
                     break;
@@ -920,7 +919,7 @@ fn body_pump(
             // Waits for room when the channel is full (its owner ends it
             // when the request does, or the response when its sending
             // does; no timeout of its own is needed or wanted).
-            if streams.write(id, BodyMessage::Chunk(chunk)).await.is_err() {
+            if writer.feed.send(BodyMessage::Chunk(chunk)).await.is_err() {
                 // The stream was closed: cancelled, or the request over.
                 break;
             }
@@ -932,15 +931,17 @@ fn body_pump(
         // ends either way. A body being sent empties as the client (or
         // the response sending it) takes it, so its place ends with the
         // sending (blackbox/CONTRACT.md, "Storage: Bounds").
-        if let Some(sender) = streams.feed(id) {
-            drop(sender.reserve_many(sender.max_capacity()).await);
-        }
+        let sender = &writer.feed;
+        drop(sender.reserve_many(sender.max_capacity()).await);
         // The source is finished. Unless the engine took it for a possible
         // handoff to another Gateway call, the stream state is now removed;
         // any engine handoff is bounded by the request's call limit and is
         // cleared at request end.
-        streams.source_finished(id);
-        bodies.release(id);
+        let id = writer.id();
+        writer.finished();
+        if let Some(bodies) = bodies.upgrade() {
+            bodies.release(id);
+        }
         // The place the body holds is given back with this task's end.
         drop(guard);
     })
