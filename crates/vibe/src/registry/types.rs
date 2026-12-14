@@ -674,6 +674,9 @@ pub enum Created {
 /// What going back came to.
 #[derive(Debug)]
 pub enum WentBack {
+    NoSuchApplication,
+    NotAContributor,
+    GroupsUnknown,
     /// Version `to` serves now, in place of `from`.
     WentBack {
         /// The migrations the latest Version has and `to` has not, in order.

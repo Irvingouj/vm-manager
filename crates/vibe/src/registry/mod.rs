@@ -53,19 +53,20 @@
 //! those Groups' members. Who may open an Application is decided at each
 //! request from memory, like Grants (crate::resources).
 //!
-//! Going back ([`Registry::go_back`]) is one `UPDATE`, in a transaction of
-//! its own, that changes the serving Version only where it is still the one
-//! the caller saw: two go-backs from the same Version at once are
-//! serialised by the row's lock, and the second finds it changed and
-//! changes nothing.
+//! List changes lock named Groups of the platform first. For each list
+//! change, go-back or Version recording, `contributor` locks the Application,
+//! takes current platform membership from memory and checks standing in a
+//! fresh statement. Only then does [`Registry::go_back`] compare the locked
+//! serving Version to the one the caller saw. Two concurrent go-backs from
+//! the same Version leave the second caller with a conflict.
 //!
 //! Sending a Version (blackbox/CONTRACT.md, "What happens when a Version is
 //! sent"): its migrations must continue the previous Version's (else
 //! diverged, before anything is changed); then the Application's own
 //! database is made ready and the pending migrations applied
-//! (crate::own_db); only then is the Version recorded, in a transaction
-//! that checks again, under the Application's row lock, that it continues
-//! the Version recorded last.
+//! (crate::own_db). The platform transaction starts after that work. Its
+//! check of standing also reads the latest Version's migrations to check
+//! continuity again. A refusal leaves committed own database changes intact.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -122,6 +123,7 @@ pub(crate) use names_person;
 
 mod admin;
 mod applications;
+mod contributor;
 mod memory;
 mod rows;
 mod static_files;

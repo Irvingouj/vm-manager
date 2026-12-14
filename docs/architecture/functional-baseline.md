@@ -231,3 +231,15 @@ These times include Postgres and program startup. They cannot isolate the cost o
 For [Separate Resource discovery, Grant decisions and pulls from HTTP](https://github.com/Irvingouj/vm-manager/issues/167), alternate v0.1.8 and the candidate in three pairs of capped `api_structure` runs. Use one test thread and select the cases for a Grant at any level and a User without a Grant. The median for both cases including startup was 2.50 s on both builds (2.50–2.50 and 2.46–2.51). These timings cannot distinguish the cost of a single Grant scan. Local log `/tmp/vm-functional/167-adapter.log`.
 
 Separately, hold both database pulls at a catalog lock. The third authorized pull returned busy within the existing 900 ms assertion. After revocation, the next pull by that User was refused for lack of a Grant. Neither sent a statement to the shared database. The two admitted pulls finished with their own original Grant levels and Operation log holders.
+
+## Contributor decisions after a wait
+
+For [Check current Contributor standing under the Application write lock](https://github.com/Irvingouj/vm-manager/issues/172), run `RUST_TEST_NOCAPTURE=1 VIBE_TEST_THREADS=1 scripts/test-capped.sh contributor_costs` with `VIBE_BIN` alternating between v0.1.8 and the candidate in three pairs. Each run warms up once, then measures eight rounds of accepted API requests on the same installation. Each round changes sharing, sends a Version and goes back to Version 1. Times cover individual HTTP round trips. The ranges below cover all 24 samples per build.
+
+| Median of run medians (sample range), ms | v0.1.8 | Checked writer |
+| --- | --- | --- |
+| Change sharing | 2.613 (2.203–4.121) | 2.471 (2.251–3.128) |
+| Send a Version | 95.308 (93.836–98.759) | 53.165 (52.196–55.481) |
+| Go back | 1.615 (1.364–2.482) | 1.786 (1.598–2.138) |
+
+The median go-back took about 0.17 ms longer. Each run's median was higher. The successful path now locks the Application and checks current standing in a fresh statement before switching. Keeping the early check preserves refusal order. Reading the Contributors in the lock statement itself can miss changes committed during the wait. A conflict uses the serving Version already read under the lock. The comparison includes the earlier changes to Version loading and own database preparation. Local log `/tmp/vm-functional/172-compare.log`.

@@ -98,6 +98,18 @@ Only a matching record can promote the pending structure. Immediate settlement a
 
 For an ordinary deployment, a successful read-only structure comparison hands its platform-role connection to the initial migration record read. The comparison snapshot and turn end first. Read the record afresh even when all migrations appear to have been applied already. This removes one authenticated connection per deployment. A failed comparison, a closed session or an attempt to repair capture requires a new connection. Runtime operations discard the comparison session. The migration role retains its own session per run, and recovery after a missing commit reply always opens a fresh connection.
 
+## Contributor decisions after a lock wait, 2026-12-13
+
+Chosen by the agent for [Check current Contributor standing under the Application write lock](https://github.com/Irvingouj/vm-manager/issues/172).
+
+Keep the API's early Contributor checks and refusal order. A User can lose standing while a request waits for another writer. At READ COMMITTED a statement that waits for a row lock can return the updated Application row while its subqueries still see older Contributors and Versions. Take the lock first and read those facts in a fresh statement.
+
+For list changes, lock named Groups of the platform before the Application, in the same order as Group removal. After acquiring the Application lock, `registry::contributor` takes the User's current platform Groups from memory. The next statement checks the Contributor list against the User, their signed-in directory Groups and that snapshot. If platform membership is unknown, a direct or directory entry can still establish standing. An unresolved decision refuses the write. There is no database lookup of platform Group membership. An accepted write can finish after a later change in membership.
+
+The resulting proof owns the transaction and binds it to this User and Application through the write. List edits resolve addresses and enforce the last-Contributor rule under the lock. A go-back compares the locked serving Version with the caller's Version only after standing is established. A refusal leaves both generations unchanged and emits no successful change record. Accepted changes use the same generation checks and lost-commit recovery as other registry writes.
+
+Load the bundle and prepare the own database before taking the Application lock. Recording checks that the locked Application is the one prepared. The same statement that checks standing reads the latest Version's migration list only for recording. The submitted list must continue it before the writer can record the Version. This adds no bundle read and keeps Application code and migrations outside the platform transaction. A refusal after an own database commit preserves those migrations. The next send must still match the committed record.
+
 ## How to check it
 
 [Testing Decisions](https://github.com/Irvingouj/vm-manager/issues/22) and [the repository rules](../../AGENTS.md) extend the existing test seams for this work in two places.

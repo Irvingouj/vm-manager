@@ -5429,3 +5429,9 @@ Every signed-in User can discover a Resource. The answer shows the highest Acces
 When two database pulls for a Resource are running, a third authorized pull is busy. A User without a Grant still receives the existing `403 no-grant`. Neither request sends a query to the shared database. Each has its own Operation log entry. Database work needs both a place and a started entry. Storage pulls keep their metadata and Grant answer without running database or file work on the Resource. Preserve all existing refusal priorities, limits and audit fields.
 
 Confirmation of write access for everyone applies to one command, the exact Resource whose name the administrator confirmed and the chosen holder and Access level. It cannot be reused to write another Grant. The local run still applies only its own stand-in Grants.
+
+### Contributor changes during an Application write
+
+If a request to change Contributors or sharing, go back or record a Version has waited for the Application write lock, the program checks the User's standing again after the wait. A completed removal from the Contributors or from the only Group of the platform granting that standing leaves the User unable to make the change. The response is the existing 403 `not-a-contributor`. Remaining a Contributor in another way still suffices. An earlier check for the route keeps the same refusal order, including before reading the body.
+
+Recording also checks the latest Version's migrations after the wait. A later send cannot truncate a list that was extended while it waited. The existing `migrations-diverged` refusal applies. An own database migration committed before a refusal stays committed and the next send must still match it. An accepted change may finish after a later change of standing.

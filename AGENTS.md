@@ -127,6 +127,8 @@ Rules 1 to 3 are the product owner's, and so is what rules 11 to 32 decide (`thi
 
 ### Where things live
 
+Use `registry::contributor` for list changes, go-backs and Version recording (ADR 0045). Lock any Groups named in the change before the Application. After acquiring the Application lock, take current platform membership from memory and check standing in a fresh statement. Check the latest migrations there when recording. Keep bundle loading and own database migrations outside the platform transaction.
+
 Resource changes by a Platform administrator go through `resource_changes::Changes::by` with the gate's `api_login::Approval` (ADR 0022). Keep the connection, its target and the login check together through the write. A Storage preparation owns its claim through publication or undo. Transfer that same claim to recovery if the answer is lost.
 
 Job transitions are pure decisions in `jobs::model::Workflow` (ADR 0044). Supply the time observed in Postgres and the generated ids. Keep selection, authorization lookups, capacity and conditional writes in `jobs::store`. Check new transitions with the bounded model tests and exercise persistence and worker races against real Postgres.

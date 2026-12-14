@@ -11,6 +11,7 @@ use crate::registry::{ApplicationName, Standing};
 use crate::user::User;
 
 use super::Registry;
+use super::contributor::{Decision, Denied};
 use super::rows::{number_of, recorded_of};
 use super::static_files::Columns;
 use super::types::{
@@ -105,9 +106,10 @@ impl Registry {
     /// and becomes the serving Version, in the database and then in memory,
     /// before this returns.
     ///
-    /// All of it runs as a task of its own ([`OwnDatabases::to_the_end`]):
-    /// a sender that goes away before the answer leaves the migrations
-    /// committed and the Version recorded, or neither.
+    /// [`crate::own_db::OwnDatabases::to_the_end`] keeps the work running
+    /// when the sender disconnects. The two databases commit separately.
+    /// A committed migration stays applied even if the final Contributor
+    /// or migration check prevents recording this Version.
     pub async fn send_version(
         self: &Arc<Self>,
         name: &ApplicationName,
@@ -238,17 +240,17 @@ impl Registry {
             Err(Problem::NotServed) => return Ok(Sent::OwnDatabaseNotServed),
             Err(Problem::NoSecretKey) => return Ok(Sent::NoSecretKey),
         }
-        self.record(name, id, version, sender.id.as_str()).await
+        self.record(name, id, version, sender).await
     }
 
-    /// Records `version` as the next of the Application `id`, unless a
-    /// Version recorded meanwhile has migrations it does not continue.
+    /// Record the Version only while the sender still contributes and
+    /// the migrations continue the latest Version under the row lock.
     async fn record(
         &self,
         name: &ApplicationName,
-        id: i64,
+        prepared_for: i64,
         version: NewVersion,
-        sender: &str,
+        sender: &User,
     ) -> Result<Sent, DbError> {
         let digest = crate::hex::sha256(version.bundle.as_bytes());
         let declared = Arc::new(version.declared_access.levels());
@@ -275,24 +277,24 @@ impl Registry {
             .static_files
             .as_ref()
             .map(|files| Arc::new(Site::new(files.not_found, files.files.iter().cloned())));
+        let mut pending =
+            PendingWrite::new(name, |name| self.after_lost(name, LostWrite::OfExisting));
         let sent = self
             .database
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
-                let found = transaction
-                    .query_one(
-                        "SELECT (SELECT v.migrations FROM versions v WHERE v.application_id = a.id
-                                 ORDER BY v.number DESC LIMIT 1) AS migrations
-                         FROM applications a WHERE a.id = $1
-                         FOR UPDATE",
-                        &[&id],
-                    )
-                    .await?;
-                let previous = recorded_of(column(&found, "migrations")?);
-                if !continues(&previous, &list) {
+                let checked = match self.recording(transaction, name, sender, prepared_for).await? {
+                    Decision::Allowed(checked) => checked,
+                    Decision::Refused(reason) => return Ok(Recording::Refused(reason)),
+                };
+                let Some(writer) = checked.continuing(&list) else {
                     return Ok(Recording::Diverged);
-                }
+                };
+                let id = writer.id();
+                let actor = writer.actor();
+                let name = writer.name();
+                let transaction = writer.transaction();
                 let row = transaction
                     .query_one(
                         "WITH sent AS (
@@ -324,7 +326,7 @@ impl Registry {
                             &digest,
                             &declared_access,
                             &git_commit,
-                            &sender,
+                            &actor,
                             &migrations,
                             &structures,
                             &not_found,
@@ -339,7 +341,7 @@ impl Registry {
                     // Each file it lists is held for this name, and kept so
                     // while this transaction lasts (a key share, which the
                     // removal of an unlisted file skips).
-                    let held = held_digests(&transaction, name, &columns.digests).await?;
+                    let held = held_digests(transaction, name, &columns.digests).await?;
                     let number = i32::try_from(record.number).unwrap_or(i32::MAX);
                     if let Some(position) = columns.digests.iter().position(|d| !held.contains(d))
                         && let (Some(path), Some(digest)) =
@@ -369,62 +371,44 @@ impl Registry {
                         .await?;
                     record.static_files = summary;
                 }
-                transaction.commit().await?;
-                Ok(Recording::Recorded {
-                    generation,
-                    record: Box::new(record),
-                })
-            })
-            .await;
-        match sent {
-            Ok(Recording::Recorded { generation, record }) => {
                 let serving = Serving {
+                    // Memory keeps the name with the new shared Version.
                     application: name.clone(),
                     version: record.number,
                     bundle,
                     declared,
                     site,
                 };
-                self.install_serving(name, serving, generation);
-                Ok(Sent::Sent(*record))
-            }
-            Ok(Recording::Diverged) => Ok(Sent::Diverged),
-            Ok(Recording::Missing { path, digest }) => Ok(Sent::StaticFileMissing {
+                pending.commit(writer.into_transaction(), |name| {
+                    self.install_serving(name, serving, generation);
+                }).await?;
+                Ok(Recording::Recorded(Box::new(record)))
+            })
+            .await;
+        match pending.answer(sent)? {
+            Recording::Recorded(record) => Ok(Sent::Sent(*record)),
+            Recording::Refused(Denied::Missing) => Ok(Sent::NoSuchApplication),
+            Recording::Refused(Denied::NotAContributor) => Ok(Sent::NotAContributor),
+            Recording::Refused(Denied::GroupsUnknown) => Ok(Sent::GroupsUnknown),
+            Recording::Diverged => Ok(Sent::Diverged),
+            Recording::Missing { path, digest } => Ok(Sent::StaticFileMissing {
                 digest: crate::static_site::Digest::new(&digest)
                     .map_err(|_| DbError::unexpected("a digest"))?,
                 path,
             }),
-            Err(error) => {
-                // The commit may land after this answer (its first
-                // statement took the row's lock): forgotten at once.
-                self.after_lost(name, LostWrite::OfExisting);
-                Err(error)
-            }
         }
     }
 
-    /// Makes Version `to` of `name` the serving one in place of `from`, if
-    /// `from` still serves and `to` is a Version of it (`None` is none). In
-    /// the database and then in memory, before this returns: once it has
-    /// returned every new request finds `to`.
-    ///
-    /// The switch is one statement: it changes the row only where
-    /// `serving_version` is still `from`. Two at once with the same `from`
-    /// take the row's lock in turn, and the second, re-reading the row,
-    /// finds `from` no longer serving and changes nothing. It runs in a
-    /// transaction of its own so that its COMMIT is sent only once it holds
-    /// the row's lock: a switch still waiting for the lock when its answer
-    /// is lost never lands, and one that lands after held the lock first.
-    pub async fn go_back(&self, name: &ApplicationName, back: GoBack) -> Result<WentBack, DbError> {
+    /// Check standing and compare the serving Version under the same
+    /// Application lock. Even a request with no previous Version checks
+    /// standing before it can report the current serving Version.
+    pub(crate) async fn go_back(
+        &self,
+        name: &ApplicationName,
+        user: &User,
+        back: GoBack,
+    ) -> Result<WentBack, DbError> {
         let GoBack { from, to } = back;
-        // No Version before `from`: nothing to go back to.
-        let Some(to) = to else {
-            return self.not_gone_back(name, from).await;
-        };
-        // A number no Version can have (Version numbers are `integer`): no
-        // row matches, and the answer is what serves.
-        let from_stored = i32::try_from(from.get()).unwrap_or(0);
-        let to_stored = i32::try_from(to.get()).unwrap_or(0);
         let mut pending =
             PendingWrite::new(name, |name| self.after_lost(name, LostWrite::OfExisting));
         let switched = self
@@ -432,31 +416,46 @@ impl Registry {
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
+                let writer = match self.contributor(transaction, name, user).await? {
+                    Decision::Allowed(writer) => writer,
+                    Decision::Refused(Denied::Missing) => return Ok(WentBack::NoSuchApplication),
+                    Decision::Refused(Denied::NotAContributor) => {
+                        return Ok(WentBack::NotAContributor);
+                    }
+                    Decision::Refused(Denied::GroupsUnknown) => return Ok(WentBack::GroupsUnknown),
+                };
+                if writer.serving() != Some(from.get()) {
+                    return Ok(WentBack::ServingChanged(writer.serving()));
+                }
+                let Some(to) = to else {
+                    return Ok(WentBack::NoPreviousVersion);
+                };
+                let Ok(to_stored) = i32::try_from(to.get()) else {
+                    return Ok(WentBack::NoPreviousVersion);
+                };
+                let id = writer.id();
+                let transaction = writer.transaction();
                 let row = transaction
                     .query_opt(
                         "WITH switched AS (
                             UPDATE applications a
-                            SET serving_version = $3,
+                            SET serving_version = $2,
                                 serving_generation = a.serving_generation + 1
-                            WHERE a.name = $1 AND a.serving_version = $2
-                              AND EXISTS (SELECT 1 FROM versions v
-                                          WHERE v.application_id = a.id AND v.number = $3)
+                            WHERE a.id = $1 AND EXISTS (SELECT 1 FROM versions v
+                                          WHERE v.application_id = a.id AND v.number = $2)
                             RETURNING a.id, a.serving_generation
                         )
-                        SELECT s.id, s.serving_generation, v.bundle, v.declared_access, v.migrations,
+                        SELECT s.serving_generation, v.bundle, v.declared_access, v.migrations,
                                v.not_found,
                                (SELECT l.migrations FROM versions l WHERE l.application_id = s.id
                                 ORDER BY l.number DESC LIMIT 1) AS latest_migrations
                         FROM switched s
-                        JOIN versions v ON v.application_id = s.id AND v.number = $3",
-                        &[&name.as_str(), &from_stored, &to_stored],
+                        JOIN versions v ON v.application_id = s.id AND v.number = $2",
+                        &[&id, &to_stored],
                     )
                     .await?;
-                // What the switch answered is read before the commit: a
-                // failure to read it is then a switch not made.
                 let Some(row) = row else {
-                    transaction.commit().await?;
-                    return Ok(None);
+                    return Ok(WentBack::NoPreviousVersion);
                 };
                 let Switched {
                     generation,
@@ -466,9 +465,10 @@ impl Registry {
                     declared,
                     not_found,
                 } = Switched::from_row(&row)?;
-                let id: i64 = column(&row, "id")?;
                 let files = match not_found {
-                    Some(_) => super::static_files::version_files(&transaction, id, to_stored).await?,
+                    Some(_) => {
+                        super::static_files::version_files(transaction, id, to_stored).await?
+                    }
                     None => Vec::new(),
                 };
                 let migrations_not_undone: Vec<String> = latest
@@ -477,57 +477,24 @@ impl Registry {
                     .map(|m| m.name)
                     .collect();
                 let serving = Serving {
-                    application: name.clone(),
+                    // Memory keeps the name with the selected Version.
+                    application: writer.name().clone(),
                     version: to.get(),
                     bundle,
                     declared,
                     site: not_found.map(|not_found| Arc::new(Site::new(not_found, files))),
                 };
-                pending.commit(transaction, |name| {
-                    self.install_serving(name, serving, generation);
-                }).await?;
-                Ok(Some(migrations_not_undone))
+                pending
+                    .commit(writer.into_transaction(), |name| {
+                        self.install_serving(name, serving, generation);
+                    })
+                    .await?;
+                Ok(WentBack::WentBack {
+                    migrations_not_undone,
+                })
             })
             .await;
-        let Some(migrations_not_undone) = pending.answer(switched)? else {
-            return self.not_gone_back(name, from).await;
-        };
-        Ok(WentBack::WentBack {
-            migrations_not_undone,
-        })
-    }
-
-    /// Why a go-back from `from` changed nothing: `from` serves (so there
-    /// was no Version to go back to), or another does.
-    async fn not_gone_back(
-        &self,
-        name: &ApplicationName,
-        from: VersionNumber,
-    ) -> Result<WentBack, DbError> {
-        let row = self
-            .database
-            .pool()
-            .run(async |client: &mut Client| {
-                client
-                    .query_opt(
-                        "SELECT serving_version FROM applications WHERE name = $1",
-                        &[&name.as_str()],
-                    )
-                    .await
-                    .map_err(DbError::from)
-            })
-            .await?;
-        let serving = match row {
-            Some(row) => column::<Option<i32>>(&row, "serving_version")?
-                .map(number_of)
-                .transpose()?,
-            None => None,
-        };
-        Ok(if serving == Some(from.get()) {
-            WentBack::NoPreviousVersion
-        } else {
-            WentBack::ServingChanged(serving)
-        })
+        pending.answer(switched)
     }
 
     /// The newest `limit` Versions of `name`, oldest first; `None` when
@@ -625,14 +592,15 @@ struct RecordedRef<'a> {
 
 /// What recording a Version came to.
 enum Recording {
-    Recorded {
-        generation: i64,
-        record: Box<VersionRecord>,
-    },
+    Refused(Denied),
+    Recorded(Box<VersionRecord>),
     /// A Version recorded meanwhile has migrations this one does not continue.
     Diverged,
     /// A file the Version lists is no longer held for the name.
-    Missing { path: String, digest: String },
+    Missing {
+        path: String,
+        digest: String,
+    },
 }
 
 /// What a Version's record says of the files it lists.

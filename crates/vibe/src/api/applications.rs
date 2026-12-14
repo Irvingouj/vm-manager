@@ -620,7 +620,10 @@ impl Api {
                 form: super::forms::GO_BACK_FORM,
             })?;
         let GoBack { from, to } = back;
-        match self.registry.go_back(name, back).await? {
+        match self.registry.go_back(name, user, back).await? {
+            WentBack::NoSuchApplication => Err(ApiError::NoApplication),
+            WentBack::NotAContributor => Err(ApiError::NotAContributor(Contributing::GoBack)),
+            WentBack::GroupsUnknown => Err(ApiError::Unavailable(Unavailable::GroupsUnknown)),
             WentBack::WentBack {
                 migrations_not_undone,
             } => {

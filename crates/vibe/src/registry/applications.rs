@@ -10,6 +10,7 @@ use crate::platform_db::{DbError, FromRow, PendingWrite, all, column};
 use crate::user::User;
 
 use super::Registry;
+use super::contributor::{Decision, Denied};
 use super::rows::{Key, added_to, number_of, record_of, removed_from};
 use super::types::ApplicationName;
 use super::types::{
@@ -87,25 +88,6 @@ impl FromRow for Standing {
             Some(true) => Self::Contributor,
             Some(false) => Self::NotAContributor,
             None => Self::GroupsUnknown,
-        })
-    }
-}
-
-/// An Application's `id` and whether the User asking is a Contributor of it
-/// (`is_contributor`; [`Standing::GroupsUnknown`] while that names a Group
-/// of the platform memory does not know).
-struct Locked {
-    id: i64,
-    contributor: Standing,
-}
-
-impl FromRow for Locked {
-    type Error = DbError;
-
-    fn from_row(row: &Row) -> Result<Self, DbError> {
-        Ok(Self {
-            id: column(row, "id")?,
-            contributor: Standing::from_row(row)?,
         })
     }
 }
@@ -336,13 +318,10 @@ impl Registry {
         row.as_ref().map(Standing::from_row).transpose()
     }
 
-    /// Changes one list of `name` as `by` asks, who must be a Contributor:
-    /// whole or not at all, in one transaction that holds the
-    /// Application's row lock from the start, so that two changes at once
-    /// take turns and the bounds and the last Contributor are checked on
-    /// the list as the change leaves it. Every entry asked by email is
-    /// resolved first; then what is removed, then what is added; then the
-    /// list is counted. Any refusal rolls everything back.
+    /// Lock any named platform Groups before the Application, then check
+    /// Contributor standing. Resolve addresses before removals and additions.
+    /// Check the bound and last Contributor on the resulting list. Any
+    /// refusal rolls the whole change back.
     pub async fn change(
         &self,
         name: &ApplicationName,
@@ -352,47 +331,38 @@ impl Registry {
         let list = change.list;
         let bound = change.list.bound();
         let contributors = change.list == List::Contributors;
-        let platform = self.membership().groups_of(by.id.as_str());
         let mut pending =
             PendingWrite::new(name, |name| self.after_lost(name, LostWrite::OfExisting));
-        let changed = self.database
+        let changed = self
+            .database
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
-                // A Group of the platform named, added or taken away alike,
-                // is there, and stays there until this commits: asked before the Application's lock,
-                // as a removal of the Group takes the Group's row first.
+                // Match Group removal's lock order. Report a missing Group only
+                // after checking the Application and the User's standing.
                 let unknown = unknown_group(
                     &transaction,
                     change
-            .add
-            .iter()
-            .chain(&change.remove)
-            .filter_map(|asked| match asked {
-                        Asked::Entry(named) => Some(named),
-                        Asked::Email(_) => None,
-                    }),
+                        .add
+                        .iter()
+                        .chain(&change.remove)
+                        .filter_map(|asked| match asked {
+                            Asked::Entry(named) => Some(named),
+                            Asked::Email(_) => None,
+                        }),
                 )
                 .await?;
-                let found = transaction
-                    .query_opt(
-                        concat!(
-                            "SELECT a.id, ",
-                            is_contributor!("a.id", "$2", "$3", "$4"),
-                            " AS is_contributor FROM applications a WHERE a.name = $1 FOR UPDATE OF a"
-                        ),
-                        &[&name.as_str(), &by.id.as_str(), &by.groups, &platform],
-                    )
-                    .await?;
-                let Some(found) = found else {
-                    return Ok(Changed::NoSuchApplication);
+                let writer = match self.contributor(transaction, name, by).await? {
+                    Decision::Allowed(writer) => writer,
+                    Decision::Refused(Denied::Missing) => return Ok(Changed::NoSuchApplication),
+                    Decision::Refused(Denied::NotAContributor) => {
+                        return Ok(Changed::NotAContributor);
+                    }
+                    Decision::Refused(Denied::GroupsUnknown) => return Ok(Changed::GroupsUnknown),
                 };
-                let Locked { id, contributor } = Locked::from_row(&found)?;
-                match contributor {
-                    Standing::Contributor => {}
-                    Standing::NotAContributor => return Ok(Changed::NotAContributor),
-                    Standing::GroupsUnknown => return Ok(Changed::GroupsUnknown),
-                }
+                let id = writer.id();
+                let actor = writer.actor();
+                let transaction = writer.transaction();
                 if let Some(unknown) = unknown {
                     return Ok(Changed::UnknownGroup(unknown));
                 }
@@ -402,7 +372,7 @@ impl Registry {
                 for (asked, into) in [change.add, change.remove].into_iter().zip(&mut resolved) {
                     into.reserve(asked.len());
                     for one in asked {
-                        match resolved_to_add(&transaction, one).await? {
+                        match resolved_to_add(transaction, one).await? {
                             Resolved::Named(named) => into.push(named),
                             Resolved::Ambiguous(email) => {
                                 return Ok(Changed::AmbiguousEmail(email));
@@ -432,8 +402,8 @@ impl Registry {
                         | Named::OddPending(name) => name,
                     }));
                 }
-                let removed = removed_from(&transaction, id, list, &remove).await?;
-                let added = added_to(&transaction, id, list, &add, by.id.as_str()).await?;
+                let removed = removed_from(transaction, id, list, &remove).await?;
+                let added = added_to(transaction, id, list, &add, actor).await?;
                 let counted = transaction
                     .query_one(
                         "SELECT count(*) AS count FROM application_entries
@@ -457,12 +427,14 @@ impl Registry {
                         )
                         .await?;
                 }
-                let application = record_of(&transaction, Key::Id(id)).await?.ok_or_else(|| {
+                let application = record_of(transaction, Key::Id(id)).await?.ok_or_else(|| {
                     DbError::unexpected("an Application gone while it was locked")
                 })?;
-                pending.commit(transaction, |name| {
-                    self.install_lists(name, Lists::of(&application), ListsWrittenBy::Change);
-                }).await?;
+                pending
+                    .commit(writer.into_transaction(), |name| {
+                        self.install_lists(name, Lists::of(&application), ListsWrittenBy::Change);
+                    })
+                    .await?;
                 Ok(Changed::Changed {
                     application: Box::new(application),
                     added,
