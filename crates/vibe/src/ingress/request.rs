@@ -56,11 +56,11 @@ impl Ingress {
                 own(StatusCode::BAD_REQUEST, "Bad request: no Host header.\n"),
             ));
         };
-        let stated = match crate::sign_in::attest(&*self.sign_in, parts) {
+        let stated = match crate::sign_in::attest(self.sign_in(), parts) {
             Ok(stated) => stated,
             Err(refusal) => return Break(finish(known, *refusal)),
         };
-        let name = name_under(&host, &self.domain);
+        let name = name_under(&host, &self.applications.domain);
         let source = match self.foreground(parts, stated, name, port).await {
             Ok(source) => source,
             Err(refusal) => return Break(finish(known, *refusal)),
@@ -180,7 +180,7 @@ impl Checked<'_> {
             (IncomingBody::None, None)
         } else {
             let (chunks_tx, chunks_rx) = mpsc::channel(BODY_CHUNKS);
-            let pump = Pump::start(body, chunks_tx, ingress.max_request_body_bytes, asked);
+            let pump = Pump::start(body, chunks_tx, MAX_REQUEST_BODY_BYTES, asked);
             (IncomingBody::Stream(chunks_rx), Some(pump))
         };
         remove_reserved_headers(&mut parts.headers);
@@ -192,7 +192,7 @@ impl Checked<'_> {
                 scheme: Scheme::Http,
                 host: Host::Under {
                     label: self.admitted.serving().application.as_str(),
-                    domain: &ingress.domain,
+                    domain: &ingress.applications.domain,
                 },
                 port: None,
                 path: parts.uri.path_and_query().map_or("/", |p| p.as_str()),
@@ -262,7 +262,7 @@ impl Ingress {
                 // after the request and its admission have gone away.
                 let file = match from {
                     StaticFrom::Database(name) => crate::static_serve::body(
-                        Arc::clone(&self.registry),
+                        Arc::clone(&self.applications.registry),
                         name.clone(),
                         file.clone(),
                         span,

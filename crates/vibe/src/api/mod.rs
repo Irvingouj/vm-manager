@@ -89,25 +89,42 @@ pub(crate) use queries::{
 };
 pub(crate) use wire::{AdminResourceView, AdminResourcesView};
 
-/// How the installation signs people in, as the API needs it.
-pub struct Signing {
-    /// The stand-in sign-in is on.
-    pub stand_in: bool,
-    /// With the stand-in, a Group whose members are Platform
-    /// administrators besides the list (`--administrators-group`, the
-    /// stand-in's own way to state one).
-    pub stand_in_group: Option<Arc<str>>,
-    /// The administrators' list, followed from the platform database.
-    pub administrators: Arc<crate::administrators::Administrators>,
-    /// OIDC, when the program has an installation's key and no stand-in.
-    pub oidc: Option<Arc<Oidc>>,
-    /// Where the setup credential and the connection are kept.
-    pub database: Arc<PlatformDatabase>,
-    /// How a browser reaches the installation.
-    pub public: Public,
-    /// The path of the Dashboard's page that asks before everyone is given
-    /// `write` on a Resource (`dashboard::path::everyone_write`).
-    pub everyone_write_page: fn(&str) -> String,
+/// An installation can prepare OIDC before its first connection. A
+/// stand-in Group exists only with the stand-in sign-in method.
+#[derive(Clone)]
+pub(crate) enum Authentication {
+    StandIn { group: Option<Arc<str>> },
+    Oidc(Arc<Oidc>),
+    NoKey,
+}
+
+impl Authentication {
+    pub(crate) fn oidc(&self) -> Option<&Arc<Oidc>> {
+        match self {
+            Self::Oidc(oidc) => Some(oidc),
+            Self::StandIn { .. } | Self::NoKey => None,
+        }
+    }
+
+    pub(crate) fn stand_in(&self) -> bool {
+        matches!(self, Self::StandIn { .. })
+    }
+
+    fn group(&self) -> Option<&str> {
+        match self {
+            Self::StandIn { group } => group.as_deref(),
+            Self::Oidc(_) | Self::NoKey => None,
+        }
+    }
+}
+
+/// The identities and installation facts used by the API.
+pub(crate) struct Signing {
+    pub(crate) method: Authentication,
+    pub(crate) administrators: Arc<crate::administrators::Administrators>,
+    pub(crate) database: Arc<PlatformDatabase>,
+    pub(crate) public: Public,
+    pub(crate) everyone_write_page: fn(&str) -> String,
 }
 
 /// The largest request body the API reads; past it the answer is `413`.
@@ -180,7 +197,7 @@ impl Api {
         clippy::too_many_arguments,
         reason = "the parts the API answers from, each named, made once at start"
     )]
-    pub fn new(
+    pub(crate) fn new(
         registry: Arc<Registry>,
         resources: Arc<Resources>,
         outbound: Arc<crate::outbound::Outbound>,
@@ -216,10 +233,14 @@ impl Api {
         }
     }
 
+    pub(crate) fn authentication(&self) -> &Authentication {
+        &self.signing.method
+    }
+
     pub(crate) fn administration(&self) -> crate::api_login::Administration<'_> {
         crate::api_login::Administration::new(
             &self.signing.administrators,
-            self.signing.stand_in_group.as_deref(),
+            self.signing.method.group(),
         )
     }
 
@@ -289,7 +310,7 @@ impl Api {
     ) -> Result<Caller, Unidentified> {
         crate::api_login::identify(
             &self.credentials,
-            self.signing.oidc.as_deref(),
+            self.signing.method.oidc().map(Arc::as_ref),
             headers,
             stated,
         )
@@ -297,7 +318,7 @@ impl Api {
     }
 
     pub(crate) async fn tool_user(&self, digest: Digest) -> Result<User, Unidentified> {
-        crate::api_login::tool_user(&self.credentials, self.signing.oidc.as_deref(), digest).await
+        crate::api_login::tool_user(&self.credentials, self.signing.method.oidc().map(Arc::as_ref), digest).await
     }
 }
 

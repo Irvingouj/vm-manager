@@ -48,7 +48,7 @@ use super::super::wire::Notice;
 use super::super::{Ending, Exit};
 use super::Start;
 use super::postgres::{
-    self, CONNECT_WAIT, HOST as LOOPBACK, Local, PLATFORM_DATABASE, PLATFORM_ROLE, Programs, Server,
+    self, CONNECT_WAIT, HOST as LOOPBACK, Local, Programs, Server,
 };
 use super::rows::LoadedFile;
 use super::standins::{self, Origin, Placed, Standin};
@@ -215,20 +215,14 @@ pub(super) async fn lock_project(
 /// The private Postgres, running: where it is and its passwords.
 pub(super) struct Pg {
     pub local: Local,
-    pub state: postgres::State,
+    state: postgres::State,
+    address: crate::platform_db::project::Address,
     pub port: u16,
 }
 
 impl Pg {
-    /// The platform's address in it.
-    pub(super) fn platform_address(&self) -> DatabaseAddress {
-        DatabaseAddress::new(
-            LOOPBACK,
-            self.port,
-            PLATFORM_ROLE,
-            self.state.platform.copy(),
-            PLATFORM_DATABASE,
-        )
+    pub(super) fn platform_address(&self) -> &DatabaseAddress {
+        self.address.database()
     }
 
     /// The address of `database` as its superuser.
@@ -283,7 +277,8 @@ pub(super) async fn start_server(
     let server = Server::start(&local, programs)
         .await
         .map_err(|failed| failed.ending(name))?;
-    let port = server.port;
+    let port = server.port.number();
+    let address = server.port.address(state.platform.copy());
     held.keep_server(server);
     if !state.ready {
         local
@@ -295,7 +290,7 @@ pub(super) async fn start_server(
             .write_state(&state)
             .map_err(|why| local_state_failed(&why, name))?;
     }
-    Ok(Pg { local, state, port })
+    Ok(Pg { local, state, port, address })
 }
 
 /// A pool of the platform database for a local run: a few connections.

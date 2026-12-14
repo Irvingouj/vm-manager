@@ -220,14 +220,19 @@ impl Files {
         }
     }
 
+    /// Stop admitting jobs even when cancellation leaves no time to join.
+    pub(crate) fn close(&self) {
+        drop(self.sender.lock().take());
+        self.places.close();
+    }
+
     /// Ends the threads: no job is taken any more, the jobs waiting are
     /// dropped (their operations answered `unavailable`), and each thread
     /// is joined once it has finished the job it is in. Waits up to `wait`
     /// in all; a thread still in a system call then (a disk that hangs) is
     /// left to the program's exit, and the log says how many.
     pub async fn stop(&self, wait: Duration) {
-        drop(self.sender.lock().take());
-        self.places.close();
+        self.close();
         let threads = std::mem::take(&mut *self.threads.lock());
         // Each thread counts itself when it ends (see `Ended`): the wait is
         // for the count, not a look at every thread now and then.

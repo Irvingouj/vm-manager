@@ -28,7 +28,7 @@
 //! every path of it is axum's (crate::hosts, `api::routes`) and none
 //! comes here; there, an `Authorization`
 //! header, when there is one, decides alone ([`Api::identify`]): a tool
-//! credential ([`ToolCredentials`]) that is alive signs its User in (its
+//! credential ([`crate::tool_credentials::ToolCredentials`]) that is alive signs its User in (its
 //! Groups read again first when it came from a sign-in and is due), a
 //! setup credential can only connect OIDC (a route of axum's), and anything
 //! else is the `401` of anyone not signed in, whatever stand-in headers
@@ -111,7 +111,6 @@ use crate::sign_in::{
 };
 use crate::task::OwnedTask;
 use crate::theme::own;
-use crate::tool_credentials::ToolCredentials;
 use crate::user::User;
 
 /// The header that names a request, in every answer and every record.
@@ -195,38 +194,96 @@ const BODY_CHUNKS: usize = 2;
 /// (blackbox/CONTRACT.md, "What an Application is handed").
 const BODY_STALLED_AFTER: Duration = Duration::from_secs(10);
 
+/// Common services for Application requests. Only platform startup
+/// constructs them. Neither owner lets the caller replace a service.
+pub(crate) struct Applications {
+    pub(crate) domain: Arc<str>,
+    pub(crate) registry: Arc<Registry>,
+    pub(crate) resources: Arc<Resources>,
+    pub(crate) runner: Arc<RequestRunner>,
+    pub(crate) logs: Arc<Logs>,
+}
+
+enum Access {
+    Local,
+    Installed {
+        usage: Arc<crate::usage::Usage>,
+        method: crate::api::Authentication,
+    },
+}
+
 pub struct Ingress {
-    /// The installation's domain, in lower case.
-    pub domain: Arc<str>,
-    pub registry: Arc<Registry>,
-    /// The Resources and their Grants: a request reads back the Grants
-    /// memory does not know on the Resources its serving Version declares.
-    pub resources: Arc<Resources>,
-    pub api: Api,
-    pub sign_in: Box<dyn SignIn>,
-    /// OIDC sign-in and sessions, when the program has an installation's
-    /// key: once connected, it alone signs a request to an Application in,
-    /// and the sign-in address (`auth.<domain>`) is its.
-    pub oidc: Option<Arc<Oidc>>,
-    /// How a browser reaches the installation: the origin a request to an
-    /// Application must come from.
-    pub public: Public,
-    /// Tool credentials: a sign-in on the API only.
-    pub credentials: Arc<ToolCredentials>,
-    pub runner: Arc<RequestRunner>,
-    /// Where each request the Application's code was given gets its log
-    /// entry, handed over without waiting.
-    pub logs: Arc<Logs>,
-    /// The largest request body read; past it the answer is 413.
-    pub max_request_body_bytes: usize,
-    /// Whether a request is given to an Application only when its User can
-    /// open it (`vibe serve`); the local run serves every test User of the
-    /// project.
-    pub decides_opening: bool,
-    /// Where each request the Application's code was given is counted
-    /// (crate::usage), without waiting; `None` where nothing is counted
-    /// (the local run).
-    pub usage: Option<Arc<crate::usage::Usage>>,
+    applications: Applications,
+    access: Access,
+    pub(crate) public: Public,
+}
+
+/// Only this owner can serve the API and Dashboard or run the Scheduler.
+pub(crate) struct Installed {
+    ingress: Ingress,
+    api: Api,
+}
+
+impl Installed {
+    pub(crate) fn new(applications: Applications, api: Api, public: Public, usage: Arc<crate::usage::Usage>) -> Self {
+        let access = Access::Installed { usage, method: api.authentication().clone() };
+        Self { ingress: Ingress { applications, public, access }, api }
+    }
+
+    pub(crate) fn ingress(&self) -> &Ingress {
+        &self.ingress
+    }
+
+    pub(crate) fn api(&self) -> &Api {
+        &self.api
+    }
+}
+
+impl Ingress {
+    pub(crate) fn local(applications: Applications, project: &crate::platform_db::project::Project) -> Result<Self, crate::platform_db::DbError> {
+        applications.registry.project_versions(project)?;
+        applications.resources.stand_ins(project)?;
+        Ok(Self { applications, access: Access::Local, public: Public::local() })
+    }
+
+    pub fn is_installed(&self) -> bool {
+        matches!(self.access, Access::Installed { .. })
+    }
+
+    pub(crate) fn sign_in(&self) -> &dyn SignIn {
+        match &self.access {
+            Access::Local => &crate::sign_in::LocalSignIn,
+            Access::Installed { method, .. } if method.stand_in() => &crate::sign_in::StandInSignIn,
+            Access::Installed { .. } => &crate::sign_in::NoSignIn,
+        }
+    }
+
+    pub(crate) fn oidc(&self) -> Option<&Arc<Oidc>> {
+        match &self.access {
+            Access::Local => None,
+            Access::Installed { method, .. } => method.oidc(),
+        }
+    }
+
+    pub(crate) fn registry(&self) -> &Arc<Registry> {
+        &self.applications.registry
+    }
+
+    pub(crate) fn domain(&self) -> &str {
+        &self.applications.domain
+    }
+
+    pub(crate) fn logs(&self) -> &Logs {
+        &self.applications.logs
+    }
+
+    pub(crate) fn into_logs(self) -> Arc<Logs> {
+        self.applications.logs
+    }
+
+    pub(crate) async fn stop(&self, limit: Duration) {
+        self.applications.runner.stop(limit).await;
+    }
 }
 
 /// What the request record knows.
@@ -267,7 +324,7 @@ impl Ingress {
     ) -> Response<Full<Bytes>> {
         let person = self.who_is_signed_in(id, port, None).await;
         pages::not_shared(
-            &self.domain,
+            &self.applications.domain,
             application,
             id,
             person.name.as_deref(),
@@ -287,11 +344,11 @@ impl Ingress {
         port: Option<u16>,
         limit: Option<Duration>,
     ) -> Person {
-        if self.oidc.as_ref().is_some_and(|o| o.uses_oidc()) {
+        if self.oidc().is_some_and(|o| o.uses_oidc()) {
             // A page of the platform's own, not a request of the
             // Application's: one read, bounded by the pool's own limits and
             // by `limit` when given.
-            let read = self.registry.person_name(id);
+            let read = self.applications.registry.person_name(id);
             let name = match limit {
                 Some(limit) => tokio::time::timeout(limit, read)
                     .await
@@ -303,7 +360,7 @@ impl Ingress {
             let sign_out = format!(
                 "{}{}",
                 self.public
-                    .origin(&format!("{AUTH_NAME}.{}", self.domain), port),
+                    .origin(&format!("{AUTH_NAME}.{}", self.applications.domain), port),
                 crate::oidc::path::OidcPattern::SignOut.word()
             );
             Person {
@@ -337,7 +394,7 @@ impl Ingress {
         if asks_for_a_page(parts) {
             let person = self.who_is_signed_in(id, port, Some(NAME_READ_WAIT)).await;
             pages::disabled(
-                &self.domain,
+                &self.applications.domain,
                 application,
                 id,
                 person.name.as_deref(),
@@ -365,7 +422,7 @@ impl Ingress {
         name: Option<&str>,
         port: Option<u16>,
     ) -> Result<User, Box<Response<Full<Bytes>>>> {
-        if let Some(oidc) = self.oidc.as_ref().filter(|o| o.uses_oidc()) {
+        if let Some(oidc) = self.oidc().filter(|o| o.uses_oidc()) {
             let browser = Self::browser(oidc, parts, name, port).await?;
             return Ok(browser.into_session().user);
         }
@@ -401,7 +458,7 @@ impl Ingress {
         name: Option<&str>,
         port: Option<u16>,
     ) -> Result<Foreground, Box<Response<Full<Bytes>>>> {
-        if let Some(oidc) = self.oidc.as_ref().filter(|o| o.uses_oidc()) {
+        if let Some(oidc) = self.oidc().filter(|o| o.uses_oidc()) {
             return Self::browser(oidc, parts, name, port)
                 .await
                 .map(Foreground::Browser);
@@ -411,7 +468,7 @@ impl Ingress {
         match stated {
             SignInEvidence::StandIn(verified) => Ok(Foreground::StandIn(verified)),
             SignInEvidence::Other(SignedIn::User(user))
-                if !self.decides_opening
+                if !self.is_installed()
                     && parts
                         .extensions
                         .get::<ChosenTestUser>()
@@ -426,8 +483,8 @@ impl Ingress {
     fn admission<'a>(&'a self, id: &'a RequestId) -> Admission<'a> {
         Admission {
             id,
-            registry: &self.registry,
-            resources: &self.resources,
+            registry: &self.applications.registry,
+            resources: &self.applications.resources,
         }
     }
 
@@ -466,14 +523,14 @@ impl Ingress {
         // The request deadline bounds Application execution. The
         // connection's own lifetime resumes once the answer is decided.
         let answering = control.as_ref().map(SentControl::answering);
-        let completed = self.runner.run(prepared).await;
+        let completed = self.applications.runner.run(prepared).await;
         drop(answering);
         self.respond(&parts, port, control, pump, completed).await
     }
 
     fn account(&self, observation: &Observation, method: &Method, path: &str, status: StatusCode) {
-        self.logs.request_ended(observation, method, path, status);
-        if let Some(usage) = &self.usage {
+        self.applications.logs.request_ended(observation, method, path, status);
+        if let Access::Installed { usage, .. } = &self.access {
             usage.count(&observation.application, observation.user.as_str());
         }
     }

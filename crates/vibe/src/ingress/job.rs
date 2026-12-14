@@ -97,7 +97,7 @@ impl Ingress {
                 return answer(&known, JobOutcome::denied(refusal));
             }
         };
-        let prepared = match admitted.start(database, &self.domain).await {
+        let prepared = match admitted.start(database, &self.applications.domain).await {
             Ok(prepared) => prepared,
             Err(NotStarted::Denied(refusal)) => return answer(&known, JobOutcome::denied(refusal)),
             Err(NotStarted::Obsolete) => return answer(&known, JobOutcome::Obsolete),
@@ -107,7 +107,7 @@ impl Ingress {
         let Completed {
             presentation,
             outcome,
-        } = self.runner.run(prepared).await;
+        } = self.applications.runner.run(prepared).await;
         let outcome = outcome.after_stop(&presentation.stop);
         let ran = outcome.given();
         let result = match outcome {

@@ -61,7 +61,24 @@ impl FromRow for InsertedRow {
     }
 }
 
+impl super::StandIns<'_> {
+    pub(crate) async fn register(&self, new: NewResource, builder: &str) -> Result<Registered, DbError> {
+        self.0.insert(new, builder).await
+    }
+
+    pub(crate) async fn clear(&self) -> Result<(), DbError> {
+        for resource in self.0.list() {
+            self.0.unregister(&resource.name).await?;
+        }
+        Ok(())
+    }
+}
+
 impl Resources {
+    pub(crate) async fn register(&self, new: NewResource, approval: &crate::administrators::Approval) -> Result<Registered, DbError> {
+        self.insert(new, approval.actor().as_str()).await
+    }
+
     /// Registers `new`, by `by`. The name is a
     /// [`ResourceName`]. Does not connect to the database.
     ///
@@ -72,7 +89,7 @@ impl Resources {
     /// sends sealed bytes and never a clear credential. One transaction, so
     /// that a registration whose answer is lost is still one write that may
     /// land.
-    pub(crate) async fn register(&self, new: NewResource, by: &str) -> Result<Registered, DbError> {
+    async fn insert(&self, new: NewResource, by: &str) -> Result<Registered, DbError> {
         let kind = match &new.reach {
             NewReach::Database(_) => ResourceKind::Postgres,
             NewReach::Storage { .. } => ResourceKind::Storage,
@@ -450,7 +467,7 @@ impl Resources {
     /// in memory, before this returns; `false` when there was none. Its
     /// pools close once the last request holding it lets go. For the local
     /// run, whose Resources are made again from the project at each run.
-    pub(crate) async fn unregister(&self, name: &ResourceName) -> Result<bool, DbError> {
+    async fn unregister(&self, name: &ResourceName) -> Result<bool, DbError> {
         let removed = self
             .database
             .pool()

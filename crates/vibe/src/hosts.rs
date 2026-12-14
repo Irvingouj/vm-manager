@@ -57,7 +57,7 @@ use tower::ServiceExt;
 
 use crate::api::{self, Api, ApiHost, Caller, Callers, Unidentified};
 use crate::dashboard;
-use crate::ingress::{self, Answered, Ingress, JobOutcome, Known, REQUEST_ID_HEADER};
+use crate::ingress::{self, Answered, Ingress, Installed, JobOutcome, Known, REQUEST_ID_HEADER};
 use crate::jobs::{Deferral, Dispatch, ResultOfRun};
 use crate::log::{self, RequestFacts};
 use crate::oidc;
@@ -234,53 +234,48 @@ impl Routers {
 
 /// The platform's request service: the three routers and the old path.
 pub struct Hosts {
-    ingress: Arc<Ingress>,
+    installed: Arc<Installed>,
     routers: Routers,
 }
 
 impl Hosts {
     /// The service over `ingress`.
-    pub fn new(ingress: Arc<Ingress>) -> Self {
+    pub(crate) fn new(installed: Arc<Installed>) -> Self {
         // The record layer is on every answer of the API, its `404` for a
         // path it does not have among them.
         let api =
-            api::routes(Arc::clone(&ingress)).layer(from_fn_with_state(Surfaced::Api, record));
+            api::routes(Arc::clone(&installed)).layer(from_fn_with_state(Surfaced::Api, record));
         // The pages answer every path of theirs, so their layers wrap the
         // whole router: the stand-in's headers are read first (a malformed
         // one is refused before anything else), and the record is written
         // around it all.
         let dashboard = paged(
-            Arc::clone(&ingress),
-            dashboard::routes::routes(Arc::clone(&ingress)),
+            Arc::clone(&installed),
+            dashboard::routes::routes(Arc::clone(&installed)),
         );
-        let auth = ingress
-            .oidc
-            .as_ref()
-            .map(|oidc| paged(Arc::clone(&ingress), oidc::routes::routes(Arc::clone(oidc))));
-        let session = ingress.oidc.as_ref().map(|oidc| {
+        let auth = installed.ingress().oidc()
+            .map(|oidc| paged(Arc::clone(&installed), oidc::routes::routes(Arc::clone(oidc))));
+        let session = installed.ingress().oidc().map(|oidc| {
             paged(
-                Arc::clone(&ingress),
+                Arc::clone(&installed),
                 oidc::routes::session_routes(Arc::clone(oidc)),
             )
         });
         let routers = Routers::new(api).with_pages(dashboard, auth, session);
-        Self { ingress, routers }
+        Self { installed, routers }
     }
 
     /// Answers one request off the wire.
     pub async fn answer(&self, request: Request<Incoming>) -> Response {
+        let ingress = self.installed.ingress();
         let live = Live {
-            oidc_connected: self
-                .ingress
-                .oidc
-                .as_ref()
-                .is_some_and(|oidc| oidc.uses_oidc()),
-            dashboard: self.ingress.decides_opening,
+            oidc_connected: ingress.oidc().is_some_and(|oidc| oidc.uses_oidc()),
+            dashboard: ingress.is_installed(),
         };
         self.routers
-            .answer(&self.ingress.domain, live, request, |request| async {
+            .answer(ingress.domain(), live, request, |request| async {
                 // Not through axum: the request keeps its own body.
-                direct(&self.ingress, request).await.map(Body::new)
+                direct(ingress, request).await.map(Body::new)
             })
             .await
     }
@@ -288,9 +283,9 @@ impl Hosts {
 
 /// What the routes of the API ask of the program: who is calling is read as
 /// the old path reads it.
-impl Callers for Ingress {
+impl Callers for Installed {
     fn sign_in(&self) -> &dyn SignIn {
-        &*self.sign_in
+        self.ingress().sign_in()
     }
 
     fn identify(
@@ -298,21 +293,21 @@ impl Callers for Ingress {
         headers: &HeaderMap,
         stated: Stated,
     ) -> impl Future<Output = Result<Caller, Unidentified>> + Send {
-        self.api.identify(headers, stated)
+        self.api().identify(headers, stated)
     }
 
     fn is_administrator(&self, user: &User) -> bool {
-        self.api.is_administrator(user)
+        self.api().is_administrator(user)
     }
 
     fn role(&self, signed: &Arc<crate::api_login::SignedUser>) -> crate::api_login::Role {
-        self.api.administrator_role(signed)
+        self.api().administrator_role(signed)
     }
 }
 
-impl ApiHost for Ingress {
+impl ApiHost for Installed {
     fn api(&self) -> &Api {
-        &self.api
+        Installed::api(self)
     }
 }
 
@@ -523,9 +518,9 @@ pub(crate) trait StandsIn: Send + Sync + 'static {
     fn stands_in(&self) -> &dyn SignIn;
 }
 
-impl StandsIn for Ingress {
+impl StandsIn for Installed {
     fn stands_in(&self) -> &dyn SignIn {
-        &*self.sign_in
+        self.ingress().sign_in()
     }
 }
 

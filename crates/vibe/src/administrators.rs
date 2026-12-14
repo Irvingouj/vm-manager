@@ -175,12 +175,6 @@ pub struct Follower {
     _task: OwnedTask,
 }
 
-/// The list loaded, and the task that follows it.
-pub struct Loaded {
-    pub administrators: Arc<Administrators>,
-    pub follower: Follower,
-}
-
 /// A change of the list: made whole or not at all.
 #[derive(Debug, Default)]
 pub struct Change {
@@ -572,8 +566,8 @@ impl FromRow for Generations {
 
 impl Administrators {
     /// The list and the Groups of the platform read from the platform
-    /// database, and their follower started.
-    pub async fn load(database: Arc<PlatformDatabase>) -> Result<Loaded, DbError> {
+    /// database, before any Application is loaded.
+    pub(crate) async fn load(database: Arc<PlatformDatabase>) -> Result<Arc<Self>, DbError> {
         let (generations, named, members) = database
             .pool()
             .run(async |client: &mut Client| {
@@ -592,17 +586,17 @@ impl Administrators {
                 Ok((generations, named, members))
             })
             .await?;
-        let administrators = Arc::new(Self {
+        Ok(Arc::new(Self {
             database,
             held: Followed::new(generations.list, named),
             groups: Arc::new(GroupsMemory::new(generations.groups, members)),
             wake: Notify::new(),
-        });
-        let task = OwnedTask::spawn(follow(Arc::clone(&administrators)));
-        Ok(Loaded {
-            administrators,
-            follower: Follower { _task: task },
-        })
+        }))
+    }
+
+    /// Only an installation shares its list with another process.
+    pub(crate) fn follow(self: &Arc<Self>) -> Follower {
+        Follower { _task: OwnedTask::spawn(follow(Arc::clone(self))) }
     }
 
     pub(crate) fn admit(&self, user: &User, stand_in: Option<&ProviderGroup<'_>>) -> Admission {

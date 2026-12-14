@@ -1354,7 +1354,7 @@ async fn read_alone(
     progress.set(Stage::Reading);
     let database = Arc::new(
         PlatformDatabase::open(
-            &pg.platform_address(),
+            pg.platform_address(),
             &crate::platform_db::PoolLimits {
                 size: 2,
                 ..crate::platform_db::PoolLimits::default()

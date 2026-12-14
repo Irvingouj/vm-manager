@@ -197,7 +197,7 @@ impl Commands<'_> {
     }
 
     async fn insert(&self, new: NewResource) -> Result<Arc<Resource>, Refused> {
-        match self.changes.resources.register(new, self.actor()).await? {
+        match self.changes.resources.register(new, self.approval.administrator()).await? {
             Registered::Registered(resource) => Ok(resource),
             Registered::NameTaken => Err(Refused::Taken),
             Registered::TooMany => Err(Refused::Full),

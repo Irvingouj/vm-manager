@@ -529,9 +529,11 @@ impl Installation {
     /// The local run's set: its file's (or the defaults), held in memory
     /// only. The local platform database's table is not written: the file is
     /// the set (blackbox/CONTRACT.md, "Limits per request: The local run").
-    pub fn hold_for_local_run(&self, set: LimitSet) {
+    pub(crate) fn hold_for_local_run(&self, project: &crate::platform_db::project::Project, set: LimitSet) -> Result<(), DbError> {
+        project.check(&self.database)?;
         self.current.put(set);
         self.marks.write().clear();
+        Ok(())
     }
 
     /// Sets `value` by `by`: in the platform database, then in memory, before

@@ -16,6 +16,7 @@
 //! - [`DbError`]: what went wrong, with nothing secret in it.
 
 mod address;
+pub(crate) mod project;
 #[cfg(test)]
 mod measure;
 mod pool;

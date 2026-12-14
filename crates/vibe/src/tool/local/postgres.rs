@@ -64,15 +64,8 @@ const PID_BYTES: u64 = 4 * 1024;
 /// Postgres writes there while it starts.
 const LOG_BYTES: u64 = 64 * 1024;
 
-/// The platform's role: what `VIBE_DATABASE_URL`'s role is in an
-/// installation.
-pub(super) const PLATFORM_ROLE: &str = "vm";
-
-/// The platform database's name.
-pub(super) const PLATFORM_DATABASE: &str = "vm";
-
-/// The loopback address it listens on.
-pub(super) const HOST: &str = "127.0.0.1";
+pub(super) use crate::platform_db::project::{HOST, PLATFORM_ROLE};
+use crate::platform_db::project::Port;
 
 /// How long `postgres --version` may take.
 const VERSION_WAIT: Duration = Duration::from_secs(10);
@@ -1076,7 +1069,7 @@ async fn gone(pid: Pid, limit: Duration) -> bool {
 pub(super) struct Server {
     child: tokio::process::Child,
     pid: Option<Pid>,
-    pub port: u16,
+    pub port: Port,
 }
 
 impl Server {
@@ -1096,7 +1089,7 @@ impl Server {
         })?;
         let mut last = ended(String::new());
         for _ in 0..PORT_ATTEMPTS {
-            let port = free_port().map_err(StartFailed::Own)?;
+            let port = Port::choose().map_err(LocalProblem::NoPort).map_err(StartFailed::Own)?;
             // In append mode (`O_APPEND`), which Postgres inherits: each of
             // its writes goes to the end of the file as it is at that
             // moment, so emptying the file while it runs ([`trim_log`])
@@ -1131,7 +1124,7 @@ impl Server {
                 .arg("-D")
                 .arg(local.data())
                 .arg("-p")
-                .arg(port.to_string())
+                .arg(port.number().to_string())
                 .args([
                     "-c",
                     "listen_addresses=127.0.0.1",
@@ -1289,15 +1282,6 @@ pub(super) fn trim_log(local: &Local) {
     {
         file.set_len(0).ok();
     }
-}
-
-/// A port free on [`HOST`] at this moment.
-fn free_port() -> Result<u16, LocalProblem> {
-    let listener = std::net::TcpListener::bind((HOST, 0)).map_err(LocalProblem::NoPort)?;
-    listener
-        .local_addr()
-        .map(|a| a.port())
-        .map_err(LocalProblem::NoPort)
 }
 
 /// (Written and read by the tool alone, so read strictly; every file v0.1.4

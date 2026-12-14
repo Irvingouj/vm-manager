@@ -1,7 +1,7 @@
 //! The pages under `/admin`, for Platform administrators
 //! (blackbox/CONTRACT.md, "The Dashboard for Platform administrators"). The
 //! person is a Platform administrator here: everyone else is refused before
-//! [`Ingress::admin`] is called, whatever the path, the method and the body.
+//! [`Installed::admin`] is called, whatever the path, the method and the body.
 //!
 //! Each page is one reading of the API's own code (crate::api), so it shows
 //! what the API answers from the same reading, within the same bounds:
@@ -14,7 +14,7 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{Response, StatusCode};
 
-use super::Ingress;
+use super::Installed;
 use super::admin_pages::GrantNotice;
 use super::admin_pages::{self, LogShown, Section, Typed};
 use super::pages::Records;
@@ -238,7 +238,7 @@ fn asked_of(kind: EntryKind, who: Option<String>) -> Result<Asked, WhoWords> {
 #[error("{0}")]
 struct WhoWords(&'static str);
 
-impl Ingress {
+impl Installed {
     /// `GET /admin/applications`: one page of `GET /v1/admin/applications`,
     /// from the same reading. Only `after` is read; other parameters are
     /// ignored.
@@ -256,8 +256,7 @@ impl Ingress {
         {
             return admin_pages::not_a_place(viewer);
         }
-        let read = match self
-            .api
+        let read = match self.api()
             .read_every_application(Which::After(after.as_deref()), MAX_ADMIN_PAGE)
             .await
         {
@@ -284,8 +283,7 @@ impl Ingress {
         let Ok(typed) = ApplicationName::new(name) else {
             return admin_pages::no_application(viewer, name);
         };
-        match self
-            .api
+        match self.api()
             .read_every_application(Which::Named(&typed), 1)
             .await
         {
@@ -336,7 +334,7 @@ impl Ingress {
         let Some(administrator) = viewer.admin else {
             return admin_pages::not_an_administrator(viewer);
         };
-        match self.registry.switch(administrator, &typed, switch).await {
+        match self.ingress().registry().switch(administrator, &typed, switch).await {
             Ok(Some(switched)) => {
                 let notice = match (switched.change, switch) {
                     (SwitchChange::AlreadyThere, _) => Notice::Nothing,
@@ -388,7 +386,7 @@ impl Ingress {
         };
         // Each Resource's mark: a Storage Resource is never shown as a
         // database.
-        let kinds = self.api.resource_kinds();
+        let kinds = self.api().resource_kinds();
         let asked = match asked {
             Ok(asked) => asked,
             Err(problem) => {
@@ -401,7 +399,7 @@ impl Ingress {
                 );
             }
         };
-        match self.api.read_operation_log(&asked).await {
+        match self.api().read_operation_log(&asked).await {
             Ok(read) => admin_pages::operation_log(
                 viewer,
                 &typed,
@@ -438,7 +436,7 @@ impl Ingress {
         {
             return admin_pages::resources_not_a_place(viewer);
         }
-        if let Err(error) = self.registry.probe().await {
+        if let Err(error) = self.ingress().registry().probe().await {
             return self.unavailable(viewer, &error);
         }
         let listing = self.resources.listing(after.as_deref());
@@ -467,7 +465,7 @@ impl Ingress {
         name: &str,
         query: Result<ResourceParams, FormError>,
     ) -> Answer {
-        if let Err(error) = self.registry.probe().await {
+        if let Err(error) = self.ingress().registry().probe().await {
             return self.unavailable(viewer, &error);
         }
         // The path's name as it was sent, made a `ResourceName` once, here:
@@ -745,7 +743,7 @@ impl Ingress {
         name: &str,
         query: Result<RevokeParams, FormError>,
     ) -> Answer {
-        if let Err(error) = self.registry.probe().await {
+        if let Err(error) = self.ingress().registry().probe().await {
             return self.unavailable(viewer, &error);
         }
         // The path's name as it was sent, made a `ResourceName` once, here.
@@ -851,10 +849,10 @@ impl Ingress {
     /// /v1/outbound-hosts` answers it, once the platform database is seen
     /// to answer (a page of the Dashboard tells nothing while it cannot).
     pub(super) async fn outbound_page(&self, viewer: &Viewer<'_>) -> Answer {
-        if let Err(error) = self.registry.probe().await {
+        if let Err(error) = self.ingress().registry().probe().await {
             return self.unavailable(viewer, &error);
         }
-        let entries = self.api.outbound_entries();
+        let entries = self.api().outbound_entries();
         admin_pages::outbound(viewer, &entries)
     }
 
@@ -889,19 +887,19 @@ impl Ingress {
         notice: Option<AdministratorsNotice>,
         form: &AdministratorForm,
     ) -> Answer {
-        let Some(facts) = self.api.installation_facts() else {
+        let Some(facts) = self.api().installation_facts() else {
             return pages::unavailable(viewer);
         };
         let connection = if facts.sign_in == crate::sign_in::SignInWay::Oidc {
-            let connection = match self.api.oidc_connection().await {
+            let connection = match self.api().oidc_connection().await {
                 Ok(connection) => connection,
                 Err(error) => return self.unavailable(viewer, &error),
             };
-            let counts = match self.api.groups_counts().await {
+            let counts = match self.api().groups_counts().await {
                 Ok(counts) => counts,
                 Err(error) => return self.unavailable(viewer, &error),
             };
-            let notes = match self.api.directory_notes().await {
+            let notes = match self.api().directory_notes().await {
                 Ok(notes) => notes,
                 Err(error) => return self.unavailable(viewer, &error),
             };
@@ -913,7 +911,7 @@ impl Ingress {
         } else {
             None
         };
-        let list = match self.api.administrators().list().await {
+        let list = match self.api().administrators().list().await {
             Ok(list) => list,
             Err(error) => return self.unavailable(viewer, &error),
         };
@@ -922,7 +920,7 @@ impl Ingress {
         } else {
             Records::NotKept
         };
-        let limits = self.api.limits_shown();
+        let limits = self.api().limits_shown();
         admin_pages::installation(
             viewer,
             status,
@@ -1013,7 +1011,7 @@ impl Ingress {
                 remove: vec![asked],
             },
         };
-        match self.api.change_administrators(viewer.user, change).await {
+        match self.api().change_administrators(viewer.user, change).await {
             Ok(made) => {
                 let notice = match (side, made.changed()) {
                     (_, false) => AdministratorsNotice::Nothing,
@@ -1069,7 +1067,7 @@ impl Ingress {
                 "This address does not name an entry of the administrators' list: give one of user, group or email, once.",
             );
         };
-        let list = match self.api.administrators().list().await {
+        let list = match self.api().administrators().list().await {
             Ok(list) => list,
             Err(error) => return self.unavailable(viewer, &error),
         };

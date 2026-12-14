@@ -43,7 +43,7 @@ use super::groups::{GroupParams, MemberParams};
 use super::pages::{self, Viewer};
 use super::path::DashboardPattern;
 use super::{ListParams, NoticeParams};
-use crate::ingress::Ingress;
+use crate::ingress::Installed;
 use crate::log::RequestFacts;
 use crate::origin::{DASHBOARD_NAME, Reached, from_another_origin};
 use crate::page_input::{At, FormError, Name, PageForm, PageQuery};
@@ -114,7 +114,7 @@ pub(crate) trait PageHost: Send + Sync + 'static {
 
     // The pages, one a route. Each is handed what its route read (a query
     // as a `Result`, a name, a form not yet read) and answers; the program's
-    // own answer them (`Ingress`), and a test's records what it was handed.
+    // own answer them (`Installed`), and a test's records what it was handed.
 
     /// `GET /`.
     fn list(
@@ -293,9 +293,9 @@ pub(crate) trait PageHost: Send + Sync + 'static {
     ) -> impl Future<Output = Answer> + Send;
 }
 
-impl PageHost for Ingress {
+impl PageHost for Installed {
     fn sign_in(&self) -> &dyn SignIn {
-        &*self.sign_in
+        self.ingress().sign_in()
     }
 
     fn signed_in(
@@ -304,15 +304,15 @@ impl PageHost for Ingress {
         stated: SignedIn,
         port: Option<u16>,
     ) -> impl Future<Output = Result<User, Box<Answer>>> + Send {
-        Ingress::signed_in(self, parts, stated, Some(DASHBOARD_NAME), port)
+        self.ingress().signed_in( parts, stated, Some(DASHBOARD_NAME), port)
     }
 
     fn own_origin(&self, host: &str, port: Option<u16>) -> String {
-        self.public.origin(host, port)
+        self.ingress().public.origin(host, port)
     }
 
     fn standing(&self, user: User, port: Option<u16>) -> impl Future<Output = Standing> + Send {
-        Ingress::standing(self, user, port)
+        Installed::standing(self, user, port)
     }
 
     fn list(
@@ -321,7 +321,7 @@ impl PageHost for Ingress {
         query: Result<ListParams, FormError>,
         port: Option<u16>,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::list(self, viewer, query, port)
+        Installed::list(self, viewer, query, port)
     }
 
     fn application(
@@ -331,7 +331,7 @@ impl PageHost for Ingress {
         query: Result<NoticeParams, FormError>,
         port: Option<u16>,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::application(self, viewer, name, query, port)
+        Installed::application(self, viewer, name, query, port)
     }
 
     fn sharing(
@@ -340,7 +340,7 @@ impl PageHost for Ingress {
         name: &str,
         form: PageForm,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::sharing(self, viewer, name, form)
+        Installed::sharing(self, viewer, name, form)
     }
 
     fn every_application(
@@ -348,7 +348,7 @@ impl PageHost for Ingress {
         viewer: &Viewer<'_>,
         query: Result<AfterParams, FormError>,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::every_application_page(self, viewer, query)
+        Installed::every_application_page(self, viewer, query)
     }
 
     fn operation_log(
@@ -357,7 +357,7 @@ impl PageHost for Ingress {
         query: Result<LogParams, FormError>,
         raw: &str,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::operation_log_page(self, viewer, query, raw)
+        Installed::operation_log_page(self, viewer, query, raw)
     }
 
     fn resources(
@@ -365,7 +365,7 @@ impl PageHost for Ingress {
         viewer: &Viewer<'_>,
         query: Result<AfterParams, FormError>,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::resources_page(self, viewer, query)
+        Installed::resources_page(self, viewer, query)
     }
 
     fn resource(
@@ -374,11 +374,11 @@ impl PageHost for Ingress {
         name: &str,
         query: Result<ResourceParams, FormError>,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::resource_page(self, viewer, name, query)
+        Installed::resource_page(self, viewer, name, query)
     }
 
     fn outbound(&self, viewer: &Viewer<'_>) -> impl Future<Output = Answer> + Send {
-        Ingress::outbound_page(self, viewer)
+        Installed::outbound_page(self, viewer)
     }
 
     fn installation(
@@ -386,7 +386,7 @@ impl PageHost for Ingress {
         viewer: &Viewer<'_>,
         query: Result<InstallationParams, FormError>,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::installation_page(self, viewer, query)
+        Installed::installation_page(self, viewer, query)
     }
 
     fn add_administrator(
@@ -394,7 +394,7 @@ impl PageHost for Ingress {
         viewer: &Viewer<'_>,
         form: PageForm,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::add_administrator(self, viewer, form)
+        Installed::add_administrator(self, viewer, form)
     }
 
     fn confirm_remove_administrator(
@@ -402,7 +402,7 @@ impl PageHost for Ingress {
         viewer: &Viewer<'_>,
         query: Result<WhoParams, FormError>,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::confirm_remove_administrator(self, viewer, query)
+        Installed::confirm_remove_administrator(self, viewer, query)
     }
 
     fn remove_administrator(
@@ -410,7 +410,7 @@ impl PageHost for Ingress {
         viewer: &Viewer<'_>,
         form: PageForm,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::remove_administrator(self, viewer, form)
+        Installed::remove_administrator(self, viewer, form)
     }
 
     fn confirm_disable(
@@ -418,7 +418,7 @@ impl PageHost for Ingress {
         viewer: &Viewer<'_>,
         name: &str,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::confirm_disable(self, viewer, name)
+        Installed::confirm_disable(self, viewer, name)
     }
 
     fn switch(
@@ -428,7 +428,7 @@ impl PageHost for Ingress {
         switch: Switch,
         form: PageForm,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::switch(self, viewer, name, switch, form)
+        Installed::switch(self, viewer, name, switch, form)
     }
 
     fn set_grant(
@@ -437,7 +437,7 @@ impl PageHost for Ingress {
         name: &str,
         form: PageForm,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::set_grant(self, viewer, name, form)
+        Installed::set_grant(self, viewer, name, form)
     }
 
     fn everyone_write(
@@ -445,7 +445,7 @@ impl PageHost for Ingress {
         viewer: &Viewer<'_>,
         name: &str,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::everyone_write_page(self, viewer, name)
+        Installed::everyone_write_page(self, viewer, name)
     }
 
     fn confirm_revoke(
@@ -454,7 +454,7 @@ impl PageHost for Ingress {
         name: &str,
         query: Result<RevokeParams, FormError>,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::confirm_revoke(self, viewer, name, query)
+        Installed::confirm_revoke(self, viewer, name, query)
     }
 
     fn revoke(
@@ -463,7 +463,7 @@ impl PageHost for Ingress {
         name: &str,
         form: PageForm,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::revoke(self, viewer, name, form)
+        Installed::revoke(self, viewer, name, form)
     }
 
     fn groups(
@@ -471,7 +471,7 @@ impl PageHost for Ingress {
         viewer: &Viewer<'_>,
         query: Result<GroupParams, FormError>,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::groups_page(self, viewer, query)
+        Installed::groups_page(self, viewer, query)
     }
 
     fn make_group(
@@ -479,7 +479,7 @@ impl PageHost for Ingress {
         viewer: &Viewer<'_>,
         form: PageForm,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::make_group(self, viewer, form)
+        Installed::make_group(self, viewer, form)
     }
 
     fn group(
@@ -488,7 +488,7 @@ impl PageHost for Ingress {
         name: &str,
         query: Result<GroupParams, FormError>,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::group_page(self, viewer, name, query)
+        Installed::group_page(self, viewer, name, query)
     }
 
     fn describe_group(
@@ -497,7 +497,7 @@ impl PageHost for Ingress {
         name: &str,
         form: PageForm,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::describe_group(self, viewer, name, form)
+        Installed::describe_group(self, viewer, name, form)
     }
 
     fn add_member(
@@ -506,7 +506,7 @@ impl PageHost for Ingress {
         name: &str,
         form: PageForm,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::add_member(self, viewer, name, form)
+        Installed::add_member(self, viewer, name, form)
     }
 
     fn confirm_remove_member(
@@ -515,7 +515,7 @@ impl PageHost for Ingress {
         name: &str,
         query: Result<MemberParams, FormError>,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::confirm_remove_member(self, viewer, name, query)
+        Installed::confirm_remove_member(self, viewer, name, query)
     }
 
     fn remove_member(
@@ -524,7 +524,7 @@ impl PageHost for Ingress {
         name: &str,
         form: PageForm,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::remove_member(self, viewer, name, form)
+        Installed::remove_member(self, viewer, name, form)
     }
 
     fn confirm_remove_group(
@@ -532,7 +532,7 @@ impl PageHost for Ingress {
         viewer: &Viewer<'_>,
         name: &str,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::confirm_remove_group(self, viewer, name)
+        Installed::confirm_remove_group(self, viewer, name)
     }
 
     fn remove_group(
@@ -541,7 +541,7 @@ impl PageHost for Ingress {
         name: &str,
         form: PageForm,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::remove_group(self, viewer, name, form)
+        Installed::remove_group(self, viewer, name, form)
     }
 }
 

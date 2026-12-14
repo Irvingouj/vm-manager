@@ -42,7 +42,7 @@ impl Api {
         application: &'a crate::registry::ApplicationName,
     ) -> Result<Management<'a>, ApiError> {
         let caller = signed.manager()?;
-        if matches!(caller.record().with, SignedInWith::Otherwise) && !self.signing.stand_in {
+        if matches!(caller.record().with, SignedInWith::Otherwise) && !self.signing.method.stand_in() {
             return Err(ApiError::NotSignedIn);
         }
         Ok(Management {

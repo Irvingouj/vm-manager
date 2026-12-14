@@ -177,35 +177,51 @@ pub(crate) enum GrantWrite<'a> {
     },
 }
 
-impl Resources {
-    /// The local run grants only to a Group from the project's stand-ins.
+pub(crate) enum LocalGrant {
+    Missing,
+    WrongKind,
+    Decided(GrantWritten),
+}
+
+impl super::StandIns<'_> {
+    /// Resolve the name within this project. Neither a Resource nor a
+    /// previously checked level from another store can be supplied.
     pub(crate) async fn grant_local(
         &self,
-        target: GrantLevel<'_>,
+        name: &ResourceName,
+        level: AccessLevel,
         group: &Group,
-    ) -> Result<GrantWritten, DbError> {
-        let resource = target.resource;
+    ) -> Result<LocalGrant, DbError> {
+        let Some(resource) = self.0.get(name.as_str()) else {
+            return Ok(LocalGrant::Missing);
+        };
+        let Some(target) = GrantLevel::new(&resource, level) else {
+            return Ok(LocalGrant::WrongKind);
+        };
         let Some(_turn) = resource.writing(WRITE_TURN_WAIT).await else {
-            return Ok(GrantWritten::Unknown);
+            return Ok(LocalGrant::Decided(GrantWritten::Unknown));
         };
         if !resource.grants_known() {
-            match self.read_back_locked(resource, read_back_deadline()).await {
+            match self.0.read_back_locked(&resource, read_back_deadline()).await {
                 ReadBack::Known => {}
-                ReadBack::Removed => return Ok(GrantWritten::NoSuchResource),
-                ReadBack::Unknown => return Ok(GrantWritten::Unknown),
+                ReadBack::Removed => return Ok(LocalGrant::Missing),
+                ReadBack::Unknown => return Ok(LocalGrant::Decided(GrantWritten::Unknown)),
             }
         }
         // The write consumes the holder. The local configuration still owns the Group.
-        self.set_grant(
+        let written = self.0.set_grant(
             Confirmed {
                 target,
                 asked: Asked::Entry(Named::Group(group.clone())),
             },
             None,
         )
-        .await
+        .await?;
+        Ok(LocalGrant::Decided(written))
     }
+}
 
+impl Resources {
     /// Consume the checked target and holder under the Resource's turn.
     /// A platform Group is checked before the Resource row lock, matching
     /// Group removal. Resolve an address and read the previous Grant in

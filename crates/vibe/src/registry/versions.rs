@@ -110,7 +110,7 @@ impl Registry {
     /// when the sender disconnects. The two databases commit separately.
     /// A committed migration stays applied even if the final Contributor
     /// or migration check prevents recording this Version.
-    pub async fn send_version(
+    pub(super) async fn send_version(
         self: &Arc<Self>,
         name: &ApplicationName,
         version: NewVersion,
