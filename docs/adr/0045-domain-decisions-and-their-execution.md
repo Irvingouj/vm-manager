@@ -120,6 +120,18 @@ The command records an actual change of entries or a successful go-back once, us
 
 One membership observation determines an Application's Contributor flag and sharing visibility. The registry checks opening access or administrator standing for a separate lookup. The Dashboard also needs an exact opening decision and administrator standing to show an open link and usage. A write returns its result even to a User who removed themselves. Their standing on the resulting list determines whether that summary includes sharing. These decisions use the lists already read and require no additional query.
 
+## Checking and deploying a project, 2026-12-13
+
+Chosen by the agent for [Run the project checks once through a common preparation path](https://github.com/Irvingouj/vm-manager/issues/173).
+
+Both commands resolve the project and read the signed-in Builder's Resource list. Deployment requires a clean Git commit before Node runs. `Checks::begin` locates the packages and reads the Manifest. The check command can add its SDK note here. Deployment uses the Manifest to look up the Application, check Contributor standing, read the latest Version and refresh previously pulled Resources.
+
+`Checks::finish` consumes that inspection and runs the remaining checks in order. A missing Manifest still permits migration and type findings. When the Manifest is available, a build problem still permits static file findings. The Manifest result determines which steps can run. The text of a finding has no effect on the sequence. Each command owns its signal handling, deadline and scratch folder. The current stage names the step interrupted. The local run keeps its own order for stand-ins, test rows and serving static files from disk.
+
+Only a successful preparation returns the Manifest with the loaded bundle, source map location and inspected static files. Deployment records pull warnings and changed files in Resource order. It hashes the static files and checks added migrations for data loss before reporting a divergent migration prefix. Its private `Ready` owns the bytes to send, made from that same bundle. Sending has a separate deadline and keeps the source map available for load refusals.
+
+`own_db::first_difference` identifies the first missing migration, different name or changed text. The registry compares the latest Version even after a go-back. The migrator checks the applied record again under lock and retains its independent position, SQL digest and commit checks. The tool computes a project digest only when the recorded name at that position matches. Version comparisons borrow existing digests. The local run also requires equal list lengths before it can reuse a Version.
+
 ## How to check it
 
 [Testing Decisions](https://github.com/Irvingouj/vm-manager/issues/22) and [the repository rules](../../AGENTS.md) extend the existing test seams for this work in two places.

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::time::Duration;
 
 use tokio_postgres::Row;
@@ -6,7 +7,7 @@ use crate::migration_text::MigrationRule;
 use crate::platform_db::{Cause, DbError, FromRow};
 
 /// One migration of a Version, as `drizzle-kit` generated it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Migration {
     pub name: String,
     pub sql: String,
@@ -42,20 +43,75 @@ impl FromRow for Recorded {
     }
 }
 
-impl Recorded {
-    pub(super) fn matches(&self, migration: &Migration) -> bool {
-        self.name == migration.name && self.sha256 == migration.sha256
+/// A Version already has digests. The tool computes one from a project
+/// file only after its name matches an existing position.
+pub(crate) trait ProposedMigration {
+    fn name(&self) -> &str;
+    fn sha256(&self) -> Cow<'_, str>;
+}
+
+impl ProposedMigration for Migration {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn sha256(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.sha256)
     }
 }
 
-/// Whether `list` begins with exactly `earlier`: the same names and texts,
-/// in the same order.
+pub(crate) struct Difference<'record, 'project> {
+    pub position: usize,
+    pub recorded: &'record str,
+    pub reason: Mismatch<'project>,
+}
+
+pub(crate) enum Mismatch<'a> {
+    Missing,
+    Name(&'a str),
+    Content,
+}
+
+impl Recorded {
+    fn difference<'a>(&self, proposed: &'a impl ProposedMigration) -> Option<Mismatch<'a>> {
+        if self.name != proposed.name() {
+            Some(Mismatch::Name(proposed.name()))
+        } else if self.sha256 != proposed.sha256() {
+            Some(Mismatch::Content)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn matches(&self, migration: &Migration) -> bool {
+        self.difference(migration).is_none()
+    }
+}
+
+/// The recorded migrations must be an exact prefix. Report the first
+/// difference, even when the proposed list is also shorter.
+pub(crate) fn first_difference<'r, 'p>(
+    earlier: impl IntoIterator<Item = &'r Recorded>,
+    list: &'p [impl ProposedMigration],
+) -> Option<Difference<'r, 'p>> {
+    earlier
+        .into_iter()
+        .enumerate()
+        .find_map(|(position, record)| {
+            let reason = match list.get(position) {
+                Some(proposed) => record.difference(proposed)?,
+                None => Mismatch::Missing,
+            };
+            Some(Difference {
+                position,
+                recorded: &record.name,
+                reason,
+            })
+        })
+}
+
 pub fn continues(earlier: &[Recorded], list: &[Migration]) -> bool {
-    earlier.len() <= list.len()
-        && earlier
-            .iter()
-            .zip(list)
-            .all(|(record, migration)| record.matches(migration))
+    earlier.len() <= list.len() && first_difference(earlier, list).is_none()
 }
 
 /// Why a Version's own database could not be prepared.

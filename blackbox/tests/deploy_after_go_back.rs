@@ -7,10 +7,17 @@
 //! two rows put in by a second, hand-written one, as in the tests of
 //! migrations at deploy.
 
+use std::fs;
+
+use blackbox::api::marked_bundle;
+use blackbox::assert_api_error;
 use blackbox::deploy::{
-    Deployed, NOTES_WITH_TITLE_AND_TAGS_SCHEMA_TS, commit_all, deploy, generated, git_ok,
+    BUILDERS, Deployed, NOTES_WITH_TITLE_AND_TAGS_SCHEMA_TS, commit_all, deploy, generated, git_ok,
     hand_written, notes_project, own, signed_in, versions_of,
 };
+use blackbox::generate::{journal, journal_migrations};
+use blackbox::own_database::version_body_with_migrations;
+use blackbox::people::dana;
 use blackbox::project::NOTES_SCHEMA_TS;
 use blackbox::records::event;
 use blackbox::tool::Machine;
@@ -127,11 +134,51 @@ fn after_going_back_migrations_diverged_is_told_against_the_latest_version() {
     Deployed::of(&deploy(&machine, &project.dir, &[]));
     go_back(&machine, "diverged-board");
 
+    // Give the same list to the tool and the API. Only the direct API
+    // request should reach the installation.
+    let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let diverged = || {
+        let message = deploy(&machine, &project.dir, &[]).json_error(1, "migrations-diverged");
+        let body = version_body_with_migrations(
+            &marked_bundle("refused"),
+            &[],
+            &journal_migrations(&project.dir),
+        );
+        assert_api_error(
+            &api.send_version("diverged-board", &body),
+            409,
+            "migrations-diverged",
+        );
+        message
+    };
+    let mut entries = journal(&project.dir);
+    let renamed = "0002_other_name";
+    entries["entries"][2]["tag"] = json!(renamed);
+    project.write("migrations/meta/_journal.json", &entries.to_string());
+    fs::rename(
+        project.dir.join(&tags.file),
+        project.dir.join(format!("migrations/{renamed}.sql")),
+    )
+    .unwrap();
+    commit_all(&project.dir, "same migration with a different name");
+    let message = diverged();
+    assert!(message.contains(&tags.name), "{message}");
+    assert!(message.contains(renamed), "{message}");
+
+    let first = &journal_migrations(&project.dir)[0];
+    project.write(
+        &format!("migrations/{}.sql", first.name),
+        &format!("{}\n-- changed\n", first.sql),
+    );
+    commit_all(&project.dir, "also change an earlier migration");
+    let message = diverged();
+    assert!(message.contains(&first.name), "{message}");
+    assert!(!message.contains(renamed), "{message}");
+
     // The project as it was when Version 1 was deployed: it is in step with
     // the serving Version and lacks a migration of the latest.
     git_ok(&project.dir, &["reset", "-q", "--hard", &first_commit]);
-    let run = deploy(&machine, &project.dir, &[]);
-    let message = run.json_error(1, "migrations-diverged");
+    let message = diverged();
     assert!(
         message.contains(&tags.name),
         "expected the message to name the latest Version's migration the project lacks ({}), got {message:?}",
@@ -140,6 +187,19 @@ fn after_going_back_migrations_diverged_is_told_against_the_latest_version() {
     assert_eq!(
         versions_of(&vm, "diverged-board"),
         (2, json!(1)),
-        "expected nothing sent"
+        "expected no new Version"
+    );
+    let sends = vm
+        .records()
+        .into_iter()
+        .filter(|r| {
+            event(r) == "request"
+                && r["method"] == "POST"
+                && r["path"] == "/v1/applications/diverged-board/versions"
+        })
+        .count();
+    assert_eq!(
+        sends, 5,
+        "two successful deploys and three direct refusals, each failed deploy stops locally"
     );
 }

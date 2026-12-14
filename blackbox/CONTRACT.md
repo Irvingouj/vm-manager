@@ -5443,3 +5443,7 @@ The API and the tool decide a go-back from one rule. The source Version must be 
 A change of Contributors or sharing uses the same admission, domain command and outcome on the API and Dashboard, including when someone removes themselves. Authorization is checked before details of an invalid change are revealed. Keep the existing distinct form rules, response fields, nulls, entry order, confirmation, log records and tool presentation.
 
 The API and Dashboard make the same disable or enable change under the approval of the signed-in Platform administrator. Preserve the request's actor, deadlines, refusals and record of an actual change. A Version submission still reports a failure of the own database with the existing fields and no connection details.
+
+### Project checks before a deployment
+
+For the same project state, `vibe check` and the checks inside `vibe deploy` apply the same manifest, Resource, migration, type, load and static file rules in their existing order. Keep each command's own sign-in, SDK note, Git, pull, interruption and reporting rules. Deployment sends the bundle its load check built. A changed migration name, content or missing suffix gives the existing migration refusal both through the API and through the tool, also after a go-back. Preserve the tool's more specific explanation of the first difference.

@@ -71,7 +71,7 @@ pub(super) struct Mapper<'a> {
 /// The project built, with its source map in the command's own folder when
 /// the SDK makes one; a project that does not build is the `build-failed`
 /// problems of `load` in `found`, one for each of the tooling's errors.
-pub(super) async fn build(
+async fn build(
     cx: &Cx<'_>,
     packages: &Packages,
     found: &mut Found,
@@ -161,6 +161,7 @@ pub(super) async fn check(
                 map: built.map.as_deref(),
             };
             found.problems.push(problem(&mapper, &refusal).await);
+            return Ok(None);
         }
         Loading::Unavailable => {
             return Err(tool_failed(

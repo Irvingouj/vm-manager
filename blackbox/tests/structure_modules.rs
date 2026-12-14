@@ -262,3 +262,101 @@ fn the_reading_of_paths_finds_what_it_should() {
     let names: Vec<String> = named_after_crate(&code).into_iter().collect();
     assert_eq!(names, ["log", "oidc", "registry", "server"]);
 }
+
+/// A project has one sequence of migration, type, load and static checks.
+/// The command's Git and Resource preparation may happen separately. The
+/// local run also loads a bundle but never runs this sequence.
+fn project_check_steps(code: &str) -> Vec<&'static str> {
+    use syn::visit::{self, Visit};
+
+    #[derive(Default)]
+    struct Calls(Vec<&'static str>);
+
+    impl Calls {
+        fn record(&mut self, name: &syn::Ident) {
+            for step in ["migrations", "types", "statics"] {
+                if name == step {
+                    self.0.push(step);
+                }
+            }
+        }
+    }
+
+    impl<'ast> Visit<'ast> for Calls {
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(target) = call.func.as_ref() {
+                let mut path = target.path.segments.iter().rev();
+                if let Some(function) = path.next() {
+                    self.record(&function.ident);
+                    if function.ident == "check" && path.next().is_some_and(|m| m.ident == "load") {
+                        self.0.push("load::check");
+                    }
+                }
+            }
+            visit::visit_expr_call(self, call);
+        }
+
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            self.record(&call.method);
+            visit::visit_expr_method_call(self, call);
+        }
+    }
+
+    let mut calls = Calls::default();
+    calls.visit_file(&syn::parse_file(code).expect("tool source parses"));
+    calls.0
+}
+
+#[test]
+fn project_check_steps_count_calls_and_ignore_unrelated_checks() {
+    let code = r#"
+        fn check() {
+            migrations(project);
+            project.types();
+            super::load::check(bundle);
+            checks::statics(project);
+            git::check(project);
+            let example = "types()";
+        }
+        fn deploy() {
+            check::migrations(project);
+            load::check(bundle);
+        }
+    "#;
+    assert_eq!(
+        project_check_steps(code),
+        [
+            "migrations",
+            "types",
+            "load::check",
+            "statics",
+            "migrations",
+            "load::check"
+        ]
+    );
+}
+
+#[test]
+fn the_project_checks_have_one_call_site_each_across_check_and_deploy() {
+    let folder = root().join("crates/vibe/src/tool");
+    let mut files = Vec::new();
+    rust_files(&folder, &mut files);
+    let mut sites = BTreeMap::new();
+    for file in files {
+        let path = file.strip_prefix(&folder).unwrap();
+        if path.starts_with("local") || path == Path::new("local.rs") {
+            continue;
+        }
+        let code = support::code_of(&fs::read_to_string(&file).unwrap());
+        for step in project_check_steps(&code) {
+            sites
+                .entry(step)
+                .or_insert_with(Vec::new)
+                .push(path.to_owned());
+        }
+    }
+    assert!(
+        sites.len() == 4 && sites.values().all(|owners| owners.len() == 1),
+        "expected one call per project check across the two commands, found {sites:#?}"
+    );
+}

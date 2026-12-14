@@ -65,7 +65,7 @@ use crate::ingress::{GivenToCode, Ingress, REQUEST_ID_HEADER, StaticServed};
 use crate::open::Open;
 use crate::oplog::{LoggedEntry, OperationLog};
 use crate::origin::Public;
-use crate::own_db::{OwnDatabases, Recorded};
+use crate::own_db::{OwnDatabases, Recorded, first_difference};
 use crate::platform::{Limits, Platform};
 use crate::platform_db::{Connection, DatabaseAddress, DbError, PlatformDatabase, PoolLimits};
 use crate::registry::{NewVersion, Registry, Sent};
@@ -848,15 +848,11 @@ pub(super) async fn bring_up(
     progress.set(Stage::Building);
     let mut found = Found::default();
     let manifest = check::manifest(&cx, packages, &mut found, who).await?;
-    // Copied: the stand-ins own the kinds on their own thread; once a
-    // bring-up.
-    let kinds = manifest
-        .as_ref()
-        .map(|manifest| manifest.kinds.clone())
-        .unwrap_or_default();
-
+    // The off-thread reader in `pulled` owns its copy of the kinds.
+    let empty = BTreeMap::new();
+    let kinds = manifest.as_ref().map_or(&empty, |manifest| &manifest.kinds);
     progress.set(Stage::Standins);
-    let (standins, storages) = standins_of(base, pg, live, file, &kinds, start, &mut said).await?;
+    let (standins, storages) = standins_of(base, pg, live, file, kinds, start, &mut said).await?;
 
     let manifest = match manifest {
         Some(manifest) if found.problems.is_empty() => manifest,
@@ -920,11 +916,7 @@ pub(super) async fn bring_up(
     drop(body);
     // Copied: a remade own database (test rows) needs them again, after the
     // Version took its own; the project's migrations, once per bring-up.
-    let list: Vec<crate::own_db::Migration> = version
-        .migrations
-        .iter()
-        .map(|m| crate::own_db::Migration::new(m.name.clone(), m.sql.clone()))
-        .collect();
+    let list = version.migrations.clone();
 
     // The manifest's name is text from the SDK's tooling: the edge. A name
     // the platform does not take is refused as `vibe deploy` refuses it
@@ -975,9 +967,7 @@ pub(super) async fn bring_up(
             })
             .collect(),
         storages,
-        // Copied: the page that shows each pulled Resource's access reads
-        // it; once a bring-up.
-        kinds: kinds.clone(),
+        kinds: manifest.kinds,
         test_rows: loaded.files,
         static_files: manifest.static_files,
         said,
@@ -1246,25 +1236,22 @@ async fn local_version(
             None => None,
         },
     };
-    // Copies of the names and digests: once per `vibe request`, which
-    // reads the project's files anyway.
-    let ours: Vec<Recorded> = version
-        .migrations
-        .iter()
-        .map(|m| Recorded {
-            name: m.name.clone(),
-            sha256: m.sha256.clone(),
-        })
-        .collect();
     let bundle_sha256 = crate::hex::sha256(version.bundle.as_bytes());
     let declared = crate::open::Open::from_typed(&version.declared_access).ok();
     let theirs: Option<Vec<Recorded>> = latest
         .as_ref()
         .and_then(|l| l.migrations.to::<Vec<Recorded>>().ok());
+    let diverged_at = theirs
+        .as_deref()
+        .and_then(|list| first_difference(list, &version.migrations))
+        .map(|difference| difference.recorded);
     if let Some(latest) = &latest
         && latest.bundle_sha256 == bundle_sha256
         && Some(&latest.declared_access) == declared.as_ref()
-        && theirs.as_ref() == Some(&ours)
+        && diverged_at.is_none()
+        && theirs
+            .as_ref()
+            .is_some_and(|list| list.len() == version.migrations.len())
     {
         return Ok((latest.number, Vec::new()));
     }
@@ -1275,13 +1262,6 @@ async fn local_version(
         .filter(|m| !before.contains(m.name.as_str()))
         .map(|m| m.name.clone())
         .collect();
-    let diverged_at = theirs.as_ref().and_then(|theirs| {
-        theirs
-            .iter()
-            .enumerate()
-            .find(|(at, recorded)| ours.get(*at) != Some(*recorded))
-            .map(|(_, recorded)| recorded.name.clone())
-    });
     // The local run's Builder, in no Group: the Contributor who created
     // the local Application.
     let builder = crate::user::User::new(

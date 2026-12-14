@@ -245,3 +245,15 @@ For [Check current Contributor standing under the Application write lock](https:
 The median go-back took about 0.17 ms longer. Each run's median was higher. The successful path now locks the Application and checks current standing in a fresh statement before switching. Keeping the early check preserves refusal order. Reading the Contributors in the lock statement itself can miss changes committed during the wait. A conflict uses the serving Version already read under the lock. The comparison includes the earlier changes to Version loading and own database preparation. Local log `/tmp/vm-functional/172-compare.log`.
 
 For [Share domain commands and outcomes across API and tool](https://github.com/Irvingouj/vm-manager/issues/162), repeat the same three pairs after moving decisions and records into the registry. The medians in ms for v0.1.8 and the candidate were 2.505 and 2.514 for sharing, 95.153 and 53.063 for sending a Version, and 1.579 and 1.770 for going back. The earlier go-back cost remains visible. The shared command introduces no additional query. Local log `/tmp/vm-functional/162-compare.log`.
+
+## Checking and deploying the same project
+
+For [Run the project checks once through a common preparation path](https://github.com/Irvingouj/vm-manager/issues/173), alternate v0.1.8 and the candidate in three pairs. Run the named files through `scripts/test-capped.sh` with one test thread, selecting one test from each. Times are for the entire case including setup and external tools.
+
+| Case | v0.1.8 median (range), s | Shared preparation median (range), s |
+| --- | --- | --- |
+| `project_check` clean project | 2.09 (2.09–2.14) | 2.09 (2.09–2.09) |
+| `deploy_checks` type error in both commands | 5.90 (5.90–5.90) | 5.90 (5.90–5.96) |
+| `deploy_application` later change of description | 4.61 (4.56–4.61) | 4.46 (4.46–4.51) |
+
+The last case includes earlier improvements to deployment on the server. The times cannot isolate the cost of preparation. The separate `project_preparation` cases count one call each to read the Manifest, generate migrations, check types and bundle the project per command. The deployed bundle digest matches the one produced for the load check. Local log in `/tmp/vm-functional/173-adapter.log`.

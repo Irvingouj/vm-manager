@@ -6,7 +6,7 @@ use std::ops::Range;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use super::super::PREPARING;
+use super::super::{PREPARING, first_difference};
 use super::{
     AppliedRow, Migration, OwnDatabases, Problem, Recorded, continues, ensure_time, migration_text,
     steps, timed_out,
@@ -180,10 +180,7 @@ impl<'m> Plan<'m> {
         applied: &[AppliedRow],
     ) -> Result<Option<Pending<'_>>, Problem> {
         if applied.len() > self.list.len()
-            || !applied
-                .iter()
-                .zip(self.list)
-                .all(|(row, migration)| row.recorded.matches(migration))
+            || first_difference(applied.iter().map(|row| &row.recorded), self.list).is_some()
         {
             return Err(Problem::Diverged);
         }

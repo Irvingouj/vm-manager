@@ -119,6 +119,7 @@ pub use history::{
     recorded as recorded_changes,
 };
 pub use problem::{Migration, Problem, Recorded, Step, continues, steps};
+pub(crate) use problem::{Mismatch, ProposedMigration, first_difference};
 
 /// The form of the platform's part of an own database this program brings
 /// every one to: 4 is three roles and `own_db_schema.sql` as it is (3 had

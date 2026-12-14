@@ -1,21 +1,21 @@
 //! `vibe check [--project <directory>] [--timeout <seconds>] [--json]`
 //! (blackbox/CONTRACT.md, "Checking a project").
 //!
-//! Its pieces (the registry, the packages, each of the five checks and the
-//! report) are also `vibe deploy`'s, which runs them in its own order: their
-//! problems are worded as the check's whichever command runs them, and
-//! their endings name the command that runs them.
+//! [`Checks`] sequences the project checks for both commands. Deployment
+//! checks Git before Node, then looks up the Application and refreshes
+//! declared Resources after reading the Manifest. Only a deployment uses
+//! the inspected files and loaded bundle. Each command owns its deadline.
 //!
 //! What is looked at first, in order: the command line (clap: `2`), the
 //! project (`not-a-project`), the sign-in (the kept credential, then the
 //! installation's list of Resources: `4`), `node` (`node-missing`) and the
-//! packages (`not-installed`). Then the five checks, one after the other,
+//! packages (`not-installed`). Then the six checks, one after the other,
 //! each reporting every problem it finds: `manifest` (the SDK's tooling),
 //! `resources` (left out when the Manifest cannot be read), `migrations`
 //! (`drizzle-kit generate` against a copy of `migrations/`, which the
 //! check also reads itself: see [`drizzle`]) and `types`
 //! (`tsc`, which also lists the files it loaded: a browser's library among
-//! them is the note `browser-types`). Warnings and the other notes come
+//! them is the note `browser-types`), then load and static files. Warnings and the other notes come
 //! from the `resources` check.
 //!
 //! **Nothing in the project is made, changed or removed.** What the check
@@ -126,24 +126,32 @@ const LINE_BYTES: usize = 16 * 1024;
 /// The folders of `resources/` looked at for pulled Resources.
 const MAX_PULLED: usize = 1000;
 
-/// Where the check is, for the message of a check that ran out of time.
+/// The current preparation step in a timeout or interruption message.
 #[derive(Clone, Copy)]
 pub(super) enum Stage {
     SignIn,
+    Git,
     Node,
     Packages,
     Manifest,
+    Application,
+    Pulling,
     Resources,
     Migrations,
     Types,
     Load,
     Static,
+    ReadingMigrations,
 }
 
 impl Stage {
     pub(super) fn words(self) -> &'static str {
         match self {
             Self::SignIn => "asking the installation which Resources are registered",
+            Self::Git => "asking git whether everything is committed",
+            Self::Application => "asking the installation for the Application",
+            Self::Pulling => "pulling the declared Resources' structures again",
+            Self::ReadingMigrations => "reading the migrations of migrations/",
             Self::Node => "asking node its version",
             Self::Packages => "finding the project's packages",
             Self::Manifest => "the manifest check (the SDK's tooling reading manifest.ts)",
@@ -158,19 +166,23 @@ impl Stage {
     }
 }
 
-pub(super) async fn check(args: &CheckArgs) -> Result<Done, Ending> {
-    let project = project_of(args.project.as_deref(), "vibe check")?;
-    // Node resolves packages from the real path, and the tools are given
-    // absolute paths.
-    let project = fs::canonicalize(&project).map_err(|error| {
+/// Node resolves packages from the real path. Give each tool absolute paths.
+pub(super) fn project(path: Option<&Path>, who: &Who) -> Result<PathBuf, Ending> {
+    let folder = project_of(path, who.command)?;
+    fs::canonicalize(&folder).map_err(|error| {
         Ending::new(
             Exit::Failed,
             "project-file",
             format!(
-                "the project's folder cannot be read ({error}): make it readable by you, then run vibe check again"
+                "the project's folder cannot be read ({error}): make it readable by you, then run {} again",
+                who.command
             ),
         )
-    })?;
+    })
+}
+
+pub(super) async fn check(args: &CheckArgs) -> Result<Done, Ending> {
+    let project = project(args.project.as_deref(), &WHO)?;
     // In place before the first tool starts: from here on these signals end
     // the check (below), not the program, so what it started is stopped.
     let mut signals = Signals::listen(&WHO)?;
@@ -242,13 +254,20 @@ impl Registry {
     }
 }
 
-/// The registered Resources and what the signed-in Builder holds:
-/// `GET /v1/resources`.
-pub(super) async fn registry(kept: &super::credential_file::Kept) -> Result<Registry, Ending> {
-    shaped(
+/// The sign-in and the registry it read, before any project tools run.
+pub(super) struct SignedIn {
+    pub kept: super::credential_file::Kept,
+    pub registry: Registry,
+}
+
+pub(super) async fn signed_in() -> Result<SignedIn, Ending> {
+    let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
+    let kept = read_kept(&place)?;
+    let registry = shaped(
         kept.at(),
-        get_signed_in(kept, &ApiPath::Resources.target()).await?,
-    )
+        get_signed_in(&kept, &ApiPath::Resources.target()).await?,
+    )?;
+    Ok(SignedIn { kept, registry })
 }
 
 /// The project's packages, as Node resolves them.
@@ -277,7 +296,7 @@ pub(super) enum Places {
     BundleOnly,
 }
 
-/// What the five checks found.
+/// What the project checks found.
 #[derive(Default)]
 pub(super) struct Found {
     pub problems: Vec<Notice>,
@@ -310,73 +329,167 @@ pub(super) struct StaticManifest {
 }
 
 async fn checked(project: &Path, own: &Path, stage: &Cell<Stage>) -> Result<Done, Ending> {
-    let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
-    let kept = read_kept(&place)?;
-    let registry = registry(&kept).await?;
+    let signed = signed_in().await?;
     let cx = Cx::new(project, own, &WHO);
+    let mut checks = Checks::begin(&cx, &WHO, stage, &signed.registry).await?;
+    checks.note_sdk();
+    report(checks.finish().await?.found, "")
+}
 
-    stage.set(Stage::Node);
-    node_is_there(&cx, &WHO).await?;
-    stage.set(Stage::Packages);
-    let packages = packages(project, &WHO)?;
+/// A project with its packages located and the Manifest check complete.
+/// Deployment can inspect the Manifest before the Resource check.
+pub(super) struct Checks<'a> {
+    cx: &'a Cx<'a>,
+    who: &'a Who,
+    stage: &'a Cell<Stage>,
+    registry: &'a Registry,
+    packages: Packages,
+    manifest: Option<Manifest>,
+    found: Found,
+}
 
-    let mut found = Found::default();
-    if !matches!(
-        packages.sdk_version.as_str(),
-        super::template::SDK | super::template::WORKSPACE_SDK
-    ) {
-        found.notes.push(Notice::note(
-            NoteReason::SdkVersion,
-            format!(
-                "The project's @vm/sdk ({}) differs from the SDK this vibe carries ({}). {}",
-                packages.sdk_version,
-                super::template::SDK,
-                super::sdk::UPDATE
-            ),
-        ));
+pub(super) struct Checked {
+    pub found: Found,
+    loaded: Option<Loaded>,
+}
+
+/// Available only after all six checks pass. Deployment still checks
+/// static file hashes, data loss and migration continuity before sending.
+pub(super) struct Loaded {
+    pub manifest: Manifest,
+    pub built: super::load::Built,
+    pub tooling: PathBuf,
+    pub files: Option<CheckedFolder>,
+}
+
+pub(super) struct CheckedFolder {
+    pub not_found: crate::static_site::NotFound,
+    pub folder: super::static_folder::Folder,
+}
+
+pub(super) struct Prepared {
+    pub loaded: Loaded,
+    pub found: Found,
+}
+
+impl Checked {
+    pub(super) fn into_loaded(self, preface: &str, who: &Who) -> Result<Prepared, Ending> {
+        match self.loaded {
+            Some(loaded) => Ok(Prepared {
+                loaded,
+                found: self.found,
+            }),
+            None => Err(match report(self.found, preface) {
+                Err(ending) => ending,
+                Ok(_) => tool_failed(who.command, "built no bundle and found no problem", who),
+            }),
+        }
     }
-    stage.set(Stage::Manifest);
-    let manifest = manifest(&cx, &packages, &mut found, &WHO).await?;
-    if let Some(manifest) = &manifest {
-        stage.set(Stage::Resources);
-        resources(
-            project,
-            &manifest.declared,
-            &manifest.kinds,
-            &registry,
-            &mut found,
-        );
+}
+
+impl<'a> Checks<'a> {
+    pub(super) async fn begin(
+        cx: &'a Cx<'a>,
+        who: &'a Who,
+        stage: &'a Cell<Stage>,
+        registry: &'a Registry,
+    ) -> Result<Self, Ending> {
+        stage.set(Stage::Node);
+        node_is_there(cx, who).await?;
+        stage.set(Stage::Packages);
+        let packages = packages(cx.project, who)?;
+        let mut found = Found::default();
+        stage.set(Stage::Manifest);
+        let manifest = manifest(cx, &packages, &mut found, who).await?;
+        Ok(Self {
+            cx,
+            who,
+            stage,
+            registry,
+            packages,
+            manifest,
+            found,
+        })
     }
-    stage.set(Stage::Migrations);
-    migrations(&cx, &packages, &mut found, &WHO).await?;
-    stage.set(Stage::Types);
-    types(&cx, &packages, &mut found, &WHO).await?;
-    if let Some(manifest) = &manifest
-        && !manifest_has_problems(&found)
-    {
+
+    pub(super) fn manifest(&self) -> Option<&Manifest> {
+        self.manifest.as_ref()
+    }
+
+    fn note_sdk(&mut self) {
+        if !matches!(
+            self.packages.sdk_version.as_str(),
+            super::template::SDK | super::template::WORKSPACE_SDK
+        ) {
+            self.found.notes.push(Notice::note(
+                NoteReason::SdkVersion,
+                format!(
+                    "The project's @vm/sdk ({}) differs from the SDK this vibe carries ({}). {}",
+                    self.packages.sdk_version,
+                    super::template::SDK,
+                    super::sdk::UPDATE
+                ),
+            ));
+        }
+    }
+
+    pub(super) async fn finish(self) -> Result<Checked, Ending> {
+        let Self {
+            cx,
+            who,
+            stage,
+            registry,
+            packages,
+            manifest,
+            mut found,
+        } = self;
+        if let Some(manifest) = &manifest {
+            stage.set(Stage::Resources);
+            resources(
+                cx.project,
+                &manifest.declared,
+                &manifest.kinds,
+                registry,
+                &mut found,
+            );
+        }
+        stage.set(Stage::Migrations);
+        migrations(cx, &packages, &mut found, who).await?;
+        stage.set(Stage::Types);
+        types(cx, &packages, &mut found, who).await?;
+        let Some(manifest) = manifest else {
+            return Ok(Checked {
+                found,
+                loaded: None,
+            });
+        };
         stage.set(Stage::Load);
-        super::load::check(&cx, &packages, manifest, &mut found, &WHO).await?;
-    }
-    if let Some(manifest) = &manifest
-        && !manifest_has_problems(&found)
-    {
+        let built = super::load::check(cx, &packages, &manifest, &mut found, who).await?;
+        // A build problem does not hide a separate static file problem.
         stage.set(Stage::Static);
-        statics(project, manifest, &mut found);
+        let files = statics(cx.project, &manifest, &mut found);
+        let loaded = built
+            .filter(|_| found.problems.is_empty())
+            .map(|built| Loaded {
+                manifest,
+                built,
+                tooling: packages.tooling,
+                files,
+            });
+        Ok(Checked { found, loaded })
     }
-    report(found, "")
 }
 
 /// The sixth check, `static`: the Manifest's folder read, what is refused of
 /// it a problem. Made only when the Manifest has `static`. The files read
 /// are returned, for a deploy to hash and send.
-pub(super) fn statics(
-    project: &Path,
-    manifest: &Manifest,
-    found: &mut Found,
-) -> Option<super::static_folder::Folder> {
+fn statics(project: &Path, manifest: &Manifest, found: &mut Found) -> Option<CheckedFolder> {
     let wanted = manifest.static_files.as_ref()?;
     match super::static_folder::read(project, &wanted.directory) {
-        Ok(folder) => Some(folder),
+        Ok(folder) => Some(CheckedFolder {
+            not_found: wanted.not_found,
+            folder,
+        }),
         Err(problems) => {
             found.problems.extend(
                 problems
@@ -386,15 +499,6 @@ pub(super) fn statics(
             None
         }
     }
-}
-
-/// Whether the `manifest` check found a problem: the `load` check is left
-/// out then (the project cannot be built without its Manifest).
-pub(super) fn manifest_has_problems(found: &Found) -> bool {
-    found
-        .problems
-        .iter()
-        .any(|problem| problem.check.as_deref() == Some("manifest"))
 }
 
 /// `message` as words: the tool's own, with the project's and the
@@ -818,7 +922,7 @@ fn first_line(path: &Path, line: &str) -> FirstLine {
 }
 
 /// The `resources` check, its warnings, and its notes.
-pub(super) fn resources(
+fn resources(
     project: &Path,
     declared: &BTreeMap<String, String>,
     kinds: &BTreeMap<String, String>,
@@ -988,7 +1092,7 @@ fn pulled(project: &Path, name: &str, kind: ResourceKind, found: &mut Found) {
 /// itself ([`drizzle::generate`], which says how it is decided).
 /// Its problems are worded as the check's, whichever command runs it; `who`
 /// names the command in its endings.
-pub(super) async fn migrations(
+async fn migrations(
     cx: &Cx<'_>,
     packages: &Packages,
     found: &mut Found,
@@ -1202,7 +1306,7 @@ fn browser_note(browser: &BTreeSet<String>, declarations: Declarations, found: &
 /// The `types` check: `tsc --noEmit` with the project's own
 /// `tsconfig.json`, and the note `browser-types` when what it loaded holds
 /// a browser's library files. `who` names the command in its endings.
-pub(super) async fn types(
+async fn types(
     cx: &Cx<'_>,
     packages: &Packages,
     found: &mut Found,

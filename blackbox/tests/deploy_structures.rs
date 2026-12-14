@@ -329,6 +329,10 @@ fn a_structure_the_code_no_longer_type_checks_against_fails_the_deploy_and_stays
         .vm
         .api_as(&dana().in_groups(&[BUILDERS]))
         .versions("incompatible-board");
+    // Check uses the pulled files as they stand. Deploy refreshes them
+    // before the same type check, so this earlier success cannot send a Version.
+    Report::passed(&check(&machine, &project.dir));
+    assert_project_unchanged_but(&before, &project.dir, &[], "check before deployment");
     let run = deploy(&machine, &project.dir, &[]);
     let report = Report::failed(&run);
     let errors = report.problems_for("type-error");

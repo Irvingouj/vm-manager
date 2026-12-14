@@ -1,28 +1,17 @@
 //! `vibe deploy [--project <directory>] [--allow-data-loss] [--timeout
 //! <seconds>] [--json]` (blackbox/CONTRACT.md, "Deploying").
 //!
-//! Made of what the other commands have: `vibe check`'s sign-in, packages and
-//! five checks ([`check`]), `vibe pull` ([`Pull`]), `vibe generate`'s data loss
-//! ([`data_loss`]) and journal ([`drizzle`]), the own folder, the time and
-//! the signals ([`project_tools`]), and `git` run as the project's tools are
-//! ([`Cx::git`]).
+//! Project preparation shares [`Checks`] with `vibe check`. After sign-in
+//! and Resource discovery, require a clean Git commit before running Node.
+//! Use the checked Manifest to look up the Application and the latest
+//! Version's migrations. Refresh the declared Resources previously pulled
+//! by the Builder. Only those pulls can write into the project.
 //!
-//! **Order** (the contract's; each step ends the command when it does not
-//! hold): the command line, the project, the sign-in (the kept credential
-//! and `GET /v1/resources`); git (on the `PATH`, the project in a
-//! repository with a commit, nothing of the project's folder
-//! uncommitted); `node` and the packages; the Manifest (the SDK's
-//! tooling) and the Application of its name (`not-a-contributor`), with
-//! its latest Version's migrations; each
-//! declared Resource that is registered and pulled, pulled again (a
-//! changed structure written into `resources/<name>/`, the only files the
-//! deploy writes in the project); the five checks (the last of which builds the bundle it sends); data loss (only when the
-//! Application has a Version); the latest Version's migrations against the
-//! project's (`migrations-diverged`); the bundle. The latest Version, not
-//! the serving one: after going back they differ, and the latest's
-//! migrations are the ones applied (blackbox/CONTRACT.md, "Deploying after
-//! going back"). Only then is anything
-//! sent: the Application created when there is none, and the Version.
+//! Finish the checks against the updated files. Hash any static files,
+//! check the added migrations for data loss, and compare the migration
+//! prefix with the latest Version, even after going back. Only now can
+//! the deploy create a missing Application and send the Version. It sends
+//! the same bundle that the load check built.
 //!
 //! **Endings.** Everything up to the bundle is held to `--timeout` (300 s
 //! without it, `deploy-timed-out`) and ended by `SIGINT`, `SIGTERM` and
@@ -72,16 +61,17 @@ use crate::api::wire::{
 };
 use crate::api_path::ApiPath;
 use crate::open::{Open, lenient};
+use crate::own_db::{Mismatch, ProposedMigration, first_difference};
 
-use super::check::{self, Found, Manifest, Registry};
+use super::check::{self, Checks, Found, Manifest, Registry, Stage};
 use super::child::{Kept as KeptOutput, Lines, Sink};
 use super::client::{self, Failure, Sign};
-use super::credential_file::{Kept, Place};
+use super::credential_file::Kept;
 use super::data_loss::{self, Destroyed, Rows};
 use super::drizzle::{self, Journal};
 use super::project_tools::{
-    Bounded, Cx, DEFAULT_TIMEOUT, Scratch, Signals, TEXT_BYTES, Who, ended, node_is_there,
-    own_folder_failed, tool_failed,
+    Bounded, Cx, DEFAULT_TIMEOUT, Scratch, Signals, TEXT_BYTES, Who, ended, own_folder_failed,
+    tool_failed,
 };
 use super::pull::{By, FileState, Pull};
 use super::sharing::{entry_words, visible_to_words};
@@ -91,8 +81,8 @@ use super::wire::{
     VisibleTo, error_done,
 };
 use super::{
-    Done, Ending, Exit, Output, call, get_signed_in, not_success, project_of, read_kept, refusal,
-    resource_folder, shaped, sign_in_expired,
+    Done, Ending, Exit, Output, call, get_signed_in, not_success, refusal, resource_folder, shaped,
+    sign_in_expired,
 };
 use crate::migration_text;
 use crate::registry::ApplicationName;
@@ -144,48 +134,14 @@ const MAX_BUILD_ERRORS: usize = 50;
 /// What is read of a definition for its second line.
 const DEFINITION_HEAD_BYTES: u64 = 4 * 1024;
 
-/// Where the deploy is, for the message of one that ran out of time or was
-/// interrupted.
-#[derive(Clone, Copy)]
-enum Stage {
-    Check(check::Stage),
-    Git,
-    Application,
-    Pulling,
-    ReadingMigrations,
-}
-
-impl Stage {
-    fn words(self) -> &'static str {
-        match self {
-            Self::Check(stage) => stage.words(),
-            Self::Git => "asking git whether everything is committed",
-            Self::Application => "asking the installation for the Application",
-            Self::Pulling => "pulling the declared Resources' structures again",
-            Self::ReadingMigrations => "reading the migrations of migrations/",
-        }
-    }
-}
-
 pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
-    let project = project_of(args.project.as_deref(), "vibe deploy")?;
-    // Node resolves packages from the real path, and the tools are given
-    // absolute paths.
-    let project = std::fs::canonicalize(&project).map_err(|error| {
-        Ending::new(
-            Exit::Failed,
-            "project-file",
-            format!(
-                "the project's folder cannot be read ({error}): make it readable by you, then run vibe deploy again"
-            ),
-        )
-    })?;
+    let project = check::project(args.project.as_deref(), &WHO)?;
     // In place before the first tool starts, and kept until the command
     // ends: a signal ends the work on the machine, and the sending.
     let mut signals = Signals::listen(&WHO)?;
     let own = Scratch::make(&WHO).map_err(|e| own_folder_failed(&e, &WHO))?;
     let limit = args.timeout.unwrap_or(DEFAULT_TIMEOUT);
-    let stage = Cell::new(Stage::Check(check::Stage::SignIn));
+    let stage = Cell::new(Stage::SignIn);
     let prepared = match signals
         .within(limit, prepared(&project, &own.path, args, &stage))
         .await
@@ -302,6 +258,16 @@ pub(super) struct ProjectMigration {
     pub sql: String,
 }
 
+impl ProposedMigration for ProjectMigration {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn sha256(&self) -> Cow<'_, str> {
+        Cow::Owned(crate::hex::sha256(self.sql.as_bytes()))
+    }
+}
+
 /// Everything needed to send the Version, made on the machine.
 struct Ready {
     kept: Kept,
@@ -411,195 +377,63 @@ async fn prepared(
     args: &DeployArgs,
     stage: &Cell<Stage>,
 ) -> Result<Ready, Ending> {
-    let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
-    let kept = read_kept(&place)?;
-    let registry = check::registry(&kept).await?;
+    let check::SignedIn { kept, registry } = check::signed_in().await?;
     let cx = Cx::new(project, own, &WHO);
-
     stage.set(Stage::Git);
     let git_commit = committed(&cx).await?;
 
-    stage.set(Stage::Check(check::Stage::Node));
-    node_is_there(&cx, &WHO).await?;
-    stage.set(Stage::Check(check::Stage::Packages));
-    let packages = check::packages(project, &WHO)?;
-
-    let mut found = Found::default();
-    stage.set(Stage::Check(check::Stage::Manifest));
-    let manifest = check::manifest(&cx, &packages, &mut found, &WHO).await?;
-    let existing = match &manifest {
+    let checks = Checks::begin(&cx, &WHO, stage, &registry).await?;
+    let existing = match checks.manifest() {
         Some(manifest) => {
             stage.set(Stage::Application);
             application(&kept, manifest).await?
         }
         None => None,
     };
-
     stage.set(Stage::Pulling);
-    let mut again = BTreeMap::new();
-    if let Some(manifest) = &manifest {
+    let mut again = Vec::new();
+    if let Some(manifest) = checks.manifest() {
+        // The Manifest's map is already in name order. Each name moves
+        // into the report even after the Manifest has been consumed.
         for name in manifest.declared.keys() {
-            again.insert(
-                name.as_str(),
-                pull_again(project, name, &kept, &registry).await?,
-            );
+            let result = pull_again(project, name, &kept, &registry).await?;
+            again.push((name.to_owned(), result));
         }
     }
-
-    if let Some(manifest) = &manifest {
-        stage.set(Stage::Check(check::Stage::Resources));
-        check::resources(
-            project,
-            &manifest.declared,
-            &manifest.kinds,
-            &registry,
-            &mut found,
-        );
-    }
-    stage.set(Stage::Check(check::Stage::Migrations));
-    check::migrations(&cx, &packages, &mut found, &WHO).await?;
-    stage.set(Stage::Check(check::Stage::Types));
-    check::types(&cx, &packages, &mut found, &WHO).await?;
-    // The `load` check builds the bundle this deploy sends: once.
-    let built = match &manifest {
-        Some(manifest) if !check::manifest_has_problems(&found) => {
-            stage.set(Stage::Check(check::Stage::Load));
-            super::load::check(&cx, &packages, manifest, &mut found, &WHO).await?
-        }
-        _ => None,
+    let mut checked = checks.finish().await?;
+    let preface = if checked.found.problems.is_empty() {
+        String::new()
+    } else {
+        changed_preface(&again)
     };
-    // The sixth check, `static`, after `load`.
-    let folder = match &manifest {
-        Some(manifest) if !check::manifest_has_problems(&found) => {
-            stage.set(Stage::Check(check::Stage::Static));
-            check::statics(project, manifest, &mut found)
+    let Pulls { structures, pulled } = pulls(project, again, &mut checked.found);
+    let check::Prepared { loaded, found } = checked.into_loaded(&preface, &WHO)?;
+    let check::Loaded {
+        manifest,
+        built,
+        tooling,
+        files,
+    } = loaded;
+    let statics = match files {
+        Some(files) => {
+            stage.set(Stage::Static);
+            Some(hashed(files.not_found, files.folder)?)
         }
-        _ => None,
-    };
-
-    let mut structures = BTreeMap::new();
-    let mut pulled = Vec::new();
-    let mut changed: Vec<(String, Vec<String>)> = Vec::new();
-    let mut storage_changed: BTreeSet<String> = BTreeSet::new();
-    for (name, how) in again {
-        let files = match how {
-            Again::Pulled { fingerprint, files } => {
-                if let Some(fingerprint) = fingerprint {
-                    structures.insert(name.to_owned(), fingerprint);
-                } else {
-                    // A Storage Resource's pull has no structure: it is
-                    // never in `structures` (blackbox/CONTRACT.md,
-                    // "Pulling a Storage Resource, checking and deploying").
-                    storage_changed.insert(name.to_owned());
-                }
-                files
-            }
-            Again::NoGrant | Again::Unavailable => {
-                let definition = match definition_fingerprint(project, name) {
-                    Some(fingerprint) => {
-                        structures.insert(name.to_owned(), fingerprint);
-                        Definition::Read
-                    }
-                    None => Definition::Unread,
-                };
-                let why = if matches!(how, Again::NoGrant) {
-                    NotPulled::NoGrant
-                } else {
-                    NotPulled::Unavailable
-                };
-                not_pulled(name, why, definition, &mut found);
-                Vec::new()
-            }
-            Again::StorageNotPulled { why } => {
-                storage_not_pulled(name, why, &mut found);
-                Vec::new()
-            }
-            Again::Left => Vec::new(),
-        };
-        pulled.push(PulledResource {
-            changed: !files.is_empty(),
-            // Copied: the changed files are named again in the notes below.
-            files: files.clone(),
-            resource: name.to_owned(),
-        });
-        if !files.is_empty() {
-            changed.push((name.to_owned(), files));
-        }
-    }
-    for (name, files) in &changed {
-        // A Storage Resource's file holds its name and contact, never a
-        // structure.
-        let said = if storage_changed.contains(name) {
-            format!(
-                "{} changed since it was pulled: {} updated to it, and this Version was built against it. Commit {}",
-                name,
-                files.join(" and "),
-                files.join(" and ")
-            )
-        } else {
-            format!(
-                "The structure of {name} changed since it was pulled: {} updated to it, and this Version was built against the new structure. Commit {}",
-                files.join(" and "),
-                files.join(" and ")
-            )
-        };
-        found.notes.push(
-            Notice::note(NoteReason::StructureUpdated, said)
-                .with("resource", name)
-                .with("files", files),
-        );
-    }
-    if !found.problems.is_empty() {
-        // The check's own ending, which a problem always makes.
-        return Err(
-            match check::report(found, &changed_preface(&changed, &storage_changed)) {
-                Err(ending) => ending,
-                Ok(_) => tool_failed("vibe deploy", "found problems and no ending", &WHO),
-            },
-        );
-    }
-    let Some(manifest) = manifest else {
-        // A Manifest that cannot be read is a problem of the check's.
-        return Err(tool_failed(
-            "the SDK's tooling (manifest)",
-            "gave no Manifest and no problem with it",
-            &WHO,
-        ));
-    };
-
-    let statics = match (&manifest.static_files, folder) {
-        (Some(wanted), Some(folder)) => {
-            stage.set(Stage::Check(check::Stage::Static));
-            Some(hashed(wanted.not_found, folder)?)
-        }
-        _ => None,
+        None => None,
     };
 
     stage.set(Stage::ReadingMigrations);
     let migrations = project_migrations(project, &WHO)?;
     let latest = existing.as_ref().and_then(|e| e.latest.as_ref());
-    let applied: BTreeSet<&str> = latest
-        .map(|list| list.iter().map(|m| m.name.as_str()).collect())
-        .unwrap_or_default();
-    let added: Vec<&ProjectMigration> = migrations
-        .iter()
-        .filter(|m| !applied.contains(m.name.as_str()))
-        .collect();
-    if latest.is_some() && !args.allow_data_loss {
-        loses_nothing(project, &migrations, &added)?;
-    }
+    // Data-loss refusals come first, even for a divergent project.
+    // Identify additions by name until we know the prefix is intact.
     if let Some(latest) = latest {
-        continues(latest, &migrations)?;
+        if !args.allow_data_loss {
+            loses_nothing(project, &migrations, latest)?;
+        }
+        check_continuity(latest, &migrations)?;
     }
-
-    let Some(built) = built else {
-        // A project that does not build is a problem of the check's.
-        return Err(tool_failed(
-            "vibe deploy",
-            "built no bundle and found no problem",
-            &WHO,
-        ));
-    };
+    let applied = latest.map_or(0, Vec::len);
     let body = body(
         &built.bundle,
         &manifest,
@@ -611,8 +445,13 @@ async fn prepared(
     )?;
     Ok(Ready {
         kept,
-        // The names only, once, for what is printed.
-        added: added.iter().map(|m| m.name.clone()).collect(),
+        // Continuity makes the suffix exactly the additions. Move their
+        // names into the report now that the body owns the SQL.
+        added: migrations
+            .into_iter()
+            .skip(applied)
+            .map(|m| m.name)
+            .collect(),
         // Refused already by `application`, step 4, when it is no name.
         name: manifest_name(&manifest)?,
         description: manifest.description,
@@ -625,7 +464,7 @@ async fn prepared(
         notes: found.notes,
         project: project.to_path_buf(),
         own: own.to_path_buf(),
-        tooling: packages.tooling,
+        tooling,
         map: built.map,
         statics,
     })
@@ -659,27 +498,97 @@ fn hashed(
     Ok(Statics { not_found, files })
 }
 
-/// What the message of a failed deploy says first when a pull changed
-/// files: the structures of the databases among them, and the files of the
-/// Storage Resources, whose pull has no structure.
-fn changed_preface(changed: &[(String, Vec<String>)], storages: &BTreeSet<String>) -> String {
-    if changed.is_empty() {
+struct Pulls {
+    structures: BTreeMap<String, Fingerprint>,
+    pulled: Vec<PulledResource>,
+}
+
+/// Append pull findings after the shared checks. A warning can extend
+/// one from the Resource check. Only databases have fingerprints.
+fn pulls(project: &Path, again: Vec<(String, Again)>, found: &mut Found) -> Pulls {
+    let mut structures = BTreeMap::new();
+    let mut pulled = Vec::with_capacity(again.len());
+    for (name, how) in again {
+        let files = match how {
+            Again::Pulled { fingerprint, files } => {
+                if !files.is_empty() {
+                    let paths = files.join(" and ");
+                    let said = if fingerprint.is_some() {
+                        format!(
+                            "The structure of {name} changed since it was pulled: {paths} updated to it, and this Version was built against the new structure. Commit {paths}"
+                        )
+                    } else {
+                        format!(
+                            "{name} changed since it was pulled: {paths} updated to it, and this Version was built against it. Commit {paths}"
+                        )
+                    };
+                    found.notes.push(
+                        Notice::note(NoteReason::StructureUpdated, said)
+                            .with("resource", &name)
+                            .with("files", &files),
+                    );
+                }
+                if let Some(fingerprint) = fingerprint {
+                    // Both the Version and the pull report name the Resource.
+                    structures.insert(name.clone(), fingerprint);
+                }
+                files
+            }
+            Again::NoGrant | Again::Unavailable => {
+                let definition = match definition_fingerprint(project, &name) {
+                    Some(fingerprint) => {
+                        // The Version records the last known structure as well.
+                        structures.insert(name.clone(), fingerprint);
+                        Definition::Read
+                    }
+                    None => Definition::Unread,
+                };
+                let why = if matches!(how, Again::NoGrant) {
+                    NotPulled::NoGrant
+                } else {
+                    NotPulled::Unavailable
+                };
+                not_pulled(&name, why, definition, found);
+                Vec::new()
+            }
+            Again::StorageNotPulled { why } => {
+                storage_not_pulled(&name, why, found);
+                Vec::new()
+            }
+            Again::Left => Vec::new(),
+        };
+        pulled.push(PulledResource {
+            changed: !files.is_empty(),
+            files,
+            resource: name,
+        });
+    }
+    Pulls { structures, pulled }
+}
+
+/// The files updated by a pull must still be committed if a later check fails.
+fn changed_preface(again: &[(String, Again)]) -> String {
+    let mut databases = Vec::new();
+    let mut storage = Vec::new();
+    let mut files = Vec::new();
+    for (name, how) in again {
+        if let Again::Pulled {
+            fingerprint,
+            files: written,
+        } = how
+            && !written.is_empty()
+        {
+            if fingerprint.is_some() {
+                databases.push(name.as_str());
+            } else {
+                storage.push(name.as_str());
+            }
+            files.extend(written.iter().map(String::as_str));
+        }
+    }
+    if files.is_empty() {
         return String::new();
     }
-    let databases: Vec<&str> = changed
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .filter(|name| !storages.contains(*name))
-        .collect();
-    let storage: Vec<&str> = changed
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .filter(|name| storages.contains(*name))
-        .collect();
-    let files: Vec<&str> = changed
-        .iter()
-        .flat_map(|(_, files)| files.iter().map(String::as_str))
-        .collect();
     let mut said = String::new();
     if !databases.is_empty() {
         said.push_str(&format!(
@@ -1177,11 +1086,15 @@ fn too_large(who: &Who) -> Ending {
 fn loses_nothing(
     project: &Path,
     migrations: &[ProjectMigration],
-    added: &[&ProjectMigration],
+    latest: &[Recorded],
 ) -> Result<(), Ending> {
+    let applied: BTreeSet<&str> = latest.iter().map(|m| m.name.as_str()).collect();
     let meta = project.join("migrations").join("meta");
     let mut stopping = Vec::new();
-    for migration in added {
+    for migration in migrations
+        .iter()
+        .filter(|m| !applied.contains(m.name.as_str()))
+    {
         let statements = migration_text::parsed(&migration.sql).map_err(|refused| {
             Ending::theirs(
                 Exit::Failed,
@@ -1260,37 +1173,35 @@ fn loses_nothing(
 
 /// Step 8: the latest Version's migrations are the beginning of the
 /// project's, by name and by the SHA-256 of their text.
-fn continues(latest: &[Recorded], migrations: &[ProjectMigration]) -> Result<(), Ending> {
-    for (at, recorded) in latest.iter().enumerate() {
-        let ours = migrations.get(at);
-        let why = match ours {
-            None => format!(
-                "the Application's latest Version has the migration {}, which migrations/ does not have",
-                recorded.name
-            ),
-            Some(ours) if ours.name != recorded.name => format!(
-                "the latest Version's migration number {} is {}, and the project's is {}",
-                at.saturating_add(1),
-                recorded.name,
-                ours.name
-            ),
-            Some(ours) if crate::hex::sha256(ours.sql.as_bytes()) != recorded.sha256 => {
-                format!(
-                    "the migration {} differs from the one the latest Version has (its text changed since it was deployed)",
-                    recorded.name
-                )
-            }
-            Some(_) => continue,
-        };
-        return Err(Ending::theirs(
-            Exit::Failed,
-            RefusalReason::MigrationsDiverged.word(),
-            &format!(
-                "The project's migrations do not continue the Application's latest Version's (its migrations are the ones applied, also after going back): {why}. Bring migrations/ in line with the repository's history (a deployed migration is never changed or removed; another Contributor's migrations may not be pulled into your copy yet: git pull), then run vibe deploy again; nothing was sent"
-            ),
-        ));
-    }
-    Ok(())
+fn check_continuity(latest: &[Recorded], migrations: &[ProjectMigration]) -> Result<(), Ending> {
+    let Some(difference) = first_difference(latest, migrations) else {
+        return Ok(());
+    };
+    let why = match difference.reason {
+        Mismatch::Missing => format!(
+            "the Application's latest Version has the migration {}, which migrations/ does not have",
+            difference.recorded
+        ),
+        Mismatch::Name(name) => format!(
+            "the latest Version's migration number {} is {}, and the project's is {}",
+            difference.position.saturating_add(1),
+            difference.recorded,
+            name
+        ),
+        Mismatch::Content => {
+            format!(
+                "the migration {} differs from the one the latest Version has (its text changed since it was deployed)",
+                difference.recorded
+            )
+        }
+    };
+    Err(Ending::theirs(
+        Exit::Failed,
+        RefusalReason::MigrationsDiverged.word(),
+        &format!(
+            "The project's migrations do not continue the Application's latest Version's (its migrations are the ones applied, also after going back): {why}. Bring migrations/ in line with the repository's history (a deployed migration is never changed or removed; another Contributor's migrations may not be pulled into your copy yet: git pull), then run vibe deploy again; nothing was sent"
+        ),
+    ))
 }
 
 /// What the SDK's tooling made of the project: the bundle, or the errors

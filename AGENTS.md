@@ -127,6 +127,8 @@ Rules 1 to 3 are the product owner's, and so is what rules 11 to 32 decide (`thi
 
 ### Where things live
 
+Run the shared checks of `vibe check` and `vibe deploy` through `tool::check::Checks`. Keep Git, Application lookup, refreshing Resources and sending in deployment. Send the bundle returned by the load check. Use `own_db::first_difference` for migration continuity. Keep the first differing entry available for the tool's explanation (ADR 0045).
+
 Use `Registry::edit` for Contributor commands before disclosing a form problem. Pass only decoded changes and checked `GoBack` values. Keep change records in the registry. Disable and enable through `Registry::switch` with the gate's `administrators::Approval`.
 
 Recheck list changes, go-backs and Version recording in `registry::contributor` (ADR 0045). Lock any Groups named in the change before the Application. After acquiring the Application lock, take current platform membership from memory and check standing in a fresh statement. Check the latest migrations there when recording. Keep bundle loading and own database migrations outside the platform transaction.
