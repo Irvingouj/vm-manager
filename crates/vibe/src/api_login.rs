@@ -1,11 +1,14 @@
 //! The API's gate can authenticate a tool or the installation's stand-in.
 //! Reading a credential for a scheduled attempt returns only a User.
 
+use std::sync::Arc;
+
+use crate::administrators::{Administrators, Standing};
 use crate::oidc::{Oidc, sessions::Outcome as Renewed};
 use crate::platform_db::DbError;
 use crate::sign_in::Stated;
 use crate::tool_credentials::{self, Digest, Presented, ToolCredentials};
-use crate::user::User;
+use crate::user::{ProviderGroup, User};
 use hyper::HeaderMap;
 
 /// Why the first step, who is calling, refuses.
@@ -47,6 +50,55 @@ pub(crate) struct Manager(Record);
 pub(crate) struct Record {
     pub user: User,
     pub with: SignedInWith,
+}
+
+/// The installation's administrator list and configured stand-in Group.
+/// An individual command never supplies either the list or a Group.
+pub(crate) struct Administration<'a> {
+    administrators: &'a Administrators,
+    stand_in_group: Option<&'a str>,
+}
+
+/// Evidence from the gate's one check, retaining the authenticated caller.
+#[derive(Clone)]
+pub(crate) struct Approval(Arc<SignedUser>);
+
+impl Approval {
+    pub(crate) fn record(&self) -> &Record {
+        self.0.record()
+    }
+}
+
+pub(crate) enum Role {
+    Approved(Approval),
+    Local,
+    NotAnAdministrator,
+    NotKnown,
+}
+
+impl<'a> Administration<'a> {
+    pub(crate) fn new(administrators: &'a Administrators, stand_in_group: Option<&'a str>) -> Self {
+        Self {
+            administrators,
+            stand_in_group,
+        }
+    }
+
+    pub(crate) fn standing(&self, user: &User) -> Standing {
+        let group = self.stand_in_group.map(ProviderGroup::borrowed);
+        self.administrators.standing(user, group.as_ref())
+    }
+
+    pub(crate) fn role(&self, signed: &Arc<SignedUser>) -> Role {
+        match self.standing(&signed.record().user) {
+            Standing::Administrator => match &**signed {
+                SignedUser::Verified(_) => Role::Approved(Approval(Arc::clone(signed))),
+                SignedUser::Local(_) => Role::Local,
+            },
+            Standing::NotAnAdministrator => Role::NotAnAdministrator,
+            Standing::NotKnown => Role::NotKnown,
+        }
+    }
 }
 
 impl Manager {

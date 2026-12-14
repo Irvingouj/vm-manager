@@ -305,8 +305,8 @@ impl Callers for Ingress {
         self.api.is_administrator(user)
     }
 
-    fn standing(&self, user: &User) -> crate::administrators::Standing {
-        self.api.administrator_standing(user)
+    fn role(&self, signed: &Arc<crate::api_login::SignedUser>) -> crate::api_login::Role {
+        self.api.administrator_role(signed)
     }
 }
 

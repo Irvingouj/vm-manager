@@ -213,3 +213,15 @@ For [Transfer response stream ownership beyond Application execution](https://gi
 | Positive size changes | 36,976 (36,640–36,990) | 36,220 (36,090–36,224) |
 
 The streamed answer no longer needs a second queue and forwarding task. Peak growth was lower on all six outbound observations. A queue held up to 1 MiB of chunks. Sampling, allocator retention and the other changes since v0.1.8 also affect the difference. The idle engine remained about 1 MiB larger. The warm latency ranges overlap. Heap counts are the same buffered whole-fixture proxy used above. Local logs are `/tmp/vm-functional/161-compare.log`, `161-heap.log` and `161-stream-compare.log`.
+
+## Resource changes
+
+For [Move Resource changes and cleanup behind typed commands](https://github.com/Irvingouj/vm-manager/issues/166), run three alternating pairs of capped tests on v0.1.8 and the candidate with a single test thread. Select the clean registration with all logins in `resource_register_checked`, checks of the supplied logins and a changed address in `resource_logins_replace`, and the successful move with operations on the new directory in `storage_location`.
+
+| Whole case including setup, seconds, median (range) | v0.1.8 | Resource commands |
+| --- | --- | --- |
+| Registration | 2.53 (2.53–2.54) | 2.53 (2.53–2.54) |
+| Login replacement | 3.15 (3.10–3.15) | 3.05 (3.05–3.10) |
+| Storage move | 1.49 (1.49–1.54) | 1.39 (1.39–1.44) |
+
+These times include Postgres and program startup. They cannot isolate the cost of the commands. The two login checks allowed at once still share one limit across registration and replacement. Only an uncertain registration requires a fresh statement under a non-waiting table lock. Ten additional runs of the definite rollback case permitted immediate reuse after cleanup. Local logs are `/tmp/vm-functional/166-adapter.log` and `166-rollback-repeat.log`.

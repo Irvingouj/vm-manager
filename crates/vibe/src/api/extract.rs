@@ -40,7 +40,6 @@ use serde::de::DeserializeOwned;
 
 use super::error::{ApiError, BodyProblem, Bound, Unavailable};
 use super::{ApiHost, BODY_READ_TIMEOUT, MAX_BODY_BYTES, MAX_BODY_BYTES_NOT_SIGNED_IN};
-use crate::administrators::Standing;
 use crate::body::{self, ReadFailure};
 use crate::log::RequestFacts;
 use crate::open::TracedError;
@@ -49,7 +48,7 @@ use crate::sign_in::{SignIn, Stated};
 use crate::tool_credentials::Digest;
 use crate::user::User;
 
-use crate::api_login::{Caller, Manager, Record, SignedUser, Unidentified};
+use crate::api_login::{Approval, Caller, Manager, Record, Role, SignedUser, Unidentified};
 
 /// What the gate needs of the program to say who is calling: the sign-in the
 /// program uses, the readers of the credentials, and who is a Platform
@@ -70,13 +69,17 @@ pub(crate) trait Callers: Send + Sync + 'static {
     /// Whether `user` is a Platform administrator now, known.
     fn is_administrator(&self, user: &User) -> bool;
 
-    /// Whether `user` is a Platform administrator now, or whether that is
-    /// not known (the list's memory after a write whose answer was lost).
-    fn standing(&self, user: &User) -> Standing {
-        if self.is_administrator(user) {
-            Standing::Administrator
+    /// Only the installation's sign-in policy can grant a write capability.
+    #[cfg(not(test))]
+    fn role(&self, signed: &Arc<SignedUser>) -> Role;
+
+    /// The scripted host exercises the gate without issuing one.
+    #[cfg(test)]
+    fn role(&self, signed: &Arc<SignedUser>) -> Role {
+        if self.is_administrator(&signed.record().user) {
+            Role::Local
         } else {
-            Standing::NotAnAdministrator
+            Role::NotAnAdministrator
         }
     }
 }
@@ -219,10 +222,12 @@ macro_rules! takes_first {
 takes_first!(Administrators, Administrator);
 takes_first!(SetupOrAdministrators, Connecting);
 
-/// The level the gate proved for the request's method, left in its
-/// extensions for the proofs to read.
-#[derive(Clone, Copy)]
-struct Proven(Level);
+/// Only an administrator route can receive a proof from the gate.
+#[derive(Clone)]
+enum Proven {
+    Installation(Approval),
+    Local(Arc<SignedUser>),
+}
 
 /// The state of the gate on one route.
 pub(crate) struct Gate<H> {
@@ -371,18 +376,19 @@ pub(crate) async fn gate<H: Callers>(
     if level.needs_administrator()
         && let Identity::User(user) = &identity
     {
-        match gate.host.standing(&user.record().user) {
-            Standing::Administrator => {}
-            Standing::NotAnAdministrator => return ApiError::NotAnAdministrator.into_response(),
-            Standing::NotKnown => {
+        let proof = match gate.host.role(user) {
+            Role::Approved(approval) => Proven::Installation(approval),
+            Role::Local => Proven::Local(Arc::clone(user)),
+            Role::NotAnAdministrator => return ApiError::NotAnAdministrator.into_response(),
+            Role::NotKnown => {
                 return ApiError::Unavailable(Unavailable::AdministratorsUnknown).into_response();
             }
-        }
+        };
+        parts.extensions.insert(proof);
     }
     parts.extensions.insert(identity);
     parts.extensions.insert(ReadBody(bytes));
     parts.extensions.insert(Allowed(Arc::clone(&gate.allowed)));
-    parts.extensions.insert(Proven(level));
     next.run(Request::from_parts(parts, Body::empty())).await
 }
 
@@ -420,27 +426,41 @@ impl<S: Send + Sync> FromRequestParts<S> for Signed {
 
 /// A User signed in who is a Platform administrator: the proof that the gate
 /// found one, written only when the method's [`Level`] is for them.
-pub(crate) struct Administrator(Signed);
+pub(crate) struct Administrator(Proven);
+
+impl Administrator {
+    pub(super) fn approval(&self) -> Result<&Approval, ApiError> {
+        match &self.0 {
+            Proven::Installation(approval) => Ok(approval),
+            Proven::Local(_) => Err(ApiError::NotSignedIn),
+        }
+    }
+}
 
 impl std::ops::Deref for Administrator {
     type Target = Record;
 
     fn deref(&self) -> &Record {
-        &self.0
+        match &self.0 {
+            Proven::Installation(approval) => approval.record(),
+            Proven::Local(local) => local.record(),
+        }
     }
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for Administrator {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, host: &S) -> Result<Self, ApiError> {
-        let signed = Signed::from_request_parts(parts, host).await?;
-        match parts.extensions.get::<Proven>() {
-            Some(Proven(level)) if level.needs_administrator() => Ok(Self(signed)),
-            // The route was registered with a handler that asks for the
-            // proof under a policy that gives none.
-            _ => Err(ApiError::Internal),
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
+        if !matches!(parts.extensions.get::<Identity>(), Some(Identity::User(_))) {
+            return Err(ApiError::NotSignedIn);
         }
+        parts
+            .extensions
+            .get::<Proven>()
+            .cloned()
+            .map(Self)
+            .ok_or(ApiError::Internal)
     }
 }
 

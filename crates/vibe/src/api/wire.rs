@@ -33,6 +33,7 @@ use crate::calendar::{Day, Timestamp};
 use crate::open::Open;
 pub(crate) use crate::own_db::Recorded;
 use crate::registry::{ApplicationName, DeclaredAccess, VersionRecord};
+use crate::resource_changes::RemovedDeclaredBy;
 use crate::resource_name::Group;
 use crate::resources::{Logins, ResourceKind, ResourceName, Warning};
 use crate::user::UserId;
@@ -613,16 +614,6 @@ pub(crate) struct AdminChangedView {
     #[serde(flatten)]
     pub resource: AdminResourceView,
     pub warnings: Vec<Warning>,
-}
-
-/// An Application that declares a Resource that was removed.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct RemovedDeclaredBy {
-    /// A name of the registry's, which may be one of the platform's own.
-    #[serde(deserialize_with = "crate::application_name::shaped_member")]
-    pub application: ApplicationName,
-    pub version: u64,
-    pub access: AccessLevel,
 }
 
 /// The answer of removing a Resource.
@@ -1878,14 +1869,7 @@ mod view_tests {
             .expect("taken")
             .into_change()
             .expect("taken");
-        assert_eq!(
-            (
-                read.description.as_deref(),
-                read.owner,
-                read.contact.as_deref()
-            ),
-            (Some("d"), None, Some("c"))
-        );
+        read.assert_patch_sample();
     }
 
     #[test]
@@ -1909,25 +1893,7 @@ mod view_tests {
             .expect("taken")
             .into_change()
             .expect("taken");
-        assert_eq!(
-            (
-                read.host
-                    .as_ref()
-                    .map(crate::resources::DatabaseHost::as_str),
-                read.port,
-                read.database
-            ),
-            (Some("h.example.test"), Some(5433), None)
-        );
-        assert_eq!(read.read.as_ref().map(|login| login.role()), Some("reader"));
-        assert!(matches!(read.write, Some(None)));
-        assert_eq!(
-            read.structure
-                .as_ref()
-                .and_then(Option::as_ref)
-                .map(|l| l.role()),
-            Some("shaper")
-        );
+        read.assert_login_sample();
     }
 
     #[test]

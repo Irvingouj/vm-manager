@@ -314,7 +314,7 @@ impl Directory {
 
     /// The Resource `name`, just registered on `path`, which registration
     /// opened and marked.
-    pub fn registered(
+    fn registered(
         name: &ResourceName,
         path: &Path,
         opened: Arc<Opened>,
@@ -385,59 +385,16 @@ impl Directory {
     /// `true` when `.vibe-resource` is gone. A `.vibe-staging/` that holds
     /// something is left and does not make it false. A directory that is
     /// not open is opened first, within the same time.
-    pub async fn clean(&self, within: Duration) -> bool {
+    /// The file worker keeps the hold even if the caller stops waiting.
+    pub(crate) async fn clean(&self, hold: HeldPath, within: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + within;
         let Some(opened) = self.ensure_open(deadline).await else {
             return false;
         };
-        let files = Arc::clone(&self.files);
-        let placed = files.run(
+        let placed = self.files.run(
             move || {
-                let marker = matches!(
-                    rustix::fs::unlinkat(&opened.fd, MARKER, AtFlags::empty()),
-                    Ok(()) | Err(Errno::NOENT)
-                );
-                // Never a file: only the folder itself, when it is empty.
-                rustix::fs::unlinkat(&opened.fd, STAGING, AtFlags::REMOVEDIR).ok();
-                rustix::fs::fsync(&opened.fd).ok();
-                marker
-            },
-            None,
-        );
-        let Ok(Some(answer)) = tokio::time::timeout_at(deadline, placed).await else {
-            return false;
-        };
-        tokio::time::timeout_at(deadline, answer)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(false)
-    }
-
-    /// Removes from this directory exactly what a change made there: the
-    /// marker and the staging folder as `made` says (the staging folder only
-    /// when it is empty). Never a file that was there before. At most
-    /// `within` in all, opening the directory first when it is not open.
-    pub async fn undo_made(&self, made: Made, within: Duration) -> bool {
-        let (marker, staging) = (made.marker(), made.staging());
-        if made == Made::Neither {
-            return true;
-        }
-        let deadline = tokio::time::Instant::now() + within;
-        let Some(opened) = self.ensure_open(deadline).await else {
-            return false;
-        };
-        let files = Arc::clone(&self.files);
-        let placed = files.run(
-            move || {
-                if marker {
-                    rustix::fs::unlinkat(&opened.fd, MARKER, AtFlags::empty()).ok();
-                }
-                if staging {
-                    rustix::fs::unlinkat(&opened.fd, STAGING, AtFlags::REMOVEDIR).ok();
-                }
-                rustix::fs::fsync(&opened.fd).ok();
-                true
+                let _hold = hold;
+                remove_made(&opened, Made::Both)
             },
             None,
         );
@@ -2163,8 +2120,7 @@ impl Refused {
 struct Claim {
     id: u64,
     segments: Vec<String>,
-    dev: Dev,
-    ino: u64,
+    opened: Option<Arc<Opened>>,
 }
 
 /// The installation's storage root (`vibe serve --storage-root`): the one
@@ -2172,8 +2128,8 @@ struct Claim {
 pub struct Root {
     path: PathBuf,
     segments: Vec<String>,
-    /// The registrations under way. Locked on a file thread only, for the
-    /// checks of one registration and its marker, never across an await.
+    /// A file worker checks and marks under this lock. Publishers add
+    /// cleanup holds and release claims here. Never held across an await.
     claims: Mutex<Vec<Claim>>,
     next_claim: std::sync::atomic::AtomicU64,
 }
@@ -2182,9 +2138,8 @@ pub struct Root {
 /// checks.
 const CLAIM_WAIT: Duration = Duration::from_secs(5);
 
-/// The most registrations claimed at once: those under way, and those
-/// whose insert may still land and could not be read back (kept until the
-/// program stops). When it is full a registration is refused `503`
+/// Shared by registrations, moves, their recoveries and old directories
+/// awaiting cleanup. When full, a new preparation is refused `503`
 /// `unavailable` ([`Refused::Busy`]), and nothing is made.
 pub const CLAIMS: usize = 64;
 
@@ -2216,24 +2171,65 @@ impl Made {
 /// What a registration found and made, until it is registered or undone.
 pub struct Prepared {
     /// The directory as it is kept (`<root>/<segments>`), never printed.
-    pub directory: PathBuf,
-    pub opened: Arc<Opened>,
+    directory: PathBuf,
+    name: ResourceName,
+    opened: Arc<Opened>,
     made: Made,
-    claim: u64,
+    hold: HeldPath,
 }
 
 impl Prepared {
-    /// The claim to give back ([`Root::release`]) once the Resource is in
-    /// memory.
-    pub fn claim(&self) -> u64 {
-        self.claim
+    /// A definite refusal removes only the entries made for this change.
+    /// Prefer an immediate handoff. When full, use the same bounded wait
+    /// as any other file job. The single slot lets either path take the job.
+    pub(crate) async fn undo(self, files: &Files) {
+        let slot = Arc::new(Mutex::new(Some(self)));
+        let job = |slot: Arc<Mutex<Option<Self>>>| {
+            move || {
+                let prepared = slot.lock().take();
+                if let Some(prepared) = prepared {
+                    prepared.undo_now();
+                }
+            }
+        };
+        let undone = match files.hand_off(job(Arc::clone(&slot))) {
+            Some(answer) => Some(answer),
+            None => files.run(job(slot), None).await,
+        };
+        if let Some(answer) = undone {
+            tokio::time::timeout(CHECK_TIME, answer).await.ok();
+        }
     }
 
-    /// What the check made in the directory: the marker, the staging
-    /// folder, or neither, so that a change that did not land removes
-    /// exactly those and nothing that was there before.
-    pub fn made(&self) -> Made {
-        self.made
+    fn undo_now(self) {
+        remove_made(&self.opened, self.made);
+    }
+
+    pub(crate) fn name(&self) -> &ResourceName {
+        &self.name
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.directory
+    }
+
+    /// The installed backend and the original claim refer to the same
+    /// opened directory, name and root.
+    pub(crate) fn backend(&self, files: &Arc<Files>) -> Directory {
+        Directory::registered(
+            &self.name,
+            &self.directory,
+            Arc::clone(&self.opened),
+            Some(Arc::clone(&self.hold.root)),
+            files,
+        )
+    }
+
+    pub(crate) fn matches(&self, directory: &Directory) -> bool {
+        self.path() == directory.path()
+            || directory
+                .identity()
+                .is_some_and(|other| (other.dev, other.ino) == (self.opened.dev, self.opened.ino))
     }
 }
 
@@ -2243,23 +2239,21 @@ impl std::fmt::Debug for Prepared {
     }
 }
 
-/// A claim held while a registration or a change of location is under way:
-/// dropped (the request given up, an early return) it gives the claim back,
-/// so the directory is not held for the change any longer. Releasing twice
-/// is harmless.
-pub struct ClaimGuard {
-    root: Arc<Root>,
-    claim: u64,
-}
-
-impl Drop for ClaimGuard {
-    fn drop(&mut self) {
-        self.root.release(self.claim);
+/// Never remove a file or a nonempty staging directory.
+fn remove_made(opened: &Opened, made: Made) -> bool {
+    let removed = !made.marker()
+        || matches!(
+            rustix::fs::unlinkat(&opened.fd, MARKER, AtFlags::empty()),
+            Ok(()) | Err(Errno::NOENT)
+        );
+    if made.staging() {
+        rustix::fs::unlinkat(&opened.fd, STAGING, AtFlags::REMOVEDIR).ok();
     }
+    rustix::fs::fsync(&opened.fd).ok();
+    removed
 }
 
-/// A directory held for registrations and changes of location while a
-/// removal's cleaning is under way: dropped, it is free again.
+/// A directory claimed by a preparation or by cleaning an old location.
 pub struct HeldPath {
     root: Arc<Root>,
     id: u64,
@@ -2267,18 +2261,18 @@ pub struct HeldPath {
 
 impl Drop for HeldPath {
     fn drop(&mut self) {
-        self.root.release(self.id);
+        self.root.claims.lock().retain(|claim| claim.id != self.id);
     }
 }
 
 impl Root {
-    /// Holds `path` taken until the guard is dropped: a claim on its
+    /// Holds the directory until the guard is dropped. A claim on its
     /// segments, so that a registration or a change of location of that
     /// directory, or one holding or inside it, is `directory-in-use`
     /// meanwhile. `None` when the path is not beneath the root or the
     /// claims are full (bounded by [`CLAIMS`]).
-    pub fn hold(self: &Arc<Self>, path: &Path) -> Option<HeldPath> {
-        let segments = segments_of(path.to_str()?)?;
+    pub(crate) fn hold(self: &Arc<Self>, directory: &Directory) -> Option<HeldPath> {
+        let segments = segments_of(directory.path().to_str()?)?;
         // Held only for a directory beneath the root; kept as the path's
         // whole segments, which is what a check compares claims by.
         self.beneath(&segments)?;
@@ -2292,21 +2286,12 @@ impl Root {
         claims.push(Claim {
             id,
             segments,
-            dev: 0,
-            ino: 0,
+            opened: directory.identity(),
         });
         Some(HeldPath {
             root: Arc::clone(self),
             id,
         })
-    }
-
-    /// The claim `claim`, given back when the guard is dropped.
-    pub fn claim_guard(self: &Arc<Self>, claim: u64) -> ClaimGuard {
-        ClaimGuard {
-            root: Arc::clone(self),
-            claim,
-        }
     }
 }
 
@@ -2457,8 +2442,8 @@ impl Root {
     /// thread. `taken` reads the directories of the Resources registered;
     /// it is called under the claims' lock, inside the checks, so that a
     /// registration checked second sees the first, registered (in memory)
-    /// or still claimed. The directory is claimed until [`Root::release`]
-    /// or [`Root::undo`]. A registration nobody waits for any more (its
+    /// or still claimed. The claim travels with [`Prepared`] through
+    /// publication or undo. A registration nobody waits for any more (its
     /// checks took more than [`CHECK_TIME`]) writes nothing, or undoes what
     /// it wrote and gives its claim back.
     pub async fn prepare(
@@ -2470,7 +2455,6 @@ impl Root {
         taken: impl Fn() -> Vec<Taken> + Send + 'static,
     ) -> Result<Prepared, Refused> {
         let root = Arc::clone(self);
-        let undoing = Arc::clone(self);
         let name = name.clone();
         let directory = directory.to_owned();
         let own = own.and_then(|path| path.to_str().and_then(segments_of));
@@ -2478,10 +2462,10 @@ impl Root {
         let until = Until::new(deadline);
         let mut answer = files
             .run_or_undo(
-                move || root.check_and_mark(&name, &directory, own.as_deref(), &taken, &until),
+                move || root.check_and_mark(name, &directory, own.as_deref(), &taken, &until),
                 move |answer| {
                     if let Ok(prepared) = answer {
-                        undoing.undo_now(prepared);
+                        prepared.undo_now();
                     }
                 },
                 None,
@@ -2498,70 +2482,16 @@ impl Root {
                 // undone here; one sent after this is undone by the job.
                 answer.close();
                 if let Ok(Ok(prepared)) = answer.try_recv() {
-                    self.undo(files, prepared).await;
+                    prepared.undo(files).await;
                 }
                 Err(Refused::Busy)
             }
         }
     }
 
-    /// Undoes what [`Root::prepare`] made (the registration was not made):
-    /// the marker and `.vibe-staging/` it wrote are removed. Releases the
-    /// claim.
-    pub async fn undo(self: &Arc<Self>, files: &Files, prepared: Prepared) {
-        let claim = prepared.claim;
-        // Handed to a file thread before anything is awaited, so that a
-        // request given up here still has it undone. Only when no place is
-        // free at once is a place waited for (bounded, as every file job):
-        // a request given up in that wait leaves what was made, and the
-        // claim is given back by its guard.
-        let slot = Arc::new(Mutex::new(Some(prepared)));
-        let job = |root: Arc<Self>, slot: Arc<Mutex<Option<Prepared>>>| {
-            move || {
-                let prepared = slot.lock().take();
-                if let Some(prepared) = prepared {
-                    root.undo_now(prepared);
-                }
-            }
-        };
-        let undone = match files.hand_off(job(Arc::clone(self), Arc::clone(&slot))) {
-            Some(answer) => Some(answer),
-            None => files.run(job(Arc::clone(self), slot), None).await,
-        };
-        match undone {
-            Some(answer) => {
-                tokio::time::timeout(CHECK_TIME, answer).await.ok();
-            }
-            None => self.release(claim),
-        }
-    }
-
-    /// [`Root::undo`], on a file thread.
-    fn undo_now(&self, prepared: Prepared) {
-        let Prepared {
-            opened,
-            made,
-            claim,
-            ..
-        } = prepared;
-        if made.marker() {
-            rustix::fs::unlinkat(&opened.fd, MARKER, AtFlags::empty()).ok();
-        }
-        if made.staging() {
-            rustix::fs::unlinkat(&opened.fd, STAGING, AtFlags::REMOVEDIR).ok();
-        }
-        rustix::fs::fsync(&opened.fd).ok();
-        self.release(claim);
-    }
-
-    /// The registration `claim` is over (registered, or undone).
-    pub fn release(&self, claim: u64) {
-        self.claims.lock().retain(|c| c.id != claim);
-    }
-
     fn check_and_mark(
-        &self,
-        name: &ResourceName,
+        self: &Arc<Self>,
+        name: ResourceName,
         directory: &str,
         own: Option<&[String]>,
         taken: &dyn Fn() -> Vec<Taken>,
@@ -2625,8 +2555,12 @@ impl Root {
         }
         for claim in claims.iter() {
             if in_use_by_path(&claim.segments)
-                || (claim.dev, claim.ino) == identity
-                || ancestors.contains(&(claim.dev, claim.ino))
+                || claim.opened.as_deref().is_some_and(|other| {
+                    let id = (other.dev, other.ino);
+                    id == identity
+                        || ancestors.contains(&id)
+                        || holds(&opened, other, root_identity)
+                })
             {
                 return Err(Refused::InUse);
             }
@@ -2648,7 +2582,7 @@ impl Root {
                     // Something named so that is not the program's marker.
                     return Err(Refused::InUse);
                 }
-                write_marker(&opened, name)?;
+                write_marker(&opened, &name)?;
                 true
             }
         };
@@ -2674,22 +2608,26 @@ impl Root {
         let claim = self
             .next_claim
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let opened = Arc::new(opened);
         claims.push(Claim {
             id: claim,
             segments,
-            dev: opened.dev,
-            ino: opened.ino,
+            opened: Some(Arc::clone(&opened)),
         });
         Ok(Prepared {
             directory: path,
-            opened: Arc::new(opened),
+            name,
+            opened,
             made: match (made_marker, made_staging) {
                 (false, false) => Made::Neither,
                 (true, false) => Made::Marker,
                 (false, true) => Made::Staging,
                 (true, true) => Made::Both,
             },
-            claim,
+            hold: HeldPath {
+                root: Arc::clone(self),
+                id: claim,
+            },
         })
     }
 

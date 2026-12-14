@@ -66,7 +66,7 @@ pub(crate) struct ConnectionSnapshot<'a> {
     before: ConnectionState,
 }
 
-impl ConnectionSnapshot<'_> {
+impl<'a> ConnectionSnapshot<'a> {
     pub(crate) fn served(&self) -> Option<&Connection> {
         match &self.before {
             ConnectionState::Served(connection) => Some(connection),
@@ -74,7 +74,7 @@ impl ConnectionSnapshot<'_> {
         }
     }
 
-    pub(super) fn resource(&self) -> &Resource {
+    pub(crate) fn resource(&self) -> &'a Resource {
         self.resource
     }
 
@@ -340,7 +340,7 @@ impl Resource {
     }
 
     /// Takes new texts, as a change of them committed.
-    pub fn set_texts(&self, texts: StoredTexts) {
+    pub(crate) fn set_texts(&self, texts: StoredTexts) {
         *self.texts.write() = Texts::of(texts);
     }
 
@@ -532,7 +532,6 @@ impl Resource {
         &self,
         by: &str,
         path: std::path::PathBuf,
-        made: crate::storage::Made,
     ) -> bool {
         let mut pending = self.location_change.lock();
         if pending
@@ -544,7 +543,6 @@ impl Resource {
         *pending = Some(PendingLocation {
             by: by.to_owned(),
             path,
-            made,
         });
         true
     }
@@ -556,10 +554,6 @@ impl Resource {
 
     pub(crate) fn take_location_change(&self) -> Option<PendingLocation> {
         self.location_change.lock().take()
-    }
-
-    pub(super) fn pending_location(&self) -> Option<PendingLocation> {
-        self.location_change.lock().clone()
     }
 
     /// This Resource's turn for a write: held from before its row's
@@ -750,7 +744,6 @@ impl Resource {
         // logins (the pools of its opened connection, or why it is not
         // served).
         *self.texts.write() = Texts::of(texts);
-        let storage_changed = matches!(reach, Some(ReachRead::Storage(_)));
         match (&self.reach, reach) {
             (Reach::Database(state), Some(ReachRead::Database(database))) => {
                 *state.write() = database;
@@ -759,12 +752,6 @@ impl Resource {
                 *state.write() = directory;
             }
             _ => {}
-        }
-        if storage_changed && let Some(pending) = self.take_location_change() {
-            log::report(&ResourceLocationChanged {
-                resource: &self.name,
-                by: &pending.by,
-            });
         }
         true
     }

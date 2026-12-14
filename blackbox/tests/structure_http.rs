@@ -2081,6 +2081,154 @@ fn the_scheduler_neither_builds_http_requests_nor_interprets_http_responses() {
     assert!(checked > 0, "Scheduler source not found");
 }
 
+/// A surface can ask for a Resource change. Its login checks, publication
+/// and directory claims belong to the owner of the change. For names shared
+/// with unrelated operations, distinguish the receiver as well.
+fn resource_write_steps(code: &str) -> std::collections::BTreeSet<String> {
+    use syn::visit::{self, Visit};
+
+    #[derive(Default)]
+    struct Steps(std::collections::BTreeSet<String>);
+
+    impl Steps {
+        fn named_step(&mut self, name: &syn::Ident) {
+            let name = name.to_string();
+            if matches!(
+                name.as_str(),
+                "check_logins"
+                    | "replace_connection"
+                    | "install_connection"
+                    | "change_texts"
+                    | "change_location"
+            ) {
+                self.0.insert(name);
+            }
+        }
+    }
+
+    impl<'ast> Visit<'ast> for Steps {
+        fn visit_use_rename(&mut self, import: &'ast syn::UseRename) {
+            self.named_step(&import.ident);
+        }
+
+        fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+            if let Some(last) = path.path.segments.last() {
+                self.named_step(&last.ident);
+            }
+            visit::visit_expr_path(self, path);
+        }
+
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            self.named_step(&call.method);
+            let receiver = match call.receiver.as_ref() {
+                syn::Expr::Path(p) => p.path.get_ident(),
+                syn::Expr::Field(f) => match &f.member {
+                    syn::Member::Named(name) => Some(name),
+                    syn::Member::Unnamed(_) => None,
+                },
+                _ => None,
+            };
+            if let Some(receiver) = receiver {
+                let method = call.method.to_string();
+                if (receiver == "root"
+                    && matches!(
+                        method.as_str(),
+                        "claim_guard" | "release" | "undo" | "prepare"
+                    ))
+                    || (receiver == "prepared" && method == "claim")
+                    || (receiver == "resources"
+                        && matches!(method.as_str(), "register" | "remove" | "unregister"))
+                {
+                    self.0.insert(format!("{receiver}.{method}"));
+                }
+            }
+            visit::visit_expr_method_call(self, call);
+        }
+    }
+
+    let mut steps = Steps::default();
+    steps.visit_file(&syn::parse_file(code).expect("surface parses"));
+    steps.0
+}
+
+#[test]
+fn resource_write_steps_are_calls_and_distinguish_unrelated_methods() {
+    let steps = resource_write_steps(
+        r#"
+        fn write() {
+            use executor::check_logins as probe;
+            probe(login);
+            registry::install_connection(checked);
+            registry.replace_connection(checked);
+            resources::change_texts(name, texts);
+            self.resources.change_location(name, dir);
+            self.resources.register(candidate);
+            resources.remove(name);
+            self.resources.unregister(name);
+            root.prepare(directory);
+            root.claim_guard(prepared.claim());
+            root.release(prepared.claim());
+            self.root.undo(files, prepared);
+            throttle.claim();
+            transaction.prepare(statement);
+            guard.release();
+            self.routes.register(path);
+            items.remove(index);
+            self.routes.unregister(path);
+            let message = "root.undo() resources.remove() change_texts()";
+        }
+    "#,
+    );
+    assert_eq!(
+        steps.into_iter().collect::<Vec<_>>(),
+        [
+            "change_location",
+            "change_texts",
+            "check_logins",
+            "install_connection",
+            "prepared.claim",
+            "replace_connection",
+            "resources.register",
+            "resources.remove",
+            "resources.unregister",
+            "root.claim_guard",
+            "root.prepare",
+            "root.release",
+            "root.undo",
+        ]
+    );
+}
+
+#[test]
+fn api_and_dashboard_handlers_leave_resource_writes_to_the_owner_of_the_change() {
+    let mut found = BTreeMap::new();
+    for (file, code) in sources() {
+        let Some(path) = file.strip_prefix("crates/vibe/src/") else {
+            continue;
+        };
+        let steps = if path.starts_with("api/")
+            || path == "api.rs"
+            || path.starts_with("dashboard/")
+            || path == "dashboard.rs"
+        {
+            resource_write_steps(&code)
+        } else if path.starts_with("tool/local/") || path == "tool/local.rs" {
+            let mut local = resource_write_steps(&code);
+            local.retain(|step| step == "prepared.claim");
+            local
+        } else {
+            continue;
+        };
+        if !steps.is_empty() {
+            found.insert(file, steps);
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "Resource write steps in a surface: {found:#?}"
+    );
+}
+
 /// The runner consumes the prepared work. Neither the Version nor the
 /// Trusted context can be supplied independently at the call.
 fn consumes_prepared(signature: &syn::Signature) -> bool {

@@ -47,13 +47,14 @@ use crate::origin::Public;
 use crate::platform_db::DbError;
 use crate::platform_db::PlatformDatabase;
 use crate::registry::Registry;
+use crate::resource_changes::Changes;
 use crate::resource_name::ResourceName;
 use crate::resources::{ResourceKind, Resources};
 use crate::route_table;
 use crate::sign_in::Stated;
 use crate::storage::Storage;
 use crate::tool_credentials::{Digest, ToolCredentials};
-use crate::user::{ProviderGroup, User};
+use crate::user::User;
 mod admin;
 mod administrators;
 mod applications;
@@ -129,9 +130,7 @@ pub struct Api {
     secrets: Arc<crate::credentials::application::Secrets>,
     /// The installation's limits, from memory.
     limits: Arc<crate::limits::Installation>,
-    /// The storage root and the file threads, for registering a Storage
-    /// Resource.
-    storage: Arc<Storage>,
+    changes: Arc<Changes>,
     log: Arc<OperationLog>,
     /// Applications' log entries, read here.
     logs: Arc<Logs>,
@@ -142,15 +141,11 @@ pub struct Api {
     /// /v1/admin/applications`, `GET /v1/operation-log`): at most
     /// [`ADMIN_READINGS`]; one more is answered `503` at once.
     readings: tokio::sync::Semaphore,
-    /// The checks of logins running now: at most [`CHECKS_AT_ONCE`].
-    checks: tokio::sync::Semaphore,
     /// The Groups of the platform.
     groups: crate::groups::Groups,
 }
 
-/// At most this many checks of logins run at once in the program; a third
-/// registration or replacement is `503 busy` at once.
-pub const CHECKS_AT_ONCE: usize = 2;
+pub use crate::resource_changes::CHECKS_AT_ONCE;
 
 /// Readings for Platform administrators at once in the program.
 const ADMIN_READINGS: usize = 2;
@@ -215,35 +210,41 @@ impl Api {
             Arc::clone(&registry),
         );
         Self {
+            changes: Changes::new(Arc::clone(&resources), storage),
             groups,
             registry,
             resources,
             outbound,
             secrets,
             limits,
-            storage,
             log,
             logs,
             credentials,
             domain,
             signing,
             readings: tokio::sync::Semaphore::new(ADMIN_READINGS),
-            checks: tokio::sync::Semaphore::new(CHECKS_AT_ONCE),
         }
+    }
+
+    fn administration(&self) -> crate::api_login::Administration<'_> {
+        crate::api_login::Administration::new(
+            &self.signing.administrators,
+            self.signing.stand_in_group.as_deref(),
+        )
     }
 
     /// Whether `user` is a Platform administrator now: the one decision
     /// (crate::administrators), of the list, the User and the stand-in's
     /// Group.
     pub(crate) fn administrator_standing(&self, user: &User) -> Standing {
-        let stand_in = self
-            .signing
-            .stand_in_group
-            .as_deref()
-            .map(ProviderGroup::borrowed);
-        self.signing
-            .administrators
-            .standing(user, stand_in.as_ref())
+        self.administration().standing(user)
+    }
+
+    pub(crate) fn administrator_role(
+        &self,
+        signed: &Arc<crate::api_login::SignedUser>,
+    ) -> crate::api_login::Role {
+        self.administration().role(signed)
     }
 
     /// The Groups of the platform.

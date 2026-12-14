@@ -861,7 +861,7 @@ fn at_most_two_checks_run_at_once_and_a_third_is_busy() {
             "expected the message to say other checks are running and to try again, got {message:?}"
         );
         assert_nothing_stored(&s, "third", "a registration refused as busy");
-        // A replacement of logins is a check too: busy as well.
+        // resource_logins_replace.rs also holds one of each kind of check.
         for answer in [a.join().unwrap(), b.join().unwrap()] {
             assert_api_error(&answer, 422, "login-failed");
         }

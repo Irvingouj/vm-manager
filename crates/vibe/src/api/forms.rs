@@ -24,8 +24,9 @@ use crate::platform_db::IDENTIFIER_BYTES;
 use crate::registry::{
     ApplicationName, Asked, Change, DeclaredAccess, List, NameProblem, NewVersion, Resource,
 };
+use crate::resource_changes::{LoginsChange, TextChange};
 use crate::resource_name::{JobName, MAX_NAMES, Names, SecretName};
-use crate::resources::{self, Connection, DatabaseHost, Login, ResourceKind};
+use crate::resources::{Connection, DatabaseHost, Login, ResourceKind};
 use crate::structure;
 use crate::user::UserId;
 use crate::version_number::{GoBack, VersionNumber};
@@ -375,7 +376,7 @@ pub(super) const RESOURCE_FORM: &str = r#"{ "name": "<name>", "kind": "postgres"
 ///
 /// The name is the text the body sent: it is checked after the body's other
 /// fields (`invalid-name` comes after a body's own refusals), so it becomes a
-/// `ResourceName` in `Api::register_resource`, once.
+/// `ResourceName` in the registration handler, once.
 pub(super) enum ToRegister {
     Database {
         name: String,
@@ -982,38 +983,9 @@ impl Sends for PatchIn {
     const FORM: &'static str = PATCH_FORM;
 }
 
-/// `PATCH /v1/resources/<name>`: the fields given, each checked as a
-/// registration's.
-pub(super) struct TextChange {
-    pub(super) description: Option<String>,
-    pub(super) owner: Option<String>,
-    pub(super) contact: Option<String>,
-}
-
-impl TextChange {
-    pub(super) fn fields(&self) -> Vec<&'static str> {
-        let mut fields = Vec::new();
-        if self.description.is_some() {
-            fields.push("description");
-        }
-        if self.owner.is_some() {
-            fields.push("owner");
-        }
-        if self.contact.is_some() {
-            fields.push("contact");
-        }
-        fields
-    }
-}
-
 impl PatchIn {
     /// At least one of the three, each as a registration takes it.
     pub(super) fn into_change(self) -> Result<TextChange, FormProblem> {
-        if self.description.is_none() && self.owner.is_none() && self.contact.is_none() {
-            return Err(FormProblem::Fixed(
-                "at least one of description, owner or contact is needed",
-            ));
-        }
         if let Some(text) = &self.description {
             text_bounds(text, 0, 2_048, LineEnds::Allowed, TextField::Description)?;
         }
@@ -1023,11 +995,9 @@ impl PatchIn {
         if let Some(text) = &self.contact {
             text_bounds(text, 1, 256, LineEnds::Refused, TextField::Contact)?;
         }
-        Ok(TextChange {
-            description: self.description,
-            owner: self.owner,
-            contact: self.contact,
-        })
+        TextChange::new(self.description, self.owner, self.contact).ok_or(FormProblem::Fixed(
+            "at least one of description, owner or contact is needed",
+        ))
     }
 }
 
@@ -1056,19 +1026,6 @@ impl Sends for LoginsIn {
     const FORM: &'static str = LOGINS_FORM;
 }
 
-/// `PUT .../connection`: the members given, each checked as a
-/// registration's.
-#[derive(Default)]
-pub(super) struct LoginsChange {
-    pub(super) host: Option<DatabaseHost>,
-    pub(super) port: Option<u16>,
-    pub(super) database: Option<String>,
-    pub(super) read: Option<resources::Login>,
-    pub(super) write: Option<Option<resources::Login>>,
-    pub(super) structure: Option<Option<resources::Login>>,
-    pub(super) members: Vec<&'static str>,
-}
-
 impl LoginsIn {
     /// The members given, each within its bounds, at least one.
     pub(super) fn into_change(self) -> Result<LoginsChange, FormProblem> {
@@ -1079,48 +1036,32 @@ impl LoginsIn {
             bounded(login.password.as_str(), 1, 1_024, PASSWORD)?;
             Ok(Login::of(login.role, login.password))
         };
-        let mut change = LoginsChange::default();
-        if let Some(host) = self.host {
-            change.host =
-                Some(DatabaseHost::from_owned(host).map_err(|_| FormProblem::Fixed(HOST))?);
-            change.members.push("host");
+        let host = self
+            .host
+            .map(DatabaseHost::from_owned)
+            .transpose()
+            .map_err(|_| FormProblem::Fixed(HOST))?;
+        if self.port == Some(0) {
+            return Err(FormProblem::Fixed("port is not a number from 1 to 65535"));
         }
-        if let Some(port) = self.port {
-            if port == 0 {
-                return Err(FormProblem::Fixed("port is not a number from 1 to 65535"));
-            }
-            change.port = Some(port);
-            change.members.push("port");
+        if let Some(database) = &self.database {
+            bounded(database, 1, IDENTIFIER_BYTES, DATABASE)?;
         }
-        if let Some(database) = self.database {
-            bounded(&database, 1, IDENTIFIER_BYTES, DATABASE)?;
-            change.database = Some(database);
-            change.members.push("database");
-        }
-        if let Some(read) = self.read {
-            change.read = Some(login(read)?);
-            change.members.push(AccessLevel::Read.word());
-        }
-        for (member, given, slot) in [
-            (AccessLevel::Write.word(), self.write, &mut change.write),
-            (
-                AccessLevel::Structure.word(),
-                self.structure,
-                &mut change.structure,
-            ),
-        ] {
-            let Some(given) = given else {
-                continue;
-            };
-            *slot = Some(given.map(login).transpose()?);
-            change.members.push(member);
-        }
-        if change.members.is_empty() {
-            return Err(FormProblem::Fixed(
-                "at least one member of the connection must be given",
-            ));
-        }
-        Ok(change)
+        LoginsChange::new(
+            host,
+            self.port,
+            self.database,
+            self.read.map(login).transpose()?,
+            self.write
+                .map(|given| given.map(login).transpose())
+                .transpose()?,
+            self.structure
+                .map(|given| given.map(login).transpose())
+                .transpose()?,
+        )
+        .ok_or(FormProblem::Fixed(
+            "at least one member of the connection must be given",
+        ))
     }
 }
 
@@ -1443,7 +1384,7 @@ mod tests {
         let logins = |body: &str| {
             ApiJson::<LoginsIn>::parse(body.as_bytes()).map(|l| {
                 l.into_change()
-                    .map(|c| c.members)
+                    .map(|c| c.sample_members())
                     .map_err(|p| p.to_string())
             })
         };

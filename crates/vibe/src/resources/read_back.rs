@@ -34,6 +34,17 @@ pub enum ReadBack {
     Unknown,
 }
 
+#[derive(Clone, Copy)]
+enum Lookup {
+    Named,
+    AfterRegistration,
+}
+
+struct Located {
+    resource: Arc<Resource>,
+    to_open: Option<Directory>,
+}
+
 impl Resources {
     /// The Resource `name`: from memory, or else from the platform
     /// database (a registration whose answer was lost, landed since), with
@@ -44,15 +55,43 @@ impl Resources {
         if let Some(found) = self.get(name.as_str()) {
             return Ok(Some(found));
         }
+        self.lookup(name, Lookup::Named).await
+    }
+
+    /// An insert can be invisible until COMMIT finishes. A fresh statement
+    /// after the conflicting table lock can establish absence. Never wait
+    /// for that lock or hold it while opening a directory.
+    pub(crate) async fn after_registration(&self, name: &ResourceName) -> ReadBack {
+        let Ok(_permit) = self.reading_back.try_acquire() else {
+            return ReadBack::Unknown;
+        };
+        let read = self.lookup(name, Lookup::AfterRegistration);
+        match tokio::time::timeout(READ_BACK_WAIT, read).await {
+            Ok(Ok(Some(_))) => ReadBack::Known,
+            Ok(Ok(None)) => ReadBack::Removed,
+            Ok(Err(_)) | Err(_) => ReadBack::Unknown,
+        }
+    }
+
+    async fn lookup(
+        &self,
+        name: &ResourceName,
+        lookup: Lookup,
+    ) -> Result<Option<Arc<Resource>>, DbError> {
         let read = self
             .database
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
-                // Row locks only: nothing of this transaction must last.
+                // Read only. None of the locks need to survive the transaction.
                 transaction
                     .batch_execute("SET LOCAL synchronous_commit = off")
                     .await?;
+                if matches!(lookup, Lookup::AfterRegistration) {
+                    transaction
+                        .batch_execute("LOCK TABLE resources IN SHARE MODE NOWAIT")
+                        .await?;
+                }
                 let found = transaction
                     .query_opt(
                         concat!(
@@ -64,6 +103,10 @@ impl Resources {
                     )
                     .await?;
                 let Some(found) = found else {
+                    if matches!(lookup, Lookup::AfterRegistration) {
+                        // Release the table before the worker undoes a preparation.
+                        transaction.commit().await?;
+                    }
                     return Ok(None);
                 };
                 let id: i64 = column(&found, "id")?;
@@ -74,35 +117,46 @@ impl Resources {
                         &[&id],
                     )
                     .await?;
+                // Publish the committed row under FOR SHARE. Two readers
+                // may race. A removal or change must never be followed by
+                // publication of the earlier version. No file work here.
+                let resource = self.resource_of(StoredResource::from_row(&found)?)?;
+                let revision = resource.known_revision();
+                *resource.grants.write() = Grants::Known {
+                    grants: grants_of(all::<StoredGrant>(&grants)?),
+                    revision,
+                };
+                let mut to_open = None;
+                let held = Arc::clone(
+                    self.all
+                        .write()
+                        .entry(resource.name.clone())
+                        .or_insert_with(|| {
+                            to_open = resource.storage();
+                            Arc::new(resource)
+                        }),
+                );
                 transaction.commit().await?;
-                Ok(Some((found, grants)))
+                if held.id() != id {
+                    // Removal has committed but has yet to leave memory.
+                    return Err(DbError::unexpected("a Resource is changing"));
+                }
+                Ok(Some(Located {
+                    resource: held,
+                    to_open,
+                }))
             })
             .await?;
-        let Some((row, grants)) = read else {
+        let Some(Located { resource, to_open }) = read else {
             return Ok(None);
         };
-        let resource = self.resource_of(StoredResource::from_row(&row)?)?;
-        // At most once a minute, as any operation that meets it.
         resource.mention_unserved(log::Mention::OncePerMinute);
-        if let Some(directory) = resource.storage() {
-            // Its own bound: one Resource, on an API request.
+        if let Some(directory) = to_open {
             directory
-                .opening(tokio::time::Instant::now() + crate::storage::OPERATION_TIME)
+                .opening(Instant::now() + crate::storage::OPERATION_TIME)
                 .await;
         }
-        let revision = resource.known_revision();
-        *resource.grants.write() = Grants::Known {
-            grants: grants_of(all::<StoredGrant>(&grants)?),
-            revision,
-        };
-        let resource = Arc::new(resource);
-        let held = Arc::clone(
-            self.all
-                .write()
-                .entry(resource.name.clone())
-                .or_insert(resource),
-        );
-        Ok(Some(held))
+        Ok(Some(resource))
     }
 
     /// Whether memory has forgotten the Grants of any Resource now: one
@@ -167,31 +221,20 @@ impl Resources {
                     contact: row.contact.clone(),
                 };
                 let storage_before = resource.storage();
-                let pending = resource.pending_location();
-                let row_location: Option<std::path::PathBuf> = if row.kind == ResourceKind::Storage
-                {
-                    sealed::open_location(&row.connection).map(|location| {
-                        let Location::Directory { directory } = location;
-                        std::path::PathBuf::from(directory)
-                    })
-                } else {
-                    None
-                };
-                // A location change whose answer was lost: when the row
-                // holds another place than the one it was to, the change
-                // did not land, and exactly what it made there is undone
-                // (never a marker or staging that was there before).
-                let stale = pending.as_ref().and_then(|pending| {
-                    row_location
-                        .as_ref()
-                        .filter(|path| **path != pending.path)
-                        .map(|_| (pending.path.clone(), pending.made))
-                });
                 // A reading that finds the row forgets who asked for a
                 // removal: it did not land.
                 resource.clear_removal();
                 let reach = self.reach_of(resource, &row);
                 let storage_changed = matches!(reach, Some(ReachRead::Storage(_)));
+                // Reserve the old path before memory publishes the new
+                // directory. If the claims are full, leave its marker.
+                let old_hold = storage_before.as_ref().and_then(|old| {
+                    if storage_changed {
+                        self.root.as_ref()?.hold(old)
+                    } else {
+                        None
+                    }
+                });
                 let installed = resource.install_read(
                     row.grants,
                     texts,
@@ -201,46 +244,23 @@ impl Resources {
                     &self.unknown,
                 );
                 if installed {
-                    if storage_changed && let Some(directory) = resource.storage() {
-                        // The new place is opened now, as `find` opens a
-                        // Storage Resource it reads, in the reading's time;
-                        // past it, the first operation opens it.
-                        directory.opening(deadline).await;
-                    }
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if storage_changed {
-                        // The change landed: its record is written (by the
-                        // install, before this), and the old directory's
-                        // marker and empty staging go, in the time the
-                        // reading has left.
-                        if let (Some(old), Some(path)) = (&storage_before, &row_location)
-                            && old.path() != path.as_path()
-                        {
-                            old.clean(left).await;
-                        }
-                    } else if let (Some(pending), Some(path)) = (&pending, &row_location)
-                        && pending.path == *path
-                        && let Some(pending) = resource.take_location_change()
+                    // Settle the audit before any file wait can be
+                    // cancelled. The command's recovery owns the actual
+                    // preparation and undoes it only for a different path.
+                    if let Some(pending) = resource.take_location_change()
+                        && resource.storage().is_some_and(|d| d.path() == pending.path)
                     {
-                        // Memory already held the place the row has: the
-                        // change is in force and its record is owed.
                         log::report(&super::resource::ResourceLocationChanged {
                             resource: &resource.name,
                             by: &pending.by,
                         });
                     }
-                }
-                if let Some((path, made)) = stale {
-                    resource.clear_location_change();
-                    if let Some(root) = &self.root {
-                        let backend = Directory::new(
-                            &resource.name,
-                            &path,
-                            Some(Arc::clone(root)),
-                            &self.files,
-                        );
+                    if storage_changed && let Some(directory) = resource.storage() {
+                        directory.opening(deadline).await;
+                    }
+                    if let (Some(old), Some(hold)) = (storage_before, old_hold) {
                         let left = deadline.saturating_duration_since(Instant::now());
-                        backend.undo_made(made, left).await;
+                        old.clean(hold, left).await;
                     }
                 }
             }
@@ -255,11 +275,10 @@ impl Resources {
                 // Cleaned only while the directory is held: without the
                 // hold (the claims are full) it is left, as one that could
                 // not be cleaned in time.
-                if let (Some(directory), Some(_held)) = (storage, &held) {
+                if let (Some(directory), Some(hold)) = (storage, held) {
                     let left = deadline.saturating_duration_since(Instant::now());
-                    directory.clean(left).await;
+                    directory.clean(hold, left).await;
                 }
-                drop(held);
                 return ReadBack::Removed;
             }
             Err(error) => {

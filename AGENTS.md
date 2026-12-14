@@ -127,6 +127,8 @@ Rules 1 to 3 are the product owner's, and so is what rules 11 to 32 decide (`thi
 
 ### Where things live
 
+Resource changes by a Platform administrator go through `resource_changes::Changes::by` with the gate's `api_login::Approval` (ADR 0022). Keep the connection, its target and the login check together through the write. A Storage preparation owns its claim through publication or undo. Transfer that same claim to recovery if the answer is lost.
+
 Job transitions are pure decisions in `jobs::model::Workflow` (ADR 0044). Supply the time observed in Postgres and the generated ids. Keep selection, authorization lookups, capacity and conditional writes in `jobs::store`. Check new transitions with the bounded model tests and exercise persistence and worker races against real Postgres.
 
 Keep authority tied to the User who presented it. Job management writes require `api_login::Manager`. Only `opening::Opened` can authorize enqueue through Application code. A stored sign-in reference gives neither capability. Recheck the locked sign-in's User and Groups and current Application access, stop signal and declaration before committing an attempt. Keep Grants current at each operation.

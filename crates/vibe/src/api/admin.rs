@@ -26,13 +26,11 @@ use crate::log;
 use crate::oplog::{LoggedEntry, Older};
 use crate::platform_db::DbError;
 use crate::registry::{AdminApplication, DeclaredAccess};
+use crate::resource_changes::{AfterCommit, MAX_GRANTS_SHOWN};
 use crate::resource_name::ResourceName;
 use crate::resources::{self, GrantsPage, ResourceKind};
 use crate::storage::directory::{Problem, Refused};
 use crate::who::{HolderView, People, Resolved};
-
-/// The most Grants a Resource's administrator view shows.
-const MAX_GRANTS_SHOWN: usize = 200;
 
 /// The most one page of `GET /v1/admin/resources` may hold.
 const MAX_ADMIN_LIST_BYTES: usize = 4 * 1024 * 1024;
@@ -465,25 +463,17 @@ impl Api {
         }))
     }
 
-    /// A Resource as a Platform administrator sees it after a change of it
-    /// committed, `None` while its Grants are not known: its Grants are
-    /// taken from memory under the write turn `turn`, the turn is given
-    /// back, and only then are the people among them read, a failure of
-    /// that read answering them without names rather than a `503` for a
-    /// change that took effect.
-    pub(super) async fn admin_resource_view_after_commit(
+    pub(super) fn admin_resource_view_after_commit(
         &self,
         resource: &resources::Resource,
-        turn: tokio::sync::MutexGuard<'_, ()>,
-    ) -> Option<AdminResourceView> {
-        let page = resource.grants_page(MAX_GRANTS_SHOWN);
-        drop(turn);
-        let page = page?;
-        let people = self
-            .resources
-            .people_after_commit(page.entries.iter().map(|entry| &entry.holder))
-            .await;
-        Some(self.admin_resource_view_with(resource, &page.entries, &people, page.more))
+        after: &AfterCommit,
+    ) -> AdminResourceView {
+        self.admin_resource_view_with(
+            resource,
+            &after.grants.entries,
+            &after.people,
+            after.grants.more,
+        )
     }
 
     /// A Resource as a Platform administrator sees it, from Grants already

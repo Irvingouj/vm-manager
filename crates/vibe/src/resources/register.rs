@@ -72,7 +72,7 @@ impl Resources {
     /// sends sealed bytes and never a clear credential. One transaction, so
     /// that a registration whose answer is lost is still one write that may
     /// land.
-    pub async fn register(&self, new: NewResource, by: &str) -> Result<Registered, DbError> {
+    pub(crate) async fn register(&self, new: NewResource, by: &str) -> Result<Registered, DbError> {
         let kind = match &new.reach {
             NewReach::Database(_) => ResourceKind::Postgres,
             NewReach::Storage { .. } => ResourceKind::Storage,
@@ -174,9 +174,9 @@ impl Resources {
                 }
                 return Ok(Registered::NameTaken);
             }
-            // The insert may still commit after this answer: nothing is
-            // kept of it, and the next request of the API that names it
-            // reads it (`find`).
+            // The insert may still commit after this answer. A Storage
+            // command retains the claim and arranges recovery. A later
+            // lookup by name can also discover the row.
             Err(error) => return Err(error),
         };
         let registered = InsertedRow::from_row(&row)?;
@@ -223,7 +223,7 @@ impl Resources {
     /// Takes new description, owner and contact for `name`, in one
     /// transaction that takes the row's lock first; `None` when the row is
     /// not there. Answers the row's whole texts afterwards.
-    pub async fn change_texts(
+    pub(crate) async fn change_texts(
         &self,
         id: i64,
         resource_name: &ResourceName,
@@ -274,7 +274,7 @@ impl Resources {
 
     /// A write of a Resource's row whose answer was lost: its Grants, and
     /// the row whole, are not known until they are read back.
-    pub fn write_failed(&self, resource: &Resource) {
+    pub(crate) fn write_failed(&self, resource: &Resource) {
         let epoch = self.forgotten.fetch_add(1, Ordering::Relaxed);
         resource.forget(epoch, &self.unknown);
         log::report(&super::GrantsUnknown::of_one(&resource.name));
@@ -342,7 +342,7 @@ impl Resources {
     /// takes the row's lock first, when the row still holds `expected`'s
     /// place; `Same` when it already holds `new`. The caller installs the
     /// opened directory in memory once the row is certainly written.
-    pub async fn change_location(
+    pub(crate) async fn change_location(
         &self,
         id: i64,
         resource_name: &ResourceName,
@@ -401,7 +401,11 @@ impl Resources {
     /// the row's lock first; the caller lets the Resource go from memory
     /// once this says the row is certainly gone (`forget_removed`). Its
     /// pools close once the last request holding it lets go.
-    pub async fn remove(&self, id: i64, resource_name: &ResourceName) -> Result<Removed, DbError> {
+    pub(crate) async fn remove(
+        &self,
+        id: i64,
+        resource_name: &ResourceName,
+    ) -> Result<Removed, DbError> {
         let removed = self
             .database
             .pool()
@@ -446,7 +450,7 @@ impl Resources {
     /// in memory, before this returns; `false` when there was none. Its
     /// pools close once the last request holding it lets go. For the local
     /// run, whose Resources are made again from the project at each run.
-    pub async fn unregister(&self, name: &ResourceName) -> Result<bool, DbError> {
+    pub(crate) async fn unregister(&self, name: &ResourceName) -> Result<bool, DbError> {
         let removed = self
             .database
             .pool()
@@ -479,14 +483,14 @@ impl Resources {
     /// unknown Resources down by one exactly. Its pools close when the
     /// last request or operation holding it lets go. `false` when memory
     /// did not hold this one.
-    pub fn forget_removed(&self, resource: &Resource) -> Option<HeldPath> {
+    pub(crate) fn forget_removed(&self, resource: &Resource) -> Option<HeldPath> {
         // The directory is held before the Resource leaves the map, and
         // until the caller's cleaning ends: at no moment is it neither a
         // Resource's nor held, so a registration of that name and directory
         // meanwhile never takes a marker that is about to be removed.
         let held = resource
             .storage()
-            .and_then(|directory| self.root.as_ref()?.hold(directory.path()));
+            .and_then(|directory| self.root.as_ref()?.hold(&directory));
         let removed = {
             let mut all = self.all.write();
             match all.get(&resource.name) {

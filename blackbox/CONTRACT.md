@@ -5411,3 +5411,13 @@ A streaming answer uses only the length of its own body. In particular, when a P
 ### Two whole repairs of a database Resource
 
 The rule for two replacements at once also covers a Resource that is not served. If two checked whole connections would both repair the same unreadable row, the first write succeeds. The later write on the stale observation is refused with `409` `changed-meanwhile`. It cannot change the first repair's logins, pools or audit. The winning login is still the one in use after restart.
+
+### Resource changes behind the API
+
+A check of a database login authorizes only the candidate connection it checked. An edit that races another change cannot overwrite a newer login with one copied from an older connection. A Resource removed and registered again under the same name does not inherit permission to finish a write to the old row. Registration and replacement keep the same probe limit, warnings, response fields and refusal order.
+
+A Storage directory claim belongs to that change until publication or abandonment. A move or removal keeps the same recovery information through an uncertain commit. A refusal never cleans the serving directory. Closing an old pool allows the work it already owns to finish. Never print a credential or return a directory where the existing contract withholds it. The same domain checks apply independently of which client sent the command.
+
+While a Storage registration may still commit, an absent row seen by another session does not prove it failed. Keep the directory reserved against a competing registration, including a parent or child, through that uncertainty. If the registration lands, keep its marker and staging directory and serve it after read-back and restart. Otherwise remove only what that attempt made and allow the directory to be used again. Losing the caller cannot turn a committed registration into an unmarked directory.
+
+A Storage location change with an unknown outcome protects both the old and the intended directory from overlapping registrations until the row settles. A committed move remains in force through recovery. A rejected move does not remove the marker or staging directory of a live Resource.

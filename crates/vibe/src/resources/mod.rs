@@ -158,7 +158,7 @@ pub use connection::{Connection, DatabaseHost, Login, NotADatabaseHost};
 pub use read_back::ReadBack;
 pub(crate) use register::ResourceRemoved;
 pub use register::StoredTexts;
-pub(crate) use resource::ResourceLocationChanged;
+pub(crate) use resource::{ConnectionSnapshot, ResourceLocationChanged};
 pub use resource::{
     GrantEntry, GrantsPage, Logins, NewReach, NewResource, PULLS_AT_ONCE, Resource, Unsettled,
 };
@@ -169,10 +169,6 @@ pub use resource::{
 pub(crate) struct PendingLocation {
     pub by: String,
     pub path: std::path::PathBuf,
-    /// What the change made in the new directory: its marker and/or its
-    /// staging folder. A change found not to have landed removes exactly
-    /// those, and nothing that was there before it.
-    pub made: crate::storage::Made,
 }
 
 /// What changing a Storage Resource's location came to.
@@ -232,7 +228,7 @@ enum Inserted {
 pub const MAX_GRANTS: usize = 1_000;
 
 /// The longest a write waits for the Resource's write turn.
-const WRITE_TURN_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const WRITE_TURN_WAIT: Duration = Duration::from_secs(10);
 
 /// The whole of a write of a Resource's row: the 10 seconds of "What
 /// Platform administrators see and stop: Bounds and costs".
@@ -664,6 +660,10 @@ impl Resources {
             .values()
             .filter_map(|resource| resource.storage().map(|directory| directory.taken()))
             .collect()
+    }
+
+    pub(crate) fn full(&self) -> bool {
+        self.all.read().len() >= MAX_RESOURCES
     }
 
     /// Every Resource, by name. From memory.

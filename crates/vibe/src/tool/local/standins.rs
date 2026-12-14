@@ -46,7 +46,7 @@ use crate::platform_db::{
 use crate::resource_name::ResourceName;
 use crate::resources::{NewReach, NewResource, ResourceKind, Resources};
 use crate::storage::directory::{MARKER, STAGING};
-use crate::storage::{Directory, Location, Root, Storage};
+use crate::storage::{Location, Root, Storage};
 
 use super::super::pull::STANDIN_FIRST_LINE;
 use super::super::test_users::BUILDER;
@@ -879,13 +879,7 @@ pub(super) async fn register_storages(
                 ));
             }
         };
-        let backend = Directory::registered(
-            &file.resource,
-            &prepared.directory,
-            Arc::clone(&prepared.opened),
-            Some(Arc::clone(root)),
-            &storage.files,
-        );
+        let backend = prepared.backend(&storage.files);
         let new = NewResource {
             name: file.resource.clone(),
             description: format!("The local Storage of {}", file.resource),
@@ -893,21 +887,23 @@ pub(super) async fn register_storages(
             contact: file.contact.clone(),
             reach: NewReach::Storage {
                 location: Location::Directory {
-                    directory: prepared.directory.to_string_lossy().into_owned(),
+                    directory: prepared.path().to_string_lossy().into_owned(),
                 },
                 backend,
             },
         };
         match resources.register(new, BUILDER).await {
             Ok(_) => {
-                root.release(prepared.claim());
+                drop(prepared);
                 made.push(Placed {
                     resource: file.resource.clone(),
                     origin: *origin,
                 });
             }
             Err(error) => {
-                root.undo(&storage.files, prepared).await;
+                // The temporary run stops here. Leave a possibly committed
+                // marker intact for the next run under this same name.
+                drop(prepared);
                 return Err(super::database_failed(
                     "local-storage",
                     "registering the local Storage Resources",

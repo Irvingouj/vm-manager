@@ -208,6 +208,10 @@ impl Connection {
         check::check(self, only).await
     }
 
+    pub(crate) fn database_host(&self) -> &DatabaseHost {
+        &self.host
+    }
+
     pub fn host(&self) -> &str {
         self.host.as_str()
     }
