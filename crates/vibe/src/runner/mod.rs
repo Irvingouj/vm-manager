@@ -44,7 +44,6 @@ use host::RequestProgram;
 pub(crate) struct Presentation {
     pub observation: Observation,
     pub stop: Arc<Stop>,
-    pub content_length: Option<u64>,
 }
 
 impl Presentation {
@@ -60,7 +59,6 @@ impl Presentation {
                 collected: Arc::default(),
             },
             stop: Arc::clone(stop),
-            content_length: facts.content_length,
         }
     }
 }

@@ -128,10 +128,6 @@ fn code_response(
     // handed"): nothing is sent, a `204` carries no
     // `content-length`, and a body given back is not asked for.
     let bodiless = method == Method::HEAD || matches!(answer.status, 204 | 304);
-    // The length the platform states for a body it sends
-    // itself: a file's size; `None` for the request's own body
-    // given back (its stated one, or none and the body is sent
-    // chunked).
     let answer_length = match &answer.body {
         AnswerBody::Streamed { length, .. } => *length,
         AnswerBody::Whole(_) => None,
@@ -202,12 +198,8 @@ fn code_response(
             response.headers_mut().insert(CONTENT_LENGTH, length);
         }
     } else if matches!(response.body(), Sent::Stream(_)) {
-        // The host sets `content-length` itself: the file's
-        // size for a file, whatever the code set; for the
-        // request's own body given back, the request's stated
-        // one, and when the request stated none, none — and
-        // the body is sent chunked.
-        match answer_length.or(presentation.content_length) {
+        // An unknown length on this stream uses chunked transfer.
+        match answer_length {
             Some(length) => {
                 if let Ok(value) = HeaderValue::from_str(&length.to_string()) {
                     response.headers_mut().insert(CONTENT_LENGTH, value);

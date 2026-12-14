@@ -5399,3 +5399,11 @@ Both directions of the engine connection count handlers that still own work afte
 After Application code reads part of a request body or a Storage file and releases its reader, a `fetch` with that stream sends exactly the unread bytes. The platform sends them without a stated length, using chunked transfer (chosen by the agent). The original length belongs to the whole body. An untouched body keeps its existing framing. The Operation log records the actual outcome. A refusal preserves the existing ownership rules for that stream, including what the code can read after the refusal.
 
 A Storage put with such a remainder counts the bytes it actually receives, applying the existing streaming bound. The early known-length check still applies to a whole request body whose length the client stated. Keep the existing error order, no replay of streamed bodies on redirect, and the same cleanup on cancellation or failure.
+
+### When the response outlives Application code
+
+A response carrying an unread stream keeps that stream's reader, source and cancellation until the response ends or the connection goes away. Finishing Application code releases its execution places and ends its other operations. A delayed client must not hold unrelated bodies, a transaction, a User's enqueue authority or an engine request open. A bodiless reply drops any offered stream. Disabling the Application or losing the source after the head still cuts a partial response short. A complete final chunk followed by failure is a failure.
+
+Transferring the reader also transfers responsibility for ending its pumps. No other operation can take that reader, cancel another response or turn a missing terminal message into a clean end. Existing body sizes, framing, idle bounds, record attribution and refusal priorities apply.
+
+A streaming answer uses only the length of its own body. In particular, when a POST with a stated length returns the unread chunked answer from an outbound call, send that answer chunked. The POST's length is applicable only if the answer actually returns the unread request body. This applies to both returning the outbound answer and constructing a new response from its body.

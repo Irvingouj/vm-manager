@@ -21,10 +21,12 @@
 //         stream { chunks: [<text>...], size, count, failAt, pauseMs }
 //         (a stream of the code's own), params { pairs }, form { fields },
 //         blob { text, type }
-//   GET /pass?url=&method=&redirect=
+//   GET or POST /pass?url=&method=&redirect=
 //       `return fetch(url)`: the answer given back as the response.
-//   GET /pass-new?url=
+//   GET or POST /pass-new?url=
 //       `new Response(answer.body, { status, headers })`.
+//   POST /pass-request
+//       `new Response(request.body)`.
 //   POST /send-request-body?url=&method=&type=
 //       fetch(url, { method, body: request.body }); reports the answer's
 //       status and text.
@@ -478,6 +480,8 @@ globalThis.default = {
         const answer = await fetch(q("url"));
         return new Response(answer.body, { status: answer.status, headers: answer.headers });
       }
+      case "/pass-request":
+        return new Response(request.body);
       case "/send-request-body": {
         const init = { method: q("method") || "POST", body: request.body };
         if (q("type")) init.headers = { "content-type": q("type") };

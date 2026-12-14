@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use blackbox::body::{
-    BodyEnd, CHUNK, Checksum, Framing, MIB, Raw, memory_of, pattern_block, peak_rss_during,
+    BodyEnd, CHUNK, Checksum, Framing, MIB, Raw, collect, memory_of, pattern_block, peak_rss_during,
 };
 use blackbox::outbound::listed;
 use blackbox::outbound::{
@@ -52,6 +52,63 @@ fn checksum_of(raw: &mut Raw, within: Duration) -> (u64, String, BodyEnd) {
         total += u64::try_from(piece.len()).unwrap();
     });
     (total, sha.hex(), end)
+}
+
+#[test]
+fn a_post_returning_an_outbound_answer_uses_only_that_streams_length() {
+    let (o, origin) = listed();
+    origin.script(|seen| match seen.path() {
+        "/known" => Reply::ok(b"known length"),
+        "/unknown" => Reply::new(200).chunked(&[b"one", b"-two", b"-three"]),
+        _ => Reply::new(404),
+    });
+    let host = o.vm.host_of(APP);
+    let mut failures = Vec::new();
+    for route in ["/pass", "/pass-new"] {
+        for path in ["/known", "/unknown"] {
+            collect(&mut failures, &format!("{route} from {path}"), || {
+                let mut raw = Raw::connect_keep_alive(o.vm.address());
+                let mut post = |target: &str, bytes: &[u8]| {
+                    raw.exchange(
+                        "POST",
+                        target,
+                        &host,
+                        Some(&bob()),
+                        Some(bytes),
+                        Duration::from_secs(10),
+                    )
+                };
+                // A borrowed content-length of three would end the response
+                // exactly at the first chunk, hiding the rest from the client.
+                let target = format!("{route}?url={}", origin.url(path));
+                let (head, body, end) = post(&target, b"abc");
+                assert_eq!(head.status, 200, "{head:?}");
+                assert_eq!(end, BodyEnd::Whole, "{head:?}");
+                if path == "/unknown" {
+                    assert!(
+                        head.header("content-length").is_none(),
+                        "{head:?}, got {body:?}"
+                    );
+                    assert!(head.chunked(), "{head:?}");
+                    assert_eq!(body, b"one-two-three");
+                } else {
+                    assert_eq!(head.content_length(), Some(12), "{head:?}");
+                    assert!(!head.chunked(), "{head:?}");
+                    assert_eq!(body, b"known length");
+                }
+
+                // Reuse the connection so a stray tail or early close shows.
+                // Here the stream actually is the unread request body.
+                let (head, body, end) = post("/pass-request", b"echo!");
+                assert_eq!(head.status, 200, "{head:?}");
+                assert_eq!(head.content_length(), Some(5), "{head:?}");
+                assert!(!head.chunked(), "{head:?}");
+                assert_eq!(end, BodyEnd::Whole);
+                assert_eq!(body, b"echo!");
+            });
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

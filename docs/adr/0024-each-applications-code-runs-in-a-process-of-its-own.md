@@ -162,3 +162,7 @@ Chosen by the agent for [Passing a partially read body to another call](https://
 The request's `BodyStreams` table records who owns the reader. An untouched stream stays whole until taken. Once the engine takes a program-fed stream, it can offer only the unread remainder to another call. The call takes a reader and its applicable length together under the table lock. Withdrawing an unused offer returns ownership to the engine. The existing refusal decides what Application code can read afterwards.
 
 For a remainder, `fetch` uses chunked transfer and the existing rule against replaying streamed bodies (ADR 0020). A Storage put applies its byte bound as it reads (ADR 0019). An untouched request with a declared length still gets the early size check. No extra bytes cross the process boundary to determine a length, and the program keeps no second copy of lengths for readers held by the engine.
+
+## The length belongs to the returned reader, 2026-12-13
+
+Chosen by the agent for [Transfer response stream ownership beyond Application execution](https://github.com/Irvingouj/vm-manager/issues/161). Before forwarding any bytes, the Request runner takes the source pump and its declared length for the stream the Application returned. Only an unread request body can use the length declared on the incoming request. A returned outbound answer with no known length stays chunked, including when the Application wraps its body in a new response. Ingress receives no separate request length to use as a fallback.

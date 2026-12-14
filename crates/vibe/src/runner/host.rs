@@ -817,12 +817,19 @@ impl RequestProgram {
     pub(super) fn take_stream(&self, stream: u64) -> Option<AnswerBody> {
         let streams = Arc::clone(self.in_flight.streams()?);
         let receiver = streams.take(stream)?;
+        // Take the source before the reader can drain it and release its
+        // pump. Only returning the request itself uses its stated length.
+        let source = self.in_flight.take_for_sending(stream);
+        let length = if streams.request_body() == Some(stream) {
+            self.in_flight.facts.content_length
+        } else {
+            source.as_ref().and_then(|source| source.length)
+        };
         let TakenStream { chunks, pump } = bytes_body(streams, stream, receiver);
         let mut held = vec![pump];
-        let length = self.in_flight.take_for_sending(stream).and_then(|source| {
+        if let Some(source) = source {
             held.push(source.task);
-            source.length
-        });
+        }
         Some(AnswerBody::Streamed {
             chunks,
             held,
