@@ -299,7 +299,7 @@ pub(super) async fn grants_give<H: ApiHost>(
     body: ApiJson<GrantIn>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .grant_given(administrator.grant_actor()?, &name, body)
+        .grant_given(administrator.authority()?, &name, body)
         .await
 }
 
@@ -313,7 +313,7 @@ pub(super) async fn grants_revoke_holder<H: ApiHost>(
 ) -> Result<Answer, ApiError> {
     host.api()
         .revoke_holder(
-            administrator.grant_actor()?,
+            administrator.authority()?,
             &name,
             query.map(|query| query.0),
         )
@@ -345,7 +345,7 @@ pub(super) async fn grant_revoke<H: ApiHost>(
 ) -> Result<Answer, ApiError> {
     host.api()
         .revoke_grant(
-            administrator.grant_actor()?,
+            administrator.authority()?,
             &name,
             group.map(|group| group.0),
         )

@@ -312,7 +312,7 @@ fn only_backwards_to_a_version_below_from() {
     with_versions(&own.vm, "board", 3);
     let api = own.vm.api_as(&installer());
     let before = state(&own.vm, "board");
-    for to in [3_u64, 4, 9] {
+    for to in [3_u64, 4, 9, u64::MAX] {
         let answer = go_back(&api, "board", &from_to(3, Some(to)));
         assert_api_error(&answer, 400, "malformed");
         assert_nothing_changed(&own.vm, "board", &before, &format!("`to` {to} from 3"));
@@ -422,7 +422,7 @@ fn from_that_does_not_serve_is_serving_changed_and_names_the_one_that_serves() {
     with_versions(&own.vm, "board", 3);
     let api = own.vm.api_as(&installer());
     let before = state(&own.vm, "board");
-    for from in [2_u64, 1, 4, 99] {
+    for from in [2_u64, 1, 4, 99, u64::MAX] {
         let answer = go_back(&api, "board", &from_to(from, None));
         assert_api_error(&answer, 409, "serving-changed");
         let message = answer.json()["error"]["message"]
@@ -474,6 +474,11 @@ fn version_1_serving_has_no_previous_version() {
     let before = state(&own.vm, "single");
     let answer = go_back(&api, "single", &from_to(1, None));
     assert_api_error(&answer, 409, "no-previous-version");
+    assert_api_error(
+        &go_back(&api, "single", &from_to(1, Some(1))),
+        400,
+        "malformed",
+    );
     assert_nothing_changed(&own.vm, "single", &before, "Version 1 serving");
     // Also when Version 1 serves because it was gone back to.
     with_versions(&own.vm, "board", 2);

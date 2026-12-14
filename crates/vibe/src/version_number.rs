@@ -1,3 +1,23 @@
+//! A go-back must check the order of the two Versions.
+//!
+//! ```
+//! use vibe::version_number::{GoBack, VersionNumber};
+//!
+//! fn checked(from: VersionNumber, to: Option<VersionNumber>) {
+//!     let _ = GoBack::new(from, to);
+//! }
+//! ```
+//!
+//! A caller cannot bypass that check and target the serving Version itself.
+//!
+//! ```compile_fail,E0451
+//! use vibe::version_number::{GoBack, VersionNumber};
+//!
+//! fn unchecked(from: VersionNumber) {
+//!     let _ = GoBack { from, to: Some(from) };
+//! }
+//! ```
+
 //! A Version's number: a positive whole number, the first Version of an
 //! Application being 1 and each next one the number after the last. One
 //! type, made by [`VersionNumber::new`] (the one rule), so that a Version
@@ -58,8 +78,36 @@ impl TryFrom<u64> for VersionNumber {
 /// Version before `from` (it is the first).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GoBack {
-    pub from: VersionNumber,
-    pub to: Option<VersionNumber>,
+    from: VersionNumber,
+    to: Option<VersionNumber>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("Version {0} is not earlier than the serving Version")]
+pub struct NotEarlier(pub VersionNumber);
+
+impl GoBack {
+    /// A request without a target can still name the first Version as
+    /// its source. The registry must compare it to what serves before
+    /// reporting that there is no previous Version.
+    pub fn new(from: VersionNumber, target: Option<VersionNumber>) -> Result<Self, NotEarlier> {
+        let to = match target {
+            Some(to) if to >= from => return Err(NotEarlier(to)),
+            Some(to) => Some(to),
+            None => from.previous(),
+        };
+        Ok(Self { from, to })
+    }
+
+    #[must_use]
+    pub const fn from(self) -> VersionNumber {
+        self.from
+    }
+
+    #[must_use]
+    pub const fn to(self) -> Option<VersionNumber> {
+        self.to
+    }
 }
 
 #[cfg(test)]

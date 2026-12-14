@@ -33,7 +33,9 @@ use super::wire::{
 use crate::answer::{Answer, NoExtras, RefusalReason};
 use crate::platform_db::DbError;
 use crate::registry::ApplicationName;
-use crate::registry::{Changed, Entry, List, MAX_CONTRIBUTORS, MAX_SHARED_WITH, Named, Sent};
+use crate::registry::{
+    Changed, Denied, Entry, List, MAX_CONTRIBUTORS, MAX_SHARED_WITH, Named, Sent,
+};
 use crate::resource_name::ResourceName;
 use crate::resources::Failure;
 use crate::storage::directory::Refused;
@@ -570,13 +572,19 @@ impl From<crate::registry::GroupsUnknown> for ApiError {
 }
 
 impl ApiError {
+    pub(super) fn denied_edit(why: Denied, action: Contributing) -> Self {
+        match why {
+            Denied::Missing => Self::NoApplication,
+            Denied::NotAContributor => Self::NotAContributor(action),
+            Denied::GroupsUnknown => Self::Unavailable(Unavailable::GroupsUnknown),
+        }
+    }
+
     /// The refusal of a change of a list the registry did not make.
     pub(crate) fn of_change(refused: Changed, list: List) -> Self {
         match refused {
             Changed::Changed { .. } => Self::Internal,
-            Changed::NoSuchApplication => Self::NoApplication,
-            Changed::NotAContributor => Self::NotAContributor(Contributing::Lists),
-            Changed::GroupsUnknown => Self::Unavailable(Unavailable::GroupsUnknown),
+            Changed::Denied(why) => Self::denied_edit(why, Contributing::Lists),
             Changed::AmbiguousEmail(email) => Self::AmbiguousEmail(email),
             Changed::SameInBoth(person) => Self::Invalid {
                 problem: FormProblem::SameInBoth { person },
@@ -592,9 +600,7 @@ impl ApiError {
     pub(crate) fn of_unsent(refused: Sent) -> Self {
         match refused {
             Sent::Sent(_) => Self::Internal,
-            Sent::NoSuchApplication => Self::NoApplication,
-            Sent::NotAContributor => Self::NotAContributor(Contributing::SendVersion),
-            Sent::GroupsUnknown => Self::Unavailable(Unavailable::GroupsUnknown),
+            Sent::Denied(why) => Self::denied_edit(why, Contributing::SendVersion),
             Sent::Diverged => Self::Diverged,
             Sent::MigrationFailed {
                 migration,

@@ -879,6 +879,29 @@ fn the_list_of_applications_is_exactly_those_contributed_to_and_those_shared_eac
 }
 
 #[test]
+fn self_removal_shows_sharing_only_while_a_group_still_makes_the_caller_a_contributor() {
+    let vm = with_board();
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
+    let shared = share_ok(&api, &vm, APP, &add(&[user("carol")]));
+    contributors_ok(&api, &vm, APP, &add(&[group("staff"), user("bob")]));
+
+    let by_group = contributors_ok(&api, &vm, APP, &remove(&[user("alice")]));
+    assert_eq!(by_group["contributor"], true);
+    assert_eq!(by_group["shared_with"], shared["shared_with"]);
+
+    let left = contributors_ok(&api, &vm, APP, &remove(&[group("staff")]));
+    assert_eq!(left["contributor"], false);
+    assert!(left.get("shared_with").is_some_and(Value::is_null));
+    assert_eq!(keys(&left["contributors"]), expected(&["user:bob"]));
+    assert_api_error(
+        &api.change_contributors(APP, &json!({"add": 1})),
+        403,
+        "not-a-contributor",
+    );
+    assert_eq!(read(&vm, &bob())["shared_with"], shared["shared_with"]);
+}
+
+#[test]
 fn a_change_answers_what_it_added_and_removed_as_kept_in_the_order_added() {
     let vm = with_board();
     let api = vm.api_as(&alice().in_groups(&["staff"]));

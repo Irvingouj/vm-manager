@@ -942,8 +942,17 @@ pub(crate) struct ChangeBody {
 /// the tool saw, and the one to serve instead.
 #[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct GoBackBody {
-    pub from: u64,
-    pub to: u64,
+    from: u64,
+    to: u64,
+}
+
+impl GoBackBody {
+    pub(crate) fn of(back: crate::version_number::GoBack) -> Option<Self> {
+        Some(Self {
+            from: back.from().get(),
+            to: back.to()?.get(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1723,8 +1732,8 @@ mod view_tests {
             .expect("taken");
         assert_eq!(
             (
-                read.from.get(),
-                read.to.map(crate::version_number::VersionNumber::get)
+                read.from().get(),
+                read.to().map(crate::version_number::VersionNumber::get)
             ),
             (5, Some(2))
         );

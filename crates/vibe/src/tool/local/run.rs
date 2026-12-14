@@ -1335,9 +1335,7 @@ async fn local_version(
         .await),
         Sent::LoadUnavailable
         | Sent::Busy
-        | Sent::NoSuchApplication
-        | Sent::NotAContributor
-        | Sent::GroupsUnknown
+        | Sent::Denied(_)
         | Sent::OwnDatabaseNotServed
         | Sent::StaticRefused(_)
         | Sent::StaticFileMissing { .. }

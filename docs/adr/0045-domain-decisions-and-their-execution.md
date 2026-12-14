@@ -110,6 +110,16 @@ The resulting proof owns the transaction and binds it to this User and Applicati
 
 Load the bundle and prepare the own database before taking the Application lock. Recording checks that the locked Application is the one prepared. The same statement that checks standing reads the latest Version's migration list only for recording. The submitted list must continue it before the writer can record the Version. This adds no bundle read and keeps Application code and migrations outside the platform transaction. A refusal after an own database commit preserves those migrations. The next send must still match the committed record.
 
+## Application commands and visibility, 2026-12-13
+
+Chosen by the agent for [Share domain commands and outcomes across API and tool](https://github.com/Irvingouj/vm-manager/issues/162).
+
+Both surfaces ask the registry for an `Editor` before disclosing form problems. It borrows the registry, User and Application name for one command. Only a decoded list change, Version or go-back (ADR 0036) reaches it. The registry checks standing again under the lock as above. The same refusal describes loss of standing at either check. HTTP status, field errors, notices and tool exit codes stay in their adapters.
+
+The command records an actual change of entries or a successful go-back once, using the admitted User and the committed result. A failed own database operation reports the Application, step and optional SQLSTATE. It keeps connection details out of the record. Disabling and enabling take the gate's `administrators::Approval` and derive the actor from it. Both surfaces use the same ten-second bound for the write. The API's earlier lookup retains its independent bound.
+
+One membership observation determines an Application's Contributor flag and sharing visibility. The registry checks opening access or administrator standing for a separate lookup. The Dashboard also needs an exact opening decision and administrator standing to show an open link and usage. A write returns its result even to a User who removed themselves. Their standing on the resulting list determines whether that summary includes sharing. These decisions use the lists already read and require no additional query.
+
 ## How to check it
 
 [Testing Decisions](https://github.com/Irvingouj/vm-manager/issues/22) and [the repository rules](../../AGENTS.md) extend the existing test seams for this work in two places.

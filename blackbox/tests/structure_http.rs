@@ -2081,10 +2081,10 @@ fn the_scheduler_neither_builds_http_requests_nor_interprets_http_responses() {
     assert!(checked > 0, "Scheduler source not found");
 }
 
-/// A surface can request a Resource change or a pull. The checks,
-/// publication, directory claims and audited database work stay with
-/// those operations. Distinguish unrelated calls by receiver or module.
-fn resource_steps(code: &str) -> std::collections::BTreeSet<String> {
+/// The API and Dashboard submit Application and Resource commands. Keep
+/// the underlying writes, directory claims and audited database work with
+/// their owners. Distinguish unrelated calls by receiver or module.
+fn command_steps(code: &str) -> std::collections::BTreeSet<String> {
     use syn::visit::{self, Visit};
 
     #[derive(Default)]
@@ -2095,7 +2095,9 @@ fn resource_steps(code: &str) -> std::collections::BTreeSet<String> {
             let name = name.to_string();
             if matches!(
                 name.as_str(),
-                "check_logins"
+                "change_sharing"
+                    | "make_change"
+                    | "check_logins"
                     | "replace_connection"
                     | "install_connection"
                     | "change_texts"
@@ -2162,6 +2164,7 @@ fn resource_steps(code: &str) -> std::collections::BTreeSet<String> {
                         "claim_guard" | "release" | "undo" | "prepare"
                     ))
                     || (receiver == "prepared" && method == "claim")
+                    || (receiver == "registry" && method == "set_disabled")
                     || (receiver == "resources"
                         && matches!(
                             method.as_str(),
@@ -2181,8 +2184,27 @@ fn resource_steps(code: &str) -> std::collections::BTreeSet<String> {
 }
 
 #[test]
+fn application_commands_keep_the_list_and_disable_writes_out_of_the_adapters() {
+    let steps = command_steps(
+        r#"
+        fn change() {
+            self.change_sharing(user, body);
+            registry.make_change(change);
+            self.registry.set_disabled(name, user.id.as_str());
+            button.set_disabled(true);
+        }
+        "#,
+    );
+    assert_eq!(
+        steps.into_iter().collect::<Vec<_>>(),
+        ["change_sharing", "make_change", "registry.set_disabled"]
+    );
+    assert!(command_steps("fn view() { button.set_disabled(true); }").is_empty());
+}
+
+#[test]
 fn resource_steps_are_calls_and_distinguish_unrelated_methods() {
-    let steps = resource_steps(
+    let steps = command_steps(
         r#"
         fn write() {
             use executor::check_logins as probe;
@@ -2239,14 +2261,14 @@ fn resource_steps_are_calls_and_distinguish_unrelated_methods() {
             "structure_and_roles",
         ]
     );
-    assert!(resource_steps("use crate::structure::pull as read;").contains("structure::pull"));
+    assert!(command_steps("use crate::structure::pull as read;").contains("structure::pull"));
     assert!(
-        resource_steps("fn unrelated() { other::pull(); queue.pull(); other.grant_local(user); }")
+        command_steps("fn unrelated() { other::pull(); queue.pull(); other.grant_local(user); }")
             .is_empty()
     );
 }
 
-fn misplaced_resource_step(path: &str, step: &str) -> bool {
+fn misplaced_command_step(path: &str, step: &str) -> bool {
     let surface = path.starts_with("api/")
         || path == "api.rs"
         || path.starts_with("dashboard/")
@@ -2271,34 +2293,34 @@ fn local_grants_and_audited_pulls_belong_to_different_owners() {
         "pulling",
         "begin_structure",
     ] {
-        assert!(!misplaced_resource_step(pull, step));
-        assert!(misplaced_resource_step(local, step));
-        assert!(misplaced_resource_step("resource_access/mod.rs", step));
+        assert!(!misplaced_command_step(pull, step));
+        assert!(misplaced_command_step(local, step));
+        assert!(misplaced_command_step("resource_access/mod.rs", step));
     }
-    assert!(!misplaced_resource_step(local, "resources.grant_local"));
-    assert!(misplaced_resource_step(pull, "resources.grant_local"));
-    assert!(misplaced_resource_step(
+    assert!(!misplaced_command_step(local, "resources.grant_local"));
+    assert!(misplaced_command_step(pull, "resources.grant_local"));
+    assert!(misplaced_command_step(
         "tool/local/mod.rs",
         "resources.grant_local"
     ));
 }
 
 #[test]
-fn resource_changes_local_grants_and_pulls_stay_with_their_owners() {
+fn application_changes_resource_changes_local_grants_and_pulls_stay_with_their_owners() {
     let mut found = BTreeMap::new();
     for (file, code) in sources() {
         let Some(path) = file.strip_prefix("crates/vibe/src/") else {
             continue;
         };
-        let mut steps = resource_steps(&code);
-        steps.retain(|step| misplaced_resource_step(path, step));
+        let mut steps = command_steps(&code);
+        steps.retain(|step| misplaced_command_step(path, step));
         if !steps.is_empty() {
             found.insert(file, steps);
         }
     }
     assert!(
         found.is_empty(),
-        "Resource steps outside their owner: {found:#?}"
+        "Application or Resource steps outside their owner: {found:#?}"
     );
 }
 

@@ -59,6 +59,11 @@ use crate::who::{
     person_of, unknown_group,
 };
 
+/// The longest a request for Platform administrators reads or writes the
+/// platform database (blackbox/CONTRACT.md, "What Platform administrators
+/// see and stop: Bounds and costs").
+pub(crate) const ADMIN_READ_TIME: Duration = Duration::from_secs(10);
+
 /// The most entries the list holds.
 pub const MAX_ADMINISTRATORS: i64 = 100;
 

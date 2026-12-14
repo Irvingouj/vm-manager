@@ -36,7 +36,7 @@ use std::time::Duration;
 use axum::Router;
 use hyper::HeaderMap;
 
-use crate::administrators::Standing;
+use crate::administrators::{ADMIN_READ_TIME, Standing};
 pub use crate::api_login::SignedInWith;
 pub(crate) use crate::api_login::{Caller, Unidentified};
 use crate::api_path::ApiPattern;
@@ -78,7 +78,6 @@ pub(crate) use admin::{
     AdminRead, AdminResourcePage, CutDeclared, EntriesView, MAX_ADMIN_PAGE, Which,
 };
 pub use administrators::made_on_host;
-pub(crate) use applications::ListChanged;
 pub(crate) use error::ApiError;
 pub(crate) use extract::Callers;
 use extract::{Administrators, Anyone, ApiRoute, Finished, SetupOrAdministrators, Then, Users};
@@ -148,11 +147,6 @@ pub use crate::resource_changes::CHECKS_AT_ONCE;
 
 /// Readings for Platform administrators at once in the program.
 const ADMIN_READINGS: usize = 2;
-
-/// The longest a request for Platform administrators reads or writes the
-/// platform database (blackbox/CONTRACT.md, "What Platform administrators
-/// see and stop: Bounds and costs").
-const ADMIN_READ_TIME: Duration = Duration::from_secs(10);
 
 /// Whether a reading failed because it passed its time.
 fn took_too_long(error: &DbError) -> bool {

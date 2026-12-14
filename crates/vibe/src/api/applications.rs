@@ -11,15 +11,13 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use hyper::StatusCode;
-use serde::Serialize;
 
 use super::error::{ApiError, Contributing, Taken, Unavailable};
 use super::extract::{
     Administrator, ApiJson, ApiJsonOrEmpty, NoMembers, Sends, Signed, WrongMethod,
 };
 use super::forms::{
-    ChangeIn, CreateIn, FormProblem, GoBackIn, NewApplication, OfContributors, OfSharing,
-    VersionIn, list_form,
+    ChangeIn, CreateIn, GoBackIn, NewApplication, OfContributors, OfSharing, VersionIn, list_form,
 };
 use super::inputs::{ApiQuery, AppName, Named, VersionPath};
 use super::queries::{LogsQuery, VersionsQuery};
@@ -28,58 +26,14 @@ use super::wire::{
     ListedApplicationsView, SwitchedView, VersionView, VersionsView,
 };
 use super::{ADMIN_READ_TIME, Api, ApiHost};
-use crate::administrators::Standing as AdminStanding;
 use crate::answer::Answer;
-use crate::calendar::Timestamp;
-use crate::log;
 use crate::platform_db::DbError;
-use crate::platform_groups::Reach;
 use crate::registry::{
-    ApplicationName, ApplicationRecord, Change, Changed, Created, Entry, List, Listing, Sent,
-    Standing, Switch, SwitchChange, Switched, WentBack,
+    ApplicationName, ApplicationRecord, Changed, Created, Decision, Editor, List, Listing, Sent,
+    Standing, Summary, Switch, SwitchChange, Viewing, WentBack,
 };
 use crate::user::User;
-use crate::version_number::{GoBack, VersionNumber};
-use crate::who::HolderView;
-
-/// What a change of a list came to, for the API and the Dashboard alike.
-pub(crate) enum ListChanged {
-    NoSuchApplication,
-    NotAContributor,
-    /// Whether they are a Contributor names a Group of the platform whose
-    /// members memory does not know now.
-    GroupsUnknown,
-    /// The change could not be read: what was wrong.
-    Malformed(FormProblem),
-    /// Asked of the registry: made, or refused by its rules.
-    Made(Changed),
-}
-
-/// An entry as kept, for the program's log: what it names, who added it
-/// and when; nothing of the person's record.
-///
-/// The members are declared in byte order of their names: the record's keys
-/// were sorted when it was built from a `serde_json::Value`, and an object
-/// inside it is written as its type writes it.
-#[derive(Serialize)]
-struct KeptView<'a> {
-    added_at: Timestamp,
-    added_by: &'a str,
-    /// Who it names, by the one writer of a holder; a pending address as
-    /// `email` with `pending`.
-    #[serde(flatten)]
-    holder: HolderView<'a>,
-}
-
-impl<'a> KeptView<'a> {
-    fn of(entry: &'a Entry) -> Self {
-        Self {
-            added_at: entry.added_at,
-            added_by: &entry.added_by,
-            holder: HolderView::bare(&entry.named),
-        }
-    }
-}
+use crate::version_number::VersionNumber;
 
 /// `GET /v1/applications`.
 pub(super) async fn list<H: ApiHost>(
@@ -243,7 +197,7 @@ pub(super) async fn disable<H: ApiHost>(
     body: ApiJsonOrEmpty<NoMembers>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .switched(&administrator.user, &name, Switch::Disable, body)
+        .switched(&administrator, &name, Switch::Disable, body)
         .await
 }
 
@@ -255,7 +209,7 @@ pub(super) async fn enable<H: ApiHost>(
     body: ApiJsonOrEmpty<NoMembers>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .switched(&administrator.user, &name, Switch::Enable, body)
+        .switched(&administrator, &name, Switch::Enable, body)
         .await
 }
 
@@ -271,50 +225,6 @@ pub(super) async fn switch_then_405<H: ApiHost>(
     match host.api().existing(&name).await {
         Ok(()) => wrong.error(),
         Err(error) => error,
-    }
-}
-
-/// What a change of a list of an Application says in the program's log.
-#[derive(Serialize)]
-pub(crate) struct ListChange<'a> {
-    application: &'a ApplicationName,
-    by: &'a str,
-    added: Vec<KeptView<'a>>,
-    removed: Vec<KeptView<'a>>,
-}
-
-log::record_type! {
-    /// A Contributor changed the Application's Contributors.
-    ContributorsChanged<'a> = "contributors-changed", Info {
-        #[serde(flatten)]
-        what: ListChange<'a>
-    }
-}
-
-log::record_type! {
-    /// A Contributor changed whom the Application is shared with.
-    SharingChanged<'a> = "sharing-changed", Info {
-        #[serde(flatten)]
-        what: ListChange<'a>
-    }
-}
-
-log::record_type! {
-    /// The own database could not take a Version.
-    OwnDatabaseFailed<'a> = "own-database-failed", Error {
-        application: &'a str,
-        step: &'a str,
-        code: Option<&'a str>,
-    }
-}
-
-log::record_type! {
-    /// An earlier Version serves again.
-    VersionWentBack<'a> = "went-back", Info {
-        application: &'a str,
-        user: &'a str,
-        from: u64,
-        to: u64,
     }
 }
 
@@ -350,7 +260,7 @@ impl Api {
         match created {
             Created::Created(application) => Ok(Answer::json(
                 StatusCode::CREATED,
-                &self.view(&application, user)?,
+                &self.after_change(&application, user)?,
             )),
             Created::NameTaken => Err(ApiError::NameTaken(Taken::Application)),
         }
@@ -367,22 +277,20 @@ impl Api {
         let Some(application) = self.find(name).await? else {
             return Err(ApiError::NoApplication);
         };
-        // Never refused on a guess: an entry naming a Group of the platform
-        // whose members memory does not know leaves it unknown, and so
-        // does an administrators' list memory does not know.
-        let opens = application.opens_to(user, &self.registry.membership());
-        match (opens, self.administrator_standing(user)) {
-            (Reach::In, _) | (_, AdminStanding::Administrator) => {}
-            (Reach::Unknown, _) => return Err(ApiError::Unavailable(Unavailable::GroupsUnknown)),
-            (Reach::Out, AdminStanding::NotKnown) => {
-                return Err(ApiError::Unavailable(Unavailable::AdministratorsUnknown));
+        match application.viewing(
+            user,
+            &self.registry.membership(),
+            self.administrator_standing(user),
+        ) {
+            Viewing::Visible { summary, .. } => {
+                Ok(Answer::json(StatusCode::OK, &self.view(&summary)))
             }
-            (Reach::Out, AdminStanding::NotAnAdministrator) => return Err(ApiError::NotShared),
+            Viewing::GroupsUnknown => Err(ApiError::Unavailable(Unavailable::GroupsUnknown)),
+            Viewing::AdministratorsUnknown => {
+                Err(ApiError::Unavailable(Unavailable::AdministratorsUnknown))
+            }
+            Viewing::NotShared => Err(ApiError::NotShared),
         }
-        Ok(Answer::json(
-            StatusCode::OK,
-            &self.view(&application, user)?,
-        ))
     }
 
     /// What `user` may do with `name`; `None` for no such Application,
@@ -409,18 +317,26 @@ impl Api {
     /// that is not decided (a Group of the platform whose members memory
     /// does not know), unless they are a Platform administrator.
     pub(super) fn may_read(&self, standing: Standing, user: &User) -> Result<bool, ApiError> {
-        if self.is_administrator(user) {
-            return Ok(true);
+        Ok(standing.may_read(self.administrator_standing(user))?)
+    }
+
+    async fn editor<'a>(
+        &'a self,
+        name: &'a ApplicationName,
+        user: &'a User,
+        action: Contributing,
+    ) -> Result<Editor<'a>, ApiError> {
+        match self.registry.edit(name, user).await? {
+            Decision::Allowed(editor) => Ok(editor),
+            Decision::Refused(why) => Err(ApiError::denied_edit(why, action)),
         }
-        Ok(standing.is_contributor()?)
     }
 
     /// `POST /v1/applications/<name>/contributors` and `.../sharing`
     /// (blackbox/CONTRACT.md, "Contributors and sharing: On the platform's
     /// API"): by a Contributor. Refused, in order: `not-found`,
     /// `method-not-allowed` (the route's), `not-a-contributor`, `malformed`;
-    /// then the change's own refusals ([`Api::make_change`], which the
-    /// Dashboard's changes go through too).
+    /// then the shared command's refusals.
     pub(super) async fn changed_list<W>(
         &self,
         user: &User,
@@ -431,10 +347,7 @@ impl Api {
     where
         ChangeIn<W>: Sends + serde::de::DeserializeOwned,
     {
-        let standing = self.standing_of(name, user).await?;
-        if !standing.is_contributor()? {
-            return Err(ApiError::NotAContributor(Contributing::Lists));
-        }
+        let editor = self.editor(name, user, Contributing::Lists).await?;
         let change = body
             .read()?
             .into_change(list)
@@ -442,7 +355,7 @@ impl Api {
                 problem,
                 form: list_form(list),
             })?;
-        match self.make_change(user, name, change).await? {
+        match editor.change(change).await? {
             Changed::Changed {
                 application,
                 added,
@@ -450,66 +363,13 @@ impl Api {
             } => Ok(Answer::json(
                 StatusCode::OK,
                 &ChangedView {
-                    application: self.view(&application, user)?,
+                    application: self.after_change(&application, user)?,
                     added: added.iter().map(EntryView::of).collect(),
                     removed: removed.iter().map(EntryView::of).collect(),
                 },
             )),
             refused => Err(ApiError::of_change(refused, list)),
         }
-    }
-
-    /// A change of whom `name` is shared with, asked from the Dashboard
-    /// (crate::dashboard): the API's own rules and refusals, in its order
-    /// (`not-found`, `not-a-contributor`, `malformed`, then the change's).
-    pub(crate) async fn change_sharing(
-        &self,
-        user: &User,
-        name: &ApplicationName,
-        change: Result<Change, FormProblem>,
-    ) -> Result<ListChanged, DbError> {
-        let Some(standing) = self.standing(name, user).await? else {
-            return Ok(ListChanged::NoSuchApplication);
-        };
-        match standing.is_contributor() {
-            Ok(true) => {}
-            Ok(false) => return Ok(ListChanged::NotAContributor),
-            Err(_) => return Ok(ListChanged::GroupsUnknown),
-        }
-        match change {
-            Ok(change) => Ok(ListChanged::Made(
-                self.make_change(user, name, change).await?,
-            )),
-            Err(problem) => Ok(ListChanged::Malformed(problem)),
-        }
-    }
-
-    /// A change of a list by a Contributor, of a change that could be read:
-    /// made by the registry ([`Registry::change`]), and recorded in the
-    /// program's log when it changed something.
-    async fn make_change(
-        &self,
-        user: &User,
-        name: &ApplicationName,
-        change: Change,
-    ) -> Result<Changed, DbError> {
-        let list = change.list;
-        let made = self.registry.change(name, user, change).await?;
-        if let Changed::Changed { added, removed, .. } = &made
-            && (!added.is_empty() || !removed.is_empty())
-        {
-            let what = ListChange {
-                application: name,
-                by: user.id.as_str(),
-                added: added.iter().map(KeptView::of).collect(),
-                removed: removed.iter().map(KeptView::of).collect(),
-            };
-            match list {
-                List::Contributors => log::report(&ContributorsChanged { what }),
-                List::SharedWith => log::report(&SharingChanged { what }),
-            }
-        }
-        Ok(made)
     }
 
     pub(super) async fn versions(
@@ -538,10 +398,7 @@ impl Api {
         name: &ApplicationName,
         body: ApiJson<VersionIn>,
     ) -> Result<Answer, ApiError> {
-        let standing = self.standing_of(name, user).await?;
-        if !standing.is_contributor()? {
-            return Err(ApiError::NotAContributor(Contributing::SendVersion));
-        }
+        let editor = self.editor(name, user, Contributing::SendVersion).await?;
         let version = body
             .read()?
             .into_new()
@@ -549,22 +406,11 @@ impl Api {
                 problem,
                 form: super::forms::VERSION_FORM,
             })?;
-        match self.registry.send_version(name, version, user).await? {
+        match editor.send(version).await? {
             Sent::Sent(version) => Ok(Answer::json(
                 StatusCode::CREATED,
                 &VersionView::of(&version),
             )),
-            Sent::OwnDatabaseUnavailable { step, cause } => {
-                log::report(&OwnDatabaseFailed {
-                    application: name.as_str(),
-                    step: step.words,
-                    code: cause.sqlstate(),
-                });
-                Err(ApiError::of_unsent(Sent::OwnDatabaseUnavailable {
-                    step,
-                    cause,
-                }))
-            }
             refused => Err(ApiError::of_unsent(refused)),
         }
     }
@@ -608,10 +454,7 @@ impl Api {
         name: &ApplicationName,
         body: ApiJson<GoBackIn>,
     ) -> Result<Answer, ApiError> {
-        let standing = self.standing_of(name, user).await?;
-        if !standing.is_contributor()? {
-            return Err(ApiError::NotAContributor(Contributing::GoBack));
-        }
+        let editor = self.editor(name, user, Contributing::GoBack).await?;
         let back = body
             .read()?
             .into_versions()
@@ -619,33 +462,24 @@ impl Api {
                 problem,
                 form: super::forms::GO_BACK_FORM,
             })?;
-        let GoBack { from, to } = back;
-        match self.registry.go_back(name, user, back).await? {
-            WentBack::NoSuchApplication => Err(ApiError::NoApplication),
-            WentBack::NotAContributor => Err(ApiError::NotAContributor(Contributing::GoBack)),
-            WentBack::GroupsUnknown => Err(ApiError::Unavailable(Unavailable::GroupsUnknown)),
+        let from = back.from();
+        match editor.go_back(back).await? {
+            WentBack::Denied(why) => Err(ApiError::denied_edit(why, Contributing::GoBack)),
             WentBack::WentBack {
+                to,
                 migrations_not_undone,
-            } => {
-                log::report(&VersionWentBack {
-                    application: name.as_str(),
-                    user: user.id.as_str(),
-                    from: from.get(),
-                    to: to.map_or(0, VersionNumber::get),
-                });
-                Ok(Answer::json(
-                    StatusCode::OK,
-                    &GoneBackView {
-                        application: Cow::Borrowed(name),
-                        serving_version: to.map_or(0, VersionNumber::get),
-                        was: from.get(),
-                        migrations_not_undone: migrations_not_undone
-                            .iter()
-                            .map(|migration| Cow::Borrowed(migration.as_str()))
-                            .collect(),
-                    },
-                ))
-            }
+            } => Ok(Answer::json(
+                StatusCode::OK,
+                &GoneBackView {
+                    application: Cow::Borrowed(name),
+                    serving_version: to.get(),
+                    was: from.get(),
+                    migrations_not_undone: migrations_not_undone
+                        .iter()
+                        .map(|migration| Cow::Borrowed(migration.as_str()))
+                        .collect(),
+                },
+            )),
             WentBack::ServingChanged(serving) => Err(ApiError::ServingChanged { from, serving }),
             WentBack::NoPreviousVersion => Err(ApiError::NoPreviousVersion { from }),
         }
@@ -688,41 +522,28 @@ impl Api {
     /// [`ADMIN_READ_TIME`].
     pub(super) async fn switched(
         &self,
-        user: &User,
+        administrator: &Administrator,
         name: &ApplicationName,
         switch: Switch,
         body: ApiJsonOrEmpty<NoMembers>,
     ) -> Result<Answer, ApiError> {
         self.existing(name).await?;
         body.read()?;
-        match self.switch(user, name, switch).await? {
+        match self
+            .registry
+            .switch(administrator.authority()?, name, switch)
+            .await?
+        {
             Some(switched) => Ok(Answer::json(
                 StatusCode::OK,
                 &SwitchedView {
-                    application: self.view(&switched.application, user)?,
+                    application: self.after_change(&switched.application, &administrator.user)?,
                     changed: switched.change == SwitchChange::Made,
                 },
             )),
             // Gone meanwhile.
             None => Err(ApiError::NoApplication),
         }
-    }
-
-    /// Disables ([`Switch::Disable`]) or enables the Application `name` by `user`,
-    /// a Platform administrator, as `POST /v1/applications/<name>/disable`
-    /// and `/enable` do and the Dashboard's forms do: within
-    /// [`ADMIN_READ_TIME`]; `None` for no such Application (also, without
-    /// asking the database, for a name none could have); else the
-    /// Application as it is after and whether this changed it.
-    pub(crate) async fn switch(
-        &self,
-        user: &User,
-        name: &ApplicationName,
-        switch: Switch,
-    ) -> Result<Option<Switched>, DbError> {
-        self.registry
-            .set_disabled(name, switch, user.id.as_str(), ADMIN_READ_TIME)
-            .await
     }
 
     /// The Application `name`; `None` also for a name no Application can
@@ -735,104 +556,35 @@ impl Api {
     /// only to a Contributor or a Platform administrator. Whether the asker
     /// is a Contributor is never said on a guess: `503` while it hangs on a
     /// Group of the platform whose members memory does not know.
-    fn view<'a>(
+    fn after_change<'a>(
         &self,
         application: &'a ApplicationRecord,
         asker: &User,
     ) -> Result<ApplicationView<'a>, ApiError> {
-        let contributor = match application.contributes(asker, &self.registry.membership()) {
-            Reach::In => true,
-            Reach::Out => false,
-            Reach::Unknown => return Err(ApiError::Unavailable(Unavailable::GroupsUnknown)),
-        };
-        let sees_sharing = contributor || self.is_administrator(asker);
-        Ok(ApplicationView {
+        let summary = application.summary(
+            asker,
+            &self.registry.membership(),
+            self.administrator_standing(asker),
+        )?;
+        Ok(self.view(&summary))
+    }
+
+    fn view<'a>(&self, summary: &Summary<'a>) -> ApplicationView<'a> {
+        let application = summary.application();
+        ApplicationView {
             name: Cow::Borrowed(&application.name),
             description: application.description.as_deref().map(Cow::Borrowed),
             address: Cow::Owned(format!("{}.{}", application.name, self.domain)),
             contributors: application.contributors.iter().map(EntryView::of).collect(),
-            shared_with: sees_sharing
-                .then(|| application.shared_with.iter().map(EntryView::of).collect()),
-            contributor,
+            shared_with: summary
+                .sharing()
+                .map(|entries| entries.iter().map(EntryView::of).collect()),
+            contributor: summary.contributor(),
             serving_version: application.serving_version,
             latest_version: application.latest_version,
             created_by: Cow::Borrowed(&application.created_by),
             created_at: application.created_at,
             disabled: application.disabled.as_ref().map(DisabledView::of),
-        })
-    }
-}
-
-#[cfg(test)]
-mod record_tests {
-    use super::*;
-    use crate::log::{Severity, pin};
-    use crate::registry::Named as Kept;
-
-    fn entry(named: Kept, name: Option<&str>) -> Entry {
-        Entry {
-            named,
-            name: name.map(str::to_owned),
-            email: Some("e@x".into()),
-            group_name: None,
-            added_by: "u1".into(),
-            added_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
         }
-    }
-
-    #[test]
-    fn the_records_are_written_as_the_by_name_code_wrote_them() {
-        let added = [
-            entry(Kept::User("u2".into()), Some("Ann")),
-            entry(Kept::Group("g".into()), None),
-        ];
-        let removed = [entry(Kept::Everyone, None)];
-        let notes = crate::registry::ApplicationName::from("notes");
-        let what = || ListChange {
-            application: &notes,
-            by: "u1",
-            added: added.iter().map(KeptView::of).collect(),
-            removed: removed.iter().map(KeptView::of).collect(),
-        };
-        let body = r#""added":[{"added_at":"2026-01-01T00:00:00.000000Z","added_by":"u1","user":"u2"},{"added_at":"2026-01-01T00:00:00.000000Z","added_by":"u1","group":"g","source":"directory"}],"application":"notes","by":"u1""#;
-        let tail = r#""removed":[{"added_at":"2026-01-01T00:00:00.000000Z","added_by":"u1","everyone":true}],"time_ms":0}"#;
-        pin(
-            &ContributorsChanged { what: what() },
-            Severity::Info,
-            &format!(r#"{{{body},"event":"contributors-changed",{tail}"#),
-        );
-        pin(
-            &SharingChanged { what: what() },
-            Severity::Info,
-            &format!(r#"{{{body},"event":"sharing-changed",{tail}"#),
-        );
-        pin(
-            &OwnDatabaseFailed {
-                application: "notes",
-                step: "creating",
-                code: None,
-            },
-            Severity::Error,
-            r#"{"application":"notes","code":null,"event":"own-database-failed","step":"creating","time_ms":0}"#,
-        );
-        pin(
-            &OwnDatabaseFailed {
-                application: "notes",
-                step: "creating",
-                code: Some("42501"),
-            },
-            Severity::Error,
-            r#"{"application":"notes","code":"42501","event":"own-database-failed","step":"creating","time_ms":0}"#,
-        );
-        pin(
-            &VersionWentBack {
-                application: "notes",
-                user: "u1",
-                from: 3,
-                to: 2,
-            },
-            Severity::Info,
-            r#"{"application":"notes","event":"went-back","from":3,"time_ms":0,"to":2,"user":"u1"}"#,
-        );
     }
 }

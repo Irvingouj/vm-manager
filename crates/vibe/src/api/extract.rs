@@ -429,7 +429,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Signed {
 pub(crate) struct Administrator(Proven);
 
 impl Administrator {
-    pub(super) fn grant_actor(&self) -> Result<&crate::administrators::Approval, ApiError> {
+    pub(super) fn authority(&self) -> Result<&crate::administrators::Approval, ApiError> {
         Ok(self.approval()?.administrator())
     }
 

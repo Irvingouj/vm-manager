@@ -10,7 +10,7 @@ use crate::platform_db::{DbError, FromRow, PendingWrite, all, column};
 use crate::user::User;
 
 use super::Registry;
-use super::contributor::{Decision, Denied};
+use super::contributor::Decision;
 use super::rows::{Key, added_to, number_of, record_of, removed_from};
 use super::types::ApplicationName;
 use super::types::{
@@ -322,7 +322,7 @@ impl Registry {
     /// Contributor standing. Resolve addresses before removals and additions.
     /// Check the bound and last Contributor on the resulting list. Any
     /// refusal rolls the whole change back.
-    pub async fn change(
+    pub(super) async fn change(
         &self,
         name: &ApplicationName,
         by: &User,
@@ -354,11 +354,7 @@ impl Registry {
                 .await?;
                 let writer = match self.contributor(transaction, name, by).await? {
                     Decision::Allowed(writer) => writer,
-                    Decision::Refused(Denied::Missing) => return Ok(Changed::NoSuchApplication),
-                    Decision::Refused(Denied::NotAContributor) => {
-                        return Ok(Changed::NotAContributor);
-                    }
-                    Decision::Refused(Denied::GroupsUnknown) => return Ok(Changed::GroupsUnknown),
+                    Decision::Refused(reason) => return Ok(Changed::Denied(reason)),
                 };
                 let id = writer.id();
                 let actor = writer.actor();

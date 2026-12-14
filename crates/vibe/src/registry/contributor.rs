@@ -63,15 +63,28 @@ impl<'a, 'db> Contributor<'a, 'db> {
     }
 }
 
-pub(super) enum Denied {
+/// Why the User cannot edit this Application, either at admission or
+/// when the registry checks again under the write lock.
+#[derive(Clone, Copy, Debug)]
+pub enum Denied {
     Missing,
     NotAContributor,
     GroupsUnknown,
 }
 
-pub(super) enum Decision<T> {
+pub(crate) enum Decision<T> {
     Allowed(T),
     Refused(Denied),
+}
+
+impl Standing {
+    pub(super) fn edit_refusal(self) -> Option<Denied> {
+        match self {
+            Self::Contributor => None,
+            Self::NotAContributor => Some(Denied::NotAContributor),
+            Self::GroupsUnknown => Some(Denied::GroupsUnknown),
+        }
+    }
 }
 
 /// Only the recording path receives this check. Its transaction stays
@@ -165,18 +178,17 @@ impl Registry {
                 ],
             )
             .await?;
-        match Standing::from_row(&row)? {
-            Standing::Contributor => Ok(Decision::Allowed(Checked {
-                contributor: Contributor {
-                    locked,
-                    user,
-                    name,
-                    transaction,
-                },
-                previous: recorded_of(column(&row, "migrations")?),
-            })),
-            Standing::NotAContributor => Ok(Decision::Refused(Denied::NotAContributor)),
-            Standing::GroupsUnknown => Ok(Decision::Refused(Denied::GroupsUnknown)),
+        if let Some(why) = Standing::from_row(&row)?.edit_refusal() {
+            return Ok(Decision::Refused(why));
         }
+        Ok(Decision::Allowed(Checked {
+            contributor: Contributor {
+                locked,
+                user,
+                name,
+                transaction,
+            },
+            previous: recorded_of(column(&row, "migrations")?),
+        }))
     }
 }

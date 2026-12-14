@@ -40,10 +40,6 @@ pub(crate) enum FormProblem {
     /// A fixed sentence.
     #[error("{0}")]
     Fixed(&'static str),
-    /// A sentence the Dashboard's own form reader said (crate::dashboard):
-    /// it hands it to the same list-changing code as the API's.
-    #[error("{0}")]
-    Page(String),
     /// The same person is in `add` and in `remove`.
     #[error("the person {person:?} is both in add and in remove (once by user id, once by email)")]
     SameInBoth { person: String },
@@ -684,24 +680,19 @@ impl Sends for GoBackIn {
 }
 
 impl GoBackIn {
-    /// `from`, a positive integer, and `to`, a positive integer below it or
-    /// `from - 1` when absent or `null` (0 when `from` is 1: there is none).
+    /// Decode the source first. An omitted or null target requests the
+    /// default destination.
     pub(super) fn into_versions(self) -> Result<GoBack, FormProblem> {
-        let Ok(from) = VersionNumber::new(self.from) else {
-            return Err(FormProblem::Fixed("from is not a positive integer"));
-        };
-        match self.to {
-            None => Ok(GoBack {
-                from,
-                to: from.previous(),
-            }),
-            Some(to) => match VersionNumber::new(to) {
-                Ok(to) if to < from => Ok(GoBack { from, to: Some(to) }),
-                _ => Err(FormProblem::Fixed(
-                    "to is not a positive integer below from: only an earlier Version can be gone back to",
-                )),
-            },
-        }
+        const TARGET: &str =
+            "to is not a positive integer below from: only an earlier Version can be gone back to";
+        let from = VersionNumber::new(self.from)
+            .map_err(|_| FormProblem::Fixed("from is not a positive integer"))?;
+        let to = self
+            .to
+            .map(VersionNumber::new)
+            .transpose()
+            .map_err(|_| FormProblem::Fixed(TARGET))?;
+        GoBack::new(from, to).map_err(|_| FormProblem::Fixed(TARGET))
     }
 }
 
@@ -1247,12 +1238,12 @@ mod tests {
         );
         let numbers = back(r#"{"from":3}"#).ok().and_then(Result::ok);
         assert_eq!(
-            numbers.map(|back| (back.from.get(), back.to.map(VersionNumber::get))),
+            numbers.map(|back| (back.from().get(), back.to().map(VersionNumber::get))),
             Some((3, Some(2)))
         );
         // The first Version has none before it.
         let first = back(r#"{"from":1}"#).ok().and_then(Result::ok);
-        assert_eq!(first.map(|back| back.to), Some(None));
+        assert_eq!(first.map(|back| back.to()), Some(None));
     }
 
     #[test]

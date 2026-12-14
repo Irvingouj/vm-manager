@@ -7,8 +7,8 @@
 //! what the API answers from the same reading, within the same bounds:
 //! every Application and the Operation log count against the readings at
 //! once of Platform administrators, the API's and these pages' together.
-//! A disable and an enable are the API's own change (crate::api's
-//! `switch`).
+//! Both surfaces use the registry's `switch` command with the gate's
+//! approval to disable or enable an Application.
 
 use bytes::Bytes;
 use http_body_util::Full;
@@ -301,7 +301,7 @@ impl Ingress {
     }
 
     /// `POST /admin/applications/<name>/disable` (`disable`) and
-    /// `/enable`: the change the API makes, by its own code; `303` to the
+    /// `/enable` share the registry command with the API. Redirect to the
     /// Application's page when made. Nothing in the body is looked at.
     pub(super) async fn switch(
         &self,
@@ -333,7 +333,10 @@ impl Ingress {
         let Ok(typed) = ApplicationName::new(name) else {
             return admin_pages::no_application(viewer, name);
         };
-        match self.api.switch(viewer.user, &typed, switch).await {
+        let Some(administrator) = viewer.admin else {
+            return admin_pages::not_an_administrator(viewer);
+        };
+        match self.registry.switch(administrator, &typed, switch).await {
             Ok(Some(switched)) => {
                 let notice = match (switched.change, switch) {
                     (SwitchChange::AlreadyThere, _) => Notice::Nothing,

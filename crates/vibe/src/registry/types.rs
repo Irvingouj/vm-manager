@@ -2,6 +2,7 @@ use crate::platform_groups::{Membership, Reach};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use super::Denied;
 use crate::calendar::Timestamp;
 use crate::open::Open;
 use authz::AccessLevel;
@@ -286,44 +287,6 @@ pub struct Disabled {
     pub by: String,
 }
 
-impl ApplicationRecord {
-    /// Whether `user` is one of its Contributors (by their id or a Group
-    /// of either source): [`Reach::Unknown`] when only an entry naming a
-    /// Group of the platform whose members memory does not know could say.
-    pub fn contributes(&self, user: &User, membership: &Membership) -> Reach {
-        reach_of(self.contributors.iter(), user, membership)
-    }
-
-    /// Whether `user` can open it: a Contributor, or shared with them;
-    /// unknown as [`ApplicationRecord::contributes`] is.
-    pub fn opens_to(&self, user: &User, membership: &Membership) -> Reach {
-        reach_of(
-            self.contributors.iter().chain(self.shared_with.iter()),
-            user,
-            membership,
-        )
-    }
-}
-
-/// Whether one of `entries` names `user`: [`Reach::In`] as soon as one
-/// does, else unknown when one hangs on members memory does not know.
-fn reach_of<'a>(
-    entries: impl Iterator<Item = &'a Entry>,
-    user: &User,
-    membership: &Membership,
-) -> Reach {
-    let mut reach = Reach::Out;
-    let person = membership.person(user.id.as_str());
-    for entry in entries {
-        match entry.named.reach(user, person) {
-            Reach::In => return Reach::In,
-            Reach::Unknown => reach = Reach::Unknown,
-            Reach::Out => {}
-        }
-    }
-    reach
-}
-
 /// An Application as a list of them shows it.
 #[derive(Debug)]
 pub struct ListedApplication {
@@ -449,11 +412,7 @@ pub enum Changed {
         added: Vec<Entry>,
         removed: Vec<Entry>,
     },
-    NoSuchApplication,
-    NotAContributor,
-    /// Whether the one asking is a Contributor names a Group of the
-    /// platform whose members memory does not know now.
-    GroupsUnknown,
+    Denied(Denied),
     /// More than one person has it.
     AmbiguousEmail(String),
     /// The same person in `add` and in `remove`, once the emails are
@@ -674,11 +633,10 @@ pub enum Created {
 /// What going back came to.
 #[derive(Debug)]
 pub enum WentBack {
-    NoSuchApplication,
-    NotAContributor,
-    GroupsUnknown,
-    /// Version `to` serves now, in place of `from`.
+    Denied(Denied),
+    /// Version `to` serves now, in place of the one the caller saw.
     WentBack {
+        to: crate::version_number::VersionNumber,
         /// The migrations the latest Version has and `to` has not, in order.
         migrations_not_undone: Vec<String>,
     },
@@ -692,11 +650,7 @@ pub enum WentBack {
 #[derive(Debug)]
 pub enum Sent {
     Sent(VersionRecord),
-    NoSuchApplication,
-    NotAContributor,
-    /// Whether the sender is a Contributor names a Group of the platform
-    /// whose members memory does not know now.
-    GroupsUnknown,
+    Denied(Denied),
     /// Its migrations do not continue the previous Version's.
     Diverged,
     /// A migration failed in the database; nothing was applied or recorded.

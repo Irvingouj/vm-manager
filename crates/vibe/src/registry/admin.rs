@@ -3,6 +3,7 @@ use serde::Deserialize;
 use tokio_postgres::Row;
 use tokio_postgres::types::Json;
 
+use crate::administrators::{ADMIN_READ_TIME, Approval};
 use crate::calendar::{Day, Finite, Timestamp};
 use crate::log;
 use crate::platform_db::{DbError, FromRow, PendingWrite, all, column};
@@ -32,8 +33,8 @@ pub enum SwitchChange {
 }
 
 impl Registry {
-    /// Disables `name` (`disable`) as the Platform administrator `by`, or
-    /// enables it, within `limit` (blackbox/CONTRACT.md, "What Platform
+    /// Disables or enables `name` as the approved Platform administrator
+    /// within [`ADMIN_READ_TIME`] (blackbox/CONTRACT.md, "What Platform
     /// administrators see and stop: Disabling and enabling"). One
     /// transaction: one `UPDATE` that changes the row only where it is not
     /// already so (two disables at once take the row's lock in turn, and
@@ -45,13 +46,13 @@ impl Registry {
     /// Its COMMIT is sent only once the `UPDATE` (which takes the row's
     /// lock) has answered. Losing the answer to COMMIT forgets the
     /// Application at once.
-    pub async fn set_disabled(
+    pub(crate) async fn switch(
         &self,
+        administrator: &Approval,
         name: &ApplicationName,
         switch: Switch,
-        by: &str,
-        limit: std::time::Duration,
     ) -> Result<Option<Switched>, DbError> {
+        let by = administrator.actor().as_str();
         let mut pending = PendingWrite::new(name, |name| {
             let lost = if matches!(self.find(name), Found::NoSuchApplication) {
                 LostWrite::OfCreation
@@ -103,9 +104,9 @@ impl Registry {
             };
             Ok((change, record))
         });
-        let result = match tokio::time::timeout(limit, write).await {
+        let result = match tokio::time::timeout(ADMIN_READ_TIME, write).await {
             Ok(result) => result,
-            Err(_) => Err(DbError::timed_out("disabling or enabling", limit)),
+            Err(_) => Err(DbError::timed_out("disabling or enabling", ADMIN_READ_TIME)),
         };
         let (change, record) = pending.answer(result)?;
         let Some(record) = record else {

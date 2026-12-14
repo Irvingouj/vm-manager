@@ -123,18 +123,23 @@ pub(crate) use names_person;
 
 mod admin;
 mod applications;
+mod commands;
 mod contributor;
 mod memory;
 mod rows;
 mod static_files;
 mod types;
 mod versions;
+mod visibility;
 
 use rows::{Loaded, LoadedEntry};
 use types::Lists;
 
 pub use admin::{AdminApplication, SwitchChange, Switched};
 pub use applications::BoundLists;
+pub(crate) use commands::Editor;
+pub(crate) use contributor::Decision;
+pub use contributor::Denied;
 pub use memory::{ForRequest, Known};
 pub use static_files::{PIECE_BYTES, ReceiveError, Received, STALLED_AFTER, VersionStatic};
 pub use types::{
@@ -144,6 +149,7 @@ pub use types::{
     Resource, Seen, Sent, Serving, ShownApplication, ShownPerson, Standing, StaticSummary, Stop,
     Switch, VersionRecord, WentBack, is_dns_label,
 };
+pub(crate) use visibility::{Summary, Viewing};
 
 pub struct Registry {
     issuer: crate::serving::Issuer,

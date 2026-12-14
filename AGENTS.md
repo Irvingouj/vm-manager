@@ -127,7 +127,9 @@ Rules 1 to 3 are the product owner's, and so is what rules 11 to 32 decide (`thi
 
 ### Where things live
 
-Use `registry::contributor` for list changes, go-backs and Version recording (ADR 0045). Lock any Groups named in the change before the Application. After acquiring the Application lock, take current platform membership from memory and check standing in a fresh statement. Check the latest migrations there when recording. Keep bundle loading and own database migrations outside the platform transaction.
+Use `Registry::edit` for Contributor commands before disclosing a form problem. Pass only decoded changes and checked `GoBack` values. Keep change records in the registry. Disable and enable through `Registry::switch` with the gate's `administrators::Approval`.
+
+Recheck list changes, go-backs and Version recording in `registry::contributor` (ADR 0045). Lock any Groups named in the change before the Application. After acquiring the Application lock, take current platform membership from memory and check standing in a fresh statement. Check the latest migrations there when recording. Keep bundle loading and own database migrations outside the platform transaction.
 
 Resource changes by a Platform administrator go through `resource_changes::Changes::by` with the gate's `api_login::Approval` (ADR 0022). Keep the connection, its target and the login check together through the write. A Storage preparation owns its claim through publication or undo. Transfer that same claim to recovery if the answer is lost.
 

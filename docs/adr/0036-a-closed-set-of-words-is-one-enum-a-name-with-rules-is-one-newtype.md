@@ -55,3 +55,9 @@ A damaged name prevents the construction of a Job event. Returning a database er
 Chosen by the agent for [Distinguish Job, run, request and lease identities and attempt counters](https://github.com/Irvingouj/vm-manager/issues/145). A Job id names the durable queue entry. Each occurrence has a run id, shared by all its attempts. The `hosts` module gives each request its own `request_id::RequestId`. A lease id identifies one worker reservation. Distinct Rust types keep these UUIDs apart. `uuid::Uuid::parse_str` checks each incoming spelling. Keep the spelling even when the parser accepts another form of the same UUID. The platform database compares text, and an Application may already have used a run id as an idempotency key.
 
 `RunId` and `AttemptNumber` live in the protocol because the Job event carries them to the engine. The program's `job_id` module re-exports them beside the other Job types. The CLI still passes the User's lookup text to the server so a malformed id gets the usual missing-Job answer. No storage or message format changes.
+
+## Going back to an earlier Version, 2026-12-13
+
+Chosen by the agent for [Share domain commands and outcomes across API and tool](https://github.com/Irvingouj/vm-manager/issues/162). `GoBack::new` accepts positive `VersionNumber` values and keeps both fields private. An explicit target must precede the source. An omitted target resolves to the previous Version, or to no destination when the source is Version 1. An explicit target of Version 1 from Version 1 is invalid.
+
+Keep the no-destination case in the command. The API must compare the source against the locked serving Version before it can report that there is no previous Version. The tool can report that same condition from the Application it just read, even if the User named a target. It sends a request only for a command with a concrete destination. The success record and reply both use the Version the registry switched to.

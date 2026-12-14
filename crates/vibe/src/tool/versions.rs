@@ -13,6 +13,7 @@ use crate::answer::RefusalReason;
 use std::fmt::Write as _;
 
 use bytes::Bytes;
+use clap::builder::TypedValueParser;
 use hyper::{Method, StatusCode};
 
 use super::credential_file::{Kept, Place};
@@ -26,6 +27,7 @@ use crate::api_path::ApiPath;
 use crate::api_path::shape::LimitQuery;
 use crate::open::Open;
 use crate::registry::ApplicationName;
+use crate::version_number::{GoBack, NotEarlier, VersionNumber};
 
 /// `vibe versions`.
 #[derive(clap::Args)]
@@ -46,8 +48,8 @@ pub struct GoBackArgs {
     pub application: String,
     /// The Version to serve instead: an earlier one than the serving
     /// Version. Without it, the one just before.
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
-    pub to: Option<u64>,
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..).try_map(VersionNumber::new))]
+    pub to: Option<VersionNumber>,
     #[command(flatten)]
     pub output: Output,
 }
@@ -168,38 +170,43 @@ pub(super) async fn go_back(args: &GoBackArgs) -> Result<Done, Ending> {
     let name = args.application.as_str();
     let kept = signed_in_for(name)?;
     let application = application(&kept, name).await?;
-    let from = match application.serving_version {
-        Some(from) if from > 1 => from,
-        serving => {
-            let why = match serving {
-                Some(_) => "its serving Version, Version 1, is its first",
-                None => "it has no Version",
-            };
-            return Err(Ending::new(
-                Exit::Refused,
-                RefusalReason::NoPreviousVersion.word(),
-                format!(
-                    "{name} cannot go back: {why}, so there is nothing to go back to. Nothing was changed"
-                ),
-            ));
-        }
+    let no_previous = || {
+        let why = match application.serving_version {
+            Some(_) => "its serving Version, Version 1, is its first",
+            None => "it has no Version",
+        };
+        Ending::new(
+            Exit::Refused,
+            RefusalReason::NoPreviousVersion.word(),
+            format!(
+                "{name} cannot go back: {why}, so there is nothing to go back to. Nothing was changed"
+            ),
+        )
     };
-    let to = args.to.unwrap_or(from - 1);
-    if to >= from {
-        let earlier = if from == 2 {
+    let from = application
+        .serving_version
+        .and_then(|n| VersionNumber::new(n).ok())
+        .ok_or_else(no_previous)?;
+    let back = GoBack::new(from, args.to).map_err(|NotEarlier(to)| {
+        // With Version 1 serving, even an explicit target has nowhere to go.
+        let Some(previous) = from.previous() else {
+            return no_previous();
+        };
+        let earlier = if previous.get() == 1 {
             "the only earlier Version is 1".to_owned()
         } else {
-            format!("the earlier Versions are 1 to {}", from - 1)
+            format!("the earlier Versions are 1 to {previous}")
         };
-        return Err(Ending::new(
+        Ending::new(
             Exit::Refused,
             "no-such-version",
             format!(
                 "Version {to} is not an earlier Version of {name}: Version {from} serves, and {earlier} (vibe versions {name} lists them). Going back only goes to an earlier Version; to serve a later one again, deploy it again. Nothing was changed"
             ),
-        ));
-    }
-    let body = Bytes::from(Open::from_typed(&GoBackBody { from, to })?.compact());
+        )
+    })?;
+    let request = GoBackBody::of(back).ok_or_else(no_previous)?;
+    let body = Bytes::from(Open::from_typed(&request)?.compact());
     let gone = call(
         &kept,
         Method::POST,

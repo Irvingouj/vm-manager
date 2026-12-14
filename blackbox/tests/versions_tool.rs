@@ -360,6 +360,9 @@ fn vm_go_back_with_nothing_before_the_serving_version_is_no_previous_version() {
             "expected the message to say there is nothing to go back to, got {message:?}"
         );
         machine.run(&["go-back", name]).text_error(3);
+        machine
+            .run(&["go-back", name, "--to", "1", "--json"])
+            .json_error(3, "no-previous-version");
         assert_eq!(
             state(&own.vm, name),
             before,
@@ -374,7 +377,7 @@ fn vm_go_back_to_a_version_that_is_not_an_earlier_one_is_no_such_version() {
     with_versions(&own.vm, "board", 3);
     let machine = machine_as(&own.vm, &installer());
     let before = state(&own.vm, "board");
-    for to in ["3", "4", "9"] {
+    for to in ["3", "4", "9", &u64::MAX.to_string()] {
         let message = machine
             .run(&["go-back", "board", "--to", to, "--json"])
             .json_error(3, "no-such-version");

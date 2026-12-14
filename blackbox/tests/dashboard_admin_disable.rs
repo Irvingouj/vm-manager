@@ -33,7 +33,7 @@ use blackbox::dashboard::{
     start,
 };
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, quickly};
-use blackbox::people::{administrator, alice, bob};
+use blackbox::people::{administrator, alice, bob, second_administrator};
 use blackbox::records::event;
 use blackbox::wait;
 use blackbox::{Response, Vm, fixture_bundle};
@@ -307,6 +307,27 @@ fn a_request_in_flight_is_answered_disabled_within_a_second_of_the_303() {
         response.describe()
     );
     assert_disabled_plain(&response, APP, "the request in flight");
+}
+
+#[test]
+fn enabling_on_the_dashboard_after_an_api_disable_records_the_second_administrator() {
+    let vm = with_board();
+    disable_ok(&vm, APP);
+    let dashboard = Dashboard::new(&vm, &second_administrator());
+    assert_changed(
+        &press_enable(&dashboard, APP),
+        &dashboard.url("/"),
+        APP,
+        "enabled",
+        "a different Platform administrator enables the Application",
+    );
+    let disabled = logged(&vm, "application-disabled");
+    let enabled = logged(&vm, "application-enabled");
+    assert_eq!(disabled.len(), 1);
+    assert_eq!(enabled.len(), 1);
+    assert_eq!(disabled[0]["by"], administrator().id);
+    assert_eq!(enabled[0]["by"], second_administrator().id);
+    assert!(opens(&vm));
 }
 
 #[test]

@@ -19,10 +19,8 @@
 //! - `GET /applications/<name>`: one Application, to whoever can open it
 //!   and to a Platform administrator, as the API's `GET
 //!   /v1/applications/<name>` (the same registry read and the same rule).
-//! - `POST /applications/<name>/sharing`: a form that is turned into the
-//!   change `POST /v1/applications/<name>/sharing` makes, and made by the
-//!   API's own code (crate::api's `change_sharing`): the same rules, the
-//!   same refusals, the same `sharing-changed` record.
+//! - `POST /applications/<name>/sharing` submits a single entry to the
+//!   same registry command that changes sharing on the API.
 //!
 //! A User's access to each declared Resource comes from the Grants in
 //! memory (crate::resources); those memory does not know now are read back
@@ -54,12 +52,12 @@ use http_body_util::Full;
 use hyper::Response;
 
 use crate::api::wire::ShareKind;
-use crate::api::{AdminRead, ListChanged, MAX_ENTRY_BYTES, Which};
+use crate::api::{AdminRead, MAX_ENTRY_BYTES, Which};
 use crate::ingress::Ingress;
 use crate::origin::AUTH_NAME;
 use crate::page_input::{FormError, FormProblem as Unread, PageForm};
-use crate::registry::ApplicationName;
-use crate::registry::{Asked, Change, Changed, List, Listing, Named};
+use crate::registry::{ApplicationName, Viewing};
+use crate::registry::{Asked, Change, Changed, Decision, Denied, List, Listing, Named};
 use crate::resource_access::Seen;
 use crate::resource_name::Group;
 use crate::user::{User, UserId};
@@ -213,24 +211,27 @@ impl Ingress {
             Ok(None) => return pages::no_application(viewer, name),
             Err(error) => return self.unavailable(viewer, &error),
         };
-        // Never refused or shown on a guess: an entry naming a Group of the
-        // platform whose members memory does not know, or an
-        // administrators' list memory does not know, is the page's `503`.
-        let membership = self.registry.membership();
-        let (Ok(contributor), Ok(opens)) = (
-            known(record.contributes(user, &membership)),
-            known(record.opens_to(user, &membership)),
-        ) else {
+        // This page also needs the exact opening and administrator
+        // decisions to show an open link and usage.
+        let (summary, opens) = match record.viewing(
+            user,
+            &self.registry.membership(),
+            self.api.administrator_standing(user),
+        ) {
+            Viewing::Visible { summary, opens } => (summary, opens),
+            Viewing::NotShared => return pages::not_shared(viewer, &typed),
+            Viewing::GroupsUnknown | Viewing::AdministratorsUnknown => {
+                return pages::unavailable(viewer);
+            }
+        };
+        let Ok(opens) = known(opens) else {
             return pages::unavailable(viewer);
         };
-        let administrator = match self.api.administrator_standing(user) {
+        let administrator = match summary.administrator() {
             crate::administrators::Standing::Administrator => true,
             crate::administrators::Standing::NotAnAdministrator => false,
             crate::administrators::Standing::NotKnown => return pages::unavailable(viewer),
         };
-        if !opens && !administrator {
-            return pages::not_shared(viewer, &typed);
-        }
         let shown = match self.registry.shown(&[name], 0).await {
             Ok(shown) => shown,
             Err(error) => return self.unavailable(viewer, &error),
@@ -269,7 +270,7 @@ impl Ingress {
             .await;
         // A Platform administrator it is not shared with reads it, and is
         // offered nothing that would be refused.
-        let relation = if contributor {
+        let relation = if summary.contributor() {
             pages::Relation::Contributor
         } else if opens {
             pages::Relation::Shared
@@ -303,9 +304,8 @@ impl Ingress {
                 disabled_by: record.disabled.as_ref().map(|d| d.by.as_str()),
             }),
         };
-        let shared: Option<Vec<pages::Person<'_>>> = (contributor || administrator).then(|| {
-            record
-                .shared_with
+        let shared: Option<Vec<pages::Person<'_>>> = summary.sharing().map(|entries| {
+            entries
                 .iter()
                 .map(|e| pages::Person::of(&e.named, e.shown_name(), e.email.as_deref(), records))
                 .collect()
@@ -325,8 +325,8 @@ impl Ingress {
         )
     }
 
-    /// `POST /applications/<name>/sharing`: the change the API makes, by
-    /// its own code; `303` to the Application's page when made.
+    /// `POST /applications/<name>/sharing` redirects to the Application's
+    /// page once the registry accepts the change.
     pub(crate) async fn sharing(&self, viewer: &Viewer<'_>, name: &str, body: PageForm) -> Answer {
         // The body is read before anything is decided, bounded; what is
         // wrong with it is told after `not-found` and `not-a-contributor`.
@@ -339,52 +339,54 @@ impl Ingress {
             Err(Unread::NotAForm) => Err(FormProblem::NotAForm),
             Err(Unread::Fields(error)) => Err(FormProblem::of(&error)),
         };
-        let share = form.as_ref().map_or(true, |f| f.share);
-        // The API's list-changing code takes its own problem; what the
-        // page's reader said goes to it as the sentence it is.
-        let change = form.map_err(|problem| crate::api::FormProblem::Page(problem.to_string()));
-        let change = change.map(|form| {
-            let (add, remove) = if form.share {
-                (vec![form.asked], Vec::new())
-            } else {
-                (Vec::new(), vec![form.asked])
-            };
-            Change {
-                list: List::SharedWith,
-                add,
-                remove,
-            }
-        });
-        // A name no Application can have is the `404` the API's list-changing
-        // code answered for it.
         let Ok(typed) = ApplicationName::new(name) else {
             return pages::refused(viewer, name, &Refusal::NotFound);
         };
-        let made = match self.api.change_sharing(viewer.user, &typed, change).await {
-            Ok(made) => made,
+        let made = match self.registry.edit(&typed, viewer.user).await {
+            Ok(Decision::Allowed(editor)) => {
+                let form = match form {
+                    Ok(form) => form,
+                    Err(problem) => {
+                        return pages::refused(
+                            viewer,
+                            name,
+                            &Refusal::Malformed(problem.to_string()),
+                        );
+                    }
+                };
+                let (add, remove) = if form.share {
+                    (vec![form.asked], Vec::new())
+                } else {
+                    (Vec::new(), vec![form.asked])
+                };
+                editor
+                    .change(Change {
+                        list: List::SharedWith,
+                        add,
+                        remove,
+                    })
+                    .await
+            }
+            Ok(Decision::Refused(why)) => Ok(Changed::Denied(why)),
+            Err(error) => Err(error),
+        };
+        let refusal = match made {
             Err(error) => {
                 crate::log::report(&crate::platform_db::PlatformDatabaseFailed {
                     error: error.to_string(),
                 });
-                return pages::refused(viewer, name, &Refusal::Unavailable);
-            }
-        };
-        let refusal = match made {
-            ListChanged::NoSuchApplication | ListChanged::Made(Changed::NoSuchApplication) => {
-                Refusal::NotFound
-            }
-            ListChanged::NotAContributor | ListChanged::Made(Changed::NotAContributor) => {
-                Refusal::NotAContributor
-            }
-            ListChanged::GroupsUnknown | ListChanged::Made(Changed::GroupsUnknown) => {
                 Refusal::Unavailable
             }
-            ListChanged::Malformed(problem) => Refusal::Malformed(problem.to_string()),
-            ListChanged::Made(Changed::Changed { added, removed, .. }) => {
-                let changed = match (added.is_empty(), removed.is_empty()) {
-                    (true, true) => Notice::Nothing,
-                    _ if share => Notice::Shared,
-                    _ => Notice::Unshared,
+            Ok(Changed::Denied(Denied::Missing)) => Refusal::NotFound,
+            Ok(Changed::Denied(Denied::NotAContributor)) => Refusal::NotAContributor,
+            Ok(Changed::Denied(Denied::GroupsUnknown)) => Refusal::Unavailable,
+            Ok(Changed::Changed { added, removed, .. }) => {
+                let changed = if !added.is_empty() {
+                    Notice::Shared
+                } else if !removed.is_empty() {
+                    Notice::Unshared
+                } else {
+                    Notice::Nothing
                 };
                 return pages::see_other(&format!(
                     "{}?changed={}",
@@ -392,15 +394,15 @@ impl Ingress {
                     changed.word()
                 ));
             }
-            ListChanged::Made(Changed::AmbiguousEmail(email)) => Refusal::AmbiguousEmail(email),
-            ListChanged::Made(Changed::UnknownGroup(named)) => {
+            Ok(Changed::AmbiguousEmail(email)) => Refusal::AmbiguousEmail(email),
+            Ok(Changed::UnknownGroup(named)) => {
                 Refusal::UnknownGroup(named.stored_name().to_owned())
             }
-            ListChanged::Made(Changed::TooMany(_)) => Refusal::TooMany,
+            Ok(Changed::TooMany(_)) => Refusal::TooMany,
             // Neither can come of one entry of whom it is shared with;
             // said as the API would say them, all the same.
-            ListChanged::Made(Changed::LastContributor(_)) => Refusal::LastContributor,
-            ListChanged::Made(Changed::SameInBoth(_)) => {
+            Ok(Changed::LastContributor(_)) => Refusal::LastContributor,
+            Ok(Changed::SameInBoth(_)) => {
                 Refusal::Malformed("The same person is both shared with and unshared.".to_owned())
             }
         };

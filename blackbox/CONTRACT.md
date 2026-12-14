@@ -5435,3 +5435,11 @@ Confirmation of write access for everyone applies to one command, the exact Reso
 If a request to change Contributors or sharing, go back or record a Version has waited for the Application write lock, the program checks the User's standing again after the wait. A completed removal from the Contributors or from the only Group of the platform granting that standing leaves the User unable to make the change. The response is the existing 403 `not-a-contributor`. Remaining a Contributor in another way still suffices. An earlier check for the route keeps the same refusal order, including before reading the body.
 
 Recording also checks the latest Version's migrations after the wait. A later send cannot truncate a list that was extended while it waited. The existing `migrations-diverged` refusal applies. An own database migration committed before a refusal stays committed and the next send must still match it. An accepted change may finish after a later change of standing.
+
+### Shared Application commands
+
+The API and the tool decide a go-back from one rule. The source Version must be positive. An explicit target must be positive and earlier than the source. By default the immediately preceding Version is requested. Version 1 has no previous Version. Keep the distinct reactions to a first Version, a missing Version, a later or equal target, a zero and a changed serving Version, including tool exit codes, JSON and messages. A go-back to a specific earlier Version keeps the same migration warning.
+
+A change of Contributors or sharing uses the same admission, domain command and outcome on the API and Dashboard, including when someone removes themselves. Authorization is checked before details of an invalid change are revealed. Keep the existing distinct form rules, response fields, nulls, entry order, confirmation, log records and tool presentation.
+
+The API and Dashboard make the same disable or enable change under the approval of the signed-in Platform administrator. Preserve the request's actor, deadlines, refusals and record of an actual change. A Version submission still reports a failure of the own database with the existing fields and no connection details.

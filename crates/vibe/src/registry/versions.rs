@@ -164,7 +164,7 @@ impl Registry {
             })
             .await?;
         let Some(found) = found else {
-            return Ok(Sent::NoSuchApplication);
+            return Ok(Sent::Denied(Denied::Missing));
         };
         let SendFound {
             id,
@@ -172,10 +172,8 @@ impl Registry {
             previous,
             serving,
         } = SendFound::from_row(&found)?;
-        match contributor {
-            Standing::Contributor => {}
-            Standing::NotAContributor => return Ok(Sent::NotAContributor),
-            Standing::GroupsUnknown => return Ok(Sent::GroupsUnknown),
+        if let Some(why) = contributor.edit_refusal() {
+            return Ok(Sent::Denied(why));
         }
         if !continues(&previous, &version.migrations) {
             return Ok(Sent::Diverged);
@@ -387,9 +385,7 @@ impl Registry {
             .await;
         match pending.answer(sent)? {
             Recording::Recorded(record) => Ok(Sent::Sent(*record)),
-            Recording::Refused(Denied::Missing) => Ok(Sent::NoSuchApplication),
-            Recording::Refused(Denied::NotAContributor) => Ok(Sent::NotAContributor),
-            Recording::Refused(Denied::GroupsUnknown) => Ok(Sent::GroupsUnknown),
+            Recording::Refused(reason) => Ok(Sent::Denied(reason)),
             Recording::Diverged => Ok(Sent::Diverged),
             Recording::Missing { path, digest } => Ok(Sent::StaticFileMissing {
                 digest: crate::static_site::Digest::new(&digest)
@@ -402,13 +398,13 @@ impl Registry {
     /// Check standing and compare the serving Version under the same
     /// Application lock. Even a request with no previous Version checks
     /// standing before it can report the current serving Version.
-    pub(crate) async fn go_back(
+    pub(super) async fn go_back(
         &self,
         name: &ApplicationName,
         user: &User,
         back: GoBack,
     ) -> Result<WentBack, DbError> {
-        let GoBack { from, to } = back;
+        let from = back.from();
         let mut pending =
             PendingWrite::new(name, |name| self.after_lost(name, LostWrite::OfExisting));
         let switched = self
@@ -418,16 +414,12 @@ impl Registry {
                 let transaction = client.transaction().await?;
                 let writer = match self.contributor(transaction, name, user).await? {
                     Decision::Allowed(writer) => writer,
-                    Decision::Refused(Denied::Missing) => return Ok(WentBack::NoSuchApplication),
-                    Decision::Refused(Denied::NotAContributor) => {
-                        return Ok(WentBack::NotAContributor);
-                    }
-                    Decision::Refused(Denied::GroupsUnknown) => return Ok(WentBack::GroupsUnknown),
+                    Decision::Refused(reason) => return Ok(WentBack::Denied(reason)),
                 };
                 if writer.serving() != Some(from.get()) {
                     return Ok(WentBack::ServingChanged(writer.serving()));
                 }
-                let Some(to) = to else {
+                let Some(to) = back.to() else {
                     return Ok(WentBack::NoPreviousVersion);
                 };
                 let Ok(to_stored) = i32::try_from(to.get()) else {
@@ -490,6 +482,7 @@ impl Registry {
                     })
                     .await?;
                 Ok(WentBack::WentBack {
+                    to,
                     migrations_not_undone,
                 })
             })
