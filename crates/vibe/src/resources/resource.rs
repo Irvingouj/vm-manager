@@ -413,7 +413,7 @@ impl Resource {
     /// and the read and write role names the pull asks Postgres about, in
     /// one look under the Resource's lock; nothing of the connection but
     /// the two names is copied.
-    pub fn structure_and_roles(&self) -> Option<PullTarget> {
+    pub(crate) fn structure_and_roles(&self) -> Option<PullTarget> {
         let Reach::Database(state) = &self.reach else {
             return None;
         };
@@ -569,7 +569,7 @@ impl Resource {
     /// A place among the pulls of this Resource running now, held until it
     /// is dropped (however the pull ends, its request's future dropped
     /// included); `None` when [`PULLS_AT_ONCE`] are running. Never waits.
-    pub fn pulling(&self) -> Option<SemaphorePermit<'_>> {
+    pub(crate) fn pulling(&self) -> Option<SemaphorePermit<'_>> {
         self.pulls.try_acquire().ok()
     }
 

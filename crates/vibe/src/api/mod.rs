@@ -75,8 +75,7 @@ mod secrets;
 mod static_files;
 pub(crate) mod wire;
 pub(crate) use admin::{
-    AdminRead, AdminResourcePage, AdminResourceRead, CutDeclared, EntriesView, MAX_ADMIN_PAGE,
-    Which,
+    AdminRead, AdminResourcePage, CutDeclared, EntriesView, MAX_ADMIN_PAGE, Which,
 };
 pub use administrators::made_on_host;
 pub(crate) use applications::ListChanged;
@@ -149,9 +148,6 @@ pub use crate::resource_changes::CHECKS_AT_ONCE;
 
 /// Readings for Platform administrators at once in the program.
 const ADMIN_READINGS: usize = 2;
-
-/// The most Grants `GET /v1/resources/<name>/grants` answers.
-const MAX_GRANTS_LISTED: usize = crate::resources::MAX_GRANTS;
 
 /// The longest a request for Platform administrators reads or writes the
 /// platform database (blackbox/CONTRACT.md, "What Platform administrators
@@ -226,7 +222,7 @@ impl Api {
         }
     }
 
-    fn administration(&self) -> crate::api_login::Administration<'_> {
+    pub(crate) fn administration(&self) -> crate::api_login::Administration<'_> {
         crate::api_login::Administration::new(
             &self.signing.administrators,
             self.signing.stand_in_group.as_deref(),

@@ -65,7 +65,7 @@ pub(crate) struct Standing {
     pub(crate) user: User,
     pub(crate) name: Option<String>,
     pub(crate) sign_out: Option<String>,
-    pub(crate) admin: crate::administrators::Standing,
+    pub(crate) admin: crate::administrators::Admission,
 }
 
 impl Standing {
@@ -78,7 +78,11 @@ impl Standing {
             name: self.name.clone(),
             sign_out: self.sign_out.clone(),
             // Where being one only adds to a page, not known is not one.
-            admin: self.admin == crate::administrators::Standing::Administrator,
+            admin: match &self.admin {
+                crate::administrators::Admission::Approved(approval) => Some(approval),
+                crate::administrators::Admission::NotAnAdministrator
+                | crate::administrators::Admission::NotKnown => None,
+            },
         }
     }
 }
@@ -675,14 +679,14 @@ impl<H: PageHost> Surface for Dashboard<H> {
         }
         let standing = Arc::new(host.standing(user, port).await);
         if is_admin_path(parts.uri.path()) {
-            match standing.admin {
-                crate::administrators::Standing::Administrator => {}
-                crate::administrators::Standing::NotAnAdministrator => {
+            match &standing.admin {
+                crate::administrators::Admission::Approved(_) => {}
+                crate::administrators::Admission::NotAnAdministrator => {
                     return Err(PageError::NotAnAdministrator(standing).into_response());
                 }
                 // The list is not known now (a change whose answer was
                 // lost): nobody is decided one, or not one, meanwhile.
-                crate::administrators::Standing::NotKnown => {
+                crate::administrators::Admission::NotKnown => {
                     return Err(PageError::ListNotKnown(standing).into_response());
                 }
             }

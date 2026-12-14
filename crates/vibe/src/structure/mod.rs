@@ -179,7 +179,7 @@ words! {
 pub const BUSY: &str = "busy";
 
 /// Pulls the structure of `resource` through `pool`, within [`PULL_TIME`].
-pub async fn pull(
+pub(crate) async fn pull(
     pool: &Pool,
     resource: &ResourceName,
     read_role: &str,

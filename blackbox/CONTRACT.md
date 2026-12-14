@@ -5421,3 +5421,11 @@ A Storage directory claim belongs to that change until publication or abandonmen
 While a Storage registration may still commit, an absent row seen by another session does not prove it failed. Keep the directory reserved against a competing registration, including a parent or child, through that uncertainty. If the registration lands, keep its marker and staging directory and serve it after read-back and restart. Otherwise remove only what that attempt made and allow the directory to be used again. Losing the caller cannot turn a committed registration into an unmarked directory.
 
 A Storage location change with an unknown outcome protects both the old and the intended directory from overlapping registrations until the row settles. A committed move remains in force through recovery. A rejected move does not remove the marker or staging directory of a live Resource.
+
+### Resource discovery, Grants and pulls
+
+Every signed-in User can discover a Resource. The answer shows the highest Access level the User holds, or null, with the existing treatment of unknown Grants. A pull needs a Grant. Its Access level and the holder named in its Operation log entry come from the same Authorization decision. The next request sees a completed revocation or removal from a Group of the platform. The API and Dashboard keep the same holder rules, including the confirmation needed to give everyone write access.
+
+When two database pulls for a Resource are running, a third authorized pull is busy. A User without a Grant still receives the existing `403 no-grant`. Neither request sends a query to the shared database. Each has its own Operation log entry. Database work needs both a place and a started entry. Storage pulls keep their metadata and Grant answer without running database or file work on the Resource. Preserve all existing refusal priorities, limits and audit fields.
+
+Confirmation of write access for everyone applies to one command, the exact Resource whose name the administrator confirmed and the chosen holder and Access level. It cannot be reused to write another Grant. The local run still applies only its own stand-in Grants.

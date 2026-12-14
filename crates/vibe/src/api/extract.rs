@@ -429,6 +429,10 @@ impl<S: Send + Sync> FromRequestParts<S> for Signed {
 pub(crate) struct Administrator(Proven);
 
 impl Administrator {
+    pub(super) fn grant_actor(&self) -> Result<&crate::administrators::Approval, ApiError> {
+        Ok(self.approval()?.administrator())
+    }
+
     pub(super) fn approval(&self) -> Result<&Approval, ApiError> {
         match &self.0 {
             Proven::Installation(approval) => Ok(approval),
@@ -457,8 +461,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Administrator {
         }
         parts
             .extensions
-            .get::<Proven>()
-            .cloned()
+            .remove::<Proven>()
             .map(Self)
             .ok_or(ApiError::Internal)
     }

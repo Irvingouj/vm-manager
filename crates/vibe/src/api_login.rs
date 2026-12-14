@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::administrators::{Administrators, Standing};
+use crate::administrators::{self, Administrators, Admission, Standing};
 use crate::oidc::{Oidc, sessions::Outcome as Renewed};
 use crate::platform_db::DbError;
 use crate::sign_in::Stated;
@@ -61,11 +61,18 @@ pub(crate) struct Administration<'a> {
 
 /// Evidence from the gate's one check, retaining the authenticated caller.
 #[derive(Clone)]
-pub(crate) struct Approval(Arc<SignedUser>);
+pub(crate) struct Approval {
+    signed: Arc<SignedUser>,
+    administrator: administrators::Approval,
+}
 
 impl Approval {
     pub(crate) fn record(&self) -> &Record {
-        self.0.record()
+        self.signed.record()
+    }
+
+    pub(crate) fn administrator(&self) -> &administrators::Approval {
+        &self.administrator
     }
 }
 
@@ -89,14 +96,22 @@ impl<'a> Administration<'a> {
         self.administrators.standing(user, group.as_ref())
     }
 
+    pub(crate) fn admit(&self, user: &User) -> Admission {
+        let group = self.stand_in_group.map(ProviderGroup::borrowed);
+        self.administrators.admit(user, group.as_ref())
+    }
+
     pub(crate) fn role(&self, signed: &Arc<SignedUser>) -> Role {
-        match self.standing(&signed.record().user) {
-            Standing::Administrator => match &**signed {
-                SignedUser::Verified(_) => Role::Approved(Approval(Arc::clone(signed))),
+        match self.admit(&signed.record().user) {
+            Admission::Approved(administrator) => match &**signed {
+                SignedUser::Verified(_) => Role::Approved(Approval {
+                    signed: Arc::clone(signed),
+                    administrator,
+                }),
                 SignedUser::Local(_) => Role::Local,
             },
-            Standing::NotAnAdministrator => Role::NotAnAdministrator,
-            Standing::NotKnown => Role::NotKnown,
+            Admission::NotAnAdministrator => Role::NotAnAdministrator,
+            Admission::NotKnown => Role::NotKnown,
         }
     }
 }

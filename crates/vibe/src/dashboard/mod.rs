@@ -47,10 +47,8 @@ pub(crate) mod routes;
 #[cfg(test)]
 pub(crate) mod routes_tests;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
 
-use authz::AccessLevel;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Response;
@@ -62,8 +60,8 @@ use crate::origin::AUTH_NAME;
 use crate::page_input::{FormError, FormProblem as Unread, PageForm};
 use crate::registry::ApplicationName;
 use crate::registry::{Asked, Change, Changed, List, Listing, Named};
+use crate::resource_access::Seen;
 use crate::resource_name::Group;
-use crate::resources::{Resource, read_back_deadline};
 use crate::user::{User, UserId};
 use pages::{Notice, Refusal, Viewer};
 use path::DashboardPath;
@@ -77,15 +75,6 @@ const MAX_PAGE: i64 = 10_000;
 
 type Answer = Response<Full<Bytes>>;
 
-/// What the page shows of a User's standing with one declared Resource.
-pub(crate) struct Seen {
-    /// The Resource, when one of that name is registered.
-    resource: Option<Arc<Resource>>,
-    /// The level they hold (`None` inside: no Grant); `None` while memory
-    /// cannot tell.
-    held: Option<Option<AccessLevel>>,
-}
-
 /// A form of the Dashboard's, read: what it asks for.
 struct ShareForm {
     share: bool,
@@ -98,7 +87,7 @@ impl Ingress {
     /// sign-in address's sign-out; the stand-in keeps no record of people
     /// and has no sign-out.
     pub(crate) async fn standing(&self, user: User, port: Option<u16>) -> Standing {
-        let admin = self.api.administrator_standing(&user);
+        let admin = self.api.administration().admit(&user);
         if self.oidc.as_ref().is_some_and(|o| o.uses_oidc()) {
             let name = self
                 .registry
@@ -177,7 +166,7 @@ impl Ingress {
             .values()
             .flat_map(|s| s.declared.resources.keys().map(String::as_str))
             .collect();
-        let seen = self.seen(viewer.user, declared).await;
+        let seen = self.resources.seen(viewer.user, declared).await;
         let blocks: Vec<pages::Block<'_>> = listed
             .iter()
             .map(|listed| {
@@ -269,6 +258,7 @@ impl Ingress {
         let declared = shown.get(name).map(|s| &s.declared);
         let records = viewer.records_people();
         let seen = self
+            .resources
             .seen(
                 user,
                 declared
@@ -423,55 +413,6 @@ impl Ingress {
             error: error.to_string(),
         });
         pages::unavailable(viewer)
-    }
-
-    /// The User's standing with each of `names`, from the Grants in memory:
-    /// those memory does not know now are read back first, as the API's
-    /// paths read them, all within one limit ([`crate::resources::READ_BACK_WAIT`]); each is
-    /// read at most once.
-    async fn seen<'n>(&self, user: &User, names: BTreeSet<&'n str>) -> BTreeMap<&'n str, Seen> {
-        let groups = user.group_names();
-        let deadline = read_back_deadline();
-        let mut seen = BTreeMap::new();
-        for name in names {
-            let Some(resource) = self.resources.get(name) else {
-                seen.insert(
-                    name,
-                    Seen {
-                        resource: None,
-                        held: Some(None),
-                    },
-                );
-                continue;
-            };
-            if !resource.grants_known() {
-                self.resources.read_back(&resource, deadline).await;
-            }
-            let held = resource.with_grants(
-                user.id.as_str(),
-                &groups,
-                &self.resources.membership(),
-                |grants, platform_groups| {
-                    authz::held(
-                        authz::Whom {
-                            user: user.id.as_str(),
-                            groups: &groups,
-                            platform_groups,
-                        },
-                        grants,
-                    )
-                    .map(|held| held.level)
-                },
-            );
-            seen.insert(
-                name,
-                Seen {
-                    resource: Some(resource),
-                    held,
-                },
-            );
-        }
-        seen
     }
 }
 

@@ -19,14 +19,15 @@ use super::wire::{
     AdminResourcesView, Backend, DisabledView, EntryView, GroupGrantView, HolderGrantsView,
     SharedCountsView, UsageView,
 };
-use super::{ADMIN_READ_TIME, Api, ApiHost, MAX_GRANTS_LISTED, took_too_long};
+use super::{ADMIN_READ_TIME, Api, ApiHost, took_too_long};
 use crate::answer::Answer;
 use crate::calendar::Timestamp;
 use crate::log;
 use crate::oplog::{LoggedEntry, Older};
 use crate::platform_db::DbError;
 use crate::registry::{AdminApplication, DeclaredAccess};
-use crate::resource_changes::{AfterCommit, MAX_GRANTS_SHOWN};
+use crate::resource_access::{Inspection, Listing, ReadProblem};
+use crate::resource_changes::MAX_GRANTS_SHOWN;
 use crate::resource_name::ResourceName;
 use crate::resources::{self, GrantsPage, ResourceKind};
 use crate::storage::directory::{Problem, Refused};
@@ -67,29 +68,70 @@ fn admin_grant(entry: &resources::GrantEntry, people: &People) -> AdminGrant {
     }
 }
 
+impl From<Inspection> for AdminResourcePage {
+    fn from(inspection: Inspection) -> Self {
+        Self::of(&inspection.resource, inspection.grants, inspection.people)
+    }
+}
+
 impl AdminResourcePage {
-    /// What `GET /v1/admin/resources/<name>` answers of it: the first 200
-    /// Grants, and how many more.
-    fn view(&self) -> AdminResourceView {
+    /// Take ownership of the Grants and the people found with them. The page
+    /// can outlive the Resource, so its metadata is copied once.
+    pub(super) fn of(resource: &resources::Resource, grants: GrantsPage, people: People) -> Self {
+        let (usable, problem) = match resource.kind {
+            ResourceKind::Storage => {
+                let problem = resource
+                    .storage()
+                    .and_then(|directory| directory.problem())
+                    .map(directory_problem_word);
+                (problem.is_none(), problem)
+            }
+            ResourceKind::Postgres => {
+                let problem = resource.unserved();
+                (problem.is_none(), problem)
+            }
+        };
+        let location = resource.storage().map(|directory| AdminLocation {
+            backend: Backend::Directory,
+            directory: directory.path().to_string_lossy().into_owned(),
+        });
+        Self {
+            name: resource.name.clone(),
+            kind: resource.kind,
+            description: resource.description().to_string(),
+            owner: resource.owner().to_string(),
+            contact: resource.contact().to_string(),
+            created_by: resource.created_by.clone(),
+            created_at: resource.created_at,
+            usable,
+            problem,
+            logins: resource.logins(),
+            location,
+            grants: grants.entries,
+            people,
+            grants_more: grants.more,
+        }
+    }
+
+    /// An API answer includes the first 200 Grants and the remaining count.
+    pub(super) fn into_view(self) -> AdminResourceView {
         let shown = self.grants.len().min(MAX_GRANTS_SHOWN);
-        let entries = self.grants.get(..shown).unwrap_or(self.grants.as_slice());
         AdminResourceView {
-            name: self.name.as_str().to_owned(),
+            name: self.name.into_string(),
             kind: self.kind,
-            description: self.description.clone(),
-            owner: self.owner.clone(),
-            contact: self.contact.clone(),
-            created_by: self.created_by.clone(),
+            description: self.description,
+            owner: self.owner,
+            contact: self.contact,
+            created_by: self.created_by,
             created_at: self.created_at,
             usable: self.usable,
             problem: self.problem.map(str::to_owned),
             logins: self.logins,
-            location: self.location.as_ref().map(|location| AdminLocation {
-                backend: location.backend,
-                directory: location.directory.clone(),
-            }),
-            grants: entries
+            location: self.location,
+            grants: self
+                .grants
                 .iter()
+                .take(shown)
                 .map(|entry| admin_grant(entry, &self.people))
                 .collect(),
             grants_more: self.grants_more + (self.grants.len() - shown),
@@ -97,13 +139,35 @@ impl AdminResourcePage {
     }
 }
 
-/// Why a Resource's page or the list of them answered nothing.
-pub(crate) enum AdminResourceRead {
-    Found(Box<AdminResourcePage>),
-    NoSuchResource,
-    /// The Grants on this Resource cannot be told now.
-    Unknown(ResourceName),
-    Failed(DbError),
+impl AdminResourcesView {
+    /// Both surfaces paginate by the encoded JSON size. Reserve space
+    /// for the envelope and count a comma with each Resource.
+    pub(crate) async fn page(mut listing: Listing<'_>, limit: usize) -> Result<Self, ReadProblem> {
+        let mut resources: Vec<AdminResourceView> = Vec::new();
+        let budget = MAX_ADMIN_LIST_BYTES.saturating_sub(256);
+        let mut used = 0usize;
+        let mut stopped_early = false;
+        while resources.len() < limit {
+            let Some(inspection) = listing.inspect_next(MAX_GRANTS_SHOWN).await? else {
+                break;
+            };
+            let view = AdminResourcePage::from(inspection).into_view();
+            let size = serde_json::to_vec(&view).map_or(0, |body| body.len()) + 1;
+            if !resources.is_empty() && used.saturating_add(size) > budget {
+                stopped_early = true;
+                break;
+            }
+            used = used.saturating_add(size);
+            resources.push(view);
+        }
+        let next = if stopped_early || listing.has_more() {
+            // The cursor is serialized beside the last Resource.
+            resources.last().map(|view| view.name.clone())
+        } else {
+            None
+        };
+        Ok(Self { resources, next })
+    }
 }
 
 /// A Storage Resource's problem as "Storage: When the directory cannot be
@@ -301,225 +365,18 @@ impl Api {
         page: Result<ResourcesPageQuery, ApiError>,
     ) -> Result<Answer, ApiError> {
         let page = page?.into_page();
-        match self
-            .read_admin_resources(page.after.as_deref(), page.limit)
-            .await
-        {
-            Ok(read) => Ok(Answer::json(StatusCode::OK, &read)),
-            Err(AdminResourceRead::Unknown(name)) => Err(ApiError::grants_unknown(&name)),
-            Err(AdminResourceRead::Failed(error)) => Err(error.into()),
-            Err(AdminResourceRead::NoSuchResource | AdminResourceRead::Found(_)) => {
-                Err(DbError::unexpected("a list of Resources is not one Resource").into())
-            }
-        }
-    }
-
-    /// One page of every Resource, as `GET /v1/admin/resources` answers it,
-    /// from the same reading the Dashboard's list shows: Grants memory does
-    /// not know are read back first, within the request's bound.
-    pub(crate) async fn read_admin_resources(
-        &self,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<AdminResourcesView, AdminResourceRead> {
-        let all: Vec<_> = self
-            .resources
-            .list()
-            .into_iter()
-            .filter(|r| after.is_none_or(|after| r.name.as_str() > after))
-            .collect();
-        let deadline = resources::read_back_deadline();
-        let mut remaining = all.into_iter().peekable();
-        // One Resource at a time, decided as it goes: read back when memory
-        // does not know its Grants, its people looked up (one query, none
-        // when no Grant is a person's), its view measured; the next is not
-        // read once the answer's bound is reached, so a Resource past it
-        // costs nothing and cannot fail the page.
-        let mut views: Vec<AdminResourceView> = Vec::new();
-        // The envelope's own bytes, and one comma between Resources.
-        let budget = MAX_ADMIN_LIST_BYTES.saturating_sub(256);
-        let mut used = 0usize;
-        let mut stopped_early = false;
-        while views.len() < limit {
-            let Some(resource) = remaining.peek() else {
-                break;
-            };
-            match self.resources.read_back(resource, deadline).await {
-                resources::ReadBack::Known => {}
-                resources::ReadBack::Removed => {
-                    remaining.next();
-                    continue;
-                }
-                resources::ReadBack::Unknown => {
-                    return Err(AdminResourceRead::Unknown(resource.name.clone()));
-                }
-            }
-            let Some(page) = resource.grants_page(MAX_GRANTS_SHOWN) else {
-                return Err(AdminResourceRead::Unknown(resource.name.clone()));
-            };
-            let people = self
-                .resources
-                .people(page.entries.iter().map(|entry| &entry.holder))
-                .await
-                .map_err(AdminResourceRead::Failed)?;
-            let view = self.admin_resource_view_with(resource, &page.entries, &people, page.more);
-            // Measured once here.
-            let size = serde_json::to_vec(&view).map_or(0, |body| body.len()) + 1;
-            if !views.is_empty() && used.saturating_add(size) > budget {
-                stopped_early = true;
-                break;
-            }
-            used = used.saturating_add(size);
-            views.push(view);
-            remaining.next();
-        }
-        let next = if stopped_early || remaining.peek().is_some() {
-            views.last().map(|view| view.name.clone())
-        } else {
-            None
-        };
-        Ok(AdminResourcesView {
-            resources: views,
-            next,
-        })
+        let listing = self.resources.listing(page.after.as_deref());
+        let read = AdminResourcesView::page(listing, page.limit).await?;
+        Ok(Answer::json(StatusCode::OK, &read))
     }
 
     /// `GET /v1/admin/resources/<name>`.
     pub(super) async fn admin_resource(&self, name: &ResourceName) -> Result<Answer, ApiError> {
-        match self.read_admin_resource(name).await {
-            AdminResourceRead::Found(read) => Ok(Answer::json(StatusCode::OK, &read.view())),
-            AdminResourceRead::NoSuchResource => Err(ApiError::NoResource),
-            AdminResourceRead::Unknown(name) => Err(ApiError::grants_unknown(&name)),
-            AdminResourceRead::Failed(error) => Err(error.into()),
-        }
-    }
-
-    /// One Resource as `GET /v1/admin/resources/<name>` answers it and
-    /// every Grant `GET /v1/resources/<name>/grants` answers, from the same
-    /// readings the API makes; the Dashboard's page of it.
-    pub(crate) async fn read_admin_resource(&self, name: &ResourceName) -> AdminResourceRead {
-        let resource = match self.resources.find(name).await {
-            Ok(Some(resource)) => resource,
-            Ok(None) => return AdminResourceRead::NoSuchResource,
-            Err(error) => return AdminResourceRead::Failed(error),
-        };
-        match self
-            .resources
-            .read_back(&resource, resources::read_back_deadline())
-            .await
-        {
-            resources::ReadBack::Known => {}
-            resources::ReadBack::Removed => return AdminResourceRead::NoSuchResource,
-            resources::ReadBack::Unknown => {
-                return AdminResourceRead::Unknown(resource.name.clone());
-            }
-        }
-        // One reading of the Grants: the page shows the 1,000, and the
-        // API's view it (when the API asks) takes the first 200 of them.
-        let Some(GrantsPage {
-            entries: grants,
-            more: grants_more,
-        }) = resource.grants_page(MAX_GRANTS_LISTED)
-        else {
-            return AdminResourceRead::Unknown(resource.name.clone());
-        };
-        let people = match self
-            .resources
-            .people(grants.iter().map(|entry| &entry.holder))
-            .await
-        {
-            Ok(people) => people,
-            Err(error) => return AdminResourceRead::Failed(error),
-        };
-        let (usable, problem) = match resource.kind {
-            ResourceKind::Storage => {
-                let problem = resource
-                    .storage()
-                    .and_then(|directory| directory.problem())
-                    .map(directory_problem_word);
-                (problem.is_none(), problem)
-            }
-            ResourceKind::Postgres => (resource.unserved().is_none(), resource.unserved()),
-        };
-        let location = resource.storage().map(|directory| AdminLocation {
-            backend: Backend::Directory,
-            directory: directory.path().to_string_lossy().into_owned(),
-        });
-        AdminResourceRead::Found(Box::new(AdminResourcePage {
-            name: resource.name.clone(),
-            kind: resource.kind,
-            description: resource.description().to_string(),
-            owner: resource.owner().to_string(),
-            contact: resource.contact().to_string(),
-            created_by: resource.created_by.clone(),
-            created_at: resource.created_at,
-            usable,
-            problem,
-            logins: resource.logins(),
-            location,
-            grants,
-            people,
-            grants_more,
-        }))
-    }
-
-    pub(super) fn admin_resource_view_after_commit(
-        &self,
-        resource: &resources::Resource,
-        after: &AfterCommit,
-    ) -> AdminResourceView {
-        self.admin_resource_view_with(
-            resource,
-            &after.grants.entries,
-            &after.people,
-            after.grants.more,
-        )
-    }
-
-    /// A Resource as a Platform administrator sees it, from Grants already
-    /// read: the first 200 of `entries`, and `grants_more` beyond them.
-    fn admin_resource_view_with(
-        &self,
-        resource: &resources::Resource,
-        entries: &[resources::GrantEntry],
-        people: &People,
-        grants_more: usize,
-    ) -> AdminResourceView {
-        let (usable, problem) = match resource.kind {
-            ResourceKind::Storage => {
-                let problem = resource
-                    .storage()
-                    .and_then(|directory| directory.problem())
-                    .map(directory_problem_word);
-                (problem.is_none(), problem)
-            }
-            ResourceKind::Postgres => (resource.unserved().is_none(), resource.unserved()),
-        };
-        let location = resource.storage().map(|directory| AdminLocation {
-            backend: Backend::Directory,
-            directory: directory.path().to_string_lossy().into_owned(),
-        });
-        // Copied once per entry the view shows (at most 200): the view is
-        // owned by its answer, the page by its own.
-        let grants = entries
-            .iter()
-            .map(|entry| admin_grant(entry, people))
-            .collect();
-        AdminResourceView {
-            name: resource.name.as_str().to_owned(),
-            kind: resource.kind,
-            description: resource.description().to_string(),
-            owner: resource.owner().to_string(),
-            contact: resource.contact().to_string(),
-            created_by: resource.created_by.clone(),
-            created_at: resource.created_at,
-            usable,
-            problem: problem.map(str::to_owned),
-            logins: resource.logins(),
-            location,
-            grants,
-            grants_more,
-        }
+        let read = self.resources.inspect_one(name).await?;
+        Ok(Answer::json(
+            StatusCode::OK,
+            &AdminResourcePage::from(read).into_view(),
+        ))
     }
 
     /// `GET /v1/admin/grants?group=<group>` (blackbox/CONTRACT.md,
@@ -541,29 +398,19 @@ impl Api {
             }
         };
         let holder = &holder;
-        let deadline = resources::read_back_deadline();
-        let mut grants = Vec::new();
-        for resource in self.resources.list() {
-            match self.resources.read_back(&resource, deadline).await {
-                resources::ReadBack::Known => {}
-                resources::ReadBack::Removed => continue,
-                resources::ReadBack::Unknown => {
-                    return Err(ApiError::grants_unknown(&resource.name));
-                }
-            }
-            let Some(entry) = resource.grant_named(holder) else {
-                return Err(ApiError::grants_unknown(&resource.name));
-            };
-            if let Some(entry) = entry {
-                grants.push(GroupGrantView {
-                    resource: resource.name.as_str().to_owned(),
-                    kind: resource.kind,
-                    access: entry.level,
-                    granted_by: entry.granted_by.map(|who| who.to_string()),
-                    granted_at: entry.granted_at,
-                });
-            }
-        }
+        let grants = self
+            .resources
+            .held_by(holder)
+            .await?
+            .into_iter()
+            .map(|holding| GroupGrantView {
+                resource: holding.resource.name.as_str().to_owned(),
+                kind: holding.resource.kind,
+                access: holding.entry.level,
+                granted_by: holding.entry.granted_by.map(|who| who.to_string()),
+                granted_at: holding.entry.granted_at,
+            })
+            .collect();
         let people = self.resources.people(std::iter::once(holder)).await?;
         Ok(Answer::json(
             StatusCode::OK,

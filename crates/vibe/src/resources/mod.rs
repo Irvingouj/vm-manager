@@ -2,10 +2,10 @@
 //! by Platform administrators, and Grants as plain rows of Resource, Group
 //! and Access level. No policy engine.
 //!
-//! Interface: [`Resources::load`] once at start; [`Resources::register`]
-//! and [`Resources::grant`] for the API; [`Resources::get`] and
-//! [`Resources::list`], which answer from memory, for the Operation gateway
-//! and the API.
+//! [`Resources::load`] loads the registry at startup. `resource_changes`
+//! owns changes to Resources. Both HTTP surfaces use `write_grant` for
+//! Grants and `resource_access` for discovery. [`Resources::get`] and
+//! [`Resources::list`] answer from memory.
 //!
 //! As with Applications and Versions (crate::registry), memory holds every
 //! Resource and Grant, and is changed only after the platform database has
@@ -291,7 +291,8 @@ enum WrittenGrant {
 pub use crate::resource_name::{Group, NotAGroup, NotAResourceName, ResourceName};
 pub use crate::user::fits_text;
 use crate::who::{Asked, EntryKind, Named, People, Resolved, resolved_to_add};
-pub use grants::{Confirmation, Confirmed, GrantGone, GrantWrite, confirmation};
+pub(crate) use grants::{Confirmation, GrantLevel, GrantWrite, needs_confirmation};
+pub use grants::{Confirmed, GrantGone};
 use holders::Holders;
 
 /// Whether a Resource of `kind` takes `level`: a Storage Resource has

@@ -20,6 +20,8 @@ use std::time::Duration;
 use blackbox::User;
 use blackbox::api::assert_recent_rfc3339;
 use blackbox::assert_api_error;
+use blackbox::groups;
+use blackbox::holders::{Holder, through_key};
 use blackbox::http::Response;
 use blackbox::people::{nora, rita, wanda};
 use blackbox::scenario::READERS;
@@ -162,6 +164,60 @@ fn the_structure_of_a_storage_resource_is_resource_kind_your_access_and_contact_
         assert_eq!(body["your_access"], json!(access), "{body}");
         assert_eq!(body["contact"], json!(FILES_CONTACT), "{body}");
     }
+}
+
+#[test]
+fn discovery_and_pulls_follow_membership_while_the_storage_directory_is_absent() {
+    let s = ready();
+    // Same spelling, two different holders. Removing the platform
+    // membership leaves only the directory Group's lower level.
+    let user = rita().in_groups(&[FILE_READERS]);
+    let api = s.vm.api_as(&user);
+    groups::create_ok(&s.vm, FILE_READERS, None);
+    groups::grant_ok(&s.vm, MARKETING, FILE_READERS, "write");
+    groups::add_users(&s.vm, FILE_READERS, &[&user.id]);
+    let dir = s.dir(MARKETING);
+    fs::rename(&dir, s.dir("offline")).unwrap();
+
+    let check = |grant: Option<(&str, Holder)>| {
+        let expected = json!(grant.as_ref().map(|(level, _)| level));
+        let listed = api.list_resources();
+        listed.expect_status(200);
+        let resources = listed.json();
+        let item = &resources["resources"][0];
+        assert_eq!(item["name"], MARKETING);
+        assert_eq!(item.get("your_access"), Some(&expected));
+        let view = api.get_resource(MARKETING);
+        view.expect_status(200);
+        assert_eq!(view.json().get("your_access"), Some(&expected));
+
+        let answer = pull(&api, MARKETING);
+        let (outcome, reason) = if grant.is_some() {
+            answer.expect_status(200);
+            assert_eq!(answer.json()["your_access"], expected);
+            ("allowed", None)
+        } else {
+            assert_api_error(&answer, 403, "no-grant");
+            ("refused", Some("no-grant"))
+        };
+        let entry = s.entry_of(&answer);
+        assert_structure_entry(&entry, &answer, &user, MARKETING, outcome, reason);
+        assert_eq!(
+            through_key(&entry, "Storage pull"),
+            grant.map(|(_, holder)| holder.key())
+        );
+    };
+    check(Some(("write", Holder::platform_group(FILE_READERS))));
+    groups::remove_users(&s.vm, FILE_READERS, &[&user.id]);
+    check(Some(("read", Holder::group(FILE_READERS))));
+    blackbox::resources::revoke(&s.admin(), MARKETING, FILE_READERS).expect_status(200);
+    check(None);
+    assert!(!dir.exists());
+    assert!(
+        s.vm.records()
+            .iter()
+            .all(|r| r["event"] != "storage-unavailable")
+    );
 }
 
 #[test]

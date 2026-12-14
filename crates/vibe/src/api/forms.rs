@@ -645,8 +645,7 @@ impl GrantIn {
         let level = AccessLevel::of(&self.access).ok_or(FormProblem::Fixed(
             "access is not one of structure, read, write",
         ))?;
-        let to_everyone = holder == Asked::Entry(crate::who::Named::Everyone);
-        if self.confirm.is_some() && !(to_everyone && level == AccessLevel::Write) {
+        if self.confirm.is_some() && !crate::resources::needs_confirmation(&holder, level) {
             return Err(FormProblem::Fixed(
                 "confirm is given only with everyone and access write",
             ));

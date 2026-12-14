@@ -2081,10 +2081,10 @@ fn the_scheduler_neither_builds_http_requests_nor_interprets_http_responses() {
     assert!(checked > 0, "Scheduler source not found");
 }
 
-/// A surface can ask for a Resource change. Its login checks, publication
-/// and directory claims belong to the owner of the change. For names shared
-/// with unrelated operations, distinguish the receiver as well.
-fn resource_write_steps(code: &str) -> std::collections::BTreeSet<String> {
+/// A surface can request a Resource change or a pull. The checks,
+/// publication, directory claims and audited database work stay with
+/// those operations. Distinguish unrelated calls by receiver or module.
+fn resource_steps(code: &str) -> std::collections::BTreeSet<String> {
     use syn::visit::{self, Visit};
 
     #[derive(Default)]
@@ -2100,6 +2100,9 @@ fn resource_write_steps(code: &str) -> std::collections::BTreeSet<String> {
                     | "install_connection"
                     | "change_texts"
                     | "change_location"
+                    | "structure_and_roles"
+                    | "pulling"
+                    | "begin_structure"
             ) {
                 self.0.insert(name);
             }
@@ -2107,13 +2110,36 @@ fn resource_write_steps(code: &str) -> std::collections::BTreeSet<String> {
     }
 
     impl<'ast> Visit<'ast> for Steps {
+        fn visit_use_path(&mut self, path: &'ast syn::UsePath) {
+            if path.ident == "structure" {
+                match path.tree.as_ref() {
+                    syn::UseTree::Name(name) if name.ident == "pull" => {
+                        self.0.insert("structure::pull".into());
+                    }
+                    syn::UseTree::Rename(name) if name.ident == "pull" => {
+                        self.0.insert("structure::pull".into());
+                    }
+                    _ => {}
+                }
+            }
+            visit::visit_use_path(self, path);
+        }
+
         fn visit_use_rename(&mut self, import: &'ast syn::UseRename) {
             self.named_step(&import.ident);
         }
 
         fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
-            if let Some(last) = path.path.segments.last() {
+            let mut parts = path.path.segments.iter().rev();
+            if let Some(last) = parts.next() {
                 self.named_step(&last.ident);
+                if last.ident == "pull"
+                    && parts
+                        .next()
+                        .is_some_and(|module| module.ident == "structure")
+                {
+                    self.0.insert("structure::pull".into());
+                }
             }
             visit::visit_expr_path(self, path);
         }
@@ -2137,7 +2163,10 @@ fn resource_write_steps(code: &str) -> std::collections::BTreeSet<String> {
                     ))
                     || (receiver == "prepared" && method == "claim")
                     || (receiver == "resources"
-                        && matches!(method.as_str(), "register" | "remove" | "unregister"))
+                        && matches!(
+                            method.as_str(),
+                            "register" | "remove" | "unregister" | "grant_local"
+                        ))
                 {
                     self.0.insert(format!("{receiver}.{method}"));
                 }
@@ -2152,12 +2181,20 @@ fn resource_write_steps(code: &str) -> std::collections::BTreeSet<String> {
 }
 
 #[test]
-fn resource_write_steps_are_calls_and_distinguish_unrelated_methods() {
-    let steps = resource_write_steps(
+fn resource_steps_are_calls_and_distinguish_unrelated_methods() {
+    let steps = resource_steps(
         r#"
         fn write() {
             use executor::check_logins as probe;
             probe(login);
+            crate::structure::pull(connection);
+            let place = resource.pulling();
+            let roles = resource.structure_and_roles();
+            log.begin_structure(user);
+            self.resources.grant_local(user);
+            other.grant_local(user);
+            other::pull(input);
+            queue.pull();
             registry::install_connection(checked);
             registry.replace_connection(checked);
             resources::change_texts(name, texts);
@@ -2182,12 +2219,15 @@ fn resource_write_steps_are_calls_and_distinguish_unrelated_methods() {
     assert_eq!(
         steps.into_iter().collect::<Vec<_>>(),
         [
+            "begin_structure",
             "change_location",
             "change_texts",
             "check_logins",
             "install_connection",
             "prepared.claim",
+            "pulling",
             "replace_connection",
+            "resources.grant_local",
             "resources.register",
             "resources.remove",
             "resources.unregister",
@@ -2195,37 +2235,70 @@ fn resource_write_steps_are_calls_and_distinguish_unrelated_methods() {
             "root.prepare",
             "root.release",
             "root.undo",
+            "structure::pull",
+            "structure_and_roles",
         ]
+    );
+    assert!(resource_steps("use crate::structure::pull as read;").contains("structure::pull"));
+    assert!(
+        resource_steps("fn unrelated() { other::pull(); queue.pull(); other.grant_local(user); }")
+            .is_empty()
     );
 }
 
+fn misplaced_resource_step(path: &str, step: &str) -> bool {
+    let surface = path.starts_with("api/")
+        || path == "api.rs"
+        || path.starts_with("dashboard/")
+        || path == "dashboard.rs";
+    match step {
+        "structure::pull" | "structure_and_roles" | "pulling" | "begin_structure" => {
+            path != "resource_access/pull.rs"
+        }
+        "resources.grant_local" => path != "tool/local/run.rs",
+        "prepared.claim" => surface || path.starts_with("tool/local/") || path == "tool/local.rs",
+        _ => surface,
+    }
+}
+
 #[test]
-fn api_and_dashboard_handlers_leave_resource_writes_to_the_owner_of_the_change() {
+fn local_grants_and_audited_pulls_belong_to_different_owners() {
+    let local = "tool/local/run.rs";
+    let pull = "resource_access/pull.rs";
+    for step in [
+        "structure::pull",
+        "structure_and_roles",
+        "pulling",
+        "begin_structure",
+    ] {
+        assert!(!misplaced_resource_step(pull, step));
+        assert!(misplaced_resource_step(local, step));
+        assert!(misplaced_resource_step("resource_access/mod.rs", step));
+    }
+    assert!(!misplaced_resource_step(local, "resources.grant_local"));
+    assert!(misplaced_resource_step(pull, "resources.grant_local"));
+    assert!(misplaced_resource_step(
+        "tool/local/mod.rs",
+        "resources.grant_local"
+    ));
+}
+
+#[test]
+fn resource_changes_local_grants_and_pulls_stay_with_their_owners() {
     let mut found = BTreeMap::new();
     for (file, code) in sources() {
         let Some(path) = file.strip_prefix("crates/vibe/src/") else {
             continue;
         };
-        let steps = if path.starts_with("api/")
-            || path == "api.rs"
-            || path.starts_with("dashboard/")
-            || path == "dashboard.rs"
-        {
-            resource_write_steps(&code)
-        } else if path.starts_with("tool/local/") || path == "tool/local.rs" {
-            let mut local = resource_write_steps(&code);
-            local.retain(|step| step == "prepared.claim");
-            local
-        } else {
-            continue;
-        };
+        let mut steps = resource_steps(&code);
+        steps.retain(|step| misplaced_resource_step(path, step));
         if !steps.is_empty() {
             found.insert(file, steps);
         }
     }
     assert!(
         found.is_empty(),
-        "Resource write steps in a surface: {found:#?}"
+        "Resource steps outside their owner: {found:#?}"
     );
 }
 

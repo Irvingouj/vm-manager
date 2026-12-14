@@ -137,6 +137,7 @@ pub mod random;
 pub mod read_back;
 pub mod registry;
 mod request_id;
+pub(crate) mod resource_access;
 pub(crate) mod resource_changes;
 pub mod resource_name;
 pub mod resources;

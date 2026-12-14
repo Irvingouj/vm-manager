@@ -225,3 +225,9 @@ For [Move Resource changes and cleanup behind typed commands](https://github.com
 | Storage move | 1.49 (1.49–1.54) | 1.39 (1.39–1.44) |
 
 These times include Postgres and program startup. They cannot isolate the cost of the commands. The two login checks allowed at once still share one limit across registration and replacement. Only an uncertain registration requires a fresh statement under a non-waiting table lock. Ten additional runs of the definite rollback case permitted immediate reuse after cleanup. Local logs are `/tmp/vm-functional/166-adapter.log` and `166-rollback-repeat.log`.
+
+## Pull admission
+
+For [Separate Resource discovery, Grant decisions and pulls from HTTP](https://github.com/Irvingouj/vm-manager/issues/167), alternate v0.1.8 and the candidate in three pairs of capped `api_structure` runs. Use one test thread and select the cases for a Grant at any level and a User without a Grant. The median for both cases including startup was 2.50 s on both builds (2.50–2.50 and 2.46–2.51). These timings cannot distinguish the cost of a single Grant scan. Local log `/tmp/vm-functional/167-adapter.log`.
+
+Separately, hold both database pulls at a catalog lock. The third authorized pull returned busy within the existing 900 ms assertion. After revocation, the next pull by that User was refused for lack of a Grant. Neither sent a statement to the shared database. The two admitted pulls finished with their own original Grant levels and Operation log holders.

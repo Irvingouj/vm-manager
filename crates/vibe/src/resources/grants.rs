@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::platform_db::Client;
 use authz::AccessLevel;
 
+use crate::administrators::Approval;
 use crate::calendar::Timestamp;
 use crate::log;
 use crate::platform_db::{Count, DbError, FromRow, column};
@@ -97,149 +98,130 @@ async fn existing<C: crate::platform_db::Prepared>(
     row.map(|row| Existing::from_row(&row)).transpose()
 }
 
-/// What a setting of a Grant needs before it is written: the one home of
-/// the rule that `write` to everyone is made only with the Resource's name
-/// typed again (blackbox/CONTRACT.md, "A Grant is given to a person, a
-/// Group or everyone": "`write` to everyone needs a person's
-/// confirmation"). The API and the Dashboard each turn it into their own
-/// answer; the writer takes only the [`Confirmed`] it carries.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Confirmation {
-    /// Any other holder or level: nothing is asked.
-    NotNeeded(Confirmed),
-    /// `write` to everyone, with the Resource's name typed exactly.
-    Confirmed(Confirmed),
-    /// `write` to everyone, with nothing typed.
+/// Every level applies to a database. Storage has only read and write.
+pub(crate) struct GrantLevel<'a> {
+    resource: &'a Resource,
+    level: AccessLevel,
+}
+
+pub(crate) enum Confirmation<'a> {
+    Ready(Confirmed<'a>),
     Needed,
-    /// `write` to everyone, with another text typed.
     Wrong,
 }
 
-/// The proof a setting of a Grant may be written: made only by
-/// [`confirmation`] (and, for a Group, by the local run's [`Resources::grant`]),
-/// for one level. [`Resources::write_grant`] refuses `write` to everyone
-/// without the name said.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Confirmed {
-    level: AccessLevel,
-    said: Said,
+/// A setting of a Grant for the checked Resource, holder and level.
+/// Only the exact name confirms write access for everyone.
+///
+/// One Grant command can consume the confirmation.
+///
+/// ```
+/// use vibe::resources::Confirmed;
+/// fn consume(_: Confirmed) {}
+/// fn once(proof: Confirmed) {
+///     consume(proof);
+/// }
+/// ```
+///
+/// A second command cannot reuse it.
+///
+/// ```compile_fail,E0382
+/// use vibe::resources::Confirmed;
+/// fn consume(_: Confirmed) {}
+/// fn once(proof: Confirmed) {
+///     consume(proof);
+///     consume(proof);
+/// }
+/// ```
+pub struct Confirmed<'a> {
+    target: GrantLevel<'a>,
+    asked: Asked,
 }
 
-/// Whether the Resource's name was typed again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Said {
-    ByName,
-    NotAsked,
+pub(crate) fn needs_confirmation(asked: &Asked, level: AccessLevel) -> bool {
+    matches!(asked, Asked::Entry(Named::Everyone)) && level == AccessLevel::Write
 }
 
-impl Confirmed {
-    /// The level the setting gives.
+impl<'a> GrantLevel<'a> {
+    pub(crate) fn new(resource: &'a Resource, level: AccessLevel) -> Option<Self> {
+        super::level_allowed(resource.kind, level).then_some(Self { resource, level })
+    }
+
+    pub(crate) fn confirm(self, asked: Asked, typed: Option<&str>) -> Confirmation<'a> {
+        if needs_confirmation(&asked, self.level) {
+            match typed {
+                None => return Confirmation::Needed,
+                Some(value) if value != self.resource.name.as_str() => return Confirmation::Wrong,
+                Some(_) => {}
+            }
+        }
+        Confirmation::Ready(Confirmed {
+            target: self,
+            asked,
+        })
+    }
+}
+
+impl Confirmed<'_> {
     pub fn level(&self) -> AccessLevel {
-        self.level
+        self.target.level
     }
 }
 
-/// Whether setting `asked`'s Grant on the Resource `resource` to `level`
-/// needs the Resource's name typed again, and whether `typed` is it
-/// (exactly: no letter case or space ignored).
-pub fn confirmation(
-    asked: &Asked,
-    level: AccessLevel,
-    resource: &ResourceName,
-    typed: Option<&str>,
-) -> Confirmation {
-    let to_everyone = matches!(asked, Asked::Entry(Named::Everyone));
-    if !(to_everyone && level == AccessLevel::Write) {
-        return Confirmation::NotNeeded(Confirmed {
-            level,
-            said: Said::NotAsked,
-        });
-    }
-    match typed {
-        None => Confirmation::Needed,
-        Some(typed) if typed == resource.as_str() => Confirmation::Confirmed(Confirmed {
-            level,
-            said: Said::ByName,
-        }),
-        Some(_) => Confirmation::Wrong,
-    }
-}
-
-/// What a Platform administrator's write of a Grant does.
-#[derive(Debug)]
-pub enum GrantWrite {
-    /// Sets the Grant, at the level the proof was made for.
-    Set(Confirmed),
-    /// Takes it away (no confirmation: a revoke needs none).
-    Revoke,
+/// Each command owns the holder and borrows exactly one Resource.
+pub(crate) enum GrantWrite<'a> {
+    Set(Confirmed<'a>),
+    Revoke {
+        resource: &'a Resource,
+        asked: Asked,
+    },
 }
 
 impl Resources {
-    /// Sets `group`'s Grant on `resource` to `level` for the local run,
-    /// whose Grants come from `vibe.dev.json` rather than a Platform
-    /// administrator's request. Takes the Resource's write turn first, as a
-    /// write of a Grant does; the installation's API takes it itself and
-    /// calls [`Resources::set_grant`].
-    pub async fn grant(
+    /// The local run grants only to a Group from the project's stand-ins.
+    pub(crate) async fn grant_local(
         &self,
-        resource: &ResourceName,
+        target: GrantLevel<'_>,
         group: &Group,
-        level: AccessLevel,
     ) -> Result<GrantWritten, DbError> {
-        let Some(found) = self.get(resource.as_str()) else {
-            return Ok(GrantWritten::NoSuchResource);
-        };
-        let Some(_turn) = found.writing(WRITE_TURN_WAIT).await else {
+        let resource = target.resource;
+        let Some(_turn) = resource.writing(WRITE_TURN_WAIT).await else {
             return Ok(GrantWritten::Unknown);
         };
-        if !found.grants_known() {
-            match self.read_back_locked(&found, read_back_deadline()).await {
+        if !resource.grants_known() {
+            match self.read_back_locked(resource, read_back_deadline()).await {
                 ReadBack::Known => {}
                 ReadBack::Removed => return Ok(GrantWritten::NoSuchResource),
                 ReadBack::Unknown => return Ok(GrantWritten::Unknown),
             }
         }
-        // A Group's Grant is never `write` to everyone: nothing to ask.
+        // The write consumes the holder. The local configuration still owns the Group.
         self.set_grant(
-            &found,
-            Asked::Entry(Named::Group(group.clone())),
-            None,
             Confirmed {
-                level,
-                said: Said::NotAsked,
+                target,
+                asked: Asked::Entry(Named::Group(group.clone())),
             },
+            None,
         )
         .await
     }
 
-    /// Sets the Grant of the holder `asked` names on `resource` to `level`
-    /// as `by`, in the database and then in memory, before this returns.
-    /// The caller holds the Resource's write turn and knows its Grants (the
-    /// API checks both, as for every write of a Resource). One
-    /// transaction: the Resource's row lock first (`FOR NO KEY UPDATE`,
-    /// held until the commit is done), then an address resolved (the person
-    /// known by it, else kept pending; more than one, nothing written),
-    /// then the Grant read for `was`, its revision, who set it and when,
-    /// and the Resource's counter. When its answer is lost the Resource's
-    /// Grants are forgotten at once, and `grant-unsettled` says who asked.
+    /// Consume the checked target and holder under the Resource's turn.
+    /// A platform Group is checked before the Resource row lock, matching
+    /// Group removal. Resolve an address and read the previous Grant in
+    /// the same transaction. A lost answer forgets the Resource's Grants
+    /// and records who asked in `grant-unsettled`.
     async fn set_grant(
         &self,
-        resource: &Resource,
-        asked: Asked,
-        by: Option<&str>,
-        confirmed: Confirmed,
+        command: Confirmed<'_>,
+        administrator: Option<&Approval>,
     ) -> Result<GrantWritten, DbError> {
-        let level = confirmed.level;
-        // The rule's last guard: whatever a caller made its proof for,
-        // `write` to everyone is not written without the name said.
-        if asked == Asked::Entry(Named::Everyone)
-            && level == AccessLevel::Write
-            && confirmed.said != Said::ByName
-        {
-            return Err(DbError::unexpected(
-                "write to everyone without the Resource's name typed again",
-            ));
-        }
+        let Confirmed {
+            target: GrantLevel { resource, level },
+            asked,
+        } = command;
+        let by = administrator.map(|approval| approval.actor().as_str());
+        let confirmed = needs_confirmation(&asked, level);
         let access = level.word();
         let named = asked.named();
         // Armed before the statement is sent: a future given up, or an
@@ -383,7 +365,7 @@ impl Resources {
                     access: level,
                     was,
                     by,
-                    confirmed: (confirmed.said == Said::ByName).then_some(true),
+                    confirmed: confirmed.then_some(true),
                 });
                 Ok(GrantWritten::Written(GrantChange {
                     changed: true,
@@ -427,19 +409,20 @@ impl Resources {
         }
     }
 
-    /// Revokes the Grant of the holder `asked` names on `resource` as `by`
+    /// Revokes the Grant of the holder `asked` names on `resource`
     /// (an address: the person known by it, else the pending Grant of it),
     /// in the database and then in memory. The caller holds the Resource's
     /// write turn and knows its Grants. One transaction: the Resource's row
     /// lock first, then the Grant read and deleted, the Resource's counter
     /// raised (a revoke raises it too, so a reading is taken after the
     /// Grant written last is gone), and the record when something changed.
-    pub async fn revoke_grant(
+    async fn revoke_grant(
         &self,
         resource: &Resource,
         asked: Asked,
-        by: Option<&str>,
+        administrator: &Approval,
     ) -> Result<GrantWritten, DbError> {
+        let by = Some(administrator.actor().as_str());
         let named = asked.named();
         let mut unsettled = GrantUnsettled::new(self, resource, &named, "revoke", None, by);
         let written = self
@@ -575,21 +558,18 @@ impl Resources {
         }
     }
 
-    /// One write of a Grant from a Platform administrator's request: the
-    /// Resource's write turn, then the check that the program knows its
-    /// Grants (read back under the turn), then the write within the
-    /// platform database's 10 seconds: [`GrantWrite::Set`] sets or changes
-    /// it, [`GrantWrite::Revoke`] revokes it. The API and the Dashboard both call this, so a
-    /// check or a record is in neither alone (blackbox/CONTRACT.md, "The
-    /// Dashboard for Platform administrators": each form changes what the
-    /// API changes).
-    pub async fn write_grant(
+    /// Both gates supply the administrator who passed the standing check.
+    /// Take the Resource's turn, read back unknown Grants under it, then
+    /// run the command within the platform database's ten-second bound.
+    pub(crate) async fn write_grant(
         &self,
-        resource: &Resource,
-        asked: Asked,
-        write: GrantWrite,
-        by: &str,
+        administrator: &Approval,
+        write: GrantWrite<'_>,
     ) -> Result<GrantWritten, DbError> {
+        let resource = match &write {
+            GrantWrite::Set(confirmed) => confirmed.target.resource,
+            GrantWrite::Revoke { resource, .. } => *resource,
+        };
         let Some(_turn) = resource.writing(WRITE_TURN_WAIT).await else {
             return Ok(GrantWritten::Busy);
         };
@@ -602,10 +582,10 @@ impl Resources {
         }
         let write = async {
             match write {
-                GrantWrite::Set(confirmed) => {
-                    self.set_grant(resource, asked, Some(by), confirmed).await
+                GrantWrite::Set(confirmed) => self.set_grant(confirmed, Some(administrator)).await,
+                GrantWrite::Revoke { resource, asked } => {
+                    self.revoke_grant(resource, asked, administrator).await
                 }
-                GrantWrite::Revoke => self.revoke_grant(resource, asked, Some(by)).await,
             }
         };
         match tokio::time::timeout(WRITE_ROW_WAIT, write).await {

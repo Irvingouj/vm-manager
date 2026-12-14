@@ -10,7 +10,6 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use authz::AccessLevel;
 use axum::extract::State;
 use hyper::StatusCode;
 
@@ -29,16 +28,16 @@ use super::wire::{
     LocationChangedView, RegisteredView, RemoveView, ResourceRead, ResourceView, ResourcesView,
     StorageStructureView, StructureView,
 };
-use super::{Api, ApiHost, MAX_GRANTS_LISTED};
+use super::{AdminResourcePage, Api, ApiHost};
+use crate::administrators::Approval;
 use crate::answer::Answer;
-use crate::log;
-use crate::oplog::{Ending, Outcome, Pull};
+use crate::resource_access::{Discovery, Inspection, PullProblem, ReadProblem, Structure};
 use crate::resource_changes::{Cleanup, Refused, Registration, Relocated, RemovedResource, Source};
 use crate::resource_name::ResourceName;
 use crate::resources::{self, GrantWritten, GrantsPage, ResourceKind};
 use crate::structure;
 use crate::user::User;
-use crate::who::{Asked, HolderView, NamedView};
+use crate::who::{Asked, HolderView};
 
 impl From<Refused> for ApiError {
     fn from(refusal: Refused) -> Self {
@@ -174,7 +173,7 @@ pub(super) async fn patch<H: ApiHost>(
     let after = commands.patch(&resource, change).await?;
     Ok(Answer::json(
         StatusCode::OK,
-        &api.admin_resource_view_after_commit(&resource, &after),
+        &AdminResourcePage::of(&resource, after.grants, after.people).into_view(),
     ))
 }
 
@@ -230,7 +229,8 @@ pub(super) async fn connection<H: ApiHost>(
     Ok(Answer::json(
         StatusCode::OK,
         &AdminChangedView {
-            resource: api.admin_resource_view_after_commit(&resource, &replaced.view),
+            resource: AdminResourcePage::of(&resource, replaced.view.grants, replaced.view.people)
+                .into_view(),
             warnings: replaced.warnings,
         },
     ))
@@ -299,7 +299,7 @@ pub(super) async fn grants_give<H: ApiHost>(
     body: ApiJson<GrantIn>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .grant_given(&administrator.user, &name, body)
+        .grant_given(administrator.grant_actor()?, &name, body)
         .await
 }
 
@@ -312,7 +312,11 @@ pub(super) async fn grants_revoke_holder<H: ApiHost>(
     query: Result<ApiQuery<HolderQuery>, ApiError>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .revoke_holder(&administrator.user, &name, query.map(|query| query.0))
+        .revoke_holder(
+            administrator.grant_actor()?,
+            &name,
+            query.map(|query| query.0),
+        )
         .await
 }
 
@@ -340,7 +344,11 @@ pub(super) async fn grant_revoke<H: ApiHost>(
     group: Result<RawSegment<GroupPath>, ApiError>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .revoke_grant(&administrator.user, &name, group.map(|group| group.0))
+        .revoke_grant(
+            administrator.grant_actor()?,
+            &name,
+            group.map(|group| group.0),
+        )
         .await
 }
 
@@ -351,9 +359,7 @@ pub(super) async fn structure<H: ApiHost>(
     Named(ResourcePath(name)): Named<ResourcePath>,
     request: RequestId,
 ) -> Result<Answer, ApiError> {
-    host.api()
-        .structure(&signed.user, request.as_str(), &name)
-        .await
+    host.api().structure(&signed.user, &request, &name).await
 }
 
 impl<'a> ResourceView<'a> {
@@ -370,81 +376,47 @@ impl<'a> ResourceView<'a> {
     }
 }
 
-impl<'a> ResourceRead<'a> {
-    /// `groups`: the reader's, as [`User::group_names`] gives them, once a request.
-    /// `None` while memory does not know the Resource's Grants.
-    fn of(
-        resource: &'a resources::Resource,
-        user: &str,
-        groups: &[&str],
-        membership: &crate::platform_groups::Membership,
-    ) -> Option<Self> {
-        let held = resource.with_grants(user, groups, membership, |grants, platform_groups| {
-            authz::held(
-                authz::Whom {
-                    user,
-                    groups,
-                    platform_groups,
-                },
-                grants,
-            )
-            .map(|held| held.level)
-        })?;
-        Some(Self {
-            face: ResourceView::of(resource),
-            your_access: held,
-        })
+impl<'a> From<&'a Discovery> for ResourceRead<'a> {
+    fn from(read: &'a Discovery) -> Self {
+        Self {
+            face: ResourceView::of(&read.resource),
+            your_access: read.level,
+        }
     }
 }
 
-/// What the decision of a pull came to: allowed or refused, the level the
-/// asker holds, and the Grant that gives it.
-struct PullDecided {
-    allowed: Pulled,
-    held: Option<AccessLevel>,
-    through: Option<NamedView<'static>>,
+impl From<ReadProblem> for ApiError {
+    fn from(problem: ReadProblem) -> Self {
+        match problem {
+            ReadProblem::Missing => Self::NoResource,
+            ReadProblem::Unknown(name) => Self::grants_unknown(&name),
+            ReadProblem::Database(error) => Self::Database(error),
+        }
+    }
 }
 
-/// Whether a pull was allowed.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pulled {
-    Allowed,
-    Refused,
-}
-
-/// The Grants of a Resource cannot be told now; the Resource's name.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub(crate) struct GrantsUnknown(pub(crate) ResourceName);
-
-log::record_type! {
-    /// The Operation log's entry of a structure pull could not be completed.
-    OperationLogUnwritten<'a> = "operation-log-unwritten", Error {
-        resource: &'a ResourceName,
-        error: String,
+fn grant_change(
+    written: GrantWritten,
+    resource: &ResourceName,
+) -> Result<resources::GrantChange, ApiError> {
+    match written {
+        GrantWritten::Written(change) => Ok(change),
+        GrantWritten::TooMany => Err(ApiError::TooMany(Full::Grants)),
+        GrantWritten::AmbiguousEmail(email) => Err(ApiError::AmbiguousEmail(email)),
+        GrantWritten::UnknownGroup(named) => Err(ApiError::UnknownGroup(named)),
+        GrantWritten::NoSuchResource => Err(ApiError::NoResource),
+        GrantWritten::Unknown => Err(ApiError::grants_unknown(resource)),
+        GrantWritten::Busy => Err(ApiError::Unavailable(Unavailable::ResourceBusy(
+            Stopped::Changing,
+        ))),
     }
 }
 
 impl Api {
-    /// The Resources, as the User may read them.
     async fn resources_list(&self, user: &User) -> Result<Answer, ApiError> {
-        // Grants memory does not know now are read back, without
-        // waiting; the User's access to a Resource is never guessed.
-        let all = match self.known_resources().await {
-            Ok(all) => all,
-            Err(GrantsUnknown(name)) => return Err(ApiError::grants_unknown(&name)),
-        };
-        let groups = user.group_names();
-        let membership = self.resources.membership();
-        let mut resources = Vec::with_capacity(all.len());
-        for resource in &all {
-            match ResourceRead::of(resource, user.id.as_str(), &groups, &membership) {
-                Some(read) => resources.push(read),
-                None => return Err(ApiError::grants_unknown(&resource.name)),
-            }
-        }
-        let resources = ResourcesView { resources };
-        Ok(Answer::json(StatusCode::OK, &resources))
+        let all = self.resources.visible(user).await?;
+        let resources = all.iter().map(ResourceRead::from).collect();
+        Ok(Answer::json(StatusCode::OK, &ResourcesView { resources }))
     }
 
     /// The Resource `name`, or the refusal: `404` when it is not there.
@@ -457,50 +429,21 @@ impl Api {
 
     /// `GET /v1/resources/<name>`.
     async fn resource(&self, user: &User, name: &ResourceName) -> Result<Answer, ApiError> {
-        let resource = self.found(name).await?;
-        match self
-            .resources
-            .read_back(&resource, resources::read_back_deadline())
-            .await
-        {
-            resources::ReadBack::Known => {}
-            resources::ReadBack::Removed => return Err(ApiError::NoResource),
-            resources::ReadBack::Unknown => return Err(ApiError::grants_unknown(name)),
-        }
-        match ResourceRead::of(
-            &resource,
-            user.id.as_str(),
-            &user.group_names(),
-            &self.resources.membership(),
-        ) {
-            Some(read) => Ok(Answer::json(StatusCode::OK, &read)),
-            None => Err(ApiError::grants_unknown(name)),
-        }
+        let read = self.resources.visible_one(user, name).await?;
+        Ok(Answer::json(StatusCode::OK, &ResourceRead::from(&read)))
     }
 
     /// `GET /v1/resources/<name>/grants`.
     async fn grants_listed(&self, name: &ResourceName) -> Result<Answer, ApiError> {
-        let resource = self.found(name).await?;
-        match self
-            .resources
-            .read_back(&resource, resources::read_back_deadline())
-            .await
-        {
-            resources::ReadBack::Known => {}
-            resources::ReadBack::Removed => return Err(ApiError::NoResource),
-            resources::ReadBack::Unknown => return Err(ApiError::grants_unknown(name)),
-        }
-        let Some(GrantsPage {
-            entries: grants,
-            more: grants_more,
-        }) = resource.grants_page(MAX_GRANTS_LISTED)
-        else {
-            return Err(ApiError::grants_unknown(name));
-        };
-        let people = self
-            .resources
-            .people(grants.iter().map(|entry| &entry.holder))
-            .await?;
+        let Inspection {
+            grants:
+                GrantsPage {
+                    entries: grants,
+                    more: grants_more,
+                },
+            people,
+            ..
+        } = self.resources.inspect_one(name).await?;
         let view = GrantsView {
             grants: grants
                 .iter()
@@ -530,7 +473,7 @@ impl Api {
     /// again is `confirmation-needed` before anything is read or written.
     async fn grant_given(
         &self,
-        user: &User,
+        administrator: &Approval,
         name: &ResourceName,
         body: ApiJson<GrantIn>,
     ) -> Result<Answer, ApiError> {
@@ -546,62 +489,44 @@ impl Api {
                 problem,
                 form: GRANT_FORM,
             })?;
-        if !resources::level_allowed(resource.kind, level) {
+        let Some(target) = resources::GrantLevel::new(&resource, level) else {
             return Err(ApiError::Invalid {
                 problem: FormProblem::Fixed(
                     "access is not read or write: a Storage Resource has two levels, read and write",
                 ),
                 form: GRANT_FORM,
             });
-        }
-        let confirmed =
-            match resources::confirmation(&holder, level, &resource.name, confirm.as_deref()) {
-                resources::Confirmation::NotNeeded(confirmed)
-                | resources::Confirmation::Confirmed(confirmed) => confirmed,
-                resources::Confirmation::Needed | resources::Confirmation::Wrong => {
-                    return Err(ApiError::ConfirmationNeeded {
-                        resource: resource.name.clone(),
-                        page: self.everyone_write_page(&resource.name),
-                    });
-                }
-            };
+        };
+        let confirmed = match target.confirm(holder, confirm.as_deref()) {
+            resources::Confirmation::Ready(confirmed) => confirmed,
+            resources::Confirmation::Needed | resources::Confirmation::Wrong => {
+                return Err(ApiError::ConfirmationNeeded {
+                    resource: resource.name.clone(),
+                    page: self.everyone_write_page(&resource.name),
+                });
+            }
+        };
         let granted = self
             .resources
-            .write_grant(
-                &resource,
-                holder,
-                resources::GrantWrite::Set(confirmed),
-                user.id.as_str(),
-            )
+            .write_grant(administrator, resources::GrantWrite::Set(confirmed))
             .await?;
-        match granted {
-            GrantWritten::Written(change) => {
-                // The Grant has committed: a failed read of the holder's
-                // name answers it null, not a `503` for a change made.
-                let people = self
-                    .resources
-                    .people_after_commit(std::iter::once(&change.holder))
-                    .await;
-                Ok(Answer::json(
-                    StatusCode::OK,
-                    &GrantSet {
-                        resource: Cow::Borrowed(&resource.name),
-                        holder: HolderView::of(&change.holder, people.shown(&change.holder)),
-                        access: level,
-                        changed: change.changed,
-                        was: change.was,
-                    },
-                ))
-            }
-            GrantWritten::TooMany => Err(ApiError::TooMany(Full::Grants)),
-            GrantWritten::AmbiguousEmail(email) => Err(ApiError::AmbiguousEmail(email)),
-            GrantWritten::UnknownGroup(named) => Err(ApiError::UnknownGroup(named)),
-            GrantWritten::NoSuchResource => Err(ApiError::NoResource),
-            GrantWritten::Unknown => Err(ApiError::grants_unknown(&resource.name)),
-            GrantWritten::Busy => Err(ApiError::Unavailable(Unavailable::ResourceBusy(
-                Stopped::Changing,
-            ))),
-        }
+        let change = grant_change(granted, &resource.name)?;
+        // The Grant has committed: a failed read of the holder's
+        // name answers it null, not a `503` for a change made.
+        let people = self
+            .resources
+            .people_after_commit(std::iter::once(&change.holder))
+            .await;
+        Ok(Answer::json(
+            StatusCode::OK,
+            &GrantSet {
+                resource: Cow::Borrowed(&resource.name),
+                holder: HolderView::of(&change.holder, people.shown(&change.holder)),
+                access: level,
+                changed: change.changed,
+                was: change.was,
+            },
+        ))
     }
 
     /// `DELETE /v1/resources/<name>/grants/<group>`
@@ -611,14 +536,14 @@ impl Api {
     /// under the Resource's write turn that answers what it held.
     async fn revoke_grant(
         &self,
-        user: &User,
+        administrator: &Approval,
         name: &ResourceName,
         group: Result<GroupPath, ApiError>,
     ) -> Result<Answer, ApiError> {
         let resource = self.found(name).await?;
         let GroupPath(group) = group?;
         self.revoked(
-            user,
+            administrator,
             &resource,
             Asked::Entry(crate::who::Named::Group(group)),
         )
@@ -630,7 +555,7 @@ impl Api {
     /// `404` first, then the query, then the revoke as by the path.
     async fn revoke_holder(
         &self,
-        user: &User,
+        administrator: &Approval,
         name: &ResourceName,
         query: Result<HolderQuery, ApiError>,
     ) -> Result<Answer, ApiError> {
@@ -638,312 +563,120 @@ impl Api {
         let holder = query?
             .holder()
             .map_err(|problem| ApiError::BadQuery(problem.0.to_owned()))?;
-        self.revoked(user, &resource, holder).await
+        self.revoked(administrator, &resource, holder).await
     }
 
     /// One revoke of the Grant `holder` names on `resource`, answered.
     async fn revoked(
         &self,
-        user: &User,
+        administrator: &Approval,
         resource: &resources::Resource,
         holder: Asked,
     ) -> Result<Answer, ApiError> {
         let revoked = self
             .resources
             .write_grant(
-                resource,
-                holder,
-                resources::GrantWrite::Revoke,
-                user.id.as_str(),
+                administrator,
+                resources::GrantWrite::Revoke {
+                    resource,
+                    asked: holder,
+                },
             )
             .await?;
-        match revoked {
-            // The holder as it was named: no person's `name` or `email`
-            // (contract: `{ "resource", <holder>, "changed", "was" }`).
-            GrantWritten::Written(change) => {
-                // The revoke has committed. A person's details are not in
-                // this answer, so none is read; a directory Group's name is,
-                // and a failed read answers it null, not a `503`.
-                let people = if change.holder.is_person() {
-                    crate::who::People::default()
-                } else {
-                    self.resources
-                        .people_after_commit(std::iter::once(&change.holder))
-                        .await
-                };
-                Ok(Answer::json(
-                    StatusCode::OK,
-                    &GrantRevoked {
-                        resource: Cow::Borrowed(&resource.name),
-                        holder: HolderView::bare_named(
-                            &change.holder,
-                            people.shown(&change.holder),
-                        ),
-                        changed: change.changed,
-                        was: change.was,
-                    },
-                ))
-            }
-            GrantWritten::TooMany => Err(ApiError::TooMany(Full::Grants)),
-            GrantWritten::AmbiguousEmail(email) => Err(ApiError::AmbiguousEmail(email)),
-            GrantWritten::UnknownGroup(named) => Err(ApiError::UnknownGroup(named)),
-            GrantWritten::NoSuchResource => Err(ApiError::NoResource),
-            GrantWritten::Unknown => Err(ApiError::grants_unknown(&resource.name)),
-            GrantWritten::Busy => Err(ApiError::Unavailable(Unavailable::ResourceBusy(
-                Stopped::Changing,
-            ))),
-        }
+        let change = grant_change(revoked, &resource.name)?;
+        // The revoke has committed. A person's details are not in
+        // this answer, so none is read; a directory Group's name is,
+        // and a failed read answers it null, not a `503`.
+        let people = if change.holder.is_person() {
+            crate::who::People::default()
+        } else {
+            self.resources
+                .people_after_commit(std::iter::once(&change.holder))
+                .await
+        };
+        Ok(Answer::json(
+            StatusCode::OK,
+            &GrantRevoked {
+                resource: Cow::Borrowed(&resource.name),
+                holder: HolderView::bare_named(&change.holder, people.shown(&change.holder)),
+                changed: change.changed,
+                was: change.was,
+            },
+        ))
     }
 
-    /// `GET /v1/resources/<name>/structure` (blackbox/CONTRACT.md, "Pulling
-    /// a Resource's structure", "Pulling a Storage Resource, checking and
-    /// deploying"): the Authorization decision with `structure` needed; the
-    /// Operation log entry written before anything is sent to the shared
-    /// database, and completed after; the pull (crate::structure) within its
-    /// time and bytes. A Storage Resource answers what a pull needs of it:
-    /// its name, kind, the User's Grant and whom to ask, and no structure.
     async fn structure(
         &self,
         user: &User,
-        request: &str,
+        request: &RequestId,
         name: &ResourceName,
     ) -> Result<Answer, ApiError> {
-        let resource = self.found(name).await?;
-
-        match self
-            .resources
-            .read_back(&resource, resources::read_back_deadline())
-            .await
-        {
-            resources::ReadBack::Known => {}
-            resources::ReadBack::Removed => return Err(ApiError::NoResource),
-            resources::ReadBack::Unknown => return Err(ApiError::grants_unknown(name)),
-        }
-        let groups = user.group_names();
-        // The decision, the level held and the Grant that decided, owned:
-        // the entry is written after the lock on the Grants is let go (one
-        // copy of an id or a Group).
-        let membership = self.resources.membership();
-        let decided = resource.with_grants(
-            user.id.as_str(),
-            &groups,
-            &membership,
-            |grants, platform_groups| {
-                let decision = authz::decide(&authz::Question {
-                    request_in_flight: true,
-                    actor: authz::Actor::User,
-                    user: user.id.as_str(),
-                    own_database: false,
-                    groups: &groups,
-                    platform_groups,
-                    // No Application declares a pull: the Builder asks for the
-                    // structure, which is what the pull needs.
-                    declared: Some(authz::AccessLevel::Structure),
-                    registered: true,
-                    grants,
-                    needed: authz::AccessLevel::Structure,
-                });
-                let held = authz::held(
-                    authz::Whom {
-                        user: user.id.as_str(),
-                        groups: &groups,
-                        platform_groups,
+        self.resources
+            .pull(&self.log, user, request, name, |view| match view {
+                Structure::Storage { level, contact } => Ok(Answer::json(
+                    StatusCode::OK,
+                    &StorageStructureView {
+                        resource: Cow::Borrowed(name),
+                        kind: ResourceKind::Storage,
+                        your_access: Some(level),
+                        contact: Cow::Borrowed(contact),
                     },
-                    grants,
-                );
-                PullDecided {
-                    allowed: match decision {
-                        authz::Decision::Allow { .. } => Pulled::Allowed,
-                        authz::Decision::Refuse(_) => Pulled::Refused,
-                    },
-                    held: held.map(|held| held.level),
-                    through: held.map(|held| NamedView::of_holder(held.through).into_owned()),
+                )),
+                Structure::Database {
+                    level,
+                    contact,
+                    pulled,
+                } => {
+                    let answer = Answer::json(
+                        StatusCode::OK,
+                        &StructureView {
+                            resource: Cow::Borrowed(name),
+                            kind: ResourceKind::Postgres,
+                            fingerprint: Cow::Borrowed(pulled.fingerprint.as_str()),
+                            your_access: Some(level),
+                            schema_ts: Cow::Borrowed(&pulled.schema_ts),
+                            unsupported: Cow::Borrowed(&pulled.unsupported),
+                            standin_sql: Cow::Borrowed(&pulled.standin_sql),
+                            contact: Cow::Borrowed(contact),
+                            hidden: pulled.hidden,
+                        },
+                    );
+                    if answer.body.len() > structure::MAX_BYTES {
+                        Err(structure::Failed::TooLarge)
+                    } else {
+                        Ok(answer)
+                    }
                 }
-            },
-        );
-        let Some(PullDecided {
-            allowed,
-            held,
-            through,
-        }) = decided
-        else {
-            return Err(ApiError::grants_unknown(name));
-        };
-        let pull = Pull {
-            request,
-            user: &user.id,
-            resource: name,
-            through: through.as_ref(),
-        };
-        if allowed == Pulled::Refused {
-            if let Err(error) = self.log.refused_structure(&pull).await {
-                return Err(error.into());
-            }
-            return Err(ApiError::NoGrant {
-                resource: name.clone(),
-                contact: resource.contact().as_ref().to_owned(),
-            });
-        }
-        // A Storage Resource has no structure to pull: the answer is the
-        // Resource and the User's Grant, and nothing of a database
-        // (blackbox/CONTRACT.md, "Pulling a Storage Resource, checking and
-        // deploying"). Its entry is the pull's.
-        if resource.kind == ResourceKind::Storage {
-            let id = match self.log.begin_structure(&pull).await {
-                Ok(id) => id,
-                Err(error) => return Err(error.into()),
-            };
-            // From the entry written to the answer, as a database's pull is
-            // measured; there is no file work in it.
-            let started = tokio::time::Instant::now();
-            let answer = Answer::json(
-                StatusCode::OK,
-                &StorageStructureView {
-                    resource: Cow::Borrowed(name),
-                    kind: ResourceKind::Storage,
-                    your_access: held,
-                    contact: Cow::Owned(resource.contact().to_string()),
-                },
-            );
-            let took = started.elapsed();
-            let ending = Ending {
-                outcome: Outcome::Allowed,
-                error: None,
-                rows: None,
-                duration: Some(took),
-                began_nothing: false,
-            };
-            if let Err(error) = self.log.finish(id, &ending).await {
-                log::report(&OperationLogUnwritten {
-                    resource: name,
-                    error: error.to_string(),
-                });
-            }
-            return Ok(answer);
-        }
-        // Taken before the entry is written and anything is sent; held to the
-        // end of this function, or given back as its future is dropped.
-        let pulling = resource.pulling();
-        let id = match self.log.begin_structure(&pull).await {
-            Ok(id) => id,
-            Err(error) => return Err(error.into()),
-        };
-        let Some(_pulling) = pulling else {
-            let ending = Ending {
-                outcome: Outcome::Failed,
-                error: Some(structure::BUSY),
-                rows: None,
-                duration: None,
-                began_nothing: false,
-            };
-            if let Err(error) = self.log.finish(id, &ending).await {
-                log::report(&OperationLogUnwritten {
-                    resource: name,
-                    error: error.to_string(),
-                });
-            }
-            return Err(ApiError::PullFailed(PullFailed::Busy(name.clone())));
-        };
-        let started = tokio::time::Instant::now();
-        let pulled = match resource.structure_and_roles() {
-            Some(target) => {
-                structure::pull(
-                    &target.pool,
-                    name,
-                    &target.read_role,
-                    target.write_role.as_deref(),
-                )
-                .await
-            }
-            // Not reached: every served database has both, and a Storage
-            // Resource was answered above.
-            None => Err(structure::Failed::Unavailable),
-        };
-        let took = started.elapsed();
-        let answer = pulled.and_then(|pulled| {
-            let answer = Answer::json(
-                StatusCode::OK,
-                &StructureView {
-                    resource: Cow::Borrowed(name),
-                    kind: ResourceKind::Postgres,
-                    fingerprint: Cow::Borrowed(pulled.fingerprint.as_str()),
-                    your_access: held,
-                    schema_ts: Cow::Borrowed(&pulled.schema_ts),
-                    unsupported: Cow::Borrowed(&pulled.unsupported),
-                    standin_sql: Cow::Borrowed(&pulled.standin_sql),
-                    contact: Cow::Owned(resource.contact().to_string()),
-                    hidden: pulled.hidden,
-                },
-            );
-            if answer.body.len() > structure::MAX_BYTES {
-                Err(structure::Failed::TooLarge)
-            } else {
-                Ok(answer)
-            }
-        });
-        let ending = match &answer {
-            Ok(_) => Ending {
-                outcome: Outcome::Allowed,
-                error: None,
-                rows: None,
-                duration: Some(took),
-                began_nothing: false,
-            },
-            Err(failed) => Ending {
-                outcome: Outcome::Failed,
-                error: Some(failed.word()),
-                rows: None,
-                duration: (*failed != structure::Failed::Unavailable).then_some(took),
-                began_nothing: false,
-            },
-        };
-        if let Err(error) = self.log.finish(id, &ending).await {
-            log::report(&OperationLogUnwritten {
-                resource: name,
-                error: error.to_string(),
-            });
-        }
-        answer.map_err(|failed| {
-            let name = name.clone();
-            ApiError::PullFailed(match failed {
-                structure::Failed::TooLarge => PullFailed::TooLarge(name),
-                structure::Failed::Time => PullFailed::Time(name),
-                structure::Failed::Unavailable => PullFailed::Unreachable(name),
             })
-        })
-    }
-
-    /// Every Resource, by name, as `GET /v1/resources` reads them: the
-    /// Grants memory does not know now read back first, all within one
-    /// limit; `Err` with the name of the first Resource whose Grants still
-    /// cannot be told (nothing is said of them on a guess).
-    pub(crate) async fn known_resources(
-        &self,
-    ) -> Result<Vec<Arc<resources::Resource>>, GrantsUnknown> {
-        let all = self.resources.list();
-        let deadline = resources::read_back_deadline();
-        let mut known = Vec::with_capacity(all.len());
-        for resource in all {
-            match self.resources.read_back(&resource, deadline).await {
-                resources::ReadBack::Known => known.push(resource),
-                resources::ReadBack::Removed => {}
-                resources::ReadBack::Unknown => return Err(GrantsUnknown(resource.name.clone())),
-            }
-        }
-        Ok(known)
+            .await
+            .map_err(|problem| match problem {
+                PullProblem::Read(read) => read.into(),
+                // The response outlives the path.
+                PullProblem::NoGrant { contact } => ApiError::NoGrant {
+                    resource: name.clone(),
+                    contact,
+                },
+                PullProblem::Busy => ApiError::PullFailed(PullFailed::Busy(name.clone())),
+                PullProblem::Failed(failed) => ApiError::PullFailed(match failed {
+                    structure::Failed::TooLarge => PullFailed::TooLarge(name.clone()),
+                    structure::Failed::Time => PullFailed::Time(name.clone()),
+                    structure::Failed::Unavailable => PullFailed::Unreachable(name.clone()),
+                }),
+            })
     }
 }
 
 #[cfg(test)]
 mod record_tests {
-    use super::*;
     use crate::executor::ProbeWhy;
     use crate::log::{Severity, pin};
+    use crate::resource_access::OperationLogUnwritten;
     use crate::resource_changes::{
         ResourceChanged, ResourceLoginFailed, ResourceLoginWarning, ResourceLoginsReplaced,
         ResourceRegistered,
     };
     use crate::resources::{ResourceLocationChanged, ResourceRemoved, WarningReason};
+    use authz::AccessLevel;
 
     #[test]
     fn the_records_are_written_as_the_by_name_code_wrote_them() {

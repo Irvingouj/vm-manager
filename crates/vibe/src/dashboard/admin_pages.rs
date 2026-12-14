@@ -4,9 +4,8 @@
 //! built by `maud::html!`, which escapes everything it interpolates (ADR
 //! 0034, rule 26).
 //!
-//! Each page shows what the API answers from the same reading (crate::api's
-//! `read_every_application`, `read_operation_log`, `known_resources`,
-//! `installation_facts` and `oidc_connection`): it adds no fact of its own.
+//! Each page shows the same facts as the API. Resource pages use
+//! `resource_access` and share the API's presentation types.
 //!
 //! **Size.** Bounded by the readings: 100 Applications, each with at most
 //! 20 Contributors and 200 declared Resources; 100 entries of the Operation
@@ -2470,12 +2469,12 @@ mod tests {
         assert!(!html.contains("\"<c"), "{html}");
     }
 
-    fn odd_viewer(user: &User) -> Viewer<'_> {
+    fn odd_viewer<'a>(user: &'a User, approval: &'a crate::administrators::Approval) -> Viewer<'a> {
         Viewer {
             user,
             name: None,
             sign_out: None,
-            admin: true,
+            admin: Some(approval),
         }
     }
 
@@ -2484,7 +2483,11 @@ mod tests {
         let user = administrator();
         let mut odd = application_declaring(json!({}));
         odd.name = ODD.to_owned();
-        let (_, html) = html_of(confirm_disable(&odd_viewer(&user), &odd)).await;
+        let (_, html) = html_of(confirm_disable(
+            &odd_viewer(&user, &crate::administrators::Approval::scripted(&user)),
+            &odd,
+        ))
+        .await;
         assert!(
             html.contains("/admin/applications/a%20b%2F%22%3Cc/disable"),
             "{html}"
@@ -2542,7 +2545,13 @@ mod tests {
             granted_at: None,
         };
         for held in [Some(&held), None] {
-            let (_, html) = html_of(confirm_revoke(&odd_viewer(&user), &page, &staff, held)).await;
+            let (_, html) = html_of(confirm_revoke(
+                &odd_viewer(&user, &crate::administrators::Approval::scripted(&user)),
+                &page,
+                &staff,
+                held,
+            ))
+            .await;
             assert!(html.contains("/admin/resources/orders\""), "{html}");
             assert!(!html.contains(ODD), "{html}");
         }
@@ -2551,7 +2560,11 @@ mod tests {
     #[tokio::test]
     async fn the_card_of_a_setting_that_did_not_go_through_encodes_the_name() {
         let user = administrator();
-        let (_, html) = html_of(resource_busy(&odd_viewer(&user), ODD)).await;
+        let (_, html) = html_of(resource_busy(
+            &odd_viewer(&user, &crate::administrators::Approval::scripted(&user)),
+            ODD,
+        ))
+        .await;
         assert!(
             html.contains("href=\"/admin/resources/a%20b%2F%22%3Cc\""),
             "{html}"
@@ -2634,7 +2647,7 @@ mod tests {
             user: &user,
             name: None,
             sign_out: None,
-            admin: true,
+            admin: Some(&crate::administrators::Approval::scripted(&user)),
         };
         let expected = expected_pagers("/admin/applications", "b+c%26d%C3%A9");
         let cases = [
@@ -2661,7 +2674,7 @@ mod tests {
             user: &user,
             name: None,
             sign_out: None,
-            admin: true,
+            admin: Some(&crate::administrators::Approval::scripted(&user)),
         };
         let expected = expected_pagers("/admin/resources", "b_c");
         let cases = [
@@ -2692,7 +2705,7 @@ mod tests {
             user: &user,
             name: None,
             sign_out: None,
-            admin: true,
+            admin: Some(&crate::administrators::Approval::scripted(&user)),
         };
         let said = |title: &str, path: &str, what: &str| {
             format!(

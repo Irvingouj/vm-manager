@@ -70,7 +70,6 @@ use crate::platform::{Limits, Platform};
 use crate::platform_db::{Connection, DatabaseAddress, DbError, PlatformDatabase, PoolLimits};
 use crate::registry::{NewVersion, Registry, Sent};
 use crate::resource_name::ResourceName;
-use crate::resources::ResourceKind;
 use crate::resources::{self, Login, NewReach, NewResource, Resources};
 use crate::runner;
 use crate::sign_in::{ChosenTestUser, LocalSignIn};
@@ -1190,7 +1189,7 @@ async fn standins_of(
         // A Storage Resource has read and write only: a Grant at
         // `structure` is a note, and holds nothing (blackbox/CONTRACT.md,
         // "Storage: The local loop").
-        if resource.kind == ResourceKind::Storage && level == authz::AccessLevel::Structure {
+        let Some(target) = crate::resources::GrantLevel::new(&resource, level) else {
             said.notes.push(
                 Notice::new(
                     "grant-level-not-for-kind",
@@ -1204,9 +1203,9 @@ async fn standins_of(
                 .with("access", &grant.access.word()),
             );
             continue;
-        }
+        };
         resources
-            .grant(&grant.resource, &grant.group, level)
+            .grant_local(target, &grant.group)
             .await
             .map_err(registering)?;
     }

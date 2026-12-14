@@ -72,9 +72,11 @@ impl PageHost for Fake {
 
     async fn standing(&self, user: User, _: Option<u16>) -> Standing {
         let admin = if user.id == "root" {
-            crate::administrators::Standing::Administrator
+            crate::administrators::Admission::Approved(crate::administrators::Approval::scripted(
+                &user,
+            ))
         } else {
-            crate::administrators::Standing::NotAnAdministrator
+            crate::administrators::Admission::NotAnAdministrator
         };
         Standing {
             user,

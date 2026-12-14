@@ -55,7 +55,7 @@ pub(crate) struct Viewer<'a> {
     pub sign_out: Option<String>,
     /// Whether the person is a Platform administrator, as decided at this
     /// request: their header holds the way in to the pages under `/admin`.
-    pub admin: bool,
+    pub admin: Option<&'a crate::administrators::Approval>,
 }
 
 impl Viewer<'_> {
@@ -379,7 +379,7 @@ pub(super) fn page(
             // The way in to the pages of Platform administrators: a shield,
             // the word beside it from 40rem up (hidden from sight, not from
             // a reader who hears it, below that).
-            @if viewer.admin {
+            @if viewer.admin.is_some() {
                 a.btn.quiet.compact.admin-link data-vm-admin href=(DashboardPattern::AdminApplications.word()) {
                     (Icon::Shield.svg())
                     span.word { "Administration" }
@@ -712,12 +712,14 @@ fn attention(block: &Block<'_>) -> Attention {
 /// What the User holds of a Resource declared at `declared`, as
 /// `data-vm-yours` says it, and their standing (`data-vm-standing`).
 fn standing(declared: AccessLevel, seen: &Seen) -> (&'static str, Holding) {
-    match (&seen.resource, seen.held) {
-        (None, _) => ("none", Holding::NotRegistered),
-        (Some(_), None) => ("unknown", Holding::Unknown),
-        (Some(_), Some(None)) => ("none", Holding::None),
-        (Some(_), Some(Some(held))) if held >= declared => (held.word(), Holding::Enough),
-        (Some(_), Some(Some(held))) => (held.word(), Holding::Lower),
+    match seen {
+        Seen::Missing => ("none", Holding::NotRegistered),
+        Seen::Unknown => ("unknown", Holding::Unknown),
+        Seen::Known(read) => match read.level {
+            None => ("none", Holding::None),
+            Some(held) if held >= declared => (held.word(), Holding::Enough),
+            Some(held) => (held.word(), Holding::Lower),
+        },
     }
 }
 
@@ -882,8 +884,10 @@ fn resource_row(name: &str, declaration: &Declaration, seen: &Seen) -> Markup {
     let declared = declaration.level;
     let declared_name = declared.word();
     let (yours, standing) = standing(declared, seen);
-    let ask = match (&seen.resource, standing) {
-        (Some(resource), Holding::Lower | Holding::None) => Some(resource.contact().to_string()),
+    let ask = match (seen, standing) {
+        (Seen::Known(read), Holding::Lower | Holding::None) => {
+            Some(read.resource.contact().to_string())
+        }
         _ => None,
     };
     let (icon, said, held) = match standing {
@@ -1130,7 +1134,7 @@ pub(crate) fn refused(viewer: &Viewer<'_>, application: &str, refusal: &Refusal)
             html! {
                 "No Group of the platform is named " code { (group) }
                 ": Platform administrators make them"
-                @if viewer.admin {
+                @if viewer.admin.is_some() {
                     " on " a href=(DashboardPattern::AdminGroups.word()) { "the Groups page" }
                 }
                 ". A Group from the company's directory is chosen as \"A Group from the directory\"."
@@ -1329,12 +1333,12 @@ mod tests {
         }
     }
 
-    fn viewer(user: &User) -> Viewer<'_> {
+    fn viewer<'a>(user: &'a User, approval: &'a crate::administrators::Approval) -> Viewer<'a> {
         Viewer {
             user,
             name: None,
             sign_out: None,
-            admin: true,
+            admin: Some(approval),
         }
     }
 
@@ -1390,7 +1394,12 @@ mod tests {
     async fn the_sharing_action_encodes_the_name() {
         let seen = BTreeMap::new();
         let user = user();
-        let answer = application(&viewer(&user), &block(&seen, false), Some(&[]), None);
+        let answer = application(
+            &viewer(&user, &crate::administrators::Approval::scripted(&user)),
+            &block(&seen, false),
+            Some(&[]),
+            None,
+        );
         let html = html_of(answer).await;
         assert!(
             html.contains("action=\"/applications/a%20b%2F%22%3Cc/sharing\""),
@@ -1402,7 +1411,12 @@ mod tests {
     #[tokio::test]
     async fn a_refused_change_links_back_to_the_encoded_name() {
         let user = user();
-        let html = html_of(refused(&viewer(&user), ODD, &Refusal::NotFound)).await;
+        let html = html_of(refused(
+            &viewer(&user, &crate::administrators::Approval::scripted(&user)),
+            ODD,
+            &Refusal::NotFound,
+        ))
+        .await;
         assert!(
             html.contains("href=\"/applications/a%20b%2F%22%3Cc\""),
             "{html}"

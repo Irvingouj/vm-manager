@@ -75,3 +75,17 @@ Both are Groups wherever a Group is used: a Grant, the sharing of an Application
 - That an absent or misshapen claim is read as no Groups, and that Groups are renewed with the session: read in `crates/vibe/src/oidc/token.rs` and `crates/vibe/src/oidc/sessions.rs` by the driving session, not run for this.
 - The installation on Entra ID of 2026-11-20: as the product owner reported it; not reproduced.
 - Nothing here is built or tested yet.
+
+## Resource discovery, Grant commands and pulls, 2026-12-13
+
+Chosen by the agent for [Separate Resource discovery, Grant decisions and pulls from HTTP](https://github.com/Irvingouj/vm-manager/issues/167).
+
+Both gates keep the result of the existing Platform administrator check. A successful check produces a private `administrators::Approval` carrying a copy of the User id. The copy lets the gate retain the User for presentation and keeps the audit actor with the approval. Other Users need no copy. The API moves the proof out of the request when extracting its administrator. Neither surface needs another check after reading a form.
+
+A Grant setting first binds a level valid for the Resource's kind to that Resource. Confirmation consumes the holder and checks the name for write access to everyone. The resulting `Confirmed` holds the Resource, level and holder together. A setting consumes that single command. A revocation carries its own Resource and holder. Both writes borrow the gate's approval. A local stand-in can receive a Grant only for a Group through the separate local path.
+
+The API and Dashboard share the discovery and Grant readings in `resource_access`. A list has one read-back deadline of one second. A Resource with no Grant remains discoverable. If the program cannot establish a Grant, the API refuses the reading and the Dashboard marks the affected declaration unknown. The two administrator lists use the same byte-limited presentation and stop asking for Resources when the page is full.
+
+A signed-in User pulls a registered Resource outside Application code. The request is in flight and both the declared and required level are Structure. Under these fixed inputs the remaining test in `authz::decide` is whether `authz::held` reaches Structure. The pull now calls `held` once. That same result supplies the level and the winning holder in the Operation log, preserving tie order. A refusal gets its own entry before any attempt to take a database place.
+
+A database pull tries one of two places on its Resource, then starts the Operation log entry. Busy work finishes that entry without a duration or database work. Only a pull holding a place and a started entry can read the shared database. The permit stays with the operation through completion and returns on cancellation. The database timer ends before encoding. The byte bound on the encoded response still determines the final outcome. Storage pulls time the metadata answer and need neither a database place nor a file operation.

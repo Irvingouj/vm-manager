@@ -114,6 +114,24 @@ pub enum Standing {
     NotKnown,
 }
 
+/// A gate's one decision for the signed-in User. Commands take only a
+/// borrowed approval and derive the actor from it.
+#[derive(Debug)]
+pub(crate) enum Admission {
+    Approved(Approval),
+    NotAnAdministrator,
+    NotKnown,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Approval(UserId);
+
+impl Approval {
+    pub(crate) fn actor(&self) -> &UserId {
+        &self.0
+    }
+}
+
 /// The list in memory, followed from the platform database.
 pub struct Administrators {
     database: Arc<PlatformDatabase>,
@@ -582,6 +600,16 @@ impl Administrators {
         })
     }
 
+    pub(crate) fn admit(&self, user: &User, stand_in: Option<&ProviderGroup<'_>>) -> Admission {
+        match self.standing(user, stand_in) {
+            // The gate keeps the User for the page or API record. Only
+            // administrator requests need a separate id for commands.
+            Standing::Administrator => Admission::Approved(Approval(user.id.clone())),
+            Standing::NotAnAdministrator => Admission::NotAnAdministrator,
+            Standing::NotKnown => Admission::NotKnown,
+        }
+    }
+
     /// Whether `user` is a Platform administrator now: their id is on the
     /// list, or one of their Groups as last read; with the stand-in, also
     /// when one of their stated Groups is `stand_in`'s
@@ -813,6 +841,13 @@ async fn follow(administrators: Arc<Administrators>) {
                 error: error.to_string(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+impl Approval {
+    pub(crate) fn scripted(user: &User) -> Self {
+        Self(user.id.clone())
     }
 }
 

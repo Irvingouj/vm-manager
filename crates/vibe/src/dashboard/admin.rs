@@ -24,13 +24,15 @@ use crate::administrators::Change;
 use crate::api::ApiError;
 pub(crate) use crate::api::LogParams;
 use crate::api::{
-    AdminRead, AdminResourceRead, LogFilter, LogProblem, LogQuery, MAX_ADMIN_PAGE, Which,
+    AdminRead, AdminResourcePage, AdminResourcesView, LogFilter, LogProblem, LogQuery,
+    MAX_ADMIN_PAGE, Which,
 };
 use crate::calendar::Timestamp;
 use crate::page_input::{
     FormError, FormProblem as Unread, PageForm, fields_of, read_pairs_leaving_repeats,
 };
 use crate::registry::{ApplicationName, Switch, SwitchChange};
+use crate::resource_access::ReadProblem;
 use crate::resource_name::{Group, ResourceName};
 use crate::resources::GrantWritten;
 use crate::user::UserId;
@@ -436,19 +438,20 @@ impl Ingress {
         if let Err(error) = self.registry.probe().await {
             return self.unavailable(viewer, &error);
         }
-        match self
-            .api
-            .read_admin_resources(after.as_deref(), usize::from(MAX_ADMIN_PAGE))
-            .await
-        {
+        let listing = self.resources.listing(after.as_deref());
+        match AdminResourcesView::page(listing, usize::from(MAX_ADMIN_PAGE)).await {
             Ok(read) => admin_pages::resources(viewer, &read, after.as_deref()),
-            Err(AdminResourceRead::Unknown(resource)) => {
-                admin_pages::grants_unknown(viewer, &resource)
-            }
-            Err(AdminResourceRead::Failed(error)) => self.unavailable(viewer, &error),
-            Err(AdminResourceRead::NoSuchResource | AdminResourceRead::Found(_)) => {
-                admin_pages::resources_not_a_place(viewer)
-            }
+            Err(ReadProblem::Unknown(resource)) => admin_pages::grants_unknown(viewer, &resource),
+            Err(ReadProblem::Database(error)) => self.unavailable(viewer, &error),
+            Err(ReadProblem::Missing) => admin_pages::resources_not_a_place(viewer),
+        }
+    }
+
+    fn resource_problem(&self, viewer: &Viewer<'_>, name: &str, problem: ReadProblem) -> Answer {
+        match problem {
+            ReadProblem::Missing => admin_pages::no_resource(viewer, name),
+            ReadProblem::Unknown(resource) => admin_pages::grants_unknown(viewer, &resource),
+            ReadProblem::Database(error) => self.unavailable(viewer, &error),
         }
     }
 
@@ -469,13 +472,9 @@ impl Ingress {
         let Ok(typed) = ResourceName::new(name) else {
             return admin_pages::no_resource(viewer, name);
         };
-        let read = match self.api.read_admin_resource(&typed).await {
-            AdminResourceRead::Found(read) => read,
-            AdminResourceRead::NoSuchResource => return admin_pages::no_resource(viewer, name),
-            AdminResourceRead::Unknown(resource) => {
-                return admin_pages::grants_unknown(viewer, &resource);
-            }
-            AdminResourceRead::Failed(error) => return self.unavailable(viewer, &error),
+        let read = match self.resources.inspect_one(&typed).await {
+            Ok(read) => AdminResourcePage::from(read),
+            Err(problem) => return self.resource_problem(viewer, name, problem),
         };
         let notice = resource_notice(query.ok());
         admin_pages::resource_page(
@@ -498,6 +497,9 @@ impl Ingress {
         name: &str,
         body: PageForm,
     ) -> Answer {
+        let Some(administrator) = viewer.admin else {
+            return admin_pages::not_an_administrator(viewer);
+        };
         // The path's name as it was sent, made a `ResourceName` once, here.
         let Ok(typed) = ResourceName::new(name) else {
             return admin_pages::no_resource(viewer, name);
@@ -543,8 +545,9 @@ impl Ingress {
             None => Err(WhoWords("")),
         };
         let level = access.as_deref().and_then(authz::AccessLevel::of);
-        let access_error = match level {
-            Some(level) if crate::resources::level_allowed(resource.kind, level) => None,
+        let target = level.and_then(|level| crate::resources::GrantLevel::new(&resource, level));
+        let access_error = match &target {
+            Some(_) => None,
             _ if resource.kind == crate::resources::ResourceKind::Storage => {
                 Some("A Storage Resource has two levels, read and write: choose one of them.")
             }
@@ -554,7 +557,7 @@ impl Ingress {
             (Err(words), None) => Some(words.0),
             _ => None,
         };
-        let (Ok(asked), None, Some(level)) = (asked, access_error, level) else {
+        let (Ok(asked), None, Some(target)) = (asked, access_error, target) else {
             return self
                 .grant_form_again(
                     viewer,
@@ -578,16 +581,15 @@ impl Ingress {
                 .await;
         };
         // `write` to everyone: the Resource's name typed again, or the page
-        // that asks for it (`resources::confirmation`, the rule's one home).
+        // that asks for it (`GrantLevel::confirm`).
         // `confirm` given twice is a wrong name, shown empty.
         let typed = if given_twice("confirm") {
             Some("")
         } else {
             confirm.as_deref()
         };
-        let confirmed = match crate::resources::confirmation(&asked, level, &resource.name, typed) {
-            crate::resources::Confirmation::NotNeeded(confirmed)
-            | crate::resources::Confirmation::Confirmed(confirmed) => confirmed,
+        let confirmed = match target.confirm(asked, typed) {
+            crate::resources::Confirmation::Ready(confirmed) => confirmed,
             crate::resources::Confirmation::Needed => {
                 return pages::see_other(&DashboardPath::EveryoneWrite(name).to_string());
             }
@@ -603,14 +605,10 @@ impl Ingress {
                 );
             }
         };
+        let level = confirmed.level();
         match self
             .resources
-            .write_grant(
-                &resource,
-                asked,
-                crate::resources::GrantWrite::Set(confirmed),
-                viewer.user.id.as_str(),
-            )
+            .write_grant(administrator, crate::resources::GrantWrite::Set(confirmed))
             .await
         {
             Ok(GrantWritten::Written(change)) => {
@@ -677,15 +675,9 @@ impl Ingress {
         form: &admin_pages::GrantForm,
         status: StatusCode,
     ) -> Answer {
-        let read = match self.api.read_admin_resource(resource).await {
-            AdminResourceRead::Found(read) => read,
-            AdminResourceRead::NoSuchResource => {
-                return admin_pages::no_resource(viewer, name);
-            }
-            AdminResourceRead::Unknown(resource) => {
-                return admin_pages::grants_unknown(viewer, &resource);
-            }
-            AdminResourceRead::Failed(error) => return self.unavailable(viewer, &error),
+        let read = match self.resources.inspect_one(resource).await {
+            Ok(read) => AdminResourcePage::from(read),
+            Err(problem) => return self.resource_problem(viewer, name, problem),
         };
         admin_pages::resource_page(viewer, &read, status, None, form)
     }
@@ -757,13 +749,9 @@ impl Ingress {
         let Ok(typed) = ResourceName::new(name) else {
             return admin_pages::no_resource(viewer, name);
         };
-        let read = match self.api.read_admin_resource(&typed).await {
-            AdminResourceRead::Found(read) => read,
-            AdminResourceRead::NoSuchResource => return admin_pages::no_resource(viewer, name),
-            AdminResourceRead::Unknown(resource) => {
-                return admin_pages::grants_unknown(viewer, &resource);
-            }
-            AdminResourceRead::Failed(error) => return self.unavailable(viewer, &error),
+        let read = match self.resources.inspect_one(&typed).await {
+            Ok(read) => AdminResourcePage::from(read),
+            Err(problem) => return self.resource_problem(viewer, name, problem),
         };
         let holder = match self.revoke_holder(viewer, name, query.ok()).await {
             Ok(holder) => holder,
@@ -776,6 +764,9 @@ impl Ingress {
     /// `POST /admin/resources/<name>/revoke`: the change `DELETE
     /// /v1/resources/<name>/grants?<who>` makes, through the same write.
     pub(super) async fn revoke(&self, viewer: &Viewer<'_>, name: &str, body: PageForm) -> Answer {
+        let Some(administrator) = viewer.admin else {
+            return admin_pages::not_an_administrator(viewer);
+        };
         // The path's name as it was sent, made a `ResourceName` once, here.
         let Ok(typed) = ResourceName::new(name) else {
             return admin_pages::no_resource(viewer, name);
@@ -802,10 +793,11 @@ impl Ingress {
         match self
             .resources
             .write_grant(
-                &resource,
-                Asked::Entry(holder),
-                crate::resources::GrantWrite::Revoke,
-                viewer.user.id.as_str(),
+                administrator,
+                crate::resources::GrantWrite::Revoke {
+                    resource: &resource,
+                    asked: Asked::Entry(holder),
+                },
             )
             .await
         {

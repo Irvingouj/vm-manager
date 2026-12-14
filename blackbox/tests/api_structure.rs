@@ -13,6 +13,7 @@
 
 use std::time::{Duration, Instant};
 
+use blackbox::holders::{Holder, through_key};
 use blackbox::http::keys_of;
 use blackbox::people::{administrator, nora, rita, sam, will};
 use blackbox::postgres::{Platform, PrivatePostgres};
@@ -675,12 +676,75 @@ fn sessions(observer: &Sql, database: &str, role: &str) -> (usize, usize) {
     (n(0), n(1))
 }
 
+const VIEWERS: &str = "viewers";
+
+fn check_full_pulls(stock: &Stock, viewer: &User) {
+    let reader = stock.db().reader.role.as_str();
+    let writer = stock.db().writer.role.as_str();
+    let sent = || statements_from(stock, &[reader, writer]);
+    let before = sent();
+    assert!(!before.is_empty());
+    // A third: answered at once, busy, and nothing sent.
+    let began = Instant::now();
+    let third = stock.pull(&rita().in_groups(&[READERS]), STOCK);
+    let took = began.elapsed();
+    assert_api_error(&third, 503, "structure-unavailable");
+    assert!(
+        took < Duration::from_millis(900),
+        "expected the third pull answered at once, it took {took:?}"
+    );
+    let message = third.json()["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_lowercase();
+    assert!(
+        message.contains("again"),
+        "expected the message to say to try again shortly, got {message:?}"
+    );
+    let entries = entries_of(&stock.scenario, &third);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_pull_entry(
+        &entries[0],
+        &third,
+        &rita().in_groups(&[READERS]),
+        STOCK,
+        "failed",
+        None,
+        Some("busy"),
+    );
+    assert_eq!(
+        through_key(&entries[0], "busy pull"),
+        Some(Holder::group(READERS).key())
+    );
+
+    // One pull is already running through this Grant. Only later
+    // requests are refused, even though both places are still taken.
+    blackbox::resources::revoke(&stock.scenario.admin(), STOCK, VIEWERS).expect_status(200);
+    let refused = stock.pull(viewer, STOCK);
+    assert_api_error(&refused, 403, "no-grant");
+    assert_no_grant_error(&refused.json(), STOCK, "after revocation while full");
+    let entries = entries_of(&stock.scenario, &refused);
+    assert_eq!(entries.len(), 1);
+    assert_pull_entry(
+        &entries[0],
+        &refused,
+        viewer,
+        STOCK,
+        "refused",
+        Some("no-grant"),
+        None,
+    );
+    assert_eq!(entries[0].get("through"), Some(&Value::Null));
+    assert_eq!(sent(), before, "busy or refused pull sent a statement");
+}
+
 #[test]
 fn at_most_two_pulls_of_one_resource_run_at_once_and_its_applications_are_served_meanwhile() {
     // The Resource has no structure login: pulls share the read login
     // with the Application's operations.
     let stock = Stock::start();
     stock.register_without_structure(STOCK);
+    stock.scenario.grant(STOCK, VIEWERS, "structure");
     stock.scenario.grant(STOCK, READERS, "read");
     stock
         .scenario
@@ -714,9 +778,10 @@ fn at_most_two_pulls_of_one_resource_run_at_once_and_its_applications_are_served
     let holder = Sql::connect(&db.server().url(db.name())).unwrap();
     holder.batch("BEGIN; LOCK TABLE pg_catalog.pg_constraint IN ACCESS EXCLUSIVE MODE");
     let api = stock.scenario.vm.api_as(&rita().in_groups(&[READERS]));
+    let viewer = sam().in_groups(&[VIEWERS]);
     std::thread::scope(|scope| {
         let first = scope.spawn(|| pull(&api, STOCK));
-        let second = scope.spawn(|| pull(&api, STOCK));
+        let second = scope.spawn(|| stock.pull(&viewer, STOCK));
         // Both waiting on the lock, well within their 10 seconds.
         wait::within(Duration::from_secs(6), Duration::from_millis(50), || {
             let seen = sessions(&observer, db.name(), &reader);
@@ -729,34 +794,7 @@ fn at_most_two_pulls_of_one_resource_run_at_once_and_its_applications_are_served
         });
         let (sessions_before, _) = sessions(&observer, db.name(), &reader);
 
-        // A third: answered at once, busy, and nothing sent.
-        let began = Instant::now();
-        let third = pull(&api, STOCK);
-        let took = began.elapsed();
-        assert_api_error(&third, 503, "structure-unavailable");
-        assert!(
-            took < Duration::from_millis(900),
-            "expected the third pull answered at once, it took {took:?}"
-        );
-        let message = third.json()["error"]["message"]
-            .as_str()
-            .unwrap_or_default()
-            .to_lowercase();
-        assert!(
-            message.contains("again"),
-            "expected the message to say to try again shortly, got {message:?}"
-        );
-        let entries = entries_of(&stock.scenario, &third);
-        assert_eq!(entries.len(), 1, "{entries:?}");
-        assert_pull_entry(
-            &entries[0],
-            &third,
-            &rita().in_groups(&[READERS]),
-            STOCK,
-            "failed",
-            None,
-            Some("busy"),
-        );
+        check_full_pulls(&stock, &viewer);
         std::thread::sleep(Duration::from_millis(300));
         let (sessions_after, waiting_after) = sessions(&observer, db.name(), &reader);
         assert_eq!(
@@ -784,13 +822,24 @@ fn at_most_two_pulls_of_one_resource_run_at_once_and_its_applications_are_served
         );
 
         holder.batch("ROLLBACK");
-        for (which, handle) in [("first", first), ("second", second)] {
+        for (which, handle, level, group) in [
+            ("first", first, "read", READERS),
+            ("second", second, "structure", VIEWERS),
+        ] {
             let answer = handle.join().unwrap();
             assert_eq!(
                 answer.status,
                 200,
                 "expected the {which} pull to finish as usual once the lock is gone, got\n{}",
                 answer.describe()
+            );
+            assert_eq!(answer.json()["your_access"], level);
+            let entries = entries_of(&stock.scenario, &answer);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["outcome"], "allowed");
+            assert_eq!(
+                through_key(&entries[0], which),
+                Some(Holder::group(group).key())
             );
         }
     });
