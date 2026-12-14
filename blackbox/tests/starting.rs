@@ -3,7 +3,7 @@
 //! (no `VIBE_DATABASE_URL`, one that cannot be parsed, a Postgres that cannot
 //! be reached or that refuses the role).
 
-use std::net::TcpStream;
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 use blackbox::people::alice;
@@ -88,6 +88,40 @@ fn several_programs_run_side_by_side_on_their_own_ports() {
     let alice = alice();
     first.get_as(&alice, "honest", "/hello").expect_status(200);
     second.get_as(&alice, "honest", "/hello").expect_status(200);
+}
+
+#[test]
+fn a_failed_listen_releases_the_installation_for_another_start() {
+    let platform = Platform::fresh();
+    let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = occupied.local_addr().unwrap().to_string();
+    let failed = run_vm_to_exit(
+        [
+            "serve",
+            "--domain",
+            DOMAIN,
+            "--listen",
+            &address,
+            "--stand-in-sign-in",
+        ],
+        Some(platform.url()),
+    );
+    assert!(
+        failed.status.is_some_and(|status| !status.success()),
+        "{}",
+        failed.status_text()
+    );
+    assert!(!failed.stderr.contains("\"listening\""));
+
+    // Keep the occupied port reserved and let the OS pick a different
+    // one for the same installation.
+    let vm = Vm::start(
+        &VmOptions::new()
+            .platform(&platform)
+            .stand_in_sign_in()
+            .application("honest", "honest.js"),
+    );
+    vm.get_as(&alice(), "honest", "/hello").expect_status(200);
 }
 
 #[test]

@@ -5451,3 +5451,11 @@ For the same project state, `vibe check` and the checks inside `vibe deploy` app
 ### The command the tool runs
 
 The command named by the arguments selects one operation and the output rules for its outcome. The help, option placement and order of commands stay as in v0.1.8, including the commands below `admin`, `local` and `contributors`. The engine entry stays hidden. Keep the exact usage, progress, JSON, ordering of go-back fields, stderr, stdout and exit codes, including for local failures before the first API request. The runtime still ends within its existing shutdown bound.
+
+### Installed and local assembly
+
+An installation checks sharing before Application execution, follows changes of Platform administrators and counts Usage. The installed Scheduler has the installation's sign-in and database. A local run uses the chosen test User. It can open its project without sharing and keeps the local Grants, Limits, outbound hosts, sign-in and storage rules. It cannot start the installation's Scheduler or use the installation as a fallback for missing authority. A local run cannot change live installation settings. The request body bound applies to both.
+
+A failed startup releases any tasks, engine processes and file workers already started. Shutdown stops accepting work, ends the owned services in order and retains the documented time bounds, including local log and Change history handling. A local project can start again after an interrupted attempt.
+
+Only local startup can populate the stand-ins and Group Grants from the project's local configuration. That authority applies only to the project's own platform database.

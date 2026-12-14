@@ -1,3 +1,23 @@
+//! Ingress can report whether the request belongs to an installation.
+//!
+//! ```
+//! use vibe::ingress::Ingress;
+//!
+//! fn installed(admitted: &Ingress) -> bool {
+//!     admitted.is_installed()
+//! }
+//! ```
+//!
+//! An owner of installed Ingress cannot turn off the sharing check.
+//!
+//! ```compile_fail,E0609
+//! use vibe::ingress::Ingress;
+//!
+//! fn bypass(admitted: &mut Ingress) {
+//!     admitted.decides_opening = false;
+//! }
+//! ```
+
 //! Ingress admits Application requests and internal Jobs through the same
 //! access and Version checks. Only HTTP follows the steps below. A Job
 //! arrives with a refreshed User and a borrowed reservation (see `job`).
