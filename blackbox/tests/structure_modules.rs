@@ -1,8 +1,7 @@
 //! The modules of each of the three crates of the executable (`vibe`,
 //! `vibe-protocol`, `vibe-engine`) depend one way only
 //! (`docs/architecture/module-map.md`): a module depends on modules listed
-//! before it in that crate's list. The program admits no exceptions. The
-//! other crates retain only the individual dependencies named in the map.
+//! before it in that crate's list. No crate admits an exception.
 //!
 //! The file is the one statement of the orders; this test reads it and the
 //! sources (`crates/vibe/src`, `crates/protocol/src`, `crates/engine/src`)
@@ -52,14 +51,6 @@ fn entry(line: &str) -> &str {
         .unwrap_or_else(|| panic!("missing explanation for {line}"));
     assert!(!reason.trim().is_empty(), "missing explanation for {line}");
     names
-}
-
-/// Compare sorted lists so even a repeated exception fails. The observed
-/// entries have one canonical spelling, with the direction included.
-fn exceptions<'a>(map: &'a str, name: &str) -> Vec<&'a str> {
-    let mut entries: Vec<_> = marked_lines(map, name).map(entry).collect();
-    entries.sort_unstable();
-    entries
 }
 
 /// A module's code: its lines without comments, up to the test module that
@@ -165,8 +156,7 @@ fn dependences(source: &Path) -> BTreeMap<String, BTreeSet<String>> {
         .collect()
 }
 
-/// A crate's source folder, and the markers of its order and of its allowed
-/// cycles in the map.
+/// A crate's source folder, order and empty cycle section in the map.
 struct Crate {
     source: &'static str,
     order: &'static str,
@@ -232,17 +222,10 @@ fn depends_only_on_modules_listed_before(krate: &Crate) {
             }
         }
     }
-    backwards.sort_unstable();
-    let allowed = exceptions(&map, krate.cycles);
-    if source == PROGRAM.source {
-        assert!(
-            allowed.is_empty(),
-            "vibe permits no backward dependencies, found exceptions {allowed:?}"
-        );
-    }
-    assert_eq!(
-        backwards, allowed,
-        "backward dependencies in {source} must exactly match the directed exceptions in docs/architecture/module-map.md. Move shared code earlier and remove obsolete exceptions."
+    let exceptions: Vec<_> = marked_lines(&map, krate.cycles).collect();
+    assert!(
+        backwards.is_empty() && exceptions.is_empty(),
+        "{source} must have no backward dependencies. Found {backwards:?}, with map exceptions {exceptions:?}"
     );
 }
 
@@ -252,29 +235,9 @@ fn a_module_depends_only_on_modules_listed_before_it() {
 }
 
 #[test]
-fn only_the_exact_directed_exceptions_are_accepted() {
-    let expected = ["`a` → `b`", "`a` → `c`"];
-    let matches = |entries: &str| {
-        let map = format!("<!-- edges:begin -->\n{entries}\n<!-- edges:end -->");
-        exceptions(&map, "edges") == expected
-    };
-    assert!(matches("- `a` → `c`: why\n- `a` → `b`: uses `x`"));
-    for invalid in [
-        "- `a` → `b`: missing one",
-        "- `a` → `b`: why\n- `a` → `c`: why\n- `a` → `c`: duplicate",
-        "- `b` → `a`: reversed\n- `a` → `c`: why",
-        "- `a` → `b`: why\n- `a` → `d`: unknown",
-        "- `a` → `b`: why\n- `a` → `c`: why\n- `b` → `c`: stale",
-        "- `a`, `b`, `c`: group",
-    ] {
-        assert!(!matches(invalid), "accepted {invalid}");
-    }
-}
-
-#[test]
 #[should_panic(expected = "missing explanation")]
-fn an_exception_needs_a_reason() {
-    entry("`a` → `b`");
+fn a_module_needs_a_reason() {
+    entry("`a`");
 }
 
 #[test]

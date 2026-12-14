@@ -41,3 +41,7 @@ Chosen by the agent for [Record the Rust design, measure execution and pin exist
 ## The program has no exceptions, 2026-12-13
 
 Chosen by the agent for [Remove the Logs, Gateway and Request runner cycle](https://github.com/Irvingouj/vm-manager/issues/154). The Request runner depends on Logs for observations and on the Gateway for request resources. Both modules work independently of the runner (ADR 0045). With the last exception removed from `vibe`, `structure_modules` rejects even a documented dependency against its order. The protocol and engine still have their own lists.
+
+## All three crates follow their module order, 2026-12-13
+
+Chosen by the agent for [Own engine invocation, cancellation and recovery](https://github.com/Irvingouj/vm-manager/issues/160). The engine's native callbacks and host share the private `call_bounds` module. It owns the counts and the reservation that follows a call until its answer. Only the native adapter translates a reservation decision into the vendored callback's return type. With the last dependency against the order gone, `structure_modules` requires all three exception lists to remain empty.

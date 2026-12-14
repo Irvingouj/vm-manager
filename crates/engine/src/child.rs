@@ -872,22 +872,21 @@ async fn serve_requests<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut handlers = JoinSet::new();
+    let mut handlers = wire::Handlers::requests();
     let over = loop {
         tokio::select! {
             accepted = connection.accept() => {
                 match accepted {
                     Some(Ok((request, sender))) => {
-                        let state = Arc::clone(&state);
-                        handlers.spawn(async move {
-                            handle_request(request, sender, state).await;
+                        handlers.accept(sender, |sender| {
+                            handle_request(request, sender, Arc::clone(&state))
                         });
                     }
                     Some(Err(error)) => break EngineProcessError::RequestsChannelFailed(error),
                     None => break EngineProcessError::RequestsChannelEnded,
                 }
             }
-            Some(_) = handlers.join_next(), if !handlers.is_empty() => {}
+            Some(()) = handlers.reap() => {}
         }
     };
     handlers.shutdown().await;

@@ -13,7 +13,7 @@ The compiler holds that boundary; `blackbox/tests/structure_crates.rs` holds it 
 **A module depends only on modules listed before it.** The list below is in that order: what is at the top knows nothing of the program, what is at the bottom puts the program together.
 
 - A new module is added to the list at the place its dependences allow. The check fails for a module that is not listed, and for a listed one that no longer exists.
-- Each exception below names one dependency from an earlier module to a later one. The check compares these lines exactly with the dependencies against the order. Remove a line as soon as its dependency goes away (ADR 0026).
+- All three crates follow this order without exceptions. The check refuses new exceptions (ADR 0026).
 - A new dependence that points down the list (on a later module) fails the check. Either the thing depended on is in the wrong module (move it up to where both can reach it: that is how `hex`, `task`, `answer` and the names in `origin` came to be), or the module's place in the list is wrong and can change without making a cycle.
 - What counts as a dependence: a path beginning `crate::<module>` in a module's code, outside comments and outside its `#[cfg(test)]` module at the end of a file.
 - `main.rs` is above everything and is not in the list.
@@ -29,7 +29,7 @@ The compiler holds that boundary; `blackbox/tests/structure_crates.rs` holds it 
 - `identifier`: `JobName` for a Job event and the checked spelling (`Identifier`) shared by Job, Resource and Secret names. Checks UUID spelling for run, Job, lease and request ids.
 - `job`: the Job event's `RunId` and `AttemptNumber`.
 - `boundary`: the messages shared by the program and an Application's engine, and the words both read (`RequestMethod`, `HostCall`, `PlatformCall`, `FetchCall`, `PrintLevel`, `Activity`; the gateway re-exports `HostCall` and `Activity`). `PoolLimits`, what the program asks of an engine process.
-- `wire`: the channels of an engine process: the h2 builders over any byte stream, their windows, budgets and stream allowances, the framing of a message (a typed head, then its bytes as they are), an exchange on either side (`ask`, `respond`, `Sink`), the protocol's version said in the first word, and `retry_after_in`, the one writer of a `retry-after` in whole seconds.
+- `wire`: the channels of an engine process: the h2 builders over any byte stream, their windows, budgets and stream allowances, the bounded handlers in both directions (`Handlers`), the framing of a message (a typed head, then its bytes as they are), an exchange on either side (`ask`, `respond`, `Sink`), the protocol's version said in the first word, and `retry_after_in`, the one writer of a `retry-after` in whole seconds.
 <!-- protocol-order:end -->
 
 <!-- protocol-cycles:begin -->
@@ -40,13 +40,13 @@ The compiler holds that boundary; `blackbox/tests/structure_crates.rs` holds it 
 <!-- engine-order:begin -->
 - `glue`: the glue an Application's script is wrapped in (`prelude.js`, then the script, then the line that hands it to the runtime; for a load, the line that looks for the handler as a request does, `load_script`).
 - `load`: what the load of a bundle ended with (blackbox/CONTRACT.md, "A Version is made only of a bundle that loads"), read from what the runtime said: the reason (`boundary::NotLoaded`), the error with its stack's lines the bundle's, and where in the bundle it is (the prelude's columns taken off the first line, the epilogue's line left out); and how an error of the Application's code is shown, in a load's refusal and in a request's `uncaught` alike (`shown`: the bundle's columns on its first line, `platform code` for a frame of the platform's code). Before `host`, which shows the errors the prelude reports through it.
+- `call_bounds`: a request's call count and byte reservations, transferred once from a native to its host and released on drop.
 - `host`: the host side of the natives Application code calls, as the vendored runtime's `OperationsHandler`: a call is put to the program (`boundary::Program`).
-- `local`: `LocalEngine`, the vendored runtime's worker threads and their bounded queues, the Versions installed, the bound on what one request's calls hold.
+- `local`: `LocalEngine`, the vendored runtime's worker threads and their bounded queues, the Versions installed.
 - `child`: the engine process: its two channels on standard input and output, the engine process's side of the wire, `run` and `EngineProcessError`.
 <!-- engine-order:end -->
 
 <!-- engine-cycles:begin -->
-- `host` → `local`: the host reserves a call's size against the request's bound (`local::RequestCallBounds`) and holds the reservation (`local::RequestCallHold`).
 <!-- engine-cycles:end -->
 
 ## The order of `vibe`
@@ -96,7 +96,7 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `shares`: what one Application may hold of a bound the program shares out: a share of a count (`Places`: Storage bodies, file jobs, outbound calls, requests, operations under way) and of bytes (`Budget` and its `Holding`, the program's bound and each Application's share under one lock: the arguments of calls not yet answered, the results held), and the one `share-full` record.
 - `open_files`: the limit on open files, raised at start.
 - `own_tls`: the program serving HTTPS itself.
-- `engine_processes`: the program's side of the engine processes: starts and ends each Application's engine process (through the `Spawner`/`Child` seam, `spawn.rs`: the pairs of sockets, the pids, the signals and the exit codes are there), reads its memory (`memory.rs`, `/proc`), and speaks the program's side of the protocol; `ENGINE_FLAG` and `ENGINE_ARGUMENT`, the flag the executable is started with as an engine process.
+- `engine_processes`: the program's side of the engine processes: starts and ends each Application's engine process (through the `Spawner`/`Child` seam, `spawn.rs`: the pairs of sockets, the pids, the signals and the exit codes are there), reads its memory (`memory.rs`, `/proc`), and speaks the program's side of the protocol. `recovery` decides restart delays. `requests` owns registration, event delivery and the requests channel exchanges. `invoke` admits a call and holds its answer through delivery. `transfer` moves body messages and handoffs. `ENGINE_FLAG` and `ENGINE_ARGUMENT` name the executable's engine flag.
 - `platform_db`: the platform database: connecting, its structure in numbered steps, a bounded pool.
 - `limits`: the limits of a request, one table of names, units, defaults, least and most (`LimitName`, `LimitValue`), the installation's set in the platform database and held in memory (`Installation`, `Current`), read once by a request and by a statement as one `LimitSet`.
 - `resource_name`: `ResourceName` and `Group` (re-exported by `resources`), `SecretName` and the protocol's `JobName` (ADR 0036). A Version has a separate bounded list of distinct names in each namespace, `Names<SecretName>` and `Names<JobName>`.
@@ -197,7 +197,7 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | The owner of a spawned task (`OwnedTask::spawn`) | `vibe_protocol::task::OwnedTask` (`crate::task` in the program) |
 | Listening for `SIGINT`, `SIGTERM`, `SIGHUP` (`vibe serve`, the tool) | `signals::Signals` |
 | The engine process's first argument, the exit code for out of memory | `engine_processes::ENGINE_ARGUMENT` (and `ENGINE_FLAG`, its name as `main` reads it), `boundary::OUT_OF_MEMORY_EXIT_CODE` |
-| The channels of an engine process: the h2 builders, their windows, budgets and stream allowances, the framing of a message (a typed head, then its bytes as they are), and an exchange on either side (`ask`, `respond`, `Sink`) | `vibe_protocol::wire` |
+| The channels of an engine process: the h2 builders, their windows, budgets and stream allowances, the bounded handlers in both directions (`Handlers`), the framing of a message (a typed head, then its bytes as they are), and an exchange on either side (`ask`, `respond`, `Sink`) | `vibe_protocol::wire` |
 | The answer of a call that could not be put to the program | `vibe_protocol::boundary::unavailable_answer` |
 | Why an engine process ends by itself (what it writes to standard error) | `vibe_engine::EngineProcessError` |
 | Why an engine did not take a Version's code, and the word the log says | `vibe_protocol::boundary::LoadError` |

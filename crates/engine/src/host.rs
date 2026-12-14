@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::local::RequestCallBounds;
+use crate::call_bounds::RequestCallBounds;
 use vibe_protocol::boundary::{
     self, Activity, BindingCall, BodyDescription, BodyFate, BodyHandoff, BodyMarkerKind,
     BodyMessage, CallBody, CallDecision, CallHead, ConsoleLevel, EngineEventSender, EngineMessage,
@@ -1000,7 +1000,7 @@ fn remaining(ends: tokio::time::Instant) -> Duration {
 fn call_decision(
     call: Option<call_args::Call>,
     call_bounds: &Arc<RequestCallBounds>,
-) -> (CallDecision, Option<crate::local::RequestCallHold>) {
+) -> (CallDecision, Option<crate::call_bounds::RequestCallHold>) {
     match call {
         Some(call_args::Call::Refused) => (CallDecision::Refused, None),
         Some(call_args::Call::WouldRefuse(word)) => {

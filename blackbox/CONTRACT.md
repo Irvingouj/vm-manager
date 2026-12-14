@@ -5383,3 +5383,13 @@ When the platform loses the migration transaction's reply it preserves the exist
 Settlement can promote only the pending structure for the migration record that was confirmed. If the pending record changed before settlement, leave it untouched and report `own-database-structure-not-kept` for the missing promotion.
 
 On an ordinary deployment, a successful structure comparison and the following read of the migration record use one platform-role session to that own database. The record is read afresh after comparison. An unsuccessful comparison retains the existing fallback. Never reuse a migration role's session or the session whose commit reply was lost. Each run rechecks the record under the advisory lock.
+
+### Ownership of an engine call
+
+The process serving one Application owns its registered requests. Its exit ends the requests still attached to it. A late completion, cancellation or idle timer from that process cannot end requests in its replacement. A cancelled start cannot leave a permanent reservation. Retain the existing restart delay, capacity rules, timeouts, per-Application isolation and shutdown bounds.
+
+An accepted call head reserves arguments before the program asks for them. A refusal at the head takes no body. A single owner keeps each accepted reservation through argument delivery or releases it on interruption. A reply keeps its result reservation until written or abandoned. When the engine gives up a call, the program still ends the operation with its request and accounts for it under the same request id. No abandoned call may hold up the next one indefinitely.
+
+A large argument that has left the async worker for parsing stays charged to its reservation until parsing ends. Shutdown and process replacement cannot leave an unbounded queue of work or detached requests. An expired loan of an engine process cannot reserve it for another Application or a later request.
+
+Both directions of the engine connection count handlers that still own work after the peer resets a stream. Each direction admits at most its configured concurrent stream limit in live handlers, including cleanup. At capacity the peer gets an immediate busy response and the connection continues carrying the calls already accepted. This limit and the use of the existing 503 response were chosen by the agent.

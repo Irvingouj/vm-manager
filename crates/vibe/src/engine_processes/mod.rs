@@ -11,10 +11,14 @@
 //! standard error and records its end) and the tasks of its channels and of
 //! the requests in flight in it. `Drop` of the engine ends every one of them.
 
+mod invoke;
 mod memory;
+mod recovery;
+mod requests;
 pub(crate) mod spawn;
 #[cfg(test)]
 mod start_tests;
+mod transfer;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,9 +28,8 @@ use parking_lot::Mutex;
 use std::time::Duration;
 
 use bytes::Bytes;
-use h2::RecvStream;
 use h2::client::SendRequest;
-use hyper::{Request, StatusCode};
+use hyper::StatusCode;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
@@ -34,20 +37,14 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::application_name::ApplicationName;
 use crate::boundary::{
-    self, Admission, BodyMessage, CallBody, Engine as EngineInterface, EngineEnd,
-    EngineEventReceiver, EngineEventSender, EngineFuture, EngineMessage, EngineRequest, LoadError,
+    Engine as EngineInterface, EngineEventReceiver, EngineFuture, EngineRequest, LoadError,
     PoolLimits, Program, SubmitError, SubmitFailure, VersionCode,
 };
 use crate::log;
-use crate::open::Open;
 use crate::task::OwnedTask;
 
 use self::spawn::{Channel, Child, Exit, ProgramSpawner, SpawnError, Spawned, Spawner};
-use vibe_protocol::wire::{
-    self, BodyHead, Control, EngineConfig, ExchangeError, Frame, FrameReader, LIMIT_GRACE,
-    MAX_BODIES_PER_CALL, MAX_BODY_CHUNK, MAX_CONTROL_BYTES, MAX_FRAME_BYTES, MAX_INLINE_BODY,
-    Message, Part, Reply, Route, WireBody, Written, request_head,
-};
+use vibe_protocol::wire::{self, Control, EngineConfig, ExchangeError, Message, Route};
 
 /// The name of the hidden flag the program is started with as an engine
 /// process: written once, here, for both its forms below.
@@ -68,13 +65,6 @@ pub const ENGINE_ARGUMENT: &str = concat!("--", engine_flag!());
 
 /// The most engine processes at once (chosen by the agent).
 const PROCESS_LIMIT: usize = 64;
-/// The most requests in flight in one engine process.
-const MAX_ACTIVE_REQUESTS: usize = 1024;
-/// How long the end of a request waits for the calls it made to be decided,
-/// at most (chosen by the agent: the engine process sends their heads before
-/// it ends the request, so they come in milliseconds; this is for a process
-/// that lost one, and the request's own limit is a bound too).
-const LATE_CALLS_WAIT: Duration = Duration::from_secs(5);
 /// A process with no request in flight for this long is ended (`idle`).
 const IDLE_AFTER: Duration = Duration::from_secs(120);
 /// How often the sweeper looks for an idle process.
@@ -98,13 +88,6 @@ const EXIT_GRACE: Duration = Duration::from_millis(100);
 const SAID_DRAIN: Duration = Duration::from_millis(50);
 /// What is kept of what the process wrote to standard error.
 const SAID_BYTES: usize = 4096;
-/// The wait after an early fall: 250 ms, doubling, to at most 30 seconds.
-const FAULT_WAIT_MIN: Duration = Duration::from_millis(250);
-const FAULT_WAIT_MAX: Duration = Duration::from_secs(30);
-/// A process that lived this long ends the count of early falls.
-const FAULT_STABLE: Duration = Duration::from_secs(60);
-/// The most Applications whose early falls are remembered (the oldest go).
-const FAULT_TABLE_LIMIT: usize = 1024;
 /// The commands waiting for a watcher: an end, and the words of it.
 const COMMANDS_QUEUED: usize = 8;
 
@@ -233,88 +216,6 @@ enum FirstWord {
     Said,
 }
 
-// ---- A request's slot in a process --------------------------------------------
-
-/// A request in flight in an engine process. Two places in the events queue
-/// are reserved for it when it is made, for the two messages that must reach
-/// the runner whatever the queue holds: how the request ended, and, when the
-/// process fell, why. Every other message waits for room.
-struct RequestSlot {
-    request: String,
-    events: EngineEventSender,
-    uncaught: Mutex<Option<mpsc::OwnedPermit<EngineMessage>>>,
-    ended: Mutex<Option<mpsc::OwnedPermit<EngineMessage>>>,
-    program: Arc<dyn Program>,
-    terminal: AtomicBool,
-    /// How many calls the engine process says the request made in flight
-    /// (`NOT_SAID` until it says): the request's end is delivered when the
-    /// program has decided that many.
-    calls: AtomicU64,
-    /// When the request is over for good: its limit, and a moment for the
-    /// engine process to say how it ended.
-    limit: Instant,
-}
-
-impl RequestSlot {
-    /// The engine process has not said how many calls the request made.
-    const NOT_SAID: u64 = u64::MAX;
-
-    fn note_calls(&self, calls: u64) {
-        self.calls.store(calls, Ordering::Release);
-    }
-
-    /// Waits until the program has decided the calls the engine process says
-    /// the request made, or `until`.
-    async fn calls_decided(&self, until: Instant) {
-        let calls = self.calls.load(Ordering::Acquire);
-        if calls == Self::NOT_SAID {
-            return;
-        }
-        let _done = timeout_at(until, self.program.calls_decided(calls)).await;
-    }
-
-    fn is_terminal(&self) -> bool {
-        self.terminal.load(Ordering::Acquire)
-    }
-
-    /// A message of the request, waiting for room in the queue (which the
-    /// receiver takes from; the wait goes back to the engine process through
-    /// the channel's window). `false` when the request is over or the runner
-    /// is gone.
-    async fn deliver(&self, message: EngineMessage) -> bool {
-        if self.is_terminal() {
-            return false;
-        }
-        self.events.send(message).await.is_ok()
-    }
-
-    /// The request's end, once.
-    fn end(&self, message: EngineMessage) {
-        if self.terminal.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let permit = self.ended.lock().take();
-        if let Some(permit) = permit {
-            permit.send(message);
-        }
-    }
-
-    /// The request is lost with its process, which said why.
-    fn fail(&self, text: &'static str, how: crate::boundary::ProcessEnd) {
-        if self.is_terminal() {
-            return;
-        }
-        let permit = self.uncaught.lock().take();
-        if let Some(permit) = permit {
-            permit.send(EngineMessage::Uncaught {
-                reason: text.to_owned(),
-                cut: crate::boundary::Cut::Whole,
-            });
-        }
-        self.end(EngineMessage::Ended(EngineEnd::ProcessEnded(how)));
-    }
-}
-
 // ---- An engine process ---------------------------------------------------------
 
 struct EngineProcess {
@@ -331,7 +232,8 @@ struct EngineProcess {
     served: AtomicBool,
     /// The first thing the program saw that makes it a fault.
     observed: Mutex<Option<Observation>>,
-    requests: Mutex<HashMap<String, Arc<RequestSlot>>>,
+    requests: requests::Table,
+    parsers: Arc<invoke::Parsers>,
     sender: Mutex<Option<SendRequest<Bytes>>>,
     commands: mpsc::Sender<Command>,
     /// How the child ended, as soon as it did.
@@ -343,8 +245,9 @@ struct EngineProcess {
     last_activity: Mutex<Instant>,
     /// An end has been asked for (idle, room, stopping, memory, fault).
     ending: AtomicBool,
-    /// The tasks of its channels and of its requests.
+    /// One task per channel and one for the sign of life.
     tasks: Mutex<Vec<OwnedTask>>,
+    ends: Mutex<JoinSet<()>>,
     watcher: Mutex<Option<OwnedTask>>,
     memory: Mutex<Option<memory::Watch>>,
 }
@@ -417,44 +320,34 @@ impl EngineProcess {
 
     fn own(&self, task: OwnedTask) {
         let mut tasks = self.tasks.lock();
-        tasks.retain(|task| !task.is_finished());
-        tasks.push(task);
+        if !self.is_ending() {
+            tasks.push(task);
+        }
     }
 
-    /// Tells the process that a request is over, best effort: it is a message
-    /// of its own, which the process's tasks own.
-    fn end_request(self: &Arc<Self>, request: String) {
+    /// Best effort. Allow one active table's worth of end messages. A full
+    /// set drops further notifications, as does a channel that has ended.
+    fn end_request(&self, request: String) {
         let Some(mut sender) = self.client() else {
             return;
         };
-        self.own(OwnedTask::spawn(async move {
+        let mut ends = self.ends.lock();
+        while ends.try_join_next().is_some() {}
+        if self.is_ending() || ends.len() >= requests::MAX_ACTIVE_REQUESTS {
+            return;
+        }
+        ends.spawn(async move {
             let deadline = Instant::now() + END_MESSAGE_WAIT;
             let end = Message::control(Control::End { request });
             let _answered = wire::ask(&mut sender, Route::End, [end], deadline).await;
-        }));
-    }
-
-    fn insert_request(&self, slot: Arc<RequestSlot>) -> bool {
-        let mut requests = self.requests.lock();
-        if requests.len() >= MAX_ACTIVE_REQUESTS
-            || requests.contains_key(&slot.request)
-            || self.is_ending()
-        {
-            return false;
-        }
-        // The table is keyed by the id its slot holds too: a few bytes.
-        requests.insert(slot.request.clone(), slot);
-        true
-    }
-
-    fn remove_request(&self, request: &str) {
-        self.requests.lock().remove(request);
+        });
     }
 
     /// Lets go of every task of the process (they end with their owner).
     fn drop_tasks(&self) {
         let tasks = std::mem::take(&mut *self.tasks.lock());
         drop(tasks);
+        self.ends.lock().abort_all();
         drop(self.memory.lock().take());
     }
 
@@ -614,69 +507,16 @@ enum StartResult {
     Stopped,
 }
 
-struct Backoff {
-    failures: u8,
-    until: Instant,
-}
-
 #[derive(Default)]
 struct State {
     entries: HashMap<ApplicationName, Entry>,
     /// Every process that exists, from its start until its end is recorded.
     live: HashMap<u64, Arc<EngineProcess>>,
-    faults: HashMap<ApplicationName, Backoff>,
+    restarts: recovery::Restarts,
     stopping: bool,
 }
 
 impl State {
-    /// An early fall of `application`: the wait before it is started again.
-    fn note_early_fall(&mut self, application: &ApplicationName) -> Duration {
-        let now = Instant::now();
-        // A fall is forgotten once its wait and the time a process must live
-        // to be stable after it have passed.
-        self.faults
-            .retain(|_, backoff| !left(backoff.until + FAULT_STABLE).is_zero());
-        if self.faults.len() >= FAULT_TABLE_LIMIT
-            && let Some(oldest) = self
-                .faults
-                .iter()
-                .min_by_key(|(_, backoff)| backoff.until)
-                .map(|(name, _)| name.clone())
-        {
-            self.faults.remove(&oldest);
-        }
-        let failures = self.faults.get(application).map_or(0, |b| b.failures);
-        let wait = FAULT_WAIT_MIN
-            .saturating_mul(1u32 << u32::from(failures.min(7)))
-            .min(FAULT_WAIT_MAX);
-        self.faults.insert(
-            ApplicationName::clone(application),
-            Backoff {
-                failures: failures.saturating_add(1).min(7),
-                until: now + wait,
-            },
-        );
-        wait
-    }
-
-    /// The early fall of `process`, counted once however many places see it
-    /// (the start that saw it end, the watcher that recorded its end): the
-    /// wait before the Application is started again.
-    fn note_fall_of(&mut self, process: &EngineProcess) -> Duration {
-        if process.fall_counted.swap(true, Ordering::AcqRel) {
-            return self
-                .fault_wait(&process.application)
-                .unwrap_or(FAULT_WAIT_MIN);
-        }
-        self.note_early_fall(&process.application)
-    }
-
-    fn fault_wait(&self, application: &ApplicationName) -> Option<Duration> {
-        let backoff = self.faults.get(application)?;
-        let remaining = backoff.until.saturating_duration_since(Instant::now());
-        (!remaining.is_zero()).then_some(remaining)
-    }
-
     /// The idle process that has been without a request longest, asked to
     /// end for room. Decided under the lock a request takes a process under.
     fn victim(&self) -> Option<Arc<EngineProcess>> {
@@ -735,8 +575,10 @@ struct Manager {
     memory: Option<memory::Reader>,
     stopping: watch::Sender<bool>,
     starters: Mutex<Vec<OwnedTask>>,
+    forks: Mutex<JoinSet<()>>,
+    parsers: Arc<invoke::Parsers>,
     sweeper: Mutex<Option<OwnedTask>>,
-    next_process: std::sync::atomic::AtomicU64,
+    next_process: AtomicU64,
     /// The claims of requests that were told their Version is not loaded and
     /// are on their way to give it and run again.
     loans: Mutex<HashMap<String, Loan>>,
@@ -828,7 +670,7 @@ impl Manager {
                     }
                     Some(Entry::Starting(receiver)) => Wait::Start(receiver.clone()),
                     None => {
-                        if let Some(remaining) = state.fault_wait(application) {
+                        if let Some(remaining) = state.restarts.wait(application) {
                             return Err(EnsureError::Wait(remaining));
                         }
                         if state.entries.len() >= PROCESS_LIMIT {
@@ -884,20 +726,34 @@ impl Manager {
         }
     }
 
+    /// A blocking fork owns the child until the starter takes it. The set
+    /// is shared across retries, so a stalled fork still occupies a place.
+    async fn spawn(&self, application: &ApplicationName) -> Result<Spawned, SpawnError> {
+        let (send, receive) = oneshot::channel();
+        {
+            let mut forks = self.forks.lock();
+            while forks.try_join_next().is_some() {}
+            if forks.len() >= PROCESS_LIMIT {
+                return Err(SpawnError::Resources);
+            }
+            let spawner = Arc::clone(&self.spawner);
+            let name = ApplicationName::clone(application);
+            forks.spawn_blocking(move || {
+                if !send.is_closed() {
+                    // An abandoned result drops the child and ends it.
+                    let _delivered = send.send(spawner.spawn(&name));
+                }
+            });
+        }
+        timeout(FIRST_WORD_WAIT, receive)
+            .await
+            .map_err(|_| SpawnError::Other)?
+            .map_err(|_| SpawnError::Other)?
+    }
+
     /// Starts the Application's process and waits for its first word.
     async fn start_process(self: &Arc<Self>, application: &ApplicationName) -> StartResult {
-        // Starting a process is a fork and an exec: it takes from a fraction
-        // of a millisecond to some tens of them when many start at once
-        // (measured, debug build, 62 starts), so it is not done on a worker
-        // thread of the runtime. The blocking task is waited for here, and
-        // when this task ends first the process it makes is ended with the
-        // `Spawned` it returns (the child is killed when dropped).
-        let spawner = Arc::clone(&self.spawner);
-        let name = ApplicationName::clone(application);
-        let spawned = match tokio::task::spawn_blocking(move || spawner.spawn(&name))
-            .await
-            .unwrap_or(Err(SpawnError::Other))
-        {
+        let spawned = match self.spawn(application).await {
             Ok(spawned) => spawned,
             Err(error) => {
                 log::report(&ProcessNotStarted {
@@ -907,15 +763,14 @@ impl Manager {
                 return self.start_failed(application);
             }
         };
-        log::report(&ProcessStarted {
-            application,
-            process: spawned.process,
-        });
-        let Adopted {
+        let Some(Adopted {
             process,
             requests,
             operations,
-        } = self.adopt(application, spawned);
+        }) = self.adopt(application, spawned)
+        else {
+            return StartResult::Stopped;
+        };
 
         let mut stopping = self.stopping.subscribe();
         let mut exited = process.exited.clone();
@@ -960,7 +815,7 @@ impl Manager {
                         // request is answered, so that the next request
                         // finds the wait).
                         state.entries.remove(application);
-                        (false, Some(state.note_fall_of(&process)))
+                        (false, Some(state.restarts.note_fall_of(&process)))
                     } else {
                         state.entries.insert(
                             ApplicationName::clone(application),
@@ -1012,7 +867,7 @@ impl Manager {
         if state.stopping {
             return StartResult::Stopped;
         }
-        StartResult::RetryAfter(state.note_early_fall(application))
+        StartResult::RetryAfter(state.restarts.note_early_fall(application))
     }
 
     /// A start whose process fell: an early fall, counted once with the
@@ -1023,7 +878,7 @@ impl Manager {
         if state.stopping {
             return StartResult::Stopped;
         }
-        StartResult::RetryAfter(state.note_fall_of(process))
+        StartResult::RetryAfter(state.restarts.note_fall_of(process))
     }
 
     /// How long a request is to wait before the Application's process is
@@ -1036,13 +891,11 @@ impl Manager {
         process
             .wait_finished(deadline.min(Instant::now() + STOP_WAIT))
             .await;
-        self.lock()
-            .fault_wait(&process.application)
-            .unwrap_or(FAULT_WAIT_MIN)
+        self.lock().restarts.after_fall(&process.application)
     }
 
     /// Makes the process of a child that exists, and its watcher.
-    fn adopt(self: &Arc<Self>, application: &ApplicationName, spawned: Spawned) -> Adopted {
+    fn adopt(self: &Arc<Self>, application: &ApplicationName, spawned: Spawned) -> Option<Adopted> {
         let Spawned {
             process: pid,
             requests,
@@ -1062,7 +915,8 @@ impl Manager {
             fall_counted: AtomicBool::new(false),
             served: AtomicBool::new(false),
             observed: Mutex::new(None),
-            requests: Mutex::new(HashMap::new()),
+            requests: requests::Table::default(),
+            parsers: Arc::clone(&self.parsers),
             sender: Mutex::new(None),
             commands,
             exited,
@@ -1071,6 +925,7 @@ impl Manager {
             last_activity: Mutex::new(now),
             ending: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
+            ends: Mutex::new(JoinSet::new()),
             watcher: Mutex::new(None),
             memory: Mutex::new(None),
         });
@@ -1088,7 +943,18 @@ impl Manager {
             *process.memory.lock() = Some(watch);
         }
         let id = self.next_process.fetch_add(1, Ordering::Relaxed);
-        self.lock().live.insert(id, Arc::clone(&process));
+        // Publish the watcher with the child under the same lock that
+        // prevents a late starter from escaping shutdown.
+        let mut state = self.lock();
+        if state.stopping {
+            state.entries.remove(application);
+            return None;
+        }
+        log::report(&ProcessStarted {
+            application,
+            process: pid,
+        });
+        state.live.insert(id, Arc::clone(&process));
         let watcher = OwnedTask::spawn(watch_child(
             Arc::clone(self),
             Arc::clone(&process),
@@ -1099,11 +965,11 @@ impl Manager {
             finished_sender,
         ));
         *process.watcher.lock() = Some(watcher);
-        Adopted {
+        Some(Adopted {
             process,
             requests,
             operations,
-        }
+        })
     }
 
     /// A process has ended, and how: says so, answers its requests, and makes
@@ -1123,24 +989,7 @@ impl Manager {
             Some(why) => why,
             None => End::Fault,
         };
-        let slots = {
-            let mut requests = process.requests.lock();
-            requests.drain().map(|(_, slot)| slot).collect::<Vec<_>>()
-        };
-        let lost = slots.iter().filter(|slot| !slot.is_terminal()).count();
-        for slot in slots {
-            match end.lost() {
-                Some(text) => slot.fail(
-                    text,
-                    if end == End::Memory {
-                        crate::boundary::ProcessEnd::Memory
-                    } else {
-                        crate::boundary::ProcessEnd::Fault
-                    },
-                ),
-                None => slot.end(EngineMessage::Ended(EngineEnd::Failed)),
-            }
-        }
+        let lost = process.requests.end_all(end);
         // What the program saw, when it is what ended the process.
         let observed = process.observed.lock().take();
         if end == End::Fault
@@ -1171,8 +1020,6 @@ impl Manager {
             said,
         });
 
-        // It lived long enough to be stable when no time is left before then.
-        let stable = left(process.started_at + FAULT_STABLE).is_zero();
         let mut state = self.lock();
         state.live.retain(|_, live| !Arc::ptr_eq(live, process));
         let held = matches!(
@@ -1182,13 +1029,7 @@ impl Manager {
         if held {
             state.entries.remove(&process.application);
         }
-        if stable {
-            state.faults.remove(&process.application);
-        } else if end.lost().is_some() && process.hello.load(Ordering::Acquire) {
-            // One that never said its first word is the start's to count;
-            // one the start saw end is counted once, by whichever came first.
-            state.note_fall_of(process);
-        }
+        state.restarts.ended(process, end);
     }
 
     /// Keeps `lease` for the request `request` until its next `run` or `until`.
@@ -1203,9 +1044,13 @@ impl Manager {
 
     /// The claim kept for `request`, when its process is still there to be
     /// run in.
-    fn take_loan(&self, request: &str) -> Option<Lease> {
-        let loan = self.loans.lock().remove(request)?;
-        (!loan.lease.process.is_ending()).then_some(loan.lease)
+    fn take_loan(&self, request: &str, application: &ApplicationName) -> Option<Lease> {
+        let mut loans = self.loans.lock();
+        if &loans.get(request)?.lease.process.application != application {
+            return None;
+        }
+        let loan = loans.remove(request)?;
+        (!left(loan.until).is_zero() && !loan.lease.process.is_ending()).then_some(loan.lease)
     }
 
     /// Ends the processes that have had no request in flight for long enough,
@@ -1240,9 +1085,12 @@ impl Manager {
         self.sweeper.lock().take();
         let starters = std::mem::take(&mut *self.starters.lock());
         drop(starters);
+        self.forks.lock().abort_all();
         self.loans.lock().clear();
         let live = std::mem::take(&mut self.lock().live);
         for process in live.into_values() {
+            process.end(End::Stopping);
+            process.requests.end_all(End::Stopping);
             process.drop_tasks();
             let watcher = process.watcher.lock().take();
             drop(watcher);
@@ -1297,7 +1145,7 @@ async fn open_channels(
     }));
     let (hello_sender, mut hello) = watch::channel(FirstWord::Awaited);
     let serving = Arc::clone(&process);
-    process.own(OwnedTask::spawn(serve_operations(
+    process.own(OwnedTask::spawn(invoke::serve_operations(
         operations_connection,
         serving,
         expected,
@@ -1381,8 +1229,10 @@ impl ProcessEngine {
             memory: memory::Reader::start(),
             stopping,
             starters: Mutex::new(Vec::new()),
+            forks: Mutex::new(JoinSet::new()),
+            parsers: Arc::default(),
             sweeper: Mutex::new(None),
-            next_process: std::sync::atomic::AtomicU64::new(0),
+            next_process: AtomicU64::new(0),
             loans: Mutex::new(HashMap::new()),
         });
         let sweeping = Arc::clone(&manager);
@@ -1417,7 +1267,7 @@ impl EngineInterface for ProcessEngine {
                     }
                 })?;
             let process = Arc::clone(&lease.process);
-            match load_version(&process, code, deadline).await {
+            match requests::load_version(&process, code, deadline).await {
                 Ok(()) => Ok(()),
                 // The request's own limit passed while the process was asked:
                 // that ends the request, not the process (a process that does
@@ -1459,107 +1309,10 @@ impl EngineInterface for ProcessEngine {
         program: Arc<dyn Program>,
     ) -> EngineFuture<'a, Result<EngineEventReceiver, SubmitFailure>> {
         Box::pin(async move {
-            let deadline = request_deadline(request.head.limits.deadline);
-            // A request that was told "not loaded" and has had its Version
-            // loaded since comes back to the process it kept its claim on.
-            let lease = match self.manager.take_loan(&request.head.request) {
-                Some(lease) => lease,
-                None => match self
-                    .manager
-                    .ensure(&request.head.version.application, deadline)
-                    .await
-                {
-                    Ok(lease) => lease,
-                    Err(error) => {
-                        return Err(SubmitFailure {
-                            reason: error.submit_error(),
-                            request,
-                        });
-                    }
-                },
-            };
-            let process = Arc::clone(&lease.process);
-
-            let (events, receiver) = mpsc::channel(boundary::EVENT_CHANNEL_CAPACITY);
-            let (Ok(uncaught), Ok(ended)) = (
-                events.clone().try_reserve_owned(),
-                events.clone().try_reserve_owned(),
-            ) else {
-                return Err(SubmitFailure {
-                    reason: SubmitError::Stopped,
-                    request,
-                });
-            };
-            // The slot owns the request's id for as long as the request is in
-            // the process's table; the request is kept whole, to be given back
-            // if the process does not take it. The id is a few bytes.
-            let slot = Arc::new(RequestSlot {
-                request: request.head.request.clone(),
-                events,
-                uncaught: Mutex::new(Some(uncaught)),
-                ended: Mutex::new(Some(ended)),
-                program,
-                terminal: AtomicBool::new(false),
-                calls: AtomicU64::new(RequestSlot::NOT_SAID),
-                limit: deadline + LIMIT_GRACE,
-            });
-            if !process.insert_request(Arc::clone(&slot)) {
-                return Err(SubmitFailure {
-                    reason: SubmitError::Busy,
-                    request,
-                });
-            }
-
-            match send_run(&process, &request, deadline).await {
-                Ok(stream) => {
-                    process.served.store(true, Ordering::Release);
-                    let receiving = Arc::clone(&process);
-                    process.own(OwnedTask::spawn(receive_events(
-                        receiving,
-                        slot,
-                        lease,
-                        stream,
-                        deadline + LIMIT_GRACE,
-                    )));
-                    Ok(receiver)
-                }
-                Err(RunFailure::Refused(reason)) => {
-                    process.remove_request(&slot.request);
-                    if reason == SubmitError::NotLoaded {
-                        // The request is on its way to give the process its
-                        // Version and come back: it keeps its claim.
-                        self.manager.lend(&slot.request, lease, deadline);
-                    }
-                    Err(SubmitFailure { reason, request })
-                }
-                // The request's own limit passed while the process was asked:
-                // that ends the request, not the process. The process may
-                // yet start the request: it is told the request is over.
-                Err(RunFailure::Broken(ExchangeError::TimedOut)) => {
-                    process.remove_request(&slot.request);
-                    process.end_request(slot.request.clone());
-                    Err(SubmitFailure {
-                        reason: SubmitError::Stopped,
-                        request,
-                    })
-                }
-                Err(RunFailure::Broken(error)) => {
-                    process.fault(FaultKind::ExchangeFailed, format!("exchange /run: {error}"));
-                    if process.served.load(Ordering::Acquire) {
-                        // The process does not take the request: it ends, and
-                        // the request, still in its table, is lost with it.
-                        return Ok(receiver);
-                    }
-                    // The first request of a process that has served nothing:
-                    // the start failed, and no code ran for the request.
-                    process.remove_request(&slot.request);
-                    let wait = self.manager.failed_start_wait(&process, deadline).await;
-                    Err(SubmitFailure {
-                        reason: SubmitError::RetryAfter(retry_seconds(wait)),
-                        request,
-                    })
-                }
-            }
+            self.manager
+                .submit(&request, program)
+                .await
+                .map_err(|reason| SubmitFailure { reason, request })
         })
     }
 
@@ -1568,7 +1321,7 @@ impl EngineInterface for ProcessEngine {
         let process = {
             let state = self.manager.lock();
             state.entries.values().find_map(|entry| match entry {
-                Entry::Running(process) if process.requests.lock().contains_key(&request) => {
+                Entry::Running(process) if process.requests.find(&request).is_some() => {
                     Some(Arc::clone(process))
                 }
                 Entry::Running(_) | Entry::Starting(_) => None,
@@ -1640,785 +1393,6 @@ fn retry_seconds(remaining: Duration) -> u64 {
     }
 }
 
-// ---- Exchanges on the requests channel -------------------------------------------------
-
-enum RunFailure {
-    /// The process said no, for a reason the request is answered with.
-    Refused(SubmitError),
-    /// The exchange failed or timed out: the process is not right.
-    Broken(ExchangeError),
-}
-
-impl From<ExchangeError> for RunFailure {
-    fn from(error: ExchangeError) -> Self {
-        Self::Broken(error)
-    }
-}
-
-async fn load_version(
-    process: &Arc<EngineProcess>,
-    code: VersionCode,
-    deadline: Instant,
-) -> Result<(), ExchangeError> {
-    let mut sender = process.client().ok_or(ExchangeError::NoChannel)?;
-    // The Version's code is the message's bytes, moved and not copied.
-    let question = Message::with(
-        Frame::Control(Control::LoadVersion { key: code.key }),
-        Bytes::from(code.code.into_bytes()),
-    );
-    let reply = wire::ask_one(
-        &mut sender,
-        Route::Version,
-        question,
-        MAX_CONTROL_BYTES,
-        deadline,
-    )
-    .await?;
-    match reply.frame {
-        Frame::Reply(Reply::Acknowledged) => Ok(()),
-        _ => Err(ExchangeError::Malformed),
-    }
-}
-
-async fn send_run(
-    process: &Arc<EngineProcess>,
-    request: &EngineRequest,
-    deadline: Instant,
-) -> Result<RecvStream, RunFailure> {
-    let mut sender = process.client().ok_or(ExchangeError::NoChannel)?;
-    let mut head = request_head(request);
-    // What the process is told is the time the request has left.
-    head.head.limits.deadline = left(deadline);
-    let mut messages = vec![Message::control(Control::Run(head))];
-    if let boundary::RequestBody::Bytes(bytes) = &request.body {
-        if bytes.len() > MAX_INLINE_BODY {
-            return Err(RunFailure::Refused(SubmitError::Stopped));
-        }
-        // The pieces share the request's bytes: `Bytes` is counted, not copied.
-        messages.extend(wire::pieces(bytes));
-    }
-    let response = wire::ask(&mut sender, Route::Run, messages, deadline).await?;
-    match response.status() {
-        StatusCode::OK => Ok(response.into_body()),
-        StatusCode::CONFLICT => Err(RunFailure::Refused(SubmitError::NotLoaded)),
-        StatusCode::SERVICE_UNAVAILABLE => {
-            let retry_after = response
-                .headers()
-                .get(hyper::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<u64>().ok());
-            Err(RunFailure::Refused(match retry_after {
-                Some(seconds) => SubmitError::RetryAfter(seconds),
-                None => SubmitError::Busy,
-            }))
-        }
-        status => Err(ExchangeError::Refused(status).into()),
-    }
-}
-
-/// Reads a request's events from the process and gives them to the runner,
-/// every one of them, waiting for room. Ends with the request.
-async fn receive_events(
-    process: Arc<EngineProcess>,
-    slot: Arc<RequestSlot>,
-    lease: Lease,
-    mut stream: RecvStream,
-    until: Instant,
-) {
-    enum Over {
-        Ended,
-        RunnerGone,
-        Broken,
-        Limit,
-    }
-    let mut reader = FrameReader::new(MAX_FRAME_BYTES);
-    let over = loop {
-        match timeout_at(until, reader.next(&mut stream)).await {
-            Ok(Ok(Some(Message {
-                frame: Frame::Event(event),
-                bytes,
-            }))) => {
-                if let Some(calls) = event.calls() {
-                    slot.note_calls(calls);
-                    continue;
-                }
-                // An answer's body made whole follows its head in pieces,
-                // bounded as a request's body is.
-                let bytes = match event.body_length() {
-                    None => bytes,
-                    Some(length) if !bytes.is_empty() || length > MAX_INLINE_BODY => {
-                        break Over::Broken;
-                    }
-                    Some(length) => {
-                        match timeout_at(until, wire::read_pieces(&mut reader, &mut stream, length))
-                            .await
-                        {
-                            Ok(Ok(body)) => body,
-                            Ok(Err(_)) => break Over::Broken,
-                            Err(_) => break Over::Limit,
-                        }
-                    }
-                };
-                let Ok(event) = event.join(bytes) else {
-                    break Over::Broken;
-                };
-                if matches!(event, EngineMessage::Ended(_)) {
-                    // The request's end is said when the program has decided
-                    // every call the request made while it was in flight, so
-                    // that each has its record before the request's own
-                    // (blackbox/CONTRACT.md, "A call the code made is
-                    // decided, awaited or not"). A call the code awaited is
-                    // decided already; nothing is waited for then.
-                    slot.calls_decided(until.min(Instant::now() + LATE_CALLS_WAIT))
-                        .await;
-                    slot.end(event);
-                    break Over::Ended;
-                }
-                if !slot.deliver(event).await {
-                    break Over::RunnerGone;
-                }
-            }
-            Ok(_) => break Over::Broken,
-            Err(_) => break Over::Limit,
-        }
-    };
-    match over {
-        Over::Ended | Over::RunnerGone => process.remove_request(&slot.request),
-        Over::Limit => {
-            slot.end(EngineMessage::Ended(EngineEnd::Failed));
-            process.remove_request(&slot.request);
-        }
-        // The process closed the stream without saying how the request ended:
-        // it is not right. It ends, and takes the request with it.
-        Over::Broken => {
-            if !slot.is_terminal() {
-                process.fault(
-                    FaultKind::ExchangeFailed,
-                    "the request's events ended without saying how the request ended",
-                );
-            }
-        }
-    }
-    drop(lease);
-}
-
-// ---- What the engine process asks of the program ---------------------------------------
-
-async fn serve_operations(
-    mut connection: h2::server::Connection<Box<dyn Channel>, Bytes>,
-    process: Arc<EngineProcess>,
-    expected: Arc<EngineConfig>,
-    hello: watch::Sender<FirstWord>,
-) {
-    let mut handlers = JoinSet::new();
-    // The order the streams were opened in, which is the order the calls
-    // were made in: kept until each call is admitted.
-    let line = wire::Line::default();
-    loop {
-        tokio::select! {
-            accepted = connection.accept() => {
-                let (request, sender) = match accepted {
-                    Some(Ok(accepted)) => accepted,
-                    Some(Err(error)) => {
-                        process.fault(
-                            FaultKind::ChannelFailed,
-                            format!("the operations channel failed: {error}"),
-                        );
-                        break;
-                    }
-                    None => {
-                        process.fault(
-                            FaultKind::ChannelClosed,
-                            "the operations channel ended",
-                        );
-                        break;
-                    }
-                };
-                let process = Arc::clone(&process);
-                let expected = Arc::clone(&expected);
-                let hello = hello.clone();
-                let turn = line.join();
-                handlers.spawn(async move {
-                    handle_operation(request, sender, process, expected, hello, turn).await;
-                });
-            }
-            Some(_) = handlers.join_next(), if !handlers.is_empty() => {}
-        }
-    }
-    handlers.shutdown().await;
-}
-
-async fn handle_operation(
-    request: Request<RecvStream>,
-    mut response_sender: h2::server::SendResponse<Bytes>,
-    process: Arc<EngineProcess>,
-    expected: Arc<EngineConfig>,
-    hello: watch::Sender<FirstWord>,
-    turn: wire::Turn,
-) {
-    let route = Route::of(request.uri().path());
-    let mut input = request.into_body();
-    let mut reader = FrameReader::new(MAX_CONTROL_BYTES);
-    let first = timeout(FIRST_WORD_WAIT, reader.next(&mut input)).await;
-    let Ok(Ok(Some(Message {
-        frame: Frame::Control(control),
-        ..
-    }))) = first
-    else {
-        let _sent = wire::send_status(&mut response_sender, StatusCode::BAD_REQUEST);
-        return;
-    };
-    // Every question but a call is small: it is read to its end before it is
-    // answered, so that the answer never comes before its question has ended.
-    if !matches!(control, Control::Invoke { .. })
-        && wire::read_end(&mut reader, &mut input, FIRST_WORD_WAIT)
-            .await
-            .is_err()
-    {
-        let _sent = wire::send_status(&mut response_sender, StatusCode::BAD_REQUEST);
-        return;
-    }
-    // Only a call keeps its turn: any other question passes it at once.
-    let mut turn = Some(turn);
-    if !matches!(control, Control::Invoke { .. }) {
-        turn = None;
-    }
-    match control {
-        Control::Hello { version } if route == Some(Route::Hello) => {
-            if version != wire::PROTOCOL_VERSION {
-                let _sent = wire::send_status(&mut response_sender, StatusCode::UPGRADE_REQUIRED);
-                return;
-            }
-            let deadline = Instant::now() + Duration::from_secs(2);
-            // Said once, when the process begins: the one copy of the config.
-            let reply = Message::reply(Reply::Hello(EngineConfig::clone(&expected)));
-            if matches!(
-                wire::respond(&mut response_sender, reply, deadline).await,
-                Ok(Written::Done)
-            ) {
-                hello.send_replace(FirstWord::Said);
-            }
-        }
-        Control::Invoke { call, bodies } if route == Some(Route::Invoke) => {
-            if bodies.len() > MAX_BODIES_PER_CALL {
-                let _sent = wire::send_status(&mut response_sender, StatusCode::BAD_REQUEST);
-                return;
-            }
-            let Some(slot) = request_slot(&process, &call.request) else {
-                let _sent = wire::send_status(&mut response_sender, StatusCode::NOT_FOUND);
-                return;
-            };
-            handle_invoke(call, bodies, slot, input, reader, response_sender, turn).await;
-        }
-        Control::TakeBody {
-            request,
-            stream,
-            remaining,
-        } if route == Some(Route::TakeBody) => {
-            let Some(slot) = request_slot(&process, &request) else {
-                let _sent = wire::send_status(&mut response_sender, StatusCode::NOT_FOUND);
-                return;
-            };
-            let deadline = request_deadline(remaining);
-            let Ok(mut output) = wire::begin(&mut response_sender) else {
-                return;
-            };
-            let mut source = slot.program.take_body(stream, remaining).await;
-            loop {
-                // A source that closed without a word, or the request's time
-                // past, is a source gone: never a failure of the body.
-                let message = match timeout_at(deadline, source.recv()).await {
-                    Ok(Some(message)) => message,
-                    Ok(None) | Err(_) => BodyMessage::Gone,
-                };
-                let terminal = !matches!(message, BodyMessage::Chunk(_));
-                if let BodyMessage::Chunk(bytes) = &message
-                    && bytes.len() > MAX_BODY_CHUNK
-                {
-                    output.reset(h2::Reason::PROTOCOL_ERROR);
-                    return;
-                }
-                // The body's end is the last message and ends the stream.
-                let wire::BodyParts { head, bytes } = BodyHead::split(message);
-                let message = Message::with(Frame::BodyMessage(head), bytes);
-                let part = if terminal { Part::Last } else { Part::More };
-                if !matches!(
-                    output.put(&message, part, deadline).await,
-                    Ok(Written::Done)
-                ) || terminal
-                {
-                    return;
-                }
-            }
-        }
-        Control::CancelBody { request, stream } if route == Some(Route::CancelBody) => {
-            if let Some(slot) = request_slot(&process, &request) {
-                slot.program.cancel_body(stream);
-                let _written = wire::respond(
-                    &mut response_sender,
-                    Message::reply(Reply::Acknowledged),
-                    slot.limit,
-                )
-                .await;
-            } else {
-                let _sent = wire::send_status(&mut response_sender, StatusCode::NOT_FOUND);
-            }
-        }
-        Control::EndPuts { request } if route == Some(Route::EndPuts) => {
-            if let Some(slot) = request_slot(&process, &request) {
-                slot.program.end_puts().await;
-                let _written = wire::respond(
-                    &mut response_sender,
-                    Message::reply(Reply::Acknowledged),
-                    slot.limit,
-                )
-                .await;
-            } else {
-                let _sent = wire::send_status(&mut response_sender, StatusCode::NOT_FOUND);
-            }
-        }
-        _ => {
-            let _sent = wire::send_status(&mut response_sender, StatusCode::BAD_REQUEST);
-        }
-    }
-}
-
-fn request_slot(process: &EngineProcess, request: &str) -> Option<Arc<RequestSlot>> {
-    process
-        .requests
-        .lock()
-        .get(request)
-        .cloned()
-        .filter(|slot| !slot.terminal.load(Ordering::Acquire))
-}
-
-/// A call's arguments, parsed. Arguments of more than a window are parsed
-/// where they do not hold an async worker.
-async fn parse_arguments(bytes: Bytes) -> Option<Open> {
-    const PARSED_IN_PLACE: usize = 64 * 1024;
-    if bytes.len() <= PARSED_IN_PLACE {
-        return crate::open::read_any(&bytes).ok();
-    }
-    tokio::task::spawn_blocking(move || crate::open::read_any(&bytes).ok())
-        .await
-        .ok()
-        .flatten()
-}
-
-/// How long the exchange of a call whose request's time is over stays open
-/// for its operation's answer: a bound on a fault of the program's own, not
-/// on Application code. An operation still under way at its request's end
-/// is given up then (blackbox/CONTRACT.md, "Limits per request: When a
-/// request ends, what it left under way is ended"): a statement is
-/// cancelled, ended from outside past the grace (`executor::GRACE`, 2 s),
-/// which takes at most `executor::END_FROM_OUTSIDE` (5 s); a put and an
-/// outbound call end at once. Its entry is written then. This is that, with
-/// room: past it the exchange is let go (the operation's own task, which
-/// holds what the call holds, is the gateway's and ends by itself). Until
-/// stage B of the ticket on limits per request it was 60 seconds, the
-/// operation's own time.
-const OPERATION_GRACE: Duration = Duration::from_secs(15);
-
-/// Whether an invoke exchange's answer has been written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Answered {
-    Not,
-    Yes,
-}
-
-/// What handing one body message to its consumer came to: delivered, the
-/// consumer gone (the message back), or the time up.
-type Delivered =
-    Result<Result<(), mpsc::error::SendError<BodyMessage>>, tokio::time::error::Elapsed>;
-
-/// One body message on its way to its consumer, within a time: the one
-/// waiting at a time on an invoke exchange.
-struct Delivery {
-    /// The body's index among the call's.
-    index: usize,
-    sending: std::pin::Pin<Box<dyn std::future::Future<Output = Delivered> + Send>>,
-}
-
-impl Delivery {
-    fn start(
-        index: usize,
-        sender: mpsc::Sender<BodyMessage>,
-        message: BodyMessage,
-        until: Instant,
-    ) -> Self {
-        Self {
-            index,
-            sending: Box::pin(async move { timeout_at(until, sender.send(message)).await }),
-        }
-    }
-}
-
-/// The program's side of one body of a call: where the pieces the engine
-/// process sends go, and whether more are due.
-struct BodyFeed {
-    /// Where the pieces go; `None` once the body's consumer is gone, or the
-    /// body has none (it carries no chunks).
-    sender: Option<mpsc::Sender<BodyMessage>>,
-    /// More messages of this body are due from the engine process.
-    due: bool,
-}
-
-impl BodyFeed {
-    /// More of this body is due, and its consumer still wants it.
-    fn wanted(&self) -> bool {
-        self.due
-            && self
-                .sender
-                .as_ref()
-                .is_some_and(|sender| !sender.is_closed())
-    }
-
-    /// Starts handing `message` to the body's consumer, within `until`;
-    /// none when the body has no consumer any more (its message is read
-    /// from the stream and dropped).
-    fn deliver(&self, index: usize, message: BodyMessage, until: Instant) -> Option<Delivery> {
-        // A sender is a handle on the channel, cloned for the one delivery.
-        let sender = self.sender.clone()?;
-        Some(Delivery::start(index, sender, message, until))
-    }
-
-    /// What a delivery came to. Delivered: a terminal message ends the
-    /// body. The consumer gone, or the message not taken within the
-    /// request's time: the body is done with for good (its consumer sees its
-    /// source gone, and nothing after the message not taken ever reaches
-    /// it); the call's other bodies go on.
-    fn settle(&mut self, delivered: &Delivered) {
-        match delivered {
-            Ok(Ok(())) => {
-                if !self.due {
-                    self.sender = None;
-                }
-            }
-            Ok(Err(_)) | Err(_) => self.sender = None,
-        }
-    }
-}
-
-/// One host call. Its head says how large its arguments are and the program
-/// decides on that alone: it answers the call without having read the
-/// arguments, or tells the engine process to send them. The answer may come
-/// before the question has ended, rightly.
-///
-/// One rule for what the call becomes when the engine process lets go of it
-/// (its request ended, or its time did): this exchange does not cut the
-/// operation; the request's end gives it up where it runs (the gateway's
-/// one signal of a request's end). It goes on until it answers, bounded
-/// past the request's limit by [`OPERATION_GRACE`]; what is written to the engine process after it let
-/// go is nothing, and bodies whose pieces are not coming are not failed, for a
-/// body that stops because its request ended is not a body that failed (the
-/// operation says `request-ended` itself). The operation's task is owned: it
-/// ends with this handler.
-async fn handle_invoke(
-    head: boundary::CallHead,
-    bodies: Vec<WireBody>,
-    slot: Arc<RequestSlot>,
-    mut input: RecvStream,
-    mut reader: FrameReader,
-    mut response_sender: h2::server::SendResponse<Bytes>,
-    turn: Option<wire::Turn>,
-) {
-    let deadline = request_deadline(head.remaining);
-    let sends_arguments = matches!(
-        head.decision,
-        boundary::CallDecision::Size(_) | boundary::CallDecision::Missing
-    );
-    // The call is admitted in the order it was made in: what admission takes
-    // at once (a place among the request's open bodies) is taken in that
-    // order, and the call after this one goes on when this one's admission
-    // has taken what it takes without waiting.
-    let mut turn = turn;
-    if let Some(turn) = turn.as_mut() {
-        turn.wait(deadline).await;
-    }
-    let admitted = {
-        let mut admission = std::pin::pin!(slot.program.admit(&head));
-        let first = std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(std::future::Future::poll(admission.as_mut(), cx))
-        })
-        .await;
-        drop(turn);
-        match first {
-            std::task::Poll::Ready(admitted) => Ok(admitted),
-            std::task::Poll::Pending => timeout_at(deadline, admission).await,
-        }
-    };
-    let permit = match admitted {
-        Ok(Admission::Take(permit)) => permit,
-        Ok(Admission::Answer(answer)) => {
-            // Answered at its head: no body of the call was asked for.
-            let answer = boundary::CallAnswer::with_every(
-                answer,
-                bodies.len(),
-                boundary::BodyFate::HandedBack,
-            );
-            let _written = wire::respond(
-                &mut response_sender,
-                Message::reply(Reply::Answer(answer)),
-                deadline,
-            )
-            .await;
-            return;
-        }
-        Err(_) => {
-            let _sent = wire::send_status(&mut response_sender, StatusCode::GATEWAY_TIMEOUT);
-            return;
-        }
-    };
-    let Ok(mut output) = wire::begin(&mut response_sender) else {
-        return;
-    };
-    let mut input_ended = !sends_arguments;
-    let mut args = Open::default();
-    if sends_arguments {
-        if !matches!(
-            output
-                .put(&Message::reply(Reply::Go), Part::More, deadline)
-                .await,
-            Ok(Written::Done)
-        ) {
-            return;
-        }
-        let arguments = match timeout_at(deadline, reader.next(&mut input)).await {
-            Ok(Ok(Some(Message {
-                frame: Frame::Arguments,
-                bytes,
-            }))) => parse_arguments(bytes).await,
-            Ok(_) | Err(_) => None,
-        };
-        let Some(arguments) = arguments else {
-            output.reset(h2::Reason::PROTOCOL_ERROR);
-            return;
-        };
-        args = arguments;
-    }
-
-    let (reply_sender, mut replies) = mpsc::channel(MAX_BODIES_PER_CALL + 1);
-    let mut handoff_tasks = JoinSet::new();
-    let mut call_bodies = Vec::with_capacity(bodies.len());
-    let mut feeds = Vec::with_capacity(bodies.len());
-
-    for (index, body) in bodies.into_iter().enumerate() {
-        let (handoff_sender, handoff_receiver) = oneshot::channel();
-        let (chunk_sender, chunk_receiver) = mpsc::channel(17);
-        feeds.push(BodyFeed {
-            sender: body.carries_chunks.then_some(chunk_sender),
-            due: body.carries_chunks,
-        });
-        call_bodies.push(CallBody {
-            description: body.description,
-            chunks: body.carries_chunks.then_some(chunk_receiver),
-            handoff: Some(handoff_sender),
-        });
-        let replies = reply_sender.clone();
-        handoff_tasks.spawn(async move {
-            if let Ok(handoff) = handoff_receiver.await {
-                let _sent = replies.send(Reply::Handoff { index, handoff }).await;
-            }
-        });
-    }
-    drop(reply_sender);
-
-    let call = boundary::BindingCall { head, args, permit };
-    let program = Arc::clone(&slot.program);
-    let (answer_sender, mut answer_receiver) = oneshot::channel();
-    // The operation's task: owned here, so that it ends with this handler.
-    let _invoke = OwnedTask::spawn(async move {
-        let answer = program.invoke_said(call, call_bodies).await;
-        let _sent = answer_sender.send(answer);
-    });
-
-    let mut answer = None;
-    // What the program holds for the answer (a result's place among the
-    // results held), given back once the answer is written or the exchange
-    // is given up: when this handler ends at the latest.
-    let mut held_for_answer = None;
-    let mut invoke_done = false;
-    let mut answered = Answered::Not;
-    let mut malformed = false;
-    // The engine process let go of the exchange (its request ended, its time
-    // passed, or the stream broke): nothing is written to it, nothing more is
-    // read from it, and the operation goes on.
-    let mut engine_gone = false;
-    // The bound on this handler: the request's limit while it is under way,
-    // then what the operation is given to end.
-    let mut until = deadline;
-    let mut past_limit = false;
-    // The one body message being handed to its consumer, if any: no frame
-    // is read while it waits (the consumer's room is the exchange's), and
-    // the answer and the replies are not made to wait for it.
-    let mut delivery: Option<Delivery> = None;
-    loop {
-        if engine_gone {
-            // The engine process let go of the exchange: the bodies it was
-            // still sending will not come. Their readers are let go now, and
-            // see their sources gone (a closed channel), which an operation
-            // takes as given up with its request, never as a failed body.
-            delivery = None;
-            for feed in &mut feeds {
-                feed.sender = None;
-            }
-        }
-        if malformed {
-            break;
-        }
-        if invoke_done && handoff_tasks.is_empty() && answered == Answered::Not {
-            if !engine_gone {
-                while let Ok(reply) = replies.try_recv() {
-                    match output.put(&Message::reply(reply), Part::More, until).await {
-                        Ok(Written::Done) => {}
-                        Ok(Written::Closed) => {
-                            engine_gone = true;
-                            break;
-                        }
-                        Err(_) => {
-                            malformed = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if !engine_gone && !malformed {
-                // The answer is the last message the program writes on the
-                // exchange, said when it is known: not when the question
-                // has ended (a put the host has answered with an error
-                // settles the code's promise at once).
-                if let Some(answer) = answer.take()
-                    && output
-                        .put(&Message::reply(Reply::Answer(answer)), Part::Last, until)
-                        .await
-                        .is_err()
-                {
-                    malformed = true;
-                }
-            }
-            // Written, or not to be: what was held for it is given back.
-            drop(held_for_answer.take());
-            answered = Answered::Yes;
-            continue;
-        }
-        // Answered, and every body the call sends has ended (its end, its
-        // failure, its source gone), will not come, or is wanted by nobody
-        // (a body the call did not take: its consumer let go before the
-        // answer, and the engine process is told by the exchange's end, so
-        // that the code's stream is not drained for nothing): the exchange
-        // is over.
-        // A body still being sent when the answer came goes on to its end
-        // (blackbox/CONTRACT.md, "Outbound calls", "Time").
-        if answered == Answered::Yes
-            && (engine_gone
-                || (delivery.is_none() && (input_ended || !feeds.iter().any(BodyFeed::wanted))))
-        {
-            break;
-        }
-        tokio::select! {
-            frame = reader.next(&mut input), if !input_ended && !engine_gone && delivery.is_none() => {
-                match frame {
-                    Ok(Some(Message { frame: Frame::Body { index, message: head }, bytes })) => {
-                        let Ok(message) = head.join(bytes) else {
-                            malformed = true;
-                            continue;
-                        };
-                        let Some(feed) = feeds.get_mut(index) else {
-                            malformed = true;
-                            continue;
-                        };
-                        if !feed.due {
-                            malformed = true;
-                            continue;
-                        }
-                        match &message {
-                            BodyMessage::Chunk(bytes) if bytes.len() <= MAX_BODY_CHUNK => {}
-                            BodyMessage::Chunk(_) => {
-                                malformed = true;
-                                continue;
-                            }
-                            BodyMessage::End | BodyMessage::Failure(_) | BodyMessage::Gone => {
-                                feed.due = false;
-                            }
-                        }
-                        // A body whose consumer is gone, or that was cut, is
-                        // still read from the stream, to its end, and what it
-                        // says is dropped.
-                        delivery = feed.deliver(index, message, until);
-                    }
-                    Ok(Some(_)) => {
-                        malformed = true;
-                    }
-                    Ok(None) => {
-                        input_ended = true;
-                        // Every body ended with its own message, or the
-                        // engine process let go of the exchange.
-                        if feeds.iter().any(|feed| feed.due) {
-                            engine_gone = true;
-                        }
-                    }
-                    Err(_) => {
-                        input_ended = true;
-                        engine_gone = true;
-                    }
-                }
-            }
-            delivered = async {
-                match delivery.as_mut() {
-                    Some(delivery) => delivery.sending.as_mut().await,
-                    None => std::future::pending().await,
-                }
-            }, if delivery.is_some() => {
-                let index = delivery.take().map_or(usize::MAX, |delivery| delivery.index);
-                if let Some(feed) = feeds.get_mut(index) {
-                    feed.settle(&delivered);
-                }
-            }
-            result = &mut answer_receiver, if !invoke_done => {
-                invoke_done = true;
-                // The operation's task ended without an answer: what it did
-                // with the bodies is not known, so they stay the call's.
-                let boundary::HeldAnswer { answer: said, held } = result.unwrap_or_else(|_| {
-                    boundary::HeldAnswer::bare(boundary::CallAnswer::with_every(
-                        boundary::unavailable_answer(),
-                        feeds.len(),
-                        boundary::BodyFate::Kept,
-                    ))
-                });
-                answer = Some(said);
-                held_for_answer = held;
-            }
-            Some(reply) = replies.recv(), if !engine_gone && answered == Answered::Not => {
-                match output.put(&Message::reply(reply), Part::More, until).await {
-                    Ok(Written::Done) => {}
-                    Ok(Written::Closed) => engine_gone = true,
-                    Err(_) => malformed = true,
-                }
-            }
-            Some(_) = handoff_tasks.join_next(), if !handoff_tasks.is_empty() => {}
-            () = tokio::time::sleep_until(until) => {
-                if past_limit {
-                    break;
-                }
-                // The request's limit: the engine process has let go, and the
-                // operation is given its own time to end. A message still
-                // waiting for its consumer is not delivered, and its body is
-                // cut (above).
-                past_limit = true;
-                engine_gone = true;
-                until = deadline
-                    .checked_add(OPERATION_GRACE)
-                    .unwrap_or(deadline);
-            }
-        }
-    }
-    handoff_tasks.abort_all();
-    handoff_tasks.shutdown().await;
-    if malformed {
-        output.reset(h2::Reason::PROTOCOL_ERROR);
-    }
-}
-
 /// The deadline of a request that has `remaining` left, by this process's
 /// clock.
 fn request_deadline(remaining: Duration) -> Instant {
@@ -2428,53 +1402,8 @@ fn request_deadline(remaining: Duration) -> Instant {
 
 #[cfg(test)]
 mod tests {
-    use super::{BodyFeed, SaidTail, retry_seconds};
-    use bytes::Bytes;
+    use super::{SaidTail, retry_seconds};
     use std::time::Duration;
-    use tokio::sync::mpsc;
-    use tokio::time::Instant;
-    use vibe_protocol::boundary::BodyMessage;
-
-    /// A body message its consumer does not take within the request's time
-    /// ends that body: the consumer reads what it was given before, then
-    /// its source gone, and nothing sent after the hole ever reaches it.
-    #[tokio::test(start_paused = true)]
-    async fn a_message_not_taken_in_time_ends_its_body_for_good() {
-        let (sender, mut receiver) = mpsc::channel(1);
-        let mut feed = BodyFeed {
-            sender: Some(sender),
-            due: true,
-        };
-        let until = Instant::now() + Duration::from_secs(5);
-        let chunk = |text: &'static str| BodyMessage::Chunk(Bytes::from_static(text.as_bytes()));
-
-        // The first fills the consumer's room.
-        let mut first = feed.deliver(0, chunk("a"), until).expect("a consumer");
-        let delivered = first.sending.as_mut().await;
-        feed.settle(&delivered);
-        assert!(feed.sender.is_some());
-
-        // The second waits for room that never comes; the time passes.
-        let mut second = feed.deliver(0, chunk("b"), until).expect("a consumer");
-        let delivered = second.sending.as_mut().await;
-        assert!(delivered.is_err(), "the time passed: {delivered:?}");
-        drop(second);
-        feed.settle(&delivered);
-
-        // What comes after the hole is read from the stream and dropped.
-        assert!(feed.deliver(0, chunk("c"), until).is_none());
-        assert!(feed.deliver(0, BodyMessage::End, until).is_none());
-
-        // The consumer reads the prefix, then its source gone.
-        let mut read = Vec::new();
-        while let Some(message) = receiver.recv().await {
-            read.push(message);
-        }
-        assert!(
-            matches!(read.as_slice(), [BodyMessage::Chunk(bytes)] if bytes.as_ref() == b"a"),
-            "{read:?}"
-        );
-    }
 
     #[test]
     fn retry_after_rounds_up_to_a_whole_second() {

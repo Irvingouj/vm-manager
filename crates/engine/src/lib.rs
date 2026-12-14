@@ -9,6 +9,7 @@
 //! answers on standard error. [`has_startup_snapshot`] answers `vibe
 //! --version`.
 
+mod call_bounds;
 mod child;
 mod glue;
 mod host;

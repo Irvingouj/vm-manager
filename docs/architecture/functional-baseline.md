@@ -161,3 +161,21 @@ Medians and ranges in milliseconds, with the order reversed on successive pairs 
 The repeat still showed a higher median. A private Postgres server log showed two separate platform connections for a successful comparison and the fresh read after it. The final change avoids that second connection. The same log verifies the two reads remain separate and the migration role takes its lock on a different connection. The final median was 14.7% lower than v0.1.8 in this fixture. The timing does not isolate the cause of the smaller initial difference, measure production throughput or include a lost reply.
 
 The commit tests hold the reply in a private Postgres after a local commit. They check immediate settlement, deferred recovery when connections are refused, and a changed pending digest both with and without a reply. Each test checks the recorded migrations, serving Version and Change history through restart.
+
+## Engine process lifetimes
+
+For [Own engine invocation, cancellation and recovery](https://github.com/Irvingouj/vm-manager/issues/160), alternate the v0.1.8 and current debug binaries in three pairs. Run `scripts/test-capped.sh process_costs admin_disable_in_flight share_requests` with `VIBE_BIN` and `RUST_TEST_NOCAPTURE=1`. The table gives the median and the range of the three results for each build. The disable row includes all twelve held replies per build.
+
+| Observation | v0.1.8 | With owned registrations and handlers |
+| --- | --- | --- |
+| Warm median, ms | 6.428 (6.355–6.590) | 6.545 (6.441–7.082) |
+| Warm p95, ms | 7.119 (6.966–7.147) | 7.239 (7.077–7.865) |
+| Idle engine resident plus swap, bytes | 48,889,856 (48,795,648–49,201,152) | 50,053,120 (49,872,896–50,573,312) |
+| Serving process growth with 388 held requests, MiB | 19 (19–19) | 20 (19–20) |
+| Refusing the next request, ms | 0.593 (0.499–0.735) | 0.607 (0.440–0.849) |
+| Serving another Application, ms | 11.865 (11.010–12.467) | 11.505 (11.020–12.806) |
+| Disable reply to held reply, ms | 1.926 (1.428–2.042) | 1.647 (1.266–2.465) |
+
+Timing ranges overlap. The idle engine median is 1.11 MiB higher than v0.1.8 and close to the earlier 50,196,480 bytes measured for request ownership. This comparison includes all the changes since v0.1.8. Both builds served another Application while the first held its full share and admitted a retry after capacity returned.
+
+Three additional pairs repeated the [buffered heap trace](#request-ownership-and-observation). Total recorded heap changes had a median of 67,328 (66,816–67,328) on v0.1.8 and 66,048 (65,792–66,048) here. The corresponding counts of positive size changes were 36,982 (36,635–36,987) and 36,211 (36,087–36,214). These partial traces include setup and reallocations. They give a proxy for allocation activity over the whole fixture. Local logs are `/tmp/vm-functional/160-compare.log` and `160-heap.log`.

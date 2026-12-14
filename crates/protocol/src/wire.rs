@@ -1,3 +1,21 @@
+//! Each request stream hands its response sender to the handler owner.
+//!
+//! ```
+//! fn receive(mut sender: h2::server::SendResponse<bytes::Bytes>) {
+//!     let mut handlers = vibe_protocol::wire::Handlers::requests();
+//!     handlers.accept(sender, |_sender| async {});
+//! }
+//! ```
+//!
+//! A caller cannot bypass admission by spawning directly on the task set.
+//!
+//! ```compile_fail,E0616
+//! fn receive(mut sender: h2::server::SendResponse<bytes::Bytes>) {
+//!     let mut handlers = vibe_protocol::wire::Handlers::requests();
+//!     handlers.tasks.spawn(async {});
+//! }
+//! ```
+//!
 //! The bounded wire format shared by the program and the engine process.
 //!
 //! Each channel is an HTTP/2 connection and each exchange one stream of it.
@@ -29,6 +47,7 @@ use h2::{RecvStream, SendStream};
 use hyper::{Request, Response, StatusCode, Version};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 
 use crate::application_name::ApplicationName;
@@ -149,6 +168,59 @@ fn operation_streams(config: &EngineConfig) -> u32 {
     u32::try_from(streams)
         .unwrap_or(u32::MAX)
         .clamp(REQUEST_STREAMS, MOST_OPERATION_STREAMS)
+}
+
+/// A stream reset frees the HTTP/2 place immediately. Its handler keeps
+/// a place here until it finishes, including any cleanup after the reset.
+pub struct Handlers {
+    tasks: JoinSet<()>,
+    limit: usize,
+}
+
+impl Handlers {
+    pub fn requests() -> Self {
+        Self::new(REQUEST_STREAMS)
+    }
+
+    pub fn operations(config: &EngineConfig) -> Self {
+        Self::new(operation_streams(config))
+    }
+
+    fn new(limit: u32) -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            limit: usize::try_from(limit).unwrap_or(usize::MAX),
+        }
+    }
+
+    /// Never wait for capacity here. Pending work may need the same
+    /// connection driven before it can finish.
+    pub fn accept<F>(
+        &mut self,
+        mut sender: SendResponse<Bytes>,
+        make: impl FnOnce(SendResponse<Bytes>) -> F,
+    ) where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        if self.tasks.len() >= self.limit {
+            while self.tasks.try_join_next().is_some() {}
+            if self.tasks.len() >= self.limit {
+                let _sent = send_status(&mut sender, StatusCode::SERVICE_UNAVAILABLE);
+                return;
+            }
+        }
+        self.tasks.spawn(make(sender));
+    }
+
+    /// Reap one completed handler alongside accepting the next stream.
+    /// No tasks disables this branch of the caller's select.
+    pub async fn reap(&mut self) -> Option<()> {
+        self.tasks.join_next().await.map(|_| ())
+    }
+
+    pub async fn shutdown(mut self) {
+        self.tasks.shutdown().await;
+    }
 }
 
 /// The program's end of the requests channel, and the engine process's end of

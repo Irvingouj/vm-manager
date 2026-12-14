@@ -43,9 +43,6 @@ const NOT_READ: [&str; 0] = [];
 /// `engine/src/host.rs`'s is the vendored `OperationsHandler::handle_fetch`'s
 /// signature (`OpFuture<Result<HttpResponse, String>>`), which the engine
 /// implements to refuse (a fetch of the program is a binding call).
-/// `engine/src/local.rs`'s is the vendored runtime's too: the
-/// `call_args::Reservation` trait's `reserve` answers
-/// `Result<Option<u64>, &'static str>` (the word of the bound refused).
 ///
 /// The `FromSql` impls of an enum that reads itself from a column (AGENTS.md,
 /// rule 16; ADR 0032): the trait fixes `Box<dyn Error + Sync + Send>` as the
@@ -65,11 +62,10 @@ const NOT_READ: [&str; 0] = [];
 /// nullable `timestamptz` where an infinite value reads as none) and `Day`'s
 /// `from_sql` (a `date`), 6; what the box holds is a `TimestampError` or the
 /// protocol's own error.
-const RESULTS_ALLOWED: [(&str, usize); 6] = [
+const RESULTS_ALLOWED: [(&str, usize); 5] = [
     ("crates/protocol/src/boundary.rs", 1),
     ("crates/vibe/src/calendar.rs", 6),
     ("crates/engine/src/host.rs", 1),
-    ("crates/engine/src/local.rs", 1),
     ("crates/protocol/src/words.rs", 1),
     ("crates/vibe/src/words.rs", 4),
 ];

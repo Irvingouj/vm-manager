@@ -1004,3 +1004,120 @@ fn a_statement_running_when_its_code_ends_its_engine_process_for_memory_is_not_l
         &failures,
     );
 }
+
+/// Hold the old operations' final log writes until two Users have work
+/// in the replacement process. Even while red, only four requests have
+/// two calls of 8 MiB outstanding (the Application's 64 MiB share), each
+/// statement sleeps at most eight seconds and the program has the usual cap.
+#[test]
+fn late_cancellation_of_full_argument_reservations_leaves_the_replacement_serving_its_users() {
+    use blackbox::expect::assert_whoami;
+    use blackbox::host_call::{APP, CALL_BOUND, Calls, assert_taken, call, quick, sleeper, times};
+    use blackbox::people::{ann, carol, dana};
+    use blackbox::wait::eventually_every;
+
+    let _lock = locked();
+    let h = Calls::start_capped(MEMORY_CAP_MIB);
+    let vm = &h.own.vm;
+    let old = engine::engine_of(vm, APP);
+    let sleepers = json!({"calls":[times(sleeper(8, CALL_BOUND), 2)]});
+    let who = call("whoami", json!({"undefined":true}));
+    let fresh = json!({"held":[who], "settleMs":1000, "awaitHeld":true,
+                       "after":[quick(CALL_BOUND), who]});
+    let poll = Duration::from_millis(20);
+    let (lost, served) = std::thread::scope(|scope| {
+        let old_work = [alice(), bob(), carol(), dana()].map(|user| {
+            scope.spawn(|| {
+                let response = h.send(&user, "/together", &sleepers);
+                (user, response)
+            })
+        });
+        assert!(eventually_every(BEGUN_WITHIN, poll, || {
+            h.own
+                .log()
+                .iter()
+                .filter(|e| e["operation"] == "query" && e["outcome"] == "unfinished")
+                .count()
+                == 8
+        }));
+        // Only this test's platform database. Do not wait on a
+        // connection left idle if a sender fails while the lock is held.
+        let log = blackbox::admin::platform_sql(vm);
+        log.batch("BEGIN; SET LOCAL lock_timeout='2s'; SET LOCAL idle_in_transaction_session_timeout='7s'");
+        assert_eq!(
+            log.batch("SELECT 1 FROM operation_log WHERE operation = 'query' FOR UPDATE")
+                .len(),
+            8
+        );
+        engine::signal_engine(vm, old, "KILL");
+        let ended = engine::wait_for_ended(vm, APP, 1, ANSWERED_WITHIN);
+        assert_eq!(ended[0]["requests"], old_work.len());
+        let (probe, _) =
+            engine::get_honouring_retry_after(vm, APP, "/", &ann(), SETTLED_WITHIN).unwrap();
+        probe.expect_status(200);
+        let new_work = [ann(), wanda()].map(|user| {
+            scope.spawn(|| {
+                let response = h.send(&user, "/hold", &fresh);
+                (user, response)
+            })
+        });
+        let overlapping = eventually_every(Duration::from_secs(2), poll, || {
+            let calls = host_calls(vm, APP, &["whoami"]);
+            [ann(), wanda()]
+                .iter()
+                .all(|u| calls.iter().any(|r| r["user"] == u.id))
+                && new_work.iter().all(|request| !request.is_finished())
+                && log
+                    .value(
+                        "SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+                    AND pg_backend_pid() = ANY(pg_blocking_pids(pid)) LIMIT 1",
+                    )
+                    .is_some()
+        });
+        log.batch("ROLLBACK");
+        assert!(
+            overlapping,
+            "old operations should be settling while the replacement serves"
+        );
+        (
+            old_work.map(|t| t.join().unwrap()),
+            new_work.map(|t| t.join().unwrap()),
+        )
+    });
+    for (user, response) in lost {
+        assert_eq!(response.status, 500);
+        let entries = h.own.entries_of(&response);
+        assert_eq!(entries.len(), 2);
+        for entry in entries {
+            assert_eq!(entry["user"], user.id);
+            assert_eq!(entry["outcome"], "failed");
+            assert_eq!(entry["error"], "request-ended");
+        }
+    }
+    for (user, response) in served {
+        let body = response.expect_status(200).json();
+        for result in [&body["heldAll"][0], &body["after"][1]] {
+            assert_whoami(
+                &result["answer"],
+                &user,
+                APP,
+                1,
+                &response.request_id(),
+                "replacement",
+            );
+        }
+        assert_taken(
+            &body["after"][0],
+            "query",
+            "large arguments after interruption",
+        );
+        let entries = h.own.entries_of(&response);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["user"], user.id);
+        assert_eq!(entries[0]["outcome"], "allowed");
+    }
+    let started = processes_started(vm, APP);
+    assert_eq!(started.len(), 2);
+    assert_ne!(started[0], started[1]);
+    assert_eq!(u64::from(engine::engine_of(vm, APP)), started[1]);
+}
