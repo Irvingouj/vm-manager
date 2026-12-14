@@ -14,7 +14,7 @@ use crate::log;
 use crate::storage::{Directory, Location};
 use crate::throttle::Throttle;
 
-use super::connection::{Connection, HeldPools, Pools};
+use super::connection::{Connection, ConnectionState, HeldPools, Pools};
 use super::holders::{HeldBy, Holders};
 use super::read_back::ReachRead;
 use super::register::StoredTexts;
@@ -57,6 +57,32 @@ pub(super) enum Reach {
     /// operation already under way keeps the one it took and finishes
     /// there.
     Storage(RwLock<Directory>),
+}
+
+/// The exact Resource and login state used to check a replacement.
+/// Only a database Resource can issue a snapshot.
+pub(crate) struct ConnectionSnapshot<'a> {
+    resource: &'a Resource,
+    before: ConnectionState,
+}
+
+impl ConnectionSnapshot<'_> {
+    pub(crate) fn served(&self) -> Option<&Connection> {
+        match &self.before {
+            ConnectionState::Served(connection) => Some(connection),
+            ConnectionState::Unserved(_) => None,
+        }
+    }
+
+    pub(super) fn resource(&self) -> &Resource {
+        self.resource
+    }
+
+    pub(super) fn unchanged(&self, stored: &[u8], vault: &crate::credentials::Vault) -> bool {
+        let current =
+            ConnectionState::read(stored, Some(vault), self.resource.id, &self.resource.name);
+        self.before.as_ref().same(current.as_ref())
+    }
 }
 
 /// A database Resource as memory holds it now.
@@ -407,31 +433,33 @@ impl Resource {
         }
     }
 
-    /// The logins memory holds now, if it serves it.
-    pub(crate) fn connection(&self) -> Option<Connection> {
+    pub(crate) fn connection_snapshot(&self) -> Option<ConnectionSnapshot<'_>> {
         let Reach::Database(state) = &self.reach else {
             return None;
         };
-        let state = state.read();
-        match &*state {
-            Database::Served { connection, .. } => Some(connection.clone()),
-            Database::Unserved(_) => None,
-        }
+        // The probe must release the lock and retain the original logins
+        // for comparison even if another request replaces them.
+        let before = match &*state.read() {
+            Database::Served { connection, .. } => ConnectionState::Served(connection.clone()),
+            Database::Unserved(unserved) => ConnectionState::Unserved(unserved.problem),
+        };
+        Some(ConnectionSnapshot {
+            resource: self,
+            before,
+        })
     }
 
-    /// Whether memory holds what a reading of the row found: the same
-    /// connection served (`Ok`), or the same reason for not serving it
-    /// (`Err`). Compared where it is held: nothing is copied.
-    pub(super) fn reached_as(&self, read: Result<&Connection, NotServed>) -> bool {
+    /// Compare a reading with memory without copying the logins.
+    pub(super) fn reached_as(&self, read: &ConnectionState) -> bool {
         let Reach::Database(state) = &self.reach else {
             return false;
         };
-        let state = state.read();
-        match (&*state, read) {
-            (Database::Served { connection, .. }, Ok(read)) => connection.same(read),
-            (Database::Unserved(unserved), Err(problem)) => unserved.problem == problem,
-            _ => false,
-        }
+        let held = state.read();
+        let current = match &*held {
+            Database::Served { connection, .. } => ConnectionState::Served(connection),
+            Database::Unserved(unserved) => ConnectionState::Unserved(unserved.problem),
+        };
+        current.same(read.as_ref())
     }
 
     /// Which logins it has, for a Platform administrator: `None` for a

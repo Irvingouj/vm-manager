@@ -86,13 +86,13 @@ use tokio::sync::Semaphore;
 use tokio_postgres::Row;
 
 use crate::calendar::Timestamp;
-use crate::credentials::{NotServed, Vault};
+use crate::credentials::Vault;
 use crate::executor;
 use crate::log;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
 use crate::storage::{Directory, Files, Location};
 
-use self::connection::sealed;
+use self::connection::{ConnectionState, sealed};
 use self::read_back::GrantOfResource;
 use self::resource::{Database, Grants, Reach, ReportedOnce, Texts, unserved};
 
@@ -540,17 +540,9 @@ impl Resources {
                 (ResourceKind::Storage, Reach::Storage(RwLock::new(backend)))
             }
             ResourceKind::Postgres => {
-                let stored = connection;
-                let reach = match &self.vault {
-                    Some(vault) if !crate::credentials::seal::is_sealed(&stored) => {
-                        // The clear form of before, which the sealing at start
-                        // did not reach in time: not served until a later
-                        // start seals it (blackbox/CONTRACT.md, "Resources
-                        // and Grants in full: At start").
-                        unserved(NotServed::NotSealed)
-                    }
-                    Some(vault) => match sealed::open(&stored, vault, id, &name) {
-                        Some(connection) => {
+                let reach =
+                    match ConnectionState::read(&connection, self.vault.as_deref(), id, &name) {
+                        ConnectionState::Served(connection) => {
                             // Copied once, as the Resource is loaded: the
                             // logins memory holds beside the pools.
                             let kept = connection.clone();
@@ -560,10 +552,8 @@ impl Resources {
                                 connection: kept,
                             }))
                         }
-                        None => unserved(NotServed::DoesNotOpen),
-                    },
-                    None => unserved(NotServed::NoSecretKey),
-                };
+                        ConnectionState::Unserved(problem) => unserved(problem),
+                    };
                 (ResourceKind::Postgres, reach)
             }
         };

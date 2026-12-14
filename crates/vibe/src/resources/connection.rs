@@ -3,6 +3,7 @@ use std::sync::Arc;
 use authz::AccessLevel;
 use serde::{Deserialize, Serialize};
 
+use crate::credentials::{NotServed, Vault};
 use crate::executor::{self, Level, Levels, Password, Source, Target};
 use crate::outbound::target::MOST_HOST_BYTES;
 
@@ -24,6 +25,52 @@ pub struct Connection {
     /// structure login"). Absent in what was stored before it existed.
     #[serde(default)]
     pub(super) structure: Option<Login>,
+}
+
+/// What the program can serve from a database Resource's row. A login
+/// check also depends on this state when the Resource needs a whole repair.
+pub(super) enum ConnectionState<C = Connection> {
+    Served(C),
+    Unserved(NotServed),
+}
+
+impl ConnectionState {
+    pub(super) fn read(
+        stored: &[u8],
+        vault: Option<&Vault>,
+        id: i64,
+        name: &crate::resource_name::ResourceName,
+    ) -> Self {
+        let Some(vault) = vault else {
+            return Self::Unserved(NotServed::NoSecretKey);
+        };
+        // A legacy clear value can only be sealed at startup or replaced
+        // in full. It must never supply a login.
+        if !crate::credentials::seal::is_sealed(stored) {
+            return Self::Unserved(NotServed::NotSealed);
+        }
+        match sealed::open(stored, vault, id, name) {
+            Some(connection) => Self::Served(connection),
+            None => Self::Unserved(NotServed::DoesNotOpen),
+        }
+    }
+
+    pub(super) fn as_ref(&self) -> ConnectionState<&Connection> {
+        match self {
+            Self::Served(connection) => ConnectionState::Served(connection),
+            Self::Unserved(problem) => ConnectionState::Unserved(*problem),
+        }
+    }
+}
+
+impl ConnectionState<&Connection> {
+    pub(super) fn same(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Served(a), Self::Served(b)) => a.same(b),
+            (Self::Unserved(a), Self::Unserved(b)) => a == b,
+            (Self::Served(_), Self::Unserved(_)) | (Self::Unserved(_), Self::Served(_)) => false,
+        }
+    }
 }
 
 /// The host of a shared database, as a Platform administrator gives it: 1 to

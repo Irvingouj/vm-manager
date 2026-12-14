@@ -859,8 +859,11 @@ impl Api {
                 }
             }
         }
-        let current = resource.connection();
-        let new = match &current {
+        let snapshot = resource
+            .connection_snapshot()
+            .ok_or(ApiError::WrongKind(WrongKind::IsStorage))?;
+        let current = snapshot.served();
+        let new = match current {
             Some(current) => resources::Connection::new(
                 match &change.host {
                     Some(host) => host.clone(),
@@ -982,12 +985,7 @@ impl Api {
         let mut unsettled = resources::Unsettled::new(&self.resources, resource);
         let written = match tokio::time::timeout(
             WRITE_ROW_WAIT,
-            self.resources.replace_connection(
-                resource.id(),
-                &resource.name,
-                current.as_ref(),
-                &new,
-            ),
+            self.resources.replace_connection(snapshot, &new),
         )
         .await
         {

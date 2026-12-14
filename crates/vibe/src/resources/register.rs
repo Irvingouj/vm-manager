@@ -17,7 +17,8 @@ use super::connection::sealed;
 use super::holders::Holders;
 use super::read_back::resource_unknown;
 use super::resource::{
-    Database, Grants, NewReach, NewResource, PULLS_AT_ONCE, Reach, ReportedOnce, Resource, Texts,
+    ConnectionSnapshot, Database, Grants, NewReach, NewResource, PULLS_AT_ONCE, Reach,
+    ReportedOnce, Resource, Texts,
 };
 use super::{
     Inserted, LocationChanged, MAX_RESOURCES, Registered, Removed, Replaced, ResourceKind,
@@ -280,13 +281,13 @@ impl Resources {
     }
 
     /// What replacing a Resource's logins came to.
-    pub async fn replace_connection(
+    pub(crate) async fn replace_connection(
         &self,
-        id: i64,
-        resource_name: &ResourceName,
-        expected: Option<&Connection>,
+        expected: ConnectionSnapshot<'_>,
         new: &Connection,
     ) -> Result<Replaced, DbError> {
+        let id = expected.resource().id;
+        let resource_name = &expected.resource().name;
         let vault = self.vault.as_ref().ok_or_else(|| {
             DbError::unexpected("a Resource's logins cannot be sealed without the key")
         })?;
@@ -306,19 +307,11 @@ impl Resources {
                     return Ok(Replaced::NoSuchResource);
                 };
                 let stored: Vec<u8> = row.try_get("connection")?;
-                if let Some(expected) = expected {
-                    // The logins as written: another replacement between the
-                    // finding and this write is `changed-meanwhile`. The row
-                    // is the very Resource held, by its id, so the seal is
-                    // bound to that id and name.
-                    let current = sealed::open(&stored, vault, id, resource_name);
-                    if !current
-                        .as_ref()
-                        .is_some_and(|current| current.same(expected))
-                    {
-                        transaction.commit().await?;
-                        return Ok(Replaced::ChangedMeanwhile);
-                    }
+                // A concurrent repair can change an unreadable row into
+                // a readable one while the login probe runs.
+                if !expected.unchanged(&stored, vault) {
+                    transaction.commit().await?;
+                    return Ok(Replaced::ChangedMeanwhile);
                 }
                 let sealed = sealed::seal(new, vault, id, resource_name).ok_or_else(|| {
                     DbError::unexpected("a Resource's connection cannot be sealed")

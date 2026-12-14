@@ -7,7 +7,6 @@ use tokio_postgres::Row;
 use tokio_postgres::error::SqlState;
 
 use crate::calendar::Finite;
-use crate::credentials::NotServed;
 use crate::log;
 use crate::platform_db::{DbError, FromRow, all, column};
 use crate::resource_name::ResourceName;
@@ -17,7 +16,7 @@ use crate::who::{EntryKind, Named};
 
 use super::register::StoredTexts;
 
-use super::connection::sealed;
+use super::connection::{ConnectionState, sealed};
 use super::holders::Holders;
 use super::resource::{Database, Granted, Grants, Resource, Unserved};
 use super::{
@@ -308,34 +307,30 @@ impl Resources {
         if row.kind != ResourceKind::Postgres {
             return None;
         }
-        let unserved = |problem: NotServed| {
-            (!resource.reached_as(Err(problem))).then(|| {
-                Database::Unserved(Unserved {
-                    problem,
-                    said: Throttle::default(),
-                })
-            })
-        };
-        let Some(vault) = &self.vault else {
-            return Some(ReachRead::Database(unserved(NotServed::NoSecretKey)?));
-        };
-        if !crate::credentials::seal::is_sealed(&row.connection) {
-            return Some(ReachRead::Database(unserved(NotServed::NotSealed)?));
+        let read = ConnectionState::read(
+            &row.connection,
+            self.vault.as_deref(),
+            resource.id,
+            &resource.name,
+        );
+        if resource.reached_as(&read) {
+            return None;
         }
-        match sealed::open(&row.connection, vault, resource.id, &resource.name) {
-            Some(connection) => {
-                if resource.reached_as(Ok(&connection)) {
-                    return None;
-                }
+        let database = match read {
+            ConnectionState::Served(connection) => {
                 // Copied once, for a Resource whose logins changed.
                 let pools =
                     connection
                         .clone()
                         .into_pools(&resource.name, &self.limits, &self.current);
-                Some(ReachRead::Database(Database::Served { pools, connection }))
+                Database::Served { pools, connection }
             }
-            None => Some(ReachRead::Database(unserved(NotServed::DoesNotOpen)?)),
-        }
+            ConnectionState::Unserved(problem) => Database::Unserved(Unserved {
+                problem,
+                said: Throttle::default(),
+            }),
+        };
+        Some(ReachRead::Database(database))
     }
 
     /// The Resource's row whole (its stored connection, texts and kind) and

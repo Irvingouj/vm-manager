@@ -5407,3 +5407,7 @@ A response carrying an unread stream keeps that stream's reader, source and canc
 Transferring the reader also transfers responsibility for ending its pumps. No other operation can take that reader, cancel another response or turn a missing terminal message into a clean end. Existing body sizes, framing, idle bounds, record attribution and refusal priorities apply.
 
 A streaming answer uses only the length of its own body. In particular, when a POST with a stated length returns the unread chunked answer from an outbound call, send that answer chunked. The POST's length is applicable only if the answer actually returns the unread request body. This applies to both returning the outbound answer and constructing a new response from its body.
+
+### Two whole repairs of a database Resource
+
+The rule for two replacements at once also covers a Resource that is not served. If two checked whole connections would both repair the same unreadable row, the first write succeeds. The later write on the stale observation is refused with `409` `changed-meanwhile`. It cannot change the first repair's logins, pools or audit. The winning login is still the one in use after restart.

@@ -22,15 +22,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::Response;
-use blackbox::api::assert_api_error;
+use blackbox::api::{Api, assert_api_error};
 use blackbox::outbound_surface::DbProxy;
 use blackbox::people::{administrator, rita, wanda};
 use blackbox::resources::{
-    Hanging, admin_resource, change_password, connections_of, drop_role, login_holding_nothing,
-    login_json, put_connection, reader_direct, sessions_of, wait_for_no_sessions, writer_direct,
+    Hanging, admin_resource, change_password, connections_of, drop_role, found_in,
+    login_holding_nothing, login_json, put_connection, reader_direct, secrets_of, sessions_of,
+    wait_for_no_sessions, writer_direct,
 };
-use blackbox::scenario::{READERS, WRITERS, assert_error_kind};
-use blackbox::sealed::{DEVOPS, Sealed, Stored};
+use blackbox::scenario::{READERS, WRITERS, assert_error_kind, op, sql_on};
+use blackbox::sealed::{BOARD, DEVOPS, Sealed, Stored};
 use blackbox::server_log::log_everything;
 use blackbox::shared_database::SharedDatabase;
 use blackbox::sql::Sql;
@@ -797,48 +798,50 @@ fn a_replacement_of_what_is_not_there_or_not_a_database_is_404_or_wrong_kind() {
     );
 }
 
+/// Start a replacement through the proxy and let another one land while
+/// the first is still checking its login. Neither check may hold a row lock.
+fn during_probe<T>(
+    admin: &Api<'_>,
+    proxy: &DbProxy,
+    first: &Value,
+    repair: impl FnOnce() -> T,
+) -> (Response, T) {
+    proxy.arm("pg_roles");
+    thread::scope(|scope| {
+        let held = scope.spawn(|| put_connection(admin, RESOURCE, first));
+        assert!(
+            wait::eventually(Duration::from_secs(8), || {
+                proxy.held() > 0 || held.is_finished()
+            }),
+            "the login probe did not reach the proxy"
+        );
+        assert!(
+            !held.is_finished(),
+            "the first check ended before its probe was held"
+        );
+        let result = repair();
+        proxy.release();
+        (held.join().unwrap(), result)
+    })
+}
+
 #[test]
 fn two_replacements_at_once_make_one_changed_meanwhile() {
     let t = Txs::start();
     let db = t.db();
     let proxy = DbProxy::start(format!("{}:{}", db.host(), db.port()).parse().unwrap());
-    // The first replacement is held in its probe (the proxy holds the
-    // statement that reads `pg_roles`), a few seconds.
-    proxy.arm("pg_roles");
     let admin = t.scenario.admin();
     let first = json!({ "host": "127.0.0.1", "port": proxy.address().port() });
     let new_write = writer_direct(db);
-    thread::scope(|scope| {
-        let held = scope.spawn(|| put_connection(&admin, RESOURCE, &first));
-        // Until the first is held, or answered (a refusal says why at once).
-        wait::within(Duration::from_secs(8), Duration::from_millis(50), || {
-            if proxy.held() == 0 && !held.is_finished() {
-                Err(())
-            } else {
-                Ok(())
-            }
-        })
-        .unwrap_or_else(|()| {
-            panic!("the harness's own check: the first check was never held at its probe")
-        });
-        if held.is_finished() {
-            let answer = held.join().unwrap();
-            panic!(
-                "expected the first replacement to be held in its probe, it was answered:\n{}",
-                answer.describe()
-            );
-        }
-        // The second lands while the first is held: a check holds no lock.
-        let second = put_connection(
+    let (first, ()) = during_probe(&admin, &proxy, &first, || {
+        put_connection(
             &admin,
             RESOURCE,
             &json!({ "write": login_json(&new_write) }),
-        );
-        second.expect_status(200);
-        proxy.release();
-        let first = held.join().unwrap();
-        assert_api_error(&first, 409, "changed-meanwhile");
+        )
+        .expect_status(200);
     });
+    assert_api_error(&first, 409, "changed-meanwhile");
     // Nothing of the first was changed; the second holds; asking again works.
     assert_eq!(who_writes(&t), Ok(new_write.role));
     assert_eq!(
@@ -846,6 +849,94 @@ fn two_replacements_at_once_make_one_changed_meanwhile() {
         json!({ "read": true, "write": true, "structure": false })
     );
     put_connection(&admin, RESOURCE, &json!({ "host": db.host() })).expect_status(200);
+}
+
+/// Observe the actual database session through the Application, keeping
+/// both role names out of diagnostics.
+fn winning_session(s: &Sealed, role: &str) -> Option<i64> {
+    let (_, answer) = s.call(
+        &rita().in_groups(&[READERS]),
+        BOARD,
+        &op(
+            "query",
+            &sql_on(
+                DEVOPS,
+                "select current_user::text as who, pg_backend_pid() as pid",
+            ),
+        ),
+    );
+    let row = &answer["ok"]["rows"][0];
+    if row[0].as_str() == Some(role) {
+        row[1].as_i64()
+    } else {
+        None
+    }
+}
+
+fn race_whole_repairs(problem: &str) {
+    let s = blackbox::resources::not_served(problem);
+    assert_eq!(
+        admin_resource(&s.admin(), DEVOPS).json()["problem"],
+        problem
+    );
+    assert_error_kind(&s.read_devops().1, "unavailable", problem);
+    let db = &s.db;
+    let winner = reader_direct(db);
+    let secrets = secrets_of(db, &[&db.reader, &winner]);
+    let proxy = DbProxy::start(format!("{}:{}", db.host(), db.port()).parse().unwrap());
+    let mut slow = db.connection(&db.reader);
+    slow["host"] = json!("127.0.0.1");
+    slow["port"] = json!(proxy.address().port());
+    let stored = Stored::of(s.platform());
+    let (stale, (accepted, sealed, pid)) = during_probe(&s.admin(), &proxy, &slow, || {
+        let accepted = put_connection(&s.admin(), DEVOPS, &db.connection(&winner));
+        assert_eq!(accepted.status, 200);
+        let pid = winning_session(&s, &winner.role).expect("the first repair is serving");
+        (accepted, stored.connection(DEVOPS).unwrap(), pid)
+    });
+
+    let accepted_records = s.vm.records_of(&accepted);
+    let stale_records = s.vm.records_of(&stale);
+    for response in [&accepted, &stale] {
+        assert!(found_in(&secrets, &response.describe()).is_empty());
+    }
+    assert!(
+        s.vm.lines()
+            .iter()
+            .all(|line| found_in(&secrets, &line.raw).is_empty())
+    );
+    let event = "resource-logins-replaced";
+    let audit = s.logged(event);
+    let preserved = stored.connection(DEVOPS).as_ref() == Some(&sealed);
+    let pool_kept = db.sessions_of(&winner.role).contains(&pid);
+    let live = winning_session(&s, &winner.role).is_some();
+    let restarted = s.restarted();
+    let durable = winning_session(&restarted, &winner.role).is_some();
+
+    assert_eq!(
+        stale.status,
+        409,
+        "{problem}: stored repair preserved={preserved}, pool kept={pool_kept}, winning login live={live}, after restart={durable}, replacements logged={}",
+        audit.len()
+    );
+    assert_api_error(&stale, 409, "changed-meanwhile");
+    assert!(preserved && pool_kept && live && durable);
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["resource"], DEVOPS);
+    assert_eq!(audit[0]["by"], administrator().id);
+    assert!(accepted_records.all.contains(&audit[0]));
+    assert!(!stale_records.all.iter().any(|r| r["event"] == event));
+    assert_eq!(unusable_records(&restarted), 0);
+}
+
+#[test]
+fn a_stale_repair_cannot_replace_a_repaired_connection_that_did_not_open() {
+    race_whole_repairs("does-not-open");
+}
+
+#[test]
+fn a_stale_repair_cannot_replace_a_repaired_connection_that_was_not_sealed() {
+    race_whole_repairs("not-sealed");
 }
 
 #[test]
