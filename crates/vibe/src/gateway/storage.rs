@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 
 use authz::AccessLevel;
 use bytes::Bytes;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use super::Guard as CallGuard;
 use super::accounting::{Audit, Intent};
@@ -59,7 +59,7 @@ use super::{
     APPLICATION_DISABLED, Activity, Decision, Failed, On, Refusal, Resolved, ResourceCalls, Said,
     malformed,
 };
-use crate::body_streams::{BodyStreams, StreamId};
+use crate::body_streams::{BodyStreams, StreamId, Taken};
 use crate::boundary::BodyMessage;
 use crate::calendar::Seconds;
 use crate::http_read::Taking;
@@ -251,16 +251,25 @@ impl Files {
         // Transfer the stream only after authorization. Another put may
         // already have taken it since the initial body check.
         let taken = if let Asked::Put {
-            body: PutBody::Native(id) | PutBody::Pumped { id, .. },
+            body: body @ (PutBody::Native(id) | PutBody::Pumped { id, .. }),
             ..
         } = &read.asked
         {
-            let Some(chunks) = in_flight.streams().and_then(|streams| streams.take(*id)) else {
+            let Some(taken) = in_flight.streams().and_then(|streams| {
+                let length = match body {
+                    PutBody::Pumped { length, .. } => *length,
+                    PutBody::Native(_) if streams.request_body() == Some(*id) => {
+                        in_flight.facts.content_length
+                    }
+                    _ => None,
+                };
+                streams.take_for_call(*id, length)
+            }) else {
                 return malformed(
                     "`body` is a ReadableStream that was already given to another put of this request",
                 );
             };
-            Some(chunks)
+            Some(taken)
         } else {
             None
         };
@@ -323,12 +332,7 @@ pub(super) fn info_of(metadata: &Metadata) -> wire::Info<'_> {
 }
 
 impl StorageWork {
-    async fn run(
-        self,
-        asked: Asked,
-        taken: Option<mpsc::Receiver<BodyMessage>>,
-        pre_taken: Option<Guard>,
-    ) -> Said {
+    async fn run(self, asked: Asked, taken: Option<Taken>, pre_taken: Option<Guard>) -> Said {
         let resource = match &self.audit.target {
             On::Resource {
                 resource: Some(resource),
@@ -413,11 +417,7 @@ impl StorageWork {
 
     /// The key's rules and a put's bound: `Err` is a failure before
     /// anything is touched, with its entry's `error` and its answer.
-    fn check(
-        &self,
-        asked: Asked,
-        taken: Option<mpsc::Receiver<BodyMessage>>,
-    ) -> Result<Checked, NotChecked> {
+    fn check(&self, asked: Asked, taken: Option<Taken>) -> Result<Checked, NotChecked> {
         let invalid = |rule: keys::Rule| NotChecked::new(Failed::invalid_key(rule));
         match asked {
             Asked::Head(key) => Key::new(key).map(Checked::Head).map_err(invalid),
@@ -442,29 +442,26 @@ impl StorageWork {
                             let known = u64::try_from(text.len()).unwrap_or(u64::MAX);
                             (Some(known), Source::Whole(Bytes::from(text)))
                         }
-                        PutBody::Native(id) => {
-                            // The request's own body when it stated a
-                            // `content-length` is the one known length a
-                            // native stream can have; a file's is never
-                            // past the bound (the get that opened it
-                            // refused to).
-                            let known = self.request_body_length(id);
-                            let Some(chunks) = taken else {
+                        PutBody::Native(_) | PutBody::Pumped { .. } => {
+                            let Some(taken) = taken else {
                                 return Err(NotChecked::new(Failed::unavailable()));
+                            };
+                            // The client's declared length is an early bound.
+                            // Only guest-pumped bytes carry an exact length
+                            // into the backend's stream reader.
+                            let known = taken.length();
+                            let length = if matches!(body, PutBody::Pumped { .. }) {
+                                known
+                            } else {
+                                None
                             };
                             (
                                 known,
                                 Source::Stream {
-                                    chunks,
-                                    length: None,
+                                    chunks: taken.into_chunks(),
+                                    length,
                                 },
                             )
-                        }
-                        PutBody::Pumped { id: _, length } => {
-                            let Some(chunks) = taken else {
-                                return Err(NotChecked::new(Failed::unavailable()));
-                            };
-                            (length, Source::Stream { chunks, length })
                         }
                     };
                     // The file bound, before a byte is read, for a body
@@ -493,22 +490,6 @@ impl StorageWork {
                 })),
                 Err(rule) => Err(invalid(rule)),
             },
-        }
-    }
-
-    /// The length of the request's own body when it stated one, when
-    /// `id` is that body's stream; a file's body has none that the put
-    /// must check (the get that opened it already held the bound).
-    fn request_body_length(&self, id: u64) -> Option<u64> {
-        if self
-            .audit
-            .in_flight
-            .streams()
-            .is_some_and(|streams| streams.request_body() == Some(id))
-        {
-            self.audit.in_flight.facts.content_length
-        } else {
-            None
         }
     }
 

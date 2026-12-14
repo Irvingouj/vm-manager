@@ -43,7 +43,7 @@ use blackbox::people::wanda;
 use blackbox::refused_stream::{Refusal, check_after, expect_eq, expect_words, expected_after};
 use blackbox::sdk::SDK_REQUEST_TIMEOUT;
 use blackbox::storage::{
-    FILE_WRITERS, MARKETING, STREAM_PUT, Storage, assert_host_calls, binary_with,
+    FILE_BOUND, FILE_WRITERS, MARKETING, STREAM_PUT, Storage, assert_host_calls, binary_with,
     entries_by_request, fnv1a, put_request_body_path, sampled, sdk_files, staging_sizes, tree,
 };
 use blackbox::wait::eventually;
@@ -153,6 +153,54 @@ fn assert_staging_empty(s: &Storage, context: &str) {
         "{context}: expected nothing left in `.vibe-staging/`, got {:?}",
         tree(&s.dir(MARKETING).join(".vibe-staging"))
     );
+}
+
+#[test]
+fn a_put_counts_only_the_unread_part_of_the_request() {
+    let s = Storage::ready_streams();
+    let key = "suffix.bin";
+    let route = format!("{}&read=first", put_request_body_path(key));
+    let user = wanda().in_groups(&[FILE_WRITERS]);
+    let prefix = pattern_block(3 * CHUNK);
+    let response =
+        s.vm.request(STREAM_PUT, &route)
+            .as_user(&user)
+            .method("POST")
+            .body(&prefix)
+            .send();
+    response.expect_status(200);
+    let report = response.json();
+    let begun = usize::try_from(report["begun"].as_u64().unwrap()).unwrap();
+    assert!((1..prefix.len()).contains(&begun), "{report}");
+    let expected = &prefix[begun..];
+    assert_eq!(report["answer"]["ok"]["size"], expected.len(), "{report}");
+    let path = s.dir(MARKETING).join(key);
+    assert!(std::fs::read(&path).unwrap() == expected);
+    assert_eq!(s.entry_of(&response)["outcome"], "allowed");
+
+    // Only the header states 5 GiB plus one. The client sends at most 192 KiB.
+    // After the first chunk, the rest must be staged until the client goes
+    // away. Applying the original length would reject it before staging.
+    let mut raw = Raw::connect(s.vm.address());
+    raw.send_head(
+        "POST",
+        &route,
+        &s.vm.host_of(STREAM_PUT),
+        Some(&user),
+        Framing::Length(FILE_BOUND + 1),
+        &[],
+    );
+    raw.write(&prefix).unwrap();
+    let staged = staged_by(&s, 1, Duration::from_secs(5));
+    raw.go_away();
+    assert!(
+        staged.is_some(),
+        "expected a streaming put, got {:?}",
+        put_entries_of(&s, key)
+    );
+    assert!(failed_put_entry(&s, key, "body-failed", Duration::from_secs(10)).is_some());
+    assert_staging_empty(&s, "after an incomplete remainder");
+    assert!(std::fs::read(&path).unwrap() == expected);
 }
 
 /// What a test saw of an upload while the rest of its body was held back.

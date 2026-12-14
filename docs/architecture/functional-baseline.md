@@ -179,3 +179,16 @@ For [Own engine invocation, cancellation and recovery](https://github.com/Irving
 Timing ranges overlap. The idle engine median is 1.11 MiB higher than v0.1.8 and close to the earlier 50,196,480 bytes measured for request ownership. This comparison includes all the changes since v0.1.8. Both builds served another Application while the first held its full share and admitted a retry after capacity returned.
 
 Three additional pairs repeated the [buffered heap trace](#request-ownership-and-observation). Total recorded heap changes had a median of 67,328 (66,816–67,328) on v0.1.8 and 66,048 (65,792–66,048) here. The corresponding counts of positive size changes were 36,982 (36,635–36,987) and 36,211 (36,087–36,214). These partial traces include setup and reallocations. They give a proxy for allocation activity over the whole fixture. Local logs are `/tmp/vm-functional/160-compare.log` and `160-heap.log`.
+
+## Passing on a body after a partial read
+
+For [Passing a partially read body to another call](https://github.com/Irvingouj/vm-manager/issues/108), compare the cases that can succeed on both builds. In three pairs alternate v0.1.8 and the candidate, with one test thread and `RUST_TEST_NOCAPTURE=1`. Run `scripts/test-capped.sh outbound_streams storage_stream_put`, filtering the former to `a_stored_files_body_given_as_a_calls_body` and `request_body_of_64_mib_given_as_a_calls_body`, the latter to `a_body_given_to_a_put_and_read_at_once`. Exclude an initial run with the wrong filter, which ran the new Storage regression on v0.1.8. Medians and ranges follow.
+
+| Observation | v0.1.8 | Reader with its applicable length |
+| --- | --- | --- |
+| Peak resident growth forwarding a 24 MiB file, MiB | 2.50 (2.42–2.65) | 2.46 (2.42–2.73) |
+| Peak resident growth forwarding 64 MiB requests in both framings, MiB | 4.58 (3.95–5.23) | 4.61 (4.06–5.24) |
+| Both outbound cases including setup, seconds | 9.06 (9.02–9.07) | 8.87 (8.81–8.92) |
+| Competing reader and Storage put including setup, seconds | 3.79 (3.79–3.89) | 3.59 (3.54–3.69) |
+
+The resident ranges overlap. The fixture times include startup, disk activity and assertions. The new partial-read tests check exact bytes and headers at the destination, which v0.1.8 could not deliver. Local logs are `/tmp/vm-functional/108-stream-compare.log` and `108-final.log`.

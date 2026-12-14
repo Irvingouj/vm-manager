@@ -24,9 +24,10 @@
 //       `sizes`: instead of `hexChunks`, chunks of those lengths in bytes
 //       (one byte of `(index + 1) & 0xff` repeated: a chunk may be any
 //       size, the platform's glue cuts the larger ones)
-//   /put-request-body { resource, key, content_type }
+//   /put-request-body { resource, key, content_type, read }
 //       a put of the request's own body: the request is POSTed with the
-//       bytes to write as its body
+//       bytes to write as its body. With read=first, consume a chunk before
+//       the put and report its size.
 //   /put-locked   { resource, key }   a stream locked by a reader
 //   /put-read     { resource, key }   a stream already read to its end
 //   /put-none     { resource, key, kind }   number, undefined (no `body`),
@@ -317,8 +318,10 @@ globalThis.default = {
         key: target.searchParams.get("key") || "upload.bin",
         content_type: target.searchParams.get("content_type") || undefined,
       };
-      // The request's body itself, unread: the host writes it to the file
-      // as it arrives from the socket.
+      if (target.searchParams.get("read") === "first") {
+        const begun = await beginLength(request.body);
+        return json({ begun, answer: await call("storage.put", argsFor(b, request.body)) });
+      }
       return json({ answer: await call("storage.put", argsFor(b, request.body)) });
     }
     if (url.pathname === "/wait") {

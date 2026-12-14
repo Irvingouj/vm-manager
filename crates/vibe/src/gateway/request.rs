@@ -167,10 +167,6 @@ impl InFlight {
         self.ends.get().copied()
     }
 
-    pub(crate) fn retain_length_for_engine(&self, stream: u64) {
-        self.bodies.retain_length_for_engine(stream);
-    }
-
     pub(crate) fn take_for_sending(&self, stream: u64) -> Option<Held> {
         self.bodies.take_for_sending(stream)
     }

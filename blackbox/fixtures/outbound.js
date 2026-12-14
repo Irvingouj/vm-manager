@@ -68,6 +68,8 @@
 //       to `<url>/second` with it; then read to its end by the code:
 //       { refusedAnswer, pulledAtRefusal, lockedAfter, second?, afterwards,
 //         pulledAtEnd } (`pulledAtEnd` counted 300 ms after the rest)
+//   POST /give?spec={ source, state, resource, url }
+//       a call with the whole stream or what is left after one read
 //   POST /give-and-read?spec={ source, state, resource, url }
 //       a call started and not awaited, the same stream read at once
 //   POST /order { url, resource, kind, marker }
@@ -707,9 +709,8 @@ globalThis.default = {
         out.pulledAtEnd = state.pulled;
         return json(out);
       }
+      case "/give":
       case "/give-and-read": {
-        // { source, state, resource, url }: a `fetch` started and not
-        // awaited, the same stream read at once, in the same turn.
         const spec = JSON.parse(q("spec") || "{}");
         const made = await streamFor(spec.source, spec.resource, request);
         if (made.error) return json({ error: "no file a", got: made.error }, 500);
@@ -720,6 +721,7 @@ globalThis.default = {
           async (a) => ({ status: a.status, text: await a.text() }),
           (e) => ({ rejected: rejection(e) }),
         );
+        if (url.pathname === "/give") return json({ call: await pending, begun });
         const reading = readAtOnce(body, out);
         const answer = await pending;
         const finished = await Promise.race([reading.then(() => true), sleep(10000).then(() => false)]);

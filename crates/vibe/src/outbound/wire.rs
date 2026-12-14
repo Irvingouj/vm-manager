@@ -35,6 +35,7 @@ use tokio_rustls::client::TlsStream;
 use super::limits::NotResolved;
 use super::target::{Target, Where};
 use super::{Itself, ListOf, Outbound, PrivateRanges, Program, address, request};
+use crate::body_streams::Taken;
 use crate::boundary::BodyMessage;
 use crate::hidden::HiddenText;
 use crate::serving::Subject;
@@ -121,10 +122,8 @@ pub(crate) enum Authentication {
 pub(crate) enum Payloads {
     None,
     Text(Bytes),
-    Stream {
-        chunks: Option<mpsc::Receiver<BodyMessage>>,
-        length: Option<u64>,
-    },
+    /// A streamed body stays non-replayable after the first hop takes it.
+    Stream(Option<Taken>),
 }
 
 impl Payloads {
@@ -133,8 +132,11 @@ impl Payloads {
             Self::None => Payload::empty(),
             // Bytes shares the immutable body with a possible later hop.
             Self::Text(bytes) => Payload::whole(bytes.clone()),
-            Self::Stream { chunks, length } => match chunks.take() {
-                Some(chunks) => Payload::stream(chunks, *length),
+            Self::Stream(stream) => match stream.take() {
+                Some(taken) => {
+                    let length = taken.length();
+                    Payload::stream(taken.into_chunks(), length)
+                }
                 None => Payload::empty(),
             },
         }

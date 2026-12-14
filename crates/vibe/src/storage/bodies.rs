@@ -28,7 +28,6 @@
 //! [`Bodies`]: a request of a thousand gets holds one entry per get still
 //! under way, not per get it ever made.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -115,11 +114,6 @@ pub struct Bodies {
     /// The bodies' pumps, by their stream id. Locked only to put in, take
     /// out or look, never across an await.
     held: Mutex<Vec<(u64, Held)>>,
-    /// Known lengths retained for host-fed bodies moved into the engine's
-    /// stand-ins. The pump can finish when the bounded bridge has copied all
-    /// its bytes, before the engine gives the remainder to a Gateway call.
-    /// At most one entry per bounded host call, and cleared at request end.
-    retained_lengths: Mutex<HashMap<u64, u64>>,
     /// The puts under way: their tasks, by an id of this registry's own,
     /// so that one still running when its request ends is given its bound
     /// and ended after it (never left detached).
@@ -156,7 +150,6 @@ impl Default for Bodies {
         Self {
             places: Arc::new(Semaphore::new(PER_REQUEST)),
             held: Mutex::new(Vec::new()),
-            retained_lengths: Mutex::new(HashMap::new()),
             puts: Mutex::new(Vec::new()),
             reapers: Mutex::new(Vec::new()),
             next_put: AtomicU64::new(1),
@@ -314,27 +307,11 @@ impl Bodies {
     /// The size the pump of the body `id` was held with, when it is held
     /// and one was given (a stored file's body: its size).
     pub fn length_of(&self, id: u64) -> Option<u64> {
-        if let Some(length) = self.retained_lengths.lock().get(&id).copied() {
-            return Some(length);
-        }
         self.held
             .lock()
             .iter()
             .find(|(held, _)| *held == id)
             .and_then(|(_, held)| held.length)
-    }
-
-    /// Keeps a known length when a host-fed body is bridged into an engine
-    /// stand-in; its source pump may end before the Gateway takes the
-    /// remainder. The map is bounded by this request's host-call bound.
-    pub fn retain_length_for_engine(&self, id: u64) {
-        let Some(length) = self.length_of(id) else {
-            return;
-        };
-        let mut retained = self.retained_lengths.lock();
-        if !self.is_ended() {
-            retained.insert(id, length);
-        }
     }
 
     /// The pump of the body `id` has ended: its entry goes, and with it the
@@ -413,7 +390,6 @@ impl Bodies {
     /// ended by `end_puts`.
     pub fn end(self: &Arc<Self>) {
         self.end_puts();
-        self.retained_lengths.lock().clear();
         let held = std::mem::take(&mut *self.held.lock());
         drop(held);
     }

@@ -337,11 +337,8 @@ impl Fetch {
                         BodyArg::Pumped { length, .. } => *length,
                         _ => self.length_of(in_flight, id),
                     };
-                    match streams.and_then(|streams| streams.take(id)) {
-                        Some(chunks) => Payloads::Stream {
-                            chunks: Some(chunks),
-                            length,
-                        },
+                    match streams.and_then(|streams| streams.take_for_call(id, length)) {
+                        Some(taken) => Payloads::Stream(Some(taken)),
                         None => {
                             return FetchDecision {
                                 decision: Decision::answered(
@@ -384,8 +381,7 @@ impl Fetch {
         }
     }
 
-    /// The length of a native body: the request's own stated one, or a
-    /// stored file's size.
+    /// The whole source's length, when stated by the client or held by a pump.
     fn length_of(&self, in_flight: &InFlight, id: StreamId) -> Option<u64> {
         let streams = in_flight.streams()?;
         if streams.request_body() == Some(id) {
@@ -897,8 +893,7 @@ impl Work {
                 }
                 let request::Redirected { method, body } =
                     request::after_redirect(status, &self.method);
-                if body == request::BodyAfter::Sent && matches!(self.body, Payloads::Stream { .. })
-                {
+                if body == request::BodyAfter::Sent && matches!(self.body, Payloads::Stream(_)) {
                     return Next::Fail(Failed::body_not_replayable());
                 }
                 let to = match head.target.url().join(location) {

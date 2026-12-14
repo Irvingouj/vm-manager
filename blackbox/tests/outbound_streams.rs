@@ -15,8 +15,8 @@ use blackbox::body::{
 };
 use blackbox::outbound::listed;
 use blackbox::outbound::{
-    APP, OPEN_LOOPBACK, Origin, Outbound, Reply, Setup, allow_on, assert_resolved,
-    host_call_records, pattern_sha256, spec_path,
+    APP, OPEN_LOOPBACK, Origin, Outbound, Reply, Seen, Setup, allow_on, assert_fetch_entry,
+    assert_resolved, host_call_records, pattern_sha256, spec_path,
 };
 use blackbox::people::{bob, wanda};
 use blackbox::refused_stream::{
@@ -1066,204 +1066,140 @@ fn a_large_stream_of_the_codes_own_given_to_a_call_that_is_not_https_is_cancelle
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-// ---- A body given onward and read at once -----------------------------------
-//
-// The code starts a call and does not await it; in the same turn it reads the
-// same stream. What the program does today, which the split must keep: the
-// call takes the stream at once, so the code's read gets no byte and an error
-// ("not found or already being read") and the stream is locked afterwards;
-// an unread body is sent whole and answered 200; a body begun is rejected
-// (`unreachable`, `why` `protocol`) and the upstream never has a complete
-// request for it (a cut one may be there: what was written before the
-// shortfall was found).
-// Whatever else, a call answered 200 sent exactly the rest of the body and no
-// byte was both read by the code and sent. Worst case: a file and a request
-// of 300 KiB, 80 requests of one call.
+// ---- A body given onward after reading some of it --------------------------
+
+fn assert_upload(seen: &Seen, bytes: &[u8], begun: usize, case: &str) {
+    let expected = &bytes[begun..];
+    assert_eq!(seen.method, "POST", "{case}");
+    assert_eq!(seen.path(), "/give", "{case}");
+    assert!(seen.body_complete, "{case}: {}", seen.describe());
+    assert_eq!(
+        seen.body_len,
+        u64::try_from(expected.len()).unwrap(),
+        "{case}"
+    );
+    assert_eq!(
+        seen.body_sha256,
+        blackbox::body::sha256_hex(expected),
+        "{case}"
+    );
+    if begun == 0 {
+        assert_eq!(seen.content_length, Some(seen.body_len), "{case}");
+        assert!(seen.header("transfer-encoding").is_none(), "{case}");
+    } else {
+        assert!(seen.header("content-length").is_none(), "{case}");
+        assert_eq!(seen.header("transfer-encoding"), Some("chunked"), "{case}");
+    }
+}
+
+fn send_remainder(source: &str) {
+    let w = with_storage();
+    let bytes = pattern_block(3 * CHUNK + 7);
+    std::fs::write(w.s.dir(MARKETING).join("a"), &bytes).unwrap();
+    w.origin.always(Reply::ok(b"received"));
+    let spec = json!({
+        "source": source, "state": "begun", "resource": MARKETING, "url": w.origin.url(""),
+    });
+    let response =
+        w.s.vm
+            .request(APP, &spec_path("/give", &spec))
+            .as_user(&wanda().in_groups(&[FILE_WRITERS]))
+            .method("POST")
+            .body(if source == "file" {
+                b"unused".as_slice()
+            } else {
+                &bytes
+            })
+            .send();
+    response.expect_status(200);
+    let report = response.json();
+    let begun = usize::try_from(report["begun"].as_u64().unwrap()).unwrap();
+    assert!((1..bytes.len()).contains(&begun), "{source}: {report}");
+    let entries = w.s.entries_of(&response);
+    let calls: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry["operation"] == "fetch")
+        .collect();
+    assert_eq!(calls.len(), 1, "{source}: {entries:?}");
+    assert_eq!(
+        report["call"]["status"], 200,
+        "{source}: {report}, {calls:?}"
+    );
+    assert_eq!(report["call"]["text"], "received");
+    assert_fetch_entry(
+        calls[0],
+        "allowed",
+        Some(&w.origin.host()),
+        None,
+        None,
+        source,
+    );
+    assert_upload(&w.origin.the_request(), &bytes, begun, source);
+}
 
 #[test]
-fn a_body_given_to_a_call_and_read_at_once_is_sent_whole_or_rejected_and_the_read_gets_nothing() {
-    const BIG: usize = 300 * 1024;
+fn fetch_sends_the_unread_part_of_a_request_body() {
+    send_remainder("request");
+}
+
+#[test]
+fn fetch_sends_the_unread_part_of_a_stored_file() {
+    send_remainder("file");
+}
+
+// The code starts a call and reads the same stream in the same turn. The
+// competing read gets no byte. The call sends everything still available.
+// Keep both the 300 KiB race and the 2 MiB file that used to arrive cut.
+#[test]
+fn a_body_given_to_a_call_and_read_at_once_sends_the_rest_and_the_read_gets_nothing() {
     let w = with_storage();
-    let body = pattern_block(BIG);
-    std::fs::write(w.s.dir(MARKETING).join("a"), &body).unwrap();
-    w.origin.always(Reply::ok(b"received"));
-    let mut problems = Vec::new();
-    for source in ["request", "file"] {
-        for state in ["unread", "begun"] {
-            for run in 0..20 {
-                let case = format!("call {source}/{state}/run {run}");
-                // The case before may have left a request cut short that the
-                // origin records only when it sees the connection go: it is
-                // that case's, and counted before this one's.
-                w.origin.wait_settled(Duration::from_secs(10));
-                let before = w.origin.requests().len();
-                let spec = json!({
-                    "source": source, "state": state, "resource": MARKETING,
-                    "url": w.origin.url(""),
-                });
-                let response =
-                    w.s.vm
-                        .request(APP, &spec_path("/give-and-read", &spec))
-                        .as_user(&wanda().in_groups(&[FILE_WRITERS]))
-                        .method("POST")
-                        .body(&body)
-                        .timeout(Duration::from_secs(45))
-                        .send();
-                if response.status != 200 {
-                    problems.push(format!(
-                        "{case}: expected the request answered 200, got {}",
-                        response.describe()
-                    ));
-                    continue;
-                }
-                let report = response.json();
-                let begun = usize::try_from(report["begun"].as_u64().unwrap_or(0)).unwrap();
-                let expected = &body[begun..];
-                let seen: Vec<_> = w.origin.requests().into_iter().skip(before).collect();
-                let read = &report["read"];
-                let ok = report["call"]["status"] == 200;
-                let exact = seen.len() == 1
-                    && seen[0].body_len == u64::try_from(expected.len()).unwrap()
-                    && seen[0].body_sha256 == blackbox::body::sha256_hex(expected);
-                if ok && !exact {
-                    problems.push(format!(
-                        "{case}: the call answered 200, expected exactly the {} bytes from byte {begun} received, got {:?} (the read got {} bytes in {} chunks)",
-                        expected.len(),
-                        seen.iter().map(|r| r.body_len).collect::<Vec<_>>(),
-                        read["bytes"],
-                        read["chunks"]
-                    ));
-                }
-                if ok && read["bytes"].as_u64().unwrap_or(0) > 0 {
-                    problems.push(format!(
-                        "{case}: expected no byte both read by the code and sent, the read got {} bytes",
-                        read["bytes"]
-                    ));
-                }
-                // What main does.
-                expect_eq(
-                    &case,
-                    "bytes the read got",
-                    &json!(0),
-                    &read["bytes"],
-                    &mut problems,
-                );
-                expect_eq(
-                    &case,
-                    "chunks the read got",
-                    &json!(0),
-                    &read["chunks"],
-                    &mut problems,
-                );
-                expect_words(
-                    &case,
-                    "the read's error",
-                    "not found or already being read",
-                    &read["error"],
-                    &mut problems,
-                );
-                expect_eq(
-                    &case,
-                    "locked after",
-                    &json!(true),
-                    &report["lockedAfter"],
-                    &mut problems,
-                );
-                if state == "unread" {
-                    if !ok || !exact {
-                        problems.push(format!(
-                            "{case}: expected 200 and the whole {BIG} bytes received, got {} and {:?}",
-                            report["call"],
-                            seen.iter().map(|r| r.body_len).collect::<Vec<_>>()
-                        ));
-                    }
-                } else {
-                    let failure = &report["call"]["rejected"]["failure"];
-                    expect_eq(
-                        &case,
-                        "failure kind",
-                        &json!("unreachable"),
-                        &failure["kind"],
-                        &mut problems,
-                    );
-                    expect_eq(
-                        &case,
-                        "failure why",
-                        &json!("protocol"),
-                        &failure["why"],
-                        &mut problems,
-                    );
-                    // A request the upstream has may be cut, never whole.
-                    if seen.iter().any(|r| r.body_complete) {
-                        problems.push(format!(
-                            "{case}: expected the upstream to have no complete request, got {:?}",
-                            seen.iter()
-                                .map(|r| (r.body_len, r.body_complete))
-                                .collect::<Vec<_>>()
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    // A stored file of 2 MiB, begun: some of the request may be written
-    // before the shortfall is found, so the upstream may hold a cut request.
-    // The line printed for each run (to standard error, in passing runs too)
-    // lets the driving session see with `--nocapture` whether main writes one.
+    let body = pattern_block(300 * 1024);
     let big = pattern_block(2 * 1024 * 1024);
-    std::fs::write(w.s.dir(MARKETING).join("a"), &big).unwrap();
-    for run in 0..5 {
-        let case = format!("call file-2mib/begun/run {run}");
-        let before = w.origin.requests().len();
-        let spec = json!({
-            "source": "file", "state": "begun", "resource": MARKETING, "url": w.origin.url(""),
-        });
-        let response =
-            w.s.vm
-                .request(APP, &spec_path("/give-and-read", &spec))
-                .as_user(&wanda().in_groups(&[FILE_WRITERS]))
-                .method("POST")
-                .body(&body)
-                .timeout(Duration::from_secs(45))
-                .send();
-        if response.status != 200 {
-            problems.push(format!(
-                "{case}: expected the request answered 200, got {}",
-                response.describe()
-            ));
-            continue;
+    w.origin.always(Reply::ok(b"received"));
+    let mut count = 0;
+    for (source, state, bytes, runs) in [
+        ("request", "unread", &body, 20),
+        ("request", "begun", &body, 20),
+        ("file", "unread", &body, 20),
+        ("file", "begun", &body, 20),
+        ("file", "begun", &big, 5),
+    ] {
+        if source == "file" {
+            std::fs::write(w.s.dir(MARKETING).join("a"), bytes).unwrap();
         }
-        let report = response.json();
-        let seen: Vec<_> = w.origin.requests().into_iter().skip(before).collect();
-        eprintln!(
-            "MEASURED call file-2mib/begun/run {run}: recorded {:?}",
-            seen.iter()
-                .map(|r| format!("{} bytes complete={}", r.body_len, r.body_complete))
-                .collect::<Vec<_>>()
-        );
-        let failure = &report["call"]["rejected"]["failure"];
-        expect_eq(
-            &case,
-            "failure kind",
-            &json!("unreachable"),
-            &failure["kind"],
-            &mut problems,
-        );
-        expect_eq(
-            &case,
-            "failure why",
-            &json!("protocol"),
-            &failure["why"],
-            &mut problems,
-        );
-        if seen.iter().any(|r| r.body_complete) {
-            problems.push(format!(
-                "{case}: expected the upstream to have no complete request, got {:?}",
-                seen.iter()
-                    .map(|r| (r.body_len, r.body_complete))
-                    .collect::<Vec<_>>()
-            ));
+        let spec = json!({
+            "source": source, "state": state, "resource": MARKETING, "url": w.origin.url(""),
+        });
+        for run in 0..runs {
+            let case = format!("call {source}/{state}/{} bytes/run {run}", bytes.len());
+            let response =
+                w.s.vm
+                    .request(APP, &spec_path("/give-and-read", &spec))
+                    .as_user(&wanda().in_groups(&[FILE_WRITERS]))
+                    .method("POST")
+                    .body(&body)
+                    .timeout(Duration::from_secs(45))
+                    .send();
+            response.expect_status(200);
+            let report = response.json();
+            assert_eq!(report["call"]["status"], 200, "{case}: {report}");
+            let read = &report["read"];
+            assert_eq!(read["bytes"], 0, "{case}: {report}");
+            assert_eq!(read["chunks"], 0, "{case}: {report}");
+            assert!(
+                read["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("not found or already being read")),
+                "{case}: {report}"
+            );
+            assert_eq!(report["lockedAfter"], true, "{case}: {report}");
+            let begun = usize::try_from(report["begun"].as_u64().unwrap()).unwrap();
+            assert_eq!(begun > 0, state == "begun", "{case}: {report}");
+            assert!(begun < bytes.len(), "{case}: {report}");
+            count += 1;
+            let seen = w.origin.requests();
+            assert_eq!(seen.len(), count, "{case}");
+            assert_upload(&seen[count - 1], bytes, begun, &case);
         }
     }
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }

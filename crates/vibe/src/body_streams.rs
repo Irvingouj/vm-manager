@@ -103,28 +103,55 @@ enum Fed {
     Otherwise,
 }
 
-/// Whether a stream's reader was handed away (to a put, a call or the
-/// response).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Taken {
-    Yes,
-    No,
+/// Taking the reader also determines whether a whole-body length applies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Extent {
+    Whole,
+    Remainder,
 }
 
-/// Whether the engine process reads a program-fed stream, and so may give
-/// its unread rest back for another call to take.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Handoff {
-    ToEngine,
-    None,
+enum Reader {
+    Available(Chunks, Extent),
+    /// The engine may offer the rest to a call. A refusal returns here.
+    Engine,
+    /// Only a program-fed stream may come back from the engine.
+    Gone,
+    Taken(Extent),
+}
+
+impl Reader {
+    fn take(&mut self) -> Option<(Chunks, Extent)> {
+        let Self::Available(_, extent) = self else {
+            return None;
+        };
+        let taken = Self::Taken(*extent);
+        match std::mem::replace(self, taken) {
+            Self::Available(chunks, extent) => Some((chunks, extent)),
+            Self::Engine | Self::Gone | Self::Taken(_) => None,
+        }
+    }
+}
+
+/// The call's only reader and the length that applies to its bytes.
+pub(crate) struct Taken {
+    chunks: Chunks,
+    length: Option<u64>,
+}
+
+impl Taken {
+    pub(crate) fn length(&self) -> Option<u64> {
+        self.length
+    }
+
+    pub(crate) fn into_chunks(self) -> Chunks {
+        self.chunks
+    }
 }
 
 struct Entry {
     feed: Option<Feed>,
-    chunks: Option<Chunks>,
+    reader: Reader,
     fed: Fed,
-    taken: Taken,
-    handoff: Handoff,
 }
 
 struct State {
@@ -194,10 +221,8 @@ impl BodyStreams {
             id,
             Entry {
                 feed: Some(feed),
-                chunks: Some(chunks),
+                reader: Reader::Available(chunks, Extent::Whole),
                 fed: Fed::Otherwise,
-                taken: Taken::No,
-                handoff: Handoff::None,
             },
         );
         Some(id)
@@ -241,68 +266,69 @@ impl BodyStreams {
             .lock()
             .open
             .get(&stream)
-            .is_some_and(|entry| entry.chunks.is_some())
+            .is_some_and(|entry| matches!(entry.reader, Reader::Available(..)))
     }
 
-    /// Takes a stream's reader for a put, a call or the response: the
-    /// stream is taken from then on. Taking the request's own body asks
-    /// for it.
+    /// Takes a reader without a length hint, as for an unread response.
     pub fn take(&self, stream: StreamId) -> Option<Chunks> {
-        let mut state = self.state.lock();
-        let entry = state.open.get_mut(&stream)?;
-        let chunks = entry.chunks.take()?;
-        entry.taken = Taken::Yes;
-        state.mark_asked_for(stream);
-        Some(chunks)
+        self.take_for_call(stream, None).map(Taken::into_chunks)
     }
 
-    /// Takes a stream's reader for the engine process, which reads it for
-    /// the code: not taken for an operation, and a program-fed one may come
-    /// back ([`BodyStreams::give_back`]). Taking the request's own body
-    /// asks for it.
+    /// Bind the length to the reader under the same lock as the transfer.
+    /// After a read the engine can give back only an unknown-length suffix,
+    /// even if the program still knows the size of the original source.
+    pub(crate) fn take_for_call(
+        &self,
+        stream: StreamId,
+        whole_length: Option<u64>,
+    ) -> Option<Taken> {
+        let mut state = self.state.lock();
+        let (chunks, extent) = state.open.get_mut(&stream)?.reader.take()?;
+        state.mark_asked_for(stream);
+        let length = match extent {
+            Extent::Whole => whole_length,
+            Extent::Remainder => None,
+        };
+        Some(Taken { chunks, length })
+    }
+
+    /// Reading by the engine may be followed by a call with the remainder.
     pub fn take_for_engine(&self, stream: StreamId) -> Option<Chunks> {
         let mut state = self.state.lock();
         let entry = state.open.get_mut(&stream)?;
-        let chunks = entry.chunks.take()?;
-        if entry.fed == Fed::ByProgram {
-            entry.handoff = Handoff::ToEngine;
-        }
+        let (chunks, _) = entry.reader.take()?;
+        entry.reader = match entry.fed {
+            Fed::ByProgram => Reader::Engine,
+            Fed::Otherwise => Reader::Gone,
+        };
         state.mark_asked_for(stream);
         Some(chunks)
     }
 
-    /// Puts back the unread rest of a program-fed stream the engine process
-    /// was reading, so that a call can take it under its own number; false
-    /// when the stream is not one the engine reads, has lost its writer,
-    /// was taken, or has its reader here.
+    /// Offer a temporary reader of the engine's remaining bytes for a call.
     pub fn give_back(&self, stream: StreamId, rest: Chunks) -> bool {
         let mut state = self.state.lock();
         let Some(entry) = state.open.get_mut(&stream) else {
             return false;
         };
-        if entry.handoff != Handoff::ToEngine
-            || entry.feed.is_none()
-            || entry.fed != Fed::ByProgram
-            || entry.taken == Taken::Yes
-            || entry.chunks.is_some()
-        {
+        if !matches!(entry.reader, Reader::Engine) || entry.feed.is_none() {
             return false;
         }
-        entry.chunks = Some(rest);
+        entry.reader = Reader::Available(rest, Extent::Remainder);
         true
     }
 
-    /// Drops a rest put back with [`BodyStreams::give_back`] that the call
-    /// did not take; false when there was none, or the stream was taken.
+    /// The call did not take the offer. The engine still has the reader.
     pub fn drop_given_back(&self, stream: StreamId) -> bool {
         let mut state = self.state.lock();
         let Some(entry) = state.open.get_mut(&stream) else {
             return false;
         };
-        if entry.taken == Taken::Yes {
+        if !matches!(entry.reader, Reader::Available(_, Extent::Remainder)) {
             return false;
         }
-        entry.chunks.take().is_some()
+        entry.reader = Reader::Engine;
+        true
     }
 
     /// The source of a program-fed stream is finished: the stream is
@@ -310,11 +336,14 @@ impl BodyStreams {
     /// given to a call; the request's end closes it).
     pub fn source_finished(&self, stream: StreamId) {
         let mut state = self.state.lock();
-        if state
-            .open
-            .get(&stream)
-            .is_some_and(|entry| entry.handoff == Handoff::ToEngine)
-        {
+        if state.open.get(&stream).is_some_and(|entry| {
+            matches!(
+                entry.reader,
+                Reader::Engine
+                    | Reader::Available(_, Extent::Remainder)
+                    | Reader::Taken(Extent::Remainder)
+            )
+        }) {
             return;
         }
         state.open.remove(&stream);
@@ -326,7 +355,7 @@ impl BodyStreams {
             .lock()
             .open
             .get(&stream)
-            .is_some_and(|entry| entry.taken == Taken::Yes)
+            .is_some_and(|entry| matches!(entry.reader, Reader::Taken(_)))
     }
 
     /// Whether the program feeds a stream.

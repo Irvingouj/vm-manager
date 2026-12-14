@@ -785,7 +785,6 @@ impl Program for RequestProgram {
             let Some(streams) = self.in_flight.streams().map(Arc::clone) else {
                 return boundary::gone_body();
             };
-            self.in_flight.retain_length_for_engine(stream);
             let Some(receiver) = streams.take_for_engine(stream) else {
                 return boundary::gone_body();
             };
