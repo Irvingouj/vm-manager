@@ -5,6 +5,7 @@
 
 use blackbox::people::alice;
 use blackbox::postgres::{Platform, PrivatePostgres};
+use blackbox::project::help_commands;
 use blackbox::scenario::Scenario;
 use blackbox::tool::{
     Broken, Machine, Run, assert_wrong_command_line, closed_address, sign_in_args,
@@ -18,6 +19,28 @@ const SIGNED_IN_COMMANDS: [&str; 3] = ["whoami", "resources", "applications"];
 fn holds_number(line: &str, n: u32) -> bool {
     line.split(|c: char| !c.is_ascii_alphanumeric())
         .any(|word| word == n.to_string())
+}
+
+#[test]
+fn both_root_help_flags_start_with_usage_and_keep_the_published_command_order() {
+    let machine = Machine::new();
+    let page = include_str!("../../site/content/commands.md");
+    let (_, root) = page.split_once("Usage: vibe [COMMAND]").unwrap();
+    let expected = help_commands(root);
+    let mut unexpected = Vec::new();
+    for flag in ["--help", "-h"] {
+        let help = machine.run(&[flag]);
+        let text = help.ok_text();
+        assert!(help.stderr.is_empty(), "{}", help.describe());
+        assert_eq!(help_commands(&text), expected, "vibe {flag}");
+        if !text.starts_with("Usage: vibe [COMMAND]\n\nCommands:\n") {
+            unexpected.push((flag, text.lines().next().unwrap_or_default().to_owned()));
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "unexpected help opening: {unexpected:?}"
+    );
 }
 
 #[test]
@@ -94,6 +117,37 @@ fn without_json_results_are_text_on_standard_output_and_errors_on_standard_error
             message.contains("vibe sign-in"),
             "expected the message to say to run `vibe sign-in`, got {message:?}"
         );
+    }
+}
+
+#[test]
+fn a_nested_command_uses_its_own_output_mode_on_an_early_failure() {
+    let machine = Machine::new();
+    for (args, code, reason) in [
+        (vec!["admin", "administrators"], 4, "not-signed-in"),
+        (
+            vec![
+                "admin", "group", "members", "add", "staff", "--user", "alice",
+            ],
+            4,
+            "not-signed-in",
+        ),
+        (
+            vec!["contributors", "remove", "board", "--user", "alice"],
+            4,
+            "not-signed-in",
+        ),
+        (vec!["local", "operation-log"], 1, "not-a-project"),
+        (vec!["local", "change-history"], 1, "not-a-project"),
+        (vec!["local", "reset"], 1, "not-a-project"),
+    ] {
+        let text = machine.run(&args).text_error(code);
+        let mut with_json = args;
+        with_json.push("--json");
+        let run = machine.run(&with_json);
+        let message = run.json_error(code, reason);
+        assert!(run.stderr.is_empty(), "{}", run.describe());
+        assert!(text.contains(&message), "{text:?}\n{}", run.describe());
     }
 }
 

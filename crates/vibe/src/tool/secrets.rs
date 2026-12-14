@@ -62,53 +62,51 @@ struct Target {
 }
 
 impl SecretAdminArgs {
-    fn target(&self) -> &Target {
-        match &self.command {
-            SecretAdminCommand::Set { target, .. } | SecretAdminCommand::Remove(target) => target,
+    pub(super) fn dispatch(self) -> std::process::ExitCode {
+        match self.command {
+            SecretAdminCommand::Set { target, host, kind } => {
+                target.output.run(target.set(host, kind))
+            }
+            SecretAdminCommand::Remove(target) => target.output.run(target.remove()),
         }
     }
+}
 
-    pub(super) fn json(&self) -> bool {
-        self.target().output.json
+impl Target {
+    fn path(&self) -> crate::api_path::ApiTarget {
+        ApiPath::Secret {
+            application: self.application.as_str(),
+            binding: self.name.as_str(),
+        }
+        .target()
     }
 
-    pub(super) async fn run(&self) -> Result<Done, Ending> {
+    async fn set(&self, host: String, kind: SecretKind) -> Result<Done, Ending> {
         let kept = signed_in()?;
-        let target = self.target();
-        let path = ApiPath::Secret {
-            application: target.application.as_str(),
-            binding: target.name.as_str(),
-        }
-        .target();
+        let value = read_value().await.ok_or_else(|| Ending::new(
+            Exit::Failed, "secret-input",
+            "pipe or redirect one Secret on standard input: 1 to 4096 visible ASCII characters, no spaces".into(),
+        ))?;
+        let body = SetSecret { host, kind, value };
+        let binding: Binding = send_signed_in(&kept, Method::PUT, &self.path(), &body).await?;
         let mut words = String::new();
-        match &self.command {
-            SecretAdminCommand::Set { host, kind, .. } => {
-                let value = read_value().await.ok_or_else(|| Ending::new(
-                    Exit::Failed, "secret-input",
-                    "pipe or redirect one Secret on standard input: 1 to 4096 visible ASCII characters, no spaces".into(),
-                ))?;
-                let body = SetSecret {
-                    host: host.clone(),
-                    kind: *kind,
-                    value,
-                };
-                let binding: Binding = send_signed_in(&kept, Method::PUT, &path, &body).await?;
-                describe(&mut words, &binding);
-                Ok(Done::of(&binding, words)?)
-            }
-            SecretAdminCommand::Remove(_) => {
-                let answer = call(&kept, Method::DELETE, &path, None, &[StatusCode::OK])
-                    .await?
-                    .map_err(|reply| not_success(kept.at(), &reply))?;
-                let view: RemovedSecret = shaped(kept.at(), answer)?;
-                if view.changed {
-                    say!(words, "Removed Secret {}.", view.name.as_str());
-                } else {
-                    say!(words, "Secret {} was already absent.", view.name.as_str());
-                }
-                Ok(Done::of(&view, words)?)
-            }
+        describe(&mut words, &binding);
+        Ok(Done::of(&binding, words)?)
+    }
+
+    async fn remove(&self) -> Result<Done, Ending> {
+        let kept = signed_in()?;
+        let answer = call(&kept, Method::DELETE, &self.path(), None, &[StatusCode::OK])
+            .await?
+            .map_err(|reply| not_success(kept.at(), &reply))?;
+        let view: RemovedSecret = shaped(kept.at(), answer)?;
+        let mut words = String::new();
+        if view.changed {
+            say!(words, "Removed Secret {}.", view.name.as_str());
+        } else {
+            say!(words, "Secret {} was already absent.", view.name.as_str());
         }
+        Ok(Done::of(&view, words)?)
     }
 }
 

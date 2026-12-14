@@ -43,10 +43,10 @@ pub enum LimitsAdminCommand {
 }
 
 impl LimitsAdminArgs {
-    pub fn json(&self) -> bool {
-        match &self.command {
-            LimitsAdminCommand::Set(args) => args.output.json,
-            LimitsAdminCommand::Reset(args) => args.output.json,
+    pub(super) fn dispatch(self) -> std::process::ExitCode {
+        match self.command {
+            LimitsAdminCommand::Set(args) => args.output.run(set(&args)),
+            LimitsAdminCommand::Reset(args) => args.output.run(reset(&args)),
         }
     }
 }

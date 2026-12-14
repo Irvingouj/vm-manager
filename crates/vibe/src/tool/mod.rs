@@ -223,36 +223,97 @@ impl Reach {
     }
 }
 
-/// A command of the tool.
-pub enum Command {
-    SignIn(SignInArgs),
+// Clap flattens these commands into the root. A doc comment here would
+// appear above Usage in the root help.
+#[derive(clap::Subcommand)]
+pub enum ToolCommand {
+    /// Commands for Platform administrators: connect OIDC, see and disable
+    /// Applications, read the Operation log, and keep the outbound hosts, the
+    /// Resources and their Grants.
     Admin(AdminArgs),
+    /// Sign the tool in to an installation, and keep its credential in your
+    /// own configuration folder.
+    SignIn(SignInArgs),
+    /// End the tool's credential at the installation and remove it from
+    /// this machine.
     SignOut(Output),
+    /// Who the tool is signed in as: the User, their Groups, the
+    /// installation.
     Whoami(Output),
+    /// Every registered Resource: its description, your Access level, and
+    /// whom to ask.
     Resources(Output),
+    /// The Groups of the platform, by name, with their descriptions: the
+    /// Groups Platform administrators keep here, which can be named where
+    /// access is given.
     Groups(Output),
+    /// The hosts Applications may call, as the Platform administrators
+    /// listed them, and who added each.
     Outbound(OutboundArgs),
+    /// List an Application's Secret names, destinations and schemes.
     Secrets(SecretsArgs),
+    /// Run, schedule and manage your own Jobs.
     Jobs(JobsArgs),
+    /// The limits of every request here (its time, CPU, memory, calls,
+    /// response and statements), each with its unit and default, and who
+    /// set it.
     Limits(LimitsArgs),
+    /// The Applications you contribute to and those shared with you: name,
+    /// description, address, and which is which.
     Applications(Output),
-    Pull(PullArgs),
-    New(NewArgs),
-    Sdk(SdkArgs),
-    Check(CheckArgs),
-    Generate(GenerateArgs),
-    Deploy(DeployArgs),
-    Versions(VersionsArgs),
-    GoBack(GoBackArgs),
-    Logs(LogsArgs),
-    Request(RequestArgs),
-    Dev(DevArgs),
-    Local(LocalArgs),
+    /// An Application: its address, serving Version, Contributors and whom
+    /// it is shared with.
     Show(ShowArgs),
+    /// Share the Application: let people, Groups or everyone signed in open
+    /// it (--user, --email, --group, --everyone; each as often as needed).
     Share(ChangeArgs<SharedWith>),
+    /// Stop sharing the Application with people, Groups or everyone.
     Unshare(ChangeArgs<SharedWith>),
+    /// Change who maintains the Application: vibe contributors add|remove.
     Contributors(ContributorsArgs),
+    /// Pull a Resource's structure into the project, as a typed Drizzle
+    /// definition (resources/<name>/schema.ts) and its link
+    /// (resources/<name>/index.ts).
+    Pull(PullArgs),
+    /// Make a new project from the template: an Application that answers
+    /// one page, ready for npm install and vibe check.
+    New(NewArgs),
+    /// Manage the project's SDK.
+    Sdk(SdkArgs),
+    /// Check whether the project will deploy: its Manifest, its Resources,
+    /// its migrations, its types and whether it loads, every problem with
+    /// its fix.
+    Check(CheckArgs),
+    /// Generate the next migration from src/db/schema.ts into migrations/,
+    /// stopping before one that destroys data.
+    Generate(GenerateArgs),
+    /// Deploy the project: build it on this machine from its last commit,
+    /// check it, and send it as the Application's new Version, which goes
+    /// live at its address.
+    Deploy(DeployArgs),
+    /// The Application's Versions: each one's commit, when and by whom it
+    /// was deployed, and which one serves.
+    Versions(VersionsArgs),
+    /// Serve an earlier Version again, at once: the one before the serving
+    /// Version, or --to <number>. Migrations are not undone.
+    GoBack(GoBackArgs),
+    /// What the Application printed and the errors it did not catch,
+    /// request by request; --follow prints new entries as they come.
+    Logs(LogsArgs),
+    /// Run the project on this machine, beside a private Postgres with an
+    /// empty stand-in of each pulled Resource, and send it one request as a
+    /// test User of vibe.dev.json (--as builder, --as outsider, ...).
+    Request(RequestArgs),
+    /// Keep the project running on this machine and serve it to your
+    /// browser at http://<name>.localhost:7480/, as the test User you choose
+    /// there; rebuilt when the project changes, until interrupted.
+    Dev(DevArgs),
+    /// The project's local runs: what they recorded (operation-log,
+    /// change-history), and reset, which starts the local databases over.
+    Local(LocalArgs),
 }
+
+pub use ToolCommand as Command;
 
 /// A message: the tool's own words, or the installation's (a refusal's
 /// `message`), which are escaped when printed as words.
@@ -320,6 +381,12 @@ struct Ending {
 }
 
 impl Ending {
+    /// A forwarded local report or a newer installation can supply an exit
+    /// code independently of its reason. Usage still goes to standard error.
+    fn is_usage(&self) -> bool {
+        self.reason == "usage"
+    }
+
     /// Whether the installation refused for `reason` (a word a newer
     /// installation writes is none of them).
     fn refused_for(&self, reason: crate::answer::RefusalReason) -> bool {
@@ -532,118 +599,99 @@ impl Done {
 /// The longest the end of a command waits for a blocking task of its own.
 const RUNTIME_END_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Runs a command of the tool and prints its outcome.
-pub fn run(command: Command) -> ExitCode {
-    let json = match &command {
-        Command::SignIn(args) => args.output.json,
-        Command::Admin(args) => args.json(),
-        Command::Pull(args) => args.output.json,
-        Command::New(args) => args.output.json,
-        Command::Sdk(args) => match &args.command {
-            SdkCommand::Update(args) => args.output.json,
+/// Each leaf selects the output that belongs to its arguments, even
+/// if the runtime cannot start. Streaming commands also use it as they run.
+pub fn run(command: ToolCommand) -> ExitCode {
+    match command {
+        ToolCommand::Admin(args) => args.dispatch(),
+        ToolCommand::SignIn(args) => args.output.run(sign_in(&args)),
+        ToolCommand::SignOut(output) => output.run(sign_out()),
+        ToolCommand::Whoami(output) => output.run(whoami()),
+        ToolCommand::Resources(output) => output.run(resources()),
+        ToolCommand::Groups(output) => output.run(groups::list()),
+        ToolCommand::Outbound(args) => args.output.run(outbound::list(&args)),
+        ToolCommand::Secrets(args) => args.output.run(secrets::list(&args)),
+        ToolCommand::Jobs(args) => Output { json: args.json }.run(args.run()),
+        ToolCommand::Limits(args) => args.output.run(limits::list(&args)),
+        ToolCommand::Applications(output) => output.run(applications()),
+        ToolCommand::Show(args) => args.output.run(sharing::show(&args)),
+        ToolCommand::Share(args) => args.share(),
+        ToolCommand::Unshare(args) => args.unshare(),
+        ToolCommand::Contributors(args) => args.dispatch(),
+        ToolCommand::Pull(args) => args.output.run(pull::pull(&args)),
+        ToolCommand::New(args) => args.output.run(async { new::new(&args) }),
+        ToolCommand::Sdk(args) => match args.command {
+            SdkCommand::Update(args) => args.output.run(sdk::update(&args)),
         },
-        Command::Check(args) => args.output.json,
-        Command::Generate(args) => args.output.json,
-        Command::Deploy(args) => args.output.json,
-        Command::Versions(args) => args.output.json,
-        Command::GoBack(args) => args.output.json,
-        Command::Logs(args) => args.output.json,
-        Command::Request(args) => args.output.json,
-        Command::Dev(args) => args.output.json,
-        Command::Local(args) => args.json(),
-        Command::Show(args) => args.output.json,
-        Command::Share(args) | Command::Unshare(args) => args.json(),
-        Command::Contributors(args) => args.json(),
-        Command::Outbound(args) => args.output.json,
-        Command::Secrets(args) => args.output.json,
-        Command::Jobs(args) => args.json,
-        Command::Limits(args) => args.output.json,
-        Command::SignOut(o)
-        | Command::Whoami(o)
-        | Command::Resources(o)
-        | Command::Groups(o)
-        | Command::Applications(o) => o.json,
-    };
-    // The members of an output whose contract orders them.
-    let order: Option<&[&str]> = match &command {
-        Command::GoBack(_) => Some(&[
-            "application",
-            "address",
-            "serving_version",
-            "was",
-            "migrations_not_undone",
-            "disabled",
-            "warnings",
-        ]),
-        _ => None,
-    };
-    let outcome = match tokio::runtime::Builder::new_current_thread()
+        ToolCommand::Check(args) => args.output.run(check::check(&args)),
+        ToolCommand::Generate(args) => args.output.run(generate::generate(&args)),
+        ToolCommand::Deploy(args) => args.output.run(deploy::deploy(&args)),
+        ToolCommand::Versions(args) => args.output.run(versions::versions(&args)),
+        ToolCommand::GoBack(args) => args.output.run_with_order(
+            versions::go_back(&args),
+            Some(&[
+                "application",
+                "address",
+                "serving_version",
+                "was",
+                "migrations_not_undone",
+                "disabled",
+                "warnings",
+            ]),
+        ),
+        ToolCommand::Logs(args) => args.output.run(logs::logs(&args)),
+        ToolCommand::Request(args) => args.output.run(local::request(&args)),
+        ToolCommand::Dev(args) => args.output.run(local::dev(&args)),
+        ToolCommand::Local(args) => args.dispatch(),
+    }
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, Ending> {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-    {
-        Ok(runtime) => {
-            let outcome = runtime.block_on(async {
-                match command {
-                    Command::SignIn(args) => sign_in(&args).await,
-                    Command::Admin(args) => admin::admin(&args).await,
-                    Command::SignOut(_) => sign_out().await,
-                    Command::Whoami(_) => whoami().await,
-                    Command::Resources(_) => resources().await,
-                    Command::Groups(_) => groups::list().await,
-                    Command::Outbound(args) => outbound::list(&args).await,
-                    Command::Secrets(args) => secrets::list(&args).await,
-                    Command::Jobs(args) => args.run().await,
-                    Command::Limits(args) => limits::list(&args).await,
-                    Command::Applications(_) => applications().await,
-                    Command::Pull(args) => pull::pull(&args).await,
-                    Command::New(args) => new::new(&args),
-                    Command::Sdk(args) => match &args.command {
-                        SdkCommand::Update(args) => sdk::update(args).await,
-                    },
-                    Command::Check(args) => check::check(&args).await,
-                    Command::Generate(args) => generate::generate(&args).await,
-                    Command::Deploy(args) => deploy::deploy(&args).await,
-                    Command::Versions(args) => versions::versions(&args).await,
-                    Command::GoBack(args) => versions::go_back(&args).await,
-                    Command::Logs(args) => logs::logs(&args).await,
-                    Command::Request(args) => local::request(&args).await,
-                    Command::Dev(args) => local::dev(&args).await,
-                    Command::Local(args) => local::local(&args).await,
-                    Command::Show(args) => sharing::show(&args).await,
-                    Command::Share(args) => {
-                        sharing::change(sharing::Change::Share, args.changed()).await
-                    }
-                    Command::Unshare(args) => {
-                        sharing::change(sharing::Change::Unshare, args.changed()).await
-                    }
-                    Command::Contributors(args) => match &args.command {
-                        ContributorsCommand::Add(args) => {
-                            sharing::change(sharing::Change::AddContributors, args.changed()).await
-                        }
-                        ContributorsCommand::Remove(args) => {
-                            sharing::change(sharing::Change::RemoveContributors, args.changed())
-                                .await
-                        }
-                    },
-                }
-            });
-            // A blocking task still running (a write to an output that
-            // takes nothing, `vibe dev`'s) is waited for a bounded time, not
-            // for ever.
-            runtime.shutdown_timeout(RUNTIME_END_WAIT);
-            outcome
-        }
-        Err(error) => Err(Ending::new(
-            Exit::Failed,
-            "failed",
-            format!("the tool could not start ({error}): run the command again"),
-        )),
-    };
+        .map_err(|error| {
+            Ending::new(
+                Exit::Failed,
+                "failed",
+                format!("the tool could not start ({error}): run the command again"),
+            )
+        })
+}
+
+impl Output {
+    fn run(&self, operation: impl Future<Output = Result<Done, Ending>>) -> ExitCode {
+        self.run_with_order(operation, None)
+    }
+
+    fn run_with_order(
+        &self,
+        operation: impl Future<Output = Result<Done, Ending>>,
+        order: Option<&[&str]>,
+    ) -> ExitCode {
+        let outcome = match runtime() {
+            Ok(runtime) => {
+                let outcome = runtime.block_on(operation);
+                // A blocking task can still be writing to a stalled output.
+                runtime.shutdown_timeout(RUNTIME_END_WAIT);
+                outcome
+            }
+            Err(ending) => Err(ending),
+        };
+        print_outcome(self.format(), order, outcome)
+    }
+}
+
+fn print_outcome(
+    format: Format,
+    order: Option<&[&str]>,
+    outcome: Result<Done, Ending>,
+) -> ExitCode {
     let (code, written) = match outcome {
         Ok(done) => {
             let written = if done.json.is_null() && done.text.is_empty() {
                 Ok(())
-            } else if json {
+            } else if format == Format::Json {
                 let line = match order {
                     Some(order) => json_line_ordered(&done.json, order),
                     None => json_line(&done.json),
@@ -657,9 +705,9 @@ pub fn run(command: Command) -> ExitCode {
         Err(ending) => {
             // A wrong command line is the usage text on standard error,
             // whatever `--json` asks: nothing was asked of the installation.
-            let usage = ending.reason == "usage";
+            let usage = ending.is_usage();
             let (code, report) = ending.printed();
-            let written = if json && !usage {
+            let written = if format == Format::Json && !usage {
                 write_to(&mut io::stdout().lock(), &json_line(&report.json))
             } else {
                 write_to(&mut io::stderr().lock(), &report.text)

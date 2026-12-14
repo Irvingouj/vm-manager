@@ -114,16 +114,25 @@ fn vm_show_says_since_when_by_whom_and_that_an_administrator_enables_it() {
     }
 }
 
-/// Fails unless go-back's `--json` output has `disabled` after
-/// `migrations_not_undone`, as the contract orders its members.
-fn assert_disabled_after_migrations(run: &Run) {
-    let migrations = run.stdout.find("\"migrations_not_undone\"");
-    let disabled = run.stdout.find("\"disabled\"");
-    assert!(
-        matches!((migrations, disabled), (Some(m), Some(d)) if m < d),
-        "expected `disabled` after `migrations_not_undone`\n{}",
-        run.describe()
-    );
+/// Parsing into a JSON object would lose the order of the go-back fields.
+fn assert_go_back_order(run: &Run) {
+    let mut rest = run.stdout.as_str();
+    for field in [
+        "application",
+        "address",
+        "serving_version",
+        "was",
+        "migrations_not_undone",
+        "disabled",
+    ]
+    .into_iter()
+    .chain(run.stdout.contains("\"warnings\"").then_some("warnings"))
+    {
+        rest = rest
+            .split_once(&format!("\"{field}\""))
+            .unwrap_or_else(|| panic!("expected `{field}` in order\n{}", run.describe()))
+            .1;
+    }
 }
 
 #[test]
@@ -144,7 +153,7 @@ fn vm_go_back_on_an_application_that_is_not_disabled_has_disabled_null_and_no_wa
         "go-back's output on an Application that is not disabled, exactly (no `warnings`)\n{}",
         run.describe()
     );
-    assert_disabled_after_migrations(&run);
+    assert_go_back_order(&run);
 }
 
 #[test]
@@ -158,7 +167,7 @@ fn vm_go_back_on_a_disabled_application_is_made_and_warns() {
     let machine = signed_in_as(&vm, &alice().in_groups(&["staff"]));
     let run = machine.run(&["go-back", "board", "--json"]);
     let gone = run.ok_json();
-    assert_disabled_after_migrations(&run);
+    assert_go_back_order(&run);
     let message = gone["warnings"][0]["message"].clone();
     assert_eq!(
         gone,

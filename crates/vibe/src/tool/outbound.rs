@@ -44,6 +44,15 @@ pub enum OutboundAdminCommand {
     Remove(OutboundChangeArgs),
 }
 
+impl OutboundAdminArgs {
+    pub(super) fn dispatch(self) -> std::process::ExitCode {
+        match self.command {
+            OutboundAdminCommand::Add(args) => args.output.run(change(Change::Add, &args)),
+            OutboundAdminCommand::Remove(args) => args.output.run(change(Change::Remove, &args)),
+        }
+    }
+}
+
 /// `vibe admin outbound add <host>` and `remove <host>`.
 #[derive(clap::Args)]
 pub struct OutboundChangeArgs {

@@ -61,9 +61,10 @@ pub enum ContributorsCommand {
 }
 
 impl ContributorsArgs {
-    pub(super) fn json(&self) -> bool {
-        match &self.command {
-            ContributorsCommand::Add(args) | ContributorsCommand::Remove(args) => args.json(),
+    pub(super) fn dispatch(self) -> std::process::ExitCode {
+        match self.command {
+            ContributorsCommand::Add(args) => args.dispatch(Change::AddContributors),
+            ContributorsCommand::Remove(args) => args.dispatch(Change::RemoveContributors),
         }
     }
 }
@@ -121,10 +122,10 @@ impl List for Contributors {
 /// What a change needs of its arguments, whichever list it is for: the
 /// part of [`ChangeArgs`] that does not depend on the list the command line
 /// is typed by.
-pub(super) struct Changed {
+struct Changed {
     application: String,
     entries: Vec<Given>,
-    json: bool,
+    output: Output,
 }
 
 /// What the entries of a change can name.
@@ -136,18 +137,23 @@ pub enum Entries {
     PeopleAndEveryone,
 }
 
+impl ChangeArgs<SharedWith> {
+    pub(super) fn share(self) -> std::process::ExitCode {
+        self.dispatch(Change::Share)
+    }
+
+    pub(super) fn unshare(self) -> std::process::ExitCode {
+        self.dispatch(Change::Unshare)
+    }
+}
+
 impl<L: List> ChangeArgs<L> {
     /// What the entries can name, from the list the command line is typed
     /// by.
     const ENTRIES: Entries = L::ENTRIES;
 
-    pub(super) fn json(&self) -> bool {
-        self.changed.json
-    }
-
-    /// What [`change`] reads of the arguments.
-    pub(super) fn changed(&self) -> &Changed {
-        &self.changed
+    fn dispatch(self, action: Change) -> std::process::ExitCode {
+        self.changed.output.run(change(action, &self.changed))
     }
 }
 
@@ -279,7 +285,9 @@ impl<L: List> FromArgMatches for ChangeArgs<L> {
             changed: Changed {
                 application,
                 entries: placed.into_iter().map(|(_, given)| given).collect(),
-                json: matches.get_flag("json"),
+                output: Output {
+                    json: matches.get_flag("json"),
+                },
             },
             list: std::marker::PhantomData,
         })
@@ -293,7 +301,7 @@ impl<L: List> FromArgMatches for ChangeArgs<L> {
 
 /// Which list a change is of, and which way.
 #[derive(Clone, Copy)]
-pub enum Change {
+enum Change {
     Share,
     Unshare,
     AddContributors,
@@ -416,7 +424,7 @@ fn shown(kept: &Kept, application: &ApplicationView<'_>) -> String {
 }
 
 /// `vibe share`, `vibe unshare`, `vibe contributors add|remove`.
-pub(super) async fn change(change: Change, args: &Changed) -> Result<Done, Ending> {
+async fn change(change: Change, args: &Changed) -> Result<Done, Ending> {
     let name = args.application.as_str();
     let kept = signed_in_for(name)?;
     let entries: Vec<EntryBody> = args.entries.iter().map(Given::body).collect();

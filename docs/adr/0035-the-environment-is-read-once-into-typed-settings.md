@@ -53,3 +53,13 @@ Re-checked against the code before this change, by reading each path to its end:
 - **`--kind`, `--access`** (`ResourceKind::of`, `level_of`): not `clap::ValueEnum`, because that would put clap's refusal words and a possible-values list into the help text, which the site's command reference is generated from; `ResourceKind` is the domain's type and has its own reader of words (rule 16).
 - **The mirror stays a `String`** after `config` has judged it: the download builds its addresses from the text and judges each as it fetches it (`download::Failed::NotAnAddress`, `NotHttp`).
 - **A non-UTF-8 variable in a black-box test**: the rig sets the tool's environment from `&str`, so a variable that is not text cannot be set there; those cases are held by `config`'s unit tests (`NotUtf8` for a secret and for the mirror) and by the reading of `admin::secret_variable`.
+
+## Command dispatch, 2026-12-13
+
+Chosen by the agent for [Give tool commands one declaration and one dispatch path](https://github.com/Irvingouj/vm-manager/issues/169).
+
+The root command flattens `tool::ToolCommand` after `serve` and `setup`. This keeps the help order and spelling and lets clap pass the parsed command straight to `tool::run`. The hidden engine entry and the root clap error for conflicting administrator times stay in `main`.
+
+The match for each group selects the operation and the output together. The leaf passes a concrete future to its own `Output`, so the runtime can report startup failure in the requested format before polling the operation. The `go-back` leaf also supplies its success field order. Only the operation is generic. Runtime creation and final printing are shared, with the same two-second shutdown bound before printing. A command that streamed its answer has nothing left to print.
+
+A forwarded local report or a newer installation can supply a reason and an exit code independently. `Ending::is_usage` therefore keeps the literal reason `usage` on standard error even with `--json`, preserving the supplied exit code.

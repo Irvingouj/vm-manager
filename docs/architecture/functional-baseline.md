@@ -257,3 +257,17 @@ For [Run the project checks once through a common preparation path](https://gith
 | `deploy_application` later change of description | 4.61 (4.56–4.61) | 4.46 (4.46–4.51) |
 
 The last case includes earlier improvements to deployment on the server. The times cannot isolate the cost of preparation. The separate `project_preparation` cases count one call each to read the Manifest, generate migrations, check types and bundle the project per command. The deployed bundle digest matches the one produced for the load check. Local log in `/tmp/vm-functional/173-adapter.log`.
+
+## Tool dispatch
+
+For [Give tool commands one declaration and one dispatch path](https://github.com/Irvingouj/vm-manager/issues/169), walk the visible command tree in v0.1.8 long help, including the root and omitting clap's generated `help` from recursion. Compare stdout and stderr byte for byte and compare the exit code in fresh processes under a 2 GiB scope. At each of 79 paths run long help, short help and an unknown flag. The first comparison found an extra introductory sentence in both root help forms. The corrected build matched all 237. Also compare `help` followed by each path and, at parents, an unknown command, `--json --help`, help for an unknown command and a bad flag on the final child. All 135 comparisons matched, as did the seven Job and Secret examples from the domain type work.
+
+For each help path discard two pairs to warm the filesystem. Alternate the two binaries for 30 more pairs and measure from starting each process until its output and status are read.
+
+| Help path | v0.1.8 median (range), ms | Shared dispatch median (range), ms |
+| --- | --- | --- |
+| Root | 5.55 (4.94–7.65) | 5.42 (4.94–6.30) |
+| `admin secret set` | 4.63 (4.13–5.58) | 4.60 (4.07–5.09) |
+| `go-back` | 4.55 (4.04–6.09) | 4.45 (3.99–4.97) |
+
+The ranges overlap. These commands measure startup and clap, including display, before any network or runtime work. The debug executable grew from 238,122,400 bytes just before this ticket to 240,945,208 bytes (1.19%). The reference measured 236,615,424 bytes. Each operation now passes its concrete future to the runtime, allowing separate monomorphizations and avoiding an additional boxed future at dispatch. File size includes debug information and says little about release size or resident memory. Local logs in `/tmp/vm-functional/169-{before-cli,cli,further,seven}.log`.

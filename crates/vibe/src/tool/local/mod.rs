@@ -206,11 +206,24 @@ pub enum LocalCommand {
 }
 
 impl LocalArgs {
-    pub(super) fn json(&self) -> bool {
-        match &self.command {
-            LocalCommand::OperationLog(args) => args.output.json,
-            LocalCommand::ChangeHistory(args) => args.output.json,
-            LocalCommand::Reset(args) => args.output.json,
+    pub(super) fn dispatch(self) -> std::process::ExitCode {
+        match self.command {
+            LocalCommand::Reset(args) => args.output.run(reset(&args)),
+            LocalCommand::OperationLog(args) => args.output.run(read(
+                args.project.as_deref(),
+                args.timeout,
+                &args.output,
+                Reading::OperationLog { limit: args.limit },
+            )),
+            LocalCommand::ChangeHistory(args) => args.output.run(read(
+                args.project.as_deref(),
+                args.timeout,
+                &args.output,
+                Reading::ChangeHistory {
+                    limit: args.limit,
+                    table: args.table,
+                },
+            )),
         }
     }
 }
@@ -1280,33 +1293,19 @@ pub(super) enum Reading {
 
 /// `vibe local ...`: answered by the `vibe dev` of the project when one runs,
 /// else alone.
-pub(super) async fn local(args: &LocalArgs) -> Result<Done, Ending> {
-    let (project, timeout, json, reading) = match &args.command {
-        LocalCommand::Reset(a) => return reset(a).await,
-        LocalCommand::OperationLog(a) => (
-            &a.project,
-            a.timeout,
-            a.output.json,
-            Reading::OperationLog { limit: a.limit },
-        ),
-        LocalCommand::ChangeHistory(a) => (
-            &a.project,
-            a.timeout,
-            a.output.json,
-            Reading::ChangeHistory {
-                limit: a.limit,
-                // Copied: the reading owns what it reads; once a command.
-                table: a.table.clone(),
-            },
-        ),
-    };
-    let project = project_path(project.as_deref(), WHO_LOCAL.command)?;
+async fn read(
+    project: Option<&Path>,
+    timeout: Option<Duration>,
+    output: &Output,
+    reading: Reading,
+) -> Result<Done, Ending> {
+    let project = project_path(project, WHO_LOCAL.command)?;
     check_local_state(&project, WHO_LOCAL.command)?;
     let local = Local::of(&project);
     let limit = timeout.unwrap_or(DEFAULT_TIMEOUT);
     let command = Command {
         who: &WHO_LOCAL,
-        json,
+        json: output.json,
         limit,
     };
     let mut signals = Signals::listen(&WHO_LOCAL)?;

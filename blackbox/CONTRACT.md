@@ -5447,3 +5447,7 @@ The API and Dashboard make the same disable or enable change under the approval 
 ### Project checks before a deployment
 
 For the same project state, `vibe check` and the checks inside `vibe deploy` apply the same manifest, Resource, migration, type, load and static file rules in their existing order. Keep each command's own sign-in, SDK note, Git, pull, interruption and reporting rules. Deployment sends the bundle its load check built. A changed migration name, content or missing suffix gives the existing migration refusal both through the API and through the tool, also after a go-back. Preserve the tool's more specific explanation of the first difference.
+
+### The command the tool runs
+
+The command named by the arguments selects one operation and the output rules for its outcome. The help, option placement and order of commands stay as in v0.1.8, including the commands below `admin`, `local` and `contributors`. The engine entry stays hidden. Keep the exact usage, progress, JSON, ordering of go-back fields, stderr, stdout and exit codes, including for local failures before the first API request. The runtime still ends within its existing shutdown bound.

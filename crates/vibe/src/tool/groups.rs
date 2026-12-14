@@ -131,15 +131,16 @@ pub struct RemoveArgs {
 }
 
 impl GroupArgs {
-    pub(super) fn json(&self) -> bool {
-        match &self.command {
-            GroupCommand::Create(args) => args.output.json,
-            GroupCommand::Show(args) => args.output.json,
-            GroupCommand::Describe(args) => args.output.json,
-            GroupCommand::Members(args) => match &args.command {
-                MembersCommand::Add(args) | MembersCommand::Remove(args) => args.output.json,
+    pub(super) fn dispatch(self) -> std::process::ExitCode {
+        match self.command {
+            GroupCommand::Create(args) => args.output.run(create(&args)),
+            GroupCommand::Show(args) => args.output.run(show(&args)),
+            GroupCommand::Describe(args) => args.output.run(describe(&args)),
+            GroupCommand::Members(args) => match args.command {
+                MembersCommand::Add(args) => args.output.run(members(Side::Add, &args)),
+                MembersCommand::Remove(args) => args.output.run(members(Side::Remove, &args)),
             },
-            GroupCommand::Remove(args) => args.output.json,
+            GroupCommand::Remove(args) => args.output.run(remove(&args)),
         }
     }
 }
@@ -149,20 +150,6 @@ impl GroupArgs {
 enum Side {
     Add,
     Remove,
-}
-
-/// `vibe admin group ...`.
-pub(super) async fn group_command(args: &GroupArgs) -> Result<Done, Ending> {
-    match &args.command {
-        GroupCommand::Create(args) => create(args).await,
-        GroupCommand::Show(args) => show(args).await,
-        GroupCommand::Describe(args) => describe(args).await,
-        GroupCommand::Members(args) => match &args.command {
-            MembersCommand::Add(args) => members(Side::Add, args).await,
-            MembersCommand::Remove(args) => members(Side::Remove, args).await,
-        },
-        GroupCommand::Remove(args) => remove(args).await,
-    }
 }
 
 /// `vibe groups`: every Group of the platform, by name.

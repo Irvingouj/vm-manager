@@ -75,11 +75,12 @@ pub struct WhoArgs {
 }
 
 impl AdministratorsArgs {
-    pub(super) fn json(&self) -> bool {
-        match &self.command {
-            None => self.output.json,
-            Some(AdministratorsCommand::Add(args) | AdministratorsCommand::Remove(args)) => {
-                args.output.json
+    pub(super) fn dispatch(self) -> std::process::ExitCode {
+        match self.command {
+            None => self.output.run(list()),
+            Some(AdministratorsCommand::Add(args)) => args.output.run(change(Side::Add, &args)),
+            Some(AdministratorsCommand::Remove(args)) => {
+                args.output.run(change(Side::Remove, &args))
             }
         }
     }
@@ -186,15 +187,6 @@ fn refused(kept: &Kept, reply: &Reply) -> Ending {
         }));
     }
     ending
-}
-
-/// `vibe admin administrators [add|remove]`.
-pub(super) async fn administrators(args: &AdministratorsArgs) -> Result<Done, Ending> {
-    match &args.command {
-        None => list().await,
-        Some(AdministratorsCommand::Add(who)) => change(Side::Add, who).await,
-        Some(AdministratorsCommand::Remove(who)) => change(Side::Remove, who).await,
-    }
 }
 
 async fn list() -> Result<Done, Ending> {

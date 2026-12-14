@@ -127,6 +127,8 @@ Rules 1 to 3 are the product owner's, and so is what rules 11 to 32 decide (`thi
 
 ### Where things live
 
+Declare a tool command once in `tool::ToolCommand` or its nested clap group. In the match for that group, give the chosen operation to its own `Output::run`. Keep runtime startup, bounded shutdown and final printing shared (ADR 0035). The root command flattens the tool's commands in help order.
+
 Run the shared checks of `vibe check` and `vibe deploy` through `tool::check::Checks`. Keep Git, Application lookup, refreshing Resources and sending in deployment. Send the bundle returned by the load check. Use `own_db::first_difference` for migration continuity. Keep the first differing entry available for the tool's explanation (ADR 0045).
 
 Use `Registry::edit` for Contributor commands before disclosing a form problem. Pass only decoded changes and checked `GoBack` values. Keep change records in the registry. Disable and enable through `Registry::switch` with the gate's `administrators::Approval`.

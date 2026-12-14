@@ -802,27 +802,19 @@ fn hidden(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-/// The tool's commands as its clap derive declares them, read from
-/// `crates/vibe/src` with `syn`, each written as on the command line
-/// (`admin resource register`), the commands that only hold others
-/// (`admin`, `admin resource`) included. The top is the enum `Command`
-/// (`main.rs`); a variant whose argument struct has a
-/// `#[command(subcommand)]` field holds that field's enum. A command is its
-/// variant's name in kebab case, clap's default: a variant or an enum that
-/// says otherwise (`#[command(..)]`, `#[clap(..)]`) fails here, so that this
-/// reading is taught what it says; a hidden one (`hide = true`) is no
-/// person's command and is skipped.
-fn declared_commands() -> BTreeSet<String> {
-    let mut files = Vec::new();
-    support::rust_files(&root().join("crates/vibe/src"), &mut files);
-    // Each `Subcommand` enum: its variants' commands and argument types.
-    let mut enums: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
-    // Each `Args` struct that holds a subcommand: that enum's name.
-    let mut holders: BTreeMap<String, String> = BTreeMap::new();
-    for path in &files {
-        let shown = path.strip_prefix(root()).unwrap().display().to_string();
-        let file = syn::parse_file(&fs::read_to_string(path).unwrap())
-            .unwrap_or_else(|e| panic!("{shown}: {e}"));
+enum Declaration {
+    Named(String, Option<String>),
+    Flatten(String),
+}
+
+#[derive(Default)]
+struct CommandInventory {
+    enums: BTreeMap<String, Vec<Declaration>>,
+    holders: BTreeMap<String, String>,
+}
+
+impl CommandInventory {
+    fn add(&mut self, shown: &str, file: &syn::File) {
         for item in &file.items {
             match item {
                 syn::Item::Enum(item) if derives(&item.attrs, "Subcommand") => {
@@ -839,6 +831,30 @@ fn declared_commands() -> BTreeSet<String> {
                     );
                     let mut variants = Vec::new();
                     for variant in &item.variants {
+                        let mut attributes = variant
+                            .attrs
+                            .iter()
+                            .filter(|a| a.path().is_ident("command") || a.path().is_ident("clap"));
+                        if let Some(attr) = attributes.next()
+                            && attr.path().is_ident("command")
+                            && attr
+                                .parse_args::<syn::Ident>()
+                                .is_ok_and(|word| word == "flatten")
+                        {
+                            assert!(
+                                attributes.next().is_none(),
+                                "{shown}: unexpected attributes on flattened {}",
+                                variant.ident
+                            );
+                            let syn::Fields::Unnamed(fields) = &variant.fields else {
+                                panic!("{shown}: expected a flattened tuple variant");
+                            };
+                            assert_eq!(fields.unnamed.len(), 1, "flatten needs one Subcommand");
+                            let inner = type_name(&fields.unnamed.first().unwrap().ty)
+                                .expect("flatten needs a named Subcommand");
+                            variants.push(Declaration::Flatten(inner));
+                            continue;
+                        }
                         // A hidden command is no person's (the engine
                         // process's `--vibe-engine`): it is on no page.
                         if hidden(&variant.attrs) {
@@ -857,9 +873,12 @@ fn declared_commands() -> BTreeSet<String> {
                             }
                             _ => None,
                         };
-                        variants.push((kebab(&variant.ident.to_string()), argument));
+                        variants.push(Declaration::Named(
+                            kebab(&variant.ident.to_string()),
+                            argument,
+                        ));
                     }
-                    let before = enums.insert(item.ident.to_string(), variants);
+                    let before = self.enums.insert(item.ident.to_string(), variants);
                     assert!(
                         before.is_none(),
                         "{shown}: a second Subcommand enum named {}",
@@ -879,7 +898,7 @@ fn declared_commands() -> BTreeSet<String> {
                         });
                         if holds {
                             let inner = subcommand_type(&field.ty).unwrap();
-                            let before = holders.insert(item.ident.to_string(), inner);
+                            let before = self.holders.insert(item.ident.to_string(), inner);
                             assert!(
                                 before.is_none(),
                                 "{shown}: a second Args struct named {} holds a subcommand",
@@ -892,31 +911,162 @@ fn declared_commands() -> BTreeSet<String> {
             }
         }
     }
-    fn walk(
-        name: &str,
-        prefix: &str,
-        enums: &BTreeMap<String, Vec<(String, Option<String>)>>,
-        holders: &BTreeMap<String, String>,
-        into: &mut BTreeSet<String>,
-    ) {
-        let variants = enums
+
+    // A flattened enum contributes its commands at the current prefix. A
+    // named variant with a subcommand field also contributes its own word.
+    fn walk(&self, name: &str, prefix: &str, into: &mut BTreeSet<String>, depth: usize) {
+        let variants = self
+            .enums
             .get(name)
             .unwrap_or_else(|| panic!("no Subcommand enum named {name} in crates/vibe/src"));
-        for (command, argument) in variants {
-            let line = if prefix.is_empty() {
-                command.clone()
-            } else {
-                format!("{prefix} {command}")
-            };
-            into.insert(line.clone());
-            if let Some(inner) = argument.as_ref().and_then(|a| holders.get(a)) {
-                walk(inner, &line, enums, holders, into);
+        assert!(depth < self.enums.len(), "cycle in Subcommand {name}");
+        for variant in variants {
+            match variant {
+                Declaration::Flatten(inner) => self.walk(inner, prefix, into, depth + 1),
+                Declaration::Named(command, argument) => {
+                    let line = if prefix.is_empty() {
+                        command.clone()
+                    } else {
+                        format!("{prefix} {command}")
+                    };
+                    assert!(into.insert(line.clone()), "duplicate command `vibe {line}`");
+                    if let Some(inner) = argument.as_ref().and_then(|a| self.holders.get(a)) {
+                        self.walk(inner, &line, into, depth + 1);
+                    }
+                }
             }
         }
     }
-    let mut commands = BTreeSet::new();
-    walk("Command", "", &enums, &holders, &mut commands);
-    commands
+
+    fn declared_commands(&self) -> BTreeSet<String> {
+        let mut commands = BTreeSet::new();
+        self.walk("Command", "", &mut commands, 0);
+        commands
+    }
+}
+
+/// The tool's commands as its clap derive declares them, read from
+/// `crates/vibe/src` with `syn`, each written as on the command line
+/// (`admin resource register`), the commands that only hold others
+/// (`admin`, `admin resource`) included. The top is the enum `Command`
+/// (`main.rs`). An argument struct's `#[command(subcommand)]` adds a level.
+/// A single `#[command(flatten)]` on a tuple variant includes the nested
+/// Subcommand enum at the same level. Commands keep clap's default kebab
+/// case. Skip hidden commands and reject unrecognized naming attributes.
+fn command_inventory() -> CommandInventory {
+    let mut files = Vec::new();
+    support::rust_files(&root().join("crates/vibe/src"), &mut files);
+    let mut inventory = CommandInventory::default();
+    for path in &files {
+        let shown = path.strip_prefix(root()).unwrap().display().to_string();
+        let file = syn::parse_file(&fs::read_to_string(path).unwrap())
+            .unwrap_or_else(|e| panic!("{shown}: {e}"));
+        inventory.add(&shown, &file);
+    }
+    inventory
+}
+
+#[test]
+fn a_flattened_group_keeps_the_prefix_without_adding_a_command() {
+    let mut inventory = CommandInventory::default();
+    inventory.add(
+        "sample",
+        &syn::parse_quote! {
+            #[derive(Subcommand)]
+            enum Command {
+                Serve,
+                #[command(hide = true)]
+                Engine,
+                #[command(flatten)]
+                Tool(tool::ToolCommand),
+            }
+            #[derive(clap::Subcommand)]
+            enum ToolCommand { SignIn, Admin(AdminArgs) }
+            #[derive(Args)]
+            struct AdminArgs {
+                #[command(subcommand)]
+                command: Option<AdminCommand>,
+            }
+            #[derive(Subcommand)]
+            enum AdminCommand { #[command(flatten)] More(OtherCommands) }
+            #[derive(Subcommand)]
+            enum OtherCommands { ConnectOidc }
+        },
+    );
+    assert_eq!(
+        inventory
+            .declared_commands()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        ["admin", "admin connect-oidc", "serve", "sign-in"]
+    );
+}
+
+#[test]
+#[should_panic(expected = "sets clap's attributes")]
+fn flatten_does_not_silently_accept_a_rename() {
+    CommandInventory::default().add(
+        "sample",
+        &syn::parse_quote! {
+            #[derive(Subcommand)]
+            enum Command {
+                #[command(flatten, name = "alias")]
+                Tool(ToolCommand),
+            }
+        },
+    );
+}
+
+#[test]
+#[should_panic(expected = "no Subcommand enum named ToolArgs")]
+fn flatten_requires_a_subcommand_enum() {
+    let mut inventory = CommandInventory::default();
+    inventory.add(
+        "sample",
+        &syn::parse_quote! {
+            #[derive(Subcommand)]
+            enum Command { #[command(flatten)] Tool(ToolArgs) }
+            #[derive(Args)]
+            struct ToolArgs {}
+        },
+    );
+    inventory.declared_commands();
+}
+
+#[test]
+#[should_panic(expected = "duplicate command `vibe show`")]
+fn a_flattened_command_cannot_also_be_declared_in_its_parent() {
+    let mut inventory = CommandInventory::default();
+    inventory.add(
+        "sample",
+        &syn::parse_quote! {
+            #[derive(Subcommand)]
+            enum Command { Show, #[command(flatten)] Tool(ToolCommand) }
+            #[derive(Subcommand)]
+            enum ToolCommand { Show }
+        },
+    );
+    inventory.declared_commands();
+}
+
+#[test]
+fn the_program_delegates_the_tool_commands_to_clap_without_redeclaring_them() {
+    let inventory = command_inventory();
+    let mut program = Vec::new();
+    let mut delegated = BTreeSet::new();
+    for variant in &inventory.enums["Command"] {
+        match variant {
+            Declaration::Named(name, _) => program.push(name.as_str()),
+            Declaration::Flatten(inner) => inventory.walk(inner, "", &mut delegated, 1),
+        }
+    }
+    assert_eq!(program, ["serve", "setup"]);
+    for command in ["admin", "contributors", "local", "go-back"] {
+        assert!(
+            delegated.contains(command),
+            "the tool must declare {command}"
+        );
+    }
 }
 
 /// The commands `site/scripts/capture-commands.sh` captures the help of,
@@ -971,7 +1121,7 @@ fn the_commands_page_captures_every_command_the_tool_has() {
             "site/scripts/capture-commands.sh captures `vibe {command}` twice"
         );
     }
-    let declared = declared_commands();
+    let declared = command_inventory().declared_commands();
     assert!(
         declared.len() > 20 && declared.contains("admin resource register"),
         "declared_commands read only {declared:?}"

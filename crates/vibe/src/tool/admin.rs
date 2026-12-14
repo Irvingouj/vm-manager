@@ -663,70 +663,37 @@ fn directory_ask(text: &str) -> Result<DirectoryAsk, Rejected> {
 }
 
 impl AdminArgs {
-    pub fn json(&self) -> bool {
-        match &self.command {
-            AdminCommand::ConnectOidc(args) => args.output.json,
-            AdminCommand::Applications(args) => args.output.json,
-            AdminCommand::Disable(args) | AdminCommand::Enable(args) => args.output.json,
-            AdminCommand::OperationLog(args) => args.output.json,
-            AdminCommand::Outbound(args) => match &args.command {
-                super::outbound::OutboundAdminCommand::Add(args) => args.output.json,
-                super::outbound::OutboundAdminCommand::Remove(args) => args.output.json,
-            },
-            AdminCommand::Limits(args) => args.json(),
-            AdminCommand::Secret(args) => args.json(),
-            AdminCommand::Resources(args) => args.output.json,
-            AdminCommand::Resource(args) => match &args.command {
-                ResourceCommand::Register(args) => args.output.json,
-                ResourceCommand::Logins(args) => args.output.json,
-                ResourceCommand::Edit(args) => args.output.json,
-                ResourceCommand::Location(args) => args.output.json,
-                ResourceCommand::Remove(args) => args.output.json,
-            },
-            AdminCommand::Grant(args) => args.output.json,
-            AdminCommand::Revoke(args) => args.output.json,
-            AdminCommand::Grants(args) => args.output.json,
-            AdminCommand::Administrators(args) => args.json(),
-            AdminCommand::Group(args) => args.json(),
-            AdminCommand::DirectoryGroups(args) => args.output.json,
+    pub(super) fn dispatch(self) -> std::process::ExitCode {
+        match self.command {
+            AdminCommand::ConnectOidc(args) => args.output.run(connect_oidc(&args)),
+            AdminCommand::Applications(args) => args.output.run(applications(&args)),
+            AdminCommand::Disable(args) => args.output.run(switch(&args, Switch::Disable)),
+            AdminCommand::Enable(args) => args.output.run(switch(&args, Switch::Enable)),
+            AdminCommand::OperationLog(args) => args.output.run(operation_log(&args)),
+            AdminCommand::Outbound(args) => args.dispatch(),
+            AdminCommand::Secret(args) => args.dispatch(),
+            AdminCommand::Limits(args) => args.dispatch(),
+            AdminCommand::Resources(args) => args.output.run(resources(&args)),
+            AdminCommand::Resource(args) => args.dispatch(),
+            AdminCommand::Grant(args) => args.output.run(grant(&args)),
+            AdminCommand::Revoke(args) => args.output.run(revoke(&args)),
+            AdminCommand::Grants(args) => args.output.run(grants(&args)),
+            AdminCommand::Administrators(args) => args.dispatch(),
+            AdminCommand::Group(args) => args.dispatch(),
+            AdminCommand::DirectoryGroups(args) => args.output.run(directory_groups(&args)),
         }
     }
 }
 
-pub async fn admin(args: &AdminArgs) -> Result<Done, Ending> {
-    match &args.command {
-        AdminCommand::ConnectOidc(args) => connect_oidc(args).await,
-        AdminCommand::Applications(args) => applications(args).await,
-        AdminCommand::Disable(args) => switch(args, Switch::Disable).await,
-        AdminCommand::Enable(args) => switch(args, Switch::Enable).await,
-        AdminCommand::OperationLog(args) => operation_log(args).await,
-        AdminCommand::Outbound(args) => match &args.command {
-            super::outbound::OutboundAdminCommand::Add(args) => {
-                super::outbound::change(super::outbound::Change::Add, args).await
-            }
-            super::outbound::OutboundAdminCommand::Remove(args) => {
-                super::outbound::change(super::outbound::Change::Remove, args).await
-            }
-        },
-        AdminCommand::Secret(args) => args.run().await,
-        AdminCommand::Limits(args) => match &args.command {
-            super::limits::LimitsAdminCommand::Set(args) => super::limits::set(args).await,
-            super::limits::LimitsAdminCommand::Reset(args) => super::limits::reset(args).await,
-        },
-        AdminCommand::Resources(args) => resources(args).await,
-        AdminCommand::Resource(args) => match &args.command {
-            ResourceCommand::Register(args) => register(args).await,
-            ResourceCommand::Logins(args) => logins(args).await,
-            ResourceCommand::Edit(args) => edit(args).await,
-            ResourceCommand::Location(args) => location(args).await,
-            ResourceCommand::Remove(args) => remove(args).await,
-        },
-        AdminCommand::Grant(args) => grant(args).await,
-        AdminCommand::Revoke(args) => revoke(args).await,
-        AdminCommand::Grants(args) => grants(args).await,
-        AdminCommand::Administrators(args) => super::administrators::administrators(args).await,
-        AdminCommand::Group(args) => super::groups::group_command(args).await,
-        AdminCommand::DirectoryGroups(args) => directory_groups(args).await,
+impl ResourceArgs {
+    fn dispatch(self) -> std::process::ExitCode {
+        match self.command {
+            ResourceCommand::Register(args) => args.output.run(register(&args)),
+            ResourceCommand::Logins(args) => args.output.run(logins(&args)),
+            ResourceCommand::Edit(args) => args.output.run(edit(&args)),
+            ResourceCommand::Location(args) => args.output.run(location(&args)),
+            ResourceCommand::Remove(args) => args.output.run(remove(&args)),
+        }
     }
 }
 

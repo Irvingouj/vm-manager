@@ -76,90 +76,8 @@ enum Command {
     /// once (vibe admin connect-oidc). The platform database is named by
     /// VIBE_DATABASE_URL.
     Setup(SetupArgs),
-    /// Commands for Platform administrators: connect OIDC, see and disable
-    /// Applications, read the Operation log, and keep the outbound hosts, the
-    /// Resources and their Grants.
-    Admin(tool::AdminArgs),
-    /// Sign the tool in to an installation, and keep its credential in your
-    /// own configuration folder.
-    SignIn(tool::SignInArgs),
-    /// End the tool's credential at the installation and remove it from
-    /// this machine.
-    SignOut(tool::Output),
-    /// Who the tool is signed in as: the User, their Groups, the
-    /// installation.
-    Whoami(tool::Output),
-    /// Every registered Resource: its description, your Access level, and
-    /// whom to ask.
-    Resources(tool::Output),
-    /// The Groups of the platform, by name, with their descriptions: the
-    /// Groups Platform administrators keep here, which can be named where
-    /// access is given.
-    Groups(tool::Output),
-    /// The hosts Applications may call, as the Platform administrators
-    /// listed them, and who added each.
-    Outbound(tool::OutboundArgs),
-    /// List an Application's Secret names, destinations and schemes.
-    Secrets(tool::SecretsArgs),
-    /// Run, schedule and manage your own Jobs.
-    Jobs(tool::JobsArgs),
-    /// The limits of every request here (its time, CPU, memory, calls,
-    /// response and statements), each with its unit and default, and who
-    /// set it.
-    Limits(tool::LimitsArgs),
-    /// The Applications you contribute to and those shared with you: name,
-    /// description, address, and which is which.
-    Applications(tool::Output),
-    /// An Application: its address, serving Version, Contributors and whom
-    /// it is shared with.
-    Show(tool::ShowArgs),
-    /// Share the Application: let people, Groups or everyone signed in open
-    /// it (--user, --email, --group, --everyone; each as often as needed).
-    Share(tool::ChangeArgs<tool::SharedWith>),
-    /// Stop sharing the Application with people, Groups or everyone.
-    Unshare(tool::ChangeArgs<tool::SharedWith>),
-    /// Change who maintains the Application: vibe contributors add|remove.
-    Contributors(tool::ContributorsArgs),
-    /// Pull a Resource's structure into the project, as a typed Drizzle
-    /// definition (resources/<name>/schema.ts) and its link
-    /// (resources/<name>/index.ts).
-    Pull(tool::PullArgs),
-    /// Make a new project from the template: an Application that answers
-    /// one page, ready for npm install and vibe check.
-    New(tool::NewArgs),
-    /// Manage the project's SDK.
-    Sdk(tool::SdkArgs),
-    /// Check whether the project will deploy: its Manifest, its Resources,
-    /// its migrations, its types and whether it loads, every problem with
-    /// its fix.
-    Check(tool::CheckArgs),
-    /// Generate the next migration from src/db/schema.ts into migrations/,
-    /// stopping before one that destroys data.
-    Generate(tool::GenerateArgs),
-    /// Deploy the project: build it on this machine from its last commit,
-    /// check it, and send it as the Application's new Version, which goes
-    /// live at its address.
-    Deploy(tool::DeployArgs),
-    /// The Application's Versions: each one's commit, when and by whom it
-    /// was deployed, and which one serves.
-    Versions(tool::VersionsArgs),
-    /// Serve an earlier Version again, at once: the one before the serving
-    /// Version, or --to <number>. Migrations are not undone.
-    GoBack(tool::GoBackArgs),
-    /// What the Application printed and the errors it did not catch,
-    /// request by request; --follow prints new entries as they come.
-    Logs(tool::LogsArgs),
-    /// Run the project on this machine, beside a private Postgres with an
-    /// empty stand-in of each pulled Resource, and send it one request as a
-    /// test User of vibe.dev.json (--as builder, --as outsider, ...).
-    Request(tool::RequestArgs),
-    /// Keep the project running on this machine and serve it to your
-    /// browser at http://<name>.localhost:7480/, as the test User you choose
-    /// there; rebuilt when the project changes, until interrupted.
-    Dev(tool::DevArgs),
-    /// The project's local runs: what they recorded (operation-log,
-    /// change-history), and reset, which starts the local databases over.
-    Local(tool::LocalArgs),
+    #[command(flatten)]
+    Tool(tool::ToolCommand),
     /// An Application's engine process, started by the program itself with
     /// the hidden flag `--vibe-engine` and never by a person (ADR 0024).
     #[command(long_flag = vibe::engine_processes::ENGINE_FLAG, hide = true)]
@@ -448,43 +366,18 @@ fn main() -> ExitCode {
             Some(SetupCommand::Administrator(who)) => run_setup_administrator(who),
             None => run_setup(&args),
         },
-        Some(Command::Admin(args)) => {
-            // What the command line cannot check alone is a usage error
-            // too, told the same way.
-            if let Some(problem) = tool::admin_usage_problem(&args) {
+        Some(Command::Tool(command)) => {
+            // Additional argument conflicts must carry the root command's usage.
+            if let tool::ToolCommand::Admin(args) = &command
+                && let Some(problem) = tool::admin_usage_problem(args)
+            {
                 let error = <Cli as clap::CommandFactory>::command()
                     .error(clap::error::ErrorKind::ArgumentConflict, problem);
                 error.print().ok();
                 return ExitCode::from(2);
             }
-            tool::run(tool::Command::Admin(args))
+            tool::run(command)
         }
-        Some(Command::SignIn(args)) => tool::run(tool::Command::SignIn(args)),
-        Some(Command::SignOut(output)) => tool::run(tool::Command::SignOut(output)),
-        Some(Command::Whoami(output)) => tool::run(tool::Command::Whoami(output)),
-        Some(Command::Resources(output)) => tool::run(tool::Command::Resources(output)),
-        Some(Command::Groups(output)) => tool::run(tool::Command::Groups(output)),
-        Some(Command::Outbound(args)) => tool::run(tool::Command::Outbound(args)),
-        Some(Command::Secrets(args)) => tool::run(tool::Command::Secrets(args)),
-        Some(Command::Jobs(args)) => tool::run(tool::Command::Jobs(args)),
-        Some(Command::Limits(args)) => tool::run(tool::Command::Limits(args)),
-        Some(Command::Applications(output)) => tool::run(tool::Command::Applications(output)),
-        Some(Command::Pull(args)) => tool::run(tool::Command::Pull(args)),
-        Some(Command::New(args)) => tool::run(tool::Command::New(args)),
-        Some(Command::Sdk(args)) => tool::run(tool::Command::Sdk(args)),
-        Some(Command::Check(args)) => tool::run(tool::Command::Check(args)),
-        Some(Command::Generate(args)) => tool::run(tool::Command::Generate(args)),
-        Some(Command::Deploy(args)) => tool::run(tool::Command::Deploy(args)),
-        Some(Command::Versions(args)) => tool::run(tool::Command::Versions(args)),
-        Some(Command::GoBack(args)) => tool::run(tool::Command::GoBack(args)),
-        Some(Command::Logs(args)) => tool::run(tool::Command::Logs(args)),
-        Some(Command::Request(args)) => tool::run(tool::Command::Request(args)),
-        Some(Command::Dev(args)) => tool::run(tool::Command::Dev(args)),
-        Some(Command::Local(args)) => tool::run(tool::Command::Local(args)),
-        Some(Command::Show(args)) => tool::run(tool::Command::Show(args)),
-        Some(Command::Share(args)) => tool::run(tool::Command::Share(args)),
-        Some(Command::Unshare(args)) => tool::run(tool::Command::Unshare(args)),
-        Some(Command::Contributors(args)) => tool::run(tool::Command::Contributors(args)),
         None => {
             say_on_stderr(
                 "vibe: name a command (see vibe --help): vibe sign-in ..., vibe serve ..., or vibe --version",

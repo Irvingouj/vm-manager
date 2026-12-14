@@ -138,7 +138,7 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `hosts`: the request service the server drives: a request's host names a surface, and that surface's axum router answers it. The API's, the Dashboard's, the sign-in address's and step 4's `/_vm/session` routers answer every path themselves (the API's an unknown path with its own `404`); what none of them has falls to `ingress` only for the Applications' addresses. `recorded` writes one request record around either an HTTP handler or a typed Job dispatch.
 - `server`: the listening socket and the connections.
 - `scheduler`: the installation's bounded Job workers. Revalidate the original sign-in and pass a borrowed `jobs::Dispatch` to `hosts::job`. Settle the typed result while retaining ownership of the claim.
-- `tool`: the Builder's command-line tool. `check::Checks` reads the Manifest, then finishes the Resource, migration, type, load and static file checks for both commands. `deploy` supplies the Git check, Application lookup, Resource pulls and final checks for data loss and migration continuity. Only its private `Ready` can be sent.
+- `tool`: the Builder's command-line tool. The root clap command flattens `ToolCommand`. Each leaf selects its operation and output together. `Output::run` owns the runtime and final printing. `check::Checks` reads the Manifest, then finishes the Resource, migration, type, load and static file checks for both commands. `deploy` supplies the Git check, Application lookup, Resource pulls and final checks for data loss and migration continuity. Only its private `Ready` can be sent.
 <!-- module-order:end -->
 
 ## Dependencies against the order in `vibe`
