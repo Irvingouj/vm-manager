@@ -596,7 +596,9 @@ impl Administrators {
 
     /// Only an installation shares its list with another process.
     pub(crate) fn follow(self: &Arc<Self>) -> Follower {
-        Follower { _task: OwnedTask::spawn(follow(Arc::clone(self))) }
+        Follower {
+            _task: OwnedTask::spawn(follow(Arc::clone(self))),
+        }
     }
 
     pub(crate) fn admit(&self, user: &User, stand_in: Option<&ProviderGroup<'_>>) -> Admission {

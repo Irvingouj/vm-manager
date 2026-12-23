@@ -306,7 +306,10 @@ pub fn level_allowed(kind: ResourceKind, level: AccessLevel) -> bool {
 pub(crate) struct StandIns<'a>(&'a Arc<Resources>);
 
 impl Resources {
-    pub(crate) fn stand_ins<'a>(self: &'a Arc<Self>, project: &'a crate::platform_db::project::Project) -> Result<StandIns<'a>, DbError> {
+    pub(crate) fn stand_ins<'a>(
+        self: &'a Arc<Self>,
+        project: &'a crate::platform_db::project::Project,
+    ) -> Result<StandIns<'a>, DbError> {
         project.check(&self.database)?;
         Ok(StandIns(self))
     }
@@ -315,7 +318,9 @@ impl Resources {
 impl StandIns<'_> {
     /// Directory preparation runs on a file thread, so the lookup owns
     /// a reference to this project's Resources.
-    pub(crate) fn storage_taken(&self) -> impl Fn() -> Vec<crate::storage::directory::Taken> + Send + 'static + use<> {
+    pub(crate) fn storage_taken(
+        &self,
+    ) -> impl Fn() -> Vec<crate::storage::directory::Taken> + Send + 'static + use<> {
         let resources = Arc::clone(self.0);
         move || resources.storage_taken()
     }

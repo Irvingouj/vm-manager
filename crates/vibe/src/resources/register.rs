@@ -62,7 +62,11 @@ impl FromRow for InsertedRow {
 }
 
 impl super::StandIns<'_> {
-    pub(crate) async fn register(&self, new: NewResource, builder: &str) -> Result<Registered, DbError> {
+    pub(crate) async fn register(
+        &self,
+        new: NewResource,
+        builder: &str,
+    ) -> Result<Registered, DbError> {
         self.0.insert(new, builder).await
     }
 
@@ -75,7 +79,11 @@ impl super::StandIns<'_> {
 }
 
 impl Resources {
-    pub(crate) async fn register(&self, new: NewResource, approval: &crate::administrators::Approval) -> Result<Registered, DbError> {
+    pub(crate) async fn register(
+        &self,
+        new: NewResource,
+        approval: &crate::administrators::Approval,
+    ) -> Result<Registered, DbError> {
         self.insert(new, approval.actor().as_str()).await
     }
 

@@ -87,14 +87,17 @@ impl Installed {
     pub(crate) async fn standing(&self, user: User, port: Option<u16>) -> Standing {
         let admin = self.api().administration().admit(&user);
         if self.ingress().oidc().is_some_and(|o| o.uses_oidc()) {
-            let name = self.ingress().registry()
+            let name = self
+                .ingress()
+                .registry()
                 .person_name(user.id.as_str())
                 .await
                 .ok()
                 .flatten();
             let sign_out = format!(
                 "{}{}",
-                self.ingress().public
+                self.ingress()
+                    .public
                     .origin(&format!("{AUTH_NAME}.{}", self.ingress().domain()), port),
                 crate::oidc::path::OidcPattern::SignOut.word()
             );
@@ -118,7 +121,9 @@ impl Installed {
     fn open_address(&self, name: &str, port: Option<u16>) -> String {
         format!(
             "{}/",
-            self.ingress().public.origin(&format!("{name}.{}", self.ingress().domain()), port)
+            self.ingress()
+                .public
+                .origin(&format!("{name}.{}", self.ingress().domain()), port)
         )
     }
 
@@ -138,7 +143,12 @@ impl Installed {
             limit: PAGE_SIZE + 1,
             offset,
         };
-        let mut listed = match self.ingress().registry().listed_for(viewer.user, listing).await {
+        let mut listed = match self
+            .ingress()
+            .registry()
+            .listed_for(viewer.user, listing)
+            .await
+        {
             Ok(Ok(listed)) => listed,
             // The members of the Groups of the platform are not known now.
             Ok(Err(crate::registry::GroupsUnknown)) => return pages::unavailable(viewer),
@@ -163,7 +173,7 @@ impl Installed {
             .values()
             .flat_map(|s| s.declared.resources.keys().map(String::as_str))
             .collect();
-        let seen = self.resources.seen(viewer.user, declared).await;
+        let seen = self.resources().seen(viewer.user, declared).await;
         let blocks: Vec<pages::Block<'_>> = listed
             .iter()
             .map(|listed| {
@@ -238,7 +248,8 @@ impl Installed {
         // A Platform administrator sees its usage: one reading of every
         // Application, as `GET /v1/admin/applications` answers it.
         let usage = if administrator {
-            match self.api()
+            match self
+                .api()
                 .read_every_application(Which::Named(&typed), 1)
                 .await
             {
@@ -257,7 +268,7 @@ impl Installed {
         let declared = shown.get(name).map(|s| &s.declared);
         let records = viewer.records_people();
         let seen = self
-            .resources
+            .resources()
             .seen(
                 user,
                 declared
@@ -284,10 +295,10 @@ impl Installed {
                 .serving_version
                 .filter(|_| opens)
                 .map(|_| self.open_address(&record.name, port)),
-            address: Some(
-                self.ingress().public
-                    .origin(&format!("{}.{}", record.name, self.ingress().domain()), port),
-            ),
+            address: Some(self.ingress().public.origin(
+                &format!("{}.{}", record.name, self.ingress().domain()),
+                port,
+            )),
             contributors: record
                 .contributors
                 .iter()

@@ -225,13 +225,32 @@ pub(crate) struct Installed {
 }
 
 impl Installed {
-    pub(crate) fn new(applications: Applications, api: Api, public: Public, usage: Arc<crate::usage::Usage>) -> Self {
-        let access = Access::Installed { usage, method: api.authentication().clone() };
-        Self { ingress: Ingress { applications, public, access }, api }
+    pub(crate) fn new(
+        applications: Applications,
+        api: Api,
+        public: Public,
+        usage: Arc<crate::usage::Usage>,
+    ) -> Self {
+        let access = Access::Installed {
+            usage,
+            method: api.authentication().clone(),
+        };
+        Self {
+            ingress: Ingress {
+                applications,
+                public,
+                access,
+            },
+            api,
+        }
     }
 
     pub(crate) fn ingress(&self) -> &Ingress {
         &self.ingress
+    }
+
+    pub(crate) fn resources(&self) -> &Arc<Resources> {
+        &self.ingress.applications.resources
     }
 
     pub(crate) fn api(&self) -> &Api {
@@ -240,10 +259,17 @@ impl Installed {
 }
 
 impl Ingress {
-    pub(crate) fn local(applications: Applications, project: &crate::platform_db::project::Project) -> Result<Self, crate::platform_db::DbError> {
+    pub(crate) fn local(
+        applications: Applications,
+        project: &crate::platform_db::project::Project,
+    ) -> Result<Self, crate::platform_db::DbError> {
         applications.registry.project_versions(project)?;
         applications.resources.stand_ins(project)?;
-        Ok(Self { applications, access: Access::Local, public: Public::local() })
+        Ok(Self {
+            applications,
+            access: Access::Local,
+            public: Public::local(),
+        })
     }
 
     pub fn is_installed(&self) -> bool {
@@ -529,7 +555,9 @@ impl Ingress {
     }
 
     fn account(&self, observation: &Observation, method: &Method, path: &str, status: StatusCode) {
-        self.applications.logs.request_ended(observation, method, path, status);
+        self.applications
+            .logs
+            .request_ended(observation, method, path, status);
         if let Access::Installed { usage, .. } = &self.access {
             usage.count(&observation.application, observation.user.as_str());
         }

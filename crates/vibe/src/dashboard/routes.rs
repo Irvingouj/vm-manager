@@ -304,7 +304,8 @@ impl PageHost for Installed {
         stated: SignedIn,
         port: Option<u16>,
     ) -> impl Future<Output = Result<User, Box<Answer>>> + Send {
-        self.ingress().signed_in( parts, stated, Some(DASHBOARD_NAME), port)
+        self.ingress()
+            .signed_in(parts, stated, Some(DASHBOARD_NAME), port)
     }
 
     fn own_origin(&self, host: &str, port: Option<u16>) -> String {

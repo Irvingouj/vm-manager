@@ -180,7 +180,7 @@ pub(crate) enum GrantWrite<'a> {
 pub(crate) enum LocalGrant {
     Missing,
     WrongKind,
-    Decided(GrantWritten),
+    Decided,
 }
 
 impl super::StandIns<'_> {
@@ -199,25 +199,32 @@ impl super::StandIns<'_> {
             return Ok(LocalGrant::WrongKind);
         };
         let Some(_turn) = resource.writing(WRITE_TURN_WAIT).await else {
-            return Ok(LocalGrant::Decided(GrantWritten::Unknown));
+            return Ok(LocalGrant::Decided);
         };
         if !resource.grants_known() {
-            match self.0.read_back_locked(&resource, read_back_deadline()).await {
+            match self
+                .0
+                .read_back_locked(&resource, read_back_deadline())
+                .await
+            {
                 ReadBack::Known => {}
                 ReadBack::Removed => return Ok(LocalGrant::Missing),
-                ReadBack::Unknown => return Ok(LocalGrant::Decided(GrantWritten::Unknown)),
+                ReadBack::Unknown => return Ok(LocalGrant::Decided),
             }
         }
         // The write consumes the holder. The local configuration still owns the Group.
-        let written = self.0.set_grant(
-            Confirmed {
-                target,
-                asked: Asked::Entry(Named::Group(group.clone())),
-            },
-            None,
-        )
-        .await?;
-        Ok(LocalGrant::Decided(written))
+        // As before, only database errors abort bring-up. A refused write
+        // (for instance at the Grant limit) leaves the Group without access.
+        self.0
+            .set_grant(
+                Confirmed {
+                    target,
+                    asked: Asked::Entry(Named::Group(group.clone())),
+                },
+                None,
+            )
+            .await?;
+        Ok(LocalGrant::Decided)
     }
 }
 

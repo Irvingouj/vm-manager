@@ -216,7 +216,8 @@ impl Installed {
                 .groups_with(viewer, StatusCode::BAD_REQUEST, None, &form)
                 .await;
         };
-        match self.api()
+        match self
+            .api()
             .create_group(viewer.user, &name, &description)
             .await
         {
@@ -306,7 +307,8 @@ impl Installed {
                     .await;
             }
         };
-        match self.api()
+        match self
+            .api()
             .groups()
             .describe(group.as_str(), &description, viewer.user.id.as_str())
             .await

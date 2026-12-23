@@ -93,7 +93,9 @@ pub(crate) use wire::{AdminResourceView, AdminResourcesView};
 /// stand-in Group exists only with the stand-in sign-in method.
 #[derive(Clone)]
 pub(crate) enum Authentication {
-    StandIn { group: Option<Arc<str>> },
+    StandIn {
+        group: Option<Arc<crate::user::ProviderGroup<'static>>>,
+    },
     Oidc(Arc<Oidc>),
     NoKey,
 }
@@ -112,7 +114,7 @@ impl Authentication {
 
     fn group(&self) -> Option<&str> {
         match self {
-            Self::StandIn { group } => group.as_deref(),
+            Self::StandIn { group } => group.as_deref().map(crate::user::ProviderGroup::as_str),
             Self::Oidc(_) | Self::NoKey => None,
         }
     }
@@ -233,6 +235,10 @@ impl Api {
         }
     }
 
+    pub(crate) fn database(&self) -> &Arc<PlatformDatabase> {
+        &self.signing.database
+    }
+
     pub(crate) fn authentication(&self) -> &Authentication {
         &self.signing.method
     }
@@ -318,7 +324,12 @@ impl Api {
     }
 
     pub(crate) async fn tool_user(&self, digest: Digest) -> Result<User, Unidentified> {
-        crate::api_login::tool_user(&self.credentials, self.signing.method.oidc().map(Arc::as_ref), digest).await
+        crate::api_login::tool_user(
+            &self.credentials,
+            self.signing.method.oidc().map(Arc::as_ref),
+            digest,
+        )
+        .await
     }
 }
 

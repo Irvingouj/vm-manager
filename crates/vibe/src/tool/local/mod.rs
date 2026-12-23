@@ -94,23 +94,13 @@ use run::{Base, Brought, Held, Live, Served, Size};
 /// The largest request body sent, and the most of a response's printed.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 
-/// The longest each part of the drain may take: the operations still
-/// running, the engine thread, the shipping of the changes, the writing of
-/// the log entry.
-const DRAIN_WAIT: Duration = Duration::from_secs(10);
-
-/// The longest the platform database may take to be opened and brought up
-/// to date.
-const PLATFORM_WAIT: Duration = Duration::from_secs(60);
+use crate::platform::{DRAIN_WAIT, LOCAL_DOMAIN as DOMAIN};
 
 /// The local Versions kept: the newest, the earlier ones forgotten.
 const KEPT_VERSIONS: u32 = 50;
 
 /// The commit a local Version is recorded with: none.
 const NO_COMMIT: &str = "0000000000000000000000000000000000000000";
-
-/// The address a local Application answers at is `<name>.<DOMAIN>`.
-const DOMAIN: &str = "localhost";
 
 const WHO: Who = Who {
     command: "vibe request",
@@ -1113,7 +1103,7 @@ async fn open_alone(
         return Ok(Opened::Dev(dev));
     }
     let pg = run::start_server(base, &programs, progress, held, start).await?;
-    let live = Live::open(&pg, base.project, one_request(), base.who).await?;
+    let live = run::open(&pg, base.project, one_request(), base.who).await?;
     Ok(Opened::Own(Box::new(OwnRun { packages, pg, live })))
 }
 

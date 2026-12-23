@@ -25,7 +25,11 @@ impl Port {
 
     pub(crate) fn address(&self, password: String) -> Address {
         Address(DatabaseAddress::new(
-            HOST, self.0, PLATFORM_ROLE, password, PLATFORM_DATABASE,
+            HOST,
+            self.0,
+            PLATFORM_ROLE,
+            password,
+            PLATFORM_DATABASE,
         ))
     }
 }
@@ -38,7 +42,9 @@ impl Address {
     }
 
     pub(crate) async fn open(&self, pool: &PoolLimits) -> Result<Project, OpenError> {
-        PlatformDatabase::open(&self.0, pool).await.map(|database| Project(Arc::new(database)))
+        PlatformDatabase::open(&self.0, pool)
+            .await
+            .map(|database| Project(Arc::new(database)))
     }
 }
 

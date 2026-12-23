@@ -174,7 +174,7 @@ pub struct Registry {
     /// it): what an opening is decided with, taken at each request.
     groups: Arc<crate::platform_groups::GroupsMemory>,
     /// What loads a bundle sent to be a Version (the runner, given once it is
-    /// started: `Platform::open`). Until then a Version cannot be loaded, and
+    /// started by `platform`). Until then a Version cannot be loaded, and
     /// is not made ("A Version is never made unchecked").
     loader: std::sync::OnceLock<Arc<dyn crate::load::Loader>>,
 }
@@ -184,18 +184,34 @@ pub struct Registry {
 pub(crate) struct ProjectVersions<'a>(&'a Arc<Registry>);
 
 impl ProjectVersions<'_> {
-    pub(crate) async fn latest(&self, name: &ApplicationName, description: Option<&str>, builder: &str) -> Result<Option<VersionRecord>, DbError> {
+    pub(crate) async fn latest(
+        &self,
+        name: &ApplicationName,
+        description: Option<&str>,
+        builder: &str,
+    ) -> Result<Option<VersionRecord>, DbError> {
         let Some(record) = self.0.application(name).await? else {
-            self.0.create_application(name, description, builder).await?;
+            self.0
+                .create_application(name, description, builder)
+                .await?;
             return Ok(None);
         };
-        match record.latest_version.and_then(|number| crate::version_number::VersionNumber::new(number).ok()) {
+        match record
+            .latest_version
+            .and_then(|number| crate::version_number::VersionNumber::new(number).ok())
+        {
             Some(number) => self.0.version(name, number).await,
             None => Ok(None),
         }
     }
 
-    pub(crate) async fn send(&self, name: &ApplicationName, version: NewVersion, builder: &crate::user::User, keep: u32) -> Result<Sent, DbError> {
+    pub(crate) async fn send(
+        &self,
+        name: &ApplicationName,
+        version: NewVersion,
+        builder: &crate::user::User,
+        keep: u32,
+    ) -> Result<Sent, DbError> {
         let sent = self.0.send_version(name, version, builder).await?;
         if matches!(sent, Sent::Sent(_)) {
             self.0.forget_versions(name, keep).await?;
@@ -205,7 +221,10 @@ impl ProjectVersions<'_> {
 }
 
 impl Registry {
-    pub(crate) fn project_versions<'a>(self: &'a Arc<Self>, project: &'a crate::platform_db::project::Project) -> Result<ProjectVersions<'a>, DbError> {
+    pub(crate) fn project_versions<'a>(
+        self: &'a Arc<Self>,
+        project: &'a crate::platform_db::project::Project,
+    ) -> Result<ProjectVersions<'a>, DbError> {
         project.check(&self.database)?;
         Ok(ProjectVersions(self))
     }

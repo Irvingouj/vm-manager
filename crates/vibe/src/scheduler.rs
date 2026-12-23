@@ -24,7 +24,8 @@ fn unavailable(_: &crate::platform_db::DbError) {
     }
 }
 
-pub(crate) fn start(installed: Arc<Installed>, database: Arc<PlatformDatabase>) -> OwnedTask {
+pub(crate) fn start(installed: Arc<Installed>) -> OwnedTask {
+    let database = Arc::clone(installed.api().database());
     OwnedTask::spawn(async move {
         let mut workers = JoinSet::new();
         loop {
@@ -76,7 +77,9 @@ async fn current<'a>(installed: &Installed, claim: &'a Claim) -> Result<Dispatch
     let ended = ResultOfRun::Blocked(Reason::Authority);
     let connected = installed.ingress().oidc().filter(|o| o.uses_oidc());
     let user = match claim.authority {
-        Authority::StandIn if installed.ingress().sign_in().is_stand_in() && connected.is_none() => {
+        Authority::StandIn
+            if installed.ingress().sign_in().is_stand_in() && connected.is_none() =>
+        {
             // Stand-in only: this attempt owns the User, the lease retains
             // the original identity against which the attempt is checked.
             User::new(claim.user.clone(), ProviderGroup::all(claim.groups.clone()))
@@ -114,7 +117,11 @@ async fn current<'a>(installed: &Installed, claim: &'a Claim) -> Result<Dispatch
     claim.for_user(user).ok_or(ended)
 }
 
-async fn dispatch(installed: &Installed, database: &PlatformDatabase, claim: &Claim) -> ResultOfRun {
+async fn dispatch(
+    installed: &Installed,
+    database: &PlatformDatabase,
+    claim: &Claim,
+) -> ResultOfRun {
     match current(installed, claim).await {
         Ok(job) => crate::hosts::job(installed.ingress(), database, job).await,
         Err(result) => result,

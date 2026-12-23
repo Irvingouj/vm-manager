@@ -64,8 +64,8 @@ const PID_BYTES: u64 = 4 * 1024;
 /// Postgres writes there while it starts.
 const LOG_BYTES: u64 = 64 * 1024;
 
-pub(super) use crate::platform_db::project::{HOST, PLATFORM_ROLE};
 use crate::platform_db::project::Port;
+pub(super) use crate::platform_db::project::{HOST, PLATFORM_ROLE};
 
 /// How long `postgres --version` may take.
 const VERSION_WAIT: Duration = Duration::from_secs(10);
@@ -1089,7 +1089,9 @@ impl Server {
         })?;
         let mut last = ended(String::new());
         for _ in 0..PORT_ATTEMPTS {
-            let port = Port::choose().map_err(LocalProblem::NoPort).map_err(StartFailed::Own)?;
+            let port = Port::choose()
+                .map_err(LocalProblem::NoPort)
+                .map_err(StartFailed::Own)?;
             // In append mode (`O_APPEND`), which Postgres inherits: each of
             // its writes goes to the end of the file as it is at that
             // moment, so emptying the file while it runs ([`trim_log`])

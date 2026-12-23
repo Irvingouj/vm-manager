@@ -18,22 +18,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use tokio::net::TcpListener;
-
-use vibe::api::{Api, Signing};
 use vibe::credentials::key::InstallationKey;
-use vibe::executor;
-use vibe::ingress::Ingress;
-use vibe::oidc::{Oidc, OidcParts, connection};
-use vibe::origin::{Public, Scheme};
-use vibe::platform::{Limits, Platform};
+use vibe::origin::Scheme;
+use vibe::platform::{self, DATABASE_START_TIMEOUT, Installation, Login, Site, StartError};
 use vibe::platform_db::{self, DatabaseAddress, PlatformDatabase, PoolLimits};
 use vibe::registry::is_dns_label;
-use vibe::runner;
-use vibe::sign_in::{NoSignIn, SignIn, StandInSignIn};
-use vibe::tool;
-use vibe::tool_credentials::{ToolCredentials, Unchecked};
-use vibe::{log, own_tls, server, setup};
+use vibe::{log, own_tls, setup, tool};
 
 #[derive(Parser)]
 #[command(
@@ -48,11 +38,6 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 }
-
-/// The longest start-up may spend on the platform database: connecting,
-/// creating it, bringing its structure up to date, reading what serves.
-const DATABASE_START_TIMEOUT: Duration = Duration::from_secs(12);
-const SERVER_STOP_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Subcommand)]
 enum Command {
@@ -169,16 +154,14 @@ const MAX_TOOL_CREDENTIAL_LIFETIME: Duration = Duration::from_secs(10 * 366 * 24
 enum StartFailed {
     #[error("{0}")]
     Trust(#[from] vibe::trust::ConfigError),
+    #[error(transparent)]
+    Installation(#[from] StartError),
     #[error("the domain {0:?} is not a domain name: use DNS labels joined by dots")]
     NotADomain(String),
     #[error(
         "--administrators-group belongs to the stand-in (--stand-in-sign-in): with OIDC, the Platform administrators are the administrators' list, named when OIDC is connected (`vibe admin connect-oidc --administrator-email <address>`, `--administrator-user <id>` or `--administrator-group <Group>`) and changed with `vibe admin administrators` or, on the host, `vibe setup administrator`"
     )]
     AdministratorsGroupWithoutStandIn,
-    #[error(
-        "--stand-in-sign-in is for tests and the local run only: it needs a loopback --listen address, not {0}"
-    )]
-    StandInNotOnLoopback(SocketAddr),
     #[error("--outbound-private {0}")]
     OutboundPrivate(vibe::outbound::PrivateProblem),
     #[error(
@@ -201,21 +184,6 @@ enum StartFailed {
     Signals(#[from] vibe::signals::ListenError),
     #[error("cannot start the runtime: {0}")]
     Runtime(std::io::Error),
-    #[error("the platform database did not answer in time")]
-    DatabaseLate,
-    #[error("the OIDC connection cannot be read: {0}")]
-    ConnectionUnread(platform_db::DbError),
-    #[error(
-        "--stand-in-sign-in cannot be switched on: this platform database holds an OIDC connection, and the stand-in cannot be on together with OIDC (it is for tests and the local run only)"
-    )]
-    StandInWithOidc,
-    #[error("cannot listen on {address}: {error}")]
-    Listen {
-        address: SocketAddr,
-        error: std::io::Error,
-    },
-    #[error("cannot read the listening address: {0}")]
-    ListeningAddress(std::io::Error),
     #[error("the setup credential cannot be kept: {0}")]
     SetupNotKept(platform_db::DbError),
     #[error("the administrators' list cannot be changed: {0}")]
@@ -260,72 +228,6 @@ struct StorageRootUnusable {
 impl log::Record for StorageRootUnusable {
     const EVENT: &'static str = "storage-root-unusable";
     const LEVEL: log::Severity = log::Severity::Warn;
-}
-
-/// The platform database is not a Postgres of the major version the
-/// platform needs: nothing was written to it.
-#[derive(serde::Serialize)]
-struct PostgresVersionUnsupported<'a> {
-    found: &'a str,
-    /// The version needed, as text (as it was always written).
-    needed: String,
-}
-
-impl log::Record for PostgresVersionUnsupported<'_> {
-    const EVENT: &'static str = "postgres-version-unsupported";
-    const LEVEL: log::Severity = log::Severity::Warn;
-}
-
-/// The OIDC connection kept in the platform database cannot be opened with
-/// this installation's key (or with none).
-#[derive(serde::Serialize)]
-struct OidcConnectionUnusable {
-    reason: Unusable,
-    message: &'static str,
-}
-
-impl log::Record for OidcConnectionUnusable {
-    const EVENT: &'static str = "oidc-connection-unusable";
-    const LEVEL: log::Severity = log::Severity::Warn;
-}
-
-/// Why the OIDC connection kept cannot be used.
-#[derive(Clone, Copy, Debug, serde::Serialize)]
-#[serde(rename_all = "kebab-case")]
-enum Unusable {
-    /// The program has no installation's key.
-    NoSecretKey,
-    /// It was sealed under another key.
-    AnotherSecretKey,
-}
-
-/// The program serves: where, for which domain, the Applications it serves
-/// at start, and how a request is signed in.
-#[derive(serde::Serialize)]
-struct Listening<'a> {
-    address: String,
-    domain: &'a str,
-    applications: Vec<&'a str>,
-    // A wire shape: the record's member is a bool, as it was always
-    // written.
-    stand_in_sign_in: bool,
-    sign_in: SignInKind,
-    tls: bool,
-    outbound_private: &'a [String],
-}
-
-impl log::Record for Listening<'_> {
-    const EVENT: &'static str = "listening";
-    const LEVEL: log::Severity = log::Severity::Info;
-}
-
-/// How a request is signed in, as `listening` says it.
-#[derive(Clone, Copy, Debug, serde::Serialize)]
-#[serde(rename_all = "kebab-case")]
-enum SignInKind {
-    Oidc,
-    StandIn,
-    None,
 }
 
 fn main() -> ExitCode {
@@ -421,15 +323,15 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
         // Copied once, into the message of a start that fails.
         return Err(StartFailed::NotADomain(serve.domain.clone()));
     }
-    if serve.administrators_group.is_some() && !serve.stand_in_sign_in {
-        return Err(StartFailed::AdministratorsGroupWithoutStandIn);
-    }
-    if serve.stand_in_sign_in && !serve.listen.ip().is_loopback() {
-        return Err(StartFailed::StandInNotOnLoopback(serve.listen));
-    }
-    // The ranges the operator opens for outbound calls, parsed here: a
-    // value that is not an address or a range stops the start, before the
-    // platform database is opened.
+    let login = match (
+        serve.stand_in_sign_in,
+        serve.administrators_group.as_deref(),
+    ) {
+        (true, group) => Login::stand_in(serve.listen, group)?,
+        (false, Some(_)) => return Err(StartFailed::AdministratorsGroupWithoutStandIn),
+        (false, None) => Login::normal(serve.listen),
+    };
+    // Reject invalid ranges before opening the platform database.
     let outbound_private = vibe::outbound::PrivateRanges::parse(&serve.outbound_private)
         .map_err(StartFailed::OutboundPrivate)?;
     // The program's own TLS (crate::own_tls): both files or neither, checked
@@ -442,7 +344,7 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
         Some(files) => {
             let loaded = own_tls::load(&files, &domain)?;
             loaded.log();
-            Some((files, loaded))
+            Some(platform::Certificate { files, loaded })
         }
     };
     // The storage root: an absolute path, or a start-up failure. One that is
@@ -459,19 +361,7 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
         }
     };
     let key = InstallationKey::from_environment()?;
-    // The keys that seal Resources' connections and own databases'
-    // passwords, made from the installation's key for their uses alone.
-    let vault = key
-        .as_ref()
-        .map(|key| vibe::credentials::Vault::new(key).map(Arc::new))
-        .transpose()?;
     let address = database_address()?;
-    let sign_in: Box<dyn SignIn> = if serve.stand_in_sign_in {
-        Box::new(StandInSignIn)
-    } else {
-        Box::new(NoSignIn)
-    };
-    let stand_in_group: Option<Arc<str>> = serve.administrators_group.as_deref().map(Arc::from);
     // The open files its bounds need, before anything is opened for them.
     vibe::open_files::raise_and_log();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -483,208 +373,27 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
             vibe::signals::Stop::Interrupt,
             vibe::signals::Stop::Terminate,
         ])?;
-        let limits = Limits {
-            pool: PoolLimits::default(),
-            executor: executor::Limits::default(),
-            runner: runner::Limits::default(),
-            start: DATABASE_START_TIMEOUT,
-        };
-        let Platform {
-            database,
-            registry,
-            resources,
-            outbound,
-            secrets,
-            logs,
-            writer,
-            log,
-            runner,
-            usage,
-            usage_writer,
-            storage,
-            administrators,
-            administrators_follower,
-            limits: installation_limits,
-            ..
-        } = Platform::open(
-            &address,
-            limits,
-            storage_root,
-            outbound_private,
-            vibe::outbound::Itself {
-                domain: Arc::from(domain.as_str()),
-                list: vibe::outbound::ListOf::Installation,
-            },
-            vault,
-        )
-        .await.inspect_err(|error| {
-            if let Some(found) = &error.unsupported_version {
-                log::report(&PostgresVersionUnsupported {
-                    found,
-                    needed: platform_db::POSTGRES_MAJOR.to_string(),
-                });
-            }
-        })?;
-        let stored = tokio::time::timeout(DATABASE_START_TIMEOUT, connection::read(&database))
-            .await
-            .map_err(|_| StartFailed::DatabaseLate)?
-            .map_err(StartFailed::ConnectionUnread)?;
-        if serve.stand_in_sign_in && stored.is_some() {
-            return Err(StartFailed::StandInWithOidc);
-        }
-        let renewal = serve.session_renewal;
-        let credentials = Arc::new(ToolCredentials::new(
-            Arc::clone(&database),
-            serve.tool_credential_lifetime,
-            renewal,
-            if serve.stand_in_sign_in {
-                Unchecked::Taken
-            } else {
-                Unchecked::Refused
-            },
-        ));
-        let domain: Arc<str> = Arc::from(domain);
-        // The pair in use, the configuration built on it once, and the task
-        // that looks at the files, owned here.
-        let mut watching = tokio::task::JoinSet::new();
-        let tls = match own_tls {
-            None => None,
-            Some((files, loaded)) => {
-                let in_use = own_tls::InUse::new(&loaded);
-                let config = own_tls::server_config(&in_use)?;
-                watching.spawn(own_tls::watch(
-                    files,
-                    Arc::clone(&domain),
-                    in_use,
-                    loaded.digest(),
-                ));
-                Some(server::Tls {
-                    acceptor: tokio_rustls::TlsAcceptor::from(config),
-                    handshake: own_tls::HANDSHAKE_LIMIT,
-                })
-            }
-        };
-        let serves_tls = tls.is_some();
-        let listener = TcpListener::bind(serve.listen)
-            .await
-            .map_err(|error| StartFailed::Listen {
-                address: serve.listen,
-                error,
-            })?;
-        let address = listener
-            .local_addr()
-            .map_err(StartFailed::ListeningAddress)?;
-        let public = Public::new(
-            serve.public_scheme,
-            serve.public_port.unwrap_or(match serve.public_scheme {
-                Scheme::Https => 443,
-                Scheme::Http => address.port(),
-            }),
-        );
-        let oidc = match key.as_ref().filter(|_| !serve.stand_in_sign_in) {
-            Some(key) => Some(Arc::new(Oidc::new(
+        Installation::serve(
+            Site {
+                address: &address,
+                domain: Arc::from(domain),
+                login,
                 key,
-                OidcParts {
-                    database: Arc::clone(&database),
-                    credentials: Arc::clone(&credentials),
-                    registry: Arc::clone(&registry),
-                    administrators: Arc::clone(&administrators),
-                    resources: Arc::clone(&resources),
-                    domain: Arc::clone(&domain),
-                    public,
-                    renewal,
-                    lifetime: serve.session_lifetime,
-                },
-            )?)),
-            None => None,
-        };
-        if let Some(stored) = &stored {
-            let unusable = match &oidc {
-                None => Some(Unusable::NoSecretKey),
-                Some(oidc) if !oidc.take_stored(stored)? => Some(Unusable::AnotherSecretKey),
-                Some(_) => None,
-            };
-            if let Some(reason) = unusable {
-                log::report(&OidcConnectionUnusable {
-                    reason,
-                    message: "the OIDC connection in the platform database cannot be used with this installation's key: connect OIDC again (vibe setup, then vibe admin connect-oidc)",
-                });
-            }
-        }
-        let connected = oidc.as_ref().is_some_and(|o| o.connected().is_some());
-        let sign_in_kind = match (connected, sign_in.is_stand_in()) {
-            (true, _) => SignInKind::Oidc,
-            (false, true) => SignInKind::StandIn,
-            (false, false) => SignInKind::None,
-        };
-        let serving = registry.serving_names();
-        log::report(&Listening {
-            address: address.to_string(),
-            domain: &domain,
-            applications: serving.iter().map(AsRef::as_ref).collect(),
-            stand_in_sign_in: sign_in.is_stand_in(),
-            sign_in: sign_in_kind,
-            tls: serves_tls,
-            outbound_private: &serve.outbound_private,
-        });
-        let ingress = Arc::new(Ingress {
-            resources: Arc::clone(&resources),
-            api: Api::new(
-                Arc::clone(&registry),
-                resources,
-                outbound,
-                secrets,
-                installation_limits,
-                Arc::clone(&storage),
-                log,
-                Arc::clone(&logs),
-                Arc::clone(&credentials),
-                Arc::clone(&domain),
-                Signing {
-                    stand_in: serve.stand_in_sign_in,
-                    stand_in_group,
-                    administrators: Arc::clone(&administrators),
-                    oidc: oidc.as_ref().map(Arc::clone),
-                    database: Arc::clone(&database),
-                    public,
-                    everyone_write_page: vibe::dashboard::everyone_write_page,
-                },
-            ),
-            domain,
-            registry,
-            sign_in,
-            oidc,
-            public,
-            credentials,
-            runner,
-            logs,
-            // 5 GiB and 64 KiB: the bound of a request's body, under
-            // `vibe serve` and in the local run alike (blackbox/CONTRACT.md,
-            // "What an Application is handed").
-            max_request_body_bytes: vibe::ingress::MAX_REQUEST_BODY_BYTES,
-            decides_opening: true,
-            usage: Some(usage),
-        });
-        // The platform's own surfaces are routed in `hosts` (ADR 0030), as
-        // `server::serve` does; the program stops on the first signal.
-        let scheduler = vibe::scheduler::start(Arc::clone(&ingress), Arc::clone(&database));
-        server::serve_until(
-            vec![listener],
-            Arc::new(vibe::hosts::Hosts::new(Arc::clone(&ingress))),
-            server::Limits::default(),
-            tls,
+                storage_root,
+                outbound_private,
+                outbound_words: &serve.outbound_private,
+                tls: own_tls,
+                public_scheme: serve.public_scheme,
+                public_port: serve.public_port,
+                session_renewal: serve.session_renewal,
+                session_lifetime: serve.session_lifetime,
+                tool_credential_lifetime: serve.tool_credential_lifetime,
+            },
             async move {
                 signals.next().await;
             },
         )
-        .await;
-        drop(scheduler);
-        ingress.runner.stop(SERVER_STOP_WAIT).await;
-        watching.shutdown().await;
-        storage.files.stop(vibe::storage::files::STOP_WAIT).await;
-        drop(writer);
-        drop(usage_writer);
-        drop(administrators_follower);
+        .await?;
         Ok(())
     })
 }

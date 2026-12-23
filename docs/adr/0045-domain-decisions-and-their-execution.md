@@ -132,6 +132,14 @@ Only a successful preparation returns the Manifest with the loaded bundle, sourc
 
 `own_db::first_difference` identifies the first missing migration, different name or changed text. The registry compares the latest Version even after a go-back. The migrator checks the applied record again under lock and retains its independent position, SQL digest and commit checks. The tool computes a project digest only when the recorded name at that position matches. Version comparisons borrow existing digests. The local run also requires equal list lengths before it can reuse a Version.
 
+## Installed and local assembly
+
+The installation and the project share the loading of persisted state and the construction of execution services. The installation starts following Platform administrators as soon as their list is loaded, before potentially slow Registry and Resource loading. It binds the listener before starting execution. The Scheduler accepts only an installed host and takes its database and sign-in from that same host. Its owner stops it before stopping execution.
+
+A local run opens its private platform database through the launcher's loopback port. A project handle identifies that exact pool. Stand-in registration, local Group Grants, local Limits and Version preparation require the matching pool, not just a Resource name, a URL or a flag. Local Ingress has no API, Usage writer or Scheduler. Installed Ingress always checks sharing, including with stand-in sign-in. The body limit applies in both modes.
+
+File workers stop accepting work when their owner drops, including during interrupted startup. Ordinary startup failure and shutdown also wait for them within the file service's bound. The local run drains its Gateway and finishes queued logs before releasing its private Postgres.
+
 ## How to check it
 
 [Testing Decisions](https://github.com/Irvingouj/vm-manager/issues/22) and [the repository rules](../../AGENTS.md) extend the existing test seams for this work in two places.

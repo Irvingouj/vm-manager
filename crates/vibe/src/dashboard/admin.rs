@@ -256,7 +256,8 @@ impl Installed {
         {
             return admin_pages::not_a_place(viewer);
         }
-        let read = match self.api()
+        let read = match self
+            .api()
             .read_every_application(Which::After(after.as_deref()), MAX_ADMIN_PAGE)
             .await
         {
@@ -283,7 +284,8 @@ impl Installed {
         let Ok(typed) = ApplicationName::new(name) else {
             return admin_pages::no_application(viewer, name);
         };
-        match self.api()
+        match self
+            .api()
             .read_every_application(Which::Named(&typed), 1)
             .await
         {
@@ -334,7 +336,12 @@ impl Installed {
         let Some(administrator) = viewer.admin else {
             return admin_pages::not_an_administrator(viewer);
         };
-        match self.ingress().registry().switch(administrator, &typed, switch).await {
+        match self
+            .ingress()
+            .registry()
+            .switch(administrator, &typed, switch)
+            .await
+        {
             Ok(Some(switched)) => {
                 let notice = match (switched.change, switch) {
                     (SwitchChange::AlreadyThere, _) => Notice::Nothing,
@@ -439,7 +446,7 @@ impl Installed {
         if let Err(error) = self.ingress().registry().probe().await {
             return self.unavailable(viewer, &error);
         }
-        let listing = self.resources.listing(after.as_deref());
+        let listing = self.resources().listing(after.as_deref());
         match AdminResourcesView::page(listing, usize::from(MAX_ADMIN_PAGE)).await {
             Ok(read) => admin_pages::resources(viewer, &read, after.as_deref()),
             Err(ReadProblem::Unknown(resource)) => admin_pages::grants_unknown(viewer, &resource),
@@ -473,7 +480,7 @@ impl Installed {
         let Ok(typed) = ResourceName::new(name) else {
             return admin_pages::no_resource(viewer, name);
         };
-        let read = match self.resources.inspect_one(&typed).await {
+        let read = match self.resources().inspect_one(&typed).await {
             Ok(read) => AdminResourcePage::from(read),
             Err(problem) => return self.resource_problem(viewer, name, problem),
         };
@@ -505,7 +512,7 @@ impl Installed {
         let Ok(typed) = ResourceName::new(name) else {
             return admin_pages::no_resource(viewer, name);
         };
-        let Some(resource) = (match self.resources.find(&typed).await {
+        let Some(resource) = (match self.resources().find(&typed).await {
             Ok(found) => found,
             Err(error) => return self.unavailable(viewer, &error),
         }) else {
@@ -608,7 +615,7 @@ impl Installed {
         };
         let level = confirmed.level();
         match self
-            .resources
+            .resources()
             .write_grant(administrator, crate::resources::GrantWrite::Set(confirmed))
             .await
         {
@@ -676,7 +683,7 @@ impl Installed {
         form: &admin_pages::GrantForm,
         status: StatusCode,
     ) -> Answer {
-        let read = match self.resources.inspect_one(resource).await {
+        let read = match self.resources().inspect_one(resource).await {
             Ok(read) => AdminResourcePage::from(read),
             Err(problem) => return self.resource_problem(viewer, name, problem),
         };
@@ -689,7 +696,7 @@ impl Installed {
         let Ok(typed) = ResourceName::new(name) else {
             return admin_pages::no_resource(viewer, name);
         };
-        match self.resources.find(&typed).await {
+        match self.resources().find(&typed).await {
             Ok(Some(_)) => admin_pages::everyone_write(
                 viewer,
                 name,
@@ -712,7 +719,7 @@ impl Installed {
         let Some(Ok(asked)) = asked.map(RevokeParams::holder) else {
             return Err(Box::new(admin_pages::revoke_malformed(viewer, name)));
         };
-        match self.resources.resolved(asked).await {
+        match self.resources().resolved(asked).await {
             Ok(Resolved::Named(named)) => Ok(named),
             Ok(Resolved::Ambiguous(email)) => {
                 Err(Box::new(admin_pages::ambiguous_email(viewer, name, &email)))
@@ -750,7 +757,7 @@ impl Installed {
         let Ok(typed) = ResourceName::new(name) else {
             return admin_pages::no_resource(viewer, name);
         };
-        let read = match self.resources.inspect_one(&typed).await {
+        let read = match self.resources().inspect_one(&typed).await {
             Ok(read) => AdminResourcePage::from(read),
             Err(problem) => return self.resource_problem(viewer, name, problem),
         };
@@ -772,7 +779,7 @@ impl Installed {
         let Ok(typed) = ResourceName::new(name) else {
             return admin_pages::no_resource(viewer, name);
         };
-        let Some(resource) = (match self.resources.find(&typed).await {
+        let Some(resource) = (match self.resources().find(&typed).await {
             Ok(found) => found,
             Err(error) => return self.unavailable(viewer, &error),
         }) else {
@@ -792,7 +799,7 @@ impl Installed {
         // Resolved above in its own statement: no worse than inside the write, which reads `users`
         // before it locks the row too; either way a binding in flight answers "nothing changed".
         match self
-            .resources
+            .resources()
             .write_grant(
                 administrator,
                 crate::resources::GrantWrite::Revoke {

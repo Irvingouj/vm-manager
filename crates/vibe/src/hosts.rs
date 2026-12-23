@@ -253,8 +253,12 @@ impl Hosts {
             Arc::clone(&installed),
             dashboard::routes::routes(Arc::clone(&installed)),
         );
-        let auth = installed.ingress().oidc()
-            .map(|oidc| paged(Arc::clone(&installed), oidc::routes::routes(Arc::clone(oidc))));
+        let auth = installed.ingress().oidc().map(|oidc| {
+            paged(
+                Arc::clone(&installed),
+                oidc::routes::routes(Arc::clone(oidc)),
+            )
+        });
         let session = installed.ingress().oidc().map(|oidc| {
             paged(
                 Arc::clone(&installed),

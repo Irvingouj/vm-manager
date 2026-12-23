@@ -5,8 +5,10 @@
 mod installation;
 mod local;
 
-pub use installation::{Installation, Login, Site, StartError, DATABASE_START_TIMEOUT};
-pub(crate) use local::{Local, LocalError, LocalSettings, LOCAL_DOMAIN, DRAIN_WAIT};
+pub use installation::{
+    Certificate, DATABASE_START_TIMEOUT, Installation, Login, Site, StartError,
+};
+pub(crate) use local::{DRAIN_WAIT, LOCAL_DOMAIN, Local, LocalError, LocalSettings};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,7 +55,8 @@ fn not_ready(address: &DatabaseAddress, start: Duration) -> OpenError {
 }
 
 /// Named facts shared by both launch paths before any request can run.
-struct Loaded {
+struct Loaded<F> {
+    follower: F,
     database: Arc<PlatformDatabase>,
     vault: Option<Arc<Vault>>,
     own: Arc<OwnDatabases>,
@@ -63,6 +66,15 @@ struct Loaded {
     storage: Arc<Storage>,
     administrators: Arc<Administrators>,
     limits: Arc<crate::limits::Installation>,
+}
+
+struct Inputs<'a> {
+    address: &'a DatabaseAddress,
+    database: Arc<PlatformDatabase>,
+    vault: Option<Arc<Vault>>,
+    root: Option<Root>,
+    executor: executor::Limits,
+    start: Duration,
 }
 
 impl Workers {
@@ -77,15 +89,19 @@ impl Workers {
         self.files.stop(storage::files::STOP_WAIT).await;
     }
 
-    async fn load(
+    async fn load<F>(
         &self,
-        address: &DatabaseAddress,
-        database: Arc<PlatformDatabase>,
-        vault: Option<Arc<Vault>>,
-        root: Option<Root>,
-        executor: executor::Limits,
-        start: Duration,
-    ) -> Result<Loaded, OpenError> {
+        inputs: Inputs<'_>,
+        follow: impl FnOnce(&Arc<Administrators>) -> F,
+    ) -> Result<Loaded<F>, OpenError> {
+        let Inputs {
+            address,
+            database,
+            vault,
+            root,
+            executor,
+            start,
+        } = inputs;
         let root = root.map(Arc::new);
         // Before the parts that serve are read: what a platform database
         // from before this ticket holds in clear is sealed in place, one row
@@ -133,6 +149,9 @@ impl Workers {
                 .map_err(unreadable(
                     "the administrators' list and the Groups of the platform",
                 ))?;
+            // Follow immediately: registry loading and bringing own databases
+            // to form can outlast several administrator refresh intervals.
+            let follower = follow(&administrators);
             let groups = Arc::clone(administrators.groups());
             // One bound on readings of what memory does not know, for both.
             let read_backs = crate::resources::read_backs();
@@ -163,6 +182,7 @@ impl Workers {
                 .await
                 .map_err(unreadable("the key of the listing cursors"))?;
             Ok::<_, OpenError>(Loaded {
+                follower,
                 database,
                 vault,
                 own,
@@ -197,11 +217,11 @@ struct Execution {
     secrets: Arc<crate::credentials::application::Secrets>,
 }
 
-impl Loaded {
+impl<F> Loaded<F> {
     fn activate(
         &self,
         workers: &Workers,
-        runner: runner::Limits,
+        runner: &runner::Limits,
         outbound_private: PrivateRanges,
         itself: crate::outbound::Itself,
     ) -> Result<Execution, OpenError> {
@@ -231,17 +251,24 @@ impl Loaded {
                 database: Arc::clone(&self.database),
                 registry: Arc::downgrade(&self.registry),
             },
-            Accounting::new(tokio::runtime::Handle::current(), Arc::clone(&workers.mentions)),
+            Accounting::new(
+                tokio::runtime::Handle::current(),
+                Arc::clone(&workers.mentions),
+            ),
         ));
         let as_gateway: Arc<dyn Gateway> = Arc::clone(&gateway) as Arc<dyn Gateway>;
         let runner = Arc::new(
-            RequestRunner::start(&runner, Arc::clone(self.limits.current()), &as_gateway, Arc::clone(&workers.mentions))
-                .map_err(|e| {
-                    OpenError::new(None, format!("cannot start the engine threads: {e}"))
-                })?,
+            RequestRunner::start(
+                runner,
+                Arc::clone(self.limits.current()),
+                &as_gateway,
+                Arc::clone(&workers.mentions),
+            )
+            .map_err(|e| OpenError::new(None, format!("cannot start the engine threads: {e}")))?,
         );
         // A Version is made only of a bundle that loads, loaded by the runner.
-        self.registry.use_loader(Arc::clone(&runner) as Arc<dyn crate::load::Loader>);
+        self.registry
+            .use_loader(Arc::clone(&runner) as Arc<dyn crate::load::Loader>);
         Ok(Execution {
             applications: Applications {
                 domain,
