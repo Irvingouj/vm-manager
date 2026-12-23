@@ -2,7 +2,7 @@
 
 **Goal:** Make business rules local, execution order explicit and invalid operations hard to express. A maintainer changing a retry rule should need the Jobs model, its policy and its tests. They should not have to reconstruct the rule from SQL, HTTP responses and the scheduler.
 
-**Starting point:** `9a3a496` (v0.1.8). This is an implementation plan, not a change to the external contract. Start at the first unfinished phase below. On resumption, check the working tree, recent commits and linked tickets against the handoff at the end.
+**Completed 2026-12-22.** Starting point: `9a3a496` (v0.1.8). See the [final ownership audit and paired measurements](functional-baseline.md#final-ownership-audit) and the gate results below.
 
 Read [the vision](../vision.md), [the glossary](../../CONTEXT.md), [the repository rules](../../AGENTS.md), [the module map](module-map.md) and [the black-box contract](../../blackbox/CONTRACT.md). Use ADRs 0024, 0026, 0033, 0036–0044 for the existing constraints. Earlier refactoring work is recorded in [progress.md](progress.md) and [task-pool.md](task-pool.md).
 
@@ -91,7 +91,7 @@ Put legal transitions and refusals in one pure decision module. A possible inter
 - Separate engine lifecycle, invocation, body transfer and recovery in `engine_processes`, `runner`, `body_streams` and `sent`. Represent ownership transfer when a response stream outlives Application code.
 - **Done when:** cancellation, overload, crash and restart release the right resources once. Compare latency, memory, allocations and contention with the baseline. Exercise `process_costs`, `process_ends`, `process_restart`, `limits_races` and affected hostile cases under caps.
 
-### [ ] 9. Thin the adapters and assembly
+### [x] 9. Thin the adapters and assembly
 
 - Reject a stale whole repair of a database Resource whose original connection could not be opened.
 - Move Resource writes, recovery, discovery, Grant and pull policy below the HTTP handlers. Check admission and cleanup with concurrent clients.
@@ -149,4 +149,6 @@ Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D war
 
 - 2026-12-22 · [Keep blocking work owned and bounded through cancellation](https://github.com/Irvingouj/vm-manager/issues/171) · `5c8fdc26`. Both ownership guards, five FIFO cases and the disconnected pull failed before the change. Under a held lock, the old queries still waited after five seconds; both now cancelled and settled by the 24 ms observation. See ADR 0045 for budgets and the baseline for the probe. Running unpack cleanup passed on both builds; queued cleanup and worker charges after timeout were checked by ownership review, not deterministic worker suspension. Formatting, workspace Clippy, 835 unit tests, 26 doc tests, 243 structure cases and 255 distinct capped behavior cases passed. Two ignored measurements excluded. Logs: `/tmp/vm-functional/171-{red,checks,structure,focused,operations,tools,lock-before,lock-after}.log`.
 
-**Handoff:** Next [Audit Rust ownership and publish the architectural comparison](https://github.com/Irvingouj/vm-manager/issues/164).
+- 2026-12-22 · [Audit Rust ownership and publish the architectural comparison](https://github.com/Irvingouj/vm-manager/issues/164) · `930bfbf6`. Five scanner cases failed on `033c606b`. All 249 capped structure checks passed after the fix, including the three ordered crates without exceptions. See the module map for detector limits. The owner accepted the measured Job contention difference. No further performance run requested.
+
+**Final verification on Dev Station 2:** `CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=4 scripts/gate.sh --no-fail-fast` passed in a 10 GiB scope (Firefox, formatting, workspace Clippy, npm and Rust; 5,048 passed, 0 failed, 45 ignored by default). `CARGO_BUILD_JOBS=1 scripts/install-gate.sh --no-fail-fast` built the image and passed all 41 Docker cases in a 6 GiB client scope. The other four ignored cases were two browser harness helpers and two measurement probes. Both scopes disabled swap. Evidence retained at `~/vibe-evidence/2026-12-22/` on that VM, including `164-gate.log`, `164-install.log`, `164-structure.log` and the paired measurements. This completes [the architecture map](https://github.com/Irvingouj/vm-manager/issues/141).
