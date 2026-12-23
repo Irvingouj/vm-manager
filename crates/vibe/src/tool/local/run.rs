@@ -8,18 +8,18 @@
 //! collected ([`serve_and_collect`]).
 //!
 //! **The same code as an installation.** The request goes through the
-//! installation's own [`Ingress`], signed in by [`LocalSignIn`] as the test
+//! installation's own `Ingress`, signed in by `LocalSignIn` as the test
 //! User put in its extensions; its operations are decided and run by the
 //! installation's Operation gateway, recorded in the installation's
 //! Operation log and Change history, in the private Postgres.
 //!
 //! **Collecting.** Once the response is there the request's context has
 //! ended (the engine answers after it dropped it). Then, each for at most
-//! [`DRAIN_WAIT`]: the operations still under way ([`PlatformGateway::drain`],
+//! [`DRAIN_WAIT`]: the operations still under way (`PlatformGateway::drain`,
 //! which takes every one under way: the caller makes sure no other
 //! request's run meanwhile, `vibe dev` by its lock); the log entry, written
-//! by Logs' writer ([`Logs::settled`]); the changes, shipped to the Change
-//! history ([`OwnDatabases::ship_and_wait`]).
+//! by Logs' writer (`Logs::settled`); the changes, shipped to the Change
+//! history (`OwnDatabases::ship_and_wait`).
 
 use crate::answer::RefusalReason;
 use crate::registry::ApplicationName;
@@ -47,35 +47,29 @@ use super::super::test_users::{self, BUILDER, TestUser, TestUsersFile};
 use super::super::wire::Notice;
 use super::super::{Ending, Exit};
 use super::Start;
-use super::postgres::{
-    self, CONNECT_WAIT, HOST as LOOPBACK, Local, PLATFORM_DATABASE, PLATFORM_ROLE, Programs, Server,
-};
+use super::postgres::{self, CONNECT_WAIT, HOST as LOOPBACK, Local, Programs, Server};
 use super::rows::LoadedFile;
 use super::standins::{self, Origin, Placed, Standin};
 use super::{
-    DOMAIN, DRAIN_WAIT, KEPT_VERSIONS, NO_COMMIT, PLATFORM_WAIT, PgFailed, Progress, Stage,
-    control, database_failed, local_state_failed, open_failed, rows,
+    DOMAIN, DRAIN_WAIT, KEPT_VERSIONS, NO_COMMIT, PgFailed, Progress, Stage, control,
+    database_failed, local_state_failed, open_failed, rows,
 };
+use crate::api::read_version;
 use crate::api::wire::{Extras, MigrationFailed, MigrationRefused};
-use crate::api::{Api, Signing, read_version};
-use crate::app_logs::{self, Query, Writer};
-use crate::executor;
-use crate::gateway::PlatformGateway;
-use crate::ingress::{GivenToCode, Ingress, REQUEST_ID_HEADER, StaticServed};
+use crate::app_logs::{self, Query};
+use crate::ingress::{GivenToCode, REQUEST_ID_HEADER, StaticServed};
 use crate::open::Open;
-use crate::oplog::{LoggedEntry, OperationLog};
-use crate::origin::Public;
-use crate::own_db::{OwnDatabases, Recorded, first_difference};
-use crate::platform::{Limits, Platform};
-use crate::platform_db::{Connection, DatabaseAddress, DbError, PlatformDatabase, PoolLimits};
-use crate::registry::{NewVersion, Registry, Sent};
+use crate::oplog::LoggedEntry;
+use crate::own_db::{Recorded, first_difference};
+pub(super) use crate::platform::Local as Live;
+use crate::platform::{LocalError, LocalSettings};
+use crate::platform_db::{Connection, DatabaseAddress, DbError};
+use crate::registry::{NewVersion, Sent};
 use crate::resource_name::ResourceName;
-use crate::resources::{self, Login, NewReach, NewResource, Resources};
+use crate::resources::{self, LocalGrant, Login, NewReach, NewResource};
 use crate::runner;
-use crate::sign_in::{ChosenTestUser, LocalSignIn};
+use crate::sign_in::ChosenTestUser;
 use crate::static_serve::LocalFolder;
-use crate::storage::{self, Storage};
-use crate::tool_credentials::{DEFAULT_LIFETIME, ToolCredentials, Unchecked};
 use crate::user::{ProviderGroup, User};
 
 /// Where a local command works, and how it names itself.
@@ -215,20 +209,14 @@ pub(super) async fn lock_project(
 /// The private Postgres, running: where it is and its passwords.
 pub(super) struct Pg {
     pub local: Local,
-    pub state: postgres::State,
+    state: postgres::State,
+    address: crate::platform_db::project::Address,
     pub port: u16,
 }
 
 impl Pg {
-    /// The platform's address in it.
-    pub(super) fn platform_address(&self) -> DatabaseAddress {
-        DatabaseAddress::new(
-            LOOPBACK,
-            self.port,
-            PLATFORM_ROLE,
-            self.state.platform.copy(),
-            PLATFORM_DATABASE,
-        )
+    pub(super) fn platform_address(&self) -> &DatabaseAddress {
+        self.address.database()
     }
 
     /// The address of `database` as its superuser.
@@ -283,7 +271,8 @@ pub(super) async fn start_server(
     let server = Server::start(&local, programs)
         .await
         .map_err(|failed| failed.ending(name))?;
-    let port = server.port;
+    let port = server.port.number();
+    let address = server.port.address(state.platform.copy());
     held.keep_server(server);
     if !state.ready {
         local
@@ -295,34 +284,12 @@ pub(super) async fn start_server(
             .write_state(&state)
             .map_err(|why| local_state_failed(&why, name))?;
     }
-    Ok(Pg { local, state, port })
-}
-
-/// A pool of the platform database for a local run: a few connections.
-fn pool_limits(size: usize) -> PoolLimits {
-    PoolLimits {
-        size,
-        ..PoolLimits::default()
-    }
-}
-
-/// The installation's parts on the private Postgres, with the Ingress the
-/// requests go through.
-pub(super) struct Live {
-    pub database: Arc<PlatformDatabase>,
-    pub own: Arc<OwnDatabases>,
-    pub registry: Arc<Registry>,
-    pub resources: Arc<Resources>,
-    /// Owned here: dropping it ends Logs' writing task.
-    writer: Writer,
-    pub log: Arc<OperationLog>,
-    pub gateway: Arc<PlatformGateway>,
-    pub ingress: Ingress,
-    /// The file threads: ended by [`Live::close`].
-    storage: Arc<Storage>,
-    /// The limits requests run under: the file's, taken again by each
-    /// bring-up (a rebuild of `vibe dev` included).
-    limits: Arc<crate::limits::Installation>,
+    Ok(Pg {
+        local,
+        state,
+        port,
+        address,
+    })
 }
 
 /// The local Storage's root, from the project's path (passed as a path), the
@@ -349,247 +316,95 @@ pub(super) struct Size {
     pub runner: runner::Limits,
 }
 
-impl Live {
-    pub(super) async fn open(
-        pg: &Pg,
-        project: &Path,
-        size: Size,
-        who: &Who,
-    ) -> Result<Self, Ending> {
-        // The local Storage's root, only when the project has a pulled
-        // Storage Resource: a project without one runs exactly as before
-        // Storage, its path included. The path is passed as a path: a
-        // project's path is not turned into a string that could alter it.
-        let root = if standins::has_storage_pull(project) {
-            Some(local_storage_root(project, who.command)?)
-        } else {
-            None
-        };
-        // The project's own list of hosts and ranges (blackbox/CONTRACT.md,
-        // "Outbound calls: The local run"): `outbound` of the file, which
-        // the command read and checked already; a file that is not there
-        // has none.
-        // And its limits (blackbox/CONTRACT.md, "Limits per request: The
-        // local run"): `limits` of the file, the defaults without.
-        let (hosts, private, set) = {
-            let path = project.to_path_buf();
-            let command = who.command;
-            match off_thread(move || test_users::read(&path, command)).await {
-                Some(Ok(Some(file))) => (file.outbound_hosts, file.outbound_private, file.limits),
-                _ => (Vec::new(), Vec::new(), crate::limits::LimitSet::DEFAULTS),
-            }
-        };
-        let private_ranges =
-            crate::outbound::PrivateRanges::parse(&private).map_err(|problem| {
-                Ending::new(
-                    Exit::Failed,
-                    "test-users-file",
-                    format!(
-                        "{} has `outbound.private` that is not a list of ranges ({problem})",
-                        test_users::FILE
-                    ),
-                )
-            })?;
-        // The local run's own installation key: `.vibe/local/secret-key`,
-        // made at the first run, never read from the environment
-        // (blackbox/CONTRACT.md, "Resources and Grants in full: At start").
-        let key = pg
-            .local
-            .secret_key()
-            .map_err(|failed| failed.ending(who.command))?;
-        let vault = Arc::new(crate::credentials::Vault::new(&key).map_err(|problem| {
-            Ending::new(
-                Exit::Failed,
-                "failed",
-                format!("{} could not make its keys: {problem}", who.command),
-            )
-        })?);
-        let Platform {
-            database,
-            own,
-            registry,
-            resources,
-            logs,
-            writer,
-            log,
-            gateway,
-            runner,
-            // The local run counts nothing: its writer ends here.
-            usage: _,
-            usage_writer: _,
-            storage,
-            outbound,
-            secrets,
-            administrators,
-            // The local run has no other process that changes the list:
-            // nothing to follow, and the task ends here.
-            administrators_follower: _,
-            limits,
-        } = Platform::open(
-            &pg.platform_address(),
-            Limits {
-                pool: pool_limits(size.pool),
-                executor: executor::Limits {
-                    size: 2,
-                    ..executor::Limits::default()
-                },
-                runner: size.runner,
-                start: PLATFORM_WAIT,
-            },
-            root,
-            private_ranges,
-            crate::outbound::Itself {
-                domain: Arc::from(DOMAIN),
-                list: crate::outbound::ListOf::LocalRun,
-            },
-            Some(vault),
-        )
-        .await
-        .map_err(|error| open_failed(error, who.command))?;
-        // The local run's limits are the file's, held in memory only: the
-        // local platform database's table is not written.
-        limits.hold_for_local_run(set);
-        // The list a local call is decided with: the project's hosts, put
-        // into the local platform database as an administrator's would be.
-        // Whatever an earlier run of the project left there and the file no
-        // longer names goes: the file is the list.
-        let wanted: std::collections::BTreeSet<String> = hosts
-            .iter()
-            .filter_map(|host| crate::outbound::Entry::parse(host).ok())
-            .map(|entry| entry.text().to_owned())
-            .collect();
-        for kept in outbound.entries() {
-            if !wanted.contains(kept.host())
-                && let Ok(entry) = crate::outbound::Entry::parse(kept.host())
-                && outbound.remove(&entry).await.is_err()
-            {
-                return Err(Ending::new(
-                    Exit::Failed,
-                    "local-state",
-                    format!(
-                        "{} could not take {} out of the local list of outbound hosts: run {} again",
-                        test_users::FILE,
-                        kept.host(),
-                        who.command
-                    ),
-                ));
-            }
+pub(super) async fn open(pg: &Pg, project: &Path, size: Size, who: &Who) -> Result<Live, Ending> {
+    // The local Storage's root, only when the project has a pulled
+    // Storage Resource: a project without one runs exactly as before
+    // Storage, its path included. The path is passed as a path: a
+    // project's path is not turned into a string that could alter it.
+    let root = if standins::has_storage_pull(project) {
+        Some(local_storage_root(project, who.command)?)
+    } else {
+        None
+    };
+    // The project's own list of hosts and ranges (blackbox/CONTRACT.md,
+    // "Outbound calls: The local run"): `outbound` of the file, which
+    // the command read and checked already; a file that is not there
+    // has none.
+    // And its limits (blackbox/CONTRACT.md, "Limits per request: The
+    // local run"): `limits` of the file, the defaults without.
+    let (hosts, private, set) = {
+        let path = project.to_path_buf();
+        let command = who.command;
+        match off_thread(move || test_users::read(&path, command)).await {
+            Some(Ok(Some(file))) => (file.outbound_hosts, file.outbound_private, file.limits),
+            _ => (Vec::new(), Vec::new(), crate::limits::LimitSet::DEFAULTS),
         }
-        for host in &hosts {
-            if let Ok(entry) = crate::outbound::Entry::parse(host)
-                && outbound.add(&entry, "local").await.is_err()
-            {
-                return Err(Ending::new(
-                    Exit::Failed,
-                    "local-state",
-                    format!(
-                        "{} could not put outbound.hosts into the local platform database: run {} again",
-                        test_users::FILE,
-                        who.command
-                    ),
-                ));
-            }
-        }
-        // The local run has no sign-in of the tool through the browser, so
-        // no credential of it is ever renewed (the renewal is its lifetime).
-        // Its program is never started with OIDC, and its own Postgres never
-        // holds a connection: credentials made without a sign-in are taken,
-        // as with the stand-in.
-        let credentials = Arc::new(ToolCredentials::new(
-            Arc::clone(&database),
-            DEFAULT_LIFETIME,
-            DEFAULT_LIFETIME,
-            Unchecked::Taken,
-        ));
-        let ingress = Ingress {
-            domain: Arc::from(DOMAIN),
-            registry: Arc::clone(&registry),
-            resources: Arc::clone(&resources),
-            api: Api::new(
-                Arc::clone(&registry),
-                Arc::clone(&resources),
-                outbound,
-                secrets,
-                Arc::clone(&limits),
-                Arc::clone(&storage),
-                Arc::clone(&log),
-                Arc::clone(&logs),
-                Arc::clone(&credentials),
-                Arc::from(DOMAIN),
-                Signing {
-                    stand_in: false,
-                    stand_in_group: None,
-                    administrators,
-                    oidc: None,
-                    database: Arc::clone(&database),
-                    public: Public::local(),
-                    everyone_write_page: crate::dashboard::everyone_write_page,
-                },
+    };
+    let private_ranges = crate::outbound::PrivateRanges::parse(&private).map_err(|problem| {
+        Ending::new(
+            Exit::Failed,
+            "test-users-file",
+            format!(
+                "{} has `outbound.private` that is not a list of ranges ({problem})",
+                test_users::FILE
             ),
-            sign_in: Box::new(LocalSignIn),
-            oidc: None,
-            public: Public::local(),
-            credentials,
-            runner,
-            logs,
-            // The same bound as `vibe serve` (blackbox/CONTRACT.md, "What an
-            // Application is handed"); `vibe request`'s own `--data` and
-            // `--data-file` stay at [`MAX_BODY_BYTES`].
-            max_request_body_bytes: crate::ingress::MAX_REQUEST_BODY_BYTES,
-            decides_opening: false,
-            usage: None,
-        };
-        Ok(Self {
-            database,
-            own,
-            registry,
-            resources,
-            writer,
-            log,
-            gateway,
-            ingress,
-            storage,
-            limits,
-        })
-    }
-
-    /// Ends every part: the engine threads (each once its requests ended,
-    /// up to [`DRAIN_WAIT`]), the operations under way, Logs' writer once
-    /// what is queued is written; then every pool is dropped (its
-    /// connections' tasks ended, their sockets closed), before the caller
-    /// stops Postgres.
-    pub(super) async fn close(self) {
-        let Self {
-            database,
-            own,
-            registry,
-            resources,
-            writer,
-            log,
-            gateway,
-            ingress,
-            storage,
-            limits,
-        } = self;
-        // Held by the API too, which goes below: nothing to end.
-        drop(limits);
-        let Ingress {
-            runner, logs, api, ..
-        } = ingress;
-        drop(api);
-        runner.stop(DRAIN_WAIT).await;
-        gateway.drain(DRAIN_WAIT).await;
-        drop(gateway);
-        storage.files.stop(storage::files::STOP_WAIT).await;
-        if let Some(logs) = Arc::into_inner(logs) {
-            writer.finish(logs, DRAIN_WAIT).await;
-        }
-        drop(log);
-        drop(resources);
-        drop(registry);
-        drop(own);
-        drop(database);
-    }
+        )
+    })?;
+    // The local run's own installation key: `.vibe/local/secret-key`,
+    // made at the first run, never read from the environment
+    // (blackbox/CONTRACT.md, "Resources and Grants in full: At start").
+    let key = pg
+        .local
+        .secret_key()
+        .map_err(|failed| failed.ending(who.command))?;
+    let vault = Arc::new(crate::credentials::Vault::new(&key).map_err(|problem| {
+        Ending::new(
+            Exit::Failed,
+            "failed",
+            format!("{} could not make its keys: {problem}", who.command),
+        )
+    })?);
+    Live::open(
+        &pg.address,
+        LocalSettings {
+            pool: size.pool,
+            runner: size.runner,
+            root,
+            vault,
+            private: private_ranges,
+            hosts,
+            limits: set,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        LocalError::Open(error) => open_failed(error, who.command),
+        LocalError::Project(error) => database_failed(
+            "platform-database",
+            "opening the local platform database",
+            &error,
+            who.command,
+        ),
+        LocalError::Remove(host) => Ending::new(
+            Exit::Failed,
+            "local-state",
+            format!(
+                "{} could not take {} out of the local list of outbound hosts: run {} again",
+                test_users::FILE,
+                host,
+                who.command
+            ),
+        ),
+        LocalError::Add => Ending::new(
+            Exit::Failed,
+            "local-state",
+            format!(
+                "{} could not put outbound.hosts into the local platform database: run {} again",
+                test_users::FILE,
+                who.command
+            ),
+        ),
+    })
 }
 
 /// What a run says beside its result.
@@ -834,7 +649,14 @@ pub(super) async fn bring_up(
     // The file's limits, read again with the file (blackbox/CONTRACT.md,
     // "Limits per request: The local run"): a `vibe.dev.json` changed while
     // `vibe dev` runs holds from its next rebuild on.
-    live.limits.hold_for_local_run(file.limits);
+    live.apply_limits(file.limits).map_err(|e| {
+        database_failed(
+            "platform-database",
+            "setting the local limits",
+            &e,
+            who.command,
+        )
+    })?;
     let cx = Cx::new(base.project, base.own, who);
     let mut said = Said::default();
 
@@ -1071,7 +893,6 @@ async fn standins_of(
             .map_err(|failed| failed.ending(name))?;
         ready
     };
-    let resources = &live.resources;
     let registering = |e: DbError| {
         database_failed(
             "stand-in-register",
@@ -1080,12 +901,8 @@ async fn standins_of(
             name,
         )
     };
-    for resource in resources.list() {
-        resources
-            .unregister(&resource.name)
-            .await
-            .map_err(registering)?;
-    }
+    let resources = live.stand_ins().map_err(registering)?;
+    resources.clear().await.map_err(registering)?;
     for standin in &ready {
         // Copied: the stand-in is kept (its write login loads its test
         // rows) and the Resource owns what it is registered with; once a
@@ -1138,7 +955,7 @@ async fn standins_of(
         base.project,
         root.as_ref(),
         &live.storage,
-        resources,
+        &resources,
         &pulled.storages,
         &pulled.unusable,
         start,
@@ -1146,58 +963,40 @@ async fn standins_of(
     )
     .await?;
     for grant in &file.grants {
-        let level = Some(grant.access);
-        let Some(resource) = resources.get(grant.resource.as_str()) else {
-            said.notes.push(
-                Notice::new(
-                    "grant-without-resource",
-                    format!(
-                        "{} grants {} on {}, which has no stand-in here (it is not pulled): the Grant does nothing in the local run. Run vibe pull {} to have it",
-                        test_users::FILE, grant.group, grant.resource, grant.resource
-                    ),
-                )
-                .with("resource", grant.resource.as_str())
-                .with("group", grant.group.as_str()),
-            );
-            continue;
-        };
-        let Some(level) = level else {
-            // The file's Grants are checked when it is read; not reached.
-            said.notes.push(
-                Notice::new(
-                    "grant-without-resource",
-                    format!(
-                        "{} grants {} on {} at a level that is not one of structure, read and write: the Grant does nothing in the local run",
-                        test_users::FILE, grant.group, grant.resource
-                    ),
-                )
-                .with("resource", grant.resource.as_str())
-                .with("group", grant.group.as_str()),
-            );
-            continue;
-        };
-        // A Storage Resource has read and write only: a Grant at
-        // `structure` is a note, and holds nothing (blackbox/CONTRACT.md,
-        // "Storage: The local loop").
-        let Some(target) = crate::resources::GrantLevel::new(&resource, level) else {
-            said.notes.push(
-                Notice::new(
-                    "grant-level-not-for-kind",
-                    format!(
-                        "{} grants {} the level structure on {}, which is a Storage Resource: its levels are read and write only, so this Grant holds nothing. Give it read or write instead",
-                        test_users::FILE, grant.group, grant.resource
-                    ),
-                )
-                .with("resource", grant.resource.as_str())
-                .with("group", grant.group.as_str())
-                .with("access", &grant.access.word()),
-            );
-            continue;
-        };
-        resources
-            .grant_local(target, &grant.group)
+        match resources
+            .grant_local(&grant.resource, grant.access, &grant.group)
             .await
-            .map_err(registering)?;
+            .map_err(registering)?
+        {
+            LocalGrant::Missing => {
+                said.notes.push(
+                    Notice::new(
+                        "grant-without-resource",
+                        format!(
+                            "{} grants {} on {}, which has no stand-in here (it is not pulled): the Grant does nothing in the local run. Run vibe pull {} to have it",
+                            test_users::FILE, grant.group, grant.resource, grant.resource
+                        ),
+                    )
+                    .with("resource", grant.resource.as_str())
+                    .with("group", grant.group.as_str()),
+                );
+            }
+            LocalGrant::WrongKind => {
+                said.notes.push(
+                    Notice::new(
+                        "grant-level-not-for-kind",
+                        format!(
+                            "{} grants {} the level structure on {}, which is a Storage Resource: its levels are read and write only, so this Grant holds nothing. Give it read or write instead",
+                            test_users::FILE, grant.group, grant.resource
+                        ),
+                    )
+                    .with("resource", grant.resource.as_str())
+                    .with("group", grant.group.as_str())
+                    .with("access", &grant.access.word()),
+                );
+            }
+            LocalGrant::Decided => {}
+        }
     }
     Ok((ready, storages))
 }
@@ -1216,26 +1015,11 @@ async fn local_version(
     let name = who.command;
     let failed =
         |e: DbError| database_failed("local-version", "making the local Version", &e, name);
-    let registry = &live.registry;
-    let latest = match registry.application(application).await.map_err(failed)? {
-        None => {
-            registry
-                .create_application(application, manifest.description.as_deref(), BUILDER)
-                .await
-                .map_err(failed)?;
-            None
-        }
-        Some(record) => match record.latest_version {
-            Some(number) => match crate::version_number::VersionNumber::new(number) {
-                Ok(number) => registry
-                    .version(application, number)
-                    .await
-                    .map_err(failed)?,
-                Err(_) => None,
-            },
-            None => None,
-        },
-    };
+    let versions = live.versions().map_err(failed)?;
+    let latest = versions
+        .latest(application, manifest.description.as_deref(), BUILDER)
+        .await
+        .map_err(failed)?;
     let bundle_sha256 = crate::hex::sha256(version.bundle.as_bytes());
     let declared = crate::open::Open::from_typed(&version.declared_access).ok();
     let theirs: Option<Vec<Recorded>> = latest
@@ -1269,18 +1053,12 @@ async fn local_version(
             .map_err(|_| tool_failed(name, "the local run's Builder is not a user id", who))?,
         Vec::new(),
     );
-    match registry
-        .send_version(application, version, &builder)
+    match versions
+        .send(application, version, &builder, KEPT_VERSIONS)
         .await
         .map_err(failed)?
     {
-        Sent::Sent(record) => {
-            registry
-                .forget_versions(application, KEPT_VERSIONS)
-                .await
-                .map_err(failed)?;
-            Ok((record.number, added))
-        }
+        Sent::Sent(record) => Ok((record.number, added)),
         Sent::Diverged => {
             let migration = diverged_at.unwrap_or_default();
             Err(Ending::theirs(
@@ -1529,7 +1307,7 @@ pub(super) async fn serve_and_collect(
             ));
         }
     }
-    if !live.ingress.logs.settled(DRAIN_WAIT).await {
+    if !live.ingress.logs().settled(DRAIN_WAIT).await {
         warnings.push(incomplete(
             "log",
             &format!(
@@ -1550,7 +1328,7 @@ pub(super) async fn serve_and_collect(
             )
         })?;
         let entry = app_logs::read(
-            &live.database,
+            live.database(),
             application,
             &Query {
                 limit: 1,

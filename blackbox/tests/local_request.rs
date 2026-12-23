@@ -21,8 +21,9 @@ use blackbox::local::{
     APP, BUILDER, Board, DEVOPS, FAILURE, LOADING_LINE, Local, OUTSIDER, Requested, TEXT_BODY,
     dev_json, local_project, write_dev_json,
 };
-use blackbox::people::outsider;
+use blackbox::people::{installer, outsider};
 use blackbox::scenario::{CONTACT, Expected, Scenario, assert_entry};
+use blackbox::sharing::{TRACED, assert_cannot_open, create_unshared};
 use serde_json::{Value, json};
 
 /// The refusal a test User with no Grant gets on `devops`.
@@ -194,6 +195,18 @@ fn a_builder_whose_grant_is_structure_only_gets_the_refusal_of_a_user_who_may_no
 #[test]
 fn the_grants_of_vm_dev_json_decide_each_run() {
     let board = Board::start("read", "read");
+    let installed = &board.scenario.vm;
+    create_unshared(installed, &installer(), APP, TRACED);
+    let visitor = outsider().in_groups(&["visitors"]);
+    let grants = || {
+        board
+            .scenario
+            .admin()
+            .list_grants(DEVOPS)
+            .expect_status(200)
+            .json()
+    };
+    let before = grants();
     let mut file = dev_json(board.dir());
     // outsider joins a Group that is granted read: the next run serves it.
     for user in file["users"].as_array_mut().unwrap() {
@@ -213,7 +226,19 @@ fn the_grants_of_vm_dev_json_decide_each_run() {
         "expected a Grant added to vibe.dev.json to decide the next run\n{}",
         allowed.describe()
     );
-    // The Grant removed: gone at the next run.
+    assert_eq!(grants(), before, "the local Grant stays in this project");
+    assert_cannot_open(
+        installed,
+        &visitor,
+        APP,
+        "still private on the installation",
+    );
+
+    // The same User and Group hold a Grant on the installation now.
+    // Removing it locally must still refuse the next local request.
+    board.scenario.grant(DEVOPS, "visitors", "read");
+    let with_visitor = grants();
+    assert_ne!(with_visitor, before);
     file["grants"]
         .as_array_mut()
         .unwrap()
@@ -225,6 +250,7 @@ fn the_grants_of_vm_dev_json_decide_each_run() {
         &no_grant(OUTSIDER, None),
         "outsider after its Group's Grant was removed",
     );
+    assert_eq!(grants(), with_visitor, "the installed Grant survives");
     // The builder's own Grant edited to structure: refused as such.
     for grant in file["grants"].as_array_mut().unwrap() {
         if grant["group"] == "builder" {

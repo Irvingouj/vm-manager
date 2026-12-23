@@ -2112,6 +2112,34 @@ fn command_steps(code: &str) -> std::collections::BTreeSet<String> {
     }
 
     impl<'ast> Visit<'ast> for Steps {
+        fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+            if let syn::Type::Path(owner) = item.self_ty.as_ref()
+                && owner
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|name| name.ident == "Resources")
+                && item.items.iter().any(
+                    |method| matches!(method, syn::ImplItem::Fn(f) if f.sig.ident == "grant_local"),
+                )
+            {
+                self.0.insert("Resources::grant_local".into());
+            }
+            visit::visit_item_impl(self, item);
+        }
+
+        fn visit_expr_struct(&mut self, value: &'ast syn::ExprStruct) {
+            if value
+                .path
+                .segments
+                .last()
+                .is_some_and(|name| name.ident == "Ingress")
+            {
+                self.0.insert("Ingress literal".into());
+            }
+            visit::visit_expr_struct(self, value);
+        }
+
         fn visit_use_path(&mut self, path: &'ast syn::UsePath) {
             if path.ident == "structure" {
                 match path.tree.as_ref() {
@@ -2135,6 +2163,9 @@ fn command_steps(code: &str) -> std::collections::BTreeSet<String> {
             let mut parts = path.path.segments.iter().rev();
             if let Some(last) = parts.next() {
                 self.named_step(&last.ident);
+                if last.ident == "new" && parts.next().is_some_and(|name| name.ident == "Api") {
+                    self.0.insert("Api::new".into());
+                }
                 if last.ident == "pull"
                     && parts
                         .next()
@@ -2274,6 +2305,10 @@ fn misplaced_command_step(path: &str, step: &str) -> bool {
         || path.starts_with("dashboard/")
         || path == "dashboard.rs";
     match step {
+        "Api::new" | "Ingress literal" => {
+            path == "main.rs" || path == "tool/local.rs" || path.starts_with("tool/local/")
+        }
+        "Resources::grant_local" => true,
         "structure::pull" | "structure_and_roles" | "pulling" | "begin_structure" => {
             path != "resource_access/pull.rs"
         }
@@ -2281,6 +2316,36 @@ fn misplaced_command_step(path: &str, step: &str) -> bool {
         "prepared.claim" => surface || path.starts_with("tool/local/") || path == "tool/local.rs",
         _ => surface,
     }
+}
+
+#[test]
+fn neither_entry_point_assembles_ingress_or_the_api_and_only_local_resources_make_local_grants() {
+    let steps = command_steps(
+        r#"
+        impl crate::resources::Resources {
+            fn grant_local(&self, group: Group) {}
+        }
+        fn start() {
+            let api = crate::api::Api::new(settings);
+            let ingress = ingress::Ingress { api };
+        }
+        "#,
+    );
+    assert_eq!(
+        steps.into_iter().collect::<Vec<_>>(),
+        ["Api::new", "Ingress literal", "Resources::grant_local"]
+    );
+    assert!(command_steps(
+        "impl StandIns { fn grant_local(&self) {} } fn read(ingress: &Ingress) { Other::new(); }"
+    ).is_empty());
+    for entry in ["main.rs", "tool/local.rs", "tool/local/run.rs"] {
+        assert!(misplaced_command_step(entry, "Api::new"));
+        assert!(misplaced_command_step(entry, "Ingress literal"));
+    }
+    assert!(misplaced_command_step(
+        "resources/mod.rs",
+        "Resources::grant_local"
+    ));
 }
 
 #[test]

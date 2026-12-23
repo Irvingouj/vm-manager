@@ -132,15 +132,6 @@ impl Handler for Hosts {
     }
 }
 
-/// Serves until the process ends: HTTPS when `tls` is given, plain HTTP
-/// otherwise.
-pub async fn serve(listener: TcpListener, ingress: Arc<Ingress>, limits: Limits, tls: Option<Tls>) {
-    // The platform's own surfaces are routed in `hosts` (ADR 0030), built
-    // here from the ingress so that `main` hands over the same thing.
-    let hosts = Arc::new(Hosts::new(ingress));
-    serve_until(vec![listener], hosts, limits, tls, std::future::pending()).await;
-}
-
 /// Serves on every listener until `stop` ends, then stops (see the
 /// module's text) and returns once every connection has ended.
 pub async fn serve_until<H: Handler>(

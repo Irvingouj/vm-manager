@@ -20,6 +20,7 @@ mod address;
 mod measure;
 mod pool;
 mod prepared;
+pub(crate) mod project;
 mod sql;
 pub mod steps;
 mod write;

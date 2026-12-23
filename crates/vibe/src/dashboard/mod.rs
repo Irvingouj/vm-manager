@@ -8,7 +8,7 @@
 //! crate::oidc::signs_in_to; with the stand-in its headers), refuses one from
 //! another origin, and, for a path under `/admin`, one from anyone but a
 //! Platform administrator, before the path, the method or the body decides
-//! anything; the handlers are the methods of [`Ingress`] below:
+//! anything; the handlers are the methods of [`Installed`] below:
 //!
 //! - `GET /`: the list. Exactly what `GET /v1/applications` answers the
 //!   User, read by the same query of the registry
@@ -53,7 +53,7 @@ use hyper::Response;
 
 use crate::api::wire::ShareKind;
 use crate::api::{AdminRead, MAX_ENTRY_BYTES, Which};
-use crate::ingress::Ingress;
+use crate::ingress::Installed;
 use crate::origin::AUTH_NAME;
 use crate::page_input::{FormError, FormProblem as Unread, PageForm};
 use crate::registry::{ApplicationName, Viewing};
@@ -79,24 +79,26 @@ struct ShareForm {
     asked: Asked,
 }
 
-impl Ingress {
+impl Installed {
     /// Whom a page says the person is signed in as: with OIDC their name,
     /// read for it (when that fails, the page shows the id alone), and the
     /// sign-in address's sign-out; the stand-in keeps no record of people
     /// and has no sign-out.
     pub(crate) async fn standing(&self, user: User, port: Option<u16>) -> Standing {
-        let admin = self.api.administration().admit(&user);
-        if self.oidc.as_ref().is_some_and(|o| o.uses_oidc()) {
+        let admin = self.api().administration().admit(&user);
+        if self.ingress().oidc().is_some_and(|o| o.uses_oidc()) {
             let name = self
-                .registry
+                .ingress()
+                .registry()
                 .person_name(user.id.as_str())
                 .await
                 .ok()
                 .flatten();
             let sign_out = format!(
                 "{}{}",
-                self.public
-                    .origin(&format!("{AUTH_NAME}.{}", self.domain), port),
+                self.ingress()
+                    .public
+                    .origin(&format!("{AUTH_NAME}.{}", self.ingress().domain()), port),
                 crate::oidc::path::OidcPattern::SignOut.word()
             );
             Standing {
@@ -119,7 +121,9 @@ impl Ingress {
     fn open_address(&self, name: &str, port: Option<u16>) -> String {
         format!(
             "{}/",
-            self.public.origin(&format!("{name}.{}", self.domain), port)
+            self.ingress()
+                .public
+                .origin(&format!("{name}.{}", self.ingress().domain()), port)
         )
     }
 
@@ -139,7 +143,12 @@ impl Ingress {
             limit: PAGE_SIZE + 1,
             offset,
         };
-        let mut listed = match self.registry.listed_for(viewer.user, listing).await {
+        let mut listed = match self
+            .ingress()
+            .registry()
+            .listed_for(viewer.user, listing)
+            .await
+        {
             Ok(Ok(listed)) => listed,
             // The members of the Groups of the platform are not known now.
             Ok(Err(crate::registry::GroupsUnknown)) => return pages::unavailable(viewer),
@@ -155,7 +164,7 @@ impl Ingress {
         let shown = if names.is_empty() {
             HashMap::new()
         } else {
-            match self.registry.shown(&names, 0).await {
+            match self.ingress().registry().shown(&names, 0).await {
                 Ok(shown) => shown,
                 Err(error) => return self.unavailable(viewer, &error),
             }
@@ -164,7 +173,7 @@ impl Ingress {
             .values()
             .flat_map(|s| s.declared.resources.keys().map(String::as_str))
             .collect();
-        let seen = self.resources.seen(viewer.user, declared).await;
+        let seen = self.resources().seen(viewer.user, declared).await;
         let blocks: Vec<pages::Block<'_>> = listed
             .iter()
             .map(|listed| {
@@ -206,7 +215,7 @@ impl Ingress {
         let Ok(typed) = ApplicationName::new(name) else {
             return pages::no_application(viewer, name);
         };
-        let record = match self.registry.application(&typed).await {
+        let record = match self.ingress().registry().application(&typed).await {
             Ok(Some(record)) => record,
             Ok(None) => return pages::no_application(viewer, name),
             Err(error) => return self.unavailable(viewer, &error),
@@ -215,8 +224,8 @@ impl Ingress {
         // decisions to show an open link and usage.
         let (summary, opens) = match record.viewing(
             user,
-            &self.registry.membership(),
-            self.api.administrator_standing(user),
+            &self.ingress().registry().membership(),
+            self.api().administrator_standing(user),
         ) {
             Viewing::Visible { summary, opens } => (summary, opens),
             Viewing::NotShared => return pages::not_shared(viewer, &typed),
@@ -232,7 +241,7 @@ impl Ingress {
             crate::administrators::Standing::NotAnAdministrator => false,
             crate::administrators::Standing::NotKnown => return pages::unavailable(viewer),
         };
-        let shown = match self.registry.shown(&[name], 0).await {
+        let shown = match self.ingress().registry().shown(&[name], 0).await {
             Ok(shown) => shown,
             Err(error) => return self.unavailable(viewer, &error),
         };
@@ -240,7 +249,7 @@ impl Ingress {
         // Application, as `GET /v1/admin/applications` answers it.
         let usage = if administrator {
             match self
-                .api
+                .api()
                 .read_every_application(Which::Named(&typed), 1)
                 .await
             {
@@ -259,7 +268,7 @@ impl Ingress {
         let declared = shown.get(name).map(|s| &s.declared);
         let records = viewer.records_people();
         let seen = self
-            .resources
+            .resources()
             .seen(
                 user,
                 declared
@@ -286,10 +295,10 @@ impl Ingress {
                 .serving_version
                 .filter(|_| opens)
                 .map(|_| self.open_address(&record.name, port)),
-            address: Some(
-                self.public
-                    .origin(&format!("{}.{}", record.name, self.domain), port),
-            ),
+            address: Some(self.ingress().public.origin(
+                &format!("{}.{}", record.name, self.ingress().domain()),
+                port,
+            )),
             contributors: record
                 .contributors
                 .iter()
@@ -342,7 +351,7 @@ impl Ingress {
         let Ok(typed) = ApplicationName::new(name) else {
             return pages::refused(viewer, name, &Refusal::NotFound);
         };
-        let made = match self.registry.edit(&typed, viewer.user).await {
+        let made = match self.ingress().registry().edit(&typed, viewer.user).await {
             Ok(Decision::Allowed(editor)) => {
                 let form = match form {
                     Ok(form) => form,

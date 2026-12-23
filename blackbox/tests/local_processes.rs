@@ -115,10 +115,14 @@ fn a_run_that_fails_after_starting_its_postgres_leaves_nothing_running() {
         &generate(&local.machine, &project.dir, &["--name", "add_notes"]),
         &project.dir,
     );
+    let migration = fs::read(project.path(&made.file)).unwrap();
     fs::write(project.path(&made.file), "SELECT 1 / 0;\n").unwrap();
     let run = local.request(&project.dir, "/notes", OUTSIDER, &[]);
     run.json_error(1, "migration-failed");
     assert_nothing_left(&local, None, "a run that failed");
+    fs::write(project.path(&made.file), migration).unwrap();
+    warm(&local, &project.dir);
+    assert_nothing_left(&local, None, "retry with the corrected migration");
 }
 
 #[test]
@@ -166,6 +170,8 @@ fn an_interrupted_run_ends_interrupted_and_stops_what_it_started() {
         );
         assert_nothing_left(&local, Some(&postmaster), signal);
     }
+    warm(&local, &project.dir);
+    assert_nothing_left(&local, None, "retry after interruption");
 }
 
 #[test]

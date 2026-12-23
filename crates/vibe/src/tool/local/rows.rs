@@ -780,7 +780,7 @@ async fn application_number(
     application: &ApplicationName,
     name: &str,
 ) -> Result<Option<i64>, Ending> {
-    live.database
+    live.database()
         .pool()
         .run(async |client: &mut crate::platform_db::Client| {
             client
@@ -984,7 +984,7 @@ async fn remake(
         .await
         .map_err(problem)?;
     let next: i64 = live
-        .database
+        .database()
         .pool()
         .run(async |client: &mut crate::platform_db::Client| {
             client

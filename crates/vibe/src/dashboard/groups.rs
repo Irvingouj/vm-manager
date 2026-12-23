@@ -12,7 +12,7 @@ use http_body_util::Full;
 use hyper::{Response, StatusCode};
 use maud::{Markup, html};
 
-use super::Ingress;
+use super::Installed;
 use super::admin_pages::{Section, added_by_words, field_error, page_title, section_page};
 use super::pages::{self, Person, Viewer, when};
 use super::path::{DashboardPath, DashboardPattern};
@@ -136,7 +136,7 @@ fn group_of(name: &str) -> Option<Group> {
     crate::api::group_segment(name)
 }
 
-impl Ingress {
+impl Installed {
     /// `GET /admin/groups`.
     pub(super) async fn groups_page(
         &self,
@@ -164,11 +164,11 @@ impl Ingress {
         removed: Option<&str>,
         form: &MakeForm,
     ) -> Answer {
-        let groups = match self.api.groups().list().await {
+        let groups = match self.api().groups().list().await {
             Ok(groups) => groups,
             Err(error) => return self.unavailable(viewer, &error),
         };
-        match self.api.directory_groups(None).await {
+        match self.api().directory_groups(None).await {
             Ok(seen) => groups_list(
                 viewer,
                 status,
@@ -217,7 +217,7 @@ impl Ingress {
                 .await;
         };
         match self
-            .api
+            .api()
             .create_group(viewer.user, &name, &description)
             .await
         {
@@ -266,7 +266,7 @@ impl Ingress {
         name: &str,
     ) -> Result<Option<GroupRead>, crate::platform_db::DbError> {
         match group_of(name) {
-            Some(group) => self.api.groups().read(group.as_str()).await,
+            Some(group) => self.api().groups().read(group.as_str()).await,
             None => Ok(None),
         }
     }
@@ -308,7 +308,7 @@ impl Ingress {
             }
         };
         match self
-            .api
+            .api()
             .groups()
             .describe(group.as_str(), &description, viewer.user.id.as_str())
             .await
@@ -463,7 +463,7 @@ impl Ingress {
         change: Change,
         made: GroupNotice,
     ) -> Answer {
-        match self.api.change_members(viewer.user, group, change).await {
+        match self.api().change_members(viewer.user, group, change).await {
             Ok(changed) => {
                 let notice = if changed.added.is_empty() && changed.removed.is_empty() {
                     GroupNotice::Nothing
@@ -506,7 +506,7 @@ impl Ingress {
         if let Err(problem) = body.bytes().await {
             return not_read(viewer, &problem, &DashboardPath::Group(name).to_string());
         }
-        match self.api.remove_group(viewer.user, &group).await {
+        match self.api().remove_group(viewer.user, &group).await {
             Ok(removed) => pages::see_other(&format!(
                 "{GROUPS_PATH}?{}",
                 crate::query::write(&GroupParams {

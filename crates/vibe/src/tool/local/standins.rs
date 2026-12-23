@@ -44,7 +44,7 @@ use crate::platform_db::{
     Cause, Connection, DatabaseAddress, Ident, Literal, Statement as SqlText, Verbatim, sql,
 };
 use crate::resource_name::ResourceName;
-use crate::resources::{NewReach, NewResource, ResourceKind, Resources};
+use crate::resources::{NewReach, NewResource, ResourceKind, StandIns};
 use crate::storage::directory::{MARKER, STAGING};
 use crate::storage::{Location, Root, Storage};
 
@@ -798,7 +798,7 @@ pub(super) async fn register_storages(
     project: &Path,
     root: Option<&Arc<Root>>,
     storage: &Storage,
-    resources: &Arc<Resources>,
+    resources: &StandIns<'_>,
     pulled: &[StorageFile],
     unusable: &[ResourceName],
     start: Start,
@@ -853,14 +853,13 @@ pub(super) async fn register_storages(
             return Err(super::run::read_failed(command));
         };
         let directory = folder.to_string_lossy().into_owned();
-        let taken = Arc::clone(resources);
         let prepared = match root
             .prepare(
                 &storage.files,
                 &file.resource,
                 &directory,
                 None,
-                move || taken.storage_taken(),
+                resources.storage_taken(),
             )
             .await
         {

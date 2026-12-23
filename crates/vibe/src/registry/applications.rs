@@ -156,7 +156,11 @@ impl Registry {
     /// records the migrations it applied by name and text, and a new Version
     /// is compared with the newest, which is kept. Going back to a forgotten
     /// Version is not possible, and the local run never goes back.
-    pub async fn forget_versions(&self, name: &ApplicationName, keep: u32) -> Result<u64, DbError> {
+    pub(super) async fn forget_versions(
+        &self,
+        name: &ApplicationName,
+        keep: u32,
+    ) -> Result<u64, DbError> {
         let keep = i32::try_from(keep).unwrap_or(i32::MAX);
         self.database
             .pool()

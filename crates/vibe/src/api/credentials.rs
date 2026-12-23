@@ -100,7 +100,7 @@ pub(super) async fn tool_sign_ins<H: ApiHost>(
     State(host): State<Arc<H>>,
     body: ApiJson<TakeBody>,
 ) -> Result<Answer, ApiError> {
-    match &host.api().signing.oidc {
+    match host.api().signing.method.oidc() {
         Some(oidc) => Ok(oidc.take_tool_sign_in(body.read()?).await),
         None => Err(ApiError::SignInNotConfirmed),
     }
@@ -189,7 +189,7 @@ pub(super) async fn oidc_connect<H: ApiHost>(
         return Err(ApiError::SetupRefused);
     }
     api.cannot_connect()?;
-    let Some(oidc) = &api.signing.oidc else {
+    let Some(oidc) = api.signing.method.oidc() else {
         return Err(match who {
             Connecting::Setup(_) => ApiError::SetupRefused,
             Connecting::Administrator(_) => ApiError::NotSignedIn,
@@ -215,10 +215,10 @@ impl Api {
     /// Why OIDC cannot be connected now, if it cannot: the stand-in first,
     /// then no installation's key.
     fn cannot_connect(&self) -> Result<(), ApiError> {
-        if self.signing.stand_in {
+        if self.signing.method.stand_in() {
             return Err(ApiError::StandInSignIn);
         }
-        if self.signing.oidc.is_none() {
+        if self.signing.method.oidc().is_none() {
             return Err(ApiError::NoSecretKey(Sealing::Oidc));
         }
         Ok(())
@@ -230,8 +230,8 @@ impl Api {
     pub(crate) fn installation_facts(&self) -> Option<InstallationView<'_>> {
         let status = self
             .signing
-            .oidc
-            .as_ref()
+            .method
+            .oidc()
             .map_or(Status::NotConfigured, |oidc| oidc.status());
         let (sign_in, address) = match status {
             Status::RecoveringFirst => return None,
@@ -242,7 +242,7 @@ impl Api {
                     None,
                 )),
             ),
-            Status::NotConfigured if self.signing.stand_in => (SignInWay::StandIn, None),
+            Status::NotConfigured if self.signing.method.stand_in() => (SignInWay::StandIn, None),
             Status::NotConfigured => (SignInWay::Nobody, None),
         };
         Some(InstallationView {

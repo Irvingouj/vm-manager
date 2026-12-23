@@ -291,7 +291,7 @@ enum WrittenGrant {
 pub use crate::resource_name::{Group, NotAGroup, NotAResourceName, ResourceName};
 pub use crate::user::fits_text;
 use crate::who::{Asked, EntryKind, Named, People, Resolved, resolved_to_add};
-pub(crate) use grants::{Confirmation, GrantLevel, GrantWrite, needs_confirmation};
+pub(crate) use grants::{Confirmation, GrantLevel, GrantWrite, LocalGrant, needs_confirmation};
 pub use grants::{Confirmed, GrantGone};
 use holders::Holders;
 
@@ -299,6 +299,31 @@ use holders::Holders;
 /// read and write only (blackbox/CONTRACT.md, "Storage: Grants on it").
 pub fn level_allowed(kind: ResourceKind, level: AccessLevel) -> bool {
     !(kind == ResourceKind::Storage && level == AccessLevel::Structure)
+}
+
+/// Short-lived access to the project's stand-ins during bring-up.
+/// Only a project using this exact database can obtain it.
+pub(crate) struct StandIns<'a>(&'a Arc<Resources>);
+
+impl Resources {
+    pub(crate) fn stand_ins<'a>(
+        self: &'a Arc<Self>,
+        project: &'a crate::platform_db::project::Project,
+    ) -> Result<StandIns<'a>, DbError> {
+        project.check(&self.database)?;
+        Ok(StandIns(self))
+    }
+}
+
+impl StandIns<'_> {
+    /// Directory preparation runs on a file thread, so the lookup owns
+    /// a reference to this project's Resources.
+    pub(crate) fn storage_taken(
+        &self,
+    ) -> impl Fn() -> Vec<crate::storage::directory::Taken> + Send + 'static + use<> {
+        let resources = Arc::clone(self.0);
+        move || resources.storage_taken()
+    }
 }
 
 pub struct Resources {

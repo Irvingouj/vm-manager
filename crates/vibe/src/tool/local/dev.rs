@@ -458,7 +458,7 @@ async fn start(base: &Base<'_>, progress: &Progress, held: &Held) -> Result<Star
     })
     .await?;
     let pg = run::start_server(base, &programs, progress, held, Start::Resume).await?;
-    let live = Live::open(&pg, base.project, dev_size(), base.who).await?;
+    let live = run::open(&pg, base.project, dev_size(), base.who).await?;
     let brought = async {
         let file = run::test_users(base.project, base.who).await?;
         let seen = look_at(base.project, None).await.look;
@@ -873,7 +873,7 @@ impl Front {
     async fn session(&self, ctx: &Ctx<'_>, base: &Base<'_>) -> Result<Session, Ending> {
         let pg =
             run::start_server(base, ctx.programs, ctx.progress, ctx.held, Start::Resume).await?;
-        let live = Live::open(&pg, base.project, dev_size(), base.who).await?;
+        let live = run::open(&pg, base.project, dev_size(), base.who).await?;
         Ok(Session { pg, live })
     }
 
@@ -1070,8 +1070,8 @@ impl Front {
                 .await
                 .ok();
         }
-        session.live.ingress.logs.settled(DRAIN_WAIT).await;
-        read_records(&session.live.database, reading, WHO_LOCAL.command).await
+        session.live.ingress.logs().settled(DRAIN_WAIT).await;
+        read_records(session.live.database(), reading, WHO_LOCAL.command).await
     }
 
     /// `vibe local reset`, done here: the parts closed, the private Postgres
@@ -1101,7 +1101,7 @@ impl Front {
             let packages = run::packages(base.project, &WHO_RESET).await?;
             let pg = run::start_server(&base, ctx.programs, ctx.progress, ctx.held, Start::Fresh)
                 .await?;
-            let live = Live::open(&pg, base.project, dev_size(), &WHO_RESET).await?;
+            let live = run::open(&pg, base.project, dev_size(), &WHO_RESET).await?;
             let session = state.session.insert(Session { pg, live });
             run::bring_up(
                 &base,
