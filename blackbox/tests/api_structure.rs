@@ -715,6 +715,7 @@ fn disconnected_pulls_settle_their_started_entries_and_both_places_can_be_used_a
     // connection. The lock makes admission observable before the reset;
     // it cannot pause the later CPU-only definition build.
     holder.batch("BEGIN; LOCK TABLE pg_catalog.pg_constraint IN ACCESS EXCLUSIVE MODE");
+    let submitted = Instant::now();
     let clients = [begin(), begin()];
     assert!(wait::eventually(Duration::from_secs(6), || waiting() == 2));
     let started = pulls();
@@ -727,27 +728,38 @@ fn disconnected_pulls_settle_their_started_entries_and_both_places_can_be_used_a
     let busy = stock.pull(&user, STOCK);
     assert_api_error(&busy, 503, "structure-unavailable");
     assert_eq!(stock.scenario.entry_of(&busy)["error"], "busy");
+    assert_eq!(waiting(), 2, "both pulls must still be blocked at reset");
+    let disconnected = Instant::now();
     for client in clients {
         client.reset();
     }
-    holder.batch("ROLLBACK");
-    assert!(
-        wait::eventually(Duration::from_secs(15), || {
-            let entries = pulls();
-            entries.len() == 3
-                && started.iter().all(|old| {
-                    entries.iter().any(|e| {
-                        e["id"] == old["id"]
-                            && e["request"] == old["request"]
-                            && matches!(e["outcome"].as_str(), Some("allowed" | "failed"))
-                    })
+    // Keep the lock through settlement and retry admission. Even a slow
+    // setup must not let the normal ten-second pull timeout pass this check.
+    let deadline = (disconnected + Duration::from_secs(5)).min(submitted + Duration::from_secs(9));
+    let settled = wait::eventually_every(wait::left(deadline), Duration::from_millis(20), || {
+        if waiting() != 0 {
+            return false;
+        }
+        let entries = pulls();
+        entries.len() == 3
+            && started.iter().all(|old| {
+                entries.iter().any(|e| {
+                    e["id"] == old["id"]
+                        && e["request"] == old["request"]
+                        && e["outcome"] == "failed"
                 })
-        }),
-        "abandoned entries did not settle in place: {:?}",
+            })
+    });
+    let observed = Instant::now();
+    let took = observed.duration_since(disconnected);
+    eprintln!("disconnected pulls: settlement check took {took:?} (settled={settled})");
+    assert!(
+        settled && observed < deadline,
+        "expected cancellation before the pull timeout; after {took:?}, {} waiting, entries: {:?}",
+        waiting(),
         pulls()
     );
 
-    holder.batch("BEGIN; LOCK TABLE pg_catalog.pg_constraint IN ACCESS EXCLUSIVE MODE");
     let mut retry = [begin(), begin()];
     assert!(
         wait::eventually(Duration::from_secs(6), || waiting() == 2),
@@ -769,6 +781,10 @@ fn check_full_pulls(stock: &Stock, viewer: &User) {
     let began = Instant::now();
     let third = stock.pull(&rita().in_groups(&[READERS]), STOCK);
     let took = began.elapsed();
+    eprintln!(
+        "third pull busy check: HTTP {} after {took:?}",
+        third.status
+    );
     assert_api_error(&third, 503, "structure-unavailable");
     assert!(
         took < Duration::from_millis(900),
