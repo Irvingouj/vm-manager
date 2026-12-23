@@ -194,23 +194,6 @@ vibe check
 
 `hello` is the Application's name. It becomes its address: `https://hello.vibe.example.com/`. The project's `AGENTS.md` tells you and your coding agent how to work in it.
 
-### If the page needs browser packages
-
-Use this alternative **instead of** the commands above. The default page needs no frontend build. For Vite, use Node.js 22.12 or later on the Node 22 or 24 LTS line:
-
-```sh
-vibe new hello --template vite
-cd hello
-npm ci
-npm test
-npm run build
-vibe check
-```
-
-On a fresh checkout, start at `npm ci`. `npm test` checks `browser/` with browser types and `src/` with the SDK's server types. The page gets the current User's id from `/api/hello` and shows when a lazy module loads and a Web Worker replies.
-
-After browser changes, repeat `npm test` and `npm run build` before `vibe dev` or `vibe check`. Vite replaces `public/` on each build. Commit the sources, `package-lock.json`, `.vibe/packages/` and the built `public/` together before `vibe deploy`. The tool does not run Vite.
-
 ### Updating an existing project
 
 With a tool that lists `sdk` in `vibe --help`, run `vibe sdk update` in the project, then `vibe check`. The command installs the SDK bundled with **the tool you are running**. If `vibe check` reports a different SDK, check `vibe --version` first: the tool on this computer might be older than the one that last updated the project. Commit the new `.vibe/packages/` tarball, `package.json` and `package-lock.json` together.
@@ -221,7 +204,7 @@ With a tool that lists `sdk` in `vibe --help`, run `vibe sdk update` in the proj
 vibe dev
 ```
 
-Open `http://hello.localhost:7480/` in your browser. You choose there which test User you are; the test Users are in `vibe.dev.json`. The tool rebuilds the server code when you change it. Stop it with `Ctrl+C`.
+Open `http://hello.localhost:7480/` in your browser. You choose there which test User you are; the test Users are in `vibe.dev.json`. The project is built again each time you change it. Stop it with `Ctrl+C`.
 
 The first run downloads Postgres 18 once, for the Application's own database on your computer. You can also send one request without a browser:
 
