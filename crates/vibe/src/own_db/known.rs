@@ -45,19 +45,37 @@ impl Secret {
     }
 }
 
-/// Derives the verifiers of `secrets` off the async workers (4096 rounds
-/// each), within [`VERIFIER_TIMEOUT`]. The task is awaited here, so it has
-/// an owner.
-pub(super) async fn verifiers<const N: usize>(
-    secrets: [&Secret; N],
-) -> Result<[String; N], Problem> {
-    // Copied: the blocking thread needs passwords of its own; once per
-    // role change, not per operation.
-    let owned: [Secret; N] = secrets.map(Secret::clone);
-    let derived = tokio::task::spawn_blocking(move || owned.map(|s| s.verifier()));
-    match Problem::within(steps::VERIFIERS, VERIFIER_TIMEOUT, derived).await? {
-        Ok(verifiers) => Ok(verifiers),
-        Err(_) => Err(Problem::internal(steps::VERIFIERS)),
+impl super::OwnDatabases {
+    /// The worker owns its place and password copies through all 4096
+    /// rounds per role. Dropping the set aborts work still queued.
+    pub(super) async fn verifiers<const N: usize>(
+        &self,
+        secrets: [&Secret; N],
+    ) -> Result<[HiddenText; N], Problem> {
+        let failed = || Problem::internal(steps::VERIFIERS);
+        let derive = async {
+            let place = Arc::clone(&self.deriving)
+                .acquire_owned()
+                .await
+                .map_err(|_| failed())?;
+            // The worker can outlive its caller. Copy only after admission.
+            let owned = secrets.map(Secret::clone);
+            let mut deriving = tokio::task::JoinSet::new();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "owner: own database verifier set; bound: PREPARING batches charged to OwnDatabases.deriving"
+            )]
+            let _worker = deriving.spawn_blocking(move || {
+                let _place = place;
+                owned.map(|secret| HiddenText::new(secret.verifier()))
+            });
+            deriving
+                .join_next()
+                .await
+                .ok_or_else(failed)?
+                .map_err(|_| failed())
+        };
+        Problem::within(steps::VERIFIERS, VERIFIER_TIMEOUT, derive).await?
     }
 }
 

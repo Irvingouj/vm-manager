@@ -169,9 +169,8 @@ impl Lookups {
     /// cancel, run on the blocking pool by `spawn_blocking`. Its closure
     /// owns both places and the Application's count: a lookup given up at
     /// `by` keeps them (and its thread) until the resolver returns, so that
-    /// abandoned lookups are counted and cannot pile up. Its handle is not
-    /// kept beyond `by`, because the task ends by itself (the resolver's own
-    /// time) and owns nothing but its places and the name.
+    /// abandoned lookups are counted and cannot pile up. Dropping the set cancels
+    /// a queued lookup; only a running system call can outlive the wait.
     pub async fn resolve<R>(
         &self,
         application: &ApplicationName,
@@ -196,15 +195,20 @@ impl Lookups {
             .map_err(|_| NotResolved::Time)?
             .map_err(|_| NotResolved::Failed)?;
         let name = name.to_owned();
-        let lookup = tokio::task::spawn_blocking(move || {
+        let mut lookup = tokio::task::JoinSet::new();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owner: Lookups per-call set; bound: worker holds both Application and program places"
+        )]
+        let _worker = lookup.spawn_blocking(move || {
             let found = resolver(name.as_str(), port, most);
             drop(place);
             drop(own);
             found
         });
-        match tokio::time::timeout_at(by, lookup).await {
-            Ok(Ok(found)) => found,
-            Ok(Err(_)) => Err(NotResolved::Failed),
+        match tokio::time::timeout_at(by, lookup.join_next()).await {
+            Ok(Some(Ok(found))) => found,
+            Ok(_) => Err(NotResolved::Failed),
             Err(_) => Err(NotResolved::Time),
         }
     }

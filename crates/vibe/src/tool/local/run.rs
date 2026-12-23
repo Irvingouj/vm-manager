@@ -563,7 +563,21 @@ pub(super) fn test_users_of(project: &Path, command: &str) -> Result<TestUsersFi
 pub(super) async fn off_thread<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    tokio::task::spawn_blocking(work).await.ok()
+    // One local command per process. Allow every dev connection its own
+    // call plus room for the watcher, jobs and output. Stuck calls keep
+    // their slots; exhaustion follows the existing failed-worker path.
+    static FILES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(272);
+    let place = FILES.try_acquire().ok()?;
+    let mut files = tokio::task::JoinSet::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "owner: local command file set; bound: FILES place held by each queued or running call"
+    )]
+    let _worker = files.spawn_blocking(move || {
+        let _place = place;
+        work()
+    });
+    files.join_next().await?.ok()
 }
 
 /// What a local command says when a read of the project's files ended

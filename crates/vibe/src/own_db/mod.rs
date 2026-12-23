@@ -407,6 +407,9 @@ pub struct OwnDatabases {
     /// expired while the parser was in one migration. The next submission
     /// reaps completed tasks. A full set refuses new work immediately.
     parsing: Mutex<JoinSet<()>>,
+    /// Separate from migration parsing. Waiting for room and deriving
+    /// together get VERIFIER_TIMEOUT, including after an earlier timeout.
+    deriving: Arc<tokio::sync::Semaphore>,
     /// What every shipment needs ([`relay`]).
     courier: Arc<relay::Courier>,
     /// The shipments running, at most one per own database ([`relay`]):
@@ -520,6 +523,7 @@ impl OwnDatabases {
             }),
             preparing: Mutex::new(JoinSet::new()),
             parsing: Mutex::new(JoinSet::new()),
+            deriving: Arc::new(tokio::sync::Semaphore::new(PREPARING)),
             courier: Arc::new(relay::Courier::new(
                 Arc::clone(&platform),
                 address.host().to_owned(),

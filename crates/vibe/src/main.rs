@@ -368,7 +368,7 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
         .enable_all()
         .build()
         .map_err(StartFailed::ServerRuntime)?;
-    runtime.block_on(async move {
+    let result = runtime.block_on(async move {
         let mut signals = vibe::signals::Signals::listen(&[
             vibe::signals::Stop::Interrupt,
             vibe::signals::Stop::Terminate,
@@ -395,7 +395,11 @@ fn run(serve: &Serve) -> Result<(), StartFailed> {
         )
         .await?;
         Ok(())
-    })
+    });
+    // Installation has already stopped its engines and file workers. A
+    // resolver or filesystem call in Tokio's pool may never return.
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    result
 }
 
 /// `vibe setup`: the platform database brought up to date, then the setup

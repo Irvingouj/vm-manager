@@ -612,7 +612,7 @@ impl Api {
         name: &ResourceName,
     ) -> Result<Answer, ApiError> {
         self.resources
-            .pull(&self.log, user, request, name, |view| match view {
+            .pull(&self.log, user, request, name, |name, view| match view {
                 Structure::Storage { level, contact } => Ok(Answer::json(
                     StatusCode::OK,
                     &StorageStructureView {

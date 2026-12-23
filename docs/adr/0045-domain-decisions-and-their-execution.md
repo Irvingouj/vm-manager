@@ -140,6 +140,23 @@ A local run opens its private platform database through the launcher's loopback 
 
 File workers stop accepting work when their owner drops, including during interrupted startup. Ordinary startup failure and shutdown also wait for them within the file service's bound. The local run drains its Gateway and finishes queued logs before releasing its private Postgres.
 
+## Blocking work through cancellation
+
+Each domain owns its blocking submissions. Dropping a Tokio `JoinSet` requests cancellation of queued tasks. A running call can outlive the wait: its closure must retain the capacity it uses, or a bounded owner must keep the task until it ends. A timeout alone never proves that a worker stopped.
+
+| Owner | Admission and release |
+| --- | --- |
+| Resource pull | Two per database Resource and 2,000 across the installation, including removed Resources still finishing. No wait for capacity: busy gets its own log entry. The definition worker and settlement share both permits. Either can finish first. |
+| Resources | At most 4,096 authorized pull tasks, including busy and Storage answers. At capacity refuse before starting another log entry. Each write gets five seconds. Disconnection cancels catalog work but leaves the owner to finish the entry. |
+| Own databases | Eight verifier batches, including work past the caller's deadline. Admission and derivation share five seconds. A separate set of eight migration parsers refuses excess input immediately. |
+| Engine manager | Up to 64 forks and separately 4,096 large argument parsers. Full sets reject new submissions. An abandoned child is disposed of on failed handoff. |
+| Resolver | 16 per Application, 64 per program. Wait within the caller's deadline. Both permits stay in the lookup. |
+| TLS watcher | One outstanding look across ticks. Open nonblocking, following symlinks, then check the descriptor's type. Invalid replacements keep the last good pair. |
+| Local command | 272 file calls; exhaustion takes the failed-worker path. One archive per command. A queued unpack holds a weak reference; a running unpack shares cleanup with the command. The last owner removes the staging folder. |
+| Administrator and Secret commands | One stdin read at a time. The command ends on timeout. |
+
+The server and tool each give Tokio a final two seconds. This bounds the wait, not the operating system's resolver, filesystem or stdin calls. Domain shutdown (including engine and Storage workers) runs first. `structure_blocking` checks the Clippy bans and the owner and bound stated at each submission. Review the actual permit lifetime separately.
+
 ## How to check it
 
 [Testing Decisions](https://github.com/Irvingouj/vm-manager/issues/22) and [the repository rules](../../AGENTS.md) extend the existing test seams for this work in two places.

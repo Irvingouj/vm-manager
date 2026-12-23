@@ -233,7 +233,7 @@ impl Resources {
                 revision: 0,
             }),
             writes: tokio::sync::Mutex::new(()),
-            pulls: Semaphore::new(PULLS_AT_ONCE),
+            pulls: Arc::new(Semaphore::new(PULLS_AT_ONCE)),
             removal: Mutex::new(None),
             removal_reported: ReportedOnce::default(),
             location_change: Mutex::new(None),

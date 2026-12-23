@@ -2048,7 +2048,11 @@ const TYPING_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 /// `None` at the input's end, on a read that failed, or past the wait.
 async fn line_typed() -> Option<String> {
     let mut reading = tokio::task::JoinSet::new();
-    reading.spawn_blocking(|| {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "owner: line_typed reading set; bound: one stdin read at a time, timeout ends command"
+    )]
+    let _worker = reading.spawn_blocking(|| {
         let mut line = String::new();
         match std::io::BufRead::read_line(&mut std::io::stdin().lock(), &mut line) {
             Ok(0) | Err(_) => None,

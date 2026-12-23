@@ -1,10 +1,11 @@
 //! A structure pull needs a current Grant. Database access additionally
 //! requires a place on this Resource and a started Operation log entry.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use authz::AccessLevel;
-use tokio::sync::SemaphorePermit;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use super::{OperationLogUnwritten, ReadProblem, held};
@@ -65,17 +66,19 @@ struct Started<'a> {
 
 struct Database<'a> {
     started: Started<'a>,
-    _place: SemaphorePermit<'a>,
+    places: Arc<structure::Places>,
 }
 
 impl Resources {
-    pub(crate) async fn pull<T>(
+    pub(crate) async fn pull<T: Send + 'static>(
         &self,
-        log: &OperationLog,
+        log: &Arc<OperationLog>,
         user: &User,
         request: &RequestId,
         name: &ResourceName,
-        encode: impl FnOnce(Structure<'_>) -> Result<T, structure::Failed>,
+        encode: impl FnOnce(&ResourceName, Structure<'_>) -> Result<T, structure::Failed>
+        + Send
+        + 'static,
     ) -> Result<T, PullProblem> {
         let resource = self.known(name).await?;
         // The signed User is requesting Structure on this registered
@@ -93,17 +96,14 @@ impl Resources {
                 through: NamedView::of_holder(held.through).into_owned(),
             },
         )?;
-        let pull = Pull {
-            request: request.as_str(),
-            user: &user.id,
-            resource: name,
-            through: grant.as_ref().map(|grant| &grant.through),
-        };
-        let Some(grant) = grant
-            .as_ref()
-            .filter(|grant| grant.level >= AccessLevel::Structure)
-        else {
-            log.refused_structure(&pull).await?;
+        let Some(grant) = grant.filter(|grant| grant.level >= AccessLevel::Structure) else {
+            log.refused_structure(&Pull {
+                request: request.as_str(),
+                user: &user.id,
+                resource: name,
+                through: None,
+            })
+            .await?;
             return Err(PullProblem::NoGrant {
                 contact: resource.contact().to_string(),
             });
@@ -112,63 +112,112 @@ impl Resources {
         // own started and finished entry, with no duration.
         let place = match resource.kind {
             ResourceKind::Storage => Admission::Storage,
-            ResourceKind::Postgres => match resource.pulling() {
-                Some(permit) => Admission::Database(permit),
+            ResourceKind::Postgres => match resource.pulling().zip(self.pull_place()) {
+                Some((resource, installation)) => {
+                    Admission::Database(Arc::new(structure::Places {
+                        _resource: resource,
+                        _installation: installation,
+                    }))
+                }
                 None => Admission::Busy,
             },
         };
-        let started = Started {
-            log,
-            id: log.begin_structure(&pull).await?,
-            resource: &resource,
-            level: grant.level,
-        };
+        // Own both writes before sending the INSERT: cancellation while
+        // Postgres returns the id must not strand an unfinished entry.
+        let log = Arc::clone(log);
+        let request = request.shared();
+        // Only the id is needed after the caller goes away, not its Groups.
+        let user = user.id.clone();
+        let (mut reply, answer) = oneshot::channel();
+        self.own_pull(async move {
+            let pull = Pull {
+                request: &request,
+                user: &user,
+                resource: &resource.name,
+                through: Some(&grant.through),
+            };
+            let outcome = match log.begin_structure(&pull).await {
+                Ok(id) => {
+                    let started = Started {
+                        log: &log,
+                        id,
+                        resource: &resource,
+                        level: grant.level,
+                    };
+                    started
+                        .run(place, &mut reply, |view| encode(&resource.name, view))
+                        .await
+                }
+                Err(error) => Err(error.into()),
+            };
+            let _delivered = reply.send(outcome);
+        })?;
+        // The individual deadlines still govern both writes and the pull.
+        let wait = structure::PULL_TIME + 2 * crate::oplog::WRITE_TIMEOUT + Duration::from_secs(1);
+        tokio::time::timeout(wait, answer)
+            .await
+            .map_err(|_| DbError::timed_out("waiting for a structure pull", wait))?
+            .map_err(|_| DbError::closed())?
+    }
+}
+
+enum Admission {
+    Storage,
+    Busy,
+    Database(Arc<structure::Places>),
+}
+
+impl Started<'_> {
+    async fn run<T>(
+        self,
+        place: Admission,
+        reply: &mut oneshot::Sender<Result<T, PullProblem>>,
+        encode: impl FnOnce(Structure<'_>) -> Result<T, structure::Failed>,
+    ) -> Result<T, PullProblem> {
         match place {
             Admission::Storage => {
-                // The Storage pull measures only encoding, and touches no files.
                 let began = Instant::now();
                 let answer = encode(Structure::Storage {
-                    level: started.level,
-                    contact: &resource.contact(),
+                    level: self.level,
+                    contact: &self.resource.contact(),
                 });
-                started.complete(answer, began.elapsed()).await
+                self.complete(answer, began.elapsed()).await
             }
             Admission::Busy => {
-                started.finish(Some(structure::BUSY), None).await;
+                self.finish(Some(structure::BUSY), None).await;
                 Err(PullProblem::Busy)
             }
-            Admission::Database(permit) => {
+            Admission::Database(places) => {
                 Database {
-                    started,
-                    _place: permit,
+                    started: self,
+                    places,
                 }
-                .read(encode)
+                .read(reply, encode)
                 .await
             }
         }
     }
 }
 
-enum Admission<'a> {
-    Storage,
-    Busy,
-    Database(SemaphorePermit<'a>),
-}
-
 impl Database<'_> {
     async fn read<T>(
         self,
+        reply: &mut oneshot::Sender<Result<T, PullProblem>>,
         encode: impl FnOnce(Structure<'_>) -> Result<T, structure::Failed>,
     ) -> Result<T, PullProblem> {
         let resource = self.started.resource;
         let began = Instant::now();
         let result = match resource.structure_and_roles() {
+            // Only the read observes disconnection. Both log writes run
+            // to completion under their own deadlines.
             Some(target) => {
                 structure::pull(
+                    &self.places,
                     &target.pool,
                     &resource.name,
                     &target.read_role,
                     target.write_role.as_deref(),
+                    reply.closed(),
                 )
                 .await
             }

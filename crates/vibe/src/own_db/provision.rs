@@ -13,7 +13,7 @@ use crate::platform_db::{
     Client, Connection, DbError, FromRow, Ident, Literal, SearchPath, Verbatim, sql,
 };
 
-use super::known::{FACTS, Facts, Known, Names, REPLACEMENT_EVERY, Secret, verifiers};
+use super::known::{FACTS, Facts, Known, Names, REPLACEMENT_EVERY, Secret};
 use super::problem::{Problem, steps};
 use super::{
     CLOSE_TIMEOUT, CONNECT_TIMEOUT, FORM, KnownOwn, LOGIN_VALID, MAX_IDENTIFIER, MIGRATION_TIMEOUT,
@@ -154,8 +154,9 @@ impl OwnDatabases {
         platform_password: &Secret,
         runtime_password: &Secret,
     ) -> Result<(), Problem> {
-        let [platform_verifier, runtime_verifier] =
-            verifiers([platform_password, runtime_password]).await?;
+        let [platform_verifier, runtime_verifier] = self
+            .verifiers([platform_password, runtime_password])
+            .await?;
         self.platform
             .pool()
             .run(async |client: &mut Client| {
@@ -169,7 +170,7 @@ impl OwnDatabases {
                             sql!(
                                 "ALTER ROLE {role} LOGIN PASSWORD {verifier}",
                                 role = Ident::quote(role),
-                                verifier = Literal::quote(verifier)
+                                verifier = Literal::quote(verifier.as_str())
                             )
                             .sql(),
                         )
@@ -370,8 +371,9 @@ impl OwnDatabases {
     /// migration role's rights (to put the capture on its tables) and may
     /// not become it.
     async fn roles(&self, names: &Names, known: &Known) -> Result<(), Problem> {
-        let [platform_verifier, runtime_verifier] =
-            verifiers([&known.platform_password, &known.runtime_password]).await?;
+        let [platform_verifier, runtime_verifier] = self
+            .verifiers([&known.platform_password, &known.runtime_password])
+            .await?;
         let number = known.number;
         self.platform
             .pool()
@@ -390,14 +392,14 @@ impl OwnDatabases {
                         &names.platform,
                         sql!(
                             "LOGIN PASSWORD {verifier}",
-                            verifier = Literal::quote(&platform_verifier)
+                            verifier = Literal::quote(platform_verifier.as_str())
                         ),
                     ),
                     (
                         &names.runtime,
                         sql!(
                             "LOGIN PASSWORD {verifier}",
-                            verifier = Literal::quote(&runtime_verifier)
+                            verifier = Literal::quote(runtime_verifier.as_str())
                         ),
                     ),
                     (&names.owner, sql!("NOLOGIN PASSWORD NULL")),
@@ -747,7 +749,7 @@ impl OwnDatabases {
     /// changed) reset; answers the password, which is kept nowhere else.
     pub(super) async fn open_owner(&self, names: &Names) -> Result<Secret, Problem> {
         let fresh = Secret::generate().map_err(|_| Problem::internal(steps::PASSWORDS))?;
-        let [verifier] = verifiers([&fresh]).await?;
+        let [verifier] = self.verifiers([&fresh]).await?;
         self.platform
             .pool()
             .run(async |client: &mut Client| {
@@ -767,7 +769,7 @@ impl OwnDatabases {
                          ALTER ROLE {owner} LOGIN PASSWORD {verifier} VALID UNTIL {until};",
                             owner = Ident::quote(&names.owner),
                             database = Ident::quote(&names.database),
-                            verifier = Literal::quote(&verifier),
+                            verifier = Literal::quote(verifier.as_str()),
                             // `VALID UNTIL` takes the ISO 8601 text of the instant (checked
                             // against Postgres 18: the same instant in any session time zone).
                             until = Literal::quote(&until.text()),

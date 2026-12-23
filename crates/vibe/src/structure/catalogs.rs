@@ -55,7 +55,9 @@ use super::{
     Action, Column, Enum, Failed, ForeignKey, Generated, Identity, Key, Kind, MAX_BYTES, Relation,
     Scalar, Structure, Type,
 };
-use crate::executor::{Failure, Finish, Isolation, Level, Limit, Param, PgBool, Pool, Rows};
+use crate::executor::{
+    Cancelled, Failure, Finish, Isolation, Level, Limit, Param, PgBool, Pool, Rows,
+};
 use crate::log;
 use crate::open::{CellRead, Open};
 use crate::resource_name::ResourceName;
@@ -196,14 +198,19 @@ pub(super) async fn read(
     read_role: &str,
     write_role: Option<&str>,
     deadline: Instant,
+    mut disconnected: impl Future<Output = ()> + Unpin,
 ) -> Result<Structure, Failed> {
-    let mut held = pool
-        .checkout(Level::Read)
-        .await
-        .map_err(|_| Failed::Unavailable)?;
-    held.begin_unlabelled(Some(Isolation::RepeatableRead))
-        .await
-        .map_err(|_| Failed::Unavailable)?;
+    let begin = async {
+        let mut held = pool.checkout(Level::Read).await?;
+        held.begin_unlabelled(Some(Isolation::RepeatableRead))
+            .await?;
+        Ok::<_, Failure>(held)
+    };
+    let mut held = tokio::select! {
+        biased;
+        () = &mut disconnected => return Err(Failed::Unavailable),
+        result = begin => result.map_err(|_| Failed::Unavailable)?,
+    };
     let mut reading = Reading {
         held: &mut held,
         deadline,
@@ -212,7 +219,16 @@ pub(super) async fn read(
         read_role,
         write_role,
     };
-    let read = reading.structure().await;
+    // Closing a socket alone can leave Postgres waiting on a catalog
+    // lock. Use the executor's cancel and discard path within PULL_TIME.
+    let read = tokio::select! {
+        biased;
+        () = &mut disconnected => {
+            held.halt(Cancelled::RequestEnded).await;
+            return Err(Failed::Unavailable);
+        }
+        result = reading.structure() => result,
+    };
     // Read-only: nothing to keep. Back to the pool only shown clean.
     held.finish(Finish::Rollback).await.ok();
     read

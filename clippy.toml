@@ -35,6 +35,11 @@ allow-indexing-slicing-in-tests = true
 # these entries and without the std locks below.
 
 disallowed-methods = [
+  { path = "tokio::task::spawn_blocking", reason = "blocking work needs a named owner and a bound through cancellation (AGENTS.md, rules 3 and 6)" },
+  { path = "tokio::runtime::Handle::spawn_blocking", reason = "blocking work needs a named owner and a bound through cancellation (AGENTS.md, rules 3 and 6)" },
+  { path = "tokio::runtime::Runtime::spawn_blocking", reason = "blocking work needs a named owner and a bound through cancellation (AGENTS.md, rules 3 and 6)" },
+  { path = "tokio::task::JoinSet::spawn_blocking", reason = "blocking work needs a named owner and a bound through cancellation (AGENTS.md, rules 3 and 6)" },
+  { path = "tokio::task::JoinSet::spawn_blocking_on", reason = "blocking work needs a named owner and a bound through cancellation (AGENTS.md, rules 3 and 6)" },
   { path = "std::env::var", reason = "the environment is read once, by crate::config (AGENTS.md, rule 27)" },
   { path = "std::env::var_os", reason = "the environment is read once, by crate::config (AGENTS.md, rule 27)" },
   { path = "std::env::vars", reason = "the environment is read once, by crate::config (AGENTS.md, rule 27)" },

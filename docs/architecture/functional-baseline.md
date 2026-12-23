@@ -232,6 +232,12 @@ For [Separate Resource discovery, Grant decisions and pulls from HTTP](https://g
 
 Separately, hold both database pulls at a catalog lock. The third authorized pull returned busy within the existing 900 ms assertion. After revocation, the next pull by that User was refused for lack of a Grant. Neither sent a statement to the shared database. The two admitted pulls finished with their own original Grant levels and Operation log holders.
 
+### Disconnect while the catalog is locked
+
+On 2026-12-22, run the same `api_structure` with `VIBE_TEST_THREADS=1 RUST_TEST_NOCAPTURE=1 scripts/test-capped.sh api_structure` on Dev Station 2. Compare the preserved `1d30c45` binary (its pull, structure and Operation log sources match `bab4f12c`) and the #171 candidate. Keep the exclusive catalog lock while resetting both clients. Before the change both sessions still waited after 5.006 s. After the change the first observation of zero waiting sessions and both original entries completed as failed came at 24.24 ms (20 ms polling). Two fresh requests occupied the places before unlocking and both succeeded after release.
+
+In the separate saturation case the third pull returned HTTP 503 in 2.36 ms and 2.02 ms respectively, under the 900 ms bound. These are single observations under concurrent test load, not a throughput comparison. Logs: `/tmp/vm-functional/171-lock-{before,after}.log`.
+
 ## Contributor decisions after a wait
 
 For [Check current Contributor standing under the Application write lock](https://github.com/Irvingouj/vm-manager/issues/172), run `RUST_TEST_NOCAPTURE=1 VIBE_TEST_THREADS=1 scripts/test-capped.sh contributor_costs` with `VIBE_BIN` alternating between v0.1.8 and the candidate in three pairs. Each run warms up once, then measures eight rounds of accepted API requests on the same installation. Each round changes sharing, sends a Version and goes back to Version 1. Times cover individual HTTP round trips. The ranges below cover all 24 samples per build.

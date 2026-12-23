@@ -5,7 +5,7 @@ use std::time::Duration;
 use authz::AccessLevel;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::calendar::Timestamp;
 use crate::credentials::NotServed;
@@ -264,7 +264,7 @@ pub struct Resource {
     /// written, so that memory never ends older than the row.
     pub(super) writes: tokio::sync::Mutex<()>,
     /// The pulls of its structure running now: at most [`PULLS_AT_ONCE`].
-    pub(super) pulls: Semaphore,
+    pub(super) pulls: Arc<Semaphore>,
     /// Who asked for its removal whose answer was lost, until a reading
     /// finds the row gone and the record `resource-removed` is written.
     pub(super) removal: Mutex<Option<String>>,
@@ -566,11 +566,10 @@ impl Resource {
         tokio::time::timeout(within, self.writes.lock()).await.ok()
     }
 
-    /// A place among the pulls of this Resource running now, held until it
-    /// is dropped (however the pull ends, its request's future dropped
-    /// included); `None` when [`PULLS_AT_ONCE`] are running. Never waits.
-    pub(crate) fn pulling(&self) -> Option<SemaphorePermit<'_>> {
-        self.pulls.try_acquire().ok()
+    /// A place held through settlement and the last use by a definition
+    /// worker. `None` when [`PULLS_AT_ONCE`] are running. Never waits.
+    pub(crate) fn pulling(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.pulls).try_acquire_owned().ok()
     }
 
     /// Runs `decide` with the Grants on this Resource that reach the User

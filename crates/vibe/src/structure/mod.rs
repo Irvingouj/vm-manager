@@ -36,6 +36,7 @@ mod standin;
 mod table_name;
 mod ts_text;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -178,17 +179,34 @@ words! {
 /// running.
 pub const BUSY: &str = "busy";
 
+/// Shared by the Operation log owner and its worker. Neither a caller
+/// going away nor the deadline can release either place before both end.
+pub(crate) struct Places {
+    pub(crate) _resource: tokio::sync::OwnedSemaphorePermit,
+    pub(crate) _installation: tokio::sync::OwnedSemaphorePermit,
+}
+
 /// Pulls the structure of `resource` through `pool`, within [`PULL_TIME`].
 pub(crate) async fn pull(
+    places: &Arc<Places>,
     pool: &Pool,
     resource: &ResourceName,
     read_role: &str,
     write_role: Option<&str>,
+    disconnected: impl Future<Output = ()>,
 ) -> Result<Pulled, Failed> {
+    tokio::pin!(disconnected);
     let deadline = Instant::now() + PULL_TIME;
-    let structure = tokio::time::timeout_at(
+    let catalogs = tokio::time::timeout_at(
         deadline,
-        catalogs::read(pool, resource, read_role, write_role, deadline),
+        catalogs::read(
+            pool,
+            resource,
+            read_role,
+            write_role,
+            deadline,
+            &mut disconnected,
+        ),
     )
     .await
     .map_err(|_| Failed::Time)??;
@@ -200,11 +218,26 @@ pub(crate) async fn pull(
     // dropped): it stops by itself at the deadline. The name is copied for
     // the thread: a few bytes, once a pull.
     let resource = resource.clone();
-    let building = tokio::task::spawn_blocking(move || build(&structure, &resource, deadline));
-    let built = tokio::time::timeout_at(deadline, building)
-        .await
-        .map_err(|_| Failed::Time)?
-        .map_err(|_| Failed::Unavailable)?;
+    let places = Arc::clone(places);
+    let mut building = tokio::task::JoinSet::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "owner: pull definition set; bound: worker shares Resource and installation places until exit"
+    )]
+    let _worker = building.spawn_blocking(move || {
+        let _places = places;
+        // Drop the catalog rows before giving up the worker's places.
+        let structure = catalogs;
+        build(&structure, &resource, deadline)
+    });
+    let built = tokio::select! {
+        biased;
+        () = disconnected => return Err(Failed::Unavailable),
+        result = tokio::time::timeout_at(deadline, building.join_next()) => result,
+    }
+    .map_err(|_| Failed::Time)?
+    .ok_or(Failed::Unavailable)?
+    .map_err(|_| Failed::Unavailable)?;
     // Past the end it is not answered all the same.
     if Instant::now() > deadline {
         return Err(Failed::Time);

@@ -45,7 +45,6 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::header::{CONTENT_LENGTH, HOST, LOCATION, USER_AGENT};
 use hyper::{Request, StatusCode, Uri};
-use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -169,30 +168,13 @@ struct Unpacking {
     folder: PathBuf,
     /// Set by the command when it lets go.
     stop: AtomicBool,
-    /// Whether the thread has let go (or was never started). Held only
-    /// while it is read and set, and while the folder is removed.
-    thread_done: Mutex<bool>,
 }
 
-impl Unpacking {
-    /// The thread lets go: it removes the folder if the command already
-    /// has.
-    fn thread_ends(&self) {
-        let mut done = self.thread_done.lock();
-        if self.stop.load(Ordering::SeqCst) {
-            fs::remove_dir_all(&self.folder).ok();
-        }
-        *done = true;
-    }
-
-    /// The command lets go: it removes the folder if the thread already
-    /// has (else the thread will, when it ends).
-    fn command_ends(&self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let done = self.thread_done.lock();
-        if *done {
-            fs::remove_dir_all(&self.folder).ok();
-        }
+// Arc owns the cleanup even if Tokio drops a queued closure without
+// ever entering it. The final reference cannot go away during a write.
+impl Drop for Unpacking {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.folder).ok();
     }
 }
 
@@ -200,7 +182,7 @@ impl Drop for Leftover {
     fn drop(&mut self) {
         // Quick calls on files of this run's own; once per download.
         fs::remove_file(&self.jar).ok();
-        self.unpacking.command_ends();
+        self.unpacking.stop.store(true, Ordering::SeqCst);
     }
 }
 
@@ -396,12 +378,13 @@ pub(super) async fn download(
         // Paths copied once per download, not on a request's path.
         folder: unpacking.clone(),
         stop: AtomicBool::new(false),
-        // No thread yet: the command alone removes the folder.
-        thread_done: Mutex::new(true),
     });
+    // A queued job must not delay cleanup. Only a running worker shares
+    // ownership of the staging directory with the command.
+    let queued = Arc::downgrade(&shared);
     let _leftover = Leftover {
         jar: jar.clone(),
-        unpacking: Arc::clone(&shared),
+        unpacking: shared,
     };
     let url = jar_address(base, &archive.maven_path())?;
     let fetched = tokio::time::timeout(DOWNLOAD_TIMEOUT, fetch(&url, &jar))
@@ -417,17 +400,21 @@ pub(super) async fn download(
             expected: archive.sha256.to_owned(),
         });
     }
-    let from = jar.clone();
-    let thread = Arc::clone(&shared);
-    *shared.thread_done.lock() = false;
     let deadline = std::time::Instant::now() + UNPACK_TIMEOUT;
-    tokio::task::spawn_blocking(move || {
-        let unpacked = unpack(&from, &thread.folder, &thread.stop, deadline);
-        thread.thread_ends();
-        unpacked
-    })
-    .await
-    .map_err(|_| Failed::UnpackingLost)??;
+    let mut worker = tokio::task::JoinSet::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "owner: local Postgres download; bound: one archive per command"
+    )]
+    let _worker = worker.spawn_blocking(move || {
+        let shared = queued.upgrade().ok_or(Failed::Stopped)?;
+        unpack(&jar, &shared.folder, &shared.stop, deadline)
+    });
+    tokio::time::timeout_at(deadline.into(), worker.join_next())
+        .await
+        .map_err(|_| Failed::UnpackTimeout)?
+        .ok_or(Failed::UnpackingLost)?
+        .map_err(|_| Failed::UnpackingLost)??;
     let bin = unpacking.join("bin");
     for program in ["postgres", "initdb", "pg_ctl"] {
         if !bin.join(program).is_file() {

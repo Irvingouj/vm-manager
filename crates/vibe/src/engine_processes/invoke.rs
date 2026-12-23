@@ -272,7 +272,11 @@ impl Parsers {
             if parsers.len() >= MOST_PARSERS {
                 return None;
             }
-            parsers.spawn_blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "owner: Parsers; bound: MOST_PARSERS including abandoned arguments"
+            )]
+            let _worker = parsers.spawn_blocking(move || {
                 if !send.is_closed() {
                     let _delivered = send.send(arguments.parse());
                 }

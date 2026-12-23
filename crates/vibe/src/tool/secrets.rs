@@ -114,7 +114,11 @@ impl Target {
 /// excess input. A pipe that never closes cannot keep the tool waiting.
 async fn read_value() -> Option<HiddenText> {
     let mut reading = tokio::task::JoinSet::new();
-    reading.spawn_blocking(|| {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "owner: read_value reading set; bound: one stdin read per command"
+    )]
+    let _worker = reading.spawn_blocking(|| {
         let stdin = std::io::stdin();
         if stdin.is_terminal() {
             return None;

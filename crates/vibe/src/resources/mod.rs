@@ -327,6 +327,11 @@ impl StandIns<'_> {
 }
 
 pub struct Resources {
+    /// A pull's log writes must survive the HTTP request. The set holds
+    /// no results, and no task owns Resources itself.
+    pull_tasks: Mutex<tokio::task::JoinSet<()>>,
+    /// Bound even work on removed Resources still finishing a definition.
+    pull_places: Arc<Semaphore>,
     database: Arc<PlatformDatabase>,
     /// The installation's key, as the keys a Resource's connection is
     /// sealed and opened with; `None` when the program was started without
@@ -395,6 +400,31 @@ macro_rules! RESOURCE_COLUMNS {
     };
 }
 pub(super) use RESOURCE_COLUMNS;
+
+impl Resources {
+    pub(crate) fn pull_place(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.pull_places).try_acquire_owned().ok()
+    }
+
+    /// Allow all database places plus room for busy and metadata answers.
+    /// A flood of abandoned log writes must not queue more log writes.
+    pub(crate) fn own_pull(
+        &self,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), DbError> {
+        const MAX_SETTLING: usize = 4096;
+        let mut tasks = self.pull_tasks.lock();
+        while tasks.try_join_next().is_some() {}
+        if tasks.len() >= MAX_SETTLING {
+            return Err(DbError::timed_out(
+                "admission to the Operation log",
+                Duration::ZERO,
+            ));
+        }
+        tasks.spawn(tracing::Instrument::in_current_span(work));
+        Ok(())
+    }
+}
 
 impl Resources {
     /// The Groups of the platform as memory knows them now: taken at
@@ -477,6 +507,8 @@ impl Resources {
             forgotten: AtomicU64::new(0),
             unknown: AtomicUsize::new(0),
             reading_back,
+            pull_tasks: Mutex::new(tokio::task::JoinSet::new()),
+            pull_places: Arc::new(Semaphore::new(MAX_RESOURCES * PULLS_AT_ONCE)),
             groups,
         };
         let mut read: BTreeMap<i64, Holders> = BTreeMap::new();
@@ -596,7 +628,7 @@ impl Resources {
                 revision: grants_revision,
             }),
             writes: tokio::sync::Mutex::new(()),
-            pulls: Semaphore::new(PULLS_AT_ONCE),
+            pulls: Arc::new(Semaphore::new(PULLS_AT_ONCE)),
             removal: Mutex::new(None),
             removal_reported: ReportedOnce::default(),
             location_change: Mutex::new(None),

@@ -738,7 +738,11 @@ impl Manager {
             }
             let spawner = Arc::clone(&self.spawner);
             let name = ApplicationName::clone(application);
-            forks.spawn_blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "owner: engine manager forks; bound: PROCESS_LIMIT until child handoff or disposal"
+            )]
+            let _worker = forks.spawn_blocking(move || {
                 if !send.is_closed() {
                     // An abandoned result drops the child and ends it.
                     let _delivered = send.send(spawner.spawn(&name));

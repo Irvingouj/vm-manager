@@ -226,7 +226,11 @@ async fn parse(
         if parsing.len() >= PREPARING {
             return Err(Problem::internal(steps::MIGRATIONS_TEXT));
         }
-        parsing.spawn_blocking(move || {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owner: OwnDatabases.parsing; bound: PREPARING including abandoned parses"
+        )]
+        let _worker = parsing.spawn_blocking(move || {
             let mut ranges = Vec::with_capacity(texts.len());
             for (index, sql) in texts.into_iter().enumerate() {
                 if done.is_closed() {

@@ -45,7 +45,7 @@ use rustls::pki_types::{
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use sha2::{Digest, Sha256};
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate, X509Error};
 use zeroize::Zeroizing;
 
@@ -267,7 +267,17 @@ fn about(variable: &'static str, path: &Path, what: &str, fix: &'static str) -> 
 /// The bytes of the file at `path`, at most [`MAX_FILE_BYTES`]; what is
 /// wrong otherwise. The words never hold a byte of the file.
 fn read_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, FileProblem> {
-    let file = File::open(path).map_err(|e| match e.kind() {
+    // Follow replacements by symlink, but never wait for a FIFO writer.
+    // Check the opened descriptor, not the path before a possible swap.
+    use rustix::fs::{Mode, OFlags};
+    let file = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(std::io::Error::from)
+    .map_err(|e| match e.kind() {
         ErrorKind::NotFound => FileProblem::NotThere,
         _ => FileProblem::Unreadable(e),
     })?;
@@ -797,20 +807,23 @@ pub async fn watch(files: Files, domain: Arc<str>, in_use: Arc<InUse>, first: [u
     // The one look running (waited for at most READ_LIMIT at a time; one
     // still running then is waited for again at the next tick, and no
     // second is started beside it).
-    let mut looking: Option<JoinHandle<Look>> = None;
+    let mut looking = JoinSet::new();
     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + LOOK_EVERY, LOOK_EVERY);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
-        let handle = looking.get_or_insert_with(|| {
+        if looking.is_empty() {
             let files = Arc::clone(&files);
             let domain = Arc::clone(&domain);
-            tokio::task::spawn_blocking(move || look(&files, &domain, seen))
-        });
-        let Ok(joined) = tokio::time::timeout(READ_LIMIT, handle).await else {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "owner: TLS watcher; bound: one look retained across ticks"
+            )]
+            let _worker = looking.spawn_blocking(move || look(&files, &domain, seen));
+        }
+        let Ok(Some(joined)) = tokio::time::timeout(READ_LIMIT, looking.join_next()).await else {
             continue;
         };
-        looking = None;
         // A look that ended without an answer is made again at the next tick.
         let Ok(Look::Changed { digest, outcome }) = joined else {
             continue;
