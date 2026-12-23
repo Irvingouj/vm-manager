@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use blackbox::deploy::{Deployed, commit_all, deploy_with_env, git_ok, init_repository};
+use blackbox::deploy::{
+    Deployed, commit_all, deploy_with_env, git_ok, head, init_repository, status,
+};
 use blackbox::dev::Dev;
 use blackbox::firefox::{self, Firefox, no_wider_than};
 use blackbox::local::{Local, dev_json, write_dev_json};
@@ -294,24 +296,34 @@ fn add_observer(public: &Path) {
     let mut observed = html;
     observed.insert_str(first, r#"<script src="/observe.js"></script>"#);
     fs::write(public.join("observe.html"), observed).unwrap();
-    fs::write(
-        public.join("observe.js"),
-        r#"window.Worker = new Proxy(window.Worker, {
+    fs::write(public.join("observe.js"), WORKER_OBSERVER).unwrap();
+}
+
+const WORKER_OBSERVER: &str = r#"const page = location.href === 'about:srcdoc' ? parent : window;
+        window.Worker = new Proxy(window.Worker, {
           construct(target, args) {
             const worker = Reflect.construct(target, args);
             const url = new URL(args[0], document.baseURI);
             worker.addEventListener('message', () => {
-              if (url.origin === location.origin && url.protocol === location.protocol)
-                document.documentElement.dataset.workerReply = url.pathname;
+              if (url.origin === page.location.origin && url.protocol === page.location.protocol)
+                page.document.documentElement.dataset.workerReply = url.pathname;
             });
             return worker;
           }
-        });"#,
-    )
-    .unwrap();
-}
+        });"#;
 
 fn assert_page(browser: &mut Firefox, root: &str, user: &str) {
+    assert_page_with_observer(browser, root, user, |b| {
+        b.navigate(&format!("{root}observe.html"));
+    });
+}
+
+fn assert_page_with_observer(
+    browser: &mut Firefox,
+    root: &str,
+    user: &str,
+    observe: impl FnOnce(&mut Firefox),
+) {
     assert_eq!(browser.url(), root);
     browser.wait_for(
         "greeting, lazy module and worker",
@@ -345,7 +357,7 @@ fn assert_page(browser: &mut Firefox, root: &str, user: &str) {
         &[],
     );
     assert_eq!(requests["hello"], true, "{requests}");
-    browser.navigate(&format!("{root}observe.html"));
+    observe(browser);
     let worker = browser.wait_for("a same-origin worker reply", Duration::from_secs(10), |b| {
         b.script("return document.documentElement.dataset.workerReply;", &[])
             .as_str()
@@ -366,6 +378,49 @@ fn assert_page(browser: &mut Firefox, root: &str, user: &str) {
     browser.navigate(&format!("{root}api/hello"));
     assert_eq!(browser.status(), Some(200));
     assert_eq!(page_json(browser), json!({"id": user}));
+}
+
+#[test]
+fn deploy_builds_the_clean_vite_checkout_and_serves_its_lazy_module_and_worker() {
+    firefox::required();
+    let machine = Machine::new();
+    let dir = checkout(&machine);
+    let commit = head(&dir);
+    assert_eq!(git_ok(&dir, &["ls-files", "--", "public/"]), "");
+    assert!(!dir.join("public").exists());
+    assert_eq!(status(&dir), "");
+
+    let site = Site::own_tls(&[ada()]);
+    let args = site.at.sign_in_args(&["--json"]);
+    let (ca, file) = site.ca_env();
+    let env = [(ca, file.as_str())];
+    site.at.sign_in_tool_with(&machine, ADA, &args, &env);
+    let deployed = Deployed::of(&deploy_with_env(&machine, &dir, &["--build-static"], &env));
+    assert_eq!(deployed.git_commit, commit);
+    assert_eq!(head(&dir), commit);
+    assert_eq!(status(&dir), "");
+    assert!(!dir.join("public").exists());
+
+    let mut browser = site.browser(&[NAME]);
+    browser.narrow(320);
+    sign_in_to_dashboard(&mut browser, &site, ADA);
+    let root = site.application(NAME, "/");
+    browser.navigate(&root);
+    assert_page_with_observer(&mut browser, &root, ADA, |b| {
+        // A fresh frame runs the served entry module again with the observer
+        // installed first. No observer or built file in the checkout.
+        b.script(
+            r#"const observer = arguments[0];
+               fetch('/').then(r => r.text()).then(html => {
+                 const frame = document.createElement('iframe');
+                 frame.srcdoc = html.replace(/<script/i, () =>
+                   '<script>' + observer + '</script><script');
+                 document.body.append(frame);
+               });
+               return null;"#,
+            &[json!(WORKER_OBSERVER)],
+        );
+    });
 }
 
 #[test]
