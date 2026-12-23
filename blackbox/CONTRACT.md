@@ -3497,6 +3497,36 @@ export default defineManifest({
 - The tooling's `manifest` answer gains `"static": { "directory": "<as written, a trailing / dropped>", "not_found": "handler" | "single-page-application" }`, **present only when the Manifest has `static`** (a Manifest without it prints what it printed before). `declared_access` does not change.
 - The SDK's types: `defineManifest` takes `static?: { readonly directory: string; readonly notFound?: "handler" | "single-page-application" }`; a `notFound` of another word, a member of another name and a `directory` that is not a string are compile errors, and `defineManifest` of a Manifest without `static` compiles as before (the type tests, `blackbox/sdk-types/projects/main/cases/manifest-static-*.ts`).
 
+### Building static files at deploy (#176, chosen by the agent)
+
+Only `vibe deploy --build-static` opts into executing a trusted Builder's
+frontend build. It requires `static.directory` to be `web/dist`. The usual
+clean-project check and HEAD selection apply. Before sending anything, take
+only regular Git blobs from the selected commit's project-relative `web/`
+in a fresh private directory. Reject links and submodules. Omit `dist/`,
+`node_modules/`, `.npmrc` and all working-tree files, even ignored ones.
+Require committed `package.json` and `package-lock.json`. Run `npm ci
+--ignore-scripts --no-audit --no-fund` then `npm run build` there, under
+the deploy deadline. The Builder trusts those sources, dependencies and
+local tools as local code. Pass no inherited credentials, user configuration,
+stdin, platform data or Resource bindings; use a clean environment, trusted
+tool PATH and fresh HOME/cache. This is not a sandbox against deliberate
+host access. Never run the build on the installation.
+
+Missing inputs, failed commands or absent/empty output stop deployment
+(exit 1, `static-build-failed`, identify the step without echoing child
+output). Inspect only the fresh `dist` with the usual static checks and
+limits (`check-failed` for invalid files). Never write output back to the
+project. Failure cannot create a Version or apply migrations. Without the
+flag the usual folder is read and no frontend build runs.
+
+With the flag, also report `static.sha256` in the deploy JSON and the
+digest in words. It is the SHA-256 (lowercase hex) of the Version's
+persisted static inventory: in bytewise path order concatenate each UTF-8
+path, NUL, its lowercase hex file SHA-256 and LF. The Version records
+`git_commit` and that exact inventory; going back reuses those bytes
+without consulting the project or invoking npm.
+
 ### What is carried, and what is refused
 
 The **files of a Version** are every regular file beneath `directory`, at any depth, each by its path relative to `directory` with `/` between segments (`app/main.js`). Paths are case-sensitive: `App.js` and `app.js` are two files.
