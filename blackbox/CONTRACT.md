@@ -1285,7 +1285,7 @@ What a Coding agent starts from (ADR 0006), and the one command that says whethe
 ### Creating a project
 
 ```
-vibe new <name> [--directory <directory>] [--json]
+vibe new <name> [--template vite] [--directory <directory>] [--json]
 ```
 
 - `<name>` is an Application's name as the API takes one; anything else, or one of the platform's own names, is exit code `2`.
@@ -1293,6 +1293,29 @@ vibe new <name> [--directory <directory>] [--json]
 - It needs no installation and no sign-in, and runs nothing but itself: no `npm`, no `git`, no network.
 - It prints `{ "project": "<absolute path>", "name": "<name>", "files": [ "<path relative to the project>", ... ], "next": [ "<command>", ... ] }`, the files in the order of their paths; `next` is what to run now, in order, the first being `npm install`. Without `--json`, the same in words.
 - The same program makes the same project: every file's bytes depend only on the program and `<name>`.
+
+### Vite and TypeScript starter (Offer a Vite and TypeScript starter for Applications with browser dependencies)
+
+Without `--template` the static starter below still works without a browser
+build. `--template vite` opts in; an unknown template is a usage error
+(exit 2, nothing written). Creation has the same offline, directory, SDK,
+determinism and output rules above, but `next` starts with `npm ci`,
+`npm test`, `npm run build`. The following details are chosen by the agent:
+
+- A clean checkout includes `package-lock.json`, the local SDK archive and
+  all browser sources. `npm ci` installs the locked dependencies including
+  Vite. `npm test` checks both the browser TypeScript project (DOM) and
+  the separate SDK project (`tsconfig.json`, no `window` or `document`).
+- `npm run build` produces the static site in `public/`. The project explains
+  prerequisites, the commands above, rebuilding before `vibe dev` or
+  `vibe check`, and committing the sources, lock and built files before
+  `vibe deploy`. Neither command runs Vite on the Builder's behalf.
+- At `/` in `vibe dev` and on a deployed Application, a phone-width page
+  (device-width viewport, no horizontal scrolling) greets the current User
+  by id from `GET /api/hello` (JSON `{ "id": "<User id>" }`). On page load
+  a dynamic import and a Web Worker load as separate same-origin scripts;
+  the page shows “Module ready” and “Worker ready” on their respective
+  successes. The User id is text, not markup.
 
 ### What a new project holds
 
