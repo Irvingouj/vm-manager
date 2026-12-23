@@ -58,8 +58,12 @@ pub fn is_test(attrs: &[Attribute]) -> bool {
         {
             return true;
         }
-        attr.path().is_ident("cfg") && attr.parse_args::<Meta>().is_ok_and(|meta| test_only(&meta))
+        cfg_test(attr)
     })
+}
+
+fn cfg_test(attr: &Attribute) -> bool {
+    attr.path().is_ident("cfg") && attr.parse_args::<Meta>().is_ok_and(|meta| test_only(&meta))
 }
 
 /// `test`, or an `all(..)` that has it.
@@ -73,22 +77,113 @@ pub fn test_only(meta: &Meta) -> bool {
     }
 }
 
-/// Whether `shown` (a path from the repository's root) is a file of tests
-/// (`<name>_tests.rs`) that its parent declares with `#[cfg(test)]`; one that
-/// is not so declared is read like any other file.
+/// Only follow unambiguous, conventional module declarations from a crate
+/// root. A missing or unreadable parent leaves its whole branch in scope.
+#[derive(Default)]
+pub struct TestModules(BTreeSet<PathBuf>);
+
+impl TestModules {
+    pub fn under(source: &Path) -> Self {
+        let mut tests = Self::default();
+        let mut items = Vec::new();
+        for name in ["lib.rs", "main.rs"] {
+            let file = source.join(name);
+            if file.try_exists().unwrap_or(true) {
+                let Some(parsed) = read_module(&file) else {
+                    return tests;
+                };
+                items.extend(parsed.items);
+            }
+        }
+        tests.collect(source, &items, Scope::Production);
+        tests
+    }
+
+    pub fn contains(&self, file: &Path) -> bool {
+        self.0.contains(file)
+    }
+
+    fn collect(&mut self, folder: &Path, items: &[syn::Item], parent: Scope) {
+        use syn::ext::IdentExt;
+        let mut declarations = BTreeMap::new();
+        for item in items {
+            if let syn::Item::Mod(module) = item {
+                declarations
+                    .entry(module.ident.unraw().to_string())
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some(module));
+            }
+        }
+        for (name, declaration) in declarations {
+            let Some(module) = declaration else { continue };
+            if module
+                .attrs
+                .iter()
+                .any(|a| a.path().is_ident("path") || a.path().is_ident("cfg_attr"))
+            {
+                continue;
+            }
+            let scope = if module.attrs.iter().any(cfg_test) {
+                Scope::Test
+            } else {
+                parent
+            };
+            let child = folder.join(name);
+            if let Some((_, nested)) = &module.content {
+                self.collect(&child, nested, scope);
+                continue;
+            }
+            let flat = child.with_extension("rs");
+            let nested = child.join("mod.rs");
+            let file = match (flat.try_exists(), nested.try_exists()) {
+                (Ok(true), Ok(false)) => flat,
+                (Ok(false), Ok(true)) => nested,
+                _ => continue,
+            };
+            if child.is_dir()
+                && let Some(parsed) = read_module(&file)
+            {
+                self.collect(&child, &parsed.items, scope);
+            }
+            if matches!(scope, Scope::Test) {
+                self.0.insert(file);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Production,
+    Test,
+}
+
+fn read_module(path: &Path) -> Option<syn::File> {
+    syn::parse_file(&fs::read_to_string(path).ok()?).ok()
+}
+
+/// The product trees are immutable during a structure suite. Index their
+/// declarations once even when many HTTP checks walk the same files. Temporary
+/// source trees have their own lifetime and are never cached here.
 pub fn is_test_module(shown: &str) -> bool {
-    let Some((folder, stem)) = shown
-        .rsplit_once('/')
-        .and_then(|(folder, f)| Some((folder, f.strip_suffix("_tests.rs")?)))
-    else {
+    use std::sync::OnceLock;
+    static PRODUCT: OnceLock<Vec<TestModules>> = OnceLock::new();
+    let file = root().join(shown);
+    let Some(source) = file.ancestors().find(|p| p.ends_with("src")) else {
         return false;
     };
-    let parent = fs::read_to_string(root().join(folder).join("mod.rs")).unwrap();
-    let declared = format!("mod {stem}_tests;");
-    let lines: Vec<&str> = parent.lines().collect();
-    lines.iter().enumerate().any(|(i, l)| {
-        l.trim_end().ends_with(&declared) && i > 0 && lines[i - 1].trim() == "#[cfg(test)]"
-    })
+    if source.starts_with(root().join("crates")) {
+        return PRODUCT
+            .get_or_init(|| {
+                ["vibe", "protocol", "engine"]
+                    .iter()
+                    .map(|name| TestModules::under(&root().join("crates").join(name).join("src")))
+                    .collect()
+            })
+            .iter()
+            .any(|tests| tests.contains(&file));
+    }
+    TestModules::under(source).contains(&file)
 }
 
 /// The names of the aliases in `sources` that `alias_names` finds (an alias

@@ -37,6 +37,55 @@ for item in ingress.rs:446 own_db/migrate.rs:220 engine_processes/mod.rs:2116 ga
 done
 ```
 
+## Final ownership audit
+
+2026-12-22, product sources at `af90a25a`. Compare the five review targets above with their current entry points, using the same inclusive line and direct-field counts. The paths below are under `crates/vibe/src`. These are orchestration spans, not lines eliminated: helpers, their types and their failure handling are outside each span.
+
+| Target at v0.1.8 | Current entry | Where a change goes now |
+| --- | --- | --- |
+| Ingress (566 lines) | `ingress.rs:522–555`, 34 lines | `ingress/request.rs` identifies and checks HTTP input before preparing execution. `ingress/response.rs` owns framing. Job dispatch does not construct an HTTP request. |
+| Migration (514 lines) | `own_db/migrate.rs:141–176`, 36 lines, and `own_db/migrate/transaction.rs:37–58`, 22 lines | Connection retries and learning surround a single transaction attempt. Statement rewriting remains in `Statements`; only the verified stage can store pending state and close the role. |
+| Engine invocation (305 lines) | `engine_processes/invoke.rs:381–435`, 55 lines | Admission precedes argument parsing. `Transfer` hands off bodies and `Operation` owns completion or cancellation. |
+| PlatformGateway (10 fields) | `gateway/mod.rs:518–525`, 6 fields | Shared accounting plus database, files, outbound and Job submission. A file decision belongs to the file adapter, not an engine protocol change. |
+| Api (14 fields) | `api/mod.rs:142–163`, 13 fields | Still a broad adapter. Resource changes have a separate owner, and the local run no longer builds the installed API. The field count alone says little about authority. |
+
+### Roadmap cross-check
+
+Read alongside [the roadmap's ticket evidence](functional-rust-refactoring.md) and [ADR 0045](../adr/0045-domain-decisions-and-their-execution.md). The review follows the decision and the lifetime of the resource it uses.
+
+| Phase | Boundary and verification target |
+| --- | --- |
+| 0 | Compare the same request fixtures and module orders. `structure_crates` checks manifests separately from source references. The additional `authz` crate owns `decide` and `held`; the three ordered source trees are protocol, engine and program. |
+| 1 | `protocol/src/job.rs` carries Job values across the wire. `resource_name::SecretName` is distinct from a Resource name. Check compile boundaries and existing stored rows. |
+| 2 | `jobs/model.rs` restores a `Workflow` and decides management, dispatch and completion from supplied timestamps. A retry rule belongs here. A persistence change still requires store and row checks, not a second scheduling decision. |
+| 3 | The Scheduler rechecks the original identity and borrows the claim for dispatch. `ingress/job.rs` maps results to settlement. Lease renewal stays in the Scheduler. |
+| 4 | Only `runner::admission::Prepared` crosses into execution. Rejected HTTP work ends before the body pump and execution accounting. |
+| 5 | `app_logs::Observation` separates reportable facts from live permits. Check Gateway access and accounting before and after revocation. |
+| 6 | `opening::Opened` supplies foreground authority. `credentials::application::Sender` checks a destination before sending. Recheck sign-in, group changes and Secret use across redirects. |
+| 7 | `ReadyToCommit::finish` distinguishes rejection from an unknown result. `Settlement` reads back evidence before recovery. Migration and history tests must exercise the database, not just the decision. |
+| 8 | The engine host transfers bodies across the protocol. `sent::ResponseStream` owns the reader after execution. Check early close, partial reads, process failure and restart. |
+| 9 | `platform` composes installed and project services. `resource_access`, `resource_changes` and `registry::contributor` own decisions across waits. See the disconnect probe and ADR 0045 for capacity after cancellation. |
+
+### Final paired measurements
+
+On 2026-12-22 on Dev Station 2, compare v0.1.8 (`9a3a496`) with `af90a25a` using the same debug profile, Rust 1.99.1, no V8 snapshot, one test thread and a 6 GiB scope per file. Alternate reference/candidate, candidate/reference, reference/candidate. Set `VIBE_BIN` for each build and run `RUST_TEST_NOCAPTURE=1 VIBE_TEST_THREADS=1 scripts/test-capped.sh process_costs admin_disable_in_flight jobs_contention share_requests`. Repeat `process_costs` with the buffered `libmemusage` wrapper described below. The larger trace in each pair covers the cold and warm series. Other architecture checks overlapped this experiment.
+
+| Observation | v0.1.8 | Refactored |
+| --- | ---: | ---: |
+| Cold `/plain`, median of nine (ms) | 9.087 | 8.614 |
+| Warm `/plain`, median of three run medians / p95s (ms) | 6.554 / 7.114 | 6.622 / 7.164 |
+| Idle engine resident plus swap, median bytes | 50,307,072 | 50,696,192 |
+| Server before / at full request share (MiB) | 48 / 67 | 49 / 68 |
+| Full Application refusal / other Application served, median ms | 0.500 / 11.654 | 0.515 / 11.579 |
+| Disable to held response, median of twelve (ms) | 1.857 | 1.791 |
+| Four Job clients, median of accepted submission medians / p95s (ms) | 1.727 / 4.668 | 2.098 / 5.027 |
+| Recorded heap changes including frees, median | 67,328 | 66,048 |
+| Debug executable bytes | 236,611,320 | 243,780,240 |
+
+The Job submission medians were 1.760, 1.727 and 1.715 ms before and 2.592, 1.754 and 2.098 ms after. Each run admitted 99 submissions to the same User's queue. The owner accepted the observed 0.371 ms difference on 2026-12-22 without a further isolated run. This experiment does not establish its cause. Heap samples include setup and can omit the final partial buffer; they are not allocations per request.
+
+The original module map allowed three backward edges. The revised scanner found none across the three ordered crates, with no exceptions. The old scanner saw only `before` in the interleaved fixture and counted `fake` instead of `real` in the literal fixture. See [the module map](module-map.md) for coverage limits. Logs on Dev Station 2: `/tmp/vm-functional/164-{red,detection,structure,pairs,summary,sizes}.log` and `164-pairs-{1,2,3}-{base,final}/{costs,heap}.log`.
+
 ## Real requests
 
 One debug run on Linux x86_64, AMD Ryzen 9 7900 with 12 logical CPUs available, Rust 1.99.1 and the rig's private Postgres 18. Both `process_costs` tests and all three `admin_disable_in_flight` tests passed. The local log was `/tmp/vm-functional/142-red.log`. The observations are preserved here.

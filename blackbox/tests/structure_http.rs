@@ -49,40 +49,10 @@ use std::collections::BTreeMap;
 use std::fs;
 
 mod support;
-use support::{code_of, root, rust_files};
+use support::{code_of, is_test_module, root, rust_files};
 
 #[path = "support/manifest.rs"]
 mod manifest;
-
-/// Whether `shown` (a path from the repository's root) is a file of tests
-/// (`<name>_tests.rs`) that its parent declares with `#[cfg(test)]` on the line
-/// before `mod <name>_tests;`. A file with that name that is not so declared is
-/// read like any other: a file is skipped by what declares it, never by its name.
-fn is_test_module(shown: &str) -> bool {
-    let Some(stem) = shown
-        .rsplit('/')
-        .next()
-        .and_then(|file| file.strip_suffix(".rs"))
-    else {
-        return false;
-    };
-    let Some((folder, _)) = shown.rsplit_once('/') else {
-        return false;
-    };
-    // The parent is the `mod.rs` of the folder, or the file the folder is
-    // named for (`a/b.rs` for `a/b/c.rs`).
-    let parents = [format!("{folder}/mod.rs"), format!("{folder}.rs")];
-    let declared = format!("mod {stem};");
-    parents.iter().any(|parent| {
-        let Ok(text) = fs::read_to_string(root().join(parent)) else {
-            return false;
-        };
-        let lines: Vec<&str> = text.lines().collect();
-        lines.iter().enumerate().any(|(at, line)| {
-            line.trim_end().ends_with(&declared) && at > 0 && lines[at - 1].trim() == "#[cfg(test)]"
-        })
-    })
-}
 
 /// The program's source: its path from the repository's root and its text
 /// without comments and without its test modules (the ones inside a file, and

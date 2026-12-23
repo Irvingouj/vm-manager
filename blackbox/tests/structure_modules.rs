@@ -10,17 +10,16 @@
 //! crates depend on each other is `structure_crates.rs`.
 //!
 //! A dependence is a path beginning `crate::<module>` in a module's code:
-//! not in a comment, not in a line of SQL's comment inside a string, and
-//! not in the `#[cfg(test)]` module that ends a file. `use crate::{a, b}`
-//! counts for each name in the braces.
-#![expect(
-    clippy::string_slice,
-    reason = "source text is sliced at positions found in that same text"
-)]
+//! including imports and macro tokens, excluding comments, literals and
+//! test-only items wherever they occur. `use crate::{a, b}` counts both.
 
+use proc_macro2::{TokenStream, TokenTree};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use syn::ext::IdentExt;
+use syn::parse::{ParseStream, Parser, discouraged::Speculative};
+use syn::{Token, UseTree};
 
 mod support;
 use support::{root, rust_files};
@@ -53,78 +52,67 @@ fn entry(line: &str) -> &str {
     names
 }
 
-/// A module's code: its lines without comments, up to the test module that
-/// ends the file.
-fn code_of(text: &str) -> String {
-    let mut code = String::new();
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("#[cfg(test)]") {
-            break;
-        }
-        if trimmed.starts_with("//") || trimmed.starts_with("--") {
-            continue;
-        }
-        let kept = line.split("//").next().unwrap();
-        code.push_str(kept);
-        code.push('\n');
-    }
-    code
+/// Lex Rust, including fragments such as a sequence of statements. Comments
+/// disappear and each literal is one opaque token, even inside a macro.
+fn code_of(text: &str) -> TokenStream {
+    text.parse().expect("Rust source tokenizes")
 }
 
-fn is_name(byte: u8) -> bool {
-    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
-}
-
-/// The first segments of the paths in `code` that begin `crate::`.
-fn named_after_crate(code: &str) -> BTreeSet<String> {
+fn named_after_crate(code: &TokenStream) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    let bytes = code.as_bytes();
-    let mut rest = 0;
-    while let Some(found) = code[rest..].find("crate::") {
-        let at = rest + found + "crate::".len();
-        rest = at;
-        if bytes.get(at) == Some(&b'{') {
-            // `crate::{a, b::c, d::{e, f}}`: the names at depth one.
-            let mut depth = 0_usize;
-            let mut at_start = false;
-            let mut index = at;
-            while let Some(&byte) = bytes.get(index) {
-                match byte {
-                    b'{' => {
-                        depth += 1;
-                        at_start = depth == 1;
-                    }
-                    b'}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    b',' if depth == 1 => at_start = true,
-                    _ if depth == 1 && at_start && is_name(byte) => {
-                        let end = (index..bytes.len())
-                            .find(|&i| !is_name(bytes[i]))
-                            .unwrap_or(bytes.len());
-                        names.insert(code[index..end].to_owned());
-                        at_start = false;
-                        index = end;
-                        continue;
-                    }
-                    _ => {}
+    scan(code.clone(), &mut names);
+    names
+}
+
+/// Read one token tree at a time so macro-specific syntax needs no expansion.
+/// Only skip a test attribute when Rust can delimit the item it belongs to.
+fn scan(code: TokenStream, names: &mut BTreeSet<String>) {
+    let tokens = |input: ParseStream<'_>| {
+        while !input.is_empty() {
+            if input.peek(Token![#]) {
+                let item = input.fork();
+                if let Ok(attrs) = item.call(syn::Attribute::parse_outer)
+                    && support::is_test(&attrs)
+                    && item.parse::<syn::Item>().is_ok()
+                {
+                    input.advance_to(&item);
+                    continue;
                 }
-                index += 1;
             }
-        } else {
-            let end = (at..bytes.len())
-                .find(|&i| !is_name(bytes[i]))
-                .unwrap_or(bytes.len());
-            if end > at {
-                names.insert(code[at..end].to_owned());
+            if input.peek(Token![crate]) && input.peek2(Token![::]) {
+                input.parse::<Token![crate]>()?;
+                input.parse::<Token![::]>()?;
+                if input.peek(syn::Ident::peek_any) {
+                    names.insert(input.call(syn::Ident::parse_any)?.unraw().to_string());
+                } else if input.peek(syn::token::Brace)
+                    && let Ok(tree) = input.fork().parse::<UseTree>()
+                {
+                    imported(&tree, names);
+                }
+            } else if let TokenTree::Group(group) = input.parse()? {
+                scan(group.stream(), names);
             }
         }
-    }
-    names
+        Ok(())
+    };
+    tokens.parse2(code).expect("walk balanced Rust tokens");
+}
+
+/// Only the first name of each branch of `crate::{a as x, b::{c, d}}`.
+fn imported(tree: &UseTree, names: &mut BTreeSet<String>) {
+    let first = match tree {
+        UseTree::Path(path) => &path.ident,
+        UseTree::Name(name) => &name.ident,
+        UseTree::Rename(rename) => &rename.ident,
+        UseTree::Glob(_) => return,
+        UseTree::Group(group) => {
+            for branch in &group.items {
+                imported(branch, names);
+            }
+            return;
+        }
+    };
+    names.insert(first.unraw().to_string());
 }
 
 /// Each module of a crate (a file or a folder of its source, without
@@ -132,28 +120,26 @@ fn named_after_crate(code: &str) -> BTreeSet<String> {
 fn dependences(source: &Path) -> BTreeMap<String, BTreeSet<String>> {
     let mut files = Vec::new();
     rust_files(source, &mut files);
-    let mut texts: BTreeMap<String, String> = BTreeMap::new();
+    let tests = support::TestModules::under(source);
+    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for file in files {
         let inside = file.strip_prefix(source).unwrap();
         let first = inside.components().next().unwrap().as_os_str();
         let module = first.to_str().unwrap().trim_end_matches(".rs").to_owned();
-        if module == "lib" || module == "main" {
+        if module == "lib" || module == "main" || tests.contains(&file) {
             continue;
         }
         let text = fs::read_to_string(&file).unwrap();
-        texts.entry(module).or_default().push_str(&code_of(&text));
+        graph
+            .entry(module)
+            .or_default()
+            .extend(named_after_crate(&code_of(&text)));
     }
-    let modules: BTreeSet<String> = texts.keys().cloned().collect();
-    texts
-        .into_iter()
-        .map(|(module, code)| {
-            let named = named_after_crate(&code)
-                .into_iter()
-                .filter(|name| *name != module && modules.contains(name))
-                .collect();
-            (module, named)
-        })
-        .collect()
+    let modules: BTreeSet<String> = graph.keys().cloned().collect();
+    for (module, names) in &mut graph {
+        names.retain(|name| name != module && modules.contains(name));
+    }
+    graph
 }
 
 /// A crate's source folder, order and empty cycle section in the map.

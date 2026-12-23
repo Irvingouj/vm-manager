@@ -15,8 +15,9 @@ The compiler holds that boundary; `blackbox/tests/structure_crates.rs` holds it 
 - A new module is added to the list at the place its dependences allow. The check fails for a module that is not listed, and for a listed one that no longer exists.
 - All three crates follow this order without exceptions. The check refuses new exceptions (ADR 0026).
 - A new dependence that points down the list (on a later module) fails the check. Either the thing depended on is in the wrong module (move it up to where both can reach it: that is how `hex`, `task`, `answer` and the names in `origin` came to be), or the module's place in the list is wrong and can change without making a cycle.
-- What counts as a dependence: a path beginning `crate::<module>` in a module's code, outside comments and outside its `#[cfg(test)]` module at the end of a file.
-- `main.rs` is above everything and is not in the list.
+- What counts as a dependence: an explicit `crate::<module>` naming another listed top-level module, including scoped and grouped imports and paths in macro tokens. The scanner walks token trees, not expanded code. It does not resolve aliases, globs, `super` paths or names synthesized by macros. Comments and literal contents do not count.
+- Skip delimited test items anywhere in the file, then continue scanning. HTTP and module checks share the external-file index: follow unambiguous `mod` declarations from `lib.rs` and `main.rs` through `parent.rs` or `parent/mod.rs`. A `cfg(test)` or `cfg(all(..., test, ...))` declaration marks its subtree. Ambiguous parents, unsupported attributes such as `path` and `cfg_attr`, and undeclared files receive no exemption based on their name.
+- Crate roots `lib.rs` and `main.rs` are not vertices. `structure_crates` separately checks dependencies between crates and where the executable names the engine.
 
 ## The order of `vibe-protocol`
 
