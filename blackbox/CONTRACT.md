@@ -5216,6 +5216,8 @@ Persist work in the platform database. A due occurrence may be repeated after a 
 
 The module order and exceptions in [the module map](../docs/architecture/module-map.md) are checked for each product crate. Each exception names **one directed dependency** from an earlier module to a later module, written as `source` → `target` with a reason. The complete set must equal the observed backward dependencies. A group of modules grants no blanket exception. Missing, duplicate, reversed, unknown and obsolete exceptions fail the check.
 
+Count production references on both sides of test-only items, including scoped imports, grouped paths and macro arguments. Comments and literals do not introduce dependencies. Exclude only demonstrably test-only items and modules, including their separate source files. Resolve conventional module declarations under both `parent.rs` and `parent/mod.rs`, including nested modules. A filename alone, an ambiguous declaration or an unknown parent cannot exempt a file. The module and HTTP checks share this rule.
+
 The comparison workload uses real requests. Record cold and warm latency, idle engine resident memory plus swap, and elapsed time from an administrator's disable response to the replies to held requests. Keep the existing limits, bounded fixtures and assertions. Measurements describe a particular run and impose no new timing thresholds.
 
 ### Job, Secret and Resource names

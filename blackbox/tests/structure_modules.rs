@@ -263,6 +263,198 @@ fn the_reading_of_paths_finds_what_it_should() {
     assert_eq!(names, ["log", "oidc", "registry", "server"]);
 }
 
+// Give both the dependency check and the shared file check the same source tree.
+// The latter takes a repository-relative path.
+struct ModuleTree(std::path::PathBuf);
+
+impl ModuleTree {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let target = root().join("target");
+        fs::create_dir_all(&target).unwrap();
+        let folder = target.join(format!(
+            "module-check-{}",
+            blackbox::shared_database::token()
+        ));
+        fs::create_dir(&folder).unwrap();
+        let tree = Self(folder);
+        for (name, text) in files {
+            let file = tree.source().join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        tree
+    }
+
+    fn source(&self) -> std::path::PathBuf {
+        self.0.join("crates/vibe/src")
+    }
+
+    fn test_only(&self, name: &str) -> bool {
+        let file = self.source().join(name);
+        support::is_test_module(file.strip_prefix(root()).unwrap().to_str().unwrap())
+    }
+}
+
+impl Drop for ModuleTree {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn production_paths_survive_interleaved_test_items() {
+    let tree = ModuleTree::new(&[
+        (
+            "lib.rs",
+            "mod api; mod before; mod scoped; mod grouped; mod nested; mod argument; mod after; mod hidden;",
+        ),
+        (
+            "api.rs",
+            r#"
+            use crate::before;
+            #[cfg(test)]
+            mod checks { use crate::hidden; }
+            fn run() {
+                use crate::scoped::run as execute;
+                use crate::{grouped as g, nested::{A, B}};
+                dispatch!(route => [crate::argument::build()]);
+            }
+            #[cfg(test)]
+            fn helper() { crate::hidden::check(); }
+            fn finish() { crate::after::finish(); }
+        "#,
+        ),
+        ("before.rs", ""),
+        ("scoped.rs", ""),
+        ("grouped.rs", ""),
+        ("nested.rs", ""),
+        ("argument.rs", ""),
+        ("after.rs", ""),
+        ("hidden.rs", ""),
+    ]);
+    assert_eq!(
+        dependences(&tree.source())["api"],
+        BTreeSet::from(
+            ["after", "argument", "before", "grouped", "nested", "scoped"].map(String::from)
+        )
+    );
+}
+
+#[test]
+fn comments_and_literals_neither_add_paths_nor_hide_real_ones() {
+    let tree = ModuleTree::new(&[
+        ("lib.rs", "mod api; mod real; mod fake;"),
+        (
+            "api.rs",
+            r##"
+            // use crate::fake;
+            /* nested /* crate::fake */ comment */
+            fn run() {
+                emit!("crate::fake", r#"crate::fake"#, b"crate::fake");
+                emit!("https://example.org", crate::real::value()); // crate::fake
+            }
+        "##,
+        ),
+        ("real.rs", ""),
+        ("fake.rs", ""),
+    ]);
+    assert_eq!(
+        dependences(&tree.source())["api"],
+        BTreeSet::from(["real".to_owned()])
+    );
+}
+
+fn external_modules(parent: &str) -> ModuleTree {
+    ModuleTree::new(&[
+        ("lib.rs", "mod api; mod hidden; mod live;"),
+        (
+            parent,
+            "#[cfg(test)] mod cases;\nmod routes;\nmod live_tests;",
+        ),
+        ("api/cases.rs", "mod helpers; use crate::hidden;"),
+        ("api/cases/helpers.rs", "use crate::hidden;"),
+        ("api/routes/mod.rs", "#[cfg(test)] pub(crate) mod examples;"),
+        ("api/routes/examples/mod.rs", "use crate::hidden;"),
+        ("api/live_tests.rs", "use crate::live;"),
+        ("hidden.rs", ""),
+        ("live.rs", ""),
+    ])
+}
+
+#[test]
+fn external_test_modules_and_their_descendants_do_not_add_dependencies() {
+    for parent in ["api.rs", "api/mod.rs"] {
+        let tree = external_modules(parent);
+        assert_eq!(
+            dependences(&tree.source())["api"],
+            BTreeSet::from(["live".to_owned()]),
+            "{parent}"
+        );
+    }
+}
+
+#[test]
+fn shared_check_follows_both_parent_layouts_and_nested_declarations() {
+    for parent in ["api.rs", "api/mod.rs"] {
+        let tree = external_modules(parent);
+        for file in [
+            "api/cases.rs",
+            "api/cases/helpers.rs",
+            "api/routes/examples/mod.rs",
+        ] {
+            assert!(tree.test_only(file), "{parent}: {file}");
+        }
+        assert!(!tree.test_only("api/live_tests.rs"), "{parent}");
+    }
+}
+
+#[test]
+fn uncertain_or_missing_declarations_keep_the_file_in_production() {
+    for declaration in [
+        "// #[cfg(test)] mod cases_tests;",
+        "#[cfg(test)] mod other;",
+        "#[cfg(any(test, unix))] mod cases_tests;",
+        "#[cfg(test)] mod cases_tests;\n#[cfg(not(test))] mod cases_tests;",
+    ] {
+        let tree = ModuleTree::new(&[
+            ("lib.rs", "mod api; mod live;"),
+            ("api/mod.rs", declaration),
+            ("api/cases_tests.rs", "use crate::live;"),
+            ("live.rs", ""),
+        ]);
+        assert!(!tree.test_only("api/cases_tests.rs"), "{declaration}");
+        assert_eq!(
+            dependences(&tree.source())["api"],
+            BTreeSet::from(["live".to_owned()]),
+            "{declaration}"
+        );
+    }
+}
+
+#[test]
+fn missing_or_conflicting_parents_cannot_exempt_a_file() {
+    let tree = ModuleTree::new(&[
+        ("lib.rs", "mod api; mod live;"),
+        ("api.rs", "mod cases_tests;"),
+        ("api/mod.rs", "#[cfg(test)] mod cases_tests;"),
+        ("api/cases_tests.rs", "use crate::live;"),
+        ("orphan/cases_tests.rs", "use crate::live;"),
+        ("live.rs", ""),
+    ]);
+    let graph = dependences(&tree.source());
+    for module in ["api", "orphan"] {
+        assert_eq!(
+            graph[module],
+            BTreeSet::from(["live".to_owned()]),
+            "{module}"
+        );
+        assert!(
+            !tree.test_only(&format!("{module}/cases_tests.rs")),
+            "{module}"
+        );
+    }
+}
+
 /// A project has one sequence of migration, type, load and static checks.
 /// The command's Git and Resource preparation may happen separately. The
 /// local run also loads a bundle but never runs this sequence.
