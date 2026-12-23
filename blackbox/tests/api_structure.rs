@@ -678,6 +678,87 @@ fn sessions(observer: &Sql, database: &str, role: &str) -> (usize, usize) {
 
 const VIEWERS: &str = "viewers";
 
+#[test]
+fn disconnected_pulls_settle_their_started_entries_and_both_places_can_be_used_again() {
+    use blackbox::body::{Framing, Raw};
+
+    let stock = Stock::start();
+    stock.register_without_structure(STOCK);
+    stock.scenario.grant(STOCK, READERS, "read");
+    let user = rita().in_groups(&[READERS]);
+    let vm = &stock.scenario.vm;
+    let db = stock.db();
+    let observer = Sql::connect(&db.server().url("postgres")).unwrap();
+    let holder = Sql::connect(&db.server().url(db.name())).unwrap();
+    let waiting = || sessions(&observer, db.name(), &db.reader.role).1;
+    let begin = || {
+        let mut client = Raw::connect(vm.address());
+        client.send_head(
+            "GET",
+            &format!("/v1/resources/{STOCK}/structure"),
+            &vm.api_host(),
+            Some(&user),
+            Framing::None,
+            &[],
+        );
+        client
+    };
+    let pulls = || {
+        stock
+            .scenario
+            .log()
+            .into_iter()
+            .filter(|e| e["operation"] == "structure" && e["resource"] == STOCK)
+            .collect::<Vec<_>>()
+    };
+    // At most two stalled pulls and one lock. A panic drops the lock
+    // connection. The lock makes admission observable before the reset;
+    // it cannot pause the later CPU-only definition build.
+    holder.batch("BEGIN; LOCK TABLE pg_catalog.pg_constraint IN ACCESS EXCLUSIVE MODE");
+    let clients = [begin(), begin()];
+    assert!(wait::eventually(Duration::from_secs(6), || waiting() == 2));
+    let started = pulls();
+    assert_eq!(started.len(), 2, "{started:?}");
+    assert_ne!(started[0]["request"], started[1]["request"]);
+    for entry in &started {
+        assert_eq!(entry["outcome"], "unfinished");
+        assert_eq!(entry["user"], user.id);
+    }
+    let busy = stock.pull(&user, STOCK);
+    assert_api_error(&busy, 503, "structure-unavailable");
+    assert_eq!(stock.scenario.entry_of(&busy)["error"], "busy");
+    for client in clients {
+        client.reset();
+    }
+    holder.batch("ROLLBACK");
+    assert!(
+        wait::eventually(Duration::from_secs(15), || {
+            let entries = pulls();
+            entries.len() == 3
+                && started.iter().all(|old| {
+                    entries.iter().any(|e| {
+                        e["id"] == old["id"]
+                            && e["request"] == old["request"]
+                            && matches!(e["outcome"].as_str(), Some("allowed" | "failed"))
+                    })
+                })
+        }),
+        "abandoned entries did not settle in place: {:?}",
+        pulls()
+    );
+
+    holder.batch("BEGIN; LOCK TABLE pg_catalog.pg_constraint IN ACCESS EXCLUSIVE MODE");
+    let mut retry = [begin(), begin()];
+    assert!(
+        wait::eventually(Duration::from_secs(6), || waiting() == 2),
+        "a disconnected pull kept a place"
+    );
+    holder.batch("ROLLBACK");
+    for client in &mut retry {
+        assert_eq!(client.read_head(Duration::from_secs(12)).status, 200);
+    }
+}
+
 fn check_full_pulls(stock: &Stock, viewer: &User) {
     let reader = stock.db().reader.role.as_str();
     let writer = stock.db().writer.role.as_str();

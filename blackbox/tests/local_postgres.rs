@@ -42,6 +42,54 @@ fn assert_unavailable(run: &blackbox::tool::Run, context: &str) {
 }
 
 #[test]
+fn interrupting_local_startup_during_unpacking_cleans_both_temporary_paths_before_retry() {
+    use std::time::{Duration, Instant};
+
+    // One real, checked archive. Running::wait kills the tool if it
+    // misses the deadline. No attempt to exhaust the blocking pool.
+    let mirror = Mirror::start(Serving::Archive);
+    let local = Local::new().without_bin().with_mirror(&mirror.base_url());
+    let project = local_project(&local.machine, "pg-interrupt", &[]);
+    let folder = local.postgres_folder();
+    let mut running = local.spawn_request(&project.dir, "/", OUTSIDER, &[]);
+    // Observe staging rather than racing a fixed delay after the request.
+    // The worker may already be running by the time SIGINT arrives.
+    assert!(
+        blackbox::wait::eventually_every(Duration::from_secs(30), Duration::from_millis(2), || {
+            assert!(!running.has_ended(), "local run ended before staging");
+            std::fs::read_dir(&folder).is_ok_and(|mut files| {
+                files.any(|entry| {
+                    let path = entry.unwrap().path();
+                    path.is_dir()
+                        && path
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with(".unpacking-")
+                })
+            })
+        }),
+        "never observed an unpacking directory"
+    );
+    let sent = Instant::now();
+    running.signal("INT");
+    let run = running.wait(Duration::from_secs(20));
+    run.json_error(1, "interrupted");
+    assert!(sent.elapsed() < Duration::from_secs(20));
+    if folder.try_exists().unwrap() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !name.starts_with(".download-") && !name.starts_with(".unpacking-"),
+                "interrupted startup left {name}"
+            );
+        }
+    }
+    page_ok(&local, &project.dir);
+}
+
+#[test]
 fn the_first_run_downloads_postgres_once_into_the_users_data_folder() {
     let mirror = Mirror::start(Serving::Archive);
     let local = Local::new().without_bin().with_mirror(&mirror.base_url());

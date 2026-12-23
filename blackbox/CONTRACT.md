@@ -5459,3 +5459,9 @@ An installation checks sharing before Application execution, follows changes of 
 A failed startup releases any tasks, engine processes and file workers already started. Shutdown stops accepting work, ends the owned services in order and retains the documented time bounds, including local log and Change history handling. A local project can start again after an interrupted attempt.
 
 Only local startup can populate the stand-ins and Group Grants from the project's local configuration. That authority applies only to the project's own platform database.
+
+### Blocking work and cancellation
+
+Every first-party submission to a blocking worker has an owner. Cancellation stops queued work or leaves it with a bounded owner. A timeout or a disconnected caller does not free a running worker's place early. A database pull keeps both its Resource place and its started entry while building the definition. Deriving own-database verifiers also stays bounded after cancellation. Existing deadlines, saturation responses and resolver limits still apply. Local cancellation cleans up its download and staging directory even if unpacking never started.
+
+Certificate and key paths may be symbolic links to regular files. A non-regular target, including a FIFO with no writer, fails startup within the existing startup bound. On reload it leaves the current certificate serving; replacing it with a valid pair restores reload within the usual ten seconds. At most one look runs at a time. Neither server nor tool shutdown waits indefinitely for an operating-system call in the blocking pool. Existing process and file worker shutdown bounds still apply.
