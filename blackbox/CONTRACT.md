@@ -1296,7 +1296,7 @@ vibe new <name> [--template vite] [--directory <directory>] [--json]
 
 ### Vite and TypeScript starter (Offer a Vite and TypeScript starter for Applications with browser dependencies)
 
-Without `--template` the static starter below still works without a browser
+Without `--template` the simple page below still works without a browser
 build. `--template vite` opts in; an unknown template is a usage error
 (exit 2, nothing written). Creation has the same offline, directory, SDK,
 determinism and output rules above, but `next` starts with `npm ci`,
@@ -1304,7 +1304,10 @@ determinism and output rules above, but `next` starts with `npm ci`,
 
 - A clean checkout includes `package-lock.json`, the local SDK archive and
   all browser sources. `npm ci` installs the locked dependencies including
-  Vite. `npm test` checks both the browser TypeScript project (DOM) and
+  Vite. Like the default starter, the direct registry dependencies have
+  exact versions; shared tools match the workspace lock. `AGENTS.md` stays
+  within 120 lines and points to the browser build instructions.
+  `npm test` checks both the browser TypeScript project (DOM) and
   the separate SDK project (`tsconfig.json`, no `window` or `document`).
 - `npm run build` produces the static site in `public/`. The project explains
   prerequisites, the commands above, rebuilding before `vibe dev` or

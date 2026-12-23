@@ -12,7 +12,8 @@ use blackbox::firefox::{self, Firefox, no_wider_than};
 use blackbox::local::{Local, dev_json, write_dev_json};
 use blackbox::program::{Finished, run_to_exit};
 use blackbox::project::{
-    CHECK_TIMEOUT, Report, Tree, check_args, new_args, read_json, sdk_version, tarball_path,
+    CHECK_TIMEOUT, Report, Tree, check_args, lock_version, new_args, read_json, sdk_version,
+    tarball_path,
 };
 use blackbox::sessions::{ADA, ada};
 use blackbox::tool::{Machine, assert_wrong_command_line};
@@ -93,6 +94,59 @@ fn vite_is_an_offline_deterministic_opt_in_and_reports_the_locked_workflow() {
 }
 
 #[test]
+fn vite_agent_guidance_fits_in_120_lines_and_points_to_the_browser_build() {
+    let machine = Machine::new();
+    let dir = machine.cwd().join(NAME);
+    create(&machine, &dir);
+    let guidance = fs::read_to_string(dir.join("AGENTS.md")).unwrap();
+    let lines = guidance.lines().count();
+    assert!(lines <= 120, "AGENTS.md has {lines} lines");
+    assert!(
+        guidance.contains("npm run build")
+            || Tree::of(&dir).files().iter().any(|file| {
+                file.ends_with(".md")
+                    && guidance.contains(file)
+                    && fs::read_to_string(dir.join(file))
+                        .unwrap()
+                        .contains("npm run build")
+            }),
+        "AGENTS.md must give the browser build command or name the file that does"
+    );
+}
+
+#[test]
+fn vite_pins_direct_registry_dependencies_to_the_lock_and_shared_tools_to_the_workspace() {
+    let machine = Machine::new();
+    let dir = machine.cwd().join(NAME);
+    create(&machine, &dir);
+    let package = read_json(&dir, "package.json");
+    let lock = read_json(&dir, "package-lock.json");
+    let dependencies = package["dependencies"].as_object().unwrap();
+    let tools = package["devDependencies"].as_object().unwrap();
+    assert!(
+        tools.contains_key("vite") || dependencies.contains_key("vite"),
+        "missing direct vite dependency"
+    );
+    for (name, pin) in dependencies.iter().chain(tools) {
+        if name == "@vm/sdk" {
+            continue;
+        }
+        let version = lock["packages"][format!("node_modules/{name}")]["version"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing locked version for {name}"));
+        assert_eq!(pin, version, "expected an exact pin for {name}");
+    }
+    for name in ["drizzle-orm", "typescript", "drizzle-kit", "esbuild"] {
+        let pin = dependencies.get(name).or_else(|| tools.get(name));
+        assert_eq!(
+            pin,
+            Some(&json!(lock_version(name))),
+            "workspace pin for {name}"
+        );
+    }
+}
+
+#[test]
 fn an_unknown_template_cannot_silently_create_a_static_project() {
     let machine = Machine::new();
     let before = Tree::of(&machine.cwd());
@@ -106,7 +160,7 @@ fn run(dir: &Path, program: &str, args: &[&str]) -> Finished {
     run_to_exit(command, Duration::from_secs(180)).unwrap()
 }
 
-fn success(result: Finished) {
+fn success(result: &Finished) {
     assert!(
         result.status.is_some_and(|s| s.success()),
         "{}\n{}\n{}",
@@ -138,17 +192,17 @@ fn checkout(machine: &Machine) -> PathBuf {
     let lock = read_json(&dir, "package-lock.json");
     let vite = &lock["packages"]["node_modules/vite"]["version"];
     assert!(vite.is_string());
-    success(run(&dir, "npm", &["ci"]));
+    success(&run(&dir, "npm", &["ci"]));
     assert_eq!(
         &read_json(&dir, "node_modules/vite/package.json")["version"],
         vite
     );
     assert_eq!(read_json(&dir, "package-lock.json"), lock);
-    success(run(&dir, "npm", &["test"]));
+    success(&run(&dir, "npm", &["test"]));
     dir
 }
 
-fn rejected(result: Finished, file: &str, diagnostic: &str) {
+fn rejected(result: &Finished, file: &str, diagnostic: &str) {
     assert!(result.status.is_some_and(|s| !s.success()));
     let output = format!("{}\n{}", result.stdout, result.stderr);
     assert!(
@@ -172,12 +226,12 @@ fn npm_test_checks_dom_sources_but_the_sdk_project_cannot_see_browser_globals() 
             &["--noEmit", "-p", "tsconfig.json"],
         )
     };
-    success(tsc());
+    success(&tsc());
     for global in ["window", "document"] {
         fs::write(&server, format!("{original}\nvoid {global};\n")).unwrap();
         let missing = format!("Cannot find name '{global}'");
-        rejected(tsc(), "src/index.ts", &missing);
-        rejected(run(&dir, "npm", &["test"]), "src/index.ts", &missing);
+        rejected(&tsc(), "src/index.ts", &missing);
+        rejected(&run(&dir, "npm", &["test"]), "src/index.ts", &missing);
     }
     fs::write(server, original).unwrap();
 
@@ -217,15 +271,15 @@ fn npm_test_checks_dom_sources_but_the_sdk_project_cannot_see_browser_globals() 
     let source = fs::read_to_string(browser).unwrap();
     let valid = format!("{source}\nconst probe175: Document = window.document;\nvoid probe175;\n");
     fs::write(browser, &valid).unwrap();
-    success(run(&dir, "npm", &["test"]));
+    success(&run(&dir, "npm", &["test"]));
     fs::write(
         browser,
         valid.replace("probe175: Document", "probe175: number"),
     )
     .unwrap();
-    success(tsc());
+    success(&tsc());
     rejected(
-        run(&dir, "npm", &["test"]),
+        &run(&dir, "npm", &["test"]),
         browser.file_name().unwrap().to_str().unwrap(),
         "TS2322",
     );
@@ -323,7 +377,7 @@ fn the_built_checkout_greets_the_selected_reader_locally_and_the_signed_in_user_
     if public.exists() {
         fs::remove_dir_all(&public).unwrap();
     }
-    success(run(&dir, "npm", &["run", "build"]));
+    success(&run(&dir, "npm", &["run", "build"]));
     assert!(public.join("index.html").is_file());
     add_observer(&public);
     let mut users = dev_json(&dir);
