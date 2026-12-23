@@ -64,7 +64,7 @@ Options:
 ### `vibe new`
 
 ```text
-Make a new project from the template: an Application that answers one page, ready for npm install and vibe check
+Make a new Application with a simple page or a Vite and TypeScript frontend
 
 Usage: vibe new [OPTIONS] <NAME>
 
@@ -73,6 +73,7 @@ Arguments:
 
 Options:
       --directory <DIRECTORY>  Where to make the project: a missing or empty folder. Without it, ./<name>
+      --template <TEMPLATE>    Build browser TypeScript with Vite instead of using the default page [possible values: vite]
       --json                   Print exactly one JSON object on standard output
   -h, --help                   Print help
 ```
@@ -1455,7 +1456,7 @@ Commands:
   unshare       Stop sharing the Application with people, Groups or everyone
   contributors  Change who maintains the Application: vibe contributors add|remove
   pull          Pull a Resource's structure into the project, as a typed Drizzle definition (resources/<name>/schema.ts) and its link (resources/<name>/index.ts)
-  new           Make a new project from the template: an Application that answers one page, ready for npm install and vibe check
+  new           Make a new Application with a simple page or a Vite and TypeScript frontend
   sdk           Manage the project's SDK
   check         Check whether the project will deploy: its Manifest, its Resources, its migrations, its types and whether it loads, every problem with its fix
   generate      Generate the next migration from src/db/schema.ts into migrations/, stopping before one that destroys data

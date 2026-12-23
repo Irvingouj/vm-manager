@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{name}}</title>
+    <style>
+      :root { color-scheme: light dark; font: 100%/1.5 system-ui, sans-serif; }
+      body { max-width: 36rem; margin: 12vh auto; padding: 0 1.25rem; overflow-wrap: anywhere; }
+      h1 { font-size: clamp(1.75rem, 6vw, 3rem); line-height: 1.15; }
+      ul { list-style: none; padding: 0; }
+      li { padding: .75rem 0; border-top: 1px solid #8887; }
+      li::before { content: "●"; color: #888; margin-right: .75rem; }
+      li.ready::before { color: #159975; }
+    </style>
+    <script type="module" src="/main.ts"></script>
+  </head>
+  <body>
+    <main>
+      <strong>{{name}}</strong>
+      <h1 id="greeting" aria-live="polite">Loading your profile…</h1>
+      <ul aria-live="polite">
+        <li id="module">Loading module…</li>
+        <li id="worker">Starting worker…</li>
+      </ul>
+      <noscript>Enable JavaScript to load this page.</noscript>
+    </main>
+  </body>
+</html>

@@ -1,4 +1,4 @@
-//! `vibe new <name> [--directory <directory>] [--json]` (blackbox/
+//! `vibe new <name> [--template vite] [--directory <directory>] [--json]` (blackbox/
 //! CONTRACT.md, "Creating a project").
 //!
 //! The name is checked on the command line, as the API checks an
@@ -30,19 +30,19 @@ pub struct NewArgs {
     /// ./<name>.
     #[arg(long)]
     pub directory: Option<PathBuf>,
+    /// Build browser TypeScript with Vite instead of using the default page.
+    #[arg(long, value_enum)]
+    template: Option<template::Starter>,
     #[command(flatten)]
     pub output: Output,
 }
-
-/// What to run in a new project, in order.
-const NEXT: [&str; 2] = ["npm install", "vibe check"];
 
 /// What `vibe new --json` prints.
 #[derive(serde::Serialize)]
 struct NewOutput<'a> {
     files: &'a [&'a str],
     name: &'a str,
-    next: [&'a str; 2],
+    next: &'a [&'a str],
     project: &'a str,
 }
 
@@ -61,7 +61,11 @@ pub(super) fn new(args: &NewArgs) -> Result<Done, Ending> {
         .unwrap_or_else(|| Path::new(&args.name));
     let shown = dir.display().to_string();
     prepare(dir, &shown)?;
-    let files = template::files(&args.name);
+    let files = template::files(&args.name, args.template);
+    let next: &[&str] = match args.template {
+        None => &["npm install", "vibe check"],
+        Some(template::Starter::Vite) => &["npm ci", "npm test", "npm run build", "vibe check"],
+    };
     for file in &files {
         write_new(&dir.join(&file.path), &file.bytes)
             .map_err(|problem| file_problem_said(&file.path, &problem, "vibe new"))?;
@@ -79,14 +83,14 @@ pub(super) fn new(args: &NewArgs) -> Result<Done, Ending> {
         text.push_str(&format!("  {path}\n"));
     }
     text.push_str("AGENTS.md says how to work in it; manifest.ts names the Application.\nNext, in the project's folder, run:\n");
-    for command in NEXT {
+    for command in next {
         text.push_str(&format!("  {command}\n"));
     }
     Ok(Done::of(
         &NewOutput {
             files: &paths,
             name: &args.name,
-            next: NEXT,
+            next,
             project: &project,
         },
         text,

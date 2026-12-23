@@ -1,4 +1,4 @@
-# Instructions for the coding agent
+# Instructions for the coding agent{{browser-build}}
 
 This folder is one Application for the company's internal platform. The person you work for is the Builder: an employee who describes what they need, often not a programmer. You build the Application and check it with the `vibe` command. Talk to the Builder in plain words; they do not need to learn the terms below.
 

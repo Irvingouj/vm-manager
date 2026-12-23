@@ -275,8 +275,7 @@ pub enum ToolCommand {
     /// definition (resources/<name>/schema.ts) and its link
     /// (resources/<name>/index.ts).
     Pull(PullArgs),
-    /// Make a new project from the template: an Application that answers
-    /// one page, ready for npm install and vibe check.
+    /// Make a new Application with a simple page or a Vite and TypeScript frontend.
     New(NewArgs),
     /// Manage the project's SDK.
     Sdk(SdkArgs),

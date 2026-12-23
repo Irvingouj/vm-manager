@@ -1,0 +1,19 @@
+{
+  "name": "{{name}}",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "tsc -p tsconfig.json && tsc -p browser/tsconfig.json",
+    "build": "vite build browser --outDir ../public --emptyOutDir"
+  },
+  "dependencies": {
+    "@vm/sdk": "file:.vibe/packages/vm-sdk-{{sdk}}.tgz",
+    "drizzle-orm": "0.45.4"
+  },
+  "devDependencies": {
+    "drizzle-kit": "0.31.11",
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3",
+    "vite": "7.3.8"
+  }
+}

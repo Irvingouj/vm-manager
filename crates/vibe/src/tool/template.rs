@@ -72,6 +72,34 @@ const TEXT_FILES: [TextFile; 11] = [
     },
 ];
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(super) enum Starter {
+    Vite,
+}
+
+// Only the files that differ from the default project.
+macro_rules! vite_file {
+    ($path:literal) => {
+        TextFile {
+            path: $path,
+            text: include_str!(concat!("../../template-vite/", $path)),
+        }
+    };
+}
+
+const VITE_FILES: &[TextFile] = &[
+    vite_file!("README.md"),
+    vite_file!("browser/index.html"),
+    vite_file!("browser/main.ts"),
+    vite_file!("browser/message.ts"),
+    vite_file!("browser/tsconfig.json"),
+    vite_file!("browser/worker.ts"),
+    vite_file!("manifest.ts"),
+    vite_file!("package.json"),
+    vite_file!("package-lock.json"),
+    vite_file!("src/index.ts"),
+];
+
 /// One of the template's text files: its path in a new project, and its
 /// text.
 struct TextFile {
@@ -97,13 +125,19 @@ pub struct File {
 
 /// Every file of a new project named `name` (an Application's name, so
 /// plain in JSON and in a TypeScript string), in the order of their paths.
-pub fn files(name: &str) -> Vec<File> {
+pub(super) fn files(name: &str, starter: Option<Starter>) -> Vec<File> {
+    let overrides: &[TextFile] = match starter {
+        None => &[],
+        Some(Starter::Vite) => VITE_FILES,
+    };
     let mut files: Vec<File> = TEXT_FILES
         .iter()
+        .filter(|file| !overrides.iter().any(|other| other.path == file.path))
+        .chain(overrides)
         .map(|file| File {
             path: file.path.to_owned(),
             bytes: if file.text.contains("{{") {
-                Cow::Owned(filled(file.text, name).into_bytes())
+                Cow::Owned(filled(file.text, name, starter).into_bytes())
             } else {
                 Cow::Borrowed(file.text.as_bytes())
             },
@@ -117,11 +151,17 @@ pub fn files(name: &str) -> Vec<File> {
     files
 }
 
-/// `text` with `{{name}}` and the versions filled in.
-fn filled(text: &str, name: &str) -> String {
+/// Fill in the project name, starter guidance and versions.
+fn filled(text: &str, name: &str, starter: Option<Starter>) -> String {
+    let browser_build = match starter {
+        None => "",
+        Some(Starter::Vite) => " — [Browser build instructions](README.md)",
+    };
     [
         ("{{name}}", name),
+        ("{{browser-build}}", browser_build),
         ("{{sdk}}", SDK),
+        ("{{sdk-integrity}}", env!("VIBE_SDK_INTEGRITY")),
         ("{{drizzle-orm}}", versions::DRIZZLE_ORM),
         ("{{drizzle-kit}}", versions::DRIZZLE_KIT),
         ("{{typescript}}", versions::TYPESCRIPT),

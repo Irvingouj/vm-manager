@@ -77,6 +77,7 @@ unicode-normalization.workspace = true
 thiserror.workspace = true
 
 [build-dependencies]
+base64.workspace = true
 flate2.workspace = true
 serde.workspace = true
 # The SDK's conditional exports must keep "types" before "default".

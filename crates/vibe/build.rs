@@ -24,10 +24,11 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf, StripPrefixError};
 use std::process::ExitCode;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::{Compression, GzBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use thiserror::Error;
 
 /// The time npm gives every entry of a tarball it packs:
@@ -193,6 +194,9 @@ fn build() -> Result<(), Failed> {
         serde_json::to_vec(&package).map_err(Failed::WritePackage)?,
     );
     let tarball = tarball(&files)?;
+    // npm verifies the compressed archive, not the source digest in its version.
+    let integrity = STANDARD.encode(Sha512::digest(&tarball));
+    println!("cargo::rustc-env=VIBE_SDK_INTEGRITY=sha512-{integrity}");
     fs::write(out.join("vm-sdk.tgz"), tarball).map_err(|source| Failed::Write {
         what: "the SDK's tarball",
         source,
