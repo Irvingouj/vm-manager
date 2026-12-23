@@ -508,6 +508,95 @@ fn the_env_example_lists_every_value_with_how_to_make_the_secrets() {
     }
 }
 
+/// Keep the checks local to the procedure: a command in the first-install
+/// walkthrough is no help to someone following just the recovery steps.
+fn guide_section(title: &str) -> String {
+    let guide = read_deploy_file("README.md");
+    let mut lines = guide.lines();
+    let heading = lines
+        .find(|line| line.starts_with('#') && line.trim_start_matches('#').trim() == title)
+        .unwrap_or_else(|| panic!("expected deploy/README.md to have a section {title:?}"));
+    let depth = heading.chars().take_while(|c| *c == '#').count();
+    let mut in_code = false;
+    let body = lines
+        .take_while(|line| {
+            if line.trim_start().starts_with("```") {
+                in_code = !in_code;
+            }
+            let level = line.chars().take_while(|c| *c == '#').count();
+            in_code || level == 0 || level > depth || !line.trim_start_matches('#').starts_with(' ')
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    squashed(&body).to_ascii_lowercase()
+}
+
+#[test]
+#[ignore = "install guide: scripts/install-gate.sh"]
+fn the_guide_recovers_the_whole_installation_with_either_postgres() {
+    let recovery = guide_section("Backing up and restoring");
+    for term in [
+        "bundled",
+        OWN_POSTGRES,
+        "platform database",
+        "own database",
+        "roles",
+        "static files",
+        "storage/",
+        ".env",
+        "vibe_secret_key",
+        COMPOSE,
+        "restore",
+        "traffic",
+    ] {
+        assert!(recovery.contains(term), "expected recovery to cover {term}");
+    }
+    assert!(recovery.contains("postgres 18") || recovery.contains("postgresql 18"));
+    assert!(recovery.contains("isolat") || recovery.contains("fresh"));
+    assert!(recovery.contains("sign in") || recovery.contains("sign-in"));
+    assert!(
+        recovery.contains("volume") || recovery.contains("pg_dump"),
+        "expected a backup method for bundled Postgres"
+    );
+    assert!(
+        recovery.contains("pg_dump")
+            || recovery.contains("snapshot")
+            || recovery.contains("pgdata")
+            || recovery.contains("pg_basebackup"),
+        "expected a backup method for external Postgres"
+    );
+}
+
+#[test]
+#[ignore = "install guide: scripts/install-gate.sh"]
+fn the_guide_checks_the_release_backs_up_and_verifies_the_platform_before_the_tool() {
+    let upgrade = guide_section("Upgrading");
+    for term in ["sha256sums", "compose", "env.example", ".env", "vibe_image"] {
+        assert!(upgrade.contains(term), "expected Upgrading to cover {term}");
+    }
+    let (before, pull) = upgrade.split_once("docker compose pull").unwrap();
+    assert!(before.contains("backup") || before.contains("back up"));
+    let (_, started) = pull.split_once("docker compose up -d").unwrap();
+    let (checks, _) = started
+        .split_once("tool")
+        .expect("expected tool installation after platform startup");
+    assert!(
+        checks.contains("steps_applied") || checks.contains("/v1/installation"),
+        "expected tool installation after checking the platform"
+    );
+    let rollback = upgrade
+        .split_once("rollback")
+        .or_else(|| upgrade.split_once("roll back"))
+        .expect("expected rollback instructions")
+        .1;
+    assert!(
+        rollback.contains("restore")
+            && rollback.contains("backup")
+            && (rollback.contains("database") || rollback.contains("migrat")),
+        "expected rollback after migration to require restoring the backup"
+    );
+}
+
 #[test]
 #[ignore = "needs Docker and a built image: scripts/install-gate.sh"]
 fn the_readme_writes_out_each_command_of_the_install() {

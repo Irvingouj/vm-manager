@@ -806,6 +806,215 @@ fn storage_mounted_read_write_the_file_a_request_puts_is_on_the_host_and_answere
     );
 }
 
+/// The handler has no seed data. Only a POST can create the row and file
+/// that a fresh browser must see after recovery.
+fn deploy_recovery_project(at: &mut Installed, asset: &str) {
+    use blackbox::project::{NOTES_SCHEMA_TS, checked_project, generate_migrations};
+
+    let machine = Machine::new();
+    let (signed_in, _) = at
+        .reach
+        .sign_in_tool(&at.idp, &machine, BUILDER, at.tool_ca_file());
+    assert_eq!(signed_in["user"], BUILDER);
+    let project = checked_project("recovery");
+    project.write(
+        "manifest.ts",
+        r#"import { defineManifest } from "@vm/sdk";
+export default defineManifest({
+  name: "recovery",
+  description: "A cold restore exercise",
+  resources: { marketing: { kind: "storage", access: "write" } },
+  static: { directory: "public" },
+});
+"#,
+    );
+    project.write("public/check.txt", asset);
+    project.write("src/db/schema.ts", NOTES_SCHEMA_TS);
+    project.write(
+        "src/index.ts",
+        r#"import { defineApp } from "@vm/sdk";
+import manifest from "../manifest.ts";
+import { notes } from "./db/schema.ts";
+
+export default defineApp(manifest, {
+  async fetch(request, ctx) {
+    const db = ctx.user().ownDb();
+    const files = ctx.user().storage("marketing");
+    if (request.method === "POST") {
+      const body = await request.text();
+      await db.insert(notes).values({ body });
+      await files.put("receipt.txt", "receipt:" + body);
+    }
+    const rows = await db.select().from(notes);
+    const file = await files.get("receipt.txt");
+    return Response.json({
+      user: ctx.user().id, notes: rows.map(row => row.body),
+      receipt: file === null ? null : await file.text(),
+    });
+  },
+});
+"#,
+    );
+    let generated = generate_migrations(&project.dir);
+    assert_eq!(generated.code, Some(0), "{}", generated.stderr);
+    at.tool_ok(
+        &machine,
+        &[
+            "pull",
+            MARKETING,
+            "--project",
+            project.dir.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+        &[],
+    );
+    init_repository(&project.dir);
+    commit_all(&project.dir, "One own database, Storage and a static file");
+    let run = deploy_with_env(
+        &machine,
+        &project.dir,
+        &[],
+        &[("VIBE_CA_FILE", at.tool_ca_file())],
+    );
+    assert_eq!(Deployed::of(&run).application, "recovery");
+}
+
+/// Resolve the actual named volume, including the Compose project prefix,
+/// without starting Postgres on the destination.
+fn offline_volume(install: &Install) -> String {
+    let postgres = install.inspect(&install.container("postgres"));
+    assert_eq!(postgres["State"]["Running"], false);
+    let mut volumes = postgres["Mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["Type"] == "volume");
+    let name = volumes.next().unwrap()["Name"].as_str().unwrap();
+    assert!(volumes.next().is_none());
+    name.to_owned()
+}
+
+#[test]
+#[ignore = "needs Docker and a built image: scripts/install-gate.sh"]
+fn cold_backup_restores_sign_in_own_rows_storage_and_static_files_in_a_fresh_project() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let mut at = Installed::prepare(
+        &[COMPOSE],
+        &[administrator(), builder()],
+        FrontDoor::TheFilesProxy,
+    );
+    let storage = at.install.dir().join(HOST_STORAGE);
+    let source_guard = Given(storage.clone());
+    fs::create_dir_all(storage.join(MARKETING)).unwrap();
+    as_root(&at, &storage, &["chown", "-R", IMAGE_USER, "/d"]);
+    at.up_and_ready();
+    connect_oidc(&mut at);
+    let (_machine, admin) = administrator_signed_in(&mut at);
+    let resource = storage_body(MARKETING, &format!("{STORAGE_ROOT}/{MARKETING}"));
+    assert_eq!(register(&at, &admin, &resource).status, 201);
+    grant(&at, &admin, MARKETING, WRITERS, "write");
+    let asset = token();
+    deploy_recovery_project(&mut at, &asset);
+
+    let mut browser = at.reach.browser_as(&at.idp, BUILDER);
+    let url = at.reach.url("recovery", "/");
+    let steps = browser.navigate(&url);
+    assert_eq!(
+        steps.last().unwrap().response.json(),
+        json!({"user": BUILDER, "notes": [], "receipt": null})
+    );
+    let row = token();
+    let expected = json!({"user": BUILDER, "notes": [row], "receipt": format!("receipt:{row}")});
+    let post = browser
+        .request("POST", &url)
+        .header("content-type", "text/plain")
+        .body(row.as_bytes())
+        .timeout(REQUEST_WAIT);
+    assert_eq!(browser.send(&url, &post).json(), expected);
+    let check = at.reach.url("recovery", "/check.txt");
+    assert_eq!(browser.open(&check).response.body(), asset.as_bytes());
+
+    // Both archives come from the same stopped installation. Keep the
+    // tar files out of the harness's text output and away from other users.
+    at.install.compose_ok(&["stop"], DOCKER_WAIT);
+    let old = offline_volume(&at.install);
+    let backup = at.install.dir().join("backup");
+    fs::DirBuilder::new().mode(0o700).create(&backup).unwrap();
+    let archive = |install: &Install, mount: &str, mode: &str, file: &str, paths: &[&str]| {
+        let mut args = vec!["tar", mode, file, "-C", "/data"];
+        args.extend_from_slice(paths);
+        let ran = install.run_own(
+            &[
+                "--volume",
+                mount,
+                "--volume",
+                &format!("{}:/backup", backup.display()),
+            ],
+            ROOT_BOX,
+            &args,
+            &[],
+            DOCKER_WAIT,
+        );
+        assert!(ran.ok(), "{}", ran.describe(&install.secrets()));
+    };
+    let site = "/backup/site.tar";
+    let cluster = "/backup/cluster.tar";
+    archive(
+        &at.install,
+        &format!("{}:/data:ro", at.install.dir().display()),
+        "-cf",
+        site,
+        &[COMPOSE, ".env", "certs", "ca", HOST_STORAGE],
+    );
+    archive(
+        &at.install,
+        &format!("{old}:/data:ro"),
+        "-cf",
+        cluster,
+        &["."],
+    );
+    at.install.take_down_now();
+    drop(source_guard);
+    fs::remove_dir_all(&storage).unwrap();
+
+    let mut restored = Install::new(&[COMPOSE]);
+    assert_ne!(at.install.project, restored.project);
+    let recovered = restored.dir().join(HOST_STORAGE);
+    let _given_back = Given(recovered.clone());
+    for secret in at.install.secrets() {
+        restored.hide(secret);
+    }
+    restored.add_harness_file(&at.idp.harness_file());
+    archive(
+        &restored,
+        &format!("{}:/data", restored.dir().display()),
+        "-xf",
+        site,
+        &[],
+    );
+    restored.compose_ok(&["create", "postgres"], DOCKER_WAIT);
+    let new = offline_volume(&restored);
+    assert_ne!(old, new);
+    archive(&restored, &format!("{new}:/data"), "-xf", cluster, &[]);
+
+    // Use the recovered .env verbatim (Install::up would rewrite it).
+    restored.compose_ok(&["up", "-d"], blackbox::install::UP_WAIT);
+    assert_eq!(at.reach.wait_ready(&restored)["sign_in"], "oidc");
+    let mut fresh = at.reach.browser_as(&at.idp, BUILDER);
+    let steps = fresh.navigate(&url);
+    assert!(steps.len() > 1, "expected a fresh sign-in");
+    let last = steps.last().unwrap();
+    assert_eq!(last.url, url);
+    assert_eq!(last.response.status, 200, "{}", describe_steps(&steps));
+    assert_eq!(last.response.json(), expected);
+    let file = fresh.open(&check);
+    assert_eq!(file.response.status, 200);
+    assert_eq!(file.response.body(), asset.as_bytes());
+    assert!(recovered.join(MARKETING).join("receipt.txt").is_file());
+}
+
 #[test]
 #[ignore = "needs Docker and a built image: scripts/install-gate.sh"]
 fn registrations_are_refused_until_the_administrator_makes_and_gives_the_folder() {

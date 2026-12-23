@@ -260,11 +260,7 @@ Until the folder is made and given to the image's user, a Storage registration i
 
 The Storage folder is the one place the `vibe` process can write. A process that escaped the Application sandbox (a risk the platform accepts) could read, change and remove the files of every Storage Resource without a Grant, because the Grants are enforced by that same process, and could fill the file system the folder is on. So name a folder used for nothing but Storage (never a parent such as `/srv` or a home directory: `vibe` gets the whole tree read-write), put it on a file system or under a quota of its own where filling it cannot stop Postgres or the host, and treat what is in it as untrusted when you handle it as root: `tar` keeps a link as a link, and a recursive copy or a `chown -R` over the folder acts on whatever is there.
 
-The files are at `storage/marketing/<key>` on the host, under the key the Application gave each one. Back the folder up with the host's own tools, as any folder of the host is backed up, while `vibe` runs or after `docker compose down` (which keeps it). For example:
-
-```sh
-sudo tar -czf storage-marketing-backup.tar.gz -C storage marketing
-```
+The files are at `storage/marketing/<key>` on the host, under the key the Application gave each one. [Back them up with the databases](#backing-up-and-restoring).
 
 With another host folder, set it in `.env` and make it and give it to the image's user the same way:
 
@@ -302,16 +298,135 @@ docker compose exec postgres psql -U postgres
 
 `CONNECT` on the databases `postgres` and `template1` is taken from `PUBLIC` at its first start.
 
-## Upgrading
+## Backing up and restoring
 
-Set the newer image in `.env` and start again:
+Keep one stopped installation as a set:
+
+- The entire Postgres 18 cluster: roles, the platform database (Applications, Versions, static files, Grants, sessions and sealed credentials) and every Application's own database.
+- The installation directory, including `compose.yaml`, overrides, `.env` (the original `VIBE_SECRET_KEY` opens the sealed values), `certs/`, `ca/` and `storage/`. Back up independently managed database Resources separately.
+
+**Tried on Linux:** a cold copy of the bundled volume and site restored into a fresh Compose project on the same host. A fresh OIDC sign-in opened the deployed Application and returned its saved own database row, Storage file and static file. A different host and external Postgres were not tested.
+
+### Take a cold backup
+
+Run as the installer in `/opt/vibe`, with the original project name and **all** the original `-f` files on every Compose command. Record these and the running image versions for recovery. Block traffic, drain requests and stop other writers to Storage and Postgres. Keep them stopped through both copies. Use a new directory on private encrypted storage outside the installation; keep an encrypted copy off-host. Never print `.env`, trace commands or log expanded Compose configuration.
 
 ```sh
-sed -i "s|^#\?VIBE_IMAGE=.*|VIBE_IMAGE=ghcr.io/irvingouj/vibe:<the newer version>|" .env
-docker compose pull && docker compose up -d
+set -eu
+umask 077
+b=/secure/vibe-backup
+mkdir -m 700 "$b"
+docker compose stop -t 120
+docker compose ps -a
 ```
 
-The platform database, every Application's own database, the OIDC connection and the sessions are kept: the data is the volume's, the key is the `.env`'s.
+Confirm all services stopped cleanly. Stop on any error; never use a partial set. Choose **one** cluster procedure:
+
+**Bundled.** Use the stopped container's actual volume, including its project prefix. The helper uses the Postgres image only for `tar`.
+
+```sh
+pg=$(docker compose ps -aq postgres)
+test "$(docker inspect -f '{{.State.Status}}:{{.State.ExitCode}}' "$pg")" = exited:0
+vol=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql"}}{{.Name}}{{end}}{{end}}' "$pg")
+docker run --rm --mount "type=volume,src=${vol:?},dst=/data,readonly" \
+  postgres:18 tar -C /data -cf - . > "$b/cluster.tar"
+```
+
+**External (`compose.own-postgres.yaml`).** The stop above is `docker compose -f compose.yaml -f compose.own-postgres.yaml stop -t 120`. On the database host, use this only for a dedicated, standalone PostgreSQL 18 cluster managed by `pg_ctl`, with configuration, WAL and all data inside `PGDATA` (no external tablespaces or links). Otherwise have the DBA take and restore a complete cluster snapshot during the same outage. Use PostgreSQL 18 binaries, the actual data path and a separate private encrypted backup directory on that host:
+
+```sh
+set -eu
+umask 077
+d=/srv/postgres/18/data
+mkdir -m 700 /secure/vibe-db-backup
+test "$(sudo -u postgres cat "$d/PG_VERSION")" = 18
+sudo -u postgres pg_ctl -D "$d" stop -m fast -w
+sudo -u postgres tar -C "$d" -cf - . > /secure/vibe-db-backup/cluster.tar
+```
+
+Transfer that archive securely to `$b/cluster.tar` on the installation host. For **either** cluster, finish there. If `VIBE_STORAGE_DIR` points outside the site, first run `sudo tar --numeric-owner -C /srv/vibe/storage -cf - . > "$b/storage.tar"` with the actual path. Include any out-of-tree configuration and link targets separately.
+
+```sh
+sudo tar --numeric-owner -cf - . > "$b/site.tar"
+test -s "$b/cluster.tar"
+(cd "$b" && sha256sum ./*.tar > SHA256SUMS)
+```
+
+Keep the original stopped for upgrade or cutover. For a routine backup, restart external Postgres first (`sudo -u postgres pg_ctl -D "$d" start -w`), then run `docker compose up -d` and the checks below.
+
+### Restore in isolation
+
+Use a compatible Linux host (same architecture, Postgres 18 build, extensions and numeric owners), the saved release and an unused project name. Fence off production databases, Storage, outbound Job effects and public traffic **before** starting. Allow the test client and identity provider. Verify the trusted set first. Use new paths: `mkdir` must fail if a target exists. Never unpack over live or partly restored data.
+
+```sh
+set -eu
+b=/secure/vibe-backup
+(cd "$b" && sha256sum -c SHA256SUMS)
+mkdir -m 700 /opt/vibe-recovery
+cd /opt/vibe-recovery
+sudo tar --numeric-owner -xpf - < "$b/site.tar"
+chmod 600 .env
+export COMPOSE_PROJECT_NAME=vibe-recovery
+```
+
+Restore any separate Storage archive into a new directory (`sudo mkdir /srv/vibe-recovery-storage` then `sudo tar --numeric-owner -C /srv/vibe-recovery-storage -xpf - < "$b/storage.tar"`). Set `VIBE_STORAGE_DIR` in the restored `.env` to that copy. Check every bind mount, including absolute paths, and restore outside configuration. Preserve modes and ownership, especially `65532` for writable Storage folders and the private key. Keep the original key, domain and credentials.
+
+**Bundled.** With the supplied volume naming, refuse an existing project or volume. Create the container without starting it; check the actual mount and require an empty volume:
+
+```sh
+containers=$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")
+volumes=$(docker volume ls -q --filter "name=^${COMPOSE_PROJECT_NAME}_postgres-data$")
+test -z "$containers$volumes"
+docker compose create postgres
+pg=$(docker compose ps -aq postgres)
+vol=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql"}}{{.Name}}{{end}}{{end}}' "$pg")
+test "$vol" = "${COMPOSE_PROJECT_NAME}_postgres-data"
+docker run --rm -i --mount "type=volume,src=$vol,dst=/data,volume-nocopy" \
+  postgres:18 sh -ec 'cd /data; entries=$(ls -A); test -z "$entries"; tar --numeric-owner -xpf -' < "$b/cluster.tar"
+```
+
+**External.** Securely transfer the verified `cluster.tar` to `/secure/cluster.tar` on a **different, isolated** database host. With a fresh data directory under a trusted parent, no running cluster and no automatic startup:
+
+```sh
+set -eu
+d=/srv/postgres/18/data
+sudo mkdir -m 700 "$d"
+sudo chown postgres:postgres "$d"
+sudo -u postgres tar -C "$d" -xpf - < /secure/cluster.tar
+```
+
+Check the restored server's paths, network access and archive settings point only to recovery resources. Run `sudo -u postgres pg_ctl -D "$d" start -w`. Change only the database endpoint in the restored `VIBE_DATABASE_URL` to reach that server. Start with `docker compose -f compose.yaml -f compose.own-postgres.yaml up -d`.
+
+### Verify before admitting traffic
+
+Start the bundled installation with `docker compose up -d`. For either installation, check `docker compose ps`, `docker compose logs --tail 100 vibe` and `curl -fsS https://api.vibe.example.com/v1/installation` through private DNS pointing at the target. Expect the original domain and sign-in method. Sign in from a fresh browser, check Applications and Grants, and compare known own database rows, Storage contents and static files with the originals. On failure stop the target and investigate. Route traffic only after these checks, with the old installation stopped.
+
+## Upgrading
+
+1. Read the release notes for every version crossed, especially Compose changes beyond the image tag. Download all assets into a new directory outside the installation (replace `<version>`):
+
+   ```sh
+   release=$(mktemp -d)
+   gh release download 'v<version>' --repo Irvingouj/vm-manager --dir "$release"
+   (cd "$release" && sha256sum --check SHA256SUMS)
+   ```
+
+   Stop on any missing file or mismatch. Compare the new `compose*.yaml` and `env.example` with the installed files and previous template. Identify local edits and new required settings.
+2. Take a fresh [cold backup](#backing-up-and-restoring), verify its checksums and leave the platform stopped. Keep the old image and files. Replace changed Compose files from the verified release, reapply local edits and merge settings into `.env`; never replace it with the example. Preserve the key, passwords, mounts, project name and override order. Set `VIBE_IMAGE=ghcr.io/irvingouj/vibe:<version>` in `.env`.
+3. Restart external Postgres if used. In the installation directory, include the original `-f` files on each command:
+
+   ```sh
+   docker compose config --quiet
+   docker compose pull
+   docker compose up -d
+   docker compose ps
+   docker compose logs --since 10m vibe
+   curl -fsS https://api.vibe.example.com/v1/installation
+   ```
+
+   Check `steps_applied` for migrations, investigate startup errors and [verify sign-in and data](#verify-before-admitting-traffic). **Platform first, then the tool:** only after the platform passes, install the matching verified tool archive on each computer. Check `vibe --version` and `vibe whoami`.
+
+**Rollback:** stop the new installation and keep traffic blocked. Before any database or data change, restart with the saved Compose files, `.env` and old image. After migration, or if unsure, do not start an older image against the changed database. Restore the complete pre-upgrade backup in isolation with the old release. This loses later writes; preserve the failed installation for reconciliation. Repeat the verification above before switching traffic back and match the tool to the restored release.
 
 ## Stopping
 

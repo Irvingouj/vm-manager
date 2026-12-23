@@ -2318,6 +2318,8 @@ Installing is one container image and one Compose file beside a Postgres 18 (ADR
 
 ### What the install tests show
 
+The installation guide gives a complete backup and isolated restore procedure for bundled and external Postgres 18. Recover the platform and all Application databases, roles, Storage, static files, installation key and deployment configuration together. Check restored sign-in and data before routing traffic. Upgrades check release checksums and configuration changes, preserve local settings, take a fresh backup, verify the platform before replacing tools and explain rollback after a database change.
+
 Against the image `VIBE_INSTALL_IMAGE` names, started by the files of `deploy/` themselves, copied unchanged to a folder of the test's with its `.env`, certificates and authority (a test may add one more `-f` file for what stands in for the outside world, which is name resolution to the identity provider; that file changes nothing else of `vibe`, `postgres` or `proxy`):
 
 - with the file as downloaded and the three required values, the installation comes up; `https://api.<domain>/v1/installation` answers through the proxy with the wildcard certificate, and says no sign-in is connected;

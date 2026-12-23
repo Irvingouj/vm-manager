@@ -6,12 +6,14 @@ A release is the image on GitHub's container registry and a GitHub release with 
 
 1. Choose the version, `<version>` below (for example `0.2.0`).
 2. Change it in every place that names it:
-   - `crates/vibe/Cargo.toml` (the package `vibe`), then `cargo build` so that `Cargo.lock` follows;
+   - `crates/vibe/Cargo.toml`, `crates/protocol/Cargo.toml` and `crates/engine/Cargo.toml` (the three packages in the executable), then `cargo build` so that `Cargo.lock` follows;
    - the `Dockerfile`: `ARG VIBE_VERSION=<version>`;
-   - `deploy/compose.yaml` (`${VIBE_IMAGE:-ghcr.io/irvingouj/vibe:<version>}`) and `deploy/.env.example`;
+   - `deploy/compose.yaml` (`${VIBE_IMAGE:-ghcr.io/irvingouj/vibe:<version>}`), `deploy/.env.example` and any versioned image references in the Compose overrides and `deploy/README.md`;
    - `docs/getting-started.md`: every address `.../releases/download/v<version>/...` and every archive `vibe-<version>-<target>.tar.gz`;
-   - `site/content/commands.md`: run `site/scripts/capture-commands.sh <a built vibe>` again, which writes every command's help and the version `vibe --version` prints.
+   - `blackbox/src/release.rs`: set `VERSION` to the release under test;
+   - `site/content/commands.md`: run `bash site/scripts/capture-commands.sh <a built vibe>` again, which writes every command's help and the version `vibe --version` prints.
 3. Write the release's notes in `docs/releases/v<version>.md`: what works, what is missing (the open issues, in a user's words), and what was and was not tried. They begin from `docs/releases/next.md`, where each change on `main` writes its notes as it lands (what a Builder or an administrator must do about it included): move its sections into the release's notes, and leave `next.md` with its heading and first paragraph and nothing else, in the same commit. Its section "The guide at the next release (`docs/getting-started.md`)" is not part of the notes: its passages move into `docs/getting-started.md`, in place of the ones they name, in the same commit. Nothing reads `next.md` as a release: the site takes only `docs/releases/v<major>.<minor>.<patch>.md` (`site/build.mjs`), and the workflow takes `docs/releases/<tag>.md`.
+   Compare all `deploy/compose*.yaml` files and `deploy/.env.example` with the previous release. Every release's notes must say whether Compose changed beyond the image tag. If so, name the changed files and the settings or mounts administrators must update. Otherwise write “Compose: only the image tag changed.”
 4. Run `scripts/release-check.sh`. It names each place that does not agree, and says when `LICENSE` is missing. Run it until it passes.
 5. Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and the test files that touch what the release changes (`AGENTS.md`, "The loop for every ticket", step 6). The whole gate (`scripts/gate.sh`) and the install gate (`scripts/install-gate.sh`) are run only when the product owner asks. Say in the notes what was run.
 6. Commit, and push to `main`.
@@ -32,7 +34,7 @@ git push origin v<version>
 The workflow then runs for the tag. `scripts/release-check.sh v<version>` also checks that the tag is `v<version>`, that its commit is on `main`, and that `LICENSE` exists: nothing is published without the program's own licence. When every job has passed, `publish`:
 
 1. stops if a release `v<version>` is already published: a published release is never overwritten;
-2. pushes the image the install tests passed (the same image, by its id) as `ghcr.io/irvingouj/vibe:<version>`;
+2. pushes the image built by the workflow (the same image, by its id) as `ghcr.io/irvingouj/vibe:<version>`;
 3. checks that the image can be pulled without a sign-in;
 4. makes the release `v<version>` as a draft with every file, its text `docs/releases/v<version>.md`, then publishes it.
 
