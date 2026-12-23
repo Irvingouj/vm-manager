@@ -1312,7 +1312,8 @@ determinism and output rules above, but `next` starts with `npm ci`,
 - `npm run build` produces the static site in `public/`. The project explains
   prerequisites, the commands above, rebuilding before `vibe dev` or
   `vibe check`, and committing the sources, lock and built files before
-  `vibe deploy`. Neither command runs Vite on the Builder's behalf.
+  ordinary `vibe deploy`. Only the explicit `--build-static` workflow
+  below runs Vite on the Builder's behalf.
 - At `/` in `vibe dev` and on a deployed Application, a phone-width page
   (device-width viewport, no horizontal scrolling) greets the current User
   by id from `GET /api/hello` (JSON `{ "id": "<User id>" }`). On page load
@@ -3500,12 +3501,15 @@ export default defineManifest({
 ### Building static files at deploy (#176, chosen by the agent)
 
 Only `vibe deploy --build-static` opts into executing a trusted Builder's
-frontend build. It requires `static.directory` to be `web/dist`. The usual
+frontend build, including the Vite starter as created. It requires
+`static.directory` to be `public`. The usual
 clean-project check and HEAD selection apply. Before sending anything, take
-only regular Git blobs from the selected commit's project-relative `web/`
-in a fresh private directory. Reject links and submodules. Omit `dist/`,
-`node_modules/`, `.npmrc` and all working-tree files, even ignored ones.
-Require committed `package.json` and `package-lock.json`. Run `npm ci
+only regular Git blobs from the selected commit in a fresh private directory:
+root `package.json` and `package-lock.json` (both required), SDK archives
+`.vibe/packages/vm-sdk-*.tgz` and `browser/` sources. Reject links and
+submodules in inputs. Exclude hidden browser entries, `node_modules`,
+root `public/`, `.npmrc`, server sources, sign-in and Resource files, and
+all working-tree files, even ignored ones. Run `npm ci
 --ignore-scripts --no-audit --no-fund` then `npm run build` there, under
 the deploy deadline. The Builder trusts those sources, dependencies and
 local tools as local code. Pass no inherited credentials, user configuration,
@@ -3515,10 +3519,13 @@ host access. Never run the build on the installation.
 
 Missing inputs, failed commands or absent/empty output stop deployment
 (exit 1, `static-build-failed`, identify the step without echoing child
-output). Inspect only the fresh `dist` with the usual static checks and
+output). Inspect only the fresh `public/` with the usual static checks and
 limits (`check-failed` for invalid files). Never write output back to the
 project. Failure cannot create a Version or apply migrations. Without the
-flag the usual folder is read and no frontend build runs.
+flag the usual folder is read and no frontend build runs. Document ignoring
+`/public/` and untracking previous output for this workflow. A clean Vite
+checkout after `npm ci` and `npm test` needs no prebuilt files: a deployed
+page loads its lazy chunk and Worker. Deployment leaves Git clean.
 
 With the flag, also report `static.sha256` in the deploy JSON and the
 digest in words. It is the SHA-256 (lowercase hex) of the Version's

@@ -4,7 +4,11 @@ These are the notes of changes on `main` that no release has shipped yet. When t
 
 ## Vite and TypeScript starter
 
-Use `vibe new hello --template vite` with the new tool to start a browser project with a locked npm install, a lazy module and a Web Worker. The default starter needs no frontend build. For Vite, run `npm ci`, `npm test` and `npm run build` before `vibe check`. Commit the generated `public/` files with the source before deploying. Existing projects need no change.
+Use `vibe new hello --template vite` with the new tool to start a browser project with a locked npm install, a lazy module and a Web Worker. The default starter needs no frontend build. For Vite, run `npm ci`, `npm test` and `npm run build` before `vibe check`. Existing projects need no change.
+
+## Build static files from a commit
+
+`vibe deploy --build-static` builds the Vite starter on the Builder's machine from committed sources and the lockfile. It reports the source commit and a SHA-256 of the generated file inventory. Ordinary deployments still send the declared directory as it stands.
 
 ## The guide at the next release (`docs/getting-started.md`)
 
@@ -25,4 +29,12 @@ vibe check
 
 On a fresh checkout, start at `npm ci`. `npm test` checks `browser/` with browser types and `src/` with the SDK's server types. The page gets the current User's id from `/api/hello` and shows when a lazy module loads and a Web Worker replies.
 
-After browser changes, repeat `npm test` and `npm run build` before `vibe dev` or `vibe check`. Vite replaces `public/` on each build. Commit the sources, `package-lock.json`, `.vibe/packages/` and the built `public/` together before `vibe deploy`. The tool does not run Vite.
+After browser changes, repeat `npm test` and `npm run build` before `vibe dev` or `vibe check`. Vite replaces `public/` on each build. For ordinary `vibe deploy`, commit the sources, `package-lock.json`, `.vibe/packages/` and the built `public/` together.
+
+### Deploy without committing generated browser files
+
+For the Vite starter, add `/public/` to `.gitignore`. If already tracked, run `git rm -r --cached public` to stop tracking the output while keeping your local copy. Commit that change with the sources, root `package.json`, `package-lock.json` and `.vibe/packages/` SDK archive. Check `git status --short` is empty.
+
+Run `vibe deploy --build-static --json` on every deployment of this layout. The tool copies only the root package and lock files, SDK archives and non-hidden `browser/` sources from the selected commit into a fresh folder. It runs `npm ci --ignore-scripts --no-audit --no-fund` and `npm run build`, then checks and sends the new `public/` alongside the normal server bundle. Your local `public/` is neither read nor replaced. Failed builds stop before migrations. Keep `git_commit` and `static.sha256` from the deploy result. Going back uses the Version's original files without a build.
+
+Only do this with trusted source, dependencies and tools. Use a Builder account or disposable runner without sensitive host access. The build gets a fresh home and cache, no inherited sign-in, npm credentials or Resource bindings, and no project `.npmrc`. It may need registry network access. Like other local commands it can deliberately read files accessible to that account or use its network. The installation never runs npm.

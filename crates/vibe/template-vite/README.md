@@ -23,9 +23,21 @@ and checks the page separately with `browser/tsconfig.json` (DOM).
 
 After browser changes, repeat `npm test` and `npm run build` before
 `vibe dev` or `vibe check`. The build replaces `public/` completely.
-Keep original assets in `browser/`, never in `public/`. The tool serves
-the built files as they are; it does not run Vite.
+Keep original assets in `browser/`, never in `public/`.
 
-Run `vibe check`, then commit the sources, `package.json`, `package-lock.json`,
-the SDK archive in `.vibe/packages/` and all of `public/` (including removed
-assets). Run `vibe deploy` from the clean checkout.
+Run `vibe check`. Commit the sources, `package.json`, `package-lock.json`
+and the SDK archive in `.vibe/packages/`. Choose one workflow:
+
+- For `vibe deploy`, also commit all of `public/` (including removed assets).
+- For `vibe deploy --build-static`, add `/public/` to `.gitignore`. If you
+  previously committed output, run `git rm -r --cached public`. Commit those
+  changes. Check `git status --short` is empty. Always use the flag: it
+  rebuilds `public/` in a fresh folder from the commit's package and lock
+  files, SDK archive and non-hidden `browser/` sources. Nothing generated
+  is written back. Save `git_commit` and `static.sha256` from `--json`.
+
+Use the flag only for trusted code on a Builder machine. The tool runs
+`npm ci --ignore-scripts --no-audit --no-fund` and `npm run build` with
+a fresh home and cache, without inherited credentials or Resource bindings.
+It needs registry access. This is not a sandbox: scripts can access files
+and networks available to the local account.
