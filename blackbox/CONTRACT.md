@@ -6254,8 +6254,11 @@ after multiple updates and restarts.
   valid store must be distinguishable from a completed removal whose SQL
   acknowledgement was lost. Never infer success from absence alone.
   Recovery must work across restarts between bounded batches of Versions,
-  hosted files and push records, even for one Application exceeding all
-  three batch sizes. Back up and restore the root identity with the store.
+  hosted files, push records, static file records and static pieces, even
+  for one Application exceeding every batch size. An interrupted cleanup
+  keeps the name reserved; once every batch is done the hosted directory,
+  push records, Versions and static records are gone and the name is free.
+  Back up and restore the root identity with the store.
 
 ### External Git (development default for #201, details chosen by the agent)
 

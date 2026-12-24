@@ -19,6 +19,7 @@ use blackbox::people::{alice, dana};
 use blackbox::program::{Finished, run_to_exit};
 use blackbox::sharing::{add, contributors_ok, remove, share_ok, user};
 use blackbox::sql::Sql;
+use blackbox::static_files::{File, put_file, seed_many_static, static_member, version_with};
 use blackbox::tool::{Machine, windows_in};
 use blackbox::vm::vm;
 use blackbox::{Vm, admin, assert_api_error, wait};
@@ -1034,9 +1035,19 @@ fn repeated_restarts_finish_one_expiry_across_version_file_and_push_batches() {
     let repo = repository(&vm);
     let db = admin::platform_sql(&vm);
     let owner = vm.api_as(&dana());
-    let mut version = blackbox::api::version_body(&blackbox::api::marked_bundle("old"));
+    let file = File::new("handler.txt", "handler\n");
+    put_file(&owner, APP, &file.bytes).expect_status(201);
+    let mut version = version_with(
+        &blackbox::api::marked_bundle("old"),
+        &static_member("handler", std::slice::from_ref(&file)),
+    );
     version["git_commit"] = Value::String(sha);
     owner.send_version(APP, &version).expect_status(201);
+    assert_eq!(
+        db.value("SELECT count(*) FROM version_static_files")
+            .as_deref(),
+        Some("1")
+    );
     admin::delete(&owner, APP);
     let stopped = blackbox::storage::kill(vm);
     // Only one real pack. The extra entries are empty and the 32 additional
@@ -1049,6 +1060,10 @@ fn repeated_restarts_finish_one_expiry_across_version_file_and_push_batches() {
         SELECT (jsonb_populate_record(v,jsonb_build_object('number',n))).*
         FROM versions v CROSS JOIN generate_series(2,33) n",
     );
+    // Leave the static file's reference on the Version left after the first
+    // batch, so deleting that batch does not cascade the reference away.
+    db.batch("UPDATE version_static_files SET number=33 WHERE number=1");
+    seed_many_static(&db, APP, &dana().id);
     db.batch(
         "INSERT INTO hosted_git_pushes (application_id, pushed_by, git_commit, receipt)
          SELECT application_id, pushed_by, git_commit, lpad(to_hex(n), 64, '0')
@@ -1059,6 +1074,12 @@ fn repeated_restarts_finish_one_expiry_across_version_file_and_push_batches() {
         db.value("SELECT count(*) FROM versions").as_deref(),
         Some("33")
     );
+    let static_files_before = db.value("SELECT count(*) FROM static_files");
+    let static_file_pieces_before = db.value("SELECT count(*) FROM static_file_pieces");
+    let version_static_files_before = db.value("SELECT count(*) FROM version_static_files");
+    assert_eq!(static_files_before.as_deref(), Some("301"));
+    assert_eq!(static_file_pieces_before.as_deref(), Some("451"));
+    assert_eq!(version_static_files_before.as_deref(), Some("1"));
     // Let each table commit one nonempty batch, then stop its next one.
     // Neither the order of the tables nor the worker's pace matters.
     db.batch("CREATE TABLE checkpoints (relation text PRIMARY KEY, amount integer, released boolean DEFAULT false);
@@ -1076,10 +1097,15 @@ fn repeated_restarts_finish_one_expiry_across_version_file_and_push_batches() {
         CREATE TRIGGER pause_versions AFTER DELETE ON versions
           REFERENCING OLD TABLE AS previous FOR EACH STATEMENT EXECUTE FUNCTION checkpoint('32');
         CREATE TRIGGER pause_pushes AFTER DELETE ON hosted_git_pushes
+          REFERENCING OLD TABLE AS previous FOR EACH STATEMENT EXECUTE FUNCTION checkpoint('256');
+        CREATE TRIGGER pause_static_file_pieces AFTER DELETE ON static_file_pieces
+          REFERENCING OLD TABLE AS previous FOR EACH STATEMENT EXECUTE FUNCTION checkpoint('256');
+        CREATE TRIGGER pause_static_files AFTER DELETE ON static_files
           REFERENCING OLD TABLE AS previous FOR EACH STATEMENT EXECUTE FUNCTION checkpoint('256')");
     admin::expire(&db, APP);
     let mut vm = stopped.start();
-    for _ in 0..2 {
+    let mut seen = BTreeSet::new();
+    while seen.len() < 4 {
         let table = wait::until(
             "one committed cleanup batch",
             Duration::from_secs(30),
@@ -1090,28 +1116,75 @@ fn repeated_restarts_finish_one_expiry_across_version_file_and_push_batches() {
                 )
             },
         );
+        assert!(
+            seen.insert(table.clone()),
+            "cleanup checkpoint for {table} appeared twice"
+        );
         assert_api_error(
             &vm.api_as(&alice()).create_application(APP),
             409,
             "name-taken",
         );
+        if table == "versions" {
+            assert!(repo.try_exists().unwrap());
+        }
         let stopped = blackbox::storage::kill(vm);
         let remaining = match table.as_str() {
             "versions" => "SELECT count(*) BETWEEN 1 AND 32 FROM versions",
             "hosted_git_pushes" => "SELECT count(*) BETWEEN 1 AND 256 FROM hosted_git_pushes",
+            "static_file_pieces" => "SELECT count(*) BETWEEN 1 AND 256 FROM static_file_pieces",
+            "static_files" => "SELECT count(*) BETWEEN 1 AND 256 FROM static_files",
             _ => panic!("unexpected cleanup table"),
         };
         assert_eq!(db.value(remaining).as_deref(), Some("t"));
+        if table == "versions" {
+            assert_eq!(
+                db.value("SELECT count(*) FROM static_files"),
+                static_files_before
+            );
+            assert_eq!(
+                db.value("SELECT count(*) FROM static_file_pieces"),
+                static_file_pieces_before
+            );
+            assert_eq!(
+                db.value("SELECT count(*) FROM version_static_files"),
+                version_static_files_before
+            );
+        }
         db.batch(&format!(
             "UPDATE checkpoints SET released=true WHERE relation='{table}'"
         ));
         vm = stopped.start();
     }
-    assert_reclaimed(&vm, &db, &repo);
+    let expected: BTreeSet<String> = [
+        "versions",
+        "hosted_git_pushes",
+        "static_file_pieces",
+        "static_files",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(seen, expected);
     assert_eq!(
-        db.value("SELECT count(*) FROM versions").as_deref(),
-        Some("0")
+        db.value("SELECT count(*) FROM checkpoints").as_deref(),
+        Some("4")
     );
+    assert_reclaimed(&vm, &db, &repo);
+    for table in [
+        "versions",
+        "version_static_files",
+        "hosted_git_pushes",
+        "static_file_pieces",
+        "static_files",
+    ] {
+        assert_eq!(
+            db.value(&format!("SELECT count(*) FROM {table}"))
+                .as_deref(),
+            Some("0"),
+            "{table} rows remain after expiry"
+        );
+    }
 }
 
 #[test]
