@@ -6002,6 +6002,13 @@ address from service immediately (ADR 0016) leaves the name reserved.
   when an engine still has the earlier Version loaded. The replacement's
   deployment load, HTTP requests and Jobs use its own engine process.
   A late reply or exit from the previous process cannot affect it.
+  A previous Job's lease settlement or retry deadline cannot schedule
+  work on the replacement. The original owner cannot manage that Job
+  through the reused name. New Jobs with the same declaration can run.
+  Reusing a Secret name and target host requires a new binding before
+  an authenticated call can reach that host. Private Storage list cursors
+  from either scope cannot continue a listing on the replacement, even
+  for the same User and prefix.
   Shared Resources and external repositories are outside the cleanup.
 - The MCP tool `vibe_delete` requires the same explicit confirmation on
   each call. Missing or different names are refused. A successful call
