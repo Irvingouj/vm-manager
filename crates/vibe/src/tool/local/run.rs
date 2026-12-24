@@ -318,14 +318,13 @@ pub(super) struct Size {
 }
 
 pub(super) async fn open(pg: &Pg, project: &Path, size: Size, who: &Who) -> Result<Live, Ending> {
-    // The local Storage's root, only when the project has a pulled
-    // Storage Resource: a project without one runs exactly as before
-    // Storage, its path included. The path is passed as a path: a
-    // project's path is not turned into a string that could alter it.
-    let root = if standins::has_storage_pull(project) {
-        Some(local_storage_root(project, who.command)?)
-    } else {
-        None
+    // A private file call can be the first use of Storage. Keep the path
+    // without creating it; no pull means an unusable path must not prevent
+    // unrelated work (including projects at non-UTF-8 paths).
+    let root = match local_storage_root(project, who.command) {
+        Ok(root) => Some(root),
+        Err(error) if standins::has_storage_pull(project) => return Err(error),
+        Err(_) => None,
     };
     // The project's own list of hosts and ranges (blackbox/CONTRACT.md,
     // "Outbound calls: The local run"): `outbound` of the file, which

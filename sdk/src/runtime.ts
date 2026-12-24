@@ -4,10 +4,8 @@
 // entry (tooling/bundle.js) calls `serve` with the Application and its
 // structures and registers the result as globalThis.default.
 //
-// The context holds no identity: a handle only names its target (a Resource
-// or the own database) and its actor (the User or the Application). Who is
-// asking is decided by the host from the request in flight, on every
-// operation.
+// A handle names only its target and actor. On every operation the host
+// takes the User and Application from the request in flight.
 
 import { createTableRelationsHelpers, extractTablesRelationalConfig } from "drizzle-orm";
 import type { RelationalSchemaConfig, TablesRelationalConfig } from "drizzle-orm";
@@ -271,6 +269,7 @@ interface UserSide {
   readonly groups: readonly string[];
   db(name: string): HostDatabase;
   ownDb(): HostDatabase;
+  ownStorage(): Storage;
   storage(name: string): Storage;
 }
 
@@ -278,6 +277,7 @@ interface UserSide {
 interface ApplicationSide {
   db(name: string): HostDatabase;
   ownDb(): HostDatabase;
+  ownStorage(): Storage;
   storage(name: string): Storage;
 }
 
@@ -302,11 +302,16 @@ function context(raw: RawContext, structures: Declared): Built {
     }
     return db;
   };
+  let userFiles: Storage | undefined;
+  let appFiles: Storage | undefined;
   const files = (name: string, as: Actor): Storage => {
+    // A call forced past the types still goes to the shared target reader.
+    // Never coerce it into a cache hit for a valid name.
+    if (typeof name !== "string") return storageHandle({ resource: name, as }, run);
     const key = `${as} storage ${name}`;
     let made = stores.get(key);
     if (made === undefined) {
-      made = storageHandle(name, as, run);
+      made = storageHandle({ resource: name, as }, run);
       stores.set(key, made);
     }
     return made;
@@ -339,6 +344,7 @@ function context(raw: RawContext, structures: Declared): Built {
         db: (name: string) =>
           handle(`user resource ${name}`, { resource: name, as: OperationActorWords.user }, structureOf(name), accessOf(name)),
         ownDb: () => handle("user own", { own: true, as: OperationActorWords.user }, structures.own, AccessLevelWords.write),
+        ownStorage: () => (userFiles ??= storageHandle({ own: true, as: OperationActorWords.user }, run)),
         storage: (name: string) => files(name, OperationActorWords.user),
       });
     },
@@ -354,6 +360,7 @@ function context(raw: RawContext, structures: Declared): Built {
             structureOf(name),
             accessOf(name),
           ),
+        ownStorage: () => (appFiles ??= storageHandle({ own: true, as: OperationActorWords.application }, run)),
         // Not in the types either: the host's `not-own-database`.
         storage: (name: string) => files(name, OperationActorWords.application),
       });

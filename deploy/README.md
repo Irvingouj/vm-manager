@@ -251,6 +251,8 @@ directories there on demand. `ctx.app().ownStorage()` lets Application code
 decide who can use a file. `ctx.user().ownStorage()` isolates files by both
 Application and User. Neither requires a Resource or a Grant. Keep the entire
 tree, including hidden directories, when moving or backing up Storage.
+The root-level `.vibe-staging/private-v1/` holds persistent private files.
+Do not treat it as temporary upload data or exclude it from backups.
 Disabling an Application or changing its serving Version retains its files.
 The 5 GiB limit is per file; all namespaces share the filesystem's capacity
 and quota. Monitor free space and inodes for the whole mount.
@@ -269,7 +271,7 @@ Until the folder is made and given to the image's user, a Storage registration i
 
 The Storage folder is the one place the `vibe` process can write. A process that escaped the Application sandbox (a risk the platform accepts) could read, change and remove the files of every Storage Resource without a Grant, because the Grants are enforced by that same process, and could fill the file system the folder is on. So name a folder used for nothing but Storage (never a parent such as `/srv` or a home directory: `vibe` gets the whole tree read-write), put it on a file system or under a quota of its own where filling it cannot stop Postgres or the host, and treat what is in it as untrusted when you handle it as root: `tar` keeps a link as a link, and a recursive copy or a `chown -R` over the folder acts on whatever is there.
 
-The files are at `storage/marketing/<key>` on the host, under the key the Application gave each one. [Back them up with the databases](#backing-up-and-restoring).
+Shared files are at `storage/marketing/<key>` on the host, under the key the Application gave each one. Use the host's tools to [back up the entire Storage folder with the databases](#backing-up-and-restoring).
 
 With another host folder, set it in `.env` and make it and give it to the image's user the same way:
 

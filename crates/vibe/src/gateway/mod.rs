@@ -83,7 +83,8 @@
 //!
 //! Storage (blackbox/CONTRACT.md, "Storage"; [`storage`]): `storage.head`,
 //! `storage.get`, `storage.put`, `storage.delete` and `storage.list`, each
-//! on a Storage Resource as the User, decided by the same Authorization
+//! on private files as the User or Application, or on a Storage Resource
+//! as the User. Shared operations use the same Authorization
 //! decision after matching kinds (a Storage operation only against names
 //! declared and registered `storage`, a database operation only against
 //! `postgres` ones), logged the same way, and run on the Resource's backend

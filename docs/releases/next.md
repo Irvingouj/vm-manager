@@ -2,6 +2,14 @@
 
 These are the notes of changes on `main` that no release has shipped yet. When the next release is made, they move into `docs/releases/v<version>.md` (which `scripts/release-check.sh` requires) and this file is left with this heading and paragraph only (`docs/releasing.md`, step 3).
 
+## Private files
+
+Use `const files = ctx.user().ownStorage()` for files private to the current User in this Application. For files shared across its Users, choose `ctx.app().ownStorage()` and check access in Application code. Neither needs a Manifest Resource, pull or Grant. Shared Storage still uses `ctx.user().storage(name)` and its Grants.
+
+Stream an upload with `await files.put("docs/report", request.body)`. For a download, `return files.serve(request, "docs/report")` handles ranges and conditional requests. `await files.delete("docs/report")` removes that key only in the selected scope. Files survive Version changes and restarts. `vibe local reset` clears the project's local copies.
+
+On an installation, provide a writable `--storage-root`. The 5 GiB limit is per file; all scopes share filesystem space and quotas. If the root is unavailable, private file calls fail with `unavailable`. Back up and restore the entire root, including hidden directories and extended attributes, with the databases and installation key. The root-level `.vibe-staging/` contains persistent private files; do not clear it.
+
 ## Vite and TypeScript starter
 
 Use `vibe new hello --template vite` with the new tool to start a browser project with a locked npm install, a lazy module and a Web Worker. The default starter needs no frontend build. For Vite, run `npm ci`, `npm test` and `npm run build` before `vibe check`. Existing projects need no change.

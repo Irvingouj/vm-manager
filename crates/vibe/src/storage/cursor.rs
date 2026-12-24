@@ -33,6 +33,20 @@ pub struct Sealer {
     key: hmac::Key,
 }
 
+/// Distinct signing domains keep even a malformed Resource name from
+/// replaying a private cursor. Existing shared cursors retain their encoding.
+#[derive(Clone, Copy)]
+pub(crate) enum Binding<'a> {
+    Shared(&'a str),
+    Private(&'a super::directory::Namespace),
+}
+
+impl<'a> From<&'a str> for Binding<'a> {
+    fn from(name: &'a str) -> Self {
+        Self::Shared(name)
+    }
+}
+
 impl Sealer {
     pub fn new(key: &[u8]) -> Self {
         Self {
@@ -59,15 +73,18 @@ impl Sealer {
 
     /// The cursor of `position` for a list of `resource` with `prefix` and
     /// `delimiter`.
-    pub fn seal(
+    pub(crate) fn seal<'a>(
         &self,
-        resource: &str,
+        resource: impl Into<Binding<'a>>,
         prefix: &str,
         delimiter: Delimiter,
         position: &Position,
     ) -> String {
         let payload = payload(position);
-        let tag = hmac::sign(&self.key, &signed(resource, prefix, delimiter, &payload));
+        let tag = hmac::sign(
+            &self.key,
+            &signed(resource.into(), prefix, delimiter, &payload),
+        );
         let mut cursor = URL_SAFE_NO_PAD.encode(&payload);
         cursor.push('.');
         cursor.push_str(&URL_SAFE_NO_PAD.encode(tag.as_ref()));
@@ -76,9 +93,9 @@ impl Sealer {
 
     /// The position `cursor` holds, if this program sealed it for a list
     /// of `resource` with `prefix` and `delimiter`.
-    pub fn open(
+    pub(crate) fn open(
         &self,
-        resource: &str,
+        resource: Binding<'_>,
         prefix: &str,
         delimiter: Delimiter,
         cursor: &str,
@@ -117,9 +134,13 @@ fn payload(position: &Position) -> Vec<u8> {
 
 /// What is signed: each part with its length, so that no two lists'
 /// parts read the same.
-fn signed(resource: &str, prefix: &str, delimiter: Delimiter, payload: &[u8]) -> Vec<u8> {
+fn signed(binding: Binding<'_>, prefix: &str, delimiter: Delimiter, payload: &[u8]) -> Vec<u8> {
+    let (domain, resource) = match binding {
+        Binding::Shared(name) => (b"vibe storage cursor 1\0".as_slice(), name),
+        Binding::Private(namespace) => (b"vibe private cursor 1\0".as_slice(), namespace.as_str()),
+    };
     let mut signed = Vec::with_capacity(32 + resource.len() + prefix.len() + payload.len());
-    signed.extend_from_slice(b"vibe storage cursor 1\0");
+    signed.extend_from_slice(domain);
     for part in [resource.as_bytes(), prefix.as_bytes(), payload] {
         let len = u32::try_from(part.len()).unwrap_or(u32::MAX);
         signed.extend_from_slice(&len.to_be_bytes());

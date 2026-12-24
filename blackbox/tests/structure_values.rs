@@ -191,10 +191,7 @@ const NAME_PARAMETERS: &[(&str, usize)] = &[];
 /// - `oidc/mod.rs` 1: `not_signed_in(application)` is the host label as the
 ///   request sent it, read by `signs_in_to` which refuses what is no name;
 /// - `registry/mod.rs` 1: `Which::of_one(application)`, the constructor that
-///   checks the text once;
-/// - `storage/cursor.rs` 3: the cursor's MAC is over the bytes of the
-///   resource name as written into the cursor (hash input: the bytes are the
-///   contract).
+///   checks the text once.
 ///
 /// (`tool/test_users.rs`'s `copy_grant` takes a `ResourceName` since the last
 /// pass, 2026-11-30: 11 files and 20 before.)
@@ -210,7 +207,6 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
     ("crates/vibe/src/gateway/wire.rs", 5),
     ("crates/vibe/src/oidc/mod.rs", 1),
     ("crates/vibe/src/registry/mod.rs", 1),
-    ("crates/vibe/src/storage/cursor.rs", 3),
 ];
 
 /// Fields of text type named like an Application, a Resource, a Group or a
@@ -262,7 +258,7 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
 ///   `app_logs.rs` 1 (`EntryView.user`, read back from `user_id`),
 ///   `own_db/history.rs` 4 (the Change history's rows and key as recorded);
 /// - the Resource a refusal names as Application code sent it:
-///   `gateway/args.rs` 1, `gateway/transaction.rs` 2, `gateway/wire.rs` 1
+///   `gateway/transaction.rs` 2, `gateway/wire.rs` 1
 ///   (`Asked.resource`; the refusal repeats the text, which may be no name);
 /// - `ingress.rs` 2: `Known.user` and `Answered.user`, the `user` of the
 ///   `request` record, one shape for every surface: `hosts::record` fills it
@@ -306,7 +302,6 @@ const NAMED_FIELDS_AS_TEXT: &[(&str, usize)] = &[
     ("crates/vibe/src/app_logs.rs", 1),
     ("crates/vibe/src/dashboard/admin.rs", 2),
     ("crates/vibe/src/dashboard/admin_pages.rs", 3),
-    ("crates/vibe/src/gateway/args.rs", 1),
     ("crates/vibe/src/gateway/transaction.rs", 2),
     ("crates/vibe/src/gateway/wire.rs", 1),
     ("crates/vibe/src/ingress.rs", 2),

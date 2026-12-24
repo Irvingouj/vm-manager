@@ -1014,6 +1014,11 @@ fn plan(
             return Ok(None);
         }
         let name = entry.file_name().into_string().ok();
+        // Root-level STAGING holds private files, independent of pulls.
+        // Only an explicit reset removes them, under the project lock.
+        if name.as_deref() == Some(STAGING) && start != Start::Fresh {
+            continue;
+        }
         let ours = name.as_ref().is_some_and(|name| {
             make.iter()
                 .chain(keep)

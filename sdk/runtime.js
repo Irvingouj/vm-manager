@@ -4,10 +4,8 @@
 // entry (tooling/bundle.js) calls `serve` with the Application and its
 // structures and registers the result as globalThis.default.
 //
-// The context holds no identity: a handle only names its target (a Resource
-// or the own database) and its actor (the User or the Application). Who is
-// asking is decided by the host from the request in flight, on every
-// operation.
+// A handle names only its target and actor. On every operation the host
+// takes the User and Application from the request in flight.
 import { createTableRelationsHelpers, extractTablesRelationalConfig } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { PgProxyTransaction, PgRemoteDatabase, PgRemoteSession } from "drizzle-orm/pg-proxy";
@@ -200,11 +198,17 @@ function context(raw, structures) {
         }
         return db;
     };
+    let userFiles;
+    let appFiles;
     const files = (name, as) => {
+        // A call forced past the types still goes to the shared target reader.
+        // Never coerce it into a cache hit for a valid name.
+        if (typeof name !== "string")
+            return storageHandle({ resource: name, as }, run);
         const key = `${as} storage ${name}`;
         let made = stores.get(key);
         if (made === undefined) {
-            made = storageHandle(name, as, run);
+            made = storageHandle({ resource: name, as }, run);
             stores.set(key, made);
         }
         return made;
@@ -236,6 +240,7 @@ function context(raw, structures) {
                 }),
                 db: (name) => handle(`user resource ${name}`, { resource: name, as: OperationActorWords.user }, structureOf(name), accessOf(name)),
                 ownDb: () => handle("user own", { own: true, as: OperationActorWords.user }, structures.own, AccessLevelWords.write),
+                ownStorage: () => (userFiles ??= storageHandle({ own: true, as: OperationActorWords.user }, run)),
                 storage: (name) => files(name, OperationActorWords.user),
             });
         },
@@ -245,6 +250,7 @@ function context(raw, structures) {
                 // Not in the types: code forced past them gets the host's
                 // `not-own-database`, not a TypeError.
                 db: (name) => handle(`application resource ${name}`, { resource: name, as: OperationActorWords.application }, structureOf(name), accessOf(name)),
+                ownStorage: () => (appFiles ??= storageHandle({ own: true, as: OperationActorWords.application }, run)),
                 // Not in the types either: the host's `not-own-database`.
                 storage: (name) => files(name, OperationActorWords.application),
             });

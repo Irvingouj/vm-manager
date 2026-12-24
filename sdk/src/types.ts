@@ -619,7 +619,7 @@ export interface ReadOnlyStorage<N extends string = string> {
 }
 
 /**
- * A Storage Resource declared at `write`, as the User. Each call is one host
+ * Writable private files or a Storage Resource declared at `write`. Each call is one host
  * operation. `Name` is its name.
  */
 export interface Storage<Name extends string = string> extends ReadOnlyStorage<Name> {
@@ -659,12 +659,16 @@ export interface ActingAsUser<R extends Declarations, S extends string = never, 
   ): StorageHandle<R, N & keyof R & string>;
   /** The Application's own database, as this User. */
   ownDb(): OwnDatabase;
+  /** Private to this User in this Application. No declaration or Grant needed. */
+  ownStorage(): Storage;
 }
 
-/** Acting as the Application itself: its own database only. */
+/** Acting as the Application itself: its own database and private files. */
 export interface ActingAsApplication {
   /** The Application's own database, as the Application. */
   ownDb(): OwnDatabase;
+  /** Shared within this Application. Its code must enforce access. */
+  ownStorage(): Storage;
 }
 
 /** Made by the platform for each request; Application code cannot make one. */

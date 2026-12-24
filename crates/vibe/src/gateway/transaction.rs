@@ -288,7 +288,7 @@ pub(super) async fn run(
             }
         },
         // Allowed means registered; this is not reached.
-        On::Resource { resource: None, .. } => {
+        On::Resource { resource: None, .. } | On::Private(_) => {
             began.send(Failed::unavailable().into()).ok();
             return;
         }

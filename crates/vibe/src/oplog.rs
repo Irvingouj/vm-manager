@@ -131,9 +131,9 @@ pub struct OperationLog {
 }
 
 /// Whether an entry is of the Application's own database: it has no
-/// Resource and is not a `fetch`, which has none either.
+/// Resource and is neither a `fetch` nor a private file operation.
 fn own_database(entry: &Entry<'_>) -> bool {
-    entry.resource.is_none() && entry.operation != Operation::Fetch
+    entry.resource.is_none() && entry.operation != Operation::Fetch && !entry.operation.is_storage()
 }
 
 /// What [`OperationLog::filtered`] read: the entries, oldest first, and

@@ -1,7 +1,7 @@
 //! The five Storage operations (blackbox/CONTRACT.md, "Storage: Through the
 //! raw interface"), as the host runs them, in the contract's order:
 //!
-//! 1. the arguments are read ([`read_storage`]): malformed is answered so, with
+//! 1. the arguments are read ([`read_storage_for`]): malformed is answered so, with
 //!    nothing logged or touched. A put's `body` is one of the kinds the
 //!    raw interface takes, as the platform's glue (`vibe-engine`'s
 //!    `prelude.js`) hands it: a string, `null` (an empty file), or a
@@ -14,8 +14,8 @@
 //!    so the code can neither read it nor race the put for it. A list's
 //!    `cursor` is opened with the key the platform database keeps
 //!    (crate::storage::cursor);
-//! 2. the Authorization decision, against Resources of kind `storage` only
-//!    ([`ResourceCalls::decide_kind`]);
+//! 2. select private files from the request subject or check shared access
+//!    against Resources of kind `storage` only ([`ResourceCalls::decide_kind`]);
 //! 3. in a task of its own (as every operation): a refusal's entry; then
 //!    the key's rules (`invalid-key`, a whole `failed` entry, nothing
 //!    touched), a put's body past the file bound before a byte is read
@@ -51,13 +51,12 @@ use tokio::sync::oneshot;
 
 use super::Guard as CallGuard;
 use super::accounting::{Audit, Intent};
-use super::args::{Args, Asked, PutBody, Shape, read_storage};
+use super::args::{Args, Asked, PutBody, Shape, read_storage_for};
 use super::request::{InFlight, ended_why};
 use super::vocabulary::{FailureKind, LimitWord};
 use super::wire::{self, Stream};
 use super::{
-    APPLICATION_DISABLED, Activity, Decision, Failed, On, Refusal, Resolved, ResourceCalls, Said,
-    malformed,
+    APPLICATION_DISABLED, Activity, Decision, Failed, On, Refusal, ResourceCalls, Said, malformed,
 };
 use crate::body_streams::{Taken, Writer};
 use crate::boundary::BodyMessage;
@@ -65,6 +64,8 @@ use crate::calendar::Seconds;
 use crate::http_read::Taking;
 use crate::oplog::{Ending, Operation, Outcome};
 use crate::storage::bodies::Place;
+use crate::storage::cursor::Binding;
+use crate::storage::directory::FileBackend;
 use crate::storage::{
     BODY_FAILED, Backend, Delimiter, FILE_BYTES, Failure, Got, Guard, Key, ListQuery, Metadata,
     OPERATION_TIME, Opened, Page, RangeFrom, Read, Reading, Source, Storage, Until, key as keys,
@@ -193,7 +194,12 @@ impl Files {
         held: CallGuard,
         place: Option<Guard>,
     ) -> Decision {
-        let read = match read_storage(op.shape(), args, &self.storage.cursors) {
+        let read = match read_storage_for(
+            op.shape(),
+            args,
+            &self.storage.cursors,
+            Some(&in_flight.facts),
+        ) {
             Ok(read) => read,
             // With no request in flight nothing is answered but that.
             Err(_) if activity.has_ended() => return Decision::refused(&Refusal::no_request()),
@@ -224,7 +230,7 @@ impl Files {
             activity,
             Intent {
                 actor: read.actor,
-                target: Resolved::Resource(&read.resource),
+                target: read.target.resolved(),
                 needed: op.needed(),
                 operation: op.operation(),
                 statement: statement(op, &read.asked),
@@ -333,16 +339,6 @@ pub(super) fn info_of(metadata: &Metadata) -> wire::Info<'_> {
 
 impl StorageWork {
     async fn run(self, asked: Asked, taken: Option<Taken>, pre_taken: Option<Guard>) -> Said {
-        let resource = match &self.audit.target {
-            On::Resource {
-                resource: Some(resource),
-                ..
-            } => Arc::clone(resource),
-            // Allowed means registered as Storage: not reached.
-            On::Resource { resource: None, .. } | On::Own => {
-                return self.audit.failed_unsent(Failed::unavailable()).await;
-            }
-        };
         // The key's rules, then a put's bound and its stream: before the
         // entry is begun, with nothing touched.
         let opens_a_body = asked.operation().opens_a_body();
@@ -398,20 +394,26 @@ impl StorageWork {
                 },
             },
         };
+        let backend = match &self.audit.target {
+            On::Private(namespace) => FileBackend::private(&self.storage, namespace),
+            On::Resource {
+                resource: Some(resource),
+                ..
+            } => resource.storage().map(|directory| directory.backend()),
+            On::Resource { resource: None, .. } | On::Own => None,
+        };
+        let Some(backend) = backend else {
+            self.audit
+                .finish(
+                    id,
+                    &failed_ending(FailureKind::Unavailable.word(), elapsed()),
+                )
+                .await;
+            return Failed::unavailable().into();
+        };
         match checked {
-            Checked::Put(put) => self.run_put(resource, put, id, elapsed, guard).await,
-            checked => {
-                let Some(backend) = resource.storage() else {
-                    self.audit
-                        .finish(
-                            id,
-                            &failed_ending(FailureKind::Unavailable.word(), elapsed()),
-                        )
-                        .await;
-                    return Failed::unavailable().into();
-                };
-                self.run_open(&backend, checked, id, elapsed, guard).await
-            }
+            Checked::Put(put) => self.run_put(backend, put, id, elapsed, guard).await,
+            checked => self.run_open(&backend, checked, id, elapsed, guard).await,
         }
     }
 
@@ -678,7 +680,7 @@ impl StorageWork {
     /// is reaped after its own end, its answer landing nowhere.
     async fn run_put(
         self,
-        resource: Arc<crate::resources::Resource>,
+        backend: FileBackend,
         put: PutWork,
         id: i64,
         elapsed: impl Fn() -> Option<Duration>,
@@ -692,9 +694,6 @@ impl StorageWork {
         let place = guard.as_ref().map(Arc::clone);
         let application = self.audit.in_flight.facts.application().clone();
         let task = OwnedTask::spawn(async move {
-            let Some(backend) = resource.storage() else {
-                return;
-            };
             // The put's own end removes its staging file on every failure
             // (crate::storage::directory), so this task needs no answer
             // waited for to clean up after it.
@@ -828,15 +827,16 @@ impl StorageWork {
                 let prefix = query.prefix.clone();
                 let delimiter = query.delimiter;
                 let page = backend.list(query, until, application).await?;
-                // Sealed for this Resource, prefix and delimiter.
-                let cursor = page.next.as_ref().map(|next| {
-                    self.storage.cursors.seal(
-                        self.audit.target.name().unwrap_or_default(),
-                        &prefix,
-                        delimiter,
-                        next,
-                    )
-                });
+                let binding = match &self.audit.target {
+                    On::Resource { name, .. } => Binding::Shared(name),
+                    On::Private(namespace) => Binding::Private(namespace),
+                    On::Own => return Err(Failure::Unavailable),
+                };
+                // Sealed for this namespace, prefix and delimiter.
+                let cursor = page
+                    .next
+                    .as_ref()
+                    .map(|next| self.storage.cursors.seal(binding, &prefix, delimiter, next));
                 Ok(Done::List(page, cursor))
             }
             // A put is run by [`StorageWork::run_put`].

@@ -427,6 +427,103 @@ impl Directory {
         }
     }
 
+    pub(crate) fn backend(self) -> FileBackend {
+        FileBackend {
+            inner: Arc::new(Origin::Shared(self.inner)),
+            files: self.files,
+        }
+    }
+}
+
+/// A single opaque segment. Application names cannot contain NUL; the
+/// domain and separator distinguish both scopes and every pair of owners.
+/// User ids (including slashes and long ids) are never path components.
+pub(crate) struct Namespace(Arc<str>);
+
+impl Namespace {
+    pub(crate) fn new(application: &ApplicationName, user: Option<&crate::user::UserId>) -> Self {
+        let identity = match user {
+            None => format!("application\0{}", application.as_str()),
+            Some(id) => format!("user\0{}\0{}", application.as_str(), id.as_str()),
+        };
+        Self(crate::hex::sha256(identity.as_bytes()).into())
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// One operation, never a process-wide table of Users. A private put pins
+/// the exact directory it opened for staging through the final rename.
+pub(crate) struct FileBackend {
+    inner: Arc<Origin>,
+    files: Arc<Files>,
+}
+
+enum Origin {
+    Shared(Arc<Inner>),
+    Private {
+        root: Arc<Root>,
+        namespace: Namespace,
+        opened: OnceLock<Result<PrivateDirs, Failure>>,
+    },
+}
+
+struct PrivateDirs {
+    base: Opened,
+    files: Arc<Opened>,
+}
+
+impl Origin {
+    fn opened(&self) -> Result<Arc<Opened>, Failure> {
+        match self {
+            Self::Shared(inner) => inner.opened(),
+            Self::Private {
+                root,
+                namespace,
+                opened,
+            } => opened
+                .get_or_init(|| root.private(namespace))
+                .as_ref()
+                .map(|dirs| Arc::clone(&dirs.files))
+                .map_err(|failure| *failure),
+        }
+    }
+
+    fn staging(&self) -> Result<OwnedFd, Failure> {
+        let directory = self.opened()?;
+        match self {
+            Self::Shared(_) => staging(&directory),
+            Self::Private { root, opened, .. } => {
+                let dirs = opened
+                    .get()
+                    .and_then(|result| result.as_ref().ok())
+                    .ok_or(Failure::Unavailable)?;
+                // One staging area outside all key spaces. Only the first
+                // private put sweeps crash debris; empty_staging also skips
+                // every concurrent put bearing this process's mark.
+                if !root.swept.swap(true, Ordering::Relaxed) {
+                    empty_staging(&dirs.base);
+                }
+                staging(&dirs.base)
+            }
+        }
+    }
+}
+
+impl FileBackend {
+    pub(crate) fn private(storage: &super::Storage, namespace: &Namespace) -> Option<Self> {
+        Some(Self {
+            inner: Arc::new(Origin::Private {
+                root: Arc::clone(storage.root.as_ref()?),
+                namespace: Namespace(Arc::clone(&namespace.0)),
+                opened: OnceLock::new(),
+            }),
+            files: Arc::clone(&storage.files),
+        })
+    }
+
     /// Runs `job` on a file thread with the directory opened, within
     /// `until`, as `application`'s work.
     async fn on_files<'a, T: Send + 'static>(
@@ -594,6 +691,7 @@ fn open(root: Option<&Root>, path: &Path, name: &ResourceName) -> Result<Opened,
         .ok_or(Problem::OutsideStorageRoot)?;
     let beneath = root.beneath(&segments).ok_or(Problem::OutsideStorageRoot)?;
     let walked = root.walk(beneath).map_err(|e| match e {
+        Walk::Reserved => Problem::OutsideStorageRoot,
         Walk::Link => Problem::Link,
         Walk::NotADirectory => Problem::NotADirectory,
         Walk::Missing => Problem::Missing,
@@ -901,7 +999,7 @@ enum Found {
     NotSatisfiable(Metadata),
 }
 
-impl Backend for Directory {
+impl Backend for FileBackend {
     fn head<'a>(
         &'a self,
         key: Key,
@@ -1190,7 +1288,7 @@ struct Staged {
     file: Arc<OwnedFd>,
 }
 
-impl Directory {
+impl FileBackend {
     /// The staging file, opened on a file thread: `.vibe-staging/` (made
     /// when it is not there), a fresh name, `O_CREAT | O_EXCL`, mode
     /// `0640` whatever the program's umask.
@@ -1199,8 +1297,7 @@ impl Directory {
         in_time(
             &self.files,
             move || {
-                let opened = inner.opened()?;
-                let staging = staging(&opened)?;
+                let staging = inner.staging()?;
                 let (Some(mark), Ok(unique)) = (this_run(), random::hex::<16>()) else {
                     return Err(Failure::Unavailable);
                 };
@@ -1341,7 +1438,7 @@ async fn remove(staged: &Staged, files: &Files) -> Result<(), Failure> {
 /// written `failed` does not land, and removes its staging file itself —
 /// the window left is the rename system call itself.
 async fn land(
-    inner: &Arc<Inner>,
+    inner: &Arc<Origin>,
     staged: Staged,
     key: Key,
     content_type: Option<String>,
@@ -1362,7 +1459,7 @@ async fn land(
 }
 
 fn land_now(
-    inner: &Arc<Inner>,
+    inner: &Arc<Origin>,
     staged: Staged,
     key: Key,
     content_type: Option<String>,
@@ -2123,9 +2220,15 @@ struct Claim {
     opened: Option<Arc<Opened>>,
 }
 
-/// The installation's storage root (`vibe serve --storage-root`): the one
-/// directory beneath which every Storage Resource's directory is.
+enum RootKind {
+    Installed,
+    Local,
+}
+
+/// The installation's configured storage root or the local project's root.
 pub struct Root {
+    kind: RootKind,
+    swept: AtomicBool,
     path: PathBuf,
     segments: Vec<String>,
     /// A file worker checks and marks under this lock. Publishers add
@@ -2339,6 +2442,7 @@ pub(crate) fn segments_of(text: &str) -> Option<Vec<String>> {
 
 /// Why a walk from the root did not reach a directory.
 enum Walk {
+    Reserved,
     Link,
     Missing,
     NotADirectory,
@@ -2374,6 +2478,23 @@ pub enum RootProblem {
     Dots,
 }
 
+fn make_private(parent: &OwnedFd, segment: &str) -> Result<(), Failure> {
+    match rustix::fs::mkdirat(parent, segment, Mode::from_raw_mode(FOLDER_MODE)) {
+        Ok(()) => rustix::fs::fsync(parent).map_err(failure),
+        Err(Errno::EXIST) => Ok(()),
+        Err(error) => Err(failure(error)),
+    }
+}
+
+fn private_child(parent: &Opened, segment: &str) -> Result<Opened, Failure> {
+    make_private(&parent.fd, segment)?;
+    match open_folder(parent.fd.as_fd(), segment, parent.dev) {
+        Ok(Step::Folder(fd)) => Opened::of(fd).map_err(failure),
+        Err(Failure::Full) => Err(Failure::Full),
+        _ => Err(Failure::Unavailable),
+    }
+}
+
 impl Root {
     /// The storage root `text`: an absolute path, else a message for the
     /// start-up failure naming `--storage-root`.
@@ -2384,6 +2505,8 @@ impl Root {
         let mut path = PathBuf::from("/");
         path.extend(&segments);
         Ok(Self {
+            kind: RootKind::Installed,
+            swept: AtomicBool::new(false),
             path,
             segments,
             claims: Mutex::new(Vec::new()),
@@ -2418,11 +2541,34 @@ impl Root {
         let mut root = PathBuf::from("/");
         root.extend(&segments);
         Ok(Self {
+            kind: RootKind::Local,
+            swept: AtomicBool::new(false),
             path: root,
             segments,
             claims: Mutex::new(Vec::new()),
             next_claim: std::sync::atomic::AtomicU64::new(1),
         })
+    }
+
+    /// Walk even the root itself without following links. Only the final
+    /// local `storage` folder may be created; an installation never makes
+    /// its configured root. STAGING is already forbidden in registrations,
+    /// including before private Storage existed. Use it only at root level.
+    fn private(&self, namespace: &Namespace) -> Result<PrivateDirs, Failure> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut fd = rustix::fs::openat(CWD, "/", flags, Mode::empty()).map_err(failure)?;
+        for (index, segment) in self.segments.iter().enumerate() {
+            if matches!(self.kind, RootKind::Local) && index + 1 == self.segments.len() {
+                make_private(&fd, segment)?;
+            }
+            fd =
+                rustix::fs::openat(&fd, segment.as_str(), flags, Mode::empty()).map_err(failure)?;
+        }
+        let root = Opened::of(fd).map_err(failure)?;
+        let reserved = private_child(&root, STAGING)?;
+        let base = private_child(&reserved, "private-v1")?;
+        let files = Arc::new(private_child(&base, namespace.as_str())?);
+        Ok(PrivateDirs { base, files })
     }
 
     /// What is wrong with the root now, if anything: `missing` or
@@ -2511,6 +2657,7 @@ impl Root {
             ancestors,
             marked_above,
         } = self.walk(beneath).map_err(|e| match e {
+            Walk::Reserved => Refused::Outside,
             Walk::Link => Refused::Link,
             Walk::NotADirectory => Refused::NotADirectory,
             Walk::Missing => Refused::Missing,
@@ -2677,7 +2824,16 @@ impl Root {
                 Err(Errno::NOTDIR) => return Err(Walk::NotADirectory),
                 Err(_) => return Err(Walk::Missing),
             };
-            current = Opened::of(fd).map_err(|_| Walk::Missing)?;
+            let next = Opened::of(fd).map_err(|_| Walk::Missing)?;
+            // Also reject aliases of the reserved subtree on case-insensitive
+            // filesystems, both at registration and when loading older rows.
+            if index == 0
+                && rustix::fs::statat(&current.fd, STAGING, AtFlags::SYMLINK_NOFOLLOW)
+                    .is_ok_and(|s| (s.st_dev, s.st_ino) == (next.dev, next.ino))
+            {
+                return Err(Walk::Reserved);
+            }
+            current = next;
             if index + 1 < beneath.len() {
                 ancestors.push((current.dev, current.ino));
                 marked_above |=

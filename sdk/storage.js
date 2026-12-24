@@ -1,6 +1,6 @@
-// A Storage Resource's handle (blackbox/CONTRACT.md, "Storage: Through the
+// A Storage handle (blackbox/CONTRACT.md, "Storage: Through the
 // SDK"): each call is exactly one host operation (`storage.head`, `.get`,
-// `.put`, `.delete`, `.list`) on `{ resource, as }`. Arguments of the wrong
+// `.put`, `.delete`, `.list`) on `{ resource, as }` or `{ own: true, as }`. Arguments of the wrong
 // type are a TypeError and nothing is sent; everything else (the key's
 // rules, the bounds) is the host's to decide, so that it is logged.
 //
@@ -281,12 +281,12 @@ function said(status, text, headers) {
     return new Response(text, { status, headers });
 }
 /**
- * The handle of the Storage Resource `name`, as `as`. `run(operation,
+ * The handle of a shared Resource or private files. `run(operation,
  * args)` makes one host operation and answers its `ok`, or rejects with
  * a `PlatformError`.
  */
-export function storageHandle(name, as, run) {
-    const target = (more) => ({ resource: name, as, ...more });
+export function storageHandle(scope, run) {
+    const target = (more) => ({ ...scope, ...more });
     const head = async (key) => {
         checkKey(key);
         const answered = await run("storage.head", target({ key }));

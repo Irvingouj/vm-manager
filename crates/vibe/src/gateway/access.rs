@@ -181,6 +181,10 @@ impl ResourceCalls {
         let user = deciding.id;
         let groups = deciding.groups;
         match target {
+            Resolved::Own if kind == ResourceKind::Storage => (
+                On::Private(facts.private_files(actor)),
+                (!activity.is_in_flight()).then(Refusal::no_request),
+            ),
             Resolved::Own => {
                 let decision = authz::decide(&Question {
                     request_in_flight: activity.is_in_flight(),
@@ -302,6 +306,7 @@ impl ResourceCalls {
 /// What a decided operation is on.
 pub(super) enum On {
     Own,
+    Private(crate::storage::directory::Namespace),
     Resource {
         name: String,
         /// `None` when not registered (then it was refused).
@@ -332,7 +337,7 @@ impl On {
     /// The Resource's name; `None` on the own database.
     pub(super) fn name(&self) -> Option<&str> {
         match self {
-            On::Own => None,
+            On::Own | On::Private(_) => None,
             On::Resource { name, .. } => Some(name),
         }
     }
@@ -341,7 +346,7 @@ impl On {
     /// operation that did not come to the check of a Grant.
     pub(super) fn through(&self) -> Option<&NamedView<'static>> {
         match self {
-            On::Own => None,
+            On::Own | On::Private(_) => None,
             On::Resource { through, .. } => through.as_ref(),
         }
     }
@@ -350,7 +355,7 @@ impl On {
     pub(super) fn label_actor(&self, actor: authz::Actor) -> Option<LabelActor> {
         match self {
             On::Own => Some(actor.into()),
-            On::Resource { .. } => None,
+            On::Resource { .. } | On::Private(_) => None,
         }
     }
 
@@ -366,7 +371,7 @@ impl On {
         log::report(&OperationLogFailed {
             application,
             resource: self.name(),
-            own_database: self.name().is_none(),
+            own_database: matches!(self, On::Own),
             error: error.to_string(),
         });
     }

@@ -24,7 +24,7 @@
 //! `own_db::HistoryRead` holds.
 
 use serde::Deserialize;
-use serde::de::{Deserializer, IgnoredAny, IntoDeserializer};
+use serde::de::{Deserializer, IntoDeserializer};
 use serde_json::Number;
 
 use crate::calendar::Timestamp;
@@ -154,13 +154,13 @@ impl Problem {
             }
             Self::Before => "`before` must be a change's id: a string of decimal digits",
             Self::StorageShape => {
-                "the arguments must be an object: { resource, as, key, body, content_type } or, for storage.get, { resource, as, key, range, only_if } or, for storage.list, { resource, as, prefix, delimiter, limit, cursor }, with no other member"
+                "use `own: true` instead of `resource` for private files; the arguments must be an object: { resource, as, key, body, content_type } or, for storage.get, { resource, as, key, range, only_if } or, for storage.list, { resource, as, prefix, delimiter, limit, cursor }, with no other member"
             }
             Self::StorageResource => {
                 "`resource` must be the name of a Storage Resource, as a string"
             }
             Self::StorageOwn => {
-                "`own` is not taken here: Storage is a Resource, named by `resource`"
+                "`own` must be exactly true for private files, and then no `resource` is given"
             }
             Self::FileKey => "`key` must be the file's key, as a string",
             Self::BodyMissing => "`body` must be given, or `null` for an empty file",
@@ -186,7 +186,7 @@ impl Problem {
             }
             Self::CursorType => "`cursor` must be a cursor a list answered, as a string",
             Self::CursorBad => {
-                "`cursor` must be a cursor a list of this Resource with this prefix and delimiter answered"
+                "`cursor` must be a cursor a list of this Storage namespace with this prefix and delimiter answered"
             }
         }
     }
@@ -292,10 +292,9 @@ fn history_own<'de, D: Deserializer<'de>>(d: D) -> Result<Given<Own>, D::Error> 
     own_as(d, Problem::HistoryOwn)
 }
 
-/// `own` of Storage: never taken.
-fn storage_own<'de, D: Deserializer<'de>>(d: D) -> Result<Given<()>, D::Error> {
-    IgnoredAny::deserialize(d)?;
-    Ok(Some(Err(Problem::StorageOwn)))
+/// Private files require the literal `true`.
+fn storage_own<'de, D: Deserializer<'de>>(d: D) -> Result<Given<Own>, D::Error> {
+    own_as(d, Problem::StorageOwn)
 }
 
 /// Who a statement runs as: the words of [`authz::Actor`].
@@ -828,8 +827,8 @@ member!(cursor_member, String, Problem::CursorType);
 struct KeyWireArgs {
     #[serde(default, deserialize_with = "storage_resource")]
     resource: Given<String>,
-    #[serde(rename = "own", default, deserialize_with = "storage_own")]
-    _own: Given<()>,
+    #[serde(default, deserialize_with = "storage_own")]
+    own: Given<Own>,
     #[serde(rename = "as", default, deserialize_with = "actor_member")]
     actor: Given<authz::Actor>,
     #[serde(default, deserialize_with = "key_member")]
@@ -1073,8 +1072,8 @@ fn only_if_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<Conditions>, 
 struct GetWireArgs {
     #[serde(default, deserialize_with = "storage_resource")]
     resource: Given<String>,
-    #[serde(rename = "own", default, deserialize_with = "storage_own")]
-    _own: Given<()>,
+    #[serde(default, deserialize_with = "storage_own")]
+    own: Given<Own>,
     #[serde(rename = "as", default, deserialize_with = "actor_member")]
     actor: Given<authz::Actor>,
     #[serde(rename = "key", default, deserialize_with = "key_member")]
@@ -1090,8 +1089,8 @@ struct GetWireArgs {
 struct PutWireArgs {
     #[serde(default, deserialize_with = "storage_resource")]
     resource: Given<String>,
-    #[serde(rename = "own", default, deserialize_with = "storage_own")]
-    _own: Given<()>,
+    #[serde(default, deserialize_with = "storage_own")]
+    own: Given<Own>,
     #[serde(rename = "as", default, deserialize_with = "actor_member")]
     actor: Given<authz::Actor>,
     #[serde(default, deserialize_with = "key_member")]
@@ -1107,8 +1106,8 @@ struct PutWireArgs {
 struct ListWireArgs {
     #[serde(default, deserialize_with = "storage_resource")]
     resource: Given<String>,
-    #[serde(rename = "own", default, deserialize_with = "storage_own")]
-    _own: Given<()>,
+    #[serde(default, deserialize_with = "storage_own")]
+    own: Given<Own>,
     #[serde(rename = "as", default, deserialize_with = "actor_member")]
     actor: Given<authz::Actor>,
     #[serde(default, deserialize_with = "prefix_member")]
@@ -1159,20 +1158,52 @@ pub enum Asked {
 
 /// The Storage arguments read.
 pub struct StorageArgs {
-    pub resource: String,
+    pub(super) target: FileTarget,
     pub actor: authz::Actor,
     pub asked: Asked,
 }
 
+pub(super) enum FileTarget {
+    Private,
+    Shared(String),
+}
+
+impl FileTarget {
+    fn read(resource: Given<String>, own: Given<Own>) -> Result<Self, Malformed> {
+        match (got(resource)?, got(own)?) {
+            (None, Some(Own)) => Ok(Self::Private),
+            (Some(name), None) => Ok(Self::Shared(name)),
+            (Some(_), Some(_)) => Err(Malformed(Problem::StorageOwn)),
+            (None, None) => Err(Malformed(Problem::StorageResource)),
+        }
+    }
+
+    pub(super) fn resolved(&self) -> Resolved<'_> {
+        match self {
+            Self::Private => Resolved::Own,
+            Self::Shared(name) => Resolved::Resource(name),
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn read_storage(shape: Shape, args: Args, cursors: &Sealer) -> Result<StorageArgs, Malformed> {
+    read_storage_for(shape, args, cursors, None)
+}
+
 /// Reads the arguments of a Storage operation of `shape`, strictly. `args`
 /// is moved in, and a put's text is moved on from it, never copied.
-pub fn read_storage(shape: Shape, args: Args, cursors: &Sealer) -> Result<StorageArgs, Malformed> {
+pub(super) fn read_storage_for(
+    shape: Shape,
+    args: Args,
+    cursors: &Sealer,
+    facts: Option<&super::request::Facts>,
+) -> Result<StorageArgs, Malformed> {
     match shape {
         Shape::Key | Shape::Delete => {
             let wire: KeyWireArgs = read(args.0, Problem::StorageShape)?;
-            let resource = got(wire.resource)?;
-            got(wire._own)?;
-            let actor = got(wire.actor)?;
+            let target = FileTarget::read(wire.resource, wire.own)?;
+            let actor = got(wire.actor)?.unwrap_or(authz::Actor::User);
             let key = got(wire.key)?;
             let operation = if shape == Shape::Delete {
                 Asked::Delete
@@ -1180,22 +1211,21 @@ pub fn read_storage(shape: Shape, args: Args, cursors: &Sealer) -> Result<Storag
                 Asked::Head
             };
             Ok(StorageArgs {
-                resource: resource.ok_or(Malformed(Problem::StorageResource))?,
-                actor: actor.unwrap_or(authz::Actor::User),
+                target,
+                actor,
                 asked: operation(key.ok_or(Malformed(Problem::FileKey))?),
             })
         }
         Shape::Get => {
             let wire: GetWireArgs = read(args.0, Problem::StorageShape)?;
-            let resource = got(wire.resource)?;
-            got(wire._own)?;
-            let actor = got(wire.actor)?;
+            let target = FileTarget::read(wire.resource, wire.own)?;
+            let actor = got(wire.actor)?.unwrap_or(authz::Actor::User);
             let file = got(wire.file)?;
             let range = got(wire.range)?;
             let conditions = got(wire.only_if)?;
             Ok(StorageArgs {
-                resource: resource.ok_or(Malformed(Problem::StorageResource))?,
-                actor: actor.unwrap_or(authz::Actor::User),
+                target,
+                actor,
                 asked: Asked::Get {
                     file: file.ok_or(Malformed(Problem::FileKey))?,
                     reading: Reading {
@@ -1207,18 +1237,16 @@ pub fn read_storage(shape: Shape, args: Args, cursors: &Sealer) -> Result<Storag
         }
         Shape::Put => {
             let wire: PutWireArgs = read(args.0, Problem::StorageShape)?;
-            let resource = got(wire.resource)?;
-            got(wire._own)?;
-            let actor = got(wire.actor)?;
+            let target = FileTarget::read(wire.resource, wire.own)?;
+            let actor = got(wire.actor)?.unwrap_or(authz::Actor::User);
             let key = got(wire.key)?;
             let body = got(wire.body)?;
             let content_type = got(wire.content_type)?;
-            let resource = resource.ok_or(Malformed(Problem::StorageResource))?;
             let key = key.ok_or(Malformed(Problem::FileKey))?;
             let body = body.ok_or(Malformed(Problem::BodyMissing))?;
             Ok(StorageArgs {
-                resource,
-                actor: actor.unwrap_or(authz::Actor::User),
+                target,
+                actor,
                 asked: Asked::Put {
                     key,
                     body,
@@ -1228,27 +1256,38 @@ pub fn read_storage(shape: Shape, args: Args, cursors: &Sealer) -> Result<Storag
         }
         Shape::List => {
             let wire: ListWireArgs = read(args.0, Problem::StorageShape)?;
-            let resource = got(wire.resource)?;
-            got(wire._own)?;
-            let actor = got(wire.actor)?;
+            let target = FileTarget::read(wire.resource, wire.own)?;
+            let actor = got(wire.actor)?.unwrap_or(authz::Actor::User);
             let prefix = got(wire.prefix)?;
             let delimiter = got(wire.delimiter)?;
             let limit = got(wire.limit)?;
             let cursor = got(wire.cursor)?;
-            let resource = resource.ok_or(Malformed(Problem::StorageResource))?;
             let prefix = prefix.unwrap_or_default();
             let delimiter = delimiter.unwrap_or(Delimiter::Unset);
             let after = match cursor {
                 None => None,
-                Some(cursor) => Some(
-                    cursors
-                        .open(&resource, &prefix, delimiter, &cursor)
-                        .ok_or(Malformed(Problem::CursorBad))?,
-                ),
+                Some(cursor) => {
+                    use crate::storage::cursor::Binding;
+                    let private;
+                    let binding = match &target {
+                        FileTarget::Shared(name) => Binding::Shared(name),
+                        FileTarget::Private => {
+                            private = facts
+                                .ok_or(Malformed(Problem::CursorBad))?
+                                .private_files(actor);
+                            Binding::Private(&private)
+                        }
+                    };
+                    Some(
+                        cursors
+                            .open(binding, &prefix, delimiter, &cursor)
+                            .ok_or(Malformed(Problem::CursorBad))?,
+                    )
+                }
             };
             Ok(StorageArgs {
-                resource,
-                actor: actor.unwrap_or(authz::Actor::User),
+                target,
+                actor,
                 asked: Asked::List {
                     prefix,
                     delimiter,

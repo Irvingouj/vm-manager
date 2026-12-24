@@ -492,7 +492,7 @@ pub(super) struct Work {
 impl Work {
     async fn run(self, own: Arc<OwnDatabases>) -> Said {
         let pool: Arc<Pool> = match &self.audit.target {
-            On::Resource { resource: None, .. } => {
+            On::Resource { resource: None, .. } | On::Private(_) => {
                 // Allowed means registered; this is not reached.
                 return Failed::unavailable().into();
             }
