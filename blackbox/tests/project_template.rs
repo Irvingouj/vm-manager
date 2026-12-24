@@ -340,8 +340,9 @@ fn a_new_project_is_an_application_as_it_stands() {
             "expected text/html, got {content_type:?}"
         );
         let page = response.text();
+        let text = html_text(&page);
         assert!(
-            html_text(&page).contains(id),
+            text.contains(id),
             "expected the page to greet the User by id {id:?}, got\n{page}"
         );
         if id.contains('<') {
@@ -350,6 +351,17 @@ fn a_new_project_is_an_application_as_it_stands() {
                 "expected the User's id written as text of the page, escaped for HTML, got\n{page}"
             );
         }
+        let (_, after_greeting) = text.split_once(id).unwrap();
+        assert!(
+            after_greeting
+                .split_once("src/index.ts")
+                .is_some_and(|(before_path, _)| before_path.to_lowercase().contains("edit")),
+            "expected an instruction to edit src/index.ts after the greeting, got\n{page}"
+        );
+        assert!(
+            page.contains("width=device-width") && page.contains("<style>"),
+            "expected a device-width viewport and an inline stylesheet, got\n{page}"
+        );
     }
 }
 
