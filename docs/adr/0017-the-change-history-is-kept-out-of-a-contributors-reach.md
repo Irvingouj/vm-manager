@@ -79,6 +79,12 @@ An Application trigger accepted by form 4 can already have the name `vm_capture_
 
 The host checks and repairs capture even when the digests match. A form 5 installation may already have replaced the previous baseline with the state it found, including incomplete capture. Form 6 cannot identify an earlier outside change from a baseline that has been overwritten or reconstruct changes that went uncaptured. Existing Change history is preserved.
 
+## Addendum: ordinary inheritance during a migration in form 6
+
+Postgres fires the row trigger on the physical child and the statement trigger on the table named by the UPDATE. Between migration statements the host follows ordinary inheritance from tables with history. On a new descendant it installs the row and statement UPDATE triggers and records their catalog tuples for the migration's integrity check. Other triggers wait until the migration ends.
+
+An UPDATE naming the existing parent consumes the child's pairs using the parent's columns and original key. An UPDATE naming the new child consumes its pairs without writing history: the [data-modifying `DELETE` in `WITH`](https://www.postgresql.org/docs/18/queries-with.html#QUERIES-WITH-MODIFYING) runs to completion even when the outbox insert selects no rows. Direct inserts also leave no history. From the next migration onward, a direct UPDATE uses the child's own columns and key. Discovery happens between statements; it cannot install a trigger between commands inside one `DO` block.
+
 ## Addendum: the transaction key in form 5
 
 Read-write setup uses [pg_current_xact_id()](https://www.postgresql.org/docs/18/functions-info.html#FUNCTIONS-PG-SNAPSHOT) for the top-level transaction id, together with the backend pid and transaction start. This avoids a cluster-wide lock snapshot for each key lookup, including those during a migration. Read-only transactions retain the virtual id. The check before commit still inspects locks for changes of authority or structure. The host's single-operation statement deadline covers key lookup, any stale connection replacement and execution. Commit and rollback keep their existing time bounds.

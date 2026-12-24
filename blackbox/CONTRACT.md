@@ -565,6 +565,7 @@ Every table an Application's migrations make, in any schema but `vm`, is capture
 - Inside a `DO` block that creates a partition, a parent insert or move must not acquire an extra insert from the final contents of the leaf. Direct writes to that leaf before the block ends can escape capture (issue #197); the final contents alone cannot reconstruct them.
 - A change that is rolled back leaves no history row; a history row is never left for a change that did not happen.
 - Rows a migration changes in a table that an earlier migration made are recorded with `actor` `migration`, `user_id` the Contributor who sent the Version, the migration's name, and no request. Except for partitions of a table with history as above, rows a migration puts into a table it makes itself are not recorded: that table's history begins when the migration ends.
+- An UPDATE naming an existing ordinary parent also records rows reached through a child created with `INHERITS` earlier in the same migration. Use the named parent's columns and original key. Direct inserts and updates on that new child still follow the new-table rule above and leave no pending pairs.
 - The runtime role may read `vm.history` (`SELECT`), so an Application can show its own history through `query`, under the usual limits. Whoever can use the Application can therefore read its history, as ADR 0005 says.
 
 ### A change with no identity fails
