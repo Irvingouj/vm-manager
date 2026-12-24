@@ -716,30 +716,33 @@ fn deletion_blocks_tool_source_commands_and_restore_keeps_verified_versions() {
     let second_sha = second["git_commit"].as_str().unwrap();
     let manifest = fs::read_to_string(project.dir.join("manifest.ts")).unwrap();
     let index = fs::read_to_string(project.dir.join("src/index.ts")).unwrap();
-    let reader = Client::new(&vm, Some(&alice()));
-    reader.init();
-    for (sha, note) in [(first_sha, None), (second_sha, Some("second"))] {
-        reader.ok(&["fetch", &reader.remote(&vm), sha]);
-        assert_eq!(reader.ok(&["rev-parse", "FETCH_HEAD"]), sha);
-        let shown_manifest = reader.git(&["show", &format!("{sha}:manifest.ts")]);
-        assert!(
-            shown_manifest.status.unwrap().success(),
-            "{}",
-            shown_manifest.stderr
-        );
-        assert_eq!(shown_manifest.stdout, manifest);
-        let shown_index = reader.git(&["show", &format!("{sha}:src/index.ts")]);
-        assert!(
-            shown_index.status.unwrap().success(),
-            "{}",
-            shown_index.stderr
-        );
-        assert_eq!(shown_index.stdout, index);
-        match note {
-            Some(text) => assert_eq!(reader.ok(&["show", &format!("{sha}:note.txt")]), text),
-            None => reader.denied(&["cat-file", "-e", &format!("{sha}:note.txt")]),
+    let verify_fetches = |vm: &Vm| {
+        let reader = Client::new(vm, Some(&alice()));
+        reader.init();
+        for (sha, note) in [(first_sha, None), (second_sha, Some("second"))] {
+            reader.ok(&["fetch", &reader.remote(vm), sha]);
+            assert_eq!(reader.ok(&["rev-parse", "FETCH_HEAD"]), sha);
+            let shown_manifest = reader.git(&["show", &format!("{sha}:manifest.ts")]);
+            assert!(
+                shown_manifest.status.unwrap().success(),
+                "{}",
+                shown_manifest.stderr
+            );
+            assert_eq!(shown_manifest.stdout, manifest);
+            let shown_index = reader.git(&["show", &format!("{sha}:src/index.ts")]);
+            assert!(
+                shown_index.status.unwrap().success(),
+                "{}",
+                shown_index.stderr
+            );
+            assert_eq!(shown_index.stdout, index);
+            match note {
+                Some(text) => assert_eq!(reader.ok(&["show", &format!("{sha}:note.txt")]), text),
+                None => reader.denied(&["cat-file", "-e", &format!("{sha}:note.txt")]),
+            }
         }
-    }
+    };
+    verify_fetches(&vm);
     let before = audit(
         &vm,
         &[
@@ -796,30 +799,7 @@ fn deletion_blocks_tool_source_commands_and_restore_keeps_verified_versions() {
             .json(),
         before
     );
-    let restored = Client::new(&vm, Some(&alice()));
-    restored.init();
-    for (sha, note) in [(first_sha, None), (second_sha, Some("second"))] {
-        restored.ok(&["fetch", &restored.remote(&vm), sha]);
-        assert_eq!(restored.ok(&["rev-parse", "FETCH_HEAD"]), sha);
-        let shown_manifest = restored.git(&["show", &format!("{sha}:manifest.ts")]);
-        assert!(
-            shown_manifest.status.unwrap().success(),
-            "{}",
-            shown_manifest.stderr
-        );
-        assert_eq!(shown_manifest.stdout, manifest);
-        let shown_index = restored.git(&["show", &format!("{sha}:src/index.ts")]);
-        assert!(
-            shown_index.status.unwrap().success(),
-            "{}",
-            shown_index.stderr
-        );
-        assert_eq!(shown_index.stdout, index);
-        match note {
-            Some(text) => assert_eq!(restored.ok(&["show", &format!("{sha}:note.txt")]), text),
-            None => restored.denied(&["cat-file", "-e", &format!("{sha}:note.txt")]),
-        }
-    }
+    verify_fetches(&vm);
     assert_eq!(
         vm.api_as(&dana())
             .get(&format!("/v1/applications/{APP}/pushes"))
