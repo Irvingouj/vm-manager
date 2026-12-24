@@ -388,6 +388,30 @@ Options:
   -h, --help           Print help
 ```
 
+### `vibe drift`
+
+```text
+Compare the serving Version with the last pull of each shared database.
+
+Contributors need a current Grant for details. Removed or retyped tables and columns are breaking. The report never stops serving.
+
+Usage: vibe drift [OPTIONS] <APPLICATION>
+
+Arguments:
+  <APPLICATION>
+          The Application, by name
+
+Options:
+      --after <AFTER>
+          Continue after the application:resource pair printed on the previous page
+
+      --json
+          Print exactly one JSON object on standard output
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
 ### `vibe go-back`
 
 ```text
@@ -787,6 +811,7 @@ Usage: vibe admin <COMMAND>
 Commands:
   connect-oidc      Connect OIDC, with the setup credential or as a Platform administrator signed in
   applications      List every Application of the installation, a page at a time: its Declared access, Contributors, sharing, whether it is disabled, and its usage over the last 30 days
+  drift             Report shared database drift for all serving Versions, including disabled Applications
   disable           Disable an Application: its address answers that it is disabled, requests in flight included, and none of its code runs, until it is enabled
   enable            Enable a disabled Application: it is served again by the Version that serves now
   operation-log     Read the Operation log, newest page first, filtered
@@ -937,6 +962,26 @@ Options:
       --limit <LIMIT>  How many Applications at most (1 to 100; 100 without it)
       --json           Print exactly one JSON object on standard output
   -h, --help           Print help
+```
+
+### `vibe admin drift`
+
+```text
+Report shared database drift for all serving Versions, including disabled Applications.
+
+Compare each build with the latest successful pull. A missing baseline means the platform cannot say whether the change is breaking.
+
+Usage: vibe admin drift [OPTIONS]
+
+Options:
+      --after <AFTER>
+          Continue after the application:resource pair printed on the previous page
+
+      --json
+          Print exactly one JSON object on standard output
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ### `vibe admin disable`
@@ -1510,6 +1555,7 @@ Commands:
   docs          Browse or search the offline Builder reference bundled with this tool
   deploy        Deploy the project: build it on this machine from its last commit, check it, and send it as the Application's new Version, which goes live at its address
   versions      The Application's Versions: each one's commit, when and by whom it was deployed, and which one serves
+  drift         Compare the serving Version with the last pull of each shared database
   go-back       Serve an earlier Version again, at once: the one before the serving Version, or --to <number>. Migrations are not undone
   logs          What the Application printed and the errors it did not catch, request by request; --follow prints new entries as they come
   request       Run the project on this machine, beside a private Postgres with an empty stand-in of each pulled Resource, and send it one request as a test User of vibe.dev.json (--as builder, --as outsider, ...)

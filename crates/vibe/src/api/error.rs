@@ -428,6 +428,9 @@ pub(crate) enum ApiError {
     /// `409`: the Version's migrations do not continue the previous one's.
     #[error("the migrations diverge")]
     Diverged,
+    /// `422`: the shared migration deadline expired before commit.
+    #[error("the Version's migrations timed out")]
+    MigrationTimedOut { serving: Option<u64> },
     /// `422`: a migration failed in the database.
     #[error("a migration failed")]
     MigrationFailed {
@@ -602,6 +605,7 @@ impl ApiError {
             Sent::Sent(_) => Self::Internal,
             Sent::Denied(why) => Self::denied_edit(why, Contributing::SendVersion),
             Sent::Diverged => Self::Diverged,
+            Sent::MigrationTimedOut { serving } => Self::MigrationTimedOut { serving },
             Sent::MigrationFailed {
                 migration,
                 code,
@@ -689,6 +693,7 @@ impl ApiError {
             | Self::InvalidResourceName
             | Self::ReservedName => StatusCode::BAD_REQUEST,
             Self::MigrationFailed { .. }
+            | Self::MigrationTimedOut { .. }
             | Self::MigrationRefused { .. }
             | Self::NotLoaded(_)
             | Self::StaticRefused(_)
@@ -747,6 +752,7 @@ impl ApiError {
             Self::NameTaken(_) => RefusalReason::NameTaken,
             Self::Diverged => RefusalReason::MigrationsDiverged,
             Self::MigrationFailed { .. } => RefusalReason::MigrationFailed,
+            Self::MigrationTimedOut { .. } => RefusalReason::MigrationTimedOut,
             Self::MigrationRefused { .. } => RefusalReason::MigrationRefused,
             Self::NotLoaded(refusal) => crate::load::refusal_reason(refusal.reason()),
             Self::StaticRefused(_) => RefusalReason::StaticRefused,
@@ -806,7 +812,7 @@ impl ApiError {
             ),
             Self::NoToolCredential => "this request was not signed in with a tool credential, so there is none to end: send it with the credential in `Authorization: Bearer`".to_owned(),
             Self::OidcNotConnected => "OIDC is not connected: a Platform administrator connects it with `vibe admin connect-oidc`".to_owned(),
-            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/secrets, /v1/applications/<name>/secrets/<binding>, /v1/applications/<name>/jobs, /v1/applications/<name>/jobs/<id>, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/versions/<number>/static, /v1/applications/<name>/static/missing, /v1/applications/<name>/static/files/<sha256>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/resources/<name>/location, /v1/outbound-hosts, /v1/outbound-hosts/<entry>, /v1/operation-log, /v1/administrators, /v1/groups, /v1/groups/<name>, /v1/groups/<name>/members, /v1/directory-groups, /v1/limits and /v1/limits/<name>".to_owned(),
+            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/secrets, /v1/applications/<name>/secrets/<binding>, /v1/applications/<name>/jobs, /v1/applications/<name>/jobs/<id>, /v1/applications/<name>/drift, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/versions/<number>/static, /v1/applications/<name>/static/missing, /v1/applications/<name>/static/files/<sha256>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/drift, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/resources/<name>/location, /v1/outbound-hosts, /v1/outbound-hosts/<entry>, /v1/operation-log, /v1/administrators, /v1/groups, /v1/groups/<name>, /v1/groups/<name>/members, /v1/directory-groups, /v1/limits and /v1/limits/<name>".to_owned(),
             Self::NoVersion => "no such Version: list the Application's Versions at /v1/applications/<name>/versions".to_owned(),
             Self::StandInSignIn => "this installation was started with --stand-in-sign-in, which cannot be on together with OIDC: start it without the stand-in to connect OIDC".to_owned(),
             Self::NoSecretKey(Sealing::ApplicationSecret) => "start the program with VIBE_SECRET_KEY before setting an Application Secret".to_owned(),
@@ -846,6 +852,11 @@ impl ApiError {
                 "a Group of the platform with this name exists: choose another name".to_owned()
             }
             Self::Diverged => "the Version's migrations do not begin with exactly the previous Version's (the same names and texts, in the same order): send the Application's whole history of migrations, with new ones only at the end".to_owned(),
+            Self::MigrationTimedOut { serving } => format!(
+                "the Version's pending migrations exceeded their shared limit of {} seconds: nothing was applied{}; check for lock waits or slow statements and send the Version again",
+                crate::own_db::MIGRATION_TIMEOUT.as_secs(),
+                still_serves(*serving)
+            ),
             Self::MigrationFailed { migration, code, serving, .. } => format!(
                 "the migration {migration:?} failed in the database ({code}): nothing was applied{}; correct it and send the Version again",
                 still_serves(*serving)

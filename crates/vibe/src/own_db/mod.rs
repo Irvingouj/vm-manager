@@ -674,11 +674,19 @@ fn unusable_of(name: &ApplicationName, number: i64, problem: NotServed) -> Arc<U
 }
 
 impl OwnDatabases {
-    /// Before the program serves: brings every ready own database to
-    /// [`FORM`] and closes its migration role (the program may have been
+    /// Before the program serves: provision Applications from before own
+    /// databases, then bring every ready own database to
+    /// [`FORM`] and close its migration role (the program may have been
     /// stopped while one was open). One that cannot be is logged and left
     /// out of form, so it is not served until it can be.
     pub async fn bring_to_form(&self) {
+        if self.vault.is_some()
+            && let Err(error) = self.provision_early_applications().await
+        {
+            log::report(&OwnDatabasesNotChecked {
+                error: error.to_string(),
+            });
+        }
         let prefix = self.prefix.as_str();
         let rows = self
             .platform
@@ -972,6 +980,7 @@ impl OwnDatabases {
             held.used = now;
             return Ok(Some(Arc::clone(&held.pool)));
         }
+        let role = Ident::quote(&names.runtime);
         // Copied: the pool owns its login, made once per pool, not per
         // operation.
         let target = Target::new(
@@ -989,7 +998,13 @@ impl OwnDatabases {
                 self.limits.clone(),
                 Arc::clone(&self.current),
             )
-            .with_identity_key(identity),
+            .with_identity_key(identity)
+            .with_runtime_login(provision::RestoreLogin {
+                platform: Arc::clone(&self.platform),
+                deriving: Arc::clone(&self.deriving),
+                known,
+                role,
+            }),
         );
         if pools.held.len() >= OWN_POOLS_HELD {
             let oldest = pools

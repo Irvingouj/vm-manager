@@ -115,18 +115,18 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `oplog`: the Operation log.
 - `tool_credentials`: the credentials the tool signs in to the API with.
 - `usage`: how many requests each User made of each Application, by day.
-- `structure`: the Structure puller, and `TableName` (`schema` and `name` of a table, written as the pair `[schema, name]`), which the Own-database provisioner and the tool name tables with.
+- `structure`: the Structure puller, and `TableName` (`schema` and `name` of a table, written as the pair `[schema, name]`), which the Own-database provisioner and the tool name tables with. `snapshot` summarizes the visible catalogs and compares two summaries by schema, relation and column. Only object names, relation kinds, positions and digests survive.
 - `setup`: the setup credential.
 - `own_db`: the Own-database provisioner and migrator. `first_difference` compares a recorded migration prefix with a Version or the project's migrations. `migrate::plan` pairs checked statements with the Version and rechecks the record under lock. `migrate` runs migration statements and tracks rewrites. `migrate::transaction` owns the transaction through rollback or verified commit and settlement. On a lost reply it checks the durable record under the migration lock. `structure` shares the digest-conditional settlement with restart recovery.
 - `resources`: the Resources and their Grants, in memory in step with the platform database. `GrantLevel` checks a level for its Resource. A setting consumes a `Confirmed` with that target and holder. Both surfaces write Grants under an `administrators::Approval`.
-- `registry`: keeps Applications, Contributors, Versions, the serving Version and static files. `static_files` stages files by name and sweeps files an hour after upload when no Version lists them. `ForRequest::Known` pairs the Application, Version selection and stop signal under the same registry lock. `visibility` decides access to details and sharing. `commands::Editor` admits a User for one list change, go-back or Version submission and records the outcome. `contributor` binds the rechecked User to the locked Application and transaction. Recording also requires continuity with the latest Version's migrations. `Registry::switch` requires the Platform administrator's approval.
+- `registry`: keeps Applications, Contributors, Versions, the serving Version and static files. `static_files` stages files by name and sweeps files an hour after upload when no Version lists them. `ForRequest::Known` pairs the Application, Version selection and stop signal under the same registry lock. `visibility` decides access to details and sharing. `commands::Editor` admits a User for one list change, go-back or Version submission and records the outcome. `contributor` binds the rechecked User to the locked Application and transaction. Recording also requires continuity with the latest Version's migrations. `Registry::switch` requires the Platform administrator's approval. `drift` selects serving Versions and their latest pulls in one query. `api::drift` checks access before comparing and again before answering. Bounds chosen by the agent: ten seconds per report, one pair of snapshots at a time per report, two pairs across the process, 16 MiB per stored snapshot. A busy comparison returns an unavailable response.
 - `static_serve`: the body of a static file, sent as it is read in chunks of at most 64 KiB through a bounded queue and a task the body owns: from the platform database a piece at a time (`vibe serve`), or from the project's disk (`Disk`, the local run's folder, read as it is at each request).
 - `groups`: the Groups of the platform as Platform administrators keep them: made, described, their members changed and removed with every entry that names them, each in one transaction, and put in the memories that decide by them (`platform_groups`, `administrators`, `resources`, `registry`) once committed.
 - `sent`: the body a response sends. `ResponseStream` keeps the original reader, source and length together. `SentStream` owns the sending and connection watchdog for Application and static responses.
 - `app_logs`: Logs and the bounded collector. `Observation` gives the writer only the request id, User id, Application, Version and collected records.
 - `oidc`: OIDC sign-in and sessions. Only a cookie checked for its Application produces a `Browser`.
 - `api_login`: authenticate an API caller, with the Authorization header taking precedence. A presented tool credential or the checked stand-in produces a `Manager`. A renewal by stored digest can return only the User. The installation gate issues an `Approval` only for a verified Platform administrator.
-- `resource_access`: Resource discovery, readings of Grants and authorized structure pulls. The holder recorded in the Operation log and the level shown to the User come from the same Grant decision. A database pull starts only with a place on that Resource and an entry in the log (ADR 0025).
+- `resource_access`: Resource discovery, readings of Grants and authorized structure pulls. The holder recorded in the Operation log and the level shown to the User come from the same Grant decision. A database pull starts only with a place on that Resource and an entry in the log (ADR 0025). After encoding succeeds, `pull` saves one snapshot per Resource and fingerprint for future builds and go-backs. The highest successful Operation log id wins when pulls overlap. Removing the Resource deletes its history.
 - `resource_changes`: a Platform administrator's registration, edit, removal, login replacement and change of directory. Commands borrow the gate's `Approval`. A checked connection keeps its target and its probe place. One recovery task settles uncertain Storage writes with the original directory claims (ADR 0022).
 - `opening`: the registry lookup and shared access decision for HTTP requests and Jobs. Pin a serving Version with its stop signal. Keep the original User and declaration together in the evidence for foreground enqueue.
 - `jobs`: durable User-bound Jobs (ADR 0044). The API and gateway share the same queue. `schedule::Every` checks recurring intervals. `model::Workflow` decides which transition is legal, the occurrence to continue and when to run. `store` maps rows and owns capacity, authority checks, leases and fenced writes. A committed start supplies an `Event` with the scheduled `Timestamp` until the Request runner asks for the engine message.
@@ -150,6 +150,18 @@ None. `structure_modules` requires this list to stay empty (ADR 0026).
 <!-- module-cycles:end -->
 
 ## Who owns which state
+
+`resource_access` saves at most 16 MiB per snapshot (bounds chosen by the agent).
+Disk use grows with distinct fingerprints; there is no expiry because an earlier
+Version can serve again. A drift report has a ten-second deadline and compares
+one pair at a time, with two comparisons at most across the process. A busy
+comparison slot counts until the worker exits, even after a timeout.
+
+Each snapshot keeps schema, relation and column names visible at pull time.
+A Platform administrator or a Contributor with a current Grant can therefore
+see a removed name that appeared only in the build snapshot. The report
+compares digests for expressions, types, constraints and enum definitions
+without disclosing their text.
 
 State that lives in memory beside the platform database, and the one module that may change it.
 

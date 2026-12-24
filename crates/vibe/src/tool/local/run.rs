@@ -1086,6 +1086,7 @@ async fn local_version(
                 ),
             ))
         }
+        Sent::MigrationTimedOut { .. } => Err(migration_timed_out(name)),
         Sent::MigrationFailed {
             migration,
             code,
@@ -1116,6 +1117,17 @@ async fn local_version(
         | Sent::StaticFileMissing { .. }
         | Sent::NoSecretKey => Err(tool_failed(name, "could not make the local Version", who)),
     }
+}
+
+pub(super) fn migration_timed_out(name: &str) -> Ending {
+    Ending::theirs(
+        Exit::Failed,
+        RefusalReason::MigrationTimedOut.word(),
+        &format!(
+            "The pending migrations exceeded their shared limit of {} seconds. Nothing was applied to the local own database. Check for lock waits or slow statements, then run {name} again",
+            crate::own_db::MIGRATION_TIMEOUT.as_secs()
+        ),
+    )
 }
 
 pub(super) fn migration_failed(migration: &str, code: &str, message: &str, name: &str) -> Ending {

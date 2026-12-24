@@ -17,3 +17,16 @@ Pulled definitions go stale, so there are two checks. A deploy pulls the current
 
 - An Application that wants one more column on a shared table cannot add it. It keeps the extra data in its own database and relates the two in code: there are no joins across an Application's own database and a shared one.
 - The deploy check protects only the Application being deployed, and only code that goes through the typed query path. Raw SQL is not covered. Applications already running are covered by the report, which in Milestone 1 informs and does not block.
+
+## Addendum: retaining evidence for the drift report
+
+A fingerprint identifies a structure but cannot explain a difference.
+Step 28 keeps one comparison snapshot per Resource and distinct fingerprint
+observed by a successful pull. A go-back can make an earlier Version serve
+again, and a deployment can use a previously pulled definition. For both
+reasons, the retention policy chosen by the agent keeps snapshots until
+Resource removal, independently of Operation log expiry. This trades
+[platform database space](../../deploy/README.md#shared-database-drift-history)
+for historical comparisons. The snapshot records visible object names and
+digests of structural properties. It gives the platform no right to change
+the shared database. An older Version's missing evidence stays unknown.

@@ -49,6 +49,7 @@ mod credential_file;
 mod data_loss;
 mod deploy;
 mod docs;
+mod drift;
 mod drizzle;
 mod generate;
 mod groups;
@@ -301,6 +302,11 @@ pub enum ToolCommand {
     /// The Application's Versions: each one's commit, when and by whom it
     /// was deployed, and which one serves.
     Versions(VersionsArgs),
+    /// Compare the serving Version with the last pull of each shared database.
+    ///
+    /// Contributors need a current Grant for details. Removed or retyped
+    /// tables and columns are breaking. The report never stops serving.
+    Drift(drift::ApplicationArgs),
     /// Serve an earlier Version again, at once: the one before the serving
     /// Version, or --to <number>. Migrations are not undone.
     GoBack(GoBackArgs),
@@ -636,6 +642,7 @@ pub fn run(command: ToolCommand) -> ExitCode {
         ToolCommand::Generate(args) => args.output.run(generate::generate(&args)),
         ToolCommand::Deploy(args) => args.output.run(deploy::deploy(&args)),
         ToolCommand::Versions(args) => args.output.run(versions::versions(&args)),
+        ToolCommand::Drift(args) => args.page.run(Some(&args.application)),
         ToolCommand::GoBack(args) => args.output.run_with_order(
             versions::go_back(&args),
             Some(&[

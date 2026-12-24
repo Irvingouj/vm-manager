@@ -1754,10 +1754,13 @@ fn refused(kept: &Kept, reply: &client::Reply, serving: Option<u64>) -> Ending {
         }
         (
             StatusCode::UNPROCESSABLE_ENTITY,
-            Some(RefusalReason::StaticRefused | RefusalReason::StaticFileMissing),
+            Some(
+                RefusalReason::MigrationTimedOut
+                | RefusalReason::StaticRefused
+                | RefusalReason::StaticFileMissing,
+            ),
         ) => {
-            // A Version made by another hand, or a file removed in between:
-            // not a person's to decide.
+            // A failure of the Version itself. Keep the installation's explanation.
             let mut ending = not_success(kept.at(), reply);
             ending.code = Exit::Failed.number();
             ending

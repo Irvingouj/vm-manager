@@ -125,6 +125,7 @@ mod admin;
 mod applications;
 mod commands;
 mod contributor;
+pub(crate) mod drift;
 mod memory;
 mod rows;
 mod static_files;

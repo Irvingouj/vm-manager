@@ -239,6 +239,10 @@ fn the_statement_check_applies_on_the_own_database() {
         ("truncate seeded", "kind-not-allowed"),
         ("drop table items", "kind-not-allowed"),
         ("set role none", "kind-not-allowed"),
+        (
+            "ALTER ROLE CURRENT_USER SET work_mem = '4MB'",
+            "kind-not-allowed",
+        ),
         ("", "kind-not-allowed"),
         (
             "select set_config('role', 'none', false)",
@@ -246,6 +250,7 @@ fn the_statement_check_applies_on_the_own_database() {
         ),
         ("select pg_terminate_backend(0)", "function-not-allowed"),
         ("select lo_from_bytea(0, 'x')", "function-not-allowed"),
+        ("SELECT lo_create(0)", "function-not-allowed"),
         ("select query from pg_stat_activity", "relation-not-allowed"),
     ];
     for actor in ACTORS {

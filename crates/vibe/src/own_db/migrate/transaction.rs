@@ -272,7 +272,7 @@ impl Commit {
             Some(Ok(())) => Self::Acknowledged,
             Some(Err(error)) if rejected(&error) => Self::RolledBack(failed(last, &error)),
             Some(Err(error)) => Self::Uncertain(unavailable(&error)),
-            None => Self::Uncertain(timed_out()),
+            None => Self::Uncertain(Problem::timed_out(steps::MIGRATE, super::MIGRATION_TIMEOUT)),
         }
     }
 }

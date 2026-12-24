@@ -49,12 +49,12 @@ impl super::OwnDatabases {
     /// The worker owns its place and password copies through all 4096
     /// rounds per role. Dropping the set aborts work still queued.
     pub(super) async fn verifiers<const N: usize>(
-        &self,
+        places: &Arc<tokio::sync::Semaphore>,
         secrets: [&Secret; N],
     ) -> Result<[HiddenText; N], Problem> {
         let failed = || Problem::internal(steps::VERIFIERS);
         let derive = async {
-            let place = Arc::clone(&self.deriving)
+            let place = Arc::clone(places)
                 .acquire_owned()
                 .await
                 .map_err(|_| failed())?;
@@ -86,6 +86,8 @@ pub(super) struct Known {
     pub(super) number: i64,
     pub(super) platform_password: Secret,
     pub(super) runtime_password: Secret,
+    /// Shared even across eviction and recreation of the runtime pool.
+    pub(super) repair: parking_lot::Mutex<Arc<tokio::sync::OnceCell<crate::executor::Repair>>>,
     /// Its keys, once read.
     pub(super) key: OnceLock<Arc<IdentityKey>>,
     /// Brought to [`FORM`], its migration role closed, in this program's
@@ -116,6 +118,7 @@ impl Known {
             number,
             platform_password,
             runtime_password,
+            repair: parking_lot::Mutex::default(),
             key: OnceLock::new(),
             in_form: AtomicBool::new(false),
             turn: tokio::sync::Mutex::new(()),

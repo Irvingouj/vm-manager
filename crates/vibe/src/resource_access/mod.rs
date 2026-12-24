@@ -190,6 +190,25 @@ impl Resources {
         discover(resource, user, &user.group_names(), &self.membership())
     }
 
+    /// After an asynchronous report read, decide again without waiting.
+    /// A replacement Resource with the same name grants no access to
+    /// observations of the removed Resource. Unknown Grants hide details.
+    pub(crate) fn may_see_structure(&self, user: &User, name: &ResourceName, id: i64) -> bool {
+        self.get(name.as_str()).is_some_and(|resource| {
+            resource.id() == id
+                && matches!(
+                    held(
+                        &resource,
+                        user,
+                        &user.group_names(),
+                        &self.membership(),
+                        |_| ()
+                    ),
+                    Ok(Some(()))
+                )
+        })
+    }
+
     pub(crate) async fn seen<'n>(
         &self,
         user: &User,

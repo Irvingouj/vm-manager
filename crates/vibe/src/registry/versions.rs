@@ -208,6 +208,7 @@ impl Registry {
             // "Shipping: When").
             Ok(()) => self.own.ship(name),
             Err(Problem::Diverged) => return Ok(Sent::Diverged),
+            Err(Problem::MigrationTimedOut) => return Ok(Sent::MigrationTimedOut { serving }),
             Err(Problem::Failed {
                 migration,
                 code,

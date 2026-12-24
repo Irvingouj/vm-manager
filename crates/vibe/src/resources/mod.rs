@@ -306,6 +306,10 @@ pub fn level_allowed(kind: ResourceKind, level: AccessLevel) -> bool {
 pub(crate) struct StandIns<'a>(&'a Arc<Resources>);
 
 impl Resources {
+    pub(crate) fn pull_database(&self) -> Arc<PlatformDatabase> {
+        Arc::clone(&self.database)
+    }
+
     pub(crate) fn stand_ins<'a>(
         self: &'a Arc<Self>,
         project: &'a crate::platform_db::project::Project,

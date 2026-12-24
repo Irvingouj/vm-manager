@@ -2,6 +2,26 @@
 
 These are the notes of changes on `main` that no release has shipped yet. When the next release is made, they move into `docs/releases/v<version>.md` (which `scripts/release-check.sh` requires) and this file is left with this heading and paragraph only (`docs/releasing.md`, step 3).
 
+## Shared database drift and platform database step 28
+
+Take a [cold backup](../../deploy/README.md#backing-up-and-restoring) before
+upgrading. Step 28 creates two empty tables in the platform database.
+It leaves existing Versions and shared databases untouched. To roll back
+after migration, restore the pre-upgrade backup with the old release.
+
+Run `vibe admin drift` for the installation or `vibe drift <application>`
+as a Contributor. Both accept `--json`. Contributors need a current Grant
+to see change details. The report never stops a serving Version.
+
+The report starts empty. A successful pull, including one during deployment,
+records the visible structure. If a Version's build fingerprint differs but
+its structure was never saved, the report shows the mismatch with unknown
+changes and severity. Versions without a fingerprint are skipped.
+
+Each distinct fingerprint per Resource adds up to 16 MiB of snapshot data.
+History remains until Resource removal. Allow for growth in both the
+platform database and its backups; see [sizing and retention](../../deploy/README.md#shared-database-drift-history).
+
 ## Signing in with the tool
 
 `vibe sign-in` and `vibe whoami` now show your name and email when available, followed by your User ID. Older installations still show the ID. The JSON output is unchanged.
@@ -17,6 +37,12 @@ New projects made with the default `vibe new` template have a mobile layout, lig
 ## Signing in
 
 When the identity provider sends you back, the browser leaves the platform’s callback address before showing a tool confirmation or a refusal such as “No such Application”. The provider’s `code` and `state` no longer appear in the address bar on those pages. If you reload a used link, start sign-in again from the Application or run `vibe sign-in` again.
+
+## Builders: own database migrations
+
+All pending migrations in a Version share 45 seconds, including time spent waiting for locks. If time runs out before commit, `vibe deploy` reports `migration-timed-out` (HTTP 422). The previous Version keeps serving. Check for lock waits and slow statements before trying again.
+
+If deployment stops after the database commits but before the platform records the Version, send the same Version again. The platform checks the migration record and skips migrations that already committed.
 
 ## Administrator guide
 
@@ -40,6 +66,12 @@ After updating the SDK, pass `history()` the table imported from
 declared copy throws `TypeError` at runtime even if its columns match.
 Lookups by `jsonb` primary key now match JSON values, including JSON `null`
 as a key property, separately from strings such as `"null"`.
+
+## Administrators: own database recovery
+
+When upgrading an installation that predates own databases, start with `VIBE_SECRET_KEY` configured. The platform creates an empty own database for each Application whose Versions all predate that feature and have no migrations. An interrupted setup resumes at the next start.
+
+If Postgres rejects an own database's runtime password, the platform restores the stored password and retries login once within the original connection deadline. This leaves shared database logins unchanged. Restrict network access to Postgres to the platform and trusted operators: a password the runtime role sets for itself can be used by anyone who knows it and can reach Postgres until it is replaced.
 
 ## Larger text on narrow screens
 

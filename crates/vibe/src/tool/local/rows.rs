@@ -54,8 +54,8 @@ use super::super::test_users::BUILDER;
 use super::super::wire::Notice;
 use super::postgres::{CONNECT_WAIT, HOST};
 use super::run::{
-    Live, Pg, Said, migration_failed, migration_refused, off_thread, own_database_unavailable,
-    read_failed,
+    Live, Pg, Said, migration_failed, migration_refused, migration_timed_out, off_thread,
+    own_database_unavailable, read_failed,
 };
 use super::standins::{self, Standin};
 use super::{PgFailed, database_failed};
@@ -959,6 +959,7 @@ async fn remake(
     )
     .await?;
     let problem = |problem: Problem| match problem {
+        Problem::MigrationTimedOut => migration_timed_out(name),
         Problem::Failed {
             migration,
             code,

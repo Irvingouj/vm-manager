@@ -121,6 +121,9 @@ pub enum Problem {
     /// had.
     #[error("the list does not begin with the migrations the own database has had")]
     Diverged,
+    /// The shared deadline expired before COMMIT was sent.
+    #[error("the Version's migrations timed out")]
+    MigrationTimedOut,
     /// A migration failed in the database; nothing was applied.
     #[error("a migration failed in the database ({code})")]
     Failed {
@@ -289,6 +292,7 @@ impl Problem {
     pub(super) fn step(&self) -> &'static str {
         match self {
             Self::Diverged => "the migrations diverged",
+            Self::MigrationTimedOut => "the Version's migrations timed out",
             Self::Failed { .. } => "a migration failed",
             Self::Refused { .. } => "a migration was refused",
             Self::Unavailable { step, .. } => step.words,

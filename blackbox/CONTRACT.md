@@ -194,6 +194,7 @@ An answer that is not a success is:
 | 409 | A Version's migrations do not continue the Application's earlier ones | `migrations-diverged` |
 | 413 | A body larger than 16 MiB (exactly 16 MiB is accepted) | `too-large` |
 | 422 | A Version's migration failed in the database | `migration-failed` |
+| 422 | The Version's migrations exhausted their shared time limit before commit | `migration-timed-out` |
 | 422 | A Version's migration breaks a rule of the platform's | `migration-refused` |
 | 408 | The body did not arrive in time | `timed-out` |
 | 503 | The platform database cannot be reached or did not answer in time | `unavailable` |
@@ -456,7 +457,9 @@ For an Application the platform numbers `n`, with `<p>` the platform database's 
 - The schema `vm` in an own database is the platform's: it may hold the platform's own tables and functions, which the runtime role cannot change. Everything the Application's migrations make is its own, by default in `public`.
 - Their passwords are the platform's own and never appear in an answer, a log record or an error message.
 - The platform needs only what `VIBE_DATABASE_URL`'s role was promised: creating databases and roles. It does not need a superuser.
-- What this does not close, because a role without superuser cannot close it or because it is the Application's own affair: every role of a Postgres instance may connect to `postgres` and `template1` unless the instance's owner revokes that; a role may change its own settings (`ALTER ROLE ... SET`) and create large objects; and a migration is the Contributors' own code, so one that creates a function running with its owner's rights gives the Application whatever that function does. The platform does not defend an Application's own database against its own Contributors.
+- Postgres may allow connections to `postgres` and `template1` until the instance owner revokes them. A password the runtime role sets for itself is useful only to someone who can reach the Postgres instance. Restrict that access to the platform and trusted operators.
+- Only when opening a new runtime connection to an own database, an authentication failure with SQLSTATE `28P01` triggers restoration of the runtime role's stored password. Concurrent opens share the repair. Retry login at most once, before any Application statement. The original connection deadline (5 seconds, or less when the caller stops earlier) covers both attempts and repair. A stopped caller stops waiting. A failed repair leaves the operation unavailable and a later open can recover. No other login error, statement failure or shared database triggers restoration. Never replay a statement or COMMIT. Neither the password nor its verifier appears in the program's log or answers.
+- The statement check refuses direct `ALTER ROLE` and large-object creation calls. Postgres still lets a role change its own settings and create large objects, including through functions running with the caller's rights. The platform has no superuser rights to revoke built-in privileges granted to `PUBLIC` by Postgres. The Operation log records the enclosing operation; Change history covers table rows and does not separately track role settings or large objects. The checks under “What a migration leaves behind” refuse migration-owned `SECURITY DEFINER` functions and check structure before runtime writes commit.
 - If an Application's first Version fails in a migration, the own database may already exist, empty. A sequence a failed migration advanced stays advanced, as in any Postgres transaction.
 
 ### Operations on the own database
@@ -475,6 +478,8 @@ env.VM.invoke("query",   { resource: "devops", sql, params })          // as bef
 - Everything else is as on a shared database: `query` runs in a read-only transaction and `execute` in a read-write one, as the runtime role; one statement; the statement check; the limits; the answers and errors; a connection returned only clean.
 - The identity label has a fourth setting, `vm.actor`: `user` or `application`. `vm.user` is the User in flight for both actors. It stays a label here too; what cannot be forged is `vm.identity()` ("Identity and Change history in the own database").
 - Before an Application's first Version there is no own database; there is also no Version to serve, so no operation can reach that state.
+- At startup with the installation key, provision an empty own database for an Application whose Versions all predate platform structure step 3 (which introduced own databases), with empty migration lists and no existing own database record. Preserve its Versions and serving selection. Resume an interrupted provisioning at the next start. Never infer an empty database from a missing record for a later Version or one with migrations.
+- If `vibe serve` fails before listening in the test rig, include a bounded tail of the server log from the Postgres instance selected for that platform database, including a private fixture. Mask credentials and omit SQL statements and parameters from this diagnostic.
 
 ### The operation `sql`
 
@@ -5700,6 +5705,8 @@ A running request keeps its Version's declaration across a deploy. A later call 
 
 Before any migration runs, validate the entire pending suffix of the Version's list. A plan belongs to that list. Recheck the recorded prefix under the migration lock before using the plan. A competing deployment cannot silently select a different migration with the same position. Each run has a single transaction owner and observes the migration deadline, including waits for locks. A learning run rolls back before a new run starts.
 
+After provisioning, all pending migrations of one Version share **45 seconds** (existing bound, refusal chosen by the agent). This includes waiting for the migration turn, validation, lock waits, learning runs and checks. Expiry before sending COMMIT cancels the work and answers `422 migration-timed-out` with a message naming the 45-second limit. No pending migration or Version is committed, the previous Version still serves and the next number remains available. Cleanup has separate bounds. Once COMMIT has been sent, the lost-reply rule below applies.
+
 A run can request commit only after applying and checking each migration, checking the record read back, preserving the pending structure and disabling the migration role's password in the transaction. Errors and cancellation keep the existing bounded cleanup, refusal text, Change history and previous serving Version guarantees. The separate timeout for closing the role still applies.
 
 The parser has an owner even when a migration exhausts its deadline. Bound outstanding parses to the same eight places as deployments. Do not start a ninth parse or let a late result apply any SQL.
@@ -5837,3 +5844,65 @@ When the website splits `deploy/README.md`, a fragment link still leads to
 the same section. Keep local fragments on the current page and link across
 pages to the generated destination under the configured base path, including
 `/` and `/vm-manager/`. Keep the repository guide's Markdown URLs unchanged.
+
+## The drift report (ADR 0004)
+
+Choices made by the agent for this ticket:
+
+- `GET /v1/admin/drift` (`vibe admin drift`) requires a Platform administrator
+  (`403 not-an-administrator` otherwise). `GET /v1/applications/<name>/drift`
+  (`vibe drift <name>`) has the same access and refusals as reading that
+  Application's Versions, including Group Contributors. Sharing alone gives
+  no access. Both commands accept `--json` (the API answer) and otherwise
+  describe the same findings in words, including breaking changes and gaps.
+- A successful shared database pull by any User records the visible structure
+  durably, including a deploy's pull. Compare the last successful observation
+  with the fingerprint recorded for each declared Postgres Resource of the
+  serving Version (including while disabled). Follow go-backs. Skip equal
+  fingerprints, missing Version fingerprints (including legacy Versions),
+  Storage, and Resources never observed. Never infer a baseline from a deploy
+  or change a Version. Reports make no external database calls and gate
+  neither deployment nor serving.
+- `200 {"entries":[{"application":"shop","version":1,"resource":"orders",
+  "built":"sha256:…","current":"sha256:…","breaking":true,
+  "changes":[{"schema":"public","table":"items","column":"price",
+  "change":"retyped","breaking":true}],"more":0}],"next":null}`.
+  By Application then Resource in byte order, ten entries per page.
+  `next` when more follow is the last pair as `application:resource`;
+  pass as `?after=` or `--after` (exclusive; malformed pairs refused).
+  The words give the continuation. At most 50 changes per entry, `more`
+  counts omitted changes; overall `breaking` covers all changes.
+- Match by schema, relation and column name. Report a whole relation once
+  (`column:null`) for addition or removal. `removed` and `retyped` (including
+  relation kind and printed column type changes) are breaking. `added` and
+  other fingerprint changes (`changed`, e.g. constraints, defaults, enums)
+  are informational. Identify the affected object, without expression text,
+  row data, credentials or objects absent from both visible structures.
+- Platform administrators see details. Other Contributors need a current
+  Grant at any level on that Resource for details. Without it, return the
+  entry with `current`, `changes`, `breaking` and `more` null. With access
+  but no saved baseline for that fingerprint (e.g. pre-upgrade or supplied
+  by a client), show `current` and leave the other three null. Explain
+  unavailable details in words. Never guess that an unknown change is safe.
+
+### Publishing a pull and upgrading an installation
+
+- Platform database step 28 creates empty `pulled_structures` and
+  `latest_pulls` tables. Startup applies it once. It neither contacts shared
+  databases nor rewrites Versions. After an upgrade the report stays empty
+  until a successful pull. An older Version with a different fingerprint
+  but no matching snapshot has unknown changes; one without a fingerprint
+  stays out of the report. A later pull of the exact build structure can
+  supply a missing baseline.
+- A successful database pull commits its snapshot, latest observation and
+  `allowed` completion of its own started Operation log entry together,
+  after encoding. Among overlapping successes the highest started entry id
+  wins. No refusal, failed catalog read, failed encoding, failed snapshot
+  write or failed log completion advances the observation or saves a new
+  baseline. A platform database write failure answers `503 unavailable`.
+  Attempt to mark a failed pull `failed` only while its entry is still
+  `unfinished`; if even that fails, emit `operation-log-unwritten`.
+- Success here means a committed platform operation. A lost commit reply
+  can give the caller `503` despite a durable `allowed` and its snapshot.
+  A disconnect after the read or a later failure writing local project
+  files cannot undo a commit. Never label a committed observation `failed`.

@@ -43,6 +43,7 @@ words! {
     MigrationsDiverged => "migrations-diverged",
     MigrationFailed => "migration-failed",
     MigrationRefused => "migration-refused",
+    MigrationTimedOut => "migration-timed-out",
     /// A bundle that does not load (`crate::load`, [`Self::of_load`]).
     LoadSyntaxError => "load-syntax-error",
     LoadNotDefined => "load-not-defined",
@@ -221,6 +222,7 @@ mod tests {
                 "migrations-diverged",
                 "migration-failed",
                 "migration-refused",
+                "migration-timed-out",
                 "load-syntax-error",
                 "load-not-defined",
                 "load-threw",

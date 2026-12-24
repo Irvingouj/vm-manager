@@ -177,7 +177,7 @@ impl Deployment<'_> {
 }
 
 fn timed_out() -> Problem {
-    Problem::timed_out(steps::MIGRATE, MIGRATION_TIMEOUT)
+    Problem::MigrationTimedOut
 }
 
 // A timeout still polls its inner future once when the deadline has
@@ -781,9 +781,8 @@ pub(super) fn changed<'a>(before: &'a CaptureState, after: &CaptureState) -> Opt
         .map(|r| r.table_name.as_str())
 }
 
-/// `work` until `deadline`; past it the statement running is cancelled and
-/// Postgres's answer to that awaited for [`CANCEL_GRACE`]. `None` when there
-/// was none, or the statement succeeded anyway: the time is up either way.
+/// Only an on-time reply counts. Drain cancellation for bounded cleanup:
+/// its SQLSTATE cannot replace the deadline or establish a COMMIT outcome.
 async fn within<T>(
     deadline: Instant,
     cancel: &CancelToken,
@@ -796,10 +795,8 @@ async fn within<T>(
     tokio::time::timeout(CANCEL_GRACE, cancel.cancel_query(NoTls))
         .await
         .ok();
-    match tokio::time::timeout(CANCEL_GRACE, work).await {
-        Ok(Err(error)) if error.as_db_error().is_some() => Some(Err(error)),
-        Ok(_) | Err(_) => None,
-    }
+    drop(tokio::time::timeout(CANCEL_GRACE, work).await);
+    None
 }
 
 log::record_type! {
