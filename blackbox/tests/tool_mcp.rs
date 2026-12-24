@@ -620,6 +620,8 @@ fn a_real_migration_timeout_preserves_the_serving_version_and_the_mcp_session() 
             "--project",
             project.dir.to_str().unwrap(),
             "--allow-source-upload",
+            "--confirm-source",
+            &deploy::source_target(&machine, &project.dir, None, &[]),
         ],
     );
     let error = &result["error"];
@@ -657,12 +659,39 @@ fn deploy_publishes_a_version_and_generation_consent_does_not_carry_over() {
     let project = notes_project(&machine, "mcp-notes", name);
     let dir = project.dir.to_str().unwrap();
     let args = ["--project", dir];
-    let upload = ["--project", dir, "--allow-source-upload"];
     let consent = "source-upload-confirmation-required";
+    let ask = |client: &mut Client, command: &str, args: &[&str]| {
+        let reply = client.refused(command, args);
+        assert_eq!(reply["error"]["reason"], consent);
+        let approval = reply["error"]["confirmation"].as_str().unwrap();
+        assert!(!approval.is_empty());
+        approval.to_owned()
+    };
+    let create = ask(&mut client, "vibe_deploy", &args);
+    assert!(create.starts_with("create-"));
     assert_eq!(
-        client.refused("vibe_deploy", &args)["error"]["reason"],
-        consent
+        ask(
+            &mut client,
+            "vibe_deploy",
+            &["--project", dir, "--allow-source-upload"]
+        ),
+        create
     );
+    assert_eq!(
+        ask(
+            &mut client,
+            "vibe_deploy",
+            &["--project", dir, "--confirm-source", &create]
+        ),
+        create
+    );
+    let upload = [
+        "--project",
+        dir,
+        "--allow-source-upload",
+        "--confirm-source",
+        &create,
+    ];
     assert_eq!(
         vm.api_as(&blackbox::people::dana())
             .get_application(name)
@@ -675,10 +704,18 @@ fn deploy_publishes_a_version_and_generation_consent_does_not_carry_over() {
     assert_eq!(first.git_commit, deploy::head(&project.dir));
     let history = client.ok("vibe_pushes", &[name]);
     assert_eq!(history["pushes"][0]["git_commit"], first.git_commit);
-    assert_eq!(
-        client.refused("vibe_push", &[name, "--project", dir])["error"]["reason"],
-        consent
-    );
+    let existing = ask(&mut client, "vibe_deploy", &upload);
+    assert!(!existing.starts_with("create-"));
+    let push = ask(&mut client, "vibe_push", &[name, "--project", dir]);
+    for extra in [
+        &["--allow-source-upload"][..],
+        &["--confirm-source", &push],
+        &deploy::source_flags(&create),
+    ] {
+        let mut flags = vec![name, "--project", dir];
+        flags.extend_from_slice(extra);
+        assert_eq!(ask(&mut client, "vibe_push", &flags), push);
+    }
     assert_eq!(client.ok("vibe_pushes", &[name]), history);
     assert_eq!(versions_of(&vm, name), (1, json!(1)));
     assert_eq!(
@@ -704,10 +741,14 @@ fn deploy_publishes_a_version_and_generation_consent_does_not_carry_over() {
     stopped.json_error(3, "data-loss");
     assert_eq!(client.refused("vibe_deploy", &args), stopped.json());
     assert_eq!(client.refused("vibe_deploy", &upload), stopped.json());
-    assert_eq!(
-        client.refused("vibe_deploy", &confirmed)["error"]["reason"],
-        consent
-    );
+    let current = ask(&mut client, "vibe_deploy", &confirmed);
+    assert_ne!(current, existing);
+    let mut stale = confirmed.to_vec();
+    stale.extend(deploy::source_flags(&existing));
+    assert_eq!(ask(&mut client, "vibe_deploy", &stale), current);
+    let mut stale_push = vec![name, "--project", dir];
+    stale_push.extend(deploy::source_flags(&push));
+    assert_ne!(ask(&mut client, "vibe_push", &stale_push), push);
     assert_eq!(client.ok("vibe_pushes", &[name]), history);
     assert_eq!(versions_of(&vm, name), (1, json!(1)));
     assert_eq!(
@@ -719,9 +760,21 @@ fn deploy_publishes_a_version_and_generation_consent_does_not_carry_over() {
         dir,
         "--allow-data-loss",
         "--allow-source-upload",
+        "--confirm-source",
+        &current,
     ];
     let second = Deployed::of(&successful_output(&client.ok("vibe_deploy", &both)));
     assert_eq!(second.version, 2);
+    assert_eq!(versions_of(&vm, name), (2, json!(2)));
+    let next = commit_all(&project.dir, "Push without deploying");
+    let approval = ask(&mut client, "vibe_push", &[name, "--project", dir]);
+    let mut push = vec![name, "--project", dir];
+    push.extend(deploy::source_flags(&approval));
+    assert_eq!(client.ok("vibe_push", &push)["git_commit"], next);
+    assert_eq!(
+        client.ok("vibe_pushes", &[name])["pushes"][0]["git_commit"],
+        next
+    );
     assert_eq!(versions_of(&vm, name), (2, json!(2)));
     client.finish();
 }

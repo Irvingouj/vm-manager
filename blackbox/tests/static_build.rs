@@ -4,9 +4,9 @@ use std::fs;
 
 use blackbox::api::assert_api_error;
 use blackbox::deploy::{
-    BUILDERS, Deployed, NOTES_WITH_TITLE_AND_TAGS_SCHEMA_TS, commit_all, deploy, deploy_in_words,
-    deploy_with_env, generated, git_ok, head, notes_project, own, project_tree, signed_in, status,
-    versions_of,
+    BUILDERS, Deployed, NOTES_WITH_TITLE_AND_TAGS_SCHEMA_TS, commit_all, deploy, deploy_approved,
+    deploy_approved_in_words, deploy_approved_with_env, generated, git_ok, head, notes_project,
+    own, project_tree, signed_in, status, versions_of,
 };
 use blackbox::people::dana;
 use blackbox::project::Report;
@@ -65,11 +65,7 @@ fn committed_executable_browser_script_runs_directly() {
     commit_all(&p.dir, "executable browser script");
     assert!(git_ok(&p.dir, &["ls-tree", "HEAD", "--", script]).starts_with("100755 "));
 
-    Deployed::of(&deploy(
-        &machine,
-        &p.dir,
-        &["--build-static", "--allow-source-upload"],
-    ));
+    Deployed::of(&deploy_approved(&machine, &p.dir, &["--build-static"]));
     vm.api_as(&dana().in_groups(&[BUILDERS]))
         .share_with_everyone(APP);
     assert_eq!(get(&vm, "/index.html").text(), "built");
@@ -185,10 +181,10 @@ fs.writeFileSync('public/.hidden','not carried');
     fs::create_dir_all(&cache).unwrap();
     fs::write(cache.join("cache-marker"), "local").unwrap();
     let before = project_tree(&p.dir);
-    let run = deploy_with_env(
+    let run = deploy_approved_with_env(
         &machine,
         &p.dir,
-        &["--build-static", "--allow-source-upload"],
+        &["--build-static"],
         &[
             ("NPM_TOKEN", "dummy"),
             ("AWS_SECRET_ACCESS_KEY", "dummy"),
@@ -230,12 +226,7 @@ fs.writeFileSync('public/.hidden','not carried');
     p.write(revision, "new");
     deploy(&machine, &p.dir, BUILD).json_error(1, "uncommitted-changes");
     let second = commit_all(&p.dir, "replace and delete chunks");
-    let words = deploy_in_words(
-        &machine,
-        &p.dir,
-        &["--build-static", "--allow-source-upload"],
-    )
-    .ok_text();
+    let words = deploy_approved_in_words(&machine, &p.dir, &["--build-static"]).ok_text();
     assert!(words.contains(&inventory(2, &second, "new")));
     let deleted = |path: &str| {
         let response = get(&vm, path);
@@ -264,7 +255,7 @@ console.error('private-child-output');
 process.exit(19);
 "#,
     );
-    Deployed::of(&deploy(&machine, &p.dir, &["--allow-source-upload"]));
+    Deployed::of(&deploy_approved(&machine, &p.dir, &[]));
     vm.api_as(&dana().in_groups(&[BUILDERS]))
         .share_with_everyone(APP);
     assert_eq!(get(&vm, "/index.html").text(), "prebuilt");
@@ -281,11 +272,7 @@ process.exit(19);
         &p,
         "const fs=require('fs'); fs.mkdirSync('public'); fs.writeFileSync('public/index.html','built');",
     );
-    Deployed::of(&deploy(
-        &machine,
-        &p.dir,
-        &["--build-static", "--allow-source-upload"],
-    ));
+    Deployed::of(&deploy_approved(&machine, &p.dir, &["--build-static"]));
     assert!(db.has_table("tags"));
     assert_eq!(get(&vm, "/index.html").text(), "built");
 }

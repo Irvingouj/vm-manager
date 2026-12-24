@@ -5963,7 +5963,15 @@ Choices made by the agent for this ticket:
   `GET /v1/applications/<name>/pushes` include `application_id`, the
   immutable positive integer. Carry the first id through preflight,
   publication and Version submission. Never substitute a later lookup.
-  The tool exposes the id and the native Git URL through `vibe pushes`.
+  `vibe pushes <name> --json` includes `application_id` and `git_url`,
+  the absolute HTTPS URL on the installation's API host.
+- `vibe source-target [--project <directory>] [--application <name>]
+  [--json]` previews the target without building, refreshing Resources,
+  creating an Application, publishing or contacting an external Git host.
+  With `--application` accept a plain Git repository. Otherwise use the
+  project's Application. JSON includes `application`, `git_commit` and
+  `confirmation`. Show the same approval scope as the command it previews.
+  The preview never grants permission to send source.
 - For every target require both `--allow-source-upload` and
   `--confirm-source <confirmation>` in the CLI and MCP. Return exit 3
   `source-upload-confirmation-required` and `error.confirmation` for
@@ -6027,7 +6035,8 @@ Choices made by the agent for this ticket:
   `application` and `git_commit`. A Contributor on another machine can
   clone, install dependencies, edit, commit and deploy the same Application.
 - `vibe pushes <name> [--json]` returns the latest 50 successful pushes,
-  newest first: `{ "application": "...", "pushes": [
+  newest first: `{ "application": "...", "application_id": 42,
+  "git_url": "https://api.example.org/v1/applications/example/git/42", "pushes": [
   { "git_commit": "...", "pushed_by": "<user id>", "pushed_at": "<RFC 3339>" }
   ] }`. Attribute the push to the signed-in User even when both author and
   committer say otherwise. Refused writes add no success and change no refs.

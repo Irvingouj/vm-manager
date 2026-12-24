@@ -15,7 +15,7 @@
 //! what it got or the refusal it got (`blackbox/src/local.rs`, `handler`),
 //! pulled by dana, whose Group holds a Grant on it.
 
-use blackbox::deploy::{commit_all, deploy, init_repository};
+use blackbox::deploy::{commit_all, deploy_approved, init_repository};
 use blackbox::holders::directory_group;
 use blackbox::local::{
     APP, BUILDER, Board, DEVOPS, FAILURE, LOADING_LINE, Local, OUTSIDER, Requested, TEXT_BODY,
@@ -157,11 +157,8 @@ fn as_outsider_the_refusal_is_the_one_the_deployed_application_gives() {
     // The same bundle deployed, asked by a User with no Grant.
     init_repository(board.dir());
     commit_all(board.dir(), "A board that reads devops");
-    let made = blackbox::deploy::Deployed::of(&deploy(
-        &board.local.machine,
-        board.dir(),
-        &["--allow-source-upload"],
-    ));
+    let made =
+        blackbox::deploy::Deployed::of(&deploy_approved(&board.local.machine, board.dir(), &[]));
     // Shared with everyone by its Contributor: the refusal compared is the
     // Resource's, not the 403 of who may open ("Contributors and sharing").
     blackbox::sharing::share_with_everyone_as_deployer(&board.scenario.vm, &made);

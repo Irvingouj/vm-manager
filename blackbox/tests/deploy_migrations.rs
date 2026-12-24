@@ -17,8 +17,8 @@ use blackbox::Vm;
 use blackbox::deploy::{
     BUILDERS, DataLossAtDeploy, Deployed, NOTES_WITH_TITLE_AND_COPY_SCHEMA_TS,
     NOTES_WITH_TITLE_AND_TAGS_SCHEMA_TS, NOTES_WITH_TITLE_REQUIRED_SCHEMA_TS, commit_all, deploy,
-    deploy_in_words, generated, hand_written, init_repository, notes_project, own, project_tree,
-    signed_in, versions_of,
+    deploy_approved, deploy_approved_in_words, deploy_in_words, generated, hand_written,
+    init_repository, notes_project, own, project_tree, signed_in, versions_of,
 };
 use blackbox::generate::{
     Generated, NOTES_WITH_TITLE_SCHEMA_TS, amount_schema, assert_data_loss_message,
@@ -47,7 +47,7 @@ fn a_versions_migrations_are_applied_and_each_deploy_names_those_it_added() {
     let project = notes_project(&machine, "deploy-migrations", "notes-board");
     let tags = journal_tags(&project.dir);
     assert_eq!(tags.len(), 2, "the harness's own check");
-    let first = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let first = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert_eq!(
         first.migrations_applied, tags,
         "expected `migrations_applied` to name the migrations this Version added, in order"
@@ -76,7 +76,7 @@ fn a_versions_migrations_are_applied_and_each_deploy_names_those_it_added() {
 
     let tags_table = generated(&machine, &project, NOTES_WITH_TITLE_AND_TAGS_SCHEMA_TS, &[]);
     commit_all(&project.dir, "tags");
-    let second = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let second = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert_eq!(second.version, 2);
     assert_eq!(
         second.migrations_applied,
@@ -87,7 +87,7 @@ fn a_versions_migrations_are_applied_and_each_deploy_names_those_it_added() {
     // A deploy with no new migration names none.
     project.write("README.md", "A change of no migration.\n");
     commit_all(&project.dir, "readme");
-    let third = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let third = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert_eq!(third.migrations_applied, Vec::<String>::new());
 }
 
@@ -96,7 +96,7 @@ fn a_destroying_migration_with_a_version_serving_is_asked_about_again_at_deploy(
     let vm = vm();
     let machine = signed_in(&vm);
     let project = notes_project(&machine, "deploy-data-loss", "losing-board");
-    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     // Allowed when it was generated; asked again at deploy.
     let dropping = generated(&machine, &project, NOTES_SCHEMA_TS, &["--allow-data-loss"]);
     commit_all(&project.dir, "drop title");
@@ -143,10 +143,10 @@ fn a_destroying_migration_with_a_version_serving_is_asked_about_again_at_deploy(
     );
 
     // Confirmed.
-    let deployed = Deployed::of(&deploy(
+    let deployed = Deployed::of(&deploy_approved(
         &machine,
         &project.dir,
-        &["--allow-data-loss", "--allow-source-upload"],
+        &["--allow-data-loss"],
     ));
     assert_eq!(deployed.version, 2);
     assert_eq!(
@@ -168,7 +168,7 @@ fn a_destroying_migration_in_the_first_deploy_is_not_asked_about() {
     let dropping = generated(&machine, &project, NOTES_SCHEMA_TS, &["--allow-data-loss"]);
     init_repository(&project.dir);
     commit_all(&project.dir, "made and dropped");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert_eq!(deployed.version, 1);
     assert_eq!(
         deployed.migrations_applied.last(),
@@ -184,7 +184,7 @@ fn a_hand_written_delete_or_truncate_is_rows_destroyed() {
     let vm = vm();
     let machine = signed_in(&vm);
     let project = notes_project(&machine, "deploy-rows", "rows-board");
-    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let tag = hand_written(
         &machine,
         &project,
@@ -205,10 +205,10 @@ fn a_hand_written_delete_or_truncate_is_rows_destroyed() {
     assert_eq!(versions_of(&vm, "rows-board"), (1, json!(1)));
 
     // Confirmed: the DELETE applies, Version 2 serves.
-    let deployed = Deployed::of(&deploy(
+    let deployed = Deployed::of(&deploy_approved(
         &machine,
         &project.dir,
-        &["--allow-data-loss", "--allow-source-upload"],
+        &["--allow-data-loss"],
     ));
     assert_eq!(deployed.version, 2);
     assert_eq!(deployed.migrations_applied, std::slice::from_ref(&tag));
@@ -224,11 +224,7 @@ fn a_hand_written_delete_or_truncate_is_rows_destroyed() {
     assert_eq!(loss.migrations[0].migration, truncating);
     assert_eq!(loss.migrations[0].destroys, vec![rows], "a TRUNCATE");
     assert!(loss.migrations[0].statements[0].contains("TRUNCATE"));
-    let run = deploy(
-        &machine,
-        &project.dir,
-        &["--allow-data-loss", "--allow-source-upload"],
-    );
+    let run = deploy_approved(&machine, &project.dir, &["--allow-data-loss"]);
     run.json_error(1, "migration-failed");
     let error = run.json()["error"].clone();
     assert_eq!(error["code"], json!("VM002"), "{}", run.describe());
@@ -243,7 +239,7 @@ fn an_update_that_copies_values_is_no_data_loss() {
     let vm = vm();
     let machine = signed_in(&vm);
     let project = notes_project(&machine, "deploy-copy", "copy-board");
-    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let added = generated(&machine, &project, NOTES_WITH_TITLE_AND_COPY_SCHEMA_TS, &[]);
     let copy = hand_written(
         &machine,
@@ -252,7 +248,7 @@ fn an_update_that_copies_values_is_no_data_loss() {
         "UPDATE \"notes\" SET \"copy\" = \"body\";\n",
     );
     commit_all(&project.dir, "copy body");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert_eq!(deployed.migrations_applied, [added.name, copy]);
     assert_eq!(
         own(&vm, "copy-board").column("SELECT copy FROM notes ORDER BY id"),
@@ -265,7 +261,7 @@ fn a_deployed_migration_whose_text_changed_is_migrations_diverged() {
     let vm = vm();
     let machine = signed_in(&vm);
     let project = notes_project(&machine, "deploy-diverged-text", "diverged-board");
-    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let first = journal_tags(&project.dir)[0].clone();
     let path = project.dir.join(format!("migrations/{first}.sql"));
     let mut text = fs::read_to_string(&path).unwrap();
@@ -297,7 +293,7 @@ fn a_deployed_migration_removed_with_its_journal_entry_is_migrations_diverged() 
     let vm = vm();
     let machine = signed_in(&vm);
     let project = notes_project(&machine, "deploy-diverged-gone", "gone-board");
-    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let tags = journal_tags(&project.dir);
     let seed = tags[1].clone();
     // The hand-written migration, its snapshot and its journal entry gone.
@@ -330,12 +326,12 @@ fn a_migration_that_fails_in_the_database_leaves_the_previous_version_serving() 
     let vm = vm();
     let machine = signed_in(&vm);
     let project = notes_project(&machine, "deploy-failing", "failing-board");
-    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     // `title` made NOT NULL over a row whose title is null.
     let tightened = generated(&machine, &project, NOTES_WITH_TITLE_REQUIRED_SCHEMA_TS, &[]);
     commit_all(&project.dir, "title required");
     let before = project_tree(&project.dir);
-    let run = deploy(&machine, &project.dir, &["--allow-source-upload"]);
+    let run = deploy_approved(&machine, &project.dir, &[]);
     let message = run.json_error(1, "migration-failed");
     let error = run.json()["error"].clone();
     assert_eq!(error["migration"], json!(tightened.name));
@@ -360,7 +356,7 @@ fn a_migration_that_fails_in_the_database_leaves_the_previous_version_serving() 
         Some(&json!(true)),
         "a deploy that did not create the Application has no `created: true`"
     );
-    deploy_in_words(&machine, &project.dir, &["--allow-source-upload"]).text_error(1);
+    deploy_approved_in_words(&machine, &project.dir, &[]).text_error(1);
     assert_eq!(versions_of(&vm, "failing-board"), (1, json!(1)));
     let page = vm.get_as(&dana().in_groups(&[BUILDERS]), "failing-board", "/");
     assert_eq!(page.status, 200, "{}", page.describe());
@@ -374,7 +370,7 @@ fn a_migration_that_fails_in_the_database_leaves_the_previous_version_serving() 
     git_reset_to_previous(&project);
     let failing = hand_written(&machine, &project, "divide", "SELECT 1 / 0;\n");
     commit_all(&project.dir, "divide by zero");
-    let run = deploy(&machine, &project.dir, &["--allow-source-upload"]);
+    let run = deploy_approved(&machine, &project.dir, &[]);
     run.json_error(1, "migration-failed");
     let error = run.json()["error"].clone();
     assert_eq!(error["migration"], json!(failing));
@@ -392,10 +388,10 @@ fn a_migration_the_platform_refuses_is_migration_refused_with_its_rule() {
     let vm = vm();
     let machine = signed_in(&vm);
     let project = notes_project(&machine, "deploy-refused", "refused-board");
-    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let committing = hand_written(&machine, &project, "commit_early", "COMMIT;\n");
     commit_all(&project.dir, "commit");
-    let run = deploy(&machine, &project.dir, &["--allow-source-upload"]);
+    let run = deploy_approved(&machine, &project.dir, &[]);
     run.json_error(1, "migration-refused");
     let error = run.json()["error"].clone();
     assert_eq!(
@@ -418,7 +414,7 @@ fn two_added_migrations_that_destroy_are_each_named_in_their_order() {
     let vm = vm();
     let machine = signed_in(&vm);
     let project = notes_project(&machine, "deploy-two-losses", "two-losses-board");
-    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let dropping = generated(&machine, &project, NOTES_SCHEMA_TS, &["--allow-data-loss"]);
     let deleting = hand_written(
         &machine,
@@ -455,10 +451,10 @@ fn two_added_migrations_that_destroy_are_each_named_in_their_order() {
     assert!(loss.migrations[1].statements[0].contains("DELETE FROM"));
     assert_eq!(versions_of(&vm, "two-losses-board"), (1, json!(1)));
 
-    let deployed = Deployed::of(&deploy(
+    let deployed = Deployed::of(&deploy_approved(
         &machine,
         &project.dir,
-        &["--allow-data-loss", "--allow-source-upload"],
+        &["--allow-data-loss"],
     ));
     assert_eq!(deployed.migrations_applied, [dropping.name, deleting]);
     let db = own(&vm, "two-losses-board");
@@ -486,7 +482,7 @@ fn deployed_amount(
     );
     init_repository(&project.dir);
     commit_all(&project.dir, "amount");
-    let first = Deployed::of(&deploy(machine, &project.dir, &["--allow-source-upload"]));
+    let first = Deployed::of(&deploy_approved(machine, &project.dir, &[]));
     assert_eq!(first.version, 1);
     assert_eq!(versions_of(vm, name), (1, json!(1)));
     project
@@ -519,10 +515,10 @@ fn a_narrowing_type_change_is_asked_about_at_deploy() {
         "text to varchar(10)",
     );
     assert_eq!(versions_of(&vm, "narrowing-board"), (1, json!(1)));
-    let deployed = Deployed::of(&deploy(
+    let deployed = Deployed::of(&deploy_approved(
         &machine,
         &project.dir,
-        &["--allow-data-loss", "--allow-source-upload"],
+        &["--allow-data-loss"],
     ));
     assert_eq!(deployed.version, 2);
 }
@@ -547,7 +543,7 @@ fn a_widening_type_change_is_not_asked_about() {
     );
     assert_eq!(widening.destroys, Vec::<Value>::new());
     commit_all(&project.dir, "widen amount");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert_eq!(deployed.version, 2);
     assert_eq!(deployed.migrations_applied, [widening.name]);
 }
@@ -595,10 +591,10 @@ fn each_type_change_is_judged_against_the_snapshot_of_the_migration_before_it() 
         &[type_change("public.notes", "amount", "bigint", "integer")],
         "bigint to integer, after integer to bigint",
     );
-    let deployed = Deployed::of(&deploy(
+    let deployed = Deployed::of(&deploy_approved(
         &machine,
         &project.dir,
-        &["--allow-data-loss", "--allow-source-upload"],
+        &["--allow-data-loss"],
     ));
     assert_eq!(deployed.migrations_applied, [widening.name, narrowing.name]);
 }
@@ -608,7 +604,7 @@ fn a_delete_in_a_with_is_rows_destroyed_and_one_in_a_string_or_a_comment_is_not(
     let vm = vm();
     let machine = signed_in(&vm);
     let project = notes_project(&machine, "deploy-with-delete", "with-delete-board");
-    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
 
     // Words only: in a string and in comments.
     let words = hand_written(
@@ -618,7 +614,7 @@ fn a_delete_in_a_with_is_rows_destroyed_and_one_in_a_string_or_a_comment_is_not(
         "-- DELETE FROM \"notes\";\n/* TRUNCATE \"notes\"; */\nSELECT 'DELETE FROM notes; TRUNCATE notes';\n",
     );
     commit_all(&project.dir, "words");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert_eq!(
         deployed.version, 2,
         "expected no question for DELETE in a string or a comment"
@@ -654,7 +650,7 @@ fn an_added_migration_the_parser_cannot_read_is_migration_unparseable() {
     let vm = vm();
     let machine = signed_in(&vm);
     let project = notes_project(&machine, "deploy-unparseable", "unparseable-board");
-    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     hand_written(&machine, &project, "broken", "CREATE TABLE ((( broken;\n");
     commit_all(&project.dir, "broken SQL");
     let before = project_tree(&project.dir);
@@ -671,7 +667,7 @@ fn a_migration_whose_text_is_not_utf_8_is_migrations_unreadable() {
     let vm = vm();
     let machine = signed_in(&vm);
     let project = notes_project(&machine, "deploy-not-utf8", "not-utf8-board");
-    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let made = Generated::made(
         &generate(&machine, &project.dir, &["--empty", "--name", "latin"]),
         &project.dir,
@@ -705,7 +701,7 @@ fn an_application_this_deploy_created_stays_when_its_version_is_not_taken() {
     );
     init_repository(&project.dir);
     commit_all(&project.dir, "a migration that fails");
-    let run = deploy(&machine, &project.dir, &["--allow-source-upload"]);
+    let run = deploy_approved(&machine, &project.dir, &[]);
     let message = run.json_error(1, "migration-failed");
     let error = run.json()["error"].clone();
     assert_eq!(error["created"], json!(true), "{}", run.describe());
@@ -756,7 +752,7 @@ fn an_application_this_deploy_created_stays_when_its_version_is_not_taken() {
     )
     .unwrap();
     commit_all(&project.dir, "corrected");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert!(!deployed.created, "expected `created` false the next time");
     assert_eq!(deployed.version, 1);
     assert_eq!(api.application("stays-board")["serving_version"], json!(1));
@@ -771,7 +767,7 @@ fn a_first_deploy_whose_migration_is_refused_names_no_serving_version_and_says_c
     let committing = hand_written(&machine, &project, "commit_early", "COMMIT;\n");
     init_repository(&project.dir);
     commit_all(&project.dir, "a migration the platform refuses");
-    let run = deploy(&machine, &project.dir, &["--allow-source-upload"]);
+    let run = deploy_approved(&machine, &project.dir, &[]);
     let message = run.json_error(1, "migration-refused");
     let error = run.json()["error"].clone();
     assert_eq!(

@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use blackbox::browser::{Step, describe_steps, set_cookies, url};
 use blackbox::connection::{Connection, SecretKey, hide};
-use blackbox::deploy::{Deployed, commit_all, deploy_with_env, init_repository};
+use blackbox::deploy::{Deployed, commit_all, deploy_approved_with_env, init_repository};
 use blackbox::oidc::Provider;
 use blackbox::own_tls::{CERT_VAR, KEY_VAR, Pair, body_lines, start_on_a_port};
 use blackbox::project::new_project_in_repository;
@@ -361,12 +361,8 @@ fn the_tool_deploys_the_template_and_follows_its_logs_over_the_programs_own_tls(
     let project = new_project_in_repository(&machine, name);
     init_repository(&project.dir);
     commit_all(&project.dir, "A new project");
-    let run = deploy_with_env(
-        &machine,
-        &project.dir,
-        &["--allow-source-upload"],
-        &[(ca_name, ca_value.as_str())],
-    );
+    let run =
+        deploy_approved_with_env(&machine, &project.dir, &[], &[(ca_name, ca_value.as_str())]);
     let deployed = Deployed::of(&run);
     assert_eq!(deployed.application, name);
     assert_eq!(deployed.version, 1);

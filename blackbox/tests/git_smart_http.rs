@@ -697,8 +697,13 @@ fn deletion_blocks_tool_source_commands_and_restore_keeps_verified_versions() {
             (first["git_commit"].as_str().unwrap(), "dana"),
         ],
     );
+    let listing = machine.run(&["pushes", APP, "--json"]).ok_json();
+    assert_eq!(listing["application_id"], before["application_id"]);
+    assert_eq!(listing["application"], before["application"]);
+    assert_eq!(listing["pushes"], before["pushes"]);
     project.write("note.txt", "withheld");
     commit_all(&project.dir, "withheld");
+    let consent = blackbox::deploy::source_target(&machine, &project.dir, Some(APP), &[]);
     admin::delete(&api, APP);
     let path = tool_path(&machine);
     for args in [
@@ -710,6 +715,8 @@ fn deletion_blocks_tool_source_commands_and_restore_keeps_verified_versions() {
             "--project",
             project.dir.to_str().unwrap(),
             "--allow-source-upload",
+            "--confirm-source",
+            &consent,
             "--json",
         ],
     ] {
@@ -723,7 +730,14 @@ fn deletion_blocks_tool_source_commands_and_restore_keeps_verified_versions() {
     let vm = vm.restart();
     assert_eq!(vm.api_as(&dana()).versions(APP), versions);
     let fresh = signed_in(&vm);
-    assert_eq!(fresh.run(&["pushes", APP, "--json"]).ok_json(), before);
+    assert_eq!(fresh.run(&["pushes", APP, "--json"]).ok_json(), listing);
+    assert_eq!(
+        vm.api_as(&dana())
+            .get(&format!("/v1/applications/{APP}/pushes"))
+            .expect_status(200)
+            .json(),
+        before
+    );
     let path = tool_path(&fresh);
     let cloned = fresh
         .run_into_files(

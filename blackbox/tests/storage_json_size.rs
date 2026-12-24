@@ -11,7 +11,7 @@
 use std::fs;
 use std::path::Path;
 
-use blackbox::deploy::{BUILDERS, Deployed, commit_all, deploy, init_repository};
+use blackbox::deploy::{BUILDERS, Deployed, commit_all, deploy, deploy_approved, init_repository};
 use blackbox::people::dana;
 use blackbox::project::{Report, check, checked_project};
 use blackbox::storage::{MARKETING, Storage};
@@ -136,7 +136,7 @@ fn a_storage_json_just_under_64_kib_with_a_long_contact_is_the_tools_for_all_thr
     Report::clean(&check(&machine, &project.dir));
     init_repository(&project.dir);
     commit_all(&project.dir, "pulled");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert_eq!(
         deployed.pulled,
         vec![json!({ "resource": MARKETING, "changed": false, "files": [] })],

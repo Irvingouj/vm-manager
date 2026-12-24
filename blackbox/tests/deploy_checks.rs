@@ -10,8 +10,8 @@
 use std::fs;
 
 use blackbox::deploy::{
-    BUILDERS, Deployed, IMPORTS_NOWHERE_TS, NOWHERE_DTS, commit_all, deploy, deploy_in_words,
-    deploy_project, init_repository, project_tree, signed_in,
+    BUILDERS, Deployed, IMPORTS_NOWHERE_TS, NOWHERE_DTS, commit_all, deploy, deploy_approved,
+    deploy_in_words, deploy_project, init_repository, project_tree, signed_in,
 };
 use blackbox::generate::{Generated, generate};
 use blackbox::people::dana;
@@ -236,7 +236,7 @@ fn a_project_checked_as_a_browser_is_deployed_with_the_same_note_as_the_check() 
     let project = deploy_project("deploy-check-browser-note", "older-board");
     project.write("tsconfig.json", OLD_TSCONFIG);
     commit_all(&project.dir, "the tsconfig.json of an earlier vibe new");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let checked = Report::passed(&check(&machine, &project.dir));
     let note = deployed.notes_for("browser-types");
     assert!(
@@ -317,7 +317,7 @@ fn a_version_over_16_mib_is_too_large_and_nothing_is_kept() {
     fs::write(project.dir.join(&made.file), sql).unwrap();
     init_repository(&project.dir);
     commit_all(&project.dir, "a large migration");
-    let run = deploy(&machine, &project.dir, &["--allow-source-upload"]);
+    let run = deploy_approved(&machine, &project.dir, &[]);
     run.json_error(1, "too-large");
     let api = scenario.vm.api_as(&dana().in_groups(&[BUILDERS]));
     let answer = api.get_application("large-board");

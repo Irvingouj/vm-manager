@@ -6,7 +6,7 @@ use std::fs;
 use blackbox::body::sha256_hex;
 use blackbox::deploy::{
     BUILDERS, Deployed, commit_all, deploy, deploy_in_words, deploy_project, deploy_with_env,
-    node_binary, signed_in, tool_path,
+    node_binary, signed_in, source_flags, source_target, tool_path,
 };
 use blackbox::load::{BOOM_TS, index_calling_boom};
 use blackbox::people::dana;
@@ -114,10 +114,11 @@ exec "$REAL_NODE" "$@""#;
     assert_eq!(fs::read_to_string(&calls).unwrap(), expected);
     fs::remove_file(&calls).unwrap();
     fs::remove_file(bin.join("bundle")).unwrap();
+    let confirmation = source_target(&machine, &project.dir, None, &[]);
     let sent = Deployed::of(&deploy_with_env(
         &machine,
         &project.dir,
-        &["--allow-source-upload"],
+        &source_flags(&confirmation),
         &env,
     ));
     assert_eq!(fs::read_to_string(&calls).unwrap(), expected);

@@ -13,8 +13,8 @@ use std::path::Path;
 
 use blackbox::Vm;
 use blackbox::deploy::{
-    BUILDERS, Deployed, commit_all, deploy, deploy_in_words, deploy_project, deploy_with_env,
-    git_ok, head, init_repository, path_without_git, project_tree, signed_in,
+    BUILDERS, Deployed, commit_all, deploy, deploy_approved, deploy_in_words, deploy_project,
+    deploy_with_env, git_ok, head, init_repository, path_without_git, project_tree, signed_in,
 };
 use blackbox::people::dana;
 use blackbox::project::{manifest_ts, write_checked};
@@ -184,7 +184,7 @@ fn ignored_files_do_not_count_and_the_version_records_head() {
     let commit = commit_all(&project.dir, "ignore logs");
     project.write("debug.log", "ignored\n");
     project.write("scratch/notes.txt", "ignored too\n");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert_eq!(deployed.git_commit, commit);
     assert_eq!(deployed.git_commit, head(&project.dir));
     let version = vm
@@ -263,7 +263,7 @@ fn a_project_in_a_sub_folder_of_a_repository_counts_only_its_own_folder() {
     // Outside the project's folder: changed and untracked. They do not count.
     root.write("README.md", "Changed outside the project.\n");
     root.write("other.txt", "Untracked outside the project.\n");
-    let deployed = Deployed::of(&deploy(&machine, &app, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &app, &[]));
     assert_eq!(deployed.version, 1);
     assert_eq!(
         deployed.git_commit, commit,

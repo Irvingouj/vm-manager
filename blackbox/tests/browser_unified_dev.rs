@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use blackbox::deploy::{Deployed, commit_all, deploy_with_env, init_repository};
+use blackbox::deploy::{Deployed, commit_all, deploy_approved_with_env, init_repository};
 use blackbox::dev::{Dev, STOP_WAIT, assert_nothing_left, listeners};
 use blackbox::firefox::{self, Firefox};
 use blackbox::http::{Acceptor, read_head_lossy};
@@ -406,10 +406,10 @@ fn locked_packages_run_in_firefox_through_hot_edits_and_a_static_deploy() {
     let (ca, file) = site.ca_env();
     let env = [(ca, file.as_str())];
     site.at.sign_in_tool_with(&local.machine, ADA, &args, &env);
-    let deployed = Deployed::of(&deploy_with_env(
+    let deployed = Deployed::of(&deploy_approved_with_env(
         &local.machine,
         &dir,
-        &["--build-static", "--allow-source-upload"],
+        &["--build-static"],
         &env,
     ));
     assert_eq!(deployed.git_commit, commit);

@@ -16,7 +16,7 @@
 use std::fs;
 use std::time::Duration;
 
-use blackbox::deploy::{Deployed, commit_all, deploy, init_repository};
+use blackbox::deploy::{Deployed, commit_all, deploy_approved, init_repository};
 use blackbox::dev::{Browser, Dev, html_unescaped, percent_decode, percent_encode};
 use blackbox::http::Response;
 use blackbox::local::{
@@ -691,11 +691,7 @@ fn on_an_installation_vm_test_user_is_a_path_like_any_other_given_to_the_code() 
     let board = Board::start("read", "read");
     init_repository(board.dir());
     commit_all(board.dir(), "A board");
-    let deployed = Deployed::of(&deploy(
-        &board.local.machine,
-        board.dir(),
-        &["--allow-source-upload"],
-    ));
+    let deployed = Deployed::of(&deploy_approved(&board.local.machine, board.dir(), &[]));
     let vm = &board.scenario.vm;
     // Shared with everyone by its Contributor: this test is about the
     // paths, not about who may open it ("Contributors and sharing").

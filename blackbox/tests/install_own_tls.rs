@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use blackbox::DOMAIN;
 use blackbox::browser::describe_steps;
-use blackbox::deploy::{Deployed, commit_all, deploy_with_env, init_repository};
+use blackbox::deploy::{Deployed, commit_all, deploy_approved_with_env, init_repository};
 use blackbox::install::{COMPOSE, DOCKER_WAIT, FrontDoor, Installed, OWN_TLS, READY_WAIT};
 use blackbox::own_tls::{Hello, TAKEN_WITHIN, fingerprint, served_fingerprint, shake};
 use blackbox::project::new_project_in_repository;
@@ -221,10 +221,10 @@ fn with_compose_own_tls_vibe_serves_https_itself_a_person_signs_in_and_a_replace
     let project = new_project_in_repository(&machine, APPLICATION);
     init_repository(&project.dir);
     commit_all(&project.dir, "A new project");
-    let run = deploy_with_env(
+    let run = deploy_approved_with_env(
         &machine,
         &project.dir,
-        &["--allow-source-upload"],
+        &[],
         &[("VIBE_CA_FILE", at.tool_ca_file())],
     );
     if run.code != Some(0) {

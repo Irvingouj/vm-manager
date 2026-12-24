@@ -12,8 +12,8 @@ use std::fs;
 use blackbox::api::marked_bundle;
 use blackbox::assert_api_error;
 use blackbox::deploy::{
-    BUILDERS, Deployed, NOTES_WITH_TITLE_AND_TAGS_SCHEMA_TS, commit_all, deploy, generated, git_ok,
-    hand_written, notes_project, own, signed_in, versions_of,
+    BUILDERS, Deployed, NOTES_WITH_TITLE_AND_TAGS_SCHEMA_TS, commit_all, deploy, deploy_approved,
+    generated, git_ok, hand_written, notes_project, own, signed_in, versions_of,
 };
 use blackbox::generate::{journal, journal_migrations};
 use blackbox::own_database::version_body_with_migrations;
@@ -34,10 +34,10 @@ fn after_going_back_a_deploy_applies_only_what_it_adds_to_the_latest_version() {
     let vm = vm();
     let machine = signed_in(&vm);
     let project = notes_project(&machine, "back-then-deploy", "back-board");
-    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let tags = generated(&machine, &project, NOTES_WITH_TITLE_AND_TAGS_SCHEMA_TS, &[]);
     commit_all(&project.dir, "tags");
-    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let gone = go_back(&machine, "back-board");
     assert_eq!(gone["serving_version"], 1, "{gone}");
     assert_eq!(gone["migrations_not_undone"], json!([tags.name]), "{gone}");
@@ -49,7 +49,7 @@ fn after_going_back_a_deploy_applies_only_what_it_adds_to_the_latest_version() {
         "INSERT INTO \"notes\" (\"body\") VALUES ('third');\n",
     );
     commit_all(&project.dir, "a third note");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert_eq!(
         deployed.version, 3,
         "expected the next Version numbered after the latest"
@@ -98,13 +98,13 @@ fn after_going_back_a_destroying_migration_the_latest_version_has_is_not_asked_a
     let vm = vm();
     let machine = signed_in(&vm);
     let project = notes_project(&machine, "back-no-question", "dropped-board");
-    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let dropping = generated(&machine, &project, NOTES_SCHEMA_TS, &["--allow-data-loss"]);
     commit_all(&project.dir, "drop title");
-    Deployed::of(&deploy(
+    Deployed::of(&deploy_approved(
         &machine,
         &project.dir,
-        &["--allow-data-loss", "--allow-source-upload"],
+        &["--allow-data-loss"],
     ));
     let gone = go_back(&machine, "dropped-board");
     assert_eq!(
@@ -115,7 +115,7 @@ fn after_going_back_a_destroying_migration_the_latest_version_has_is_not_asked_a
 
     project.write("README.md", "A change of no migration.\n");
     commit_all(&project.dir, "readme");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert_eq!(deployed.version, 3);
     assert_eq!(
         deployed.migrations_applied,
@@ -129,13 +129,13 @@ fn after_going_back_migrations_diverged_is_told_against_the_latest_version() {
     let vm = vm();
     let machine = signed_in(&vm);
     let project = notes_project(&machine, "back-diverged", "diverged-board");
-    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let first_commit = git_ok(&project.dir, &["rev-parse", "HEAD"])
         .trim()
         .to_owned();
     let tags = generated(&machine, &project, NOTES_WITH_TITLE_AND_TAGS_SCHEMA_TS, &[]);
     commit_all(&project.dir, "tags");
-    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     go_back(&machine, "diverged-board");
 
     // Give the same list to the tool and the API. Only the direct API

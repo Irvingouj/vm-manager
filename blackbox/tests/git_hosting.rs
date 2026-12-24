@@ -8,7 +8,7 @@ use blackbox::Vm;
 use blackbox::deploy::{
     AUTHOR, BUILDERS, DEPLOY_TIMEOUT, DataLossAtDeploy, Deployed, commit_all, deploy_args,
     deploy_project, git, git_binary, git_ok, hand_written, head, init_repository, notes_project,
-    signed_in, toplevel, versions_of,
+    signed_in, source_flags, source_target, toplevel, versions_of,
 };
 use blackbox::own_database::{Migration, OwnDatabase, version_body_with_migrations};
 use blackbox::own_tls::is_rfc3339;
@@ -62,6 +62,22 @@ fn push(machine: &Machine, dir: &Path, extra: &[&str]) -> Run {
     run(machine, &args)
 }
 
+fn approved_deploy(machine: &Machine, dir: &Path) -> Run {
+    deploy(
+        machine,
+        dir,
+        &source_flags(&source_target(machine, dir, None, &[])),
+    )
+}
+
+fn approved_push(machine: &Machine, dir: &Path) -> Run {
+    push(
+        machine,
+        dir,
+        &source_flags(&source_target(machine, dir, Some(APP), &[])),
+    )
+}
+
 fn clone_into(machine: &Machine, dir: &Path) -> Run {
     run(machine, &["clone", APP, dir.to_str().unwrap(), "--json"])
 }
@@ -98,7 +114,16 @@ fn history(machine: &Machine, expected: &[(&str, &str)]) -> Value {
             json!({"git_commit":commit, "pushed_by":who, "pushed_at":at})
         })
         .collect();
-    assert_eq!(body, json!({"application":APP, "pushes":entries}));
+    let id = body["application_id"].as_i64().unwrap();
+    assert!(id > 0);
+    let url = format!(
+        "https://api.{}/v1/applications/{APP}/git/{id}",
+        blackbox::DOMAIN
+    );
+    assert_eq!(
+        body,
+        json!({"application":APP, "application_id":id, "git_url":url, "pushes":entries})
+    );
     body
 }
 
@@ -126,7 +151,7 @@ fn another_contributor_clones_pushes_then_deploys_and_versions_survive_restart()
     let owner = signed_in(&vm);
     let project = deploy_project("hosted-first", APP);
     let first = head(&project.dir);
-    let initial = deploy(&owner, &project.dir, &[UPLOAD]);
+    let initial = approved_deploy(&owner, &project.dir);
     assert_eq!(Deployed::of(&initial).git_commit, first);
     let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
     contributors_ok(&api, &vm, APP, &add(&[user("alice")]));
@@ -141,7 +166,7 @@ fn another_contributor_clones_pushes_then_deploys_and_versions_survive_restart()
         git_ok(&dir, &["show", "-s", "--format=%an:%cn", "HEAD"]).trim(),
         format!("{AUTHOR}:{AUTHOR}")
     );
-    let pushed = push(&other, &dir, &[UPLOAD]);
+    let pushed = approved_push(&other, &dir);
     published(&pushed, &middle);
     assert_eq!(versions_of(&vm, APP), (1, json!(1)));
     let preview = owner.root().join("preview");
@@ -153,7 +178,7 @@ fn another_contributor_clones_pushes_then_deploys_and_versions_survive_restart()
 
     fs::write(dir.join("README.md"), "Deployed\n").unwrap();
     let last = commit_all(&dir, "Release");
-    let release = deploy(&other, &dir, &[UPLOAD]);
+    let release = approved_deploy(&other, &dir);
     let deployed = Deployed::of(&release);
     assert_eq!(deployed.version, 2);
     assert_eq!(deployed.git_commit, last);
@@ -213,7 +238,7 @@ fn sharing_and_revocation_deny_source_even_with_a_previous_checkout() {
     let vm = vm();
     let owner = signed_in(&vm);
     let project = deploy_project("hosted-access", APP);
-    let first = Deployed::of(&deploy(&owner, &project.dir, &[UPLOAD])).git_commit;
+    let first = Deployed::of(&approved_deploy(&owner, &project.dir)).git_commit;
     let before = history(&owner, &[(&first, "dana")]);
     let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
     let member = [user("alice")];
@@ -228,13 +253,15 @@ fn sharing_and_revocation_deny_source_even_with_a_previous_checkout() {
     assert_eq!(history(&other, &[(&first, "dana")]), before);
     fs::write(dir.join("private.txt"), "Revoked").unwrap();
     commit_all(&dir, "After revocation");
+    let prior = source_target(&other, &dir, Some(APP), &[]);
     contributors_ok(&api, &vm, APP, &remove(&member));
     refused(&other, &dir, 3, "not-a-contributor");
+    push(&other, &dir, &source_flags(&prior)).json_error(3, "not-a-contributor");
     assert_eq!(history(&owner, &[(&first, "dana")]), before);
     checkout(&owner, &owner.root().join("still-first"), &first);
 }
 
-fn asks_for_source(run: &Run) {
+fn asks_for_source(run: &Run) -> String {
     run.json_error(3, "source-upload-confirmation-required");
     let words = run.json()["error"].to_string().to_lowercase();
     for term in [
@@ -246,11 +273,50 @@ fn asks_for_source(run: &Run) {
         "ask",
         "builder",
         UPLOAD,
+        "--confirm-source",
+        blackbox::DOMAIN,
+        "dana",
     ] {
         assert!(words.contains(term), "missing {term} in {words}");
     }
     assert!(words.contains("whole") || words.contains("entire"));
     assert!(words.contains("reachable") || words.contains("ancestor"));
+    let reply = run.json();
+    let target = reply["error"]["confirmation"].as_str().unwrap();
+    assert!(!target.is_empty());
+    target.to_owned()
+}
+
+#[test]
+fn upload_flag_alone_cannot_create_an_application() {
+    let vm = vm();
+    let machine = signed_in(&vm);
+    let project = deploy_project("missing-create-target", APP);
+    let run = deploy(&machine, &project.dir, &[UPLOAD]);
+    vm.api_as(&dana()).get_application(APP).expect_status(404);
+    assert!(asks_for_source(&run).starts_with("create-"));
+}
+
+#[test]
+fn upload_flag_alone_cannot_publish_to_an_existing_application() {
+    let vm = vm();
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    owner.create_application(APP).expect_status(201);
+    let machine = signed_in(&vm);
+    let project = deploy_project("missing-existing-target", APP);
+    let pushed = push(&machine, &project.dir, &[UPLOAD]);
+    let deployed = deploy(&machine, &project.dir, &[UPLOAD]);
+    assert!(owner.versions(APP).is_empty());
+    assert_eq!(
+        owner
+            .get(&format!("/v1/applications/{APP}/pushes"))
+            .expect_status(200)
+            .json()["pushes"],
+        json!([])
+    );
+    for run in [pushed, deployed] {
+        assert!(!asks_for_source(&run).starts_with("create-"));
+    }
 }
 
 #[test]
@@ -258,17 +324,153 @@ fn root_deploy_and_push_each_need_explicit_source_consent() {
     let vm = vm();
     let machine = signed_in(&vm);
     let project = deploy_project("hosted-consent", APP);
-    asks_for_source(&deploy(&machine, &project.dir, &[]));
+    let request = deploy(&machine, &project.dir, &[]);
+    let create = asks_for_source(&request);
+    assert!(create.starts_with("create-"));
+    let message = request.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_lowercase();
+    assert!(message.contains("creat") && message.contains(&head(&project.dir)));
+    assert_eq!(
+        asks_for_source(&deploy(&machine, &project.dir, &[UPLOAD])),
+        create
+    );
+    assert_eq!(
+        asks_for_source(&deploy(
+            &machine,
+            &project.dir,
+            &["--confirm-source", &create]
+        )),
+        create
+    );
+    assert_eq!(source_target(&machine, &project.dir, None, &[]), create);
     asks_for_source(&deploy(&machine, &project.dir, &[LOSS]));
     assert_eq!(vm.api_as(&dana()).get_application(APP).status, 404);
-    let first = Deployed::of(&deploy(&machine, &project.dir, &[UPLOAD])).git_commit;
+    let first = Deployed::of(&deploy(&machine, &project.dir, &source_flags(&create))).git_commit;
+    let existing = asks_for_source(&deploy(&machine, &project.dir, &source_flags(&create)));
+    assert!(!existing.starts_with("create-"));
+    let ask = push(&machine, &project.dir, &[UPLOAD]);
+    let old = asks_for_source(&ask);
+    assert!(ask.stdout.contains(&first));
+    assert_eq!(
+        asks_for_source(&push(&machine, &project.dir, &["--confirm-source", &old])),
+        old
+    );
     project.write("private.txt", "Do not send yet");
     commit_all(&project.dir, "New work");
-    asks_for_source(&push(&machine, &project.dir, &[]));
-    asks_for_source(&deploy(&machine, &project.dir, &[]));
+    let next = asks_for_source(&push(&machine, &project.dir, &[]));
+    assert_ne!(next, old);
+    assert_eq!(
+        asks_for_source(&push(&machine, &project.dir, &source_flags(&old))),
+        next
+    );
+    let updated = asks_for_source(&deploy(&machine, &project.dir, &[]));
+    assert_ne!(existing, updated);
+    assert_eq!(
+        asks_for_source(&deploy(&machine, &project.dir, &source_flags(&existing))),
+        updated
+    );
     history(&machine, &[(&first, "dana")]);
     assert_eq!(versions_of(&vm, APP), (1, json!(1)));
     checkout(&machine, &machine.root().join("before-consent"), &first);
+}
+
+#[test]
+fn hosted_consent_identifies_the_installation_user_and_application_even_for_plain_git() {
+    let first = vm();
+    let second = vm();
+    let create = |site: &Vm| {
+        site.api_as(&dana().in_groups(&[BUILDERS]))
+            .create_application(APP)
+            .expect_status(201)
+            .json()["application_id"]
+            .clone()
+    };
+    assert_eq!(create(&first), create(&second));
+    let owner = first.api_as(&dana().in_groups(&[BUILDERS]));
+    contributors_ok(&owner, &first, APP, &add(&[user("alice")]));
+    owner.create_application("sibling").expect_status(201);
+    let project = TempProject::new("plain-source");
+    let dir = &project.dir;
+    init_repository(dir);
+    let commit = commit_all(dir, "plain repository");
+    let machine = signed_in(&first);
+    let target = source_target(&machine, dir, Some(APP), &[]);
+    let flags = source_flags(&target);
+    let sibling = source_target(&machine, dir, Some("sibling"), &[]);
+    assert_ne!(target, sibling);
+    assert_eq!(
+        asks_for_source(&push(&machine, dir, &source_flags(&sibling))),
+        target
+    );
+    for other in [
+        signed_in(&second),
+        signed_in_as(&first, &alice().in_groups(&[BUILDERS])),
+    ] {
+        let correct = source_target(&other, dir, Some(APP), &[]);
+        assert_ne!(target, correct);
+        let denied = push(&other, dir, &flags);
+        denied.json_error(3, "source-upload-confirmation-required");
+        assert_eq!(denied.json()["error"]["confirmation"], correct);
+        history(&other, &[]);
+    }
+    history(&machine, &[]);
+    published(&push(&machine, dir, &flags), &commit);
+    history(&machine, &[(&commit, "dana")]);
+}
+
+#[test]
+fn existing_approval_survives_restore_but_cannot_create_or_publish_to_a_replacement() {
+    use blackbox::admin;
+    use std::time::Duration;
+    let vm = admin::start();
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    owner.create_application(APP).expect_status(201);
+    let machine = signed_in(&vm);
+    let project = deploy_project("target-lifetime", APP);
+    let dir = &project.dir;
+    let original = source_target(&machine, dir, None, &[]);
+    let flags = source_flags(&original);
+    admin::delete(&owner, APP);
+    admin::restore(&vm, APP);
+    deploy(&machine, dir, &flags).ok_json();
+    commit_all(dir, "private change");
+    let old = source_target(&machine, dir, None, &[]);
+    let push_target = source_target(&machine, dir, Some(APP), &[]);
+    admin::delete(&owner, APP);
+    let vm = admin::restart_after_expiry(vm, APP);
+    let sql = admin::platform_sql(&vm);
+    blackbox::wait::until(
+        "Application name released",
+        Duration::from_secs(30),
+        Duration::from_millis(150),
+        || {
+            sql.value("SELECT 1 FROM applications WHERE name='hosted-board'")
+                .is_none()
+                .then_some(())
+        },
+    );
+    let machine = signed_in(&vm);
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let create = asks_for_source(&deploy(&machine, dir, &source_flags(&old)));
+    assert!(create.starts_with("create-"));
+    owner.get_application(APP).expect_status(404);
+    owner.create_application(APP).expect_status(201);
+    let replacement = source_target(&machine, dir, None, &[]);
+    assert_ne!(old, replacement);
+    for stale in [&old, &create] {
+        assert_eq!(
+            asks_for_source(&deploy(&machine, dir, &source_flags(stale))),
+            replacement
+        );
+    }
+    assert_ne!(
+        asks_for_source(&push(&machine, dir, &source_flags(&push_target))),
+        push_target
+    );
+    history(&machine, &[]);
+    assert!(owner.versions(APP).is_empty());
 }
 
 #[test]
@@ -285,7 +487,7 @@ fn recreated_project_has_a_distinct_upload_target_and_no_previous_receipts() {
     };
     let empty = target(&vm);
     let project = deploy_project("receipt-lifetime", APP);
-    deploy(&signed_in(&vm), &project.dir, &[UPLOAD]).ok_json();
+    approved_deploy(&signed_in(&vm), &project.dir).ok_json();
     let version = owner.get_version(APP, 1).expect_status(200).json();
     let mut body = version_body_with_migrations(
         &blackbox::fixture_bundle(blackbox::sharing::TRACED),
@@ -293,6 +495,8 @@ fn recreated_project_has_a_distinct_upload_target_and_no_previous_receipts() {
         &[],
     );
     body["git_commit"] = version["git_commit"].clone();
+    body["application_id"] = empty["application_id"].clone();
+    assert_eq!(version["source"]["application_id"], body["application_id"]);
     body["hosted_receipt"] = version["source"]["receipt"].clone();
     assert!(body["hosted_receipt"].is_string());
     admin::delete(&owner, APP);
@@ -308,7 +512,7 @@ fn recreated_project_has_a_distinct_upload_target_and_no_previous_receipts() {
         assert!(current.versions(APP).is_empty());
     };
     check();
-    push(&signed_in(&vm), &project.dir, &[UPLOAD]).ok_json();
+    approved_push(&signed_in(&vm), &project.dir).ok_json();
     check();
     assert_ne!(
         empty, new_empty,
@@ -321,7 +525,7 @@ fn the_receipt_matches_the_application_commit_and_user_before_migrations() {
     let vm = vm();
     let machine = signed_in(&vm);
     let project = deploy_project("hosted-receipt", APP);
-    let first = Deployed::of(&deploy(&machine, &project.dir, &[UPLOAD])).git_commit;
+    let first = Deployed::of(&approved_deploy(&machine, &project.dir)).git_commit;
     let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
     let other = vm.api_as(&alice().in_groups(&[BUILDERS]));
     let initial = owner.get_version(APP, 1).expect_status(200).json();
@@ -335,7 +539,7 @@ fn the_receipt_matches_the_application_commit_and_user_before_migrations() {
     owner.create_application(sibling).expect_status(201);
     project.write("README.md", "another pushed commit");
     let second = commit_all(&project.dir, "second");
-    published(&push(&machine, &project.dir, &[UPLOAD]), &second);
+    published(&approved_push(&machine, &project.dir), &second);
     let migration = Migration::new(
         "0000_receipt",
         &["CREATE TABLE receipt_check (id integer PRIMARY KEY);"],
@@ -353,6 +557,7 @@ fn the_receipt_matches_the_application_commit_and_user_before_migrations() {
         (&owner, sibling, &first, receipt),
         (&owner, APP, &first, invented.as_str()),
     ] {
+        body["application_id"] = owner.application(app)["application_id"].clone();
         body["git_commit"] = json!(commit);
         body["hosted_receipt"] = json!(presented);
         let refused = caller.send_version(app, &body);
@@ -370,6 +575,7 @@ fn the_receipt_matches_the_application_commit_and_user_before_migrations() {
 
     // The very same migration and pushed SHA are valid without a claim.
     body.as_object_mut().unwrap().remove("hosted_receipt");
+    body.as_object_mut().unwrap().remove("application_id");
     let answer = owner.send_version(APP, &body).expect_status(201).json();
     assert_eq!(answer["source"]["status"], "unverified");
     assert!(
@@ -392,7 +598,7 @@ fn clone_by_commit_selects_the_requested_tree_and_local_git_settings_cannot_redi
     let vm = vm();
     let machine = signed_in(&vm);
     let project = deploy_project("hosted-settings", APP);
-    let first = Deployed::of(&deploy(&machine, &project.dir, &[UPLOAD])).git_commit;
+    let first = Deployed::of(&approved_deploy(&machine, &project.dir)).git_commit;
     // This listener only counts attempted connections. It has no Git server,
     // credential helper, executable hook or connection to any other host.
     let trap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -418,7 +624,7 @@ fn clone_by_commit_selects_the_requested_tree_and_local_git_settings_cannot_redi
     );
     project.write("later.txt", "absent at the earlier tip");
     let last = commit_all(&project.dir, "later");
-    published(&push(&machine, &project.dir, &[UPLOAD]), &last);
+    published(&approved_push(&machine, &project.dir), &last);
     assert_eq!(
         trap.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
@@ -452,15 +658,25 @@ fn data_loss_comes_first_and_a_later_migration_failure_keeps_the_consented_push(
     let vm = vm();
     let machine = signed_in(&vm);
     let project = notes_project(&machine, "hosted-loss", APP);
-    let first = Deployed::of(&deploy(&machine, &project.dir, &[UPLOAD])).git_commit;
+    let first = Deployed::of(&approved_deploy(&machine, &project.dir)).git_commit;
     hand_written(&machine, &project, "empty_notes", "TRUNCATE \"notes\";\n");
     let next = commit_all(&project.dir, "Truncate notes");
     DataLossAtDeploy::of(&deploy(&machine, &project.dir, &[]));
-    DataLossAtDeploy::of(&deploy(&machine, &project.dir, &[UPLOAD]));
+    DataLossAtDeploy::of(&approved_deploy(&machine, &project.dir));
     asks_for_source(&deploy(&machine, &project.dir, &[LOSS]));
     history(&machine, &[(&first, "dana")]);
     checkout(&machine, &machine.root().join("before"), &first);
-    deploy(&machine, &project.dir, &[LOSS, UPLOAD]).json_error(1, "migration-failed");
+    deploy(
+        &machine,
+        &project.dir,
+        &[
+            LOSS,
+            UPLOAD,
+            "--confirm-source",
+            &source_target(&machine, &project.dir, None, &[]),
+        ],
+    )
+    .json_error(1, "migration-failed");
     assert_eq!(versions_of(&vm, APP), (1, json!(1)));
     history(&machine, &[(&next, "dana"), (&first, "dana")]);
     checkout(&machine, &machine.root().join("after"), &next);
@@ -488,7 +704,7 @@ fn subdirectory_consent_covers_deleted_files_but_no_unrelated_branch() {
 
     asks_for_source(&deploy(&machine, &app, &[]));
     assert_eq!(
-        Deployed::of(&deploy(&machine, &app, &[UPLOAD])).git_commit,
+        Deployed::of(&approved_deploy(&machine, &app)).git_commit,
         selected
     );
     let dest = machine.root().join("whole");
@@ -513,7 +729,7 @@ fn subdirectory_consent_covers_deleted_files_but_no_unrelated_branch() {
     let next = commit_all(&root.dir, "Another change");
     asks_for_source(&push(&machine, &app, &[]));
     history(&machine, &[(&selected, "dana")]);
-    published(&push(&machine, &app, &[UPLOAD]), &next);
+    published(&approved_push(&machine, &app), &next);
     let updated = machine.root().join("updated");
     checkout(&machine, &updated, &next);
     assert_eq!(
@@ -528,11 +744,11 @@ fn the_latest_fifty_pushes_leave_the_first_version_retrievable() {
     let vm = vm();
     let machine = signed_in(&vm);
     let project = deploy_project("hosted-history", APP);
-    let first = Deployed::of(&deploy(&machine, &project.dir, &[UPLOAD])).git_commit;
+    let first = Deployed::of(&approved_deploy(&machine, &project.dir)).git_commit;
     let mut commits = Vec::new();
     for n in 1..=50 {
         let commit = commit_all(&project.dir, &format!("Update {n}"));
-        published(&push(&machine, &project.dir, &[UPLOAD]), &commit);
+        published(&approved_push(&machine, &project.dir), &commit);
         commits.push(commit);
     }
     let expected: Vec<_> = commits.iter().rev().map(|c| (c.as_str(), "dana")).collect();

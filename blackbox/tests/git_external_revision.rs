@@ -250,6 +250,7 @@ fn denied(run: &Run) -> Value {
 enum Relay {
     CaptureVersion,
     Hosted,
+    ChangeId(&'static str, Arc<std::sync::atomic::AtomicBool>),
     LosePush(Arc<AtomicUsize>),
 }
 
@@ -290,7 +291,7 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
             .unwrap();
         let count = || match &mode {
             Relay::LosePush(receives) => receives.load(Ordering::SeqCst),
-            Relay::CaptureVersion | Relay::Hosted => 0,
+            Relay::CaptureVersion | Relay::Hosted | Relay::ChangeId(..) => 0,
         };
         let before = count();
         let answer = upstream.body(&body).send();
@@ -303,9 +304,32 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
             tx.try_send(json!({"status":answer.status})).unwrap();
             return;
         }
-        if method == "POST" && path == "/v1/applications/board/versions" {
+        if method == "POST" && path == VERSIONS {
             tx.try_send(serde_json::from_slice(&body).unwrap()).unwrap();
         }
+        // Change only the id in one successful reply. Record that the
+        // command reached this boundary so an earlier failure cannot pass.
+        let altered;
+        let payload = if let Relay::ChangeId(route, ref enabled) = mode
+            && enabled.load(Ordering::SeqCst)
+            && path == route
+            && (200..300).contains(&answer.status)
+            && (method == "POST" || path == PUSHES)
+        {
+            let mut reply = answer.json();
+            let target = if path == VERSIONS {
+                &mut reply["source"]
+            } else {
+                &mut reply
+            };
+            let id = target["application_id"].as_i64().unwrap();
+            target["application_id"] = json!(id + 1);
+            altered = serde_json::to_vec(&reply).unwrap();
+            tx.try_send(json!({"altered":route})).unwrap();
+            &altered[..]
+        } else {
+            answer.body()
+        };
         write!(client, "HTTP/1.1 {} Reply\r\n", answer.status).unwrap();
         for (name, value) in answer.headers() {
             if !matches!(
@@ -318,10 +342,10 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
         write!(
             client,
             "Connection: close\r\nContent-Length: {}\r\n\r\n",
-            answer.body().len()
+            payload.len()
         )
         .unwrap();
-        client.write_all(answer.body()).unwrap();
+        client.write_all(payload).unwrap();
     });
     let machine = Machine::new();
     let args = sign_in_args(proxy.address(), &dana().in_groups(&[BUILDERS]));
@@ -331,6 +355,45 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
 
 const SOURCE: &str = "/v1/applications/board/source";
 const PUSHES: &str = "/v1/applications/board/pushes";
+const VERSIONS: &str = "/v1/applications/board/versions";
+
+#[test]
+fn deploy_never_adopts_a_different_id_during_publication() {
+    const CREATE: &str = "/v1/applications";
+    for route in [CREATE, PUSHES, SOURCE, VERSIONS] {
+        let vm = admin::start();
+        let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+        if route != CREATE {
+            owner.create_application(APP).expect_status(201);
+        }
+        let project = deploy_project("changed-identity", APP);
+        let enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (proxy, machine, captured) = relay(&vm, Relay::ChangeId(route, Arc::clone(&enabled)));
+        let consent = blackbox::deploy::source_target(&machine, &project.dir, None, &[]);
+        enabled.store(true, Ordering::SeqCst);
+        let run = deploy(&machine, &project.dir, &approved(&consent));
+        drop(proxy);
+        assert!(
+            captured.into_iter().any(|event| event["altered"] == route),
+            "{route}: {}",
+            run.describe()
+        );
+        denied(&run);
+        let history = owner.get(PUSHES).expect_status(200).json();
+        let pushes = history["pushes"].as_array().unwrap();
+        // A reply changed after a successful write cannot undo that write.
+        assert_eq!(
+            pushes.len(),
+            usize::from(matches!(route, SOURCE | VERSIONS)),
+            "{route}"
+        );
+        assert_eq!(
+            owner.versions(APP).len(),
+            usize::from(route == VERSIONS),
+            "{route}"
+        );
+    }
+}
 
 #[test]
 fn creation_application_and_source_preflight_identify_the_same_application() {
@@ -628,6 +691,8 @@ impl Published {
         let source = vm.api_as(&dana().in_groups(&[BUILDERS])).versions(APP)[0]["source"].clone();
         private(&source.to_string());
         assert_eq!(source["status"], "external");
+        assert_eq!(source["application_id"], site.binding["application_id"]);
+        assert_eq!(submission["application_id"], source["application_id"]);
         assert_eq!(source["repository"], site.binding["repository"]);
         assert_eq!(source["ref"], format!("refs/heads/vibe/{}", head(dir)));
         let receipt = source["receipt"].as_str().unwrap();
@@ -732,8 +797,14 @@ fn token_rotation_fences_the_live_process_and_old_approval() {
     let fresh = signed_in(&current);
     denied(&push(&machine, dir, &approved(&stale)));
     assert_eq!(site.contacts(), before, "stale instance contacted Git");
-    denied(&push(&fresh, dir, &approved(&stale)));
+    let renewed = approval(&push(&fresh, dir, &approved(&stale)));
+    assert_ne!(renewed, stale);
     let consent = approval(&push(&fresh, dir, &[]));
+    assert_eq!(renewed, consent);
+    assert_eq!(
+        blackbox::deploy::source_target(&fresh, dir, Some(APP), &[]),
+        consent
+    );
     denied(&push(&machine, dir, &approved(&consent)));
     assert_eq!(site.contacts(), before);
     // A late starter presents the entire previously valid snapshot while
@@ -790,7 +861,7 @@ fn simultaneous_starts_leave_only_the_highest_revision_writable() {
     let winner = signed_in(&higher);
     let fresh = approval(&push(&winner, dir, &[]));
     denied(&push(&earlier, dir, &approved(&stale)));
-    denied(&push(&winner, dir, &approved(&stale)));
+    assert_eq!(approval(&push(&winner, dir, &approved(&stale))), fresh);
     match lower {
         Ok(vm) => {
             let losing = signed_in(&vm);
@@ -942,7 +1013,10 @@ fn removing_the_last_binding_keeps_the_revision_and_reenablement_needs_fresh_aut
     let empty = site.options(&json!({"revision":2,"bindings":[]}));
     let removed = Vm::start(&empty).restart();
     let machine = signed_in(&removed);
-    denied(&push(&machine, dir, &[UPLOAD]));
+    let refusal = denied(&push(&machine, dir, &[UPLOAD]));
+    if let Some(offered) = refusal["confirmation"].as_str() {
+        denied(&push(&machine, dir, &approved(offered)));
+    }
     denied(&push(&machine, dir, &approved(&old)));
     published.reject_write(&removed);
     drop(removed);
@@ -952,7 +1026,7 @@ fn removing_the_last_binding_keeps_the_revision_and_reenablement_needs_fresh_aut
     let enabled = site.bound(3);
     published.reject_write(&enabled);
     let current = signed_in(&enabled);
-    denied(&push(&current, dir, &approved(&old)));
+    assert_ne!(approval(&push(&current, dir, &approved(&old))), old);
     assert_eq!(site.contacts(), before);
     let fresh = approval(&deploy(&current, dir, &[]));
     deploy(&current, dir, &approved(&fresh)).ok_json();
@@ -984,9 +1058,15 @@ fn an_unconfigured_peer_reads_history_without_revoking_the_current_binding() {
         unverified.describe()
     );
     let other = signed_in(&peer);
-    denied(&push(&other, dir, &[UPLOAD]));
+    let refusal = denied(&push(&other, dir, &[UPLOAD]));
+    if let Some(offered) = refusal["confirmation"].as_str() {
+        denied(&push(&other, dir, &approved(offered)));
+    }
     denied(&push(&other, dir, &approved(&valid)));
-    denied(&deploy(&other, dir, &[UPLOAD]));
+    let refusal = denied(&deploy(&other, dir, &[UPLOAD]));
+    if let Some(offered) = refusal["confirmation"].as_str() {
+        denied(&deploy(&other, dir, &approved(offered)));
+    }
     assert_eq!(site.contacts(), before);
     active
         .api_as(&dana().in_groups(&[BUILDERS]))
@@ -1009,8 +1089,9 @@ fn two_current_contributors_cannot_trade_confirmations() {
     let dir = &project.dir;
     let a = approval(&push(&first, dir, &[]));
     let b = approval(&push(&second, dir, &[]));
-    denied(&push(&first, dir, &approved(&b)));
-    denied(&push(&second, dir, &approved(&a)));
+    assert_ne!(a, b);
+    assert_eq!(approval(&push(&first, dir, &approved(&b))), a);
+    assert_eq!(approval(&push(&second, dir, &approved(&a))), b);
     assert_eq!(site.contacts(), (0, 0));
     push(&first, dir, &approved(&a)).ok_json();
     push(&second, dir, &approved(&b)).ok_json();

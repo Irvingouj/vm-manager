@@ -486,7 +486,10 @@ fn consent_does_not_survive_a_commit_change_or_authorize_another_user() {
     let builder = Builder::new(&vm, &remote, &project);
     let stale = builder.ask("push", &[UPLOAD]);
     commit_all(&project.dir, "new tip");
-    refused(&builder.approved("push", &stale));
+    assert_ne!(
+        builder.ask("push", &[UPLOAD, "--confirm-source", &stale]),
+        stale
+    );
     let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
     let member = [user("alice")];
     share_ok(&owner, &vm, APP, &add(&member));
@@ -616,8 +619,13 @@ fn removed_binding_fails_closed_and_preexisting_hosted_source_remains_readable()
     let read_only = |instance: &Vm| {
         let reader = Builder::new(instance, &remote, &project);
         refused(&reader.approved("push", &approval));
-        refused(&reader.run("push", &[UPLOAD]));
-        refused(&reader.run("deploy", &[UPLOAD]));
+        for verb in ["push", "deploy"] {
+            let response = reader.run(verb, &[UPLOAD]);
+            refused(&response);
+            if let Some(offered) = response.json()["error"]["confirmation"].as_str() {
+                refused(&reader.approved(verb, offered));
+            }
+        }
         assert!(!native_push(instance, &project.dir));
         assert_eq!(reader.pushes().as_array().unwrap().len(), 1);
         let checkout = reader.machine.root().join("original");
@@ -674,7 +682,14 @@ fn deletion_restore_and_name_reuse_never_touch_the_external_repository() {
         },
     );
     let absent = Builder::new(&vm, &remote, &project);
-    refused(&absent.approved("deploy", &approval));
+    let denied = absent.approved("deploy", &approval);
+    denied.json_error(3, "source-upload-confirmation-required");
+    assert!(
+        denied.json()["error"]["confirmation"]
+            .as_str()
+            .unwrap()
+            .starts_with("create-")
+    );
     assert!(
         sql.value("SELECT id FROM applications WHERE name='board'")
             .is_none()
@@ -683,15 +698,27 @@ fn deletion_restore_and_name_reuse_never_touch_the_external_repository() {
     create_when_free(|| api.create_application(APP));
     assert_ne!(id_of(&vm), id);
     let replacement = Builder::new(&vm, &remote, &project);
-    refused(&replacement.approved("push", &approval));
+    let rejected = replacement.approved("push", &approval);
+    rejected.json_error(3, "source-upload-confirmation-required");
     assert_eq!(replacement.pushes(), json!([]));
-    replacement.run("push", &[UPLOAD]).ok_json();
+    let ask = replacement.run("push", &[UPLOAD]);
+    ask.json_error(3, "source-upload-confirmation-required");
+    let answer = ask.json();
+    let hosted = answer["error"]["confirmation"].as_str().unwrap();
+    assert_ne!(hosted, approval);
+    assert_eq!(rejected.json()["error"]["confirmation"], hosted);
+    replacement.approved("push", hosted).ok_json();
     assert_eq!(remote.front.accepted(), before);
     remote.only(&sha);
     // Same URL and commit, newly bound id. Only a new confirmation can work.
     let vm = remote.bind(vm, 2);
     let replacement = Builder::new(&vm, &remote, &project);
-    refused(&replacement.approved("push", &approval));
+    replacement
+        .approved("push", &approval)
+        .json_error(3, "source-upload-confirmation-required");
+    replacement
+        .approved("push", hosted)
+        .json_error(3, "source-upload-confirmation-required");
     assert_eq!(remote.front.accepted(), before);
     let fresh = replacement.ask("push", &[]);
     replacement.approved("push", &fresh).ok_json();

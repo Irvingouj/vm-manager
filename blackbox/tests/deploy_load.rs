@@ -7,7 +7,9 @@
 //! Red now: there is no `load` check, and the installation takes the
 //! bundle, so the deploy succeeds and the Application is made.
 
-use blackbox::deploy::{BUILDERS, commit_all, deploy, deploy_project, project_tree, signed_in};
+use blackbox::deploy::{
+    BUILDERS, commit_all, deploy, deploy_approved, deploy_project, project_tree, signed_in,
+};
 use blackbox::load::{BOOM_TS, assert_problem_members, index_calling_boom, index_with_top_level};
 use blackbox::people::dana;
 use blackbox::project::{Report, check};
@@ -77,7 +79,7 @@ fn the_installation_s_own_refusal_reaches_vm_deploy_with_the_project_s_position(
     let mut refused = None;
     for attempt in 0..TRIES {
         commit_all(&project.dir, &format!("try {attempt}"));
-        let run = deploy(&machine, &project.dir, &["--allow-source-upload"]);
+        let run = deploy_approved(&machine, &project.dir, &[]);
         if run.code == Some(0) {
             deployed += 1;
             continue;

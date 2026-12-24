@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use blackbox::admin;
 use blackbox::api::{marked_bundle, version_body_declaring};
 use blackbox::deploy::{
-    BUILDERS, Deployed, READS_INCIDENTS_TS, commit_all, deploy, init_repository, signed_in,
+    BUILDERS, Deployed, READS_INCIDENTS_TS, commit_all, deploy_approved, init_repository, signed_in,
 };
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE};
 use blackbox::people::{administrator, alice, rita};
@@ -742,7 +742,7 @@ fn a_deploy_pull_updates_other_applications_and_preserves_each_builds_baseline()
     commit_all(&project.dir, "initial structure");
     s.db.superuser()
         .batch("ALTER TABLE incidents ADD COLUMN region text");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let middle = &deployed.structures[RESOURCE];
     assert_ne!(*middle, built);
     let added = change("incidents", Some("region"), "added");

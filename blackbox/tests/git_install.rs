@@ -43,6 +43,9 @@ fn source_approval(path: &str) {
         .collect();
     for alternatives in [
         "--allow-source-upload",
+        "--confirm-source",
+        "commit",
+        "create-",
         "builder",
         "approv|consent|permission|ask|confirm",
         "history",

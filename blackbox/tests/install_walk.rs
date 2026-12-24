@@ -25,7 +25,7 @@
 
 use blackbox::DOMAIN;
 use blackbox::browser::{Browser, describe_steps};
-use blackbox::deploy::{Deployed, commit_all, deploy_with_env, init_repository};
+use blackbox::deploy::{Deployed, commit_all, deploy_approved_with_env, init_repository};
 use blackbox::install::{
     API_BODY_LIMIT, COMPOSE, DOCKER_WAIT, FrontDoor, Installed, assert_option, command_line, uid_of,
 };
@@ -401,10 +401,10 @@ fn installed_as_downloaded_a_person_signs_in_deploys_and_is_let_in_again_after_r
     let project = new_project_in_repository(&machine, APPLICATION);
     init_repository(&project.dir);
     commit_all(&project.dir, "A new project");
-    let run = deploy_with_env(
+    let run = deploy_approved_with_env(
         &machine,
         &project.dir,
-        &["--allow-source-upload"],
+        &[],
         &[("VIBE_CA_FILE", at.tool_ca_file())],
     );
     if run.code != Some(0) {

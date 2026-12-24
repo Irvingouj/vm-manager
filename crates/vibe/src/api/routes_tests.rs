@@ -425,20 +425,20 @@ const POLICY: [Policy; 53] = {
             others: User,
         },
         Policy {
-            uri: "/v1/applications/a/git/info/refs",
-            pattern: "/v1/applications/{name}/git/info/refs",
+            uri: "/v1/applications/a/git/1/info/refs",
+            pattern: "/v1/applications/{name}/git/{application_id}/info/refs",
             taken: &[("GET", User)],
             others: User,
         },
         Policy {
-            uri: "/v1/applications/a/git/git-upload-pack",
-            pattern: "/v1/applications/{name}/git/git-upload-pack",
+            uri: "/v1/applications/a/git/1/git-upload-pack",
+            pattern: "/v1/applications/{name}/git/{application_id}/git-upload-pack",
             taken: &[("POST", User)],
             others: User,
         },
         Policy {
-            uri: "/v1/applications/a/git/git-receive-pack",
-            pattern: "/v1/applications/{name}/git/git-receive-pack",
+            uri: "/v1/applications/a/git/1/git-receive-pack",
+            pattern: "/v1/applications/{name}/git/{application_id}/git-receive-pack",
             taken: &[("POST", User)],
             others: User,
         },
@@ -1035,7 +1035,7 @@ async fn a_body_past_its_bound_is_413_first_and_the_bound_is_16_mib_or_64_kib_by
         (Method::PUT, "/v1/resources/orders/connection"),
         (Method::PUT, "/v1/resources/orders/location"),
         (Method::GET, "/v1/admin/resources"),
-        (Method::GET, "/v1/applications/a/git/info/refs"),
+        (Method::GET, "/v1/applications/a/git/1/info/refs"),
         (Method::GET, "/v1/applications/a/pushes"),
     ] {
         for who in [ADA, ROOT] {

@@ -20,7 +20,8 @@ use blackbox::admin;
 use blackbox::api::marked_bundle;
 use blackbox::connection::{Connection, hide, setup_credential};
 use blackbox::deploy::{
-    BUILDERS, DEPLOY_TIMEOUT, Deployed, commit_all, deploy_with_env, init_repository, tool_path,
+    BUILDERS, DEPLOY_TIMEOUT, Deployed, commit_all, deploy_approved_with_env, init_repository,
+    tool_path,
 };
 use blackbox::oidc::Person;
 use blackbox::people::{administrator, alice, bob, dana, installer};
@@ -195,12 +196,8 @@ fn a_deploy_of_the_template_project_goes_over_https_from_the_credential_file_alo
     commit_all(&project.dir, "A new project");
     let before = behind.front.settled().len();
     let (ca_name, ca_value) = behind.ca_env();
-    let run = deploy_with_env(
-        &machine,
-        &project.dir,
-        &["--allow-source-upload"],
-        &[(ca_name, ca_value.as_str())],
-    );
+    let run =
+        deploy_approved_with_env(&machine, &project.dir, &[], &[(ca_name, ca_value.as_str())]);
     let deployed = Deployed::of(&run);
     assert_eq!(deployed.body["application"], name);
     assert_eq!(deployed.body["address"], format!("{name}.{DOMAIN}"));
@@ -252,6 +249,8 @@ fn deploy_links_use_the_saved_https_port_even_when_disabled() {
                 &[
                     "deploy",
                     "--allow-source-upload",
+                    "--confirm-source",
+                    &blackbox::deploy::source_target(&machine, &project.dir, None, &[(ca, &file)]),
                     "--project",
                     project.dir.to_str().unwrap(),
                 ],

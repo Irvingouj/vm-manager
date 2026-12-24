@@ -64,7 +64,7 @@ use std::time::Duration;
 use blackbox::DOMAIN;
 use blackbox::browser::{Browser, describe_steps};
 use blackbox::connection::SecretKey;
-use blackbox::deploy::{Deployed, commit_all, deploy_with_env, init_repository};
+use blackbox::deploy::{Deployed, commit_all, deploy_approved_with_env, init_repository};
 use blackbox::http::Response;
 use blackbox::install::{
     COMPOSE, DOCKER_WAIT, FrontDoor, Install, Installed, assert_option, command_line, command_of,
@@ -688,10 +688,10 @@ fn storage_mounted_read_write_the_file_a_request_puts_is_on_the_host_and_answere
     }
     init_repository(&project.dir);
     commit_all(&project.dir, "The fixture of Storage, as it is");
-    let run = deploy_with_env(
+    let run = deploy_approved_with_env(
         &machine,
         &project.dir,
-        &["--allow-source-upload"],
+        &[],
         &[("VIBE_CA_FILE", at.tool_ca_file())],
     );
     if run.code != Some(0) {
@@ -865,10 +865,10 @@ export default defineApp(manifest, {
     );
     init_repository(&project.dir);
     commit_all(&project.dir, "One own database, Storage and a static file");
-    let run = deploy_with_env(
+    let run = deploy_approved_with_env(
         &machine,
         &project.dir,
-        &["--allow-source-upload"],
+        &[],
         &[("VIBE_CA_FILE", at.tool_ca_file())],
     );
     assert_eq!(Deployed::of(&run).application, "recovery");

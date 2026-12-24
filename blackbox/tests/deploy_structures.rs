@@ -18,7 +18,8 @@ use std::path::Path;
 use blackbox::User;
 use blackbox::deploy::{
     BUILDERS, Deployed, READS_INCIDENTS_TS, assert_project_unchanged_but, commit_all, deploy,
-    deploy_in_words, fingerprint_in, init_repository, project_tree, signed_in, status,
+    deploy_approved, deploy_approved_in_words, fingerprint_in, init_repository, project_tree,
+    signed_in, status,
 };
 use blackbox::local::declaring;
 use blackbox::people::{dana, rita};
@@ -94,7 +95,7 @@ fn a_standin_sql_missing_while_the_structure_is_unchanged_stays_missing_after_a_
         .expect("expected the pull to have written resources/devops/standin.sql, to remove it");
     commit_all(&project.dir, "as pulled before the stand-ins");
     let before = project_tree(&project.dir);
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert_eq!(
         deployed.pulled,
         vec![json!({ "resource": "devops", "changed": false, "files": [] })],
@@ -129,7 +130,7 @@ fn an_unchanged_structure_is_pulled_again_and_nothing_is_written() {
     );
     let before = project_tree(&project.dir);
     let fingerprint = fingerprint_now(&scenario, &dana().in_groups(&[BUILDERS]), "devops");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert_eq!(
         deployed.pulled,
         vec![
@@ -188,7 +189,7 @@ fn a_structure_changed_so_the_code_still_type_checks_is_written_and_built_agains
         "changed-board",
         &[("devops", "read")],
     );
-    let first = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let first = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let old = fingerprint_now(&scenario, &dana().in_groups(&[BUILDERS]), "devops");
     assert_eq!(first.structures, json!({ "devops": old }));
 
@@ -210,7 +211,7 @@ fn a_structure_changed_so_the_code_still_type_checks_is_written_and_built_agains
         .modified()
         .unwrap();
     let before = project_tree(&project.dir);
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert_eq!(deployed.version, 2);
     assert_eq!(deployed.pulled.len(), 1, "{}", deployed.run.describe());
     assert_eq!(deployed.pulled[0]["resource"], json!("devops"));
@@ -297,7 +298,7 @@ fn a_structure_changed_so_the_code_still_type_checks_is_written_and_built_agains
         .db
         .superuser()
         .batch("ALTER TABLE incidents ADD COLUMN zone text");
-    let text = deploy_in_words(&machine, &project.dir, &["--allow-source-upload"]).ok_text();
+    let text = deploy_approved_in_words(&machine, &project.dir, &[]).ok_text();
     let flat = squashed(&text).to_lowercase();
     assert!(
         text.contains("resources/devops/schema.ts") && flat.contains("commit"),
@@ -318,7 +319,7 @@ fn a_structure_the_code_no_longer_type_checks_against_fails_the_deploy_and_stays
         "incompatible-board",
         &[("devops", "read")],
     );
-    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     scenario
         .db
         .superuser()
@@ -422,7 +423,7 @@ fn a_resource_the_user_holds_no_grant_on_is_used_as_pulled_with_a_warning() {
         .superuser()
         .batch("ALTER TABLE incidents ADD COLUMN region text");
     let before = project_tree(&project.dir);
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert_eq!(
         deployed.structures,
         json!({ "devops": pulled }),
@@ -481,7 +482,7 @@ fn a_grant_below_the_declared_level_warns_as_the_check_does_and_goes_on() {
         "viewing-board",
         &[("devops", "read")],
     );
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let warning = &deployed.warnings_for("own-grant-below-declared")[0];
     assert_eq!(warning["declared"], json!("read"));
     assert_eq!(warning["held"], json!("structure"));
@@ -500,7 +501,7 @@ fn a_grant_below_the_declared_level_warns_as_the_check_does_and_goes_on() {
         "writing-board",
         &[("devops", "write")],
     );
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let warning = &deployed.warnings_for("own-grant-below-declared")[0];
     assert_eq!(warning["declared"], json!("write"));
     assert_eq!(warning["held"], json!("read"));
@@ -533,7 +534,7 @@ fn a_shared_database_that_does_not_answer_is_used_as_pulled_with_a_warning() {
     commit_all(&project.dir, "pulled by hand");
     let in_line = fingerprint_in(&schema_of(&project.dir, "offline")).unwrap();
     let before = project_tree(&project.dir);
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let warnings = deployed.warnings_for("structure-not-pulled");
     assert_eq!(warnings.len(), 1, "{}", deployed.run.describe());
     assert_eq!(warnings[0]["resource"], json!("offline"));
@@ -562,7 +563,7 @@ fn a_pulled_resource_the_manifest_does_not_declare_is_a_note_and_the_deploy_goes
     pulled_by_hand(&project, "leftover");
     init_repository(&project.dir);
     commit_all(&project.dir, "first");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let notes = deployed.notes_for("pulled-not-declared");
     assert_eq!(notes.len(), 1, "{}", deployed.run.describe());
     assert_eq!(notes[0]["resource"], json!("leftover"));

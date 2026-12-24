@@ -158,6 +158,7 @@ pub fn git(dir: &Path, args: &[&str]) -> Tooled {
     let mut command = Command::new(git_binary());
     command
         .current_dir(dir)
+        .args(["-c", "core.hooksPath=/dev/null"])
         .args(args)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -406,6 +407,68 @@ pub fn deploy_args<'a>(dir: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
 
 fn utf8(dir: &Path) -> &str {
     dir.to_str().unwrap_or_else(|| panic!("not UTF-8: {dir:?}"))
+}
+
+/// Read the target without running a build, refreshing Resources or writing
+/// anything. A push can name an Application from a plain Git checkout.
+pub fn source_target(
+    machine: &Machine,
+    dir: &Path,
+    application: Option<&str>,
+    env: &[(&str, &str)],
+) -> String {
+    let mut args = vec!["source-target", "--project", utf8(dir), "--json"];
+    if let Some(name) = application {
+        args.extend(["--application", name]);
+    }
+    let path = tool_path(machine);
+    let mut all = vec![
+        ("PATH", path.as_str()),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ];
+    all.extend_from_slice(env);
+    let target = machine
+        .run_into_files(&args, &all, DEPLOY_TIMEOUT)
+        .ok_json();
+    assert_eq!(target["git_commit"], head(dir));
+    let name = target["application"].as_str().unwrap();
+    assert!(!name.is_empty());
+    if let Some(expected) = application {
+        assert_eq!(name, expected);
+    }
+    let confirmation = target["confirmation"].as_str().unwrap();
+    assert!(!confirmation.is_empty());
+    confirmation.to_owned()
+}
+
+pub fn source_flags(confirmation: &str) -> [&str; 3] {
+    ["--allow-source-upload", "--confirm-source", confirmation]
+}
+
+/// Explicitly approve the current target for one deployment. Ordinary
+/// `deploy` and `Machine::run` still pass the caller's arguments verbatim.
+pub fn deploy_approved(machine: &Machine, dir: &Path, extra: &[&str]) -> Run {
+    deploy_approved_with_env(machine, dir, extra, &[])
+}
+
+pub fn deploy_approved_with_env(
+    machine: &Machine,
+    dir: &Path,
+    extra: &[&str],
+    env: &[(&str, &str)],
+) -> Run {
+    let target = source_target(machine, dir, None, env);
+    let mut flags = extra.to_vec();
+    flags.extend(source_flags(&target));
+    deploy_with_env(machine, dir, &flags, env)
+}
+
+pub fn deploy_approved_in_words(machine: &Machine, dir: &Path, extra: &[&str]) -> Run {
+    let target = source_target(machine, dir, None, &[]);
+    let mut flags = extra.to_vec();
+    flags.extend(source_flags(&target));
+    deploy_in_words(machine, dir, &flags)
 }
 
 /// Runs `vibe deploy --project <dir> --json <extra>` on this machine, with
@@ -661,7 +724,7 @@ impl Deployed {
 
 /// Runs `vibe deploy --json` on the project in `dir`, which must end with `0`.
 pub fn deploy_ok(machine: &Machine, dir: &Path) -> Deployed {
-    Deployed::of(&deploy(machine, dir, &["--allow-source-upload"]))
+    Deployed::of(&deploy_approved(machine, dir, &[]))
 }
 
 /// One migration a `data-loss` of `vibe deploy` stops for: its name, what it

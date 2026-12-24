@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use blackbox::deploy::{BUILDERS, deploy_in_words, deploy_ok, deploy_project, signed_in};
+use blackbox::deploy::{BUILDERS, deploy_approved_in_words, deploy_ok, deploy_project, signed_in};
 use blackbox::people::{administrator, alice, bob, dana};
 use blackbox::project::{help_commands, new_project, paragraphs, squashed, vm_commands_in};
 use blackbox::scenario::vm;
@@ -407,7 +407,7 @@ fn vm_deploy_names_whom_the_application_is_shared_with() {
     let first = deploy_ok(&machine, &project.dir);
     assert_eq!(keys(&json!(first.contributors)), expected(&["user:dana"]));
     assert_eq!(first.shared_with, Vec::<Value>::new());
-    let words = deploy_in_words(&machine, &project.dir, &["--allow-source-upload"]).ok_text();
+    let words = deploy_approved_in_words(&machine, &project.dir, &[]).ok_text();
     assert!(
         words.contains("vibe share") && words.to_ascii_lowercase().contains("contributors only"),
         "expected the words to say it is visible to its Contributors only and that `vibe share` shares it\n{words}"
@@ -423,7 +423,7 @@ fn vm_deploy_names_whom_the_application_is_shared_with() {
         keys(&json!(shared.shared_with)),
         expected(&["group:finance", "user:bob"])
     );
-    let words = deploy_in_words(&machine, &project.dir, &["--allow-source-upload"]).ok_text();
+    let words = deploy_approved_in_words(&machine, &project.dir, &[]).ok_text();
     for named in ["dana", "finance", "bob"] {
         assert!(
             words.contains(named),
