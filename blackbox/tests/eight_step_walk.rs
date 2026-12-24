@@ -27,6 +27,8 @@
 //!    reaches Postgres, and read the Operation log through `vibe admin
 //!    operation-log --json` as Ada to match every gateway request.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use blackbox::admin;
 use blackbox::api::version_body_declaring;
 use blackbox::browser::{self, describe_steps};
@@ -121,6 +123,56 @@ fn notes_of(incident: &Value) -> Vec<Value> {
         .as_array()
         .cloned()
         .unwrap_or_else(|| panic!("expected incident {incident} to have `notes` as an array"))
+}
+
+/// Finds sensitive marker occurrences in `text`, naming only what kind and
+/// where; never includes the marker's value.
+fn find_sensitive_in(
+    markers: &[(String, String)],
+    port: u16,
+    whence: &str,
+    text: &str,
+) -> Vec<String> {
+    let mut found = Vec::new();
+    for (what, value) in markers {
+        if !value.is_empty() && text.contains(value.as_str()) {
+            found.push(format!("{what} in {whence}"));
+        }
+    }
+    if shared_database::find_port(text, port) {
+        found.push(format!("the shared database's port in {whence}"));
+    }
+    found
+}
+
+/// Fails unless none of `markers` (or the shared database's port) occurs in
+/// any of `texts`. Failure messages name only what kind and where, never a
+/// marker value or the text that held it.
+fn assert_no_sensitive_values(
+    markers: &[(String, String)],
+    port: u16,
+    texts: &[(String, String)],
+    context: &str,
+) {
+    let found: Vec<String> = texts
+        .iter()
+        .flat_map(|(whence, text)| find_sensitive_in(markers, port, whence, text))
+        .collect();
+    assert!(
+        found.is_empty(),
+        "{context}: expected no credential, role, database name, host or port in diagnostics, but found: {}",
+        found.join("; ")
+    );
+}
+
+/// The kind of one allowed Operation log entry of the walk's known gateway
+/// path. Exact multisets of these kinds are compared per request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LogKind {
+    SharedQuery,
+    OwnQuery,
+    OwnExecute,
+    History,
 }
 
 /// Everything the walk has learned and observed, so that the later steps can
@@ -226,29 +278,8 @@ impl Walk {
         markers
     }
 
-    fn find_sensitive(&self, whence: &str, text: &str) -> Vec<String> {
-        let mut found = Vec::new();
-        for (what, value) in self.sensitive_markers() {
-            if !value.is_empty() && text.contains(value.as_str()) {
-                found.push(format!("{what} in {whence}"));
-            }
-        }
-        if shared_database::find_port(text, self.db.port()) {
-            found.push(format!("the shared database's port in {whence}"));
-        }
-        found
-    }
-
     fn assert_no_sensitive_in(&self, texts: &[(String, String)], context: &str) {
-        let found: Vec<String> = texts
-            .iter()
-            .flat_map(|(whence, text)| self.find_sensitive(whence, text))
-            .collect();
-        assert!(
-            found.is_empty(),
-            "{context}: expected no credential, role, database name, host or port in diagnostics, but found: {}",
-            found.join("; ")
-        );
+        assert_no_sensitive_values(&self.sensitive_markers(), self.db.port(), texts, context);
     }
 
     fn assert_no_sensitive_in_machine(&self, machine: &Machine, context: &str) {
@@ -288,7 +319,10 @@ impl Walk {
     }
 
     fn keep_run(&mut self, run: &Run, context: &str) {
-        let texts = run.texts();
+        let texts = vec![
+            (format!("{context} standard output"), run.stdout.clone()),
+            (format!("{context} standard error"), run.stderr.clone()),
+        ];
         self.assert_no_sensitive_in(&texts, context);
         self.diagnostics.extend(texts);
     }
@@ -1134,6 +1168,10 @@ impl Walk {
             .at
             .sign_in(&mut dana_browser, reference::APPLICATION, "/incidents");
         let last = steps.last().unwrap_or_else(|| panic!("no steps"));
+        self.keep_response(
+            &last.response,
+            "Dana's GET /incidents on the first serving Version",
+        );
         let incidents = reference::assert_http_incidents(
             &last.response,
             200,
@@ -1185,6 +1223,7 @@ impl Walk {
             .at
             .sign_in(&mut grace_browser, reference::APPLICATION, "/incidents");
         let last = steps.last().unwrap_or_else(|| panic!("no steps"));
+        self.keep_response(&last.response, "Grace's GET /incidents before writing");
         let incidents = reference::assert_http_incidents(
             &last.response,
             200,
@@ -1202,6 +1241,7 @@ impl Walk {
             &notes_url,
             &json!({ "incidentId": 1, "body": original }),
         );
+        self.keep_response(&created, "Grace's POST /notes");
         reference::assert_http_json_response(&created, 201, "Grace's POST /notes");
         let note_id =
             reference::assert_returned_note(&created.json(), &original, "Grace's POST /notes");
@@ -1214,6 +1254,7 @@ impl Walk {
             .app_url(reference::APPLICATION, &format!("/notes/{note_id}"));
         let updated =
             grace_browser.fetch_json(&page, "POST", &update_url, &json!({ "body": updated_body }));
+        self.keep_response(&updated, "Grace's POST /notes/<id>");
         reference::assert_http_json_response(&updated, 200, "Grace's POST /notes/<id>");
         let updated_id = reference::assert_returned_note(
             &updated.json(),
@@ -1226,6 +1267,7 @@ impl Walk {
         let after = self
             .at
             .get_json(&mut grace_browser, reference::APPLICATION, "/incidents");
+        self.keep_response(&after, "Grace's GET /incidents after editing");
         let after_incidents =
             reference::assert_http_incidents(&after, 200, "Grace's GET /incidents after editing");
         self.assert_note_on_incident_one(
@@ -1246,6 +1288,7 @@ impl Walk {
             reference::APPLICATION,
             &format!("/notes/{note_id}/history"),
         );
+        self.keep_response(&history, "Grace's GET /notes/<id>/history");
         reference::assert_http_json_response(&history, 200, "Grace's GET /notes/<id>/history");
         reference::assert_note_history_with_requests(
             &history.json(),
@@ -1263,6 +1306,7 @@ impl Walk {
         let mut hedy_browser = self.at.browser_as(HEDY);
         let (steps, page) = dashboard::oidc_sign_in(&self.at, &mut hedy_browser);
         let last = steps.last().unwrap_or_else(|| panic!("no Dashboard steps"));
+        self.keep_response(&last.response, "Hedy's Dashboard after signing in");
         assert_eq!(
             page.user().0,
             HEDY,
@@ -1300,6 +1344,10 @@ impl Walk {
         let asked = self.at.provider.requests().len();
         let steps = hedy_browser.navigate(&browser::url(&href));
         let last = steps.last().unwrap_or_else(|| panic!("no steps"));
+        self.keep_response(
+            &last.response,
+            "Hedy opening incident-board from the Dashboard",
+        );
         assert!(
             last.response.status == 200 && last.url == self.at.app_url(reference::APPLICATION, "/"),
             "expected Hedy's Dashboard link to land on incident-board's `/` with 200\n{}",
@@ -1407,6 +1455,7 @@ impl Walk {
             "/v1/applications",
             &json!({ "name": name }),
         );
+        self.keep_response(&created, &format!("creating fixture Application {name}"));
         assert_eq!(
             created.status,
             201,
@@ -1419,6 +1468,7 @@ impl Walk {
             &format!("/v1/applications/{name}/versions"),
             &version_body_declaring(&fixture_bundle(fixture), declared),
         );
+        self.keep_response(&sent, &format!("sending fixture Version for {name}"));
         assert_eq!(
             sent.status,
             201,
@@ -1431,6 +1481,7 @@ impl Walk {
             &format!("/v1/applications/{name}/sharing"),
             &add(&[everyone()]),
         );
+        self.keep_response(&shared, &format!("sharing fixture Application {name}"));
         assert_eq!(
             shared.status,
             200,
@@ -1457,6 +1508,7 @@ impl Walk {
         let steps =
             mallory_browser.navigate(&self.at.app_url(reference::APPLICATION, "/incidents"));
         let last = steps.last().unwrap_or_else(|| panic!("no steps"));
+        self.keep_response(&last.response, "Mallory's GET /incidents refusal");
         assert_eq!(
             last.response.status,
             403,
@@ -1506,6 +1558,7 @@ impl Walk {
         let mut hedy_browser = self.at.browser_as(HEDY);
         let steps = self.at.sign_in(&mut hedy_browser, "probe", "/whoami");
         let last = steps.last().unwrap_or_else(|| panic!("no steps"));
+        self.keep_response(&last.response, "Hedy's whoami on probe");
         assert_eq!(
             last.response.status,
             200,
@@ -1541,6 +1594,10 @@ impl Walk {
                 }],
             }),
         );
+        self.keep_response(
+            &refused_probe,
+            "Hedy's undeclared Resource refusal on probe",
+        );
         reference::assert_http_json_response(&refused_probe, 200, "Hedy's POST / on probe");
         let probe_body = refused_probe.json();
         expect::assert_user(&probe_body["user"], &hedy_user, "probe's reported User");
@@ -1574,6 +1631,7 @@ impl Walk {
         // request: allowed control first as Hedy, then refused as Mallory.
         let steps = self.at.sign_in(&mut hedy_browser, "forger", "/at-load");
         let last = steps.last().unwrap_or_else(|| panic!("no steps"));
+        self.keep_response(&last.response, "Hedy's forger /at-load");
         assert_eq!(
             last.response.status,
             200,
@@ -1596,6 +1654,7 @@ impl Walk {
                 },
             }),
         );
+        self.keep_response(&allowed, "Hedy's allowed forged-context query on forger");
         reference::assert_http_json_response(&allowed, 200, "Hedy's allowed /tamper on forger");
         let allowed_body = allowed.json();
         assert!(
@@ -1635,6 +1694,7 @@ impl Walk {
 
         let steps = self.at.sign_in(&mut mallory_browser, "forger", "/at-load");
         let last = steps.last().unwrap_or_else(|| panic!("no steps"));
+        self.keep_response(&last.response, "Mallory's forger /at-load");
         assert_eq!(
             last.response.status,
             200,
@@ -1652,6 +1712,10 @@ impl Walk {
                     "sql": format!("select '{refused_marker}' as probe from incidents"),
                 },
             }),
+        );
+        self.keep_response(
+            &refused_forger,
+            "Mallory's forged-context refusal on forger",
         );
         reference::assert_http_json_response(&refused_forger, 200, "Mallory's /tamper on forger");
         let refused_body = refused_forger.json();
@@ -1711,15 +1775,35 @@ impl Walk {
 
         // 8e. Read the whole Operation log through the real tool as Ada,
         // paging by `--before` in small pages to exercise the real OIDC path.
-        let entries = admin::tool_operation_log(&self.ada_machine, &[], 7);
+        // Audit each raw page before parsing it, so a leaked credential is
+        // caught before any assertion can show the page.
+        let mut audit_markers = self.sensitive_markers();
+        for (what, credential) in [
+            ("Ada's tool credential", self.ada_tool.as_ref()),
+            ("Dana's tool credential", self.dana_tool.as_ref()),
+            ("Hedy's tool credential", self.hedy_tool.as_ref()),
+        ] {
+            if let Some(credential) = credential {
+                audit_markers.push((what.to_owned(), credential.clone()));
+            }
+        }
+        let port = self.db.port();
+        let mut diagnostics = std::mem::take(&mut self.diagnostics);
+        let entries = admin::tool_operation_log(&self.ada_machine, &[], 7, &mut |run, context| {
+            let texts = vec![
+                (format!("{context} standard output"), run.stdout.clone()),
+                (format!("{context} standard error"), run.stderr.clone()),
+            ];
+            assert_no_sensitive_values(&audit_markers, port, &texts, context);
+            diagnostics.extend(texts);
+        });
+        self.diagnostics = diagnostics;
         let entries_text = serde_json::to_string(&entries).unwrap_or_default();
-        self.assert_no_sensitive_in(
-            &[(
-                "the Operation log as Ada read it".to_owned(),
-                entries_text.clone(),
-            )],
-            "step 8 the Operation log",
-        );
+        let log_texts = vec![(
+            "the Operation log as Ada read it".to_owned(),
+            entries_text.clone(),
+        )];
+        assert_no_sensitive_values(&audit_markers, port, &log_texts, "step 8 the Operation log");
         for value in [
             self.shared_original.as_str(),
             self.shared_updated.as_str(),
@@ -1734,22 +1818,17 @@ impl Walk {
                 "expected no statement, parameter or row value {value:?} in any Operation log entry, got {entries_text}"
             );
         }
-        let mut by_request: std::collections::BTreeMap<String, Vec<Value>> =
-            std::collections::BTreeMap::new();
-
-        let mut pulls: Vec<Value> = Vec::new();
-        let mut without_request: Vec<Value> = Vec::new();
+        let mut by_request: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
+        let mut pulls: Vec<&Value> = Vec::new();
+        let mut without_request: Vec<&Value> = Vec::new();
         for entry in &entries {
             if entry["operation"] == json!("structure") {
-                pulls.push(entry.clone());
+                pulls.push(entry);
                 continue;
             }
             match entry["request"].as_str() {
-                Some(id) => by_request
-                    .entry(id.to_owned())
-                    .or_default()
-                    .push(entry.clone()),
-                None => without_request.push(entry.clone()),
+                Some(id) => by_request.entry(id.to_owned()).or_default().push(entry),
+                None => without_request.push(entry),
             }
         }
 
@@ -1758,58 +1837,132 @@ impl Walk {
         assert_eq!(
             pulls.len(),
             2,
-            "expected the two structure pulls' entries (step 3 and deploy step 5), got {pulls:?}"
+            "expected exactly the two structure pulls' entries (step 3 and deploy step 5), got {pulls:?}"
         );
+        let mut pull_request_ids: Vec<&str> = Vec::with_capacity(pulls.len());
         for pull in &pulls {
             let context = format!("the pull entry {pull}");
-            assert!(pull["id"].is_u64(), "{context}");
+            assert!(
+                pull["id"].as_u64().is_some_and(|id| id > 0),
+                "{context}: expected a positive whole `id`"
+            );
             blackbox::api::assert_recent_rfc3339(&pull["time"], 300, &context);
             assert_eq!(pull["operation"], json!("structure"), "{context}");
+            assert_eq!(pull["actor"], json!("user"), "{context}");
+            assert_eq!(pull["own_database"], json!(false), "{context}");
             assert!(pull["application"].is_null(), "{context}");
             assert!(pull["version"].is_null(), "{context}");
             assert_eq!(pull["user"], json!(DANA), "{context}");
             assert_eq!(pull["resource"], json!(reference::RESOURCE), "{context}");
             assert!(pull["statement"].is_null(), "{context}");
             assert!(pull["rows"].is_null(), "{context}");
+            assert!(
+                pull["duration_ms"].is_u64(),
+                "{context}: expected `duration_ms` a whole number for an allowed pull, got {pull}"
+            );
             assert_eq!(pull["outcome"], json!("allowed"), "{context}");
             assert!(pull["reason"].is_null(), "{context}");
             assert!(pull["error"].is_null(), "{context}");
+            assert!(pull["transaction"].is_null(), "{context}");
+            assert_eq!(
+                pull["through"]["group"],
+                json!(reference::RESOURCE),
+                "{context}"
+            );
+            assert_eq!(pull["through"]["source"], json!("directory"), "{context}");
+            let request_id = pull["request"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| {
+                    panic!("{context}: expected the pull's non-empty API request id")
+                });
+            pull_request_ids.push(request_id);
+        }
+        assert_eq!(
+            pull_request_ids.len(),
+            2,
+            "expected a request id on each of the two pull entries"
+        );
+
+        let gateway_requests = [
+            (
+                "Dana's first read after deploy",
+                self.dana_deploy_check_request.as_str(),
+            ),
+            ("Grace's first read", self.grace_initial_request.as_str()),
+            ("Grace's note create", self.grace_create_request.as_str()),
+            ("Grace's note update", self.grace_update_request.as_str()),
+            (
+                "Grace's read after editing",
+                self.grace_final_request.as_str(),
+            ),
+            ("Grace's history read", self.grace_history_request.as_str()),
+            (
+                "Hedy's read from the Dashboard link",
+                self.hedy_open_request.as_str(),
+            ),
+            (
+                "Mallory's no-grant refusal on incident-board",
+                self.mallory_refused_request.as_str(),
+            ),
+            ("Hedy's whoami on probe", self.probe_whoami_request.as_str()),
+            (
+                "Hedy's undeclared Resource refusal on probe",
+                self.probe_refused_request.as_str(),
+            ),
+            (
+                "Hedy's allowed forged-context query on forger",
+                self.forger_allowed_request.as_str(),
+            ),
+            (
+                "Mallory's forged-context refusal on forger",
+                self.forger_refused_request.as_str(),
+            ),
+        ];
+        let mut seen_request_ids: BTreeSet<&str> = BTreeSet::new();
+        for (what, id) in gateway_requests {
             assert!(
-                pull["request"].as_str().is_some_and(|id| !id.is_empty()),
-                "{context}: expected the pull's API request id"
+                !id.is_empty(),
+                "expected {what} to carry a non-empty actual response request id"
+            );
+            assert!(
+                seen_request_ids.insert(id),
+                "expected every actual response request id to be distinct, but {what} repeats one already seen"
             );
         }
+        for (index, id) in pull_request_ids.iter().enumerate() {
+            assert!(
+                seen_request_ids.insert(id),
+                "expected each pull Operation log entry's request id to be distinct, but pull entry {index} repeats one already seen"
+            );
+        }
+        assert_eq!(
+            seen_request_ids.len(),
+            gateway_requests.len() + pull_request_ids.len(),
+            "expected every actual response and pull request id to be distinct"
+        );
 
-        let expected_requests = [
-            self.dana_deploy_check_request.clone(),
-            self.grace_initial_request.clone(),
-            self.grace_create_request.clone(),
-            self.grace_update_request.clone(),
-            self.grace_final_request.clone(),
-            self.grace_history_request.clone(),
-            self.hedy_open_request.clone(),
-            self.mallory_refused_request.clone(),
-            self.probe_refused_request.clone(),
-            self.forger_allowed_request.clone(),
-            self.forger_refused_request.clone(),
-        ];
+        let expected_requests: Vec<&str> = gateway_requests
+            .iter()
+            .filter_map(|(what, id)| (*what != "Hedy's whoami on probe").then_some(*id))
+            .collect();
         for id in &expected_requests {
             assert!(
-                by_request.contains_key(id),
+                by_request.contains_key(*id),
                 "expected Operation log entries for request {id:?}"
             );
         }
         for id in by_request.keys() {
             assert!(
-                expected_requests.contains(id) || id == &self.probe_whoami_request,
+                expected_requests.contains(&id.as_str()),
                 "expected no unexpected Operation log request id {id:?}: {:?}",
                 by_request[id]
             );
         }
         assert!(
-            !by_request.contains_key(&self.probe_whoami_request),
+            !by_request.contains_key(self.probe_whoami_request.as_str()),
             "expected a whoami call alone to create no Operation log entry, got {:?}",
-            by_request[&self.probe_whoami_request]
+            by_request.get(self.probe_whoami_request.as_str())
         );
 
         self.assert_read_request(
@@ -1881,22 +2034,51 @@ impl Walk {
             "Mallory's forged-context no-grant refusal on forger",
         );
 
-        // The fixture's module-load query has no request: if an entry was kept
-        // for it, it names no forged identity and is the expected `no-request`
-        // refusal on forger's devops Resource.
+        // The query-hostile fixture's module-load query runs for each of its
+        // four HTTP requests (Hedy's and Mallory's `/at-load` and `/tamper`):
+        // exactly four no-request refusal entries, each naming no forged
+        // identity and targeting forger's devops Resource.
+        assert_eq!(
+            without_request.len(),
+            4,
+            "expected exactly the four fixture at-load/no-request entries for forger's four requests, got {without_request:#?}"
+        );
+        let mut no_request_ids = BTreeSet::new();
         for entry in &without_request {
             let context = format!("an Operation log entry with no request: {entry}");
+            let id = entry["id"]
+                .as_u64()
+                .filter(|id| *id > 0)
+                .unwrap_or_else(|| panic!("{context}: expected a positive whole `id`"));
             assert_eq!(entry["application"], json!("forger"), "{context}");
+            assert_eq!(entry["version"], json!(1), "{context}");
+            assert_eq!(entry["actor"], json!("user"), "{context}");
+            assert_eq!(entry["operation"], json!("query"), "{context}");
+            assert_eq!(entry["own_database"], json!(false), "{context}");
             assert!(entry["request"].is_null(), "{context}");
             assert!(entry["user"].is_null(), "{context}");
             assert_eq!(entry["resource"], json!(reference::RESOURCE), "{context}");
             assert_eq!(entry["outcome"], json!("refused"), "{context}");
             assert_eq!(entry["reason"], json!("no-request"), "{context}");
+            assert!(entry["error"].is_null(), "{context}");
             assert!(
                 entry["rows"].is_null() && entry["duration_ms"].is_null(),
                 "{context}"
             );
-            assert!(entry["statement"].is_string(), "{context}");
+            assert!(entry["through"].is_null(), "{context}");
+            assert!(entry["transaction"].is_null(), "{context}");
+            let statement = entry["statement"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{context}: expected `statement` a string"));
+            assert!(
+                !statement.is_empty() && statement.contains("incidents"),
+                "{context}: expected the fixture's query statement, got {statement:?}"
+            );
+            assert!(
+                !statement.contains("at-load-probe"),
+                "{context}: expected the statement without its literal value"
+            );
+            assert!(no_request_ids.insert(id), "{context}: duplicate entry id");
             for forged in ["it-admin", "platform-admins", "readers", "writers"] {
                 assert!(
                     !entry.to_string().contains(forged),
@@ -1904,6 +2086,11 @@ impl Walk {
                 );
             }
         }
+        assert_eq!(
+            no_request_ids.len(),
+            without_request.len(),
+            "expected each no-request entry to have a distinct positive id"
+        );
 
         // No Operation log statement names the forged fixture identity.
         for entry in &entries {
@@ -1921,10 +2108,10 @@ impl Walk {
 
     fn entries_for<'a>(
         &self,
-        by_request: &'a std::collections::BTreeMap<String, Vec<Value>>,
+        by_request: &'a BTreeMap<String, Vec<&'a Value>>,
         request: &str,
         context: &str,
-    ) -> &'a [Value] {
+    ) -> &'a [&'a Value] {
         by_request
             .get(request)
             .map(Vec::as_slice)
@@ -1933,14 +2120,14 @@ impl Walk {
             })
     }
 
-    fn assert_allowed_entry(
+    fn classify_allowed_entry(
         &self,
         entry: &Value,
         request: &str,
         user: &str,
         application: &str,
         context: &str,
-    ) -> &'static str {
+    ) -> LogKind {
         let own = entry["own_database"] == json!(true);
         if own {
             match entry["operation"].as_str() {
@@ -1950,7 +2137,7 @@ impl Walk {
                         &Expected::own(request, user, application, "user", "query"),
                         context,
                     );
-                    "own_query"
+                    LogKind::OwnQuery
                 }
                 Some("execute") => {
                     assert_entry(
@@ -1961,7 +2148,7 @@ impl Walk {
                         },
                         context,
                     );
-                    "own_execute"
+                    LogKind::OwnExecute
                 }
                 Some("history") => {
                     assert_entry(
@@ -1977,7 +2164,7 @@ impl Walk {
                         entry.get("transaction").is_some_and(Value::is_null),
                         "{context}: expected `transaction` null on a history read, got {entry}"
                     );
-                    "history"
+                    LogKind::History
                 }
                 other => panic!(
                     "{context}: expected a query, execute or history operation on the own database, got {other:?} in {entry}"
@@ -1999,136 +2186,109 @@ impl Walk {
                 "{context}: expected a shared operation on {}",
                 reference::RESOURCE
             );
-            "shared"
+            LogKind::SharedQuery
         }
+    }
+
+    /// Fails unless this request's entries are exactly `expected`, as a
+    /// multiset of allowed entry kinds, every one naming `user`, the
+    /// Application and Version 1.
+    fn assert_request_kinds(
+        &self,
+        by_request: &BTreeMap<String, Vec<&Value>>,
+        request: &str,
+        user: &str,
+        application: &str,
+        expected: &[LogKind],
+        context: &str,
+    ) {
+        let entries = by_request
+            .get(request)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut got = Vec::with_capacity(entries.len());
+        for entry in entries {
+            got.push(self.classify_allowed_entry(entry, request, user, application, context));
+        }
+        got.sort_unstable();
+        let mut want = expected.to_vec();
+        want.sort_unstable();
+        assert_eq!(
+            got, want,
+            "{context}: expected exactly {expected:?} for request {request}, got {got:?}\nentries: {entries:#?}"
+        );
     }
 
     fn assert_read_request(
         &self,
-        by_request: &std::collections::BTreeMap<String, Vec<Value>>,
+        by_request: &BTreeMap<String, Vec<&Value>>,
         request: &str,
         user: &str,
         context: &str,
     ) {
-        let entries = self.entries_for(by_request, request, context);
-        let mut shared = 0;
-        let mut own_query = 0;
-        for entry in entries {
-            match self.assert_allowed_entry(entry, request, user, reference::APPLICATION, context) {
-                "shared" => shared += 1,
-                "own_query" => own_query += 1,
-                other => panic!(
-                    "{context}: expected only a shared read and an own notes read, got {other} in {entry}"
-                ),
-            }
-        }
-        assert!(
-            shared >= 1,
-            "{context}: expected the shared devops read entry, got {entries:?}"
-        );
-        assert!(
-            own_query >= 1,
-            "{context}: expected the own notes read entry, got {entries:?}"
+        self.assert_request_kinds(
+            by_request,
+            request,
+            user,
+            reference::APPLICATION,
+            &[LogKind::SharedQuery, LogKind::OwnQuery],
+            context,
         );
     }
 
     fn assert_note_write_request(
         &self,
-        by_request: &std::collections::BTreeMap<String, Vec<Value>>,
+        by_request: &BTreeMap<String, Vec<&Value>>,
         request: &str,
         user: &str,
         context: &str,
     ) {
-        let entries = self.entries_for(by_request, request, context);
-        let mut shared = 0;
-        let mut own_execute = 0;
-        for entry in entries {
-            match self.assert_allowed_entry(entry, request, user, reference::APPLICATION, context) {
-                "shared" => shared += 1,
-                "own_query" => {}
-                "own_execute" => own_execute += 1,
-                other => panic!(
-                    "{context}: expected only the shared read and the own insert, got {other} in {entry}"
-                ),
-            }
-        }
-        assert!(
-            shared >= 1,
-            "{context}: expected the shared devops read entry, got {entries:?}"
-        );
-        assert_eq!(
-            own_execute, 1,
-            "{context}: expected one own-database execute for the insert, got {entries:?}"
+        self.assert_request_kinds(
+            by_request,
+            request,
+            user,
+            reference::APPLICATION,
+            &[LogKind::SharedQuery, LogKind::OwnExecute],
+            context,
         );
     }
 
     fn assert_note_update_request(
         &self,
-        by_request: &std::collections::BTreeMap<String, Vec<Value>>,
+        by_request: &BTreeMap<String, Vec<&Value>>,
         request: &str,
         user: &str,
         context: &str,
     ) {
-        let entries = self.entries_for(by_request, request, context);
-        let mut shared = 0;
-        let mut own_query = 0;
-        let mut own_execute = 0;
-        for entry in entries {
-            match self.assert_allowed_entry(entry, request, user, reference::APPLICATION, context) {
-                "shared" => shared += 1,
-                "own_query" => own_query += 1,
-                "own_execute" => own_execute += 1,
-                other => panic!(
-                    "{context}: expected only the shared read, an own read and the own update, got {other} in {entry}"
-                ),
-            }
-        }
-        assert!(
-            shared >= 1,
-            "{context}: expected the shared devops read entry, got {entries:?}"
+        self.assert_request_kinds(
+            by_request,
+            request,
+            user,
+            reference::APPLICATION,
+            &[LogKind::SharedQuery, LogKind::OwnQuery, LogKind::OwnExecute],
+            context,
         );
-        assert_eq!(
-            own_execute, 1,
-            "{context}: expected one own-database execute for the update, got {entries:?}"
-        );
-        let _ = own_query;
     }
 
     fn assert_history_request(
         &self,
-        by_request: &std::collections::BTreeMap<String, Vec<Value>>,
+        by_request: &BTreeMap<String, Vec<&Value>>,
         request: &str,
         user: &str,
     ) {
-        let context = "Grace's history request";
-        let entries = self.entries_for(by_request, request, context);
-        let mut shared = 0;
-        let mut own_query = 0;
-        let mut history = 0;
-        for entry in entries {
-            match self.assert_allowed_entry(entry, request, user, reference::APPLICATION, context) {
-                "shared" => shared += 1,
-                "own_query" => own_query += 1,
-                "history" => history += 1,
-                other => panic!(
-                    "{context}: expected only the shared read, an own read and one history read, got {other} in {entry}"
-                ),
-            }
-        }
-        assert!(
-            shared >= 1,
-            "{context}: expected the shared devops read entry, got {entries:?}"
+        self.assert_request_kinds(
+            by_request,
+            request,
+            user,
+            reference::APPLICATION,
+            &[LogKind::SharedQuery, LogKind::OwnQuery, LogKind::History],
+            "Grace's history request",
         );
-        assert_eq!(
-            history, 1,
-            "{context}: expected one history Operation log entry with rows 2, got {entries:?}"
-        );
-        let _ = own_query;
     }
 
     fn assert_refused_request(
         &self,
-        by_request: &std::collections::BTreeMap<String, Vec<Value>>,
+        by_request: &BTreeMap<String, Vec<&Value>>,
         request: &str,
         user: &str,
         application: &str,
@@ -2141,7 +2301,7 @@ impl Walk {
             1,
             "{context}: expected exactly one refused entry, got {entries:?}"
         );
-        let entry = &entries[0];
+        let entry = entries[0];
         assert_entry(
             entry,
             &Expected {
@@ -2159,26 +2319,18 @@ impl Walk {
 
     fn assert_single_allowed_request(
         &self,
-        by_request: &std::collections::BTreeMap<String, Vec<Value>>,
+        by_request: &BTreeMap<String, Vec<&Value>>,
         request: &str,
         user: &str,
         application: &str,
         context: &str,
     ) {
-        let entries = self.entries_for(by_request, request, context);
-        assert_eq!(
-            entries.len(),
-            1,
-            "{context}: expected exactly one allowed query entry, got {entries:?}"
-        );
-        let entry = &entries[0];
-        assert_entry(
-            entry,
-            &Expected {
-                actor: Some("user"),
-                own_database: Some(false),
-                ..Expected::allowed(request, user, application)
-            },
+        self.assert_request_kinds(
+            by_request,
+            request,
+            user,
+            application,
+            &[LogKind::SharedQuery],
             context,
         );
     }
@@ -2203,9 +2355,14 @@ impl Walk {
             .hedy_tool
             .as_ref()
             .unwrap_or_else(|| panic!("Hedy's tool credential was made in step 7"));
-        assert_ne!(ada, dana, "expected each person their own tool credential");
-        assert_ne!(ada, hedy, "expected each person their own tool credential");
-        assert_ne!(dana, hedy, "expected each person their own tool credential");
+        assert!(
+            ada != dana && ada != hedy && dana != hedy,
+            "{context}: expected each person their own tool credential"
+        );
+        assert!(
+            !ada.is_empty() && !dana.is_empty() && !hedy.is_empty(),
+            "{context}: expected non-empty tool credentials"
+        );
         let people_and_credentials = [
             ("Ada", ada, &self.ada_machine),
             ("Dana", dana, &self.dana_machine),
