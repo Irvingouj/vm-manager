@@ -9,6 +9,10 @@ use hyper::body::Body;
 /// The largest form body the Dashboard and tool sign-in read.
 pub const MAX_FORM_BYTES: usize = 4096;
 
+/// Application requests under `vibe serve` and in the local run: 5 GiB
+/// and 64 KiB (5,368,774,656 bytes); exactly that is taken.
+pub const MAX_REQUEST_BODY_BYTES: usize = 5 * 1024 * 1024 * 1024 + 64 * 1024;
+
 /// Why a bounded body could not be read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ReadFailure {

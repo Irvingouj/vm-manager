@@ -158,6 +158,18 @@ Options:
 
 ## Resources
 
+### `vibe capabilities`
+
+```text
+Show bundled SDK support, local simulation, installation limits and your Resource access
+
+Usage: vibe capabilities [OPTIONS]
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
 ### `vibe resources`
 
 ```text
@@ -1463,6 +1475,7 @@ Commands:
   sign-in       Sign the tool in to an installation, and keep its credential in your own configuration folder
   sign-out      End the tool's credential at the installation and remove it from this machine
   whoami        Who the tool is signed in as: the User, their Groups, the installation
+  capabilities  Show bundled SDK support, local simulation, installation limits and your Resource access
   resources     Every registered Resource: its description, your Access level, and whom to ask
   groups        The Groups of the platform, by name, with their descriptions: the Groups Platform administrators keep here, which can be named where access is given
   outbound      The hosts Applications may call, as the Platform administrators listed them, and who added each

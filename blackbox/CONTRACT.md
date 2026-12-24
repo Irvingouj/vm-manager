@@ -1149,6 +1149,59 @@ The same program, run on a Builder's machine by their Coding agent (ADR 0006, AD
 - **`--json`**, on every command: standard output is exactly one JSON object and a line end, nothing else. A command that does not end with `0` prints `{ "error": { "reason": "<kebab-case>", "message": "<a sentence a Coding agent can act on>" } }` there (for exit code `2` the usual usage text on standard error is enough). Without `--json`, the result is text on standard output and an error is its message on standard error.
 - Reasons the tool itself gives: `not-signed-in` (4), `sign-in-expired` (4), `sign-in-refused` (3), `unreachable` (1), `unexpected-answer` (1), `output-not-written` (1: what the command would print with `--json` cannot be written as JSON; none of the tool's outputs can make it today, and no test reaches it), `credential-file` (1: the credential file or its folder cannot be read, written or made, or the file does not hold what the tool wrote there; the message names the path). A refusal of the platform's API (an answer of `4xx` other than `401`) keeps the API's own `reason` and `message` and ends with `3`; an answer of `5xx` keeps them too and ends with `1`: the platform could not do it now.
 - Every wait has an end: an installation that does not accept the connection within 5 seconds, or does not answer within 30, is `unreachable`. An answer whose body is larger than 8 MiB is `unexpected-answer`.
+
+### Builder capability summary (Expose effective platform capabilities to Builders in machine-readable form)
+
+`vibe capabilities [--json]` reports what this tool can build and simulate and
+what the signed-in User can discover now. It works outside a project. Example
+of the version 1 shape (versions illustrative):
+
+```json
+{
+  "schema": 1,
+  "tool_version": "0.1.9",
+  "sdk": {"bundled_version":"0.1.0","storage":["user","application","shared"],"postgres":true},
+  "local": {"storage":"simulated","postgres":"simulated","file_bytes":5368709120,"request_body_bytes":5368774656},
+  "installation": {"status":"available","version":"0.1.8","matches_tool":false,"file_bytes":5368709120,"request_body_bytes":5368774656,"private_storage":"available","storage":"available","postgres":"unavailable"},
+  "resources": [{"name":"media","kind":"storage","your_access":null,"status":"refused"}],
+  "learn_more":["vibe docs storage","vibe docs database","vibe docs testing","vibe resources"]
+}
+```
+
+Technical choices (chosen by the agent): one signed `GET /v1/resources`
+as for `vibe resources`, no other probe, project read, credential change or
+write. Its successful response gains headers `Vibe-Version` (release),
+`Vibe-File-Bytes` and `Vibe-Request-Body-Bytes` (decimal runtime ceilings),
+and `Vibe-Private-Storage` (`available` with a configured storage root,
+`unavailable` without one, never its path; `private_storage` is `unknown`
+if absent, invalid or discovery failed);
+the body stays unchanged. Missing or invalid metadata (including older
+servers) means null for that fact; `matches_tool` is null without a version.
+Only single headers are accepted. Releases use numeric `major.minor.patch`.
+An entry missing `your_access` (as distinct from explicit null), with an
+invalid name, reflecting the credential in its name, or claiming structure
+access to Storage makes discovery `unknown`.
+Never infer remote limits from local ones. A mismatch is informational.
+The SDK is the bundled one. Local facts describe stand-ins and runtime
+ceilings, independent of any project's setup.
+
+On successful discovery, each kind says whether any such shared Resource
+is registered (`available` or `unavailable`). Show every Resource by name in
+discovery order, with `available` for an effective Grant (`structure`, `read`
+or `write`), `refused` for none. A Grant alone cannot authorize an Application
+operation: its Manifest and the calling User still matter. No contact,
+credential, connection details, arbitrary server messages or headers in output.
+
+A partial report also succeeds (exit 0): without sign-in or on authentication
+or permission refusal, installation status is `refused`; for unreachable,
+malformed, failed or otherwise indeterminate discovery it is `unknown`.
+In either case both kinds are `unknown`, remote metadata and `resources`
+are null, local and SDK facts remain, and human output suggests signing in
+or checking connectivity as appropriate. Human output conveys the same
+facts, including mismatches, limits and guidance, with terminal-safe text.
+
+### Terminal output and sign-in errors for every command
+
 - **Without `--json`, nothing the installation answered reaches the terminal raw**: a control character in a name, a description or any other text of the installation's (also a line end, and the escape character that begins a terminal's control sequence) is printed as `\u{<hex>}`, so that what one User wrote cannot move the cursor, recolour or hide text on another's terminal. The same for the characters that reorder text without being control characters: the bidirectional marks and overrides U+061C, U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069. With `--json` each of these is written as a JSON escape (`\u001b`, `\u202e`), so the output holds none raw and still parses to the original text.
 - A command whose standard output is closed before it has written (`vibe resources | head -0`) ends without a crash: with the exit code it would have had, or `1`, and nothing but an ordinary message, if anything, on standard error. A closed standard error is no crash either.
 - The messages for `not-signed-in` and `sign-in-expired` say to run `vibe sign-in`, and `sign-in-expired` gives the whole command with the installation it was signed in to.

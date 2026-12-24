@@ -42,6 +42,10 @@ pub(crate) struct Changes {
 }
 
 impl Changes {
+    pub(crate) fn has_storage_root(&self) -> bool {
+        self.storage.root.is_some()
+    }
+
     pub(crate) fn new(resources: Arc<Resources>, storage: Arc<Storage>) -> Arc<Self> {
         Arc::new(Self {
             recovery: recovery::Recovery::default(),

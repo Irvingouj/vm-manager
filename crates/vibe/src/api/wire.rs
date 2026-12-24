@@ -534,7 +534,25 @@ pub(crate) struct ResourceView<'a> {
 pub(crate) struct ResourceRead<'a> {
     #[serde(flatten)]
     pub face: ResourceView<'a>,
+    // Require the member even though its value is nullable. Only explicit
+    // null tells the tool that the User has no Grant.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub your_access: Option<AccessLevel>,
+}
+
+/// Installation facts carried separately so older clients see the same list.
+pub(crate) const RELEASE: &str = "vibe-version";
+pub(crate) const FILE_LIMIT: &str = "vibe-file-bytes";
+pub(crate) const REQUEST_LIMIT: &str = "vibe-request-body-bytes";
+pub(crate) const PRIVATE_STORAGE: &str = "vibe-private-storage";
+
+words! {
+    Availability {
+        Available => "available",
+        Unavailable => "unavailable",
+        Unknown => "unknown",
+        Refused => "refused",
+    }
 }
 
 /// `GET /v1/resources`.

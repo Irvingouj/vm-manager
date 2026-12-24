@@ -68,6 +68,16 @@ impl Secret {
     pub fn expose(&self) -> &str {
         self.0.as_str()
     }
+
+    /// A server could reflect even a well-formed credential inside a
+    /// Resource name. Compare each window without revealing the secret.
+    pub(super) fn appears_in(&self, name: &crate::resources::ResourceName) -> bool {
+        let bytes = self.0.as_str().as_bytes();
+        name.as_str()
+            .as_bytes()
+            .windows(bytes.len())
+            .any(|window| crate::hidden::same(window, bytes))
+    }
 }
 
 /// What the tool keeps after signing in.

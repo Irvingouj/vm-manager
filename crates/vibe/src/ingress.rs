@@ -170,10 +170,7 @@ pub struct GivenToCode;
 /// (see [`Ingress::disabled_answer`] for the budget it fits in).
 const NAME_READ_WAIT: Duration = Duration::from_millis(300);
 
-/// The largest a request's body may be, under `vibe serve` and in the local
-/// run alike (blackbox/CONTRACT.md, "What an Application is handed"): 5 GiB
-/// and 64 KiB (5,368,774,656 bytes); exactly that is taken.
-pub const MAX_REQUEST_BODY_BYTES: usize = 5 * 1024 * 1024 * 1024 + 64 * 1024;
+pub use crate::body::MAX_REQUEST_BODY_BYTES;
 
 /// A chunk of a request's body on its way to the code: at most 64 KiB
 /// (blackbox/CONTRACT.md, "Storage: Bounds"). A frame from the connection

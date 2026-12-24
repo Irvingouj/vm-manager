@@ -247,6 +247,7 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | Taking a connection to the platform database, with its three timeouts | `platform_db::Pool::run` |
 | A fixed statement prepared once per connection, in a client or a transaction | `platform_db::Client`, `Transaction` and `Prepared` (`platform_db/prepared.rs`); built-at-run-time text through `Transaction::unprepared()` |
 | The tool's transport to the installation | `tool::client` |
+| Builder capability summary | `tool::capabilities` combines the bundled SDK and local limits with one signed Resource listing. `api::wire` names the installation headers; `api::resources` sets them on successful discovery. `body::MAX_REQUEST_BODY_BYTES` and `storage::FILE_BYTES` supply the same bounds to enforcement and reporting. |
 | Offline Builder reference and starter index (ADR 0047) | `tool::docs` collects `Documented` entries declared with `document!` on each owning command |
 | The SDK bundled with the tool, and checking and updating the project's copy | `tool::template` (built by `build.rs`) and `tool::sdk` |
 | Running a child process with a time limit | `tool::child` |

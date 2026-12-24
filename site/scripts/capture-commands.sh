@@ -22,7 +22,7 @@ cmd() {
   for c in new docs check generate; do cmd "$c"; done
   cmd sdk; cmd sdk update
   sec "Resources"
-  for c in resources pull outbound secrets limits; do cmd "$c"; done
+  for c in capabilities resources pull outbound secrets limits; do cmd "$c"; done
   sec "Running it on your computer"
   cmd dev; cmd request; cmd local
   for c in operation-log change-history reset; do cmd local "$c"; done

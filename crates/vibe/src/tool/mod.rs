@@ -41,6 +41,7 @@ mod admin;
 mod administrators;
 mod argument;
 mod browser;
+mod capabilities;
 mod check;
 mod child;
 mod client;
@@ -242,6 +243,8 @@ pub enum ToolCommand {
     /// Who the tool is signed in as: the User, their Groups, the
     /// installation.
     Whoami(Output),
+    /// Show bundled SDK support, local simulation, installation limits and your Resource access.
+    Capabilities(Output),
     /// Every registered Resource: its description, your Access level, and
     /// whom to ask.
     Resources(Output),
@@ -611,6 +614,7 @@ pub fn run(command: ToolCommand) -> ExitCode {
         ToolCommand::SignOut(output) => output.run(sign_out()),
         ToolCommand::Whoami(output) => output.run(whoami()),
         ToolCommand::Resources(output) => output.run(resources()),
+        ToolCommand::Capabilities(output) => output.run(capabilities::run()),
         ToolCommand::Groups(output) => output.run(groups::list()),
         ToolCommand::Outbound(args) => args.output.run(outbound::list(&args)),
         ToolCommand::Secrets(args) => args.output.run(secrets::list(&args)),

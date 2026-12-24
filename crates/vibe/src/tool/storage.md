@@ -1,3 +1,16 @@
+## Check the installation first
+
+Run `vibe capabilities` anywhere. For automation, use `vibe capabilities --json`
+and check `schema` (currently `1`) and `installation.status` even on exit 0.
+The tool reads the same list as `vibe resources` using your existing sign-in.
+It never reads file contents or tries a write.
+
+- `sdk` describes the SDK bundled with `tool_version`. Run `vibe docs` in the project to compare its installed SDK. `local` describes simulation with test Users and stand-ins.
+- `installation.status` is `available` when discovery succeeded. For `refused`, check `vibe whoami` and sign in if needed. For `unknown`, check connectivity and retry. Either way, `resources: null` means the tool could not obtain a list. An empty array means it obtained a list with no registrations.
+- `installation.private_storage` says whether the installation has a storage root. `installation.storage` and `installation.postgres` say whether any shared Resource of that kind is registered. `unavailable` means the corresponding configuration is absent. These checks do not test backend health.
+- For shared uploads, find the Resource in `resources` and check `your_access`. A `refused` entry means no Grant; an `available` entry can still be read-only. `vibe resources` shows whom to ask. The Application needs a write declaration and each uploading User needs a write Grant.
+- Compare `installation.version` with `tool_version` using `matches_tool`. A difference alone cannot tell you which operations work. `file_bytes` limits one file and `request_body_bytes` limits the entire Application request, including multipart overhead. Older installations may omit metadata: unknown version, comparison and byte limits are `null`, and missing private Storage information is `unknown`. Keep local limits separate.
+
 ## A private file per User
 
 Start with the starter's `defineApp` and installed dependencies. Replace
