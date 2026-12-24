@@ -41,6 +41,7 @@ pub(crate) mod oid;
 mod wire;
 
 use std::fmt;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -417,6 +418,18 @@ pub struct Outcome {
     pub duration: Option<Duration>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Repair {
+    Restored,
+    Failed,
+}
+
+/// Capture the current repair generation before login. The pool polls
+/// this future only when that login fails with an invalid password.
+pub(crate) trait RuntimeLogin: Send + Sync {
+    fn at_open(&self, deadline: Instant) -> Pin<Box<dyn Future<Output = Repair> + Send + '_>>;
+}
+
 /// A bounded pool of connections to one database as one login.
 pub struct Pool {
     /// What it connects to, for the program's log. Not a credential.
@@ -437,6 +450,7 @@ pub struct Pool {
     /// An own database's keys: with them, every operation whose label has
     /// an actor gets the signed identity attached, not only the label.
     key: Option<Arc<IdentityKey>>,
+    runtime_login: Option<Box<dyn RuntimeLogin>>,
 }
 
 impl fmt::Debug for Pool {
@@ -468,6 +482,7 @@ impl Pool {
             permits: Semaphore::new(size),
             idle: Mutex::new(Vec::with_capacity(size)),
             key: None,
+            runtime_login: None,
         }
     }
 
@@ -681,15 +696,47 @@ impl Pool {
         })
     }
 
+    pub(crate) fn with_runtime_login(mut self, login: impl RuntimeLogin + 'static) -> Self {
+        self.runtime_login = Some(Box::new(login));
+        self
+    }
+
+    /// Both attempts and the repair belong to this open. Dropping it
+    /// stops waiting at any stage, before a statement can be sent.
+    async fn new_connection(&self) -> Result<Connection, WireError> {
+        let (Source::OwnDatabase(_), Some(login)) = (&self.source, &self.runtime_login) else {
+            return Connection::open(&self.target, self.limits.connect).await;
+        };
+        let deadline = Instant::now() + self.limits.connect;
+        let repair = login.at_open(deadline);
+        let open = async {
+            match Connection::open_now(&self.target).await {
+                Err(WireError::InvalidPassword) => match repair.await {
+                    Repair::Restored => {
+                        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                            return Err(WireError::TimedOut);
+                        }
+                        Connection::open_now(&self.target).await
+                    }
+                    Repair::Failed => Err(WireError::InvalidPassword),
+                },
+                result => result,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => Err(WireError::TimedOut),
+            result = open => result,
+        }
+    }
+
     /// A new connection; [`Failure::Unavailable`] when it could not be had
     /// (the program's log has said why).
     async fn open(&self) -> Result<Connection, Failure> {
-        Connection::open(&self.target, self.limits.connect)
-            .await
-            .map_err(|error| {
-                self.report(error.describe());
-                Failure::Unavailable
-            })
+        self.new_connection().await.map_err(|error| {
+            self.report(error.describe());
+            Failure::Unavailable
+        })
     }
 
     /// [`Pool::open`], left at once when `stop` gives the operation up
@@ -709,20 +756,19 @@ impl Pool {
 
     /// [`Pool::open`], saying why it could not.
     async fn open_or_cause(&self) -> Result<Connection, Cause> {
-        Connection::open(&self.target, self.limits.connect)
-            .await
-            .map_err(|error| {
-                self.report(error.describe());
-                match error {
-                    WireError::Io => Cause::Connection,
-                    WireError::TimedOut => Cause::TimedOut(self.limits.connect),
-                    WireError::Protocol
-                    | WireError::Refused
-                    | WireError::NotNow
-                    | WireError::NoSuchDatabase
-                    | WireError::Unsupported => Cause::Server(None),
-                }
-            })
+        self.new_connection().await.map_err(|error| {
+            self.report(error.describe());
+            match error {
+                WireError::Io => Cause::Connection,
+                WireError::TimedOut => Cause::TimedOut(self.limits.connect),
+                WireError::Protocol
+                | WireError::InvalidPassword
+                | WireError::Refused
+                | WireError::NotNow
+                | WireError::NoSuchDatabase
+                | WireError::Unsupported => Cause::Server(None),
+            }
+        })
     }
 
     /// Ends from outside a statement that did not come back within the
@@ -1291,7 +1337,7 @@ fn probe_failure(error: WireError) -> ProbeFailure {
         WireError::Io | WireError::Protocol | WireError::Unsupported | WireError::NotNow => {
             ProbeFailure::Unreachable
         }
-        WireError::Refused => ProbeFailure::Refused,
+        WireError::Refused | WireError::InvalidPassword => ProbeFailure::Refused,
         WireError::NoSuchDatabase => ProbeFailure::NoSuchDatabase,
         WireError::TimedOut => ProbeFailure::TimedOut,
     }
