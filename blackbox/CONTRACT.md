@@ -3874,6 +3874,17 @@ A Version's files are sent before the Version, each once for an Application's na
 - The body is at most 25 MiB (exactly 25 MiB is taken; more is `413` `too-large`, at once from the stated length, and from the bytes when none is stated). It has 30 seconds to go without a byte, not 30 seconds in all (`408` `timed-out`): this route is an exception to "A body is read whole, to a bound and within a time". An empty body is the empty file.
 - A stored file is not a Version's yet. **A file no Version of that name lists is removed one hour after it was sent** (and one that a Version lists is kept for as long as any Version lists it). Where files are kept is not promised; no black-box test waits an hour, so this is read in the code at review.
 - Versions of one name that list the same file hold it once. A file is held for a name, never for another name's use: a Version names a file only if it was sent for its own name.
+- A complete upload to a free name neither creates nor reserves it. The
+  file counts for that name by digest, even when another User creates the
+  Application. Uploading grants no access. From creation onward only
+  current Contributors can check for or send files. An upload still in
+  progress when the name is taken cannot publish into that Application.
+- A deleted name is reserved: both file operations give `404 not-found`
+  until restore. Restore preserves completed files. After expiry and
+  release, neither completed files nor unfinished transfers from the
+  previous Application can supply files to the next one. Recheck the
+  destination and Contributor standing before accepting a completed upload,
+  including a duplicate. A fresh upload to a released name works.
 
 **The Version.** `POST /v1/applications/<name>/versions` takes one more member, optional (absent or `null` is no static files):
 
