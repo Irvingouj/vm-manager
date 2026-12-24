@@ -210,7 +210,7 @@ impl Checked<'_> {
 }
 
 enum StaticFrom<'a> {
-    Database(&'a ApplicationName),
+    Database { name: &'a ApplicationName, id: i64 },
     Disk(std::path::PathBuf),
 }
 
@@ -242,7 +242,10 @@ impl Ingress {
         Some(self.static_answer(
             parts,
             found,
-            StaticFrom::Database(&serving.application),
+            StaticFrom::Database {
+                name: &serving.application,
+                id: serving.declared.application_id?,
+            },
             admitted.stop(),
         ))
     }
@@ -261,9 +264,10 @@ impl Ingress {
                 // The stream keeps its own file metadata and stop signal
                 // after the request and its admission have gone away.
                 let file = match from {
-                    StaticFrom::Database(name) => crate::static_serve::body(
+                    StaticFrom::Database { name, id } => crate::static_serve::body(
                         Arc::clone(&self.applications.registry),
                         name.clone(),
+                        id,
                         file.clone(),
                         span,
                     ),
