@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use blackbox::deploy::{Deployed, commit_all, deploy_with_env, init_repository};
 use blackbox::dev::{Dev, STOP_WAIT, assert_nothing_left, listeners};
 use blackbox::firefox::{self, Firefox};
 use blackbox::http::{Acceptor, read_head_lossy};
@@ -18,10 +19,11 @@ use blackbox::local::{
 };
 use blackbox::program::run_to_exit;
 use blackbox::project::{
-    KillOnDrop, Tree, is_running, kill_all, new_args, pids_in, still_running_after,
+    KillOnDrop, Tree, is_running, kill_all, new_args, pids_in, read_json, still_running_after,
 };
+use blackbox::sessions::{ADA, ada};
 use blackbox::wait;
-use blackbox::walks::{click_to_another_page, submit_button_for_user};
+use blackbox::walks::{Site, click_to_another_page, sign_in_to_dashboard, submit_button_for_user};
 use serde_json::json;
 
 const NAME: &str = "study-hall";
@@ -131,22 +133,7 @@ fn upgrade(dev: &Dev, target: &str, host: &str, origin: &str, cookie: &str) -> u
         .unwrap()
 }
 
-#[test]
-fn firefox_accepts_an_edit_in_place_and_only_the_chosen_same_origin_can_upgrade() {
-    firefox::required();
-    let local = Local::new();
-    let dir = starter(&local);
-    let html = entry(&dir);
-    let module = html.with_file_name("live.ts");
-    let source = r#"
-        export const message: string = 'first';
-        const output = document.querySelector('output')!;
-        output.textContent = message;
-        if (import.meta.hot) import.meta.hot.accept(next => {
-          output.textContent = 'accepted ' + next.message;
-        });
-    "#;
-    fs::write(&module, source).unwrap();
+fn observe_socket(html: &Path) {
     fs::write(
         html.with_file_name("observe.js"),
         r#"
@@ -163,6 +150,25 @@ fn firefox_accepts_an_edit_in_place_and_only_the_chosen_same_origin_can_upgrade(
     "#,
     )
     .unwrap();
+}
+
+#[test]
+fn firefox_accepts_an_edit_in_place_and_only_the_chosen_same_origin_can_upgrade() {
+    firefox::required();
+    let local = Local::new();
+    let dir = starter(&local);
+    let html = entry(&dir);
+    let module = html.with_file_name("live.ts");
+    let source = r#"
+        export const message: string = 'first';
+        const output = document.querySelector('output')!;
+        output.textContent = message;
+        if (import.meta.hot) import.meta.hot.accept(next => {
+          output.textContent = 'accepted ' + next.message;
+        });
+    "#;
+    fs::write(&module, source).unwrap();
+    observe_socket(&html);
     let page = r#"<!doctype html><html><head><script src="/observe.js"></script></head>
       <body><output></output><script type="module" src="/live.ts"></script></body></html>"#;
     fs::write(&html, page).unwrap();
@@ -212,6 +218,314 @@ fn firefox_accepts_an_edit_in_place_and_only_the_chosen_same_origin_can_upgrade(
     });
     drop(browser);
     dev.stop("TERM").expect_code(0);
+}
+
+fn with_nanoid(local: &Local) -> PathBuf {
+    let dir = starter(local);
+    let mut npm = Command::new("npm");
+    npm.current_dir(&dir)
+        .args(["install", "--save-exact", "nanoid@5.1.5"]);
+    let installed = run_to_exit(npm, Duration::from_secs(180)).unwrap();
+    assert!(
+        installed.status.is_some_and(|s| s.success()),
+        "{}",
+        installed.stderr
+    );
+    assert_eq!(
+        read_json(&dir, "package.json")["dependencies"]["nanoid"],
+        "5.1.5"
+    );
+    assert_eq!(
+        read_json(&dir, "package-lock.json")["packages"]["node_modules/nanoid"]["version"],
+        "5.1.5"
+    );
+    let mut users = dev_json(&dir);
+    users["users"] = json!([{"id": OUTSIDER, "groups": []}]);
+    write_dev_json(&dir, &users);
+    dir
+}
+
+fn open_as_outsider(browser: &mut Firefox, dev: &Dev) {
+    browser.navigate(&dev.url());
+    let button = submit_button_for_user(browser, OUTSIDER);
+    click_to_another_page(browser, &button);
+    assert_eq!(browser.url(), dev.url());
+}
+
+fn package_result(browser: &mut Firefox, expected: &str, user: &str) -> String {
+    browser.wait_for(
+        "direct, lazy and worker results with API identity",
+        WAIT,
+        |b| {
+            let result = b.script(
+                r#"
+            const output = document.querySelector('output');
+            return output?.dataset.user === arguments[0] ? output.textContent : null;
+        "#,
+                &[json!(user)],
+            );
+            (result == expected).then(|| result.as_str().unwrap().to_owned())
+        },
+    )
+}
+
+fn check_package_access(dev: &Dev, browser: &mut Firefox, dir: &Path) {
+    let paths = browser.script(
+        r#"
+        return [...new Set(performance.getEntriesByType('resource').map(r => {
+            const u = new URL(r.name);
+            if (u.origin !== location.origin) throw Error(r.name);
+            return u.pathname + u.search;
+        }))];
+    "#,
+        &[],
+    );
+    let mut client = dev.browser();
+    client.choose(OUTSIDER);
+    client.accept = "*/*".into();
+    let resources = paths.as_array().unwrap();
+    assert!(resources.contains(&json!("/api/hello")), "{paths}");
+    // Replay actual browser URLs, including any generated dependency URLs.
+    for resource in resources {
+        let path = resource.as_str().unwrap();
+        dev.request(path).send().expect_status(401);
+        client
+            .build("GET", path)
+            .host("other.localhost")
+            .send()
+            .expect_status(421);
+        let response = client.get(path);
+        assert!(!response.text().contains("PRIVATE_PACKAGE_185"), "{path}");
+    }
+    let package = dir.join("node_modules/nanoid");
+    for path in [
+        "/node_modules/nanoid/index.browser.js",
+        "/node_modules/nanoid/package.json?import",
+        "/node_modules/nanoid/private.js?raw",
+        "/%6eode_modules/nanoid/private.js",
+        "/../node_modules/nanoid/private.js",
+        "/@id/nanoid/private.js",
+        "/@id/nanoid/package.json",
+        "/@id/nanoid/url-alphabet",
+        "/@id/vite",
+        "/src/private.js?raw",
+        &format!("/@fs/{}/private.js", package.display()).replace(' ', "%20"),
+        &format!("/@fs/{}/index.browser.js", package.display()).replace(' ', "%20"),
+    ] {
+        let response = client.get(path);
+        assert!(
+            (400..500).contains(&response.status),
+            "{path}: {}",
+            response.status
+        );
+        assert!(!response.text().contains("PRIVATE_PACKAGE_185"), "{path}");
+    }
+}
+
+#[test]
+fn locked_packages_run_in_firefox_through_hot_edits_and_a_static_deploy() {
+    firefox::required();
+    let local = Local::new();
+    let dir = with_nanoid(&local);
+    let html = entry(&dir);
+    let page = r#"<!doctype html><html><head></head><body><output></output>
+        <script type="module" src="/library.js"></script></body></html>"#;
+    observe_socket(&html);
+    fs::write(
+        &html,
+        page.replace("</head>", r#"<script src="/observe.js"></script></head>"#),
+    )
+    .unwrap();
+    for file in ["node_modules/nanoid/private.js", "src/private.js"] {
+        fs::write(dir.join(file), "export default 'PRIVATE_PACKAGE_185';").unwrap();
+    }
+    // Single-character alphabets make every random draw deterministic.
+    let module = html.with_file_name("library.js");
+    let source = r#"
+        import { customAlphabet } from 'nanoid';
+        const output = document.querySelector('output');
+        const direct = customAlphabet('A', 3)();
+        const lazy = import('nanoid/non-secure').then(m => m.customAlphabet('L', 4)());
+        const reply = new Promise(resolve => {
+            const worker = new Worker(new URL('./library-worker.js', import.meta.url), { type: 'module' });
+            worker.onmessage = ({data}) => {
+                if (data.origin === location.origin && data.local) resolve(data.value);
+                worker.terminate();
+            };
+        });
+        fetch('/api/hello').then(r => r.json()).then(user => output.dataset.user = user.id);
+        Promise.all([direct, lazy, reply]).then(values => output.textContent = values.join(':'));
+        if (import.meta.hot) import.meta.hot.accept(() => output.dataset.accepted = 'yes');
+    "#;
+    fs::write(&module, source).unwrap();
+    fs::write(html.with_file_name("library-worker.js"), r#"
+        import { customAlphabet } from 'nanoid';
+        postMessage({value: customAlphabet('W', 5)(), origin: location.origin,
+            local: performance.getEntriesByType('resource').every(r => new URL(r.name).origin === location.origin)});
+    "#).unwrap();
+    let dev = start(&local, &dir);
+    let mut browser = Firefox::start(&[]);
+    open_as_outsider(&mut browser, &dev);
+    package_result(&mut browser, "AAA:LLLL:WWWWW", OUTSIDER);
+    browser.wait_for("connected HMR socket", WAIT, |b| {
+        b.script("return document.documentElement.dataset.socket;", &[])
+            .as_str()
+            .map(|_| ())
+    });
+    check_package_access(&dev, &mut browser, &dir);
+    browser.script(
+        "document.documentElement.dataset.unsaved = 'draft'; return null;",
+        &[],
+    );
+    fs::write(&module, source.replace("'A', 3", "'B', 6")).unwrap();
+    let edited = package_result(&mut browser, "BBBBBB:LLLL:WWWWW", OUTSIDER);
+    browser.wait_for("hot acceptance", WAIT, |b| {
+        (b.script(
+            "return document.querySelector('output')?.dataset.accepted;",
+            &[],
+        ) == "yes")
+            .then_some(())
+    });
+    assert_eq!(
+        browser.script("return document.documentElement.dataset.unsaved;", &[]),
+        "draft"
+    );
+    assert_eq!(browser.url(), dev.url());
+    drop(browser);
+    dev.stop("INT").expect_code(0);
+    assert!(!dir.join("public").exists());
+
+    // Remove only the test instrumentation before building the edited sources.
+    fs::write(&html, page).unwrap();
+    fs::remove_file(html.with_file_name("observe.js")).unwrap();
+    fs::remove_file(dir.join("src/private.js")).unwrap();
+    init_repository(&dir);
+    let commit = commit_all(&dir, "Use the installed browser library");
+    let site = Site::own_tls(&[ada()]);
+    let args = site.at.sign_in_args(&["--json"]);
+    let (ca, file) = site.ca_env();
+    let env = [(ca, file.as_str())];
+    site.at.sign_in_tool_with(&local.machine, ADA, &args, &env);
+    let deployed = Deployed::of(&deploy_with_env(
+        &local.machine,
+        &dir,
+        &["--build-static"],
+        &env,
+    ));
+    assert_eq!(deployed.git_commit, commit);
+    let mut browser = site.browser(&[NAME]);
+    sign_in_to_dashboard(&mut browser, &site, ADA);
+    let root = site.application(NAME, "/");
+    browser.navigate(&root);
+    package_result(&mut browser, &edited, ADA);
+    assert_eq!(browser.url(), root);
+}
+
+#[test]
+fn a_browser_import_needs_a_direct_declaration_lock_and_matching_local_installation() {
+    firefox::required();
+    let local = Local::new();
+    let dir = with_nanoid(&local);
+    let html = entry(&dir);
+    fs::write(
+        &html,
+        r#"<output></output><script type="module" src="/check.js"></script>"#,
+    )
+    .unwrap();
+    fs::write(
+        html.with_file_name("check.js"),
+        r#"
+        const output = document.querySelector('output');
+        import('./probe.js').then(m => output.textContent = m.value,
+                                  () => output.textContent = 'refused');
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        html.with_file_name("probe.js"),
+        r#"
+        import { customAlphabet } from 'nanoid';
+        export const value = customAlphabet('X', 3)();
+    "#,
+    )
+    .unwrap();
+    let installed = dir.join("node_modules/nanoid");
+    let ancestor = local.machine.cwd().join("node_modules/nanoid");
+    fs::create_dir_all(ancestor.parent().unwrap()).unwrap();
+    for case in [
+        "valid",
+        "missing",
+        "undeclared",
+        "unlocked",
+        "wrong lock",
+        "wrong installation",
+    ] {
+        let file = match case {
+            "undeclared" => "package.json",
+            "unlocked" | "wrong lock" => "package-lock.json",
+            _ => "node_modules/nanoid/package.json",
+        };
+        let original = fs::read(dir.join(file)).unwrap();
+        let mut data = read_json(&dir, file);
+        match case {
+            "valid" => (),
+            "missing" => fs::rename(&installed, &ancestor).unwrap(),
+            "undeclared" => {
+                data["dependencies"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("nanoid")
+                    .unwrap();
+            }
+            "unlocked" => {
+                data["packages"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("node_modules/nanoid")
+                    .unwrap();
+            }
+            "wrong lock" => data["packages"]["node_modules/nanoid"]["version"] = json!("5.1.4"),
+            "wrong installation" => data["version"] = json!("5.1.4"),
+            _ => unreachable!(),
+        }
+        if case != "missing" {
+            fs::write(dir.join(file), data.to_string()).unwrap();
+        }
+        let mut dev = Dev::spawn_vite(&local, &dir, NAME, None);
+        assert!(wait::eventually(LOCAL_TIMEOUT, || {
+            !dev.respawn_if_port_refused()
+                && (dev.has_ended() || !dev.events("listening").is_empty())
+        }));
+        if dev.events("listening").is_empty() {
+            assert_ne!(case, "valid");
+            let message = dev.wait_end(LOCAL_TIMEOUT).json_error(1, "frontend-failed");
+            assert!(message.contains("nanoid"), "{case}: {message}");
+        } else {
+            // Cookies for the Application host survive a change of port.
+            let mut browser = Firefox::start(&[]);
+            open_as_outsider(&mut browser, &dev);
+            let result = browser.wait_for(case, WAIT, |b| {
+                b.script("return document.querySelector('output')?.textContent;", &[])
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+            assert_eq!(
+                result,
+                if case == "valid" { "XXX" } else { "refused" },
+                "{case}"
+            );
+            drop(browser);
+            dev.stop("INT").expect_code(0);
+        }
+        if case == "missing" {
+            assert!(!installed.exists());
+            fs::rename(&ancestor, &installed).unwrap();
+        } else {
+            assert_eq!(read_json(&dir, file), data, "{case}");
+            fs::write(dir.join(file), original).unwrap();
+        }
+    }
 }
 
 #[test]
