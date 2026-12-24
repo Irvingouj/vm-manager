@@ -148,6 +148,67 @@ On Linux `prlimit` also caps address space at
 512 MiB, single files at 64 MiB and CPU time at 10 seconds per process.
 The Linux installation needs Git and `/usr/bin/prlimit`.
 
+### Recovery ref registration check (2026-12-24, chosen by the agent)
+
+Before a hosted Git operation lets repository recovery initialize,
+reconcile or delete `pending` work, and before any write to the Git store,
+check under the Application row lock and repository exclusive file lock
+that every publishable ref on disk belongs to a committed hosted push
+(`hosted_git_pushes` with `external_repository IS NULL`). All hosted
+operations (discovery, upload, receive, publication and checkout) take the
+same snapshot path, so a mismatch refuses each of them with the existing
+`Problem::Busy` and `503 unavailable`, leaving the whole Git data home
+unchanged. A publication whose `request_id` already has a committed receipt
+still returns that receipt before the repository lock and this check.
+
+With no hosted push, any loose non-lock ref under `refs/` or a non-empty
+`packed-refs` refuses. An empty `refs/vibe/tips/`, the empty directories of
+a normal bare initialization and an empty `packed-refs` are allowed. With
+hosted pushes, `refs/heads/main` when present and each
+`refs/vibe/tips/<sha>` must name a commit recorded for that Application. A
+tip name is 40 lowercase hex characters and its file content equals that
+name; `main` must hold 40 lowercase hex characters. A missing `main`, a
+`main` older than the latest committed tip, a missing latest hidden tip
+and `pending` work are allowed for interrupted recovery. Any other head or
+publishable ref, malformed ref content, symbolic link, special file or
+non-empty `packed-refs` refuses. A regular `.lock` file beside a ref is
+ignored.
+
+The check is read-only and bounded by the authoritative hosted push rows
+already scanned by the same snapshot, without another history scan or a set
+of all history rows. That pagination counts `rows` committed hosted push
+rows in pages of at most 128. At most `rows + 1` loose registered refs may
+exist (one hidden tip per row and `main`). The refs scan in `hosted_git`
+reads only the fixed legal directory set (`refs/`, `refs/heads/`,
+`refs/tags/`, `refs/vibe/`, `refs/vibe/tips/`), holding at most one
+directory iterator open and no stack of siblings; any other entry refuses
+immediately. It visits at most `4 * (rows + 2) + 64` directory entries
+(including directories and legal `.lock` files), derived from `rows`, and
+refuses at the `(rows + 2)`th loose non-lock ref; history length never hits
+a fixed entry limit. Each ref file is opened without following links or
+blocking and read to at most 41 bytes (40 hex digits and one newline), with
+checked arithmetic. Memory stays constant and I/O is linear in the
+authoritative push rows rather than unbounded in forged disk entries.
+`hosted_git` exposes a private batch iterator holding that scan state; the
+registry receives only each bounded batch of at most 128 validated commits
+and runs one
+`SELECT DISTINCT git_commit ... WHERE application_id = $1 AND external_repository IS NULL AND git_commit = ANY($2)`
+query per batch in the existing transaction. That predicate uses the prefix
+of the existing unique `(application_id, git_commit, pushed_by, receipt)`
+index, filtering `external_repository` on the index entries. Thus R loose
+disk refs take at most `ceil(R/128)` registration queries (none when no push
+or no ref is on disk), besides the existing history pages of at most 128
+push rows each (`ceil(P/128)` pages for P > 0, or one query finding none). In
+the backup/restore fixtures P is at most 2, so the history scan is one query:
+an empty repository has no refs and no registration query, the one-push
+volume has two loose refs (`main` and one hidden tip) and costs one batch,
+the two-push volume has three loose refs and also costs one batch, and the
+interrupted-recovery volume has two loose refs (locks and the missing latest
+tip are ignored) and costs one batch. This checks ref registration only, not
+objects, packs or media, and does not claim to detect every
+Postgres/Git-volume mismatch; restoring both from the same point remains
+required.
+
 ## External Git publication (2026-12-24, details chosen by the agent)
 
 The installer can select one existing Application by immutable id and name.

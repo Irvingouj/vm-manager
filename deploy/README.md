@@ -499,6 +499,18 @@ Keep one stopped installation as a set:
 Review [Application retention](#application-retention) before starting a
 restored copy. Keep the original backup untouched during verification.
 
+Before repository recovery initializes, reconciles or deletes `pending`
+work, the program checks under the Application and repository locks that
+the publishable Git refs on disk are recorded in `hosted_git_pushes` for
+that Application. A mismatch refuses hosted Git discovery, transfer,
+publication and checkout with `503 unavailable` and leaves the Git volume
+unchanged. A leftover `update-ref` `.lock` file, pending work, a missing
+or older `main` and a missing latest hidden tip are allowed. This check
+covers ref registration only: it does not inspect objects or packs and
+does not claim to detect every Postgres/Git-volume mismatch. It is not a
+substitute for restoring Postgres and `git-data` from the same point as
+required above.
+
 **Previously tried on Linux, before hosted Git:** a cold copy of the bundled Postgres volume and site restored into a fresh Compose project on the same host. A fresh OIDC sign-in opened the deployed Application and returned its saved own database row, Storage file and static file. A different host and external Postgres were not tested.
 
 ### Take a cold backup
