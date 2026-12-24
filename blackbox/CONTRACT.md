@@ -5961,3 +5961,14 @@ launcher PID alone must reach the native command, including long-running
 `dev` and `mcp` invocations. Preserve its termination and leave no
 launcher or native process behind. Check Ctrl+C semantics separately
 on Windows before claiming support there.
+
+## The private Postgres password file on Unix
+
+For the local loop, pass the actual path of the private password file
+to `initdb`, preserving every byte of an absolute `TMPDIR` even when
+it is not UTF-8. Keep the password in a private file in the command's
+private temporary directory. Do not print it in command output or logs.
+Remove it after initialization, including on failure and interruption.
+The project's data directory, restart and reset rules stay the same.
+This checks the Postgres boundary; it does not promise arbitrary byte
+paths for JavaScript tooling or an ASCII fallback on Windows.
