@@ -79,8 +79,9 @@ pub(super) struct SpawnedGuard {
     child: Option<Child>,
     pub(super) input: Option<ChildStdin>,
     /// The test's end of the wrapper's release gate. Kept open until the
-    /// wrapper has been released or the guard is dropped, so a waiting
-    /// shell never blocks opening the FIFO for reading.
+    /// wrapper has been released or the guard is dropped, so the wrapper's
+    /// initial read-open of the FIFO cannot block and a cancel/drop can
+    /// always deliver a line (or EOF) to a wrapper still waiting.
     gate: Option<File>,
     pub(super) leader: Option<ProcessHandle>,
     pub(super) companion: Option<ProcessHandle>,
@@ -99,8 +100,10 @@ impl SpawnedGuard {
     }
 
     /// Releases the wrapper to `exec` the hidden guard, with one line it
-    /// requires, and closes the test's gate end. Its stdin lifeline is a
-    /// separate pipe and stays as it is.
+    /// requires, and closes the test's gate end. The wrapper has already
+    /// opened its own read end before publishing the companion pid, so
+    /// closing this end cannot discard the buffered line. Its stdin lifeline
+    /// is a separate pipe and stays as it is.
     pub(super) fn release_gate(&mut self) -> Result<(), String> {
         let mut gate = self
             .gate
@@ -137,9 +140,11 @@ impl SpawnedGuard {
 impl Drop for SpawnedGuard {
     fn drop(&mut self) {
         drop(self.input.take());
-        // If the wrapper has not been released, give its gate read a line
-        // that is not the release word. The gate stays open while reaping,
-        // so a shell about to open its read end cannot block on the FIFO.
+        // If the wrapper has not been released, give its gate a line that is
+        // not the release word. The gate stays open while reaping: the
+        // wrapper opens its gate fd before publishing the companion pid, so
+        // while this end is an O_RDWR holder it cannot block on the FIFO and
+        // reads either this line or EOF.
         if self.leader.is_none()
             && let Some(gate) = self.gate.as_mut()
         {

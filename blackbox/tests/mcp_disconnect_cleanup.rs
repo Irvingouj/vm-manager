@@ -202,11 +202,46 @@ enum LeaderAfterExec {
     Invalid(String),
 }
 
+/// The identities a misinvoked-guard failure message names.
+struct GuardDetails<'a> {
+    test_pid: u32,
+    test_group: u32,
+    leader_pid: u32,
+    wrapper_started: u64,
+    initial_group: Option<u32>,
+    companion_pid: u32,
+    companion_group: u32,
+    companion_exe: &'a Path,
+}
+
+impl GuardDetails<'_> {
+    fn describe(&self, leader_note: &str, exit: Option<&ExitStatus>) -> String {
+        format!(
+            "test pid {} (pgrp {}), wrapper/guard pid {} (pgrp {}, started {}), companion pid {} (pgrp {}, exe {}), leader verification {}, exit {}",
+            self.test_pid,
+            self.test_group,
+            self.leader_pid,
+            self.initial_group
+                .map_or_else(|| "unread".to_owned(), |group| group.to_string()),
+            self.wrapper_started,
+            self.companion_pid,
+            self.companion_group,
+            self.companion_exe.display(),
+            leader_note,
+            exit.map_or_else(
+                || "not exited".to_owned(),
+                |status| format!("code {:?}, signal {:?}", status.code(), status.signal())
+            ),
+        )
+    }
+}
+
 /// Misinvoking the hidden guard entry in a test-exclusive process group that
 /// already has a member must not signal that existing group.
 ///
-/// The wrapper is a direct child of the test, starts the finite companion,
-/// then blocks on a separate synchronization gate before `exec`ing the real
+/// The wrapper is a direct child of the test. It opens the separate release
+/// gate before publishing the finite companion's pid or waiting on the gate,
+/// starts the companion, then blocks on the gate before `exec`ing the real
 /// program with the hidden guard flag. The test verifies the wrapper and
 /// companion and installs their pidfds and cleanup guard while the wrapper
 /// is still blocked; only then does it release the wrapper. Its stdin is a
@@ -239,9 +274,9 @@ fn misinvoked_guard_refuses_with_private_group(
     let gate_path = dir.join("gate.fifo");
     mkfifo(&gate_path);
     // O_RDWR keeps a writer and a reader present while the test holds this
-    // end: the wrapper's open of the FIFO cannot block, a written release
-    // line stays buffered until it reads, and dropping this end gives EOF
-    // to a wrapper still waiting.
+    // end: the wrapper's first open of the FIFO cannot block, a written
+    // release line stays buffered until its already-open gate fd reads it,
+    // and dropping this end gives EOF to a wrapper still waiting.
     let gate_fd = rustix::fs::open(
         &gate_path,
         OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -263,11 +298,13 @@ fn misinvoked_guard_refuses_with_private_group(
     command
         .arg("-c")
         .arg(
-            r#"/bin/sleep 60 </dev/null &
+            r#"exec 3<"$2" || exit 125
+/bin/sleep 60 </dev/null &
 child=$!
 printf '%s\n' "$child" > "$1"
-IFS= read -r release < "$2" || exit 125
+IFS= read -r release <&3 || exit 125
 [ "$release" = go ] || exit 125
+exec 3<&-
 exec "$3" "$4""#,
         )
         .arg("guard-wrapper")
@@ -337,19 +374,17 @@ exec "$3" "$4""#,
         wrapper_snapshot.started
     );
     let mut leader_note = initial_note.clone();
-    let detail = |leader_note: &str, exit: Option<&ExitStatus>| {
-        format!(
-            "test pid {test_pid} (pgrp {test_group}), wrapper/guard pid {leader_pid} (pgrp {}, started {}), companion pid {companion_pid} (pgrp {companion_group}, exe {}), leader verification {}, exit {}",
-            initial_leader_stat.map_or_else(|| "unread".to_owned(), |stat| stat.group.to_string()),
-            wrapper_snapshot.started,
-            companion_after.exe.display(),
-            leader_note,
-            exit.map_or_else(
-                || "not exited".to_owned(),
-                |status| format!("code {:?}, signal {:?}", status.code(), status.signal())
-            ),
-        )
+    let details = GuardDetails {
+        test_pid,
+        test_group,
+        leader_pid,
+        wrapper_started: wrapper_snapshot.started,
+        initial_group: initial_leader_stat.map(|stat| stat.group),
+        companion_pid,
+        companion_group,
+        companion_exe: &companion_after.exe,
     };
+    let detail = |leader_note: &str, exit: Option<&ExitStatus>| details.describe(leader_note, exit);
 
     assert!(
         initial_leader_stat.is_some_and(|stat| stat.parent == test_pid
@@ -394,113 +429,17 @@ exec "$3" "$4""#,
             detail(&leader_note, None)
         )
     });
-    let observed = wait::probe(GUARD_EXIT_WAIT, LEADER_POLL, || {
-        let stat = match ProcStat::probe(leader_pid) {
-            Ok(Some(stat)) => stat,
-            Ok(None) => return wait::Probe::Done(LeaderAfterExec::Gone),
-            Err(error) => {
-                return wait::Probe::Done(LeaderAfterExec::Invalid(format!(
-                    "cannot inspect the released wrapper/guard: {error}"
-                )));
-            }
-        };
-        if stat.parent != test_pid
-            || stat.group != leader_pid
-            || stat.group == test_group
-            || stat.started != wrapper_snapshot.started
-        {
-            return wait::Probe::Done(LeaderAfterExec::Invalid(format!(
-                "released wrapper/guard changed identity: parent {}, group {}, started {} (expected parent {test_pid}, group {leader_pid}, started {})",
-                stat.parent, stat.group, stat.started, wrapper_snapshot.started
-            )));
-        }
-        let exe = match fs::read_link(format!("/proc/{leader_pid}/exe")) {
-            Ok(exe) => exe,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return wait::Probe::Done(LeaderAfterExec::Gone);
-            }
-            Err(error) => {
-                return wait::Probe::Done(LeaderAfterExec::Invalid(format!(
-                    "cannot read the released wrapper/guard executable: {error}"
-                )));
-            }
-        };
-        if exe.as_path() == shell.as_path() {
-            return wait::Probe::Again(format!(
-                "wrapper {leader_pid} has not yet exec'd the guard"
-            ));
-        }
-        if exe.as_path() != expected_exe.as_path() {
-            return wait::Probe::Done(LeaderAfterExec::Invalid(format!(
-                "released process runs {} instead of {}; wrapper exec failed",
-                exe.display(),
-                expected_exe.display()
-            )));
-        }
-        match ProcSnapshot::read(leader_pid, "guard leader after exec") {
-            Ok(snapshot)
-                if snapshot.parent == test_pid
-                    && snapshot.group == leader_pid
-                    && snapshot.group != test_group
-                    && snapshot.started == wrapper_snapshot.started
-                    && snapshot.exe.as_path() == expected_exe.as_path() =>
-            {
-                wait::Probe::Done(LeaderAfterExec::Snapshot(snapshot))
-            }
-            Ok(snapshot) => wait::Probe::Done(LeaderAfterExec::Invalid(format!(
-                "released wrapper/guard changed during post-exec verification: {}",
-                snapshot.summary()
-            ))),
-            Err(error) => match ProcStat::probe(leader_pid) {
-                Ok(None) => wait::Probe::Done(LeaderAfterExec::Gone),
-                _ => wait::Probe::Done(LeaderAfterExec::Invalid(error)),
-            },
-        }
-    });
-    let leader_snapshot = match observed {
-        Ok(LeaderAfterExec::Snapshot(snapshot)) => {
-            leader_note = format!(
-                "{initial_note}; verified post-exec guard executing {} (started {})",
-                expected_exe.display(),
-                snapshot.started
-            );
-            Some(snapshot)
-        }
-        Ok(LeaderAfterExec::Gone) => {
-            leader_note = format!(
-                "{initial_note}; exited before a post-exec /proc snapshot (a legal fast exit for immediate refusal)"
-            );
-            None
-        }
-        Ok(LeaderAfterExec::Invalid(error)) => panic!(
-            "the released wrapper/guard did not have the expected identity: {error}; {}",
-            detail(&leader_note, None)
-        ),
-        Err(wait::Missed::TimedOut(seen)) | Err(wait::Missed::GaveUp(seen)) => panic!(
-            "expected the wrapper to finish its exec into the process guard within {GUARD_EXIT_WAIT:?}: {seen}; {}",
-            detail(&leader_note, None)
-        ),
-    };
-    if let Some(snapshot) = &leader_snapshot {
-        assert_eq!(
-            snapshot.exe.as_path(),
-            expected_exe.as_path(),
-            "expected the guard leader to execute the real vibe binary; {}",
-            detail(&leader_note, None)
-        );
-        assert_eq!(
-            snapshot.group,
-            leader_pid,
-            "expected the guard leader to be its process group leader; {}",
-            detail(&leader_note, None)
-        );
-        assert_ne!(
-            snapshot.group,
-            test_group,
-            "expected the guard leader not to share the test process's group; {}",
-            detail(&leader_note, None)
-        );
-    }
+    let released_note = verify_guard_after_release(
+        &initial_note,
+        leader_pid,
+        test_pid,
+        test_group,
+        wrapper_snapshot.started,
+        &shell,
+        &expected_exe,
+    )
+    .unwrap_or_else(|error| panic!("{error}; {}", detail(&leader_note, None)));
+    leader_note = released_note;
 
     let stdin_state = match lifeline {
         StdinLifeline::ClosedAfterRelease => {
@@ -845,6 +784,99 @@ fn validate_companion(
         ));
     }
     Ok(())
+}
+
+/// Verifies the released wrapper/guard process until it has exec'd the real
+/// program or legally exited before a post-exec snapshot could be read.
+/// Returns the leader verification note for later diagnostics.
+fn verify_guard_after_release(
+    initial_note: &str,
+    leader_pid: u32,
+    test_pid: u32,
+    test_group: u32,
+    wrapper_started: u64,
+    shell: &Path,
+    expected_exe: &Path,
+) -> Result<String, String> {
+    let observed = wait::probe(GUARD_EXIT_WAIT, LEADER_POLL, || {
+        let stat = match ProcStat::probe(leader_pid) {
+            Ok(Some(stat)) => stat,
+            Ok(None) => return wait::Probe::Done(LeaderAfterExec::Gone),
+            Err(error) => {
+                return wait::Probe::Done(LeaderAfterExec::Invalid(format!(
+                    "cannot inspect the released wrapper/guard: {error}"
+                )));
+            }
+        };
+        if stat.parent != test_pid
+            || stat.group != leader_pid
+            || stat.group == test_group
+            || stat.started != wrapper_started
+        {
+            return wait::Probe::Done(LeaderAfterExec::Invalid(format!(
+                "released wrapper/guard changed identity: parent {}, group {}, started {} (expected parent {test_pid}, group {leader_pid}, started {wrapper_started})",
+                stat.parent, stat.group, stat.started
+            )));
+        }
+        let exe = match fs::read_link(format!("/proc/{leader_pid}/exe")) {
+            Ok(exe) => exe,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return wait::Probe::Done(LeaderAfterExec::Gone);
+            }
+            Err(error) => {
+                return wait::Probe::Done(LeaderAfterExec::Invalid(format!(
+                    "cannot read the released wrapper/guard executable: {error}"
+                )));
+            }
+        };
+        if exe.as_path() == shell {
+            return wait::Probe::Again(format!(
+                "wrapper {leader_pid} has not yet exec'd the guard"
+            ));
+        }
+        if exe.as_path() != expected_exe {
+            return wait::Probe::Done(LeaderAfterExec::Invalid(format!(
+                "released process runs {} instead of {}; wrapper exec failed",
+                exe.display(),
+                expected_exe.display()
+            )));
+        }
+        match ProcSnapshot::read(leader_pid, "guard leader after exec") {
+            Ok(snapshot)
+                if snapshot.parent == test_pid
+                    && snapshot.group == leader_pid
+                    && snapshot.group != test_group
+                    && snapshot.started == wrapper_started
+                    && snapshot.exe.as_path() == expected_exe =>
+            {
+                wait::Probe::Done(LeaderAfterExec::Snapshot(snapshot))
+            }
+            Ok(snapshot) => wait::Probe::Done(LeaderAfterExec::Invalid(format!(
+                "released wrapper/guard changed during post-exec verification: {}",
+                snapshot.summary()
+            ))),
+            Err(error) => match ProcStat::probe(leader_pid) {
+                Ok(None) => wait::Probe::Done(LeaderAfterExec::Gone),
+                _ => wait::Probe::Done(LeaderAfterExec::Invalid(error)),
+            },
+        }
+    });
+    match observed {
+        Ok(LeaderAfterExec::Snapshot(snapshot)) => Ok(format!(
+            "{initial_note}; verified post-exec guard executing {} (started {})",
+            expected_exe.display(),
+            snapshot.started
+        )),
+        Ok(LeaderAfterExec::Gone) => Ok(format!(
+            "{initial_note}; exited before a post-exec /proc snapshot (a legal fast exit for immediate refusal)"
+        )),
+        Ok(LeaderAfterExec::Invalid(error)) => Err(format!(
+            "the released wrapper/guard did not have the expected identity: {error}"
+        )),
+        Err(wait::Missed::TimedOut(seen)) | Err(wait::Missed::GaveUp(seen)) => Err(format!(
+            "expected the wrapper to finish its exec into the process guard within {GUARD_EXIT_WAIT:?}: {seen}"
+        )),
+    }
 }
 
 fn wait_for_guard_wrapper(
