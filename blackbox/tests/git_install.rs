@@ -1,4 +1,6 @@
 //! Installing hosted Git: checks that need neither Docker nor an image.
+use std::collections::BTreeSet;
+
 use blackbox::release::read_repository_file;
 use yaml_rust2::Yaml;
 #[path = "support/yaml.rs"]
@@ -104,6 +106,138 @@ fn runtime_supplies_git_and_prlimit_to_the_numeric_user() {
             "expected {binary} in the runtime image"
         );
     }
+}
+
+fn for_loop_header(line: &str) -> Option<(&str, Vec<&str>)> {
+    let rest = line.strip_prefix("for ")?;
+    let (var, tail) = rest.split_once(" in ")?;
+    let items = tail.strip_suffix("; do")?.trim();
+    Some((var.trim(), items.split_whitespace().collect()))
+}
+
+fn copyright_pairs_in(line: &str, pairs: &mut BTreeSet<(String, String)>) {
+    for command in line.split(';') {
+        let words: Vec<&str> = command
+            .split_whitespace()
+            .map(|word| word.trim_matches(['"', '\'', ',', ';']))
+            .filter(|word| !word.is_empty())
+            .collect();
+        if !words
+            .iter()
+            .any(|word| matches!(*word, "install" | "cp" | "mv"))
+        {
+            continue;
+        }
+        let copyrights: Vec<&str> = words
+            .iter()
+            .copied()
+            .filter(|word| word.starts_with('/') && word.ends_with("/copyright"))
+            .collect();
+        let source = copyrights
+            .iter()
+            .copied()
+            .find(|word| !word.starts_with("/runtime/"));
+        let destination = copyrights
+            .iter()
+            .copied()
+            .find(|word| word.starts_with("/runtime/"));
+        if let (Some(source), Some(destination)) = (source, destination) {
+            pairs.insert((source.to_owned(), destination.to_owned()));
+        }
+    }
+}
+
+fn dockerfile_copyright_pairs(dockerfile: &str) -> BTreeSet<(String, String)> {
+    let lines: Vec<&str> = dockerfile.lines().map(str::trim).collect();
+    let mut pairs = BTreeSet::new();
+    let mut at = 0usize;
+    while at < lines.len() {
+        let line = lines[at];
+        if let Some((variable, items)) = for_loop_header(line) {
+            let mut depth = 1usize;
+            let mut body = Vec::new();
+            let mut end = at + 1;
+            while end < lines.len() {
+                let inner = lines[end];
+                if for_loop_header(inner).is_some() {
+                    depth += 1;
+                    body.push(inner);
+                } else if inner == "done" {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    body.push(inner);
+                } else {
+                    body.push(inner);
+                }
+                end += 1;
+            }
+            for item in items {
+                for statement in &body {
+                    let substituted = statement
+                        .replace(&format!("${{{variable}}}"), item)
+                        .replace(&format!("${variable}"), item);
+                    copyright_pairs_in(&substituted, &mut pairs);
+                }
+            }
+            at = end.saturating_add(1);
+            continue;
+        }
+        if !line.starts_with('#') {
+            copyright_pairs_in(line, &mut pairs);
+        }
+        at += 1;
+    }
+    pairs
+}
+
+#[test]
+fn runtime_packages_each_added_debian_packages_own_copyright_file() {
+    let dockerfile = read_repository_file("Dockerfile");
+    let pairs = dockerfile_copyright_pairs(&dockerfile);
+    let packages = [
+        "git",
+        "util-linux",
+        "libpcre2-8-0",
+        "zlib1g",
+        "libsmartcols1",
+    ];
+    let expected = |package: &str| -> (String, String) {
+        (
+            format!("/usr/share/doc/{package}/copyright"),
+            format!("/runtime/usr/share/doc/{package}/copyright"),
+        )
+    };
+    let wrong_sources: Vec<&(String, String)> = pairs
+        .iter()
+        .filter(|(source, destination)| {
+            let Some(package) = packages
+                .iter()
+                .copied()
+                .find(|package| destination == &expected(package).1)
+            else {
+                return false;
+            };
+            source != &expected(package).0
+        })
+        .collect();
+    assert!(
+        wrong_sources.is_empty(),
+        "expected each added Debian package's copyright to be packaged from its own /usr/share/doc/<package>/copyright, not another package's file; wrong-source pairs: {wrong_sources:?}; all packaged copyright pairs: {pairs:?}"
+    );
+    let missing: Vec<&str> = packages
+        .iter()
+        .copied()
+        .filter(|package| {
+            let (source, destination) = expected(package);
+            !pairs.contains(&(source, destination))
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "expected the Dockerfile to package each added Debian package's own /usr/share/doc/<package>/copyright to /runtime/usr/share/doc/<package>/copyright; missing: {missing:?}; packaged copyright pairs: {pairs:?}"
+    );
 }
 
 #[test]

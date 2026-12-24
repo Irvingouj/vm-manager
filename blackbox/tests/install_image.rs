@@ -716,6 +716,67 @@ fn the_images_notices_are_what_third_party_licenses_sh_writes_for_its_target() {
 
 #[test]
 #[ignore = "needs Docker and a built image: scripts/install-gate.sh"]
+fn the_image_holds_each_added_debian_packages_own_copyright_file() {
+    let image = image();
+    let created = Created::of(&image);
+    let folder = Folder::new();
+    let exported = folder.0.join("image.tar");
+    docker_ok(
+        &[
+            "export",
+            "--output",
+            exported.to_str().unwrap(),
+            &created.name,
+        ],
+        EXPORT_WAIT,
+    );
+    let packages = [
+        "git",
+        "util-linux",
+        "libpcre2-8-0",
+        "zlib1g",
+        "libsmartcols1",
+    ];
+    let mut archive = tar::Archive::new(std::fs::File::open(&exported).unwrap());
+    let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
+    for entry in archive.entries().unwrap() {
+        let entry = entry.unwrap();
+        let path = entry
+            .path()
+            .unwrap()
+            .to_string_lossy()
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_owned();
+        let Some(package) = packages
+            .iter()
+            .copied()
+            .find(|package| path == format!("usr/share/doc/{package}/copyright"))
+        else {
+            continue;
+        };
+        let kind = entry.header().entry_type();
+        assert!(
+            kind.is_file(),
+            "expected /{path} to be a regular file in the image, got {kind:?}"
+        );
+        let size = entry.size();
+        assert!(size > 0, "expected /{path} to be non-empty in the image");
+        sizes.insert(package.to_owned(), size);
+    }
+    let missing: Vec<&str> = packages
+        .iter()
+        .copied()
+        .filter(|package| !sizes.contains_key(*package))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "expected /usr/share/doc/<package>/copyright for every added Debian package in the image, each as a non-empty regular file (including libsmartcols1, even if its contents equal util-linux's); missing: {missing:?}; found sizes: {sizes:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs Docker and a built image: scripts/install-gate.sh"]
 fn prlimit_can_run_git_as_the_image_user_with_only_private_scratch_and_git_data() {
     let image = image();
     assert_eq!(inspect_image(&image)["Config"]["User"], "65532:65532");
