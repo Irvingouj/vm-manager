@@ -1464,6 +1464,14 @@ original exit status and existing command error mappings are preserved and
 are never changed or replaced by supervisor or cleanup status. On a
 platform without an equivalent unprivileged completion primitive, a timeout
 or fixed delay is not reported as success.
+This Linux completion guarantee includes an approved `vibe_push` to an
+existing Application while local Git verifies the pack before upload.
+If MCP input closes while Git has stopped consuming a pack larger than
+its input pipe, the session finishes within its usual shutdown bound.
+At successful session exit the supervisor, CLI, guard, Git and its
+descendants have exited. The remote tip, push records and serving Version
+remain unchanged. This check concerns cancellation before transmission.
+
 On Linux the supervisor's control connection is a connected Unix stream
 socket on standard input (chosen by the agent). If given a pipe, a regular
 file or a terminal instead, the internal supervisor entry exits nonzero
