@@ -6278,10 +6278,11 @@ after multiple updates and restarts.
 Once an Application's hosted repository has been registered and has a
 committed hosted push, an ordinary hosted Git operation -- smart
 discovery, upload or receive transfer, source checkout, or a new hosted
-publication -- fails closed for every request, including after a restart,
-when that repository is missing, its `HEAD` is missing, the installation's
-bound store is an empty volume, or its root or namespace marker is
-missing, invalid or belongs to another installation. A valid identity
+publication -- fails closed with `503` `unavailable` for every request,
+including after a restart, when that repository is missing, its `HEAD`
+is missing, the installation's bound store is an empty volume, or its
+root or namespace marker is missing, invalid or belongs to another
+installation. A valid identity
 marker is the expected zero-byte regular file. A repeat of a hosted
 publication whose `request_id` already has a committed result is an
 idempotent lookup of that result, not a new publication: it still returns

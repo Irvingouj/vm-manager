@@ -923,6 +923,13 @@ enum BoundStoreFault {
     Foreign,
 }
 
+struct ForeignFixture {
+    root: PathBuf,
+    repository: PathBuf,
+    tip: String,
+    stopped: blackbox::storage::Stopped,
+}
+
 fn store_state(dir: &Path) -> (Vec<String>, BTreeMap<PathBuf, Vec<u8>>) {
     let layout = blackbox::storage::tree(dir);
     let contents = files(dir)
@@ -1016,9 +1023,7 @@ fn bound_store_unavailable(fault: BoundStoreFault) {
     drop(vm);
 
     let saved = home.join("saved-store");
-    let mut foreign_root: Option<PathBuf> = None;
-    let mut foreign_repo: Option<PathBuf> = None;
-    let mut foreign_sha: Option<String> = None;
+    let mut foreign: Option<ForeignFixture> = None;
     match fault {
         BoundStoreFault::Repository => fs::rename(&repo, &saved).unwrap(),
         BoundStoreFault::Head => fs::rename(repo.join("HEAD"), &saved).unwrap(),
@@ -1028,18 +1033,21 @@ fn bound_store_unavailable(fault: BoundStoreFault) {
         }
         BoundStoreFault::Foreign => {
             let other = installation();
-            let (_other_client, sha) = seeded(&other);
+            let (_other_client, tip) = seeded(&other);
             let other_repo = repository(&other);
             let other_root = other_repo.parent().unwrap().parent().unwrap().to_path_buf();
             let other_home = other.platform().data_home().canonicalize().unwrap();
             assert_eq!(other_root, other_home.join("vibe/git"));
-            let relative = other_repo.strip_prefix(&other_root).unwrap().to_path_buf();
-            let _other_stopped = blackbox::storage::kill(other);
+            let repository = other_repo.strip_prefix(&other_root).unwrap().to_path_buf();
+            let stopped = blackbox::storage::kill(other);
             fs::rename(&root, &saved).unwrap();
             fs::rename(&other_root, &root).unwrap();
-            foreign_root = Some(other_root);
-            foreign_repo = Some(relative);
-            foreign_sha = Some(sha);
+            foreign = Some(ForeignFixture {
+                root: other_root,
+                repository,
+                tip,
+                stopped,
+            });
         }
     }
     let damaged = store_state(&root);
@@ -1048,33 +1056,16 @@ fn bound_store_unavailable(fault: BoundStoreFault) {
         let api = vm.api_as(&dana());
         for service in ["git-upload-pack", "git-receive-pack"] {
             let answer = api.get(&format!("{}/info/refs?service={service}", client.path));
-            assert!(
-                (400..600).contains(&answer.status),
-                "advertised {service} while the bound store was unavailable:\n{}",
-                answer.describe()
-            );
+            assert_api_error(&answer, 503, "unavailable");
         }
         for (rpc, who) in [(&upload, &reader), (&receive, &client)] {
             let answer = rpc.request(vm, who).send();
-            assert!(
-                (400..600).contains(&answer.status),
-                "served {} while the bound store was unavailable:\n{}",
-                rpc.service,
-                answer.describe()
-            );
+            assert_api_error(&answer, 503, "unavailable");
         }
         let checkout = api.get(&format!("/v1/applications/{APP}/source?commit={second}"));
-        assert!(
-            (400..600).contains(&checkout.status),
-            "checked out {second} while the bound store was unavailable:\n{}",
-            checkout.describe()
-        );
+        assert_api_error(&checkout, 503, "unavailable");
         let published = api.post(&format!("/v1/applications/{APP}/source"), &publication);
-        assert!(
-            (400..600).contains(&published.status),
-            "published {next} while the bound store was unavailable:\n{}",
-            published.describe()
-        );
+        assert_api_error(&published, 503, "unavailable");
         assert_eq!(
             store_state(&root),
             damaged,
@@ -1129,9 +1120,12 @@ fn bound_store_unavailable(fault: BoundStoreFault) {
             fs::rename(&saved, &root).unwrap();
         }
         BoundStoreFault::Foreign => {
-            let other_root = foreign_root.take().unwrap();
-            let relative = foreign_repo.take().unwrap();
-            let sha = foreign_sha.take().unwrap();
+            let ForeignFixture {
+                root: other_root,
+                repository: relative,
+                tip: sha,
+                stopped: _stopped,
+            } = foreign.take().unwrap();
             fs::rename(&root, &other_root).unwrap();
             fs::rename(&saved, &root).unwrap();
             assert_eq!(
@@ -1164,11 +1158,7 @@ fn bound_store_unavailable(fault: BoundStoreFault) {
     assert!(old["pack"].as_str().is_some_and(|pack| !pack.is_empty()));
 
     let answer = api.post(&format!("/v1/applications/{APP}/source"), &publication);
-    assert!(
-        (200..300).contains(&answer.status),
-        "could not publish after restoring the bound store:\n{}",
-        answer.describe()
-    );
+    answer.expect_status(201);
     let published = answer.json();
     assert_eq!(published["application"], APP);
     assert_eq!(published["application_id"], publication["application_id"]);
