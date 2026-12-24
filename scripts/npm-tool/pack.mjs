@@ -78,6 +78,7 @@ function build(input, home, output) {
   const optionalDependencies = Object.fromEntries(targets.map(t => [nativeName(t), version]));
   pack(wrapper, {
     name: "@vibe-local/tool", version, private: true,
+    engines: { node: "^22.15.0 || >=23.11.0" },
     bin: { vibe: "vibe.mjs" }, optionalDependencies,
   }, join(home, "tool.tgz"), env);
   pack(native, { name, version, private: true, ...constraints }, join(home, "native.tgz"), env);

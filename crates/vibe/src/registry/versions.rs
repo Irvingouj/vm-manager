@@ -15,7 +15,7 @@ use super::contributor::{Decision, Denied};
 use super::rows::{number_of, recorded_of};
 use super::static_files::Columns;
 use super::types::{
-    LostWrite, NewVersion, Sent, Serving, StaticSummary, StoredDeclaration, VersionRecord, WentBack,
+    NewVersion, Sent, Serving, StaticSummary, StoredDeclaration, VersionRecord, WentBack,
 };
 use crate::own_db::Recorded;
 use crate::static_site::{Listed, NotFound, Site};
@@ -217,7 +217,7 @@ impl Registry {
         let Some(loader) = self.loader.get() else {
             return Ok(Sent::LoadUnavailable);
         };
-        match loader.load(name, sender, &version.bundle).await {
+        match loader.load(name, id, sender, &version.bundle).await {
             Loading::Loaded => {}
             Loading::Refused(refusal) => return Ok(Sent::NotLoaded(refusal)),
             Loading::Unavailable => return Ok(Sent::LoadUnavailable),
@@ -235,7 +235,7 @@ impl Registry {
             // What the migrations changed is shipped to the Change history:
             // asked for now, not waited for (blackbox/CONTRACT.md,
             // "Shipping: When").
-            Ok(()) => self.own.ship(name),
+            Ok(()) => self.own.ship_version(name, id),
             Err(Problem::Diverged) => return Ok(Sent::Diverged),
             Err(Problem::MigrationTimedOut) => return Ok(Sent::MigrationTimedOut { serving }),
             Err(Problem::Failed {
@@ -305,8 +305,7 @@ impl Registry {
             .static_files
             .as_ref()
             .map(|files| Arc::new(Site::new(files.not_found, files.files.iter().cloned())));
-        let mut pending =
-            PendingWrite::new(name, |name| self.after_lost(name, LostWrite::OfExisting));
+        let mut pending = PendingWrite::new(name, |name| self.after_lost(name, prepared_for));
         let sent = self
             .database
             .pool()
@@ -414,6 +413,7 @@ impl Registry {
                     declared: declared.bound(id, writer.private_files()),
                     site,
                 };
+                self.before_commit(name, id);
                 pending.commit(writer.into_transaction(), |name| {
                     self.install_serving(name, serving, generation);
                 }).await?;
@@ -444,8 +444,7 @@ impl Registry {
         back: GoBack,
     ) -> Result<WentBack, DbError> {
         let from = back.from();
-        let mut pending =
-            PendingWrite::new(name, |name| self.after_lost(name, LostWrite::OfExisting));
+        let mut pending = PendingWrite::new(name, |name| self.after_lost(name, expected));
         let switched = self
             .database
             .pool()
@@ -515,6 +514,7 @@ impl Registry {
                     declared: declared.bound(id, writer.private_files()),
                     site: not_found.map(|not_found| Arc::new(Site::new(not_found, files))),
                 };
+                self.before_commit(name, id);
                 pending
                     .commit(writer.into_transaction(), |name| {
                         self.install_serving(name, serving, generation);

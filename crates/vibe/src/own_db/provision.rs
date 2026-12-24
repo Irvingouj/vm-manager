@@ -19,6 +19,7 @@ use crate::platform_db::{
 
 use super::known::{FACTS, Facts, Known, Names, REPLACEMENT_EVERY, Secret};
 use super::problem::{Problem, steps};
+use super::structure::Installation;
 use super::{
     CLOSE_TIMEOUT, CONNECT_TIMEOUT, FORM, KnownOwn, LOGIN_VALID, MAX_IDENTIFIER, MIGRATION_TIMEOUT,
     MIGRATIONS_LOCK, OwnDatabases, PLATFORM_SCHEMA, SETUP_TIMEOUT, TAKE_OVER_VM, TERMINATE_WAIT,
@@ -211,13 +212,17 @@ impl OwnDatabases {
     pub(super) async fn replace_at_use(
         &self,
         application: &ApplicationName,
+        expected: Option<i64>,
     ) -> Result<Option<KnownOwn>, Problem> {
+        // Sample before either map. A concurrent retirement can remove
+        // both entries and a new Application can immediately take the name.
+        let generation = self.generation(application);
         let Some((name, held)) = self.unusable(application) else {
             return Ok(self.known(application));
         };
-        // The forgetting `forget` last did: a replacement began before it
-        // must not put the own database back.
-        let generation = self.generation(application);
+        if expected.is_some_and(|id| id != held.number) {
+            return Err(Problem::NotServed);
+        }
         held.mention(application, crate::log::Mention::OncePerMinute);
         if held.problem != NotServed::DoesNotOpen {
             return Err(Problem::NotServed);
@@ -228,6 +233,9 @@ impl OwnDatabases {
         // One at a time: two operations that meet it together choose once.
         let _turn = Problem::within(steps::TURN, SETUP_TIMEOUT, held.replacing.lock()).await?;
         if let Some(known) = self.known(application) {
+            if known.known.number != held.number {
+                return Err(Problem::NotServed);
+            }
             return Ok(Some(known));
         }
         if self.generation(application) != generation {
@@ -287,10 +295,18 @@ impl OwnDatabases {
         // Under the known map's lock, as `forget` takes it: an own database
         // it let go is not put back.
         let mut all = self.known.write();
-        if self.generation(application) != generation {
+        let mut unusable = self.unusable.write();
+        if self.generation(application) != generation
+            || !unusable
+                .get(application)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &held))
+            || all
+                .get(application)
+                .is_some_and(|entry| entry.number != held.number)
+        {
             return Err(Problem::NotServed);
         }
-        self.unusable.write().remove(application);
+        unusable.remove(application);
         let known = Arc::clone(all.entry(name).or_insert(known));
         Ok(Some(KnownOwn {
             name: Arc::new(application.clone()),
@@ -364,42 +380,22 @@ impl OwnDatabases {
         // must not put the own database back, its rows having been deleted.
         let generation = self.generation(name);
         let names = self.names(number)?;
-        let (known, ready) = self.passwords(number).await?;
+        let (known, ready) = self.passwords(number, name).await?;
         if !ready {
-            self.roles(&names, &known).await?;
-            self.create_database(&names).await?;
+            self.roles(&names, &known, None).await?;
+            self.create_database(&names, name).await?;
             self.give_database(&names).await?;
-            self.set_up(&names, name, &known).await?;
-            self.keep_found(&names, &known).await?;
-            self.platform
-                .pool()
-                .run(async |client: &mut Client| {
-                    client
-                        .execute(
-                            "UPDATE own_databases SET ready = true, form = $2 WHERE application_id = $1",
-                            &[&number, &FORM],
-                        )
-                        .await
-                        .map_err(DbError::from)
-                })
-                .await
-                .map_err(|e| Problem::unavailable(steps::RECORD_READY, &e))?;
+            self.publish_setup(&names, name, &known, None).await?;
             known.in_form.store(true, Ordering::Release);
-            log::report(&OwnDatabaseCreated {
-                application: name.as_str(),
-                database: &names.database,
-            });
         }
         let known = Arc::new(known);
-        // Under the known map's lock, as `forget` takes it: what it let go
-        // while this was under way is not put back, and this use is given
-        // what memory holds (or what it made, for this answer only).
+        // Never fall back to the current holder of a reused name.
         let mut all = self.known.write();
-        if self.generation(name) != generation {
-            return Ok(match all.get(name) {
-                Some(known) => Arc::clone(known),
-                None => known,
-            });
+        if self.generation(name) != generation
+            || all.get(name).is_some_and(|entry| entry.number != number)
+            || self.unusable.read().contains_key(name)
+        {
+            return Err(Problem::NotServed);
         }
         let known = all.entry(Arc::new(name.clone())).or_insert(known);
         Ok(Arc::clone(known))
@@ -408,7 +404,11 @@ impl OwnDatabases {
     /// The Application's passwords as stored, choosing and storing new ones
     /// first if it has none or they do not open (sealed for its row, before
     /// any statement carries them); and whether its own database is ready.
-    async fn passwords(&self, number: i64) -> Result<(Known, bool), Problem> {
+    async fn passwords(
+        &self,
+        number: i64,
+        name: &ApplicationName,
+    ) -> Result<(Known, bool), Problem> {
         // Without the key no own database is made. A first Version, which
         // makes one with or without migrations, is `409` `no-secret-key`
         // and nothing of it is kept; a Version to an own database that
@@ -454,7 +454,16 @@ impl OwnDatabases {
         self.platform
             .pool()
             .run(async |client: &mut Client| {
-                client
+                // Registration and the retirement claim take conflicting row
+                // locks. Check even an existing (possibly unfinished) row
+                // before reading or changing either sealed password.
+                let tx = client.transaction().await?;
+                tx.query_one(
+                    "SELECT id FROM applications WHERE id = $1 AND name = $2
+                       AND expires_at IS NULL AND NOT retiring FOR SHARE",
+                    &[&number, &name.as_str()],
+                ).await?;
+                tx
                     .execute(
                         "INSERT INTO own_databases (application_id, platform_password, runtime_password, form)
                          VALUES ($1, $2, $3, $4) ON CONFLICT (application_id) DO NOTHING",
@@ -463,7 +472,7 @@ impl OwnDatabases {
                     .await
                     ?;
                 // A row from before ADR 0017 has no platform password yet.
-                client
+                tx
                     .execute(
                         "UPDATE own_databases SET platform_password = $2
                          WHERE application_id = $1 AND platform_password IS NULL",
@@ -473,7 +482,7 @@ impl OwnDatabases {
                     ?;
                 // A statement of its own, so that it sees the row whichever
                 // of two attempts at once wrote it.
-                let row = client
+                let row = tx
                     .query_one(
                         "SELECT platform_password, runtime_password, ready
                          FROM own_databases WHERE application_id = $1",
@@ -496,7 +505,7 @@ impl OwnDatabases {
                     // before: this program chooses new ones, and the roles
                     // are given them next.
                     None => {
-                        client
+                        tx
                             .execute(
                                 "UPDATE own_databases
                                     SET platform_password = $2, runtime_password = $3
@@ -508,6 +517,7 @@ impl OwnDatabases {
                         (fresh_again.0, fresh_again.1)
                     }
                 };
+                tx.commit().await?;
                 Ok((
                     Known::new(number, platform_password, runtime_password),
                     ready,
@@ -525,7 +535,12 @@ impl OwnDatabases {
     /// and nothing else of it; the database's platform role inherits the
     /// migration role's rights (to put the capture on its tables) and may
     /// not become it.
-    async fn roles(&self, names: &Names, known: &Known) -> Result<(), Problem> {
+    async fn roles(
+        &self,
+        names: &Names,
+        known: &Known,
+        source_form: Option<i32>,
+    ) -> Result<(), Problem> {
         let [platform_verifier, runtime_verifier] = Self::verifiers(
             &self.deriving,
             [&known.platform_password, &known.runtime_password],
@@ -545,6 +560,17 @@ impl OwnDatabases {
                     )
                     .await
                     ?;
+                // Bootstrap may have to create the very login used to take
+                // the own database lock. Do not reset a migration login
+                // after a different startup has already published its form.
+                if transaction.query_opt(
+                    "SELECT 1 FROM own_databases WHERE application_id = $1
+                     AND CASE WHEN $2::integer IS NULL THEN NOT ready ELSE ready AND form = $2 END
+                     FOR UPDATE",
+                    &[&number, &source_form],
+                ).await?.is_none() {
+                    return Ok(());
+                }
                 for (role, rest) in [
                     (
                         &names.platform,
@@ -607,7 +633,7 @@ impl OwnDatabases {
     /// `CREATE DATABASE`, from `template0` so that nothing is in it, owned
     /// by the platform's role of it; one an earlier attempt made is taken
     /// as it is.
-    async fn create_database(&self, names: &Names) -> Result<(), Problem> {
+    async fn create_database(&self, names: &Names, name: &ApplicationName) -> Result<(), Problem> {
         let statement = sql!(
             "CREATE DATABASE {database} OWNER {platform} TEMPLATE template0",
             database = Ident::quote(&names.database),
@@ -616,7 +642,24 @@ impl OwnDatabases {
         let created = self
             .platform
             .pool()
-            .run(async |client: &mut Client| {
+            .run_disposable(async |client: &mut Client| {
+                // CREATE DATABASE cannot run in a transaction. Share the
+                // retirement worker's session lock through creation so an
+                // old setup cannot recreate a database after DROP.
+                client
+                    .execute(
+                        "SELECT pg_catalog.pg_advisory_lock(
+                        pg_catalog.hashtextextended('vm own database ' || $1::bigint::text, 0))",
+                        &[&names.number],
+                    )
+                    .await?;
+                client
+                    .query_one(
+                        "SELECT id FROM applications WHERE id = $1 AND name = $2
+                       AND expires_at IS NULL AND NOT retiring",
+                        &[&names.number, &name.as_str()],
+                    )
+                    .await?;
                 client
                     .batch_execute(statement.sql())
                     .await
@@ -689,26 +732,104 @@ impl OwnDatabases {
             .map_err(|e| Problem::unavailable(steps::OWNER, &e))
     }
 
-    /// As the platform's role of the database, in it, in one transaction
-    /// within [`SETUP_TIMEOUT`]: its comment, `PUBLIC`'s rights taken away,
-    /// the migration role's and the runtime role's rights, now and on what
-    /// the migration role makes later; whatever in `vm` the migration role
-    /// owns (the earlier form) taken over; the platform's schema `vm` made
-    /// sure of, and the grants in it.
-    async fn set_up(
+    /// Take the session lock before opening a repeatable-read snapshot:
+    /// the statement waiting for the lock already has a snapshot of its own.
+    /// This connection never enters a pool. Dropping it aborts its driver
+    /// and closes the socket on success, error or cancellation. Bound the
+    /// server's wait as well, in case it has not seen the disconnect yet.
+    async fn setup_session(&self, names: &Names, known: &Known) -> Result<Connection, Problem> {
+        let connection = self.connect_platform(names, known).await?;
+        let fail = |e| Problem::postgres(steps::SET_UP, &e);
+        connection
+            .client()
+            .execute(
+                "SELECT pg_catalog.set_config('statement_timeout', $1, false)",
+                &[&SETUP_TIMEOUT.as_millis().to_string()],
+            )
+            .await
+            .map_err(fail)?;
+        connection
+            .client()
+            .execute(
+                "SELECT pg_catalog.pg_advisory_lock($1)",
+                &[&MIGRATIONS_LOCK],
+            )
+            .await
+            .map_err(fail)?;
+        Ok(connection)
+    }
+
+    /// Own the migration lock across both commits. `roles` has already
+    /// disabled owner login. End any lingering sessions before another
+    /// process can see the new form and start a deployment.
+    async fn publish_setup(
         &self,
         names: &Names,
         application: &ApplicationName,
         known: &Known,
+        source_form: Option<i32>,
     ) -> Result<(), Problem> {
-        let step = steps::PRIVILEGES;
         Problem::within(steps::SET_UP, SETUP_TIMEOUT, async {
-            let mut connection = self.connect_platform(names, known).await?;
-            let database = Ident::quote(&names.database);
-            let owner = Ident::quote(&names.owner);
-            let runtime = Ident::quote(&names.runtime);
-            let privileges = sql!(
-                "COMMENT ON DATABASE {database} IS {comment};
+            let mut connection = self.setup_session(names, known).await?;
+            // A preceding setup may have published while we waited. In
+            // that case even closing the owner would be stale: a migration
+            // of the process that finished may already be opening it.
+            let current = self.form_facts(known.number).await?;
+            match (source_form, current) {
+                (None, None) => {}
+                (Some(source), Some(facts)) if source == facts.form => {}
+                (_, Some(facts)) if !facts.earlier() => return Ok(()),
+                _ => return Err(Problem::internal(steps::FORM_READ)),
+            }
+            let installed = self
+                .set_up(
+                    connection.client_mut(),
+                    names,
+                    application,
+                    known.number,
+                    source_form,
+                )
+                .await?;
+            if source_form.is_some() {
+                Self::end_owner_sessions(names, &connection).await?;
+            }
+            self.publish_form(known.number, application, installed)
+                .await?;
+            drop(connection);
+            if source_form.is_some() {
+                log::report(&OwnDatabaseBroughtToForm {
+                    application: application.as_str(),
+                    database: &names.database,
+                    form: FORM,
+                });
+            } else {
+                log::report(&OwnDatabaseCreated {
+                    application: application.as_str(),
+                    database: &names.database,
+                });
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    /// As the platform's role, give the migration and runtime roles their
+    /// rights, take over any earlier vm, then install the schema, grants
+    /// and capture in one fresh snapshot under the session lock.
+    async fn set_up(
+        &self,
+        client: &mut Client,
+        names: &Names,
+        application: &ApplicationName,
+        number: i64,
+        source_form: Option<i32>,
+    ) -> Result<Installation, Problem> {
+        let step = steps::PRIVILEGES;
+        let database = Ident::quote(&names.database);
+        let owner = Ident::quote(&names.owner);
+        let runtime = Ident::quote(&names.runtime);
+        let privileges = sql!(
+            "COMMENT ON DATABASE {database} IS {comment};
                  ALTER DATABASE {database} RESET ALL;
                  REVOKE ALL ON DATABASE {database} FROM PUBLIC;
                  GRANT CONNECT, CREATE ON DATABASE {database} TO {owner};
@@ -722,50 +843,46 @@ impl OwnDatabases {
                      GRANT USAGE, SELECT ON SEQUENCES TO {runtime};
                  ALTER DEFAULT PRIVILEGES FOR ROLE {owner}
                      GRANT USAGE ON SCHEMAS TO {runtime};",
-                database = database,
-                owner = owner,
-                runtime = runtime,
-                comment = Literal::quote(&format!("vibe application {application}")),
-            );
-            let fail = |e: &tokio_postgres::Error| Problem::postgres(step, e);
-            let transaction = connection
-                .client_mut()
-                .transaction()
-                .await
-                .map_err(|e| fail(&e))?;
+            database = database,
+            owner = owner,
+            runtime = runtime,
+            comment = Literal::quote(&format!("vibe application {application}")),
+        );
+        let fail = |e: &tokio_postgres::Error| Problem::postgres(step, e);
+        let transaction = client
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .start()
+            .await
+            .map_err(|e| fail(&e))?;
+        transaction
+            .batch_execute(privileges.sql())
+            .await
+            .map_err(|e| fail(&e))?;
+        let take_over = transaction
+            .query(TAKE_OVER_VM, &[&names.owner])
+            .await
+            .map_err(|e| fail(&e))?;
+        for row in &take_over {
+            let statement: &str = row.try_get("s").map_err(|e| fail(&e))?;
             transaction
-                .execute(
-                    "SELECT pg_catalog.pg_advisory_xact_lock($1)",
-                    &[&MIGRATIONS_LOCK],
-                )
+                .batch_execute(Verbatim::quoted_by_postgres(statement).sql())
                 .await
                 .map_err(|e| fail(&e))?;
-            transaction
-                .batch_execute(privileges.sql())
-                .await
-                .map_err(|e| fail(&e))?;
-            let take_over = transaction
-                .query(TAKE_OVER_VM, &[&names.owner])
-                .await
-                .map_err(|e| fail(&e))?;
-            for row in &take_over {
-                let statement: &str = row.try_get("s").map_err(|e| fail(&e))?;
-                transaction
-                    .batch_execute(Verbatim::quoted_by_postgres(statement).sql())
-                    .await
-                    .map_err(|e| fail(&e))?;
-            }
-            transaction
-                .batch_execute(PLATFORM_SCHEMA)
-                .await
-                .map_err(|e| Problem::postgres(steps::SCHEMA, &e))?;
-            transaction
-                .batch_execute(vm_grants(&owner, &runtime).sql())
-                .await
-                .map_err(|e| fail(&e))?;
-            transaction.commit().await.map_err(|e| fail(&e))
-        })
-        .await?
+        }
+        transaction
+            .batch_execute(PLATFORM_SCHEMA)
+            .await
+            .map_err(|e| Problem::postgres(steps::SCHEMA, &e))?;
+        transaction
+            .batch_execute(vm_grants(&owner, &runtime).sql())
+            .await
+            .map_err(|e| fail(&e))?;
+        let installed = self
+            .install_capture(&transaction, number, source_form)
+            .await?;
+        transaction.commit().await.map_err(|e| fail(&e))?;
+        Ok(installed)
     }
 
     /// Brings the own database of `application` to [`FORM`] and closes its
@@ -800,10 +917,39 @@ impl OwnDatabases {
             return Ok(());
         }
         let names = self.names(known.number)?;
-        let prefix = self.prefix.as_str();
-        let number = known.number;
         let facts = self
-            .platform
+            .form_facts(known.number)
+            .await?
+            .ok_or(Problem::internal(
+                steps::FORM_READ.said("reading the own database's form: it is not ready"),
+            ))?;
+        if facts.earlier() {
+            self.roles(&names, known, Some(facts.form)).await?;
+            self.give_database(&names).await?;
+            self.publish_setup(&names, application, known, Some(facts.form))
+                .await?;
+        } else if facts.open() {
+            Problem::within(steps::MIGRATION_ROLE_CLOSE, CLOSE_TIMEOUT, async {
+                self.disable_owner_login(&names).await?;
+                let session = self.setup_session(&names, known).await?;
+                let current = self
+                    .form_facts(known.number)
+                    .await?
+                    .ok_or(Problem::internal(steps::FORM_READ))?;
+                if current.open() {
+                    Self::end_owner_sessions(&names, &session).await?;
+                }
+                Ok::<_, Problem>(())
+            })
+            .await??;
+        }
+        known.in_form.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    async fn form_facts(&self, number: i64) -> Result<Option<Facts>, Problem> {
+        let prefix = self.prefix.as_str();
+        self.platform
             .pool()
             .run(async |client: &mut Client| {
                 let row = client.query_opt(FACTS, &[&prefix, &Some(number)]).await?;
@@ -812,49 +958,7 @@ impl OwnDatabases {
                     .map_err(DbError::from)
             })
             .await
-            .map_err(|e| Problem::unavailable(steps::FORM_READ, &e))?
-            .ok_or(Problem::internal(
-                steps::FORM_READ.said("reading the own database's form: it is not ready"),
-            ))?;
-        if facts.earlier() {
-            self.roles(&names, known).await?;
-            self.give_database(&names).await?;
-            self.set_up(&names, application, known).await?;
-            // What the earlier form's tables are now, the platform's own
-            // capture made whole on them, is the baseline: nothing was kept
-            // of them before (blackbox/CONTRACT.md, "What something else
-            // changed").
-            self.keep_found(&names, known).await?;
-            self.platform
-                .pool()
-                .run(async |client: &mut Client| {
-                    client
-                        .execute(
-                            "UPDATE own_databases SET form = $2, owner_password = NULL
-                             WHERE application_id = $1",
-                            &[&number, &FORM],
-                        )
-                        .await
-                        .map_err(DbError::from)
-                })
-                .await
-                .map_err(|e| Problem::unavailable(steps::FORM_RECORD, &e))?;
-            log::report(&OwnDatabaseBroughtToForm {
-                application: application.as_str(),
-                database: &names.database,
-                form: FORM,
-            });
-        }
-        if facts.earlier() || facts.open() {
-            Problem::within(
-                steps::MIGRATION_ROLE_CLOSE,
-                CLOSE_TIMEOUT,
-                self.close_owner(&names, known),
-            )
-            .await??;
-        }
-        known.in_form.store(true, Ordering::Release);
-        Ok(())
+            .map_err(|e| Problem::unavailable(steps::FORM_READ, &e))
     }
 
     /// A connection to the own database, logged in as its platform role.
@@ -949,6 +1053,12 @@ impl OwnDatabases {
     /// it could log in, by whoever learnt a password a migration gave it,
     /// would otherwise outlive this.
     pub(super) async fn close_owner(&self, names: &Names, known: &Known) -> Result<(), Problem> {
+        self.disable_owner_login(names).await?;
+        let connection = self.connect_platform(names, known).await?;
+        Self::end_owner_sessions(names, &connection).await
+    }
+
+    async fn disable_owner_login(&self, names: &Names) -> Result<(), Problem> {
         self.platform
             .pool()
             .run(async |client: &mut Client| {
@@ -964,20 +1074,24 @@ impl OwnDatabases {
                     .map_err(DbError::from)
             })
             .await
-            .map_err(|e| Problem::unavailable(steps::MIGRATION_ROLE_CLOSE, &e))?;
-        let connection = self.connect_platform(names, known).await?;
-        connection
-            .client()
-            .query(
+            .map_err(|e| Problem::unavailable(steps::MIGRATION_ROLE_CLOSE, &e))
+    }
+
+    async fn end_owner_sessions(names: &Names, connection: &Connection) -> Result<(), Problem> {
+        Problem::within(
+            steps::MIGRATION_ROLE_SESSIONS,
+            CLOSE_TIMEOUT,
+            connection.client().query(
                 "SELECT pg_catalog.pg_terminate_backend(s.pid, $2)
                    FROM pg_catalog.pg_stat_activity s WHERE s.usename = $1",
                 &[
                     &names.owner,
                     &i64::try_from(TERMINATE_WAIT.as_millis()).unwrap_or(i64::MAX),
                 ],
-            )
-            .await
-            .map_err(|e| Problem::postgres(steps::MIGRATION_ROLE_SESSIONS, &e))?;
+            ),
+        )
+        .await?
+        .map_err(|e| Problem::postgres(steps::MIGRATION_ROLE_SESSIONS, &e))?;
         Ok(())
     }
 }

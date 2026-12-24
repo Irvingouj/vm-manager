@@ -125,10 +125,6 @@ impl Facts {
         self.subject().version()
     }
 
-    pub(crate) fn application_id(&self) -> Option<i64> {
-        self.declared().application_id
-    }
-
     pub(super) fn declared(&self) -> &Declared {
         self.subject().declared()
     }

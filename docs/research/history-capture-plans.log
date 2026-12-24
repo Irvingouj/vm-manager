@@ -1,0 +1,6 @@
+server_version_num 180006
+begin ok
+identity_before 1
+plans statement kind-not-allowed
+identity_after 1
+commit ok

@@ -339,6 +339,7 @@ impl FromRow for Option<StoredServing> {
 /// What `lists_generation`, `serving_*`, `disabled` and `disabled_generation`
 /// say of an Application, for memory ([`Kept`]), without its lists.
 pub(super) struct KeptRow {
+    id: i64,
     generation: i64,
     serving: Option<StoredServing>,
     serving_generation: i64,
@@ -351,6 +352,7 @@ impl FromRow for KeptRow {
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
         Ok(Self {
+            id: column(row, "serving_id")?,
             generation: column(row, "lists_generation")?,
             serving: Option::<StoredServing>::from_row(row)?,
             serving_generation: column(row, "serving_generation")?,
@@ -370,6 +372,7 @@ impl KeptRow {
     ) -> Kept {
         lists.generation = self.generation;
         Kept {
+            id: self.id,
             lists: Arc::new(lists),
             serving: self
                 .serving

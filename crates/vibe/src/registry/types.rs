@@ -107,6 +107,7 @@ impl Lists {
 /// read at. Replaced whole, never changed in place.
 #[derive(Debug)]
 pub struct Kept {
+    pub(super) id: i64,
     pub(super) lists: Arc<Lists>,
     pub(super) serving: Option<Arc<Serving>>,
     /// The Application's `serving_generation` `serving` is of.
@@ -149,6 +150,8 @@ impl Kept {
 /// least: the highest memory held or a write reported since.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Seen {
+    /// All three generations belong only to this Application.
+    pub(super) id: i64,
     pub(super) lists: i64,
     pub(super) serving: i64,
     pub(super) disabled: i64,
@@ -206,6 +209,8 @@ impl Stop {
 /// What memory holds of an Application.
 #[derive(Debug)]
 pub enum Held {
+    /// Visible as absent. Only the matching INSERT may publish here.
+    Creating(i64),
     Known(Arc<Kept>),
     /// Forgotten: a write's answer was lost and it could not be read back.
     /// `epoch` tells a read-back begun before this forgetting from one
@@ -224,14 +229,6 @@ pub enum Found {
     NotKnown,
     /// Memory holds no Application of that name.
     NoSuchApplication,
-}
-
-/// What memory held when a read-back began.
-#[derive(Clone, Copy)]
-pub(super) enum Began {
-    Nothing(u64),
-    Known,
-    Unknown(u64),
 }
 
 words! {
@@ -330,25 +327,6 @@ pub struct ShownPerson {
     pub named: Named,
     pub name: Option<String>,
     pub email: Option<String>,
-}
-
-/// What wrote the lists memory is given.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ListsWrittenBy {
-    /// The Application's creation.
-    Creation,
-    /// A change of a list of an Application that existed.
-    Change,
-}
-
-/// What a write whose answer was lost was made on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LostWrite {
-    /// An Application the database has.
-    OfExisting,
-    /// A creation, or an Application the database does not have: adds
-    /// nothing to memory.
-    OfCreation,
 }
 
 /// What a Platform administrator does to an Application, or what memory is

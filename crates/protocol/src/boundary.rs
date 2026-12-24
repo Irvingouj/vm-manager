@@ -301,8 +301,16 @@ pub async fn send_engine_event(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EngineApplication {
+    pub name: ApplicationName,
+    /// The registry id survives Version changes. Only local execution has
+    /// no registry row. A temporary Load uses its target's identity too.
+    pub id: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VersionKey {
-    pub application: ApplicationName,
+    pub application: EngineApplication,
     pub version: Code,
 }
 

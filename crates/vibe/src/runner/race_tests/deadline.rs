@@ -111,7 +111,10 @@ async fn exercise(version: Version, race: Race) {
     let slots = Arc::new(Semaphore::new(1));
     let shares = Places::new(1);
     let key = VersionKey {
-        application: app.clone(),
+        application: vibe_protocol::boundary::EngineApplication {
+            name: app.clone(),
+            id: None,
+        },
         version: Code::Version(1),
     };
     let mut limits = engine_limits(LimitSet::DEFAULTS);

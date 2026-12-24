@@ -43,6 +43,8 @@
 //!   [`changed_outside`] what those of what something else changed share;
 //! - [`tool`] runs the program as the Builder's command-line tool, on a
 //!   temporary directory standing for the Builder's machine;
+//! - [`mcp`] drives that tool over JSON-RPC and checks the session's
+//!   replies and shutdown;
 //! - [`project`] is what the tests of creating and checking a project
 //!   share: `vibe new`, `vibe check` and its report, a project of the
 //!   harness's own, a tree snapshot, whether a process runs, a tarball;
@@ -235,6 +237,7 @@ pub mod log;
 pub mod logs;
 pub mod look;
 pub mod lost_answer;
+pub mod mcp;
 pub mod memory_cap;
 pub mod natives;
 pub mod oidc;

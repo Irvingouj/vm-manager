@@ -50,6 +50,7 @@ impl RequestRunner {
     pub async fn load_bundle(
         &self,
         application: &ApplicationName,
+        id: Option<i64>,
         sender: &User,
         bundle: &str,
     ) -> Loading {
@@ -63,7 +64,10 @@ impl RequestRunner {
             .unwrap_or_else(tokio::time::Instant::now);
         let number = self.loads.fetch_add(1, Ordering::Relaxed);
         let key = VersionKey {
-            application: application.clone(),
+            application: boundary::EngineApplication {
+                name: application.clone(),
+                id,
+            },
             version: Code::Load(number),
         };
         // The host adapter forces every load call to Activity::Ended.
@@ -244,10 +248,11 @@ impl Loader for RequestRunner {
     fn load<'a>(
         &'a self,
         application: &'a ApplicationName,
+        id: i64,
         sender: &'a User,
         bundle: &'a str,
     ) -> LoadFuture<'a> {
-        Box::pin(self.load_bundle(application, sender, bundle))
+        Box::pin(self.load_bundle(application, Some(id), sender, bundle))
     }
 }
 
@@ -375,7 +380,7 @@ mod tests {
         };
         let application = ApplicationName::shaped("scripted").expect("a name");
         let sender = User::new(UserId::new("alice").expect("a user id"), Vec::new());
-        let loading = runner.load_bundle(&application, &sender, "x").await;
+        let loading = runner.load_bundle(&application, None, &sender, "x").await;
         assert!(matches!(loading, Loading::Loaded), "{loading:?}");
         assert_eq!(*seen.activities.lock(), vec![Activity::Ended]);
         assert_eq!(

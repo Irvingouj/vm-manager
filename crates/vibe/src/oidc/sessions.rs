@@ -1238,7 +1238,10 @@ impl PendingLists {
             &pin.connection().settings.groups_claim,
         )
         .await?;
-        let lists = Registry::lists_bound(&transaction, &bound.applications).await?;
+        let lists = self
+            .registry
+            .lists_bound(&transaction, &bound.applications)
+            .await?;
         pin.lock(&transaction).await?;
         Ok(Binding {
             transaction,

@@ -52,6 +52,7 @@ pub(crate) struct HttpOpening<'a> {
 }
 
 pub(crate) struct Version {
+    pub log_counts: Arc<crate::registry::LogCounts>,
     pub serving: Arc<Serving>,
     pub stop: Arc<Stop>,
 }
@@ -98,6 +99,7 @@ pub(crate) struct Opening<'a> {
 }
 
 pub(crate) struct Pinned<'a> {
+    log_counts: Arc<crate::registry::LogCounts>,
     registry: &'a Registry,
     selection: Selection<'a>,
     stop: Arc<Stop>,
@@ -118,6 +120,7 @@ impl Pinned<'_> {
 
     pub(crate) fn into_version(self) -> Version {
         Version {
+            log_counts: self.log_counts,
             serving: self.selection.into_serving(),
             stop: self.stop,
         }
@@ -249,7 +252,7 @@ impl<'a> Opening<'a> {
             Access::Shared(_) => selection,
             Access::Local => selection.local(),
         };
-        drop(kept);
+        let log_counts = kept.into_log_counts().ok_or(Refusal::Unknown)?;
         if self.resources.any_grants_unknown() {
             let until = *deadline.get_or_insert_with(read_back_deadline);
             for declared in selection.serving().declared.resources.keys() {
@@ -261,6 +264,7 @@ impl<'a> Opening<'a> {
             }
         }
         Ok(Pinned {
+            log_counts,
             registry: self.registry,
             selection,
             stop,

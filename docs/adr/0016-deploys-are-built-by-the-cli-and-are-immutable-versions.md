@@ -100,3 +100,26 @@ to 256 push records for the id per turn. Verify the store again on each
 retry and remove the binding with the last batch. Check again for remaining
 records in the name release statement. A lost database reply or a
 restart at any step leaves the same id available for retry until release.
+
+## Engine identity after name reuse
+
+Version numbers start again at one when a name is reused. The process
+manager and the engine therefore share one identity: the Application
+name and its registry id, including for the temporary Load at deployment.
+Local execution has no registry id. This choice by the agent also scopes
+restart delays, outstanding process loans and cached code to the original
+Application. The child checks that identity on both load and execution.
+An old child can finish under the existing idle and capacity limits
+without serving the replacement. The changed wire format uses protocol 2.
+
+## Logs during retirement
+
+The registry owns one set of counters per Application that has served
+requests, shared across Versions and restoration. On a committed retirement
+claim it drops that reference. Outstanding requests, the bounded queue
+and the writer batch keep their own references until settlement. A late
+failure cannot recreate an expired counter or charge the next owner of
+the name. This design was chosen by the agent. Queue losses travel with
+the next accepted entry. The writer adds its own losses to the first
+entry for that id in the next batch, even if it was already queued.
+Trimming uses the same id.

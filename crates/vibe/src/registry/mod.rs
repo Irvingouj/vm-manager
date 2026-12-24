@@ -180,6 +180,21 @@ async fn ensure_git_namespace(
         .ok_or_else(|| DbError::unexpected("missing Git namespace"))
 }
 
+/// Shared by every Version and retained across deletion until restoration
+/// is permanently closed. A late Logs write holds only its original counts.
+#[derive(Debug)]
+pub(crate) struct LogCounts {
+    pub id: i64,
+    pub queue_drops: Mutex<u64>,
+    pub writer: Mutex<LogProgress>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct LogProgress {
+    pub unwritten: u64,
+    pub since_trim: Option<u64>,
+}
+
 pub struct Registry {
     pub(crate) source_installation: String,
     bindings: std::sync::OnceLock<std::collections::BTreeMap<i64, git_bindings::Active>>,
@@ -197,11 +212,13 @@ pub struct Registry {
     /// crate::resources: at most [`crate::resources::READ_BACKS`] in the
     /// program. A request that finds them all taken is `503` at once.
     reading_back: Arc<Semaphore>,
-    /// Each Application's [`Stop`], by name: one per Application a request
-    /// was given (so at most one per Application). Taken only while
+    /// One per Application with requests or a pending deletion. Taken only while
     /// [`Registry::held`] is held (read or written), after it, and never
     /// across an await.
-    stops: Mutex<HashMap<Arc<ApplicationName>, Arc<Stop>>>,
+    requests: Mutex<HashMap<Arc<ApplicationName>, memory::Requests>>,
+    /// At most one per live or restorable Application. Insert only during
+    /// lookup under `held`, before deletion can invalidate the snapshot.
+    log_counts: Mutex<HashMap<i64, Arc<LogCounts>>>,
     /// Who is in each Group of the platform (crate::administrators follows
     /// it): what an opening is decided with, taken at each request.
     groups: Arc<crate::platform_groups::GroupsMemory>,
@@ -244,13 +261,10 @@ impl ProjectVersions<'_> {
         builder: &crate::user::User,
         keep: u32,
     ) -> Result<Sent, DbError> {
-        let Some(found) = self.0.find_standing(name, builder).await? else {
-            return Ok(Sent::Denied(Denied::Missing));
+        let sent = match self.0.edit(name, builder).await? {
+            Decision::Allowed(editor) => editor.send(version).await?,
+            Decision::Refused(why) => Sent::Denied(why),
         };
-        let sent = self
-            .0
-            .send_version(name, found.id, version, builder)
-            .await?;
         if matches!(sent, Sent::Sent(_)) {
             self.0.forget_versions(name, keep).await?;
         }
@@ -373,7 +387,10 @@ impl Registry {
             if !loaded.locked {
                 unknown.push(Arc::clone(&name));
                 let epoch = forgotten.fetch_add(1, Ordering::Relaxed);
-                let seen = Seen::default();
+                let seen = Seen {
+                    id: loaded.id,
+                    ..Seen::default()
+                };
                 held.insert(name, Held::Unknown { seen, epoch });
                 continue;
             }
@@ -397,7 +414,8 @@ impl Registry {
             held: RwLock::new(held),
             forgotten,
             reading_back,
-            stops: Mutex::new(HashMap::new()),
+            requests: Mutex::new(HashMap::new()),
+            log_counts: Mutex::default(),
             groups,
             loader: std::sync::OnceLock::new(),
             git: crate::hosted_git::Repositories::default(),

@@ -1,0 +1,1018 @@
+//! Writes outliving the Application whose name they resolved.
+
+use std::io;
+use std::net::{SocketAddr, TcpListener};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use blackbox::admin::{self, expire_board, platform_sql};
+use blackbox::api::{assert_served_by, marked_bundle};
+use blackbox::outbound_surface::DbProxy;
+use blackbox::own_database::{Migration, OwnDatabase, version_body_with_migrations};
+use blackbox::people::{administrator, alice, bob, carol, wanda};
+use blackbox::postgres::{Platform, shared};
+use blackbox::sharing::{add, assert_cannot_open, remove, user};
+use blackbox::sql::Sql;
+use blackbox::static_files::{File, put_file, static_member};
+use blackbox::{Vm, wait};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{Notify, oneshot};
+
+fn target() -> SocketAddr {
+    let pg = shared();
+    format!("{}:{}", pg.host(), pg.port()).parse().unwrap()
+}
+
+fn start(address: SocketAddr) -> Vm {
+    let vm = empty(address);
+    vm.api_as(&alice())
+        .create_application("board")
+        .expect_status(201);
+    vm
+}
+
+fn empty(address: SocketAddr) -> Vm {
+    let platform = Platform::on_address(shared(), Platform::fresh().name(), address);
+    Vm::start(&admin::options().platform(&platform))
+}
+
+fn version(marker: &str, migrations: &[Migration]) -> Value {
+    version_body_with_migrations(&marked_bundle(marker), &[], migrations)
+}
+
+fn served(vm: &Vm, marker: &str, number: u64) {
+    let response = vm.get_as(&alice(), "board", "/");
+    assert_served_by(vm, &response, "board", marker, number);
+}
+
+#[test]
+fn a_pending_migration_cannot_extend_the_replacements_identical_history() {
+    let base = Migration::new("0000_base", &["CREATE TABLE base (id integer);"]);
+    delayed_migration(Some(&[base]));
+}
+
+#[test]
+fn first_provisioning_cannot_migrate_a_replacement() {
+    delayed_migration(Some(&[]));
+}
+
+#[test]
+fn first_provisioning_cannot_create_the_replacements_database() {
+    delayed_migration(None);
+}
+
+// None leaves the replacement without a Version until after the old answer.
+fn delayed_migration(replacement: Option<&[Migration]>) {
+    let base = replacement.unwrap_or_default();
+    let (old, fresh) = if base.is_empty() {
+        ("0000_old", "0000_fresh")
+    } else {
+        ("0001_old", "0001_fresh")
+    };
+    let proxy = DbProxy::start(target());
+    let vm = start(proxy.address());
+    let api = vm.api_as(&alice());
+    let sql = platform_sql(&vm);
+    let original_id = sql
+        .value("SELECT id FROM applications WHERE name='board'")
+        .unwrap();
+    // Read the catalog directly: an orphan has no Application to join to
+    // and provisioning can leave a row without creating a physical database.
+    let owners = || sql.batch("SELECT application_id FROM own_databases ORDER BY 1");
+    if base.is_empty() {
+        assert!(owners().is_empty());
+    }
+    if !base.is_empty() {
+        api.send_version("board", &version("original", base))
+            .expect_status(201);
+    }
+    let file = File::new("old.txt", "only the delayed deployment lists this file");
+    let stage = || {
+        assert!(matches!(
+            put_file(&api, "board", &file.bytes).status,
+            200 | 201
+        ));
+    };
+    stage();
+    let mut history = base.to_vec();
+    history.push(Migration::new(old, &["CREATE TABLE stale (id integer);"]));
+    let mut body = version("stale", &history);
+    body["static"] = static_member("handler", std::slice::from_ref(&file));
+    let request = api
+        .request("/v1/applications/board/versions")
+        .method("POST")
+        .json(&body)
+        .timeout(Duration::from_secs(40));
+    // Staging is complete. The only request looking up this digest now is
+    // the Version checking its files for the Application it has resolved.
+    proxy.arm(&file.sha256());
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| request.send());
+        assert!(wait::eventually_every(
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            || proxy.held() == 1
+        ));
+        assert_eq!(
+            OwnDatabase::find(vm.platform(), "board").is_some(),
+            !base.is_empty()
+        );
+        expire_board(&vm, &sql);
+        api.create_application("board").expect_status(201);
+        stage();
+        if let Some(migrations) = replacement {
+            api.send_version("board", &version("replacement", migrations))
+                .expect_status(201);
+            served(&vm, "replacement", 1);
+        }
+        let before = api.versions("board");
+        let db = OwnDatabase::find(vm.platform(), "board");
+        assert_eq!(db.is_some(), replacement.is_some());
+        let record = || {
+            db.as_ref()
+                .map(|db| db.column("SELECT m::text FROM vm.migrations m ORDER BY 1"))
+        };
+        let applied = record();
+        let provisioned = owners();
+        if replacement.is_none() {
+            assert!(provisioned.is_empty());
+        }
+        proxy.release();
+        let answer = pending.join().unwrap();
+        assert_eq!(
+            owners(),
+            provisioned,
+            "deployment for expired Application {original_id} changed own_databases"
+        );
+        let after = OwnDatabase::find(vm.platform(), "board");
+        assert_eq!(
+            db.as_ref().map(|db| &db.name),
+            after.as_ref().map(|db| &db.name),
+            "old deployment changed provisioning (HTTP {})",
+            answer.status
+        );
+        assert!(
+            !after.as_ref().is_some_and(|db| db.has_table("stale")),
+            "old deployment created stale (HTTP {})",
+            answer.status
+        );
+        assert_eq!(record(), applied);
+        assert_eq!(api.versions("board"), before);
+        if replacement.is_some() {
+            served(&vm, "replacement", 1);
+        }
+        assert_ne!(answer.status, 201);
+    });
+    let mut next = base.to_vec();
+    next.push(Migration::new(fresh, &["CREATE TABLE fresh (id integer);"]));
+    api.send_version("board", &version("fresh", &next))
+        .expect_status(201);
+    let db = OwnDatabase::find(vm.platform(), "board").unwrap();
+    assert!(db.has_table("fresh"));
+    served(&vm, "fresh", if replacement.is_some() { 2 } else { 1 });
+}
+
+#[test]
+fn a_late_successful_commit_reply_cannot_publish_over_a_replacement() {
+    late_commit(Replacement::Serving, Reply::Deliver);
+}
+
+#[test]
+fn a_late_commit_cannot_publish_the_first_version_of_a_replacement() {
+    late_commit(Replacement::Empty, Reply::Deliver);
+}
+
+#[test]
+fn a_late_commit_cannot_reclaim_a_released_name() {
+    late_commit(Replacement::Absent, Reply::Deliver);
+}
+
+#[test]
+fn losing_the_old_commit_reply_keeps_the_replacement_serving() {
+    late_commit(Replacement::Serving, Reply::Lose);
+}
+
+#[derive(Clone, Copy)]
+enum Reply {
+    Deliver,
+    Lose,
+}
+
+#[derive(Clone, Copy)]
+enum Replacement {
+    Absent,
+    Empty,
+    Serving,
+}
+
+fn inactive(vm: &Vm) {
+    let response = vm.get_as(&alice(), "board", "/");
+    response.expect_status(404);
+    vm.records_of(&response).assert_no_application_code_ran();
+}
+
+fn late_commit(replacement: Replacement, reply: Reply) {
+    let proxy = Replies::start(reply);
+    let vm = start(proxy.address);
+    let api = vm.api_as(&alice());
+    api.send_bundle("board", &marked_bundle("original"))
+        .expect_status(201);
+    let sql = platform_sql(&vm);
+    sql.batch(
+        "CREATE FUNCTION mark_old() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF NEW.number = 2 THEN RAISE NOTICE 'fixture-old-version-insert'; END IF;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER fixture_insert AFTER INSERT ON versions
+         FOR EACH ROW EXECUTE FUNCTION mark_old()",
+    );
+    let request = api
+        .request("/v1/applications/board/versions")
+        .method("POST")
+        .json(&version("late", &[]))
+        .timeout(Duration::from_secs(40));
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| request.send());
+        proxy
+            .held
+            .recv_timeout(Duration::from_secs(8))
+            .expect("old COMMIT reply");
+        assert!(sql.value("SELECT 1 FROM versions WHERE number=2").is_some());
+        sql.batch("DROP TRIGGER fixture_insert ON versions");
+        expire_board(&vm, &sql);
+        let before = match replacement {
+            Replacement::Serving => {
+                api.create_with_bundle("board", &marked_bundle("replacement"));
+                served(&vm, "replacement", 1);
+                api.versions("board")
+            }
+            Replacement::Empty => {
+                api.create_application("board").expect_status(201);
+                inactive(&vm);
+                Vec::new()
+            }
+            Replacement::Absent => {
+                inactive(&vm);
+                Vec::new()
+            }
+        };
+        proxy.release.notify_one();
+        let answer = pending.join().unwrap();
+        match replacement {
+            Replacement::Serving => served(&vm, "replacement", 1),
+            Replacement::Empty => inactive(&vm),
+            Replacement::Absent => {
+                inactive(&vm);
+                api.get_application("board").expect_status(404);
+                api.create_application("board").expect_status(201);
+                inactive(&vm);
+            }
+        }
+        assert_eq!(api.versions("board"), before);
+        match reply {
+            Reply::Deliver => {
+                answer.expect_status(201);
+            }
+            Reply::Lose => blackbox::assert_api_error(&answer, 503, "unavailable"),
+        }
+    });
+    api.send_bundle("board", &marked_bundle("fresh"))
+        .expect_status(201);
+    let number = match replacement {
+        Replacement::Serving => 2,
+        Replacement::Empty | Replacement::Absent => 1,
+    };
+    served(&vm, "fresh", number);
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    Create,
+    Share,
+    Contributor,
+    Disable,
+    Enable,
+}
+
+#[test]
+fn late_sharing_cannot_change_replacement_access() {
+    registry_change(Change::Share, Reply::Deliver, Identity::Replacement);
+}
+
+#[test]
+fn late_contributors_cannot_change_replacement_access() {
+    registry_change(Change::Contributor, Reply::Deliver, Identity::Replacement);
+}
+
+#[test]
+fn late_disable_cannot_stop_replacement_requests() {
+    registry_change(Change::Disable, Reply::Deliver, Identity::Replacement);
+}
+
+#[test]
+fn late_enable_cannot_restart_a_disabled_replacement() {
+    registry_change(Change::Enable, Reply::Deliver, Identity::Replacement);
+}
+
+#[test]
+fn late_creation_cannot_replace_the_new_owner() {
+    registry_change(Change::Create, Reply::Deliver, Identity::Replacement);
+}
+
+#[test]
+fn late_creation_cannot_reclaim_the_released_name() {
+    registry_change(Change::Create, Reply::Deliver, Identity::Released);
+}
+
+#[test]
+fn lost_old_sharing_reply_keeps_replacement_access() {
+    registry_change(Change::Share, Reply::Lose, Identity::Replacement);
+}
+
+#[test]
+fn lost_old_contributor_reply_keeps_replacement_access() {
+    registry_change(Change::Contributor, Reply::Lose, Identity::Replacement);
+}
+
+#[test]
+fn lost_old_disable_reply_keeps_replacement_serving() {
+    registry_change(Change::Disable, Reply::Lose, Identity::Replacement);
+}
+
+#[test]
+fn lost_old_enable_reply_keeps_replacement_disabled() {
+    registry_change(Change::Enable, Reply::Lose, Identity::Replacement);
+}
+
+#[test]
+fn lost_creation_reply_keeps_the_new_owner() {
+    registry_change(Change::Create, Reply::Lose, Identity::Replacement);
+}
+
+#[test]
+fn lost_creation_can_be_read_and_deployed_on_the_same_id() {
+    registry_change(Change::Create, Reply::Lose, Identity::Same);
+}
+
+#[test]
+fn late_sharing_cannot_prevent_reading_back_an_unknown_replacement() {
+    registry_change(Change::Share, Reply::Deliver, Identity::Unknown);
+}
+
+#[test]
+fn late_contributors_cannot_prevent_reading_back_an_unknown_replacement() {
+    registry_change(Change::Contributor, Reply::Deliver, Identity::Unknown);
+}
+
+#[test]
+fn late_disable_cannot_prevent_reading_back_an_unknown_replacement() {
+    registry_change(Change::Disable, Reply::Deliver, Identity::Unknown);
+}
+
+#[test]
+fn delayed_and_lost_replies_on_the_same_id_apply_the_committed_change() {
+    registry_change(Change::Create, Reply::Deliver, Identity::Same);
+    for change in [
+        Change::Share,
+        Change::Contributor,
+        Change::Disable,
+        Change::Enable,
+    ] {
+        for reply in [Reply::Deliver, Reply::Lose] {
+            registry_change(change, reply, Identity::Same);
+        }
+    }
+}
+
+#[test]
+fn a_later_disable_on_the_same_id_wins_over_an_old_enable_reply() {
+    for reply in [Reply::Deliver, Reply::Lose] {
+        registry_change(Change::Enable, reply, Identity::NewerDisable);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Identity {
+    Same,
+    NewerDisable,
+    Replacement,
+    Unknown,
+    Released,
+}
+
+fn registry_change(change: Change, reply: Reply, identity: Identity) {
+    let proxy = Replies::start(reply);
+    let vm = empty(proxy.address);
+    let api = vm.api_as(&alice());
+    let sql = platform_sql(&vm);
+    if !matches!(change, Change::Create) {
+        api.create_application("board").expect_status(201);
+        api.send_bundle("board", &marked_bundle("original"))
+            .expect_status(201);
+        // The replacement also commits a list change before read-back.
+        // Advance the original list twice without leaving an extra member.
+        if matches!(change, Change::Share | Change::Contributor) {
+            let entry = [user("ada")];
+            for edit in [add(&entry), remove(&entry)] {
+                let answer = if matches!(change, Change::Share) {
+                    api.change_sharing("board", &edit)
+                } else {
+                    api.change_contributors("board", &edit)
+                };
+                answer.expect_status(200);
+            }
+        }
+        // Even after the replacement is deployed and disabled, the old
+        // change has the higher generation.
+        for _ in 0..2 {
+            admin::disable_ok(&vm, "board");
+            admin::enable_ok(&vm, "board");
+        }
+        if matches!(change, Change::Enable) {
+            admin::disable_ok(&vm, "board");
+        }
+    }
+    mark_registry(&sql);
+    let admin = vm.api_as(&administrator());
+    let request = match change {
+        Change::Create => api
+            .request("/v1/applications")
+            .json(&json!({"name":"board"})),
+        Change::Share => api
+            .request("/v1/applications/board/sharing")
+            .json(&add(&[user("bob")])),
+        Change::Contributor => api
+            .request("/v1/applications/board/contributors")
+            .json(&add(&[user("bob")])),
+        Change::Disable => admin
+            .request("/v1/applications/board/disable")
+            .json(&json!({})),
+        Change::Enable => admin
+            .request("/v1/applications/board/enable")
+            .json(&json!({})),
+    }
+    .method("POST")
+    .timeout(Duration::from_secs(40));
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| request.send());
+        proxy
+            .held
+            .recv_timeout(Duration::from_secs(8))
+            .expect("registry commit");
+        let id = || {
+            sql.value("SELECT id FROM applications WHERE name='board'")
+                .unwrap()
+        };
+        let old = id();
+        sql.batch("DROP TRIGGER fixture_registry ON applications");
+        assert!(!pending.is_finished());
+        if matches!(identity, Identity::NewerDisable) {
+            admin::disable_ok(&vm, "board");
+        }
+        if matches!(
+            identity,
+            Identity::Released | Identity::Replacement | Identity::Unknown
+        ) {
+            if matches!(change, Change::Create) {
+                // Discover a committed creation even before its caller hears back.
+                api.create_application("board").expect_status(409);
+            }
+            expire_board(&vm, &sql);
+        }
+        let fresh = vm.api_as(&carol());
+        let mut running = None;
+        if matches!(identity, Identity::Replacement | Identity::Unknown) {
+            fresh.create_application("board").expect_status(201);
+            assert_ne!(id(), old);
+            fresh
+                .send_bundle("board", &blackbox::fixture_bundle(admin::WAITS))
+                .expect_status(201);
+            if matches!(identity, Identity::Unknown) {
+                // Lose the replacement's own successful commit on another
+                // connection while the old successful answer remains held.
+                sql.batch(
+                    "CREATE FUNCTION lose_replacement() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN
+                       RAISE NOTICE 'fixture-lose-replacement';
+                       RETURN NEW;
+                     END $$;
+                     CREATE CONSTRAINT TRIGGER lose_replacement AFTER UPDATE ON applications
+                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION lose_replacement()",
+                );
+                let lost = fresh.change_sharing("board", &add(&[user("wanda")]));
+                blackbox::assert_api_error(&lost, 503, "unavailable");
+                sql.batch("DROP TRIGGER lose_replacement ON applications");
+                // A request here would trigger read-back before the old
+                // answer arrives. Observe the loss through the log instead.
+                assert!(
+                    vm.records_of(&lost)
+                        .of_event("application-unknown")
+                        .iter()
+                        .any(|r| r["application"] == "board")
+                );
+            } else if matches!(change, Change::Enable) {
+                admin::disable_ok(&vm, "board");
+            } else if matches!(change, Change::Disable) {
+                let r = vm.request("board", "/plain?ms=1500").as_user(&carol());
+                running = Some(scope.spawn(move || r.send()));
+                assert!(wait::eventually_every(
+                    Duration::from_secs(4),
+                    Duration::from_millis(10),
+                    || {
+                        vm.records().iter().any(|r| {
+                            r["event"] == "printed" && r["message"] == "waits: began /plain"
+                        })
+                    }
+                ));
+            }
+            if matches!(reply, Reply::Lose) {
+                // An unrelated lost reply must not make the replacement
+                // unknown. Keep a read-back from concealing that mistake.
+                sql.batch("BEGIN; SELECT id FROM applications WHERE name='board' FOR UPDATE");
+            }
+        }
+        let check_unknown = matches!(identity, Identity::Same)
+            && matches!(reply, Reply::Lose)
+            && !matches!(change, Change::Create);
+        if check_unknown {
+            sql.batch("BEGIN; SELECT id FROM applications WHERE name='board' FOR UPDATE");
+        }
+        assert!(!pending.is_finished());
+        proxy.release.notify_one();
+        let answer = pending.join().unwrap();
+        if check_unknown {
+            let uncertain = vm.get_as(&alice(), "board", "/");
+            uncertain.expect_status(503);
+            assert!(uncertain.header("retry-after").is_some());
+            sql.batch("ROLLBACK");
+        }
+        match identity {
+            Identity::Same => match change {
+                Change::Share | Change::Contributor => {
+                    let response = vm.get_as(&bob(), "board", "/");
+                    assert_served_by(&vm, &response, "board", "original", 1);
+                    assert_eq!(
+                        vm.api_as(&bob()).application("board")["contributor"],
+                        matches!(change, Change::Contributor)
+                    );
+                }
+                Change::Disable => admin::assert_disabled_plain(
+                    &vm.get_as(&alice(), "board", "/"),
+                    "board",
+                    "same id",
+                ),
+                Change::Enable => served(&vm, "original", 1),
+                Change::Create => {
+                    assert_eq!(api.application("board")["contributor"], true);
+                    assert_eq!(id(), old);
+                    api.send_bundle("board", &marked_bundle("fresh"))
+                        .expect_status(201);
+                    served(&vm, "fresh", 1);
+                }
+            },
+            Identity::NewerDisable => admin::assert_disabled_plain(
+                &vm.get_as(&alice(), "board", "/"),
+                "board",
+                "newer disable on same id",
+            ),
+            Identity::Released => {
+                api.get_application("board").expect_status(404);
+                inactive(&vm);
+                fresh.create_application("board").expect_status(201);
+                assert_ne!(id(), old);
+                fresh
+                    .send_bundle("board", &marked_bundle("carol"))
+                    .expect_status(201);
+                let response = vm.get_as(&carol(), "board", "/");
+                assert_served_by(&vm, &response, "board", "carol", 1);
+                assert_cannot_open(&vm, &alice(), "board", "released creation");
+            }
+            Identity::Replacement | Identity::Unknown => {
+                if matches!(identity, Identity::Unknown) {
+                    // Wanda's entry exists only in the replacement's
+                    // committed change, so success requires a fresh read.
+                    vm.get_as(&wanda(), "board", "/plain?ms=1")
+                        .expect_status(200);
+                    assert_eq!(
+                        vm.api_as(&wanda()).application("board")["contributor"],
+                        false
+                    );
+                }
+                let response = vm.get_as(&carol(), "board", "/plain?ms=1");
+                let bob_response = matches!(change, Change::Share | Change::Contributor)
+                    .then(|| vm.get_as(&bob(), "board", "/plain?ms=1"));
+                if matches!(reply, Reply::Lose) {
+                    sql.batch("ROLLBACK");
+                }
+                if let Some(running) = running {
+                    running.join().unwrap().expect_status(200);
+                }
+                if let Some(bob_response) = bob_response {
+                    assert_eq!(
+                        (response.status, bob_response.status),
+                        (200, 403),
+                        "replacement owner Carol and old recipient Bob"
+                    );
+                }
+                if matches!(change, Change::Enable) {
+                    admin::assert_disabled_plain(&response, "board", "replacement");
+                } else {
+                    response.expect_status(200);
+                }
+                assert_eq!(fresh.application("board")["contributor"], true);
+                if matches!(change, Change::Enable) {
+                    admin::enable_ok(&vm, "board");
+                }
+                for outsider in [alice(), bob()] {
+                    assert_cannot_open(&vm, &outsider, "board", "old access");
+                    blackbox::assert_api_error(
+                        &vm.api_as(&outsider).get_application("board"),
+                        403,
+                        "not-shared",
+                    );
+                }
+                fresh
+                    .change_sharing("board", &add(&[user("bob")]))
+                    .expect_status(200);
+                vm.get_as(&bob(), "board", "/plain?ms=1").expect_status(200);
+            }
+        }
+        match (reply, change) {
+            // A duplicate creation already discovered the original row.
+            // Either creator can be the one to publish it first.
+            (Reply::Deliver, Change::Create)
+                if !matches!(identity, Identity::Same) && answer.status == 409 =>
+            {
+                blackbox::assert_api_error(&answer, 409, "name-taken");
+            }
+            (Reply::Deliver, Change::Create) => {
+                answer.expect_status(201);
+            }
+            (Reply::Deliver, _) => {
+                answer.expect_status(200);
+            }
+            (Reply::Lose, _) => blackbox::assert_api_error(&answer, 503, "unavailable"),
+        }
+    });
+}
+
+fn mark_registry(sql: &Sql) {
+    sql.batch(
+        "CREATE FUNCTION mark_registry() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           RAISE NOTICE 'fixture-registry';
+           RETURN NEW;
+         END $$;
+         CREATE CONSTRAINT TRIGGER fixture_registry AFTER INSERT OR UPDATE ON applications
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION mark_registry()",
+    );
+}
+
+#[test]
+fn a_late_deletion_reply_cannot_stop_requests_started_after_restore() {
+    deletion_reply(Reply::Deliver, AfterDeletion::Restored);
+}
+
+#[test]
+fn losing_a_deletion_reply_cannot_stop_or_forget_the_restored_application() {
+    deletion_reply(Reply::Lose, AfterDeletion::Restored);
+}
+
+#[test]
+fn restore_keeps_an_earlier_disable_when_the_deletion_reply_is_late_or_lost() {
+    for reply in [Reply::Deliver, Reply::Lose] {
+        deletion_reply(reply, AfterDeletion::RestoredDisabled);
+    }
+}
+
+#[test]
+fn without_restore_a_late_or_lost_deletion_reply_stops_the_original_request() {
+    for reply in [Reply::Deliver, Reply::Lose] {
+        deletion_reply(reply, AfterDeletion::StillDeleted);
+    }
+}
+
+#[test]
+fn the_first_deletion_reply_arrives_after_two_restores() {
+    deletion_reply(Reply::Deliver, AfterDeletion::RestoredTwice);
+}
+
+#[test]
+fn the_first_deletion_reply_is_lost_after_two_restores() {
+    deletion_reply(Reply::Lose, AfterDeletion::RestoredTwice);
+}
+
+#[derive(Clone, Copy)]
+enum AfterDeletion {
+    StillDeleted,
+    Restored,
+    RestoredDisabled,
+    RestoredTwice,
+}
+
+fn waiting_request<'s>(
+    scope: &'s thread::Scope<'s, '_>,
+    vm: &Vm,
+    path: &str,
+    ms: u64,
+) -> thread::ScopedJoinHandle<'s, blackbox::Response> {
+    let request = vm
+        .request("board", &format!("{path}?ms={ms}"))
+        .as_user(&alice())
+        .timeout(Duration::from_secs(15));
+    let running = scope.spawn(move || request.send());
+    let began = format!("waits: began {path}");
+    vm.wait_for_record(&began, |r| r["event"] == "printed" && r["message"] == began);
+    assert!(!running.is_finished(), "{path} already answered");
+    running
+}
+
+fn assert_interrupted(running: thread::ScopedJoinHandle<'_, blackbox::Response>) {
+    assert!(
+        wait::eventually_every(admin::IN_FLIGHT_ALLOWED, Duration::from_millis(10), || {
+            running.is_finished()
+        }),
+        "request still running after {:?}",
+        admin::IN_FLIGHT_ALLOWED
+    );
+    let answer = running.join().unwrap();
+    // A stop already signalled to running code may answer as a disable.
+    // A fresh request to a deleted Application must separately give 404.
+    if answer.status == 503 {
+        admin::assert_disabled_plain(&answer, "board", "interrupted by deletion");
+    } else {
+        answer.expect_status(404);
+    }
+}
+
+// Also release on assertion failure, before the scope joins the waiting client.
+struct HeldDeletion<'a>(&'a Notify);
+
+impl Drop for HeldDeletion<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+fn deletion_reply(reply: Reply, state: AfterDeletion) {
+    let proxy = Replies::start(reply);
+    let vm = start(proxy.address);
+    let api = vm.api_as(&alice());
+    api.send_bundle("board", &blackbox::fixture_bundle(admin::WAITS))
+        .expect_status(201);
+    if matches!(state, AfterDeletion::RestoredDisabled) {
+        admin::disable_ok(&vm, "board");
+    }
+    let sql = platform_sql(&vm);
+    let id = sql
+        .value("SELECT id FROM applications WHERE name='board'")
+        .unwrap();
+    let restore = || {
+        vm.api_as(&administrator())
+            .post("/v1/admin/applications/board/restore", &json!({}))
+            .expect_status(200);
+        assert_eq!(
+            sql.value("SELECT id FROM applications WHERE name='board' AND expires_at IS NULL")
+                .as_ref(),
+            Some(&id)
+        );
+    };
+    let delete = api
+        .request("/v1/applications/board/delete")
+        .method("POST")
+        .json(&json!({"confirm":"board"}))
+        .timeout(Duration::from_secs(40));
+    thread::scope(|scope| {
+        let old = (!matches!(state, AfterDeletion::RestoredDisabled))
+            .then(|| waiting_request(scope, &vm, "/before", 8000));
+        mark_registry(&sql);
+        let pending = scope.spawn(|| delete.send());
+        proxy
+            .held
+            .recv_timeout(Duration::from_secs(8))
+            .expect("deletion COMMIT reply");
+        let held = HeldDeletion(&proxy.release);
+        assert_eq!(
+            sql.value("SELECT id FROM applications WHERE name='board' AND expires_at > now()")
+                .as_ref(),
+            Some(&id)
+        );
+        sql.batch("DROP TRIGGER fixture_registry ON applications");
+        let settle = || {
+            assert!(!pending.is_finished());
+            drop(held);
+            let answer = pending.join().unwrap();
+            match reply {
+                Reply::Deliver => {
+                    answer.expect_status(200);
+                }
+                Reply::Lose => blackbox::assert_api_error(&answer, 503, "unavailable"),
+            }
+        };
+        if matches!(state, AfterDeletion::StillDeleted) {
+            settle();
+            assert_interrupted(old.unwrap());
+            inactive(&vm);
+            blackbox::assert_api_error(&api.get_application("board"), 404, "not-found");
+            return;
+        }
+
+        restore();
+        if let Some(old) = old {
+            assert_interrupted(old);
+        }
+        let delete_again = || {
+            let middle = waiting_request(scope, &vm, "/next-deletion", 8000);
+            delete.send().expect_status(200);
+            assert_interrupted(middle);
+            inactive(&vm);
+        };
+        if matches!(state, AfterDeletion::RestoredTwice) {
+            api.change_sharing("board", &add(&[user("carol")]))
+                .expect_status(200);
+            api.change_contributors("board", &add(&[user("wanda")]))
+                .expect_status(200);
+        }
+        let before = api.application("board");
+        if matches!(state, AfterDeletion::RestoredTwice) {
+            delete_again();
+            restore();
+        }
+        let restored = (!matches!(state, AfterDeletion::RestoredDisabled))
+            .then(|| waiting_request(scope, &vm, "/restored", 2500));
+        // Block fallback read-back before the first writer learns its outcome.
+        sql.batch("BEGIN; SELECT id FROM applications WHERE name='board' FOR UPDATE");
+        if let Some(request) = &restored {
+            assert!(!request.is_finished(), "/restored ended before release");
+        }
+        settle();
+        let probe = vm.get_as(&alice(), "board", "/now");
+        if let Some(request) = restored {
+            probe.expect_status(200);
+            if matches!(state, AfterDeletion::RestoredTwice) {
+                vm.get_as(&carol(), "board", "/shared").expect_status(200);
+                vm.get_as(&bob(), "board", "/denied").expect_status(403);
+                vm.get_as(&wanda(), "board", "/contributor")
+                    .expect_status(200);
+            }
+            let response = request.join().unwrap();
+            assert_eq!(response.expect_status(200).json()["waited"], 2500);
+        } else {
+            admin::assert_disabled_plain(&probe, "board", "restored while disabled");
+        }
+        sql.batch("ROLLBACK");
+        assert_eq!(api.application("board"), before);
+        if matches!(state, AfterDeletion::RestoredTwice) {
+            assert_eq!(
+                vm.api_as(&wanda()).application("board")["contributor"],
+                true
+            );
+            assert_eq!(
+                vm.api_as(&carol()).application("board")["contributor"],
+                false
+            );
+        }
+        if matches!(state, AfterDeletion::Restored) {
+            delete_again();
+        }
+    });
+}
+
+struct Replies {
+    address: SocketAddr,
+    held: std::sync::mpsc::Receiver<()>,
+    release: Arc<Notify>,
+    stop: Option<oneshot::Sender<()>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Replies {
+    fn start(reply: Reply) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let target = target();
+        let (stop, mut done) = oneshot::channel();
+        let (signal, held) = std::sync::mpsc::sync_channel(1);
+        let release = Arc::new(Notify::new());
+        let resume = Arc::clone(&release);
+        let worker = thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let mut connections = tokio::task::JoinSet::new();
+                loop {
+                    tokio::select! {
+                        _ = &mut done => break,
+                        Some(_) = connections.join_next() => (),
+                        accepted = listener.accept(), if connections.len() < 64 => {
+                            let (client, _) = accepted.unwrap();
+                            connections.spawn(forward(client, target, signal.clone(), Arc::clone(&resume), reply));
+                        }
+                    }
+                }
+                connections.shutdown().await;
+            });
+        });
+        Self {
+            address,
+            held,
+            release,
+            stop: Some(stop),
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for Replies {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        self.worker.take().unwrap().join().unwrap();
+    }
+}
+
+async fn forward(
+    mut client: TcpStream,
+    target: SocketAddr,
+    signal: std::sync::mpsc::SyncSender<()>,
+    resume: Arc<Notify>,
+    reply: Reply,
+) -> io::Result<()> {
+    let mut server = TcpStream::connect(target).await?;
+    server.set_nodelay(true)?;
+    client.set_nodelay(true)?;
+    let (mut input, mut output) = client.split();
+    let (mut replies, mut requests) = server.split();
+    // The fixture uses cleartext Postgres. Read complete backend frames:
+    // a NOTICE and a CommandComplete can each span several TCP reads.
+    let downstream = async {
+        let mut marked = false;
+        let mut creation_reads = None;
+        let mut lose_replacement = false;
+        let mut body = Vec::new();
+        loop {
+            let tag = replies.read_u8().await?;
+            let length = replies.read_u32().await?;
+            if !(4..=1024 * 1024).contains(&length) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            body.resize(usize::try_from(length - 4).unwrap(), 0);
+            replies.read_exact(&mut body).await?;
+            if tag == b'N'
+                && body.split(|b| *b == 0).any(|field| {
+                    matches!(field, b"Mfixture-old-version-insert" | b"Mfixture-registry")
+                })
+            {
+                marked = true;
+            }
+            if tag == b'N'
+                && body
+                    .split(|b| *b == 0)
+                    .any(|field| field == b"Mfixture-lose-replacement")
+            {
+                lose_replacement = true;
+            }
+            if lose_replacement && tag == b'C' && body == b"COMMIT\0" {
+                return Ok(());
+            }
+            // An implicit creation reaches idle before reading the new
+            // Application in two SELECTs. Hold the last CommandComplete,
+            // after both results are fixed. Explicit transactions instead
+            // stop directly at COMMIT, before ReadyForQuery.
+            if marked && tag == b'Z' && body == b"I" && creation_reads.is_none() {
+                creation_reads = Some(0);
+            }
+            if tag == b'C'
+                && body.starts_with(b"SELECT ")
+                && let Some(n) = &mut creation_reads
+            {
+                *n += 1;
+            }
+            if marked && tag == b'C' && (body == b"COMMIT\0" || creation_reads == Some(2)) {
+                marked = false;
+                creation_reads = None;
+                signal.try_send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(18), resume.notified()).await?;
+                if matches!(reply, Reply::Lose) {
+                    // Close only the marked connection before forwarding
+                    // any byte of the successful CommandComplete.
+                    return Ok(());
+                }
+            }
+            output.write_u8(tag).await?;
+            output.write_u32(length).await?;
+            output.write_all(&body).await?;
+        }
+    };
+    tokio::select! {
+        result = tokio::io::copy(&mut input, &mut requests) => result.map(|_| ()),
+        result = downstream => result,
+    }
+}

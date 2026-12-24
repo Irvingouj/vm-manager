@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::memory::{DeleteOutcome, Deletion};
 use super::{ApplicationName, Decision, Registry};
 use crate::administrators::Approval;
 use crate::calendar::{Interval, Timestamp};
@@ -23,9 +24,10 @@ impl Registry {
         user: &User,
         expected: i64,
     ) -> Result<Decision<Timestamp>, DbError> {
-        let mut pending = PendingWrite::new(name, |name| self.invalidate_lifetime(name));
-        let outcome = self
-            .database
+        let mut pending = PendingWrite::new(Arc::new(Deletion { id: expected }), |deletion| {
+            self.deleted(name, deletion, DeleteOutcome::Unconfirmed);
+        });
+        self.database
             .pool()
             .run(async |client: &mut Client| {
                 let writer = match self
@@ -68,18 +70,15 @@ impl Registry {
                     )
                     .await?;
                 let expires_at = column(&row, "expires_at")?;
+                self.deleting(name, &pending.affected);
                 pending
-                    .commit(writer.into_transaction(), |name| {
-                        self.invalidate_lifetime(name)
+                    .commit(writer.into_transaction(), |deletion| {
+                        self.deleted(name, deletion, DeleteOutcome::Committed);
                     })
                     .await?;
                 Ok(Decision::Allowed(expires_at))
             })
-            .await?;
-        if matches!(outcome, Decision::Allowed(_)) {
-            self.refresh_lifetime(name).await;
-        }
-        Ok(outcome)
+            .await
     }
 
     pub(crate) async fn restore(
@@ -87,7 +86,6 @@ impl Registry {
         _approval: &Approval,
         name: &ApplicationName,
     ) -> Result<bool, DbError> {
-        let mut pending = PendingWrite::new(name, |name| self.invalidate_lifetime(name));
         let restored = self
             .database
             .pool()
@@ -101,9 +99,10 @@ impl Registry {
                         &[&name.as_str()],
                     )
                     .await?;
-                if found.is_none() {
+                let Some(found) = found else {
                     return Ok(false);
-                }
+                };
+                let id = column(&found, "id")?;
                 let changed = tx
                     .execute(
                         "UPDATE applications SET expires_at=NULL WHERE name=$1
@@ -114,9 +113,8 @@ impl Registry {
                 if changed == 0 {
                     return Ok(false);
                 }
-                pending
-                    .commit(tx, |name| self.invalidate_lifetime(name))
-                    .await?;
+                self.restoring(name, id);
+                tx.commit().await?;
                 Ok(true)
             })
             .await?;
@@ -195,6 +193,10 @@ impl Registry {
             *cursor = Cursor::default();
             return Ok(());
         };
+        // The committed claim permanently closes restoration. Neither
+        // queued entries nor late failures can insert into this table.
+        self.retire_snapshot(&expired.name, expired.id);
+        self.log_counts.lock().remove(&expired.id);
         if expired.provisioned && !self.own.retire(&expired.name, expired.id).await? {
             return Ok(());
         }

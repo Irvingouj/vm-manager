@@ -405,6 +405,18 @@ pub fn expire(sql: &Sql, name: &str) {
     set_expiry_in_past(sql, name, 1);
 }
 
+/// Wait for the running installation to release Alice's expired board.
+pub fn expire_board(vm: &Vm, sql: &Sql) {
+    delete(&vm.api_as(&crate::people::alice()), "board");
+    expire(sql, "board");
+    crate::wait::until(
+        "release of board",
+        Duration::from_secs(30),
+        Duration::from_millis(20),
+        || sql.value("SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE name='board')"),
+    );
+}
+
 pub fn restart_after_expiry(vm: Vm, name: &str) -> Vm {
     let vm = expire_and_restart(vm, name);
     let admin = vm.api_as(&administrator());

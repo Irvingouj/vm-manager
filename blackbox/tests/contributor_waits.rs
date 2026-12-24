@@ -42,8 +42,10 @@ fn board() -> Vm {
 fn hold(vm: &Vm) -> (Sql, i32) {
     let lock = platform_sql(vm);
     lock.batch("BEGIN");
+    // Let migration login take FOR SHARE. Stop the writer at the final
+    // FOR UPDATE, after another deployment can enter the migration turn.
     let pid = lock
-        .value("SELECT pg_backend_pid() FROM applications WHERE name='board' FOR NO KEY UPDATE")
+        .value("SELECT pg_backend_pid() FROM applications WHERE name='board' FOR KEY SHARE")
         .unwrap();
     (lock, pid.parse().unwrap())
 }
@@ -314,7 +316,12 @@ fn a_concurrent_send_cannot_shorten_the_latest_migration_list() {
         &vm,
         || owner.send_version(BOARD, &body),
         || owner.send_bundle(BOARD, &marked_bundle("short")),
-        || {},
+        || {
+            // A separate session sees the committed migration while the
+            // first writer is still waiting to record its Version.
+            let db = OwnDatabase::find(vm.platform(), BOARD).unwrap();
+            assert_eq!(db.column("SELECT label FROM seeded"), ["seeded by 0000"]);
+        },
     );
     extended.expect_status(201);
     assert_api_error(&refused, 409, "migrations-diverged");

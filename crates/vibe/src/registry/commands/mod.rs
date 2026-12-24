@@ -41,7 +41,7 @@ impl Registry {
         user: &'a User,
         expected: Option<i64>,
     ) -> Result<Decision<Editor<'a>>, DbError> {
-        let Some(found) = self.find_standing(name, user).await? else {
+        let Some(found) = self.admission(name, user).await? else {
             return Ok(Decision::Refused(Denied::Missing));
         };
         if expected.is_some_and(|id| id != found.id) {

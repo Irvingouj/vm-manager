@@ -71,10 +71,10 @@ pub(crate) struct Presentation {
 }
 
 impl Presentation {
-    fn new(facts: &Facts, stop: &Arc<Stop>) -> Self {
+    fn new(facts: &Facts, stop: &Arc<Stop>, log_counts: Arc<crate::registry::LogCounts>) -> Self {
         Self {
             observation: Observation {
-                application_id: facts.application_id(),
+                log_counts,
                 request: Arc::clone(&facts.request),
                 // The request record owns this bounded copy after code
                 // exits. The Application's name shares its Arc.
@@ -299,13 +299,14 @@ impl RequestRunner {
     /// Runs one HTTP request or committed Job attempt to its end.
     pub(crate) async fn run(&self, prepared: Prepared<'_>) -> Completed {
         let Prepared {
+            log_counts,
             in_flight,
             serving,
             invocation,
         } = prepared;
         let end_guard = RequestEndGuard { in_flight };
         let in_flight = &end_guard.in_flight;
-        let presentation = Presentation::new(&in_flight.facts, &in_flight.stop);
+        let presentation = Presentation::new(&in_flight.facts, &in_flight.stop, log_counts);
         let collected = Arc::clone(&presentation.observation.collected);
         let complete = |outcome| Completed {
             presentation,
@@ -331,7 +332,10 @@ impl RequestRunner {
         };
         // The name's `Arc` is shared, not copied.
         let version = VersionKey {
-            application: serving.application.clone(),
+            application: crate::boundary::EngineApplication {
+                name: serving.application.clone(),
+                id: serving.declared.application_id,
+            },
             version: Code::Version(serving.version),
         };
 

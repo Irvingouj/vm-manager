@@ -5,7 +5,7 @@
 use blackbox::deploy::{self, BUILDERS, DEPLOY_TIMEOUT, path_without_git};
 use blackbox::dev::Dev;
 use blackbox::local::{Local, OUTSIDER, dev_json, write_dev_json};
-use blackbox::tool::Machine;
+use blackbox::mcp::Client;
 use blackbox::{people, postgres, program, project, release::package_version, vm};
 use serde_json::json;
 use std::{path::Path, process::Command, time::Duration};
@@ -113,17 +113,60 @@ fn offline_install_runs_only_the_matching_native_tool() {
     let survivors = local.processes_after(Duration::from_secs(1));
     assert!(survivors.is_empty(), "surviving processes: {survivors:?}");
 
-    check_deploy_without_git(&local.machine, &project.dir, name);
-}
-
-fn check_deploy_without_git(machine: &Machine, dir: &Path, name: &str) {
     let vm = vm::vm();
     let builder = people::dana().in_groups(&[BUILDERS]);
-    machine.sign_in(&vm, &builder);
-    let dir = dir.to_str().unwrap();
-    machine
+    local.machine.sign_in(&vm, &builder);
+    let dir = project.dir.to_str().unwrap();
+    local
+        .machine
         .run_into_files(&deploy::deploy_args(dir, &[]), &[], DEPLOY_TIMEOUT)
         .json_error(1, "git-missing");
     let answer = vm.api_as(&builder).get_application(name);
     assert_eq!(answer.status, 404, "{}", answer.describe());
+
+    check_mcp_deploy(&local, &vm, &project.dir, name, &executable);
+}
+
+fn check_mcp_deploy(local: &Local, vm: &vm::Vm, dir: &Path, name: &str, executable: &Path) {
+    deploy::init_repository(dir);
+    let head = deploy::commit_all(dir, "Commit the local project");
+    assert_eq!(deploy::status(dir), "");
+
+    let owner = vm.api_as(&people::erin().in_groups(&[BUILDERS]));
+    let created = owner.create_application(name);
+    created.expect_status(201);
+    vm.records_of(&created);
+    let application = owner.application(name);
+    let versions = owner.versions(name);
+    let before = vm.records().len();
+
+    let mut client = Client::local_with_git(local);
+    client.secret = Some(local.machine.kept_credential(vm));
+    let pid = client.pid();
+    assert_eq!(
+        std::fs::canonicalize(format!("/proc/{pid}/exe")).unwrap(),
+        executable
+    );
+    let result = client.refused("vibe_deploy", &["--project", dir.to_str().unwrap()]);
+    assert_eq!(result["error"]["reason"], "not-a-contributor", "{result}");
+    client.ping();
+    client.finish();
+    let survivors = local.processes_after(Duration::from_secs(1));
+    assert!(survivors.is_empty(), "surviving processes: {survivors:?}");
+
+    let after = owner.get_application(name);
+    vm.records_of(&after);
+    assert_eq!(after.expect_status(200).json(), application);
+    assert_eq!(owner.versions(name), versions);
+    assert_eq!(deploy::head(dir), head);
+    assert_eq!(deploy::status(dir), "");
+    for record in vm.records().iter().skip(before) {
+        if record["event"] == "request"
+            && record["path"]
+                .as_str()
+                .is_some_and(|path| path.starts_with("/v1/applications"))
+        {
+            assert_eq!(record["method"], "GET", "unexpected write: {record}");
+        }
+    }
 }

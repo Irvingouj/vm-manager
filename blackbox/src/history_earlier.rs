@@ -52,6 +52,27 @@ pub const BEFORE_T62: Earlier = Earlier {
     package: "vm",
 };
 
+/// Form 4 with sharing and the stored capture baseline.
+pub const FORM_FOUR: Earlier = Earlier {
+    commit: "1bf23aeaedc55d85c916e02738ffc4cffb3e67c5",
+    package: "vibe",
+};
+
+/// Form 5 can save incomplete capture as its baseline during a form 4 upgrade.
+pub const FORM_FIVE: Earlier = Earlier {
+    commit: "aa8b658efe76252afd3b24416aeba5b090525490",
+    package: "vibe",
+};
+
+pub const CURRENT_FORM: i32 = 6;
+
+/// These fixtures each have one ready own database.
+pub fn assert_form(db: &OwnDatabase, expected: i32) {
+    let forms =
+        crate::history::platform_sql(db).batch("SELECT form FROM own_databases WHERE ready");
+    assert_eq!(forms, [vec![Some(expected.to_string())]]);
+}
+
 /// The environment variable that tells the inner run where the script
 /// reads which program to run; set only in the inner run.
 const SELECT_VAR: &str = "VIBE_BLACKBOX_T62_SELECT";
@@ -135,6 +156,20 @@ pub fn binary_of(earlier: &Earlier) -> PathBuf {
         return kept;
     }
     let started = Instant::now();
+    // Different test executables can request the same cold checkout. Hold
+    // the file lock only through the build and atomic publication.
+    std::fs::create_dir_all(&cache).unwrap();
+    let lock = std::fs::File::create(cache.join(format!("build-{commit}.lock"))).unwrap();
+    let acquired = crate::wait::poll_until(
+        BUILD_TIMEOUT,
+        Duration::from_millis(250),
+        || lock.try_lock(),
+        |result| !matches!(result, Err(std::fs::TryLockError::WouldBlock)),
+    );
+    acquired.expect("lock the earlier checkout for a bounded build");
+    if kept.is_file() {
+        return kept;
+    }
     build_earlier(&cache, &kept, earlier)
         .unwrap_or_else(|problem| panic!("cannot build the program at {commit}: {problem}"));
     eprintln!(
@@ -260,6 +295,14 @@ impl Programs {
     pub fn use_current(&self) {
         self.choose("current");
     }
+
+    /// Run a third program between the original installation and the
+    /// current program. The outer test has already built this binary.
+    pub fn use_intermediate(&self, program: &Earlier) {
+        std::os::unix::fs::symlink(binary_of(program), self.select.with_extension("middle"))
+            .unwrap();
+        self.choose("middle");
+    }
 }
 
 /// Quotes a path for the script; fails on a path the script cannot hold.
@@ -308,7 +351,7 @@ pub fn with_programs(test: &str, earlier: &Earlier, body: impl FnOnce(&Programs)
             // The earlier program is still called `vm` and reads
             // `VM_DATABASE_URL` (the only variable of its contract); the
             // harness sets `VIBE_DATABASE_URL`, so the script hands it on.
-            "#!/bin/sh\n# Runs the earlier program or the one under test, as {select} says.\nif [ \"$(cat {select})\" = earlier ]; then\n  if [ -n \"${{VIBE_DATABASE_URL+set}}\" ]; then VM_DATABASE_URL=\"$VIBE_DATABASE_URL\"; export VM_DATABASE_URL; else unset VM_DATABASE_URL; fi\n  exec {earlier} \"$@\"\nfi\nexec {current} \"$@\"\n",
+            "#!/bin/sh\n# Runs the selected program.\nwhich=$(cat {select})\nif [ \"$which\" = earlier ]; then\n  if [ -n \"${{VIBE_DATABASE_URL+set}}\" ]; then VM_DATABASE_URL=\"$VIBE_DATABASE_URL\"; export VM_DATABASE_URL; else unset VM_DATABASE_URL; fi\n  exec {earlier} \"$@\"\nfi\nif [ \"$which\" = middle ]; then exec {select}.middle \"$@\"; fi\nexec {current} \"$@\"\n",
             select = quoted(&select),
             earlier = quoted(&earlier),
             current = quoted(&current),

@@ -477,7 +477,20 @@ env.VM.invoke("query",   { resource: "devops", sql, params })          // as bef
 - **Acting as the Application is only for the own database.** `as: "application"` with a `resource` is refused with `not-own-database` (`refusal.resource` names it), whatever is declared or granted: Grants are held by Users. It is checked right after `no-request`, before anything about the Resource.
 - Everything else is as on a shared database: `query` runs in a read-only transaction and `execute` in a read-write one, as the runtime role; one statement; the statement check; the limits; the answers and errors; a connection returned only clean.
 - The identity label has a fourth setting, `vm.actor`: `user` or `application`. `vm.user` is the User in flight for both actors. It stays a label here too; what cannot be forged is `vm.identity()` ("Identity and Change history in the own database").
-- Before an Application's first Version there is no own database; there is also no Version to serve, so no operation can reach that state.
+- Before the first deployment attempt there is no own database. A failed
+  first attempt may leave one under that Application id. Until a Version
+  is recorded there is no Application code to serve.
+- If Postgres creates the own database but the platform loses the reply,
+  or installation commits in the own database but publishing readiness
+  and the form fails, the failed attempt records no Version and runs no
+  Application migration. Release the setup locks. Retrying the deployment,
+  including after a restart, uses the same database and roles, finishes
+  setup, and applies the pending migration once. A restart alone must not
+  publish an unfinished first deployment.
+- On expiry, reclaim an unfinished own database even if the `vm` schema
+  was never installed. Close its logins, drain any existing outbox and
+  keep the name reserved until the database is gone. A replacement with
+  the same name can deploy with a fresh database and fresh roles.
 - At startup with the installation key, provision an empty own database for an Application whose Versions all predate platform structure step 3 (which introduced own databases), with empty migration lists and no existing own database record. Preserve its Versions and serving selection. Resume an interrupted provisioning at the next start. Never infer an empty database from a missing record for a later Version or one with migrations.
 - If `vibe serve` fails before listening in the test rig, include a bounded tail of the server log from the Postgres instance selected for that platform database, including a private fixture. Mask credentials and omit SQL statements and parameters from this diagnostic.
 
@@ -565,6 +578,7 @@ Every table an Application's migrations make, in any schema but `vm`, is capture
 - Inside a `DO` block that creates a partition, a parent insert or move must not acquire an extra insert from the final contents of the leaf. Direct writes to that leaf before the block ends can escape capture (issue #197); the final contents alone cannot reconstruct them.
 - A change that is rolled back leaves no history row; a history row is never left for a change that did not happen.
 - Rows a migration changes in a table that an earlier migration made are recorded with `actor` `migration`, `user_id` the Contributor who sent the Version, the migration's name, and no request. Except for partitions of a table with history as above, rows a migration puts into a table it makes itself are not recorded: that table's history begins when the migration ends.
+- An UPDATE naming an existing ordinary parent also records rows reached through a child created with `INHERITS` earlier in the same migration. Use the named parent's columns and original key. Direct inserts and updates on that new child still follow the new-table rule above and leave no pending pairs.
 - The runtime role may read `vm.history` (`SELECT`), so an Application can show its own history through `query`, under the usual limits. Whoever can use the Application can therefore read its history, as ADR 0005 says.
 
 ### A change with no identity fails
@@ -816,6 +830,10 @@ For an Application the platform numbers `n`, with `<p>` the platform database's 
 - An own database in the earlier form (its `vm` owned by `_owner`) is brought to this form when the program starts, before it serves; its history, its keys and its tables' rows are unchanged.
 - This startup check also covers ready own databases from before the `vm` schema existed. With working credentials and an available database, capture is installed before the program listens, without an Application request.
 - In own database form 5, an ordinary, non-partitioned table's update capture includes an `AFTER UPDATE FOR EACH ROW` trigger. Postgres supplies `OLD` and `NEW` as one pair. The platform verifies identity once per statement that updates rows. An update that leaves every value unchanged still records its pair with `changed: []`. Rolling back discards the pairs. Upgrading from form 4 replaces the old capture atomically, preserving existing history; restarting again leaves the triggers intact. The same protection against disabling, renaming or dropping capture applies to the row trigger.
+- During an upgrade, a change made outside the host to a previously monitored table still follows "What something else changed" below. Installing the new capture alone does not count as an outside change. An Application trigger accepted by form 4 keeps its name and behavior even if its name coincides with the new row trigger's usual name. Successful writes after the upgrade have complete capture and leave earlier history intact.
+- If the own database commits its upgrade but the platform database cannot record completion, retrying at startup preserves earlier history and reports any outstanding outside change once. A retry without an outside change adds no such report. The installed row capture remains protected from changes in migrations even when an Application trigger already used its usual name.
+- The current own database form is 6. A new database starts in this form. Upgrades from forms 4 and 5 compare against the previous committed baseline before installing capture. Repair incomplete capture even if form 5 already saved its incomplete state as the baseline. The platform cannot infer an earlier change from a lost baseline or recover row changes for which no history was recorded. Preserve the entries that do exist.
+- An upgrade waiting for the migration lock observes the preceding holder's committed changes when it acquires the lock. This includes a new table that needs capture. Publication must not replace a newer baseline with an older one or report the same outside change twice.
 - For a single own database operation outside an explicit transaction, waiting for the transaction key uses the same statement budget as running the operation. A slow key lookup leaves only the remaining time for the statement. An explicit begin retains its single deadline.
 - The transaction key identifies the backend, transaction and transaction start. In a read-write transaction, even one that writes no rows, it uses the top-level `xid8` allocated during setup. In a read-only transaction it still uses the virtual transaction id and allocates no permanent transaction id. The key remains stable across statements, nested calls and savepoint rollback, including in migrations. The check before commit still applies.
 
@@ -1065,6 +1083,8 @@ env.VM.invoke("history", { own: true, as: "user", schema: "public", table: "task
 
   `old` and `new` are rows in the order of `columns`, each value as `query` gives a value of that column (so as text with `values: "text"`). `changed` names columns by their names in the database.
 - **Which changes.** Those of the table `schema`.`table` of the Application in flight, and of no other Application, whatever is passed. With `key`: the changes of rows recorded under that key, and every `structure` entry of the table. The key is compared as the table's key columns compare values, not as text: `7` and `"7"` name the same `integer` or `bigint` key, `"1.5"` the `numeric` key `1.50`, a `timestamptz` in any notation the same instant. A number or a boolean given for a `text` key is compared as its text. A `key` that names something other than exactly the table's primary key columns (one missing, another column, a name the table does not have, any key for a table without a primary key) answers no row's changes (the `structure` entries only); a value its column's type refuses is `{ error: { kind: "database", code } }` with Postgres's SQLSTATE. `before`: only changes with a lesser `id`. `limit` counts every change answered, `structure` entries too.
+- From form 6, a column listed only in the primary key index's `INCLUDE` clause is a non-key column. It belongs in the row images and in `changed` when its value changes. Exclude it from the recorded `key` for ordinary writes, rows brought in by attaching a partition and migration rewrites, and from the primary key columns accepted in a history lookup. Keep every actual key column, including in a composite key.
+- **Legacy keys** (development default for [How should keyed Change history reads treat ambiguous legacy INCLUDE keys?](https://github.com/Irvingouj/vm-manager/issues/206)): preserve the original entries and keep them available in table-wide reads. An older `{id,v}` could have been a composite key or included `v` as payload. The present definition cannot establish which. A lookup by `{id}` matches only that exact stored key, never `{id,v}`. Retain indexed equality, newest-first ordering, `structure` entries, `before`, `limit` and the same time and byte limits across old and new records.
 - **In the table's present shape**, as "Reading the Change history" says: read by the host in the own database, **as the runtime role, in a read-only transaction**. Code of the Application's that this runs (a domain's check, a type's input) runs with the runtime role's rights and can write nothing. A table that is not there now is `{ error: { kind: "database", code: "42P01" } }`; a value that no longer fits its column's type fails the read whole with that SQLSTATE.
 - One correction to "Reading the Change history": **a `jsonb` (or `json`) column that held JSON `null` reads as JSON `null`**, not as SQL null. (With `values: "text"` that is the string `"null"` against `null`; without it, and in Application code through the SDK, both are `null`, as for `query`.) A `json` column reads as the capture recorded it: as `jsonb` does (key order, white space and duplicate keys are not kept).
 - **It ships first.** The answer holds every change of that table committed, and its write answered, before the read began: in the same request or an earlier one. What it shipped is out of the outbox when the read answers.
@@ -1772,6 +1792,12 @@ The platform keeps, for each request an Application was given, what its code pri
   - A NUL character in a message or an error is kept as U+FFFD (the platform database cannot hold it); the program's log has it as it was.
   - The platform keeps the newest 5,000 entries of an Application; older ones are deleted as new ones are written, at the latest when 100 more have been: an Application never has more than 5,100.
   - When entries are made faster than the platform database takes them (more than 1,024 waiting), entries are dropped, not requests held: the next entry kept has in `dropped_before` how many were dropped before it.
+  - Attribute both queue drops and failed writes to the immutable Application
+    identity. Within a running installation the next kept entry of that
+    Application reports the count once. A replacement using the same name
+    inherits neither the count nor the entries, even when an old write
+    fails late. Reading with an old request id or cursor cannot expose
+    the previous Application's entries.
 - Logs hold what the Application chose to print. They are not the Operation log: a Platform administrator's record of every operation is that one, and nothing here replaces or feeds it.
 - Entries of an Application stay when a Version is gone back from. Any other method on the path is `405`. (A request a static file answers has no entry: "Static files: Serving".)
 - The program's own log (standard error) is as before: every record, unchanged.
@@ -6333,6 +6359,40 @@ address from service immediately (ADR 0016) leaves the name reserved.
   A replacement starts empty, with no inherited access, data, private
   files in either scope, Secrets, Jobs or sessions. Keep Operation log
   entries readable by administrators across deletion, expiry and reuse.
+  Reusing the same Application name and Version number in a running
+  installation must execute only the replacement's bundle, including
+  when an engine still has the earlier Version loaded. The replacement's
+  deployment load, HTTP requests and Jobs use its own engine process.
+  A late reply or exit from the previous process cannot affect it.
+  Once a deployment resolves an Application id, its preparation, own
+  database provisioning, migrations and Version publication belong to
+  that id. If the name is reused while the deployment is in flight, it
+  cannot change the replacement's database, migration record, Versions
+  or serving code. A late commit reply for an earlier Application must
+  not replace the new serving Version, even when the old Version number
+  or generation was higher. A fresh deployment to the replacement works.
+  Creation, Contributor and sharing lists, disable and enable follow the
+  same identity rule. A delayed or lost answer for an earlier Application
+  cannot grant or revoke access, stop requests, enable a disabled Application,
+  reclaim a released name or prevent reading the replacement's current state
+  back from the database. Compare generations only within one Application
+  id. On that same id, the latest committed changes still take effect and
+  recovery after a lost answer still reads the current state.
+  Restore keeps the Application id. Once restore succeeds, a delayed
+  or lost reply to the preceding deletion cannot interrupt requests begun
+  after restore or make the restored state unavailable. A previously
+  disabled Application stays disabled. Requests from before deletion
+  remain stopped, and a subsequent deletion stops the new requests too.
+  This holds across repeated delete and restore cycles even when the
+  first deletion's reply arrives last. Preserve the current Contributors
+  and sharing lists throughout recovery.
+  A previous Job's lease settlement or retry deadline cannot schedule
+  work on the replacement. The original owner cannot manage that Job
+  through the reused name. New Jobs with the same declaration can run.
+  Reusing a Secret name and target host requires a new binding before
+  an authenticated call can reach that host. Private Storage list cursors
+  from either scope cannot continue a listing on the replacement, even
+  for the same User and prefix.
   Shared Resources and external repositories are outside the cleanup.
 - The MCP tool `vibe_delete` requires the same explicit confirmation on
   each call. Missing or different names are refused. A successful call
@@ -6390,6 +6450,16 @@ Use npm `os` and `cpu` constraints for linux-x64 (also `libc: ["glibc"]`),
 darwin-arm64 and win32-x64. These are packaging targets, not support claims.
 Use no install scripts or downloads. Keep npm offline with disposable home,
 configuration and cache, without credentials.
+
+Only the private launcher declares `engines.node` as
+`^22.15.0 || >=23.11.0`. This conservative cross-platform range covers
+the POSIX `process.execve` requirement. Windows uses a child process.
+If `process.execve` is not a function on POSIX, exit 1 before running
+the native program, leave stdout empty and identify the required API and
+Node range on stderr with a single `vibe:` prefix. The Linux `npm_tool`
+test needs this API to exercise the real launcher. If it is unavailable,
+fail explicitly with the test prerequisite and how to select a suitable
+Node on `PATH`. Keep the project and SDK's general Node requirement.
 
 In an empty disposable project (including spaces and non-ASCII characters),
 one offline npm install of both local archives with scripts disabled gives
@@ -6459,6 +6529,15 @@ command and project with a disposable local installation and a signed-in
 Builder. With Git still unavailable, `deploy --json` must exit 1 with
 `git-missing` and leave the Application absent. No source upload or
 data-loss approval is given. Keep Postgres discovery offline throughout.
+
+Then restore a `PATH` with Git for a separate MCP session through the
+installed npm command. Reuse the signed-in Builder and disposable
+installation. With a clean committed project and an Application owned
+by another User, initialize MCP and call `vibe_deploy` without approval
+flags. Require a tool error with `not-a-contributor`, unchanged Application
+and Versions, no publication request and an unchanged checkout. The
+session must still answer a ping, exit zero on EOF and leave no observed
+processes. This checks Contributor standing before any upload approval.
 
 Check for a stopped Postgres after each run. Remove the trial's scratch
 and project directories on success and failure. The Linux rig also checks
