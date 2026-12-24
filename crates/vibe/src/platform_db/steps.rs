@@ -975,7 +975,7 @@ pub const STEPS: &[Step] = &[
     },
     Step {
         number: 29,
-        name: "hosted Git history and Version source receipts",
+        name: "hosted bare Git repository namespace, push history and Version source receipts",
         sql: include_str!("hosted_git.sql"),
     },
 ];
