@@ -1050,6 +1050,9 @@ impl StartFailed {
 /// Why a server started was not ready.
 enum Ready {
     Ended(std::process::ExitStatus),
+    /// The postmaster's ownership could not be confirmed before it was
+    /// ready (for example `wait`/`try_wait` returned `ECHILD`).
+    Lost,
     /// Not within [`READY_WAIT`].
     TimedOut,
 }
@@ -1222,6 +1225,9 @@ impl Server {
                         Ready::Ended(status) => {
                             format!("postgres ended ({status}) before it was ready")
                         }
+                        Ready::Lost => {
+                            "postgres process ownership was lost before it was ready".to_owned()
+                        }
                         Ready::TimedOut => "postgres did not say it was ready".to_owned(),
                     };
                     let said = if first.is_empty() {
@@ -1230,7 +1236,7 @@ impl Server {
                         format!("{said}: {}", first.join(" / "))
                     };
                     last = match cause {
-                        Ready::Ended(_) => ended(said),
+                        Ready::Ended(_) | Ready::Lost => ended(said),
                         Ready::TimedOut => PgFailed::timed_out(STEP, WHAT, READY_WAIT).said(said),
                     };
                     if !in_use {
@@ -1262,15 +1268,33 @@ impl Server {
             if ready {
                 return Probe::Done(Ok(()));
             }
-            if let Ok(Some(status)) = child.try_wait() {
-                // `try_wait` reaped it: its id is no longer ours to signal.
-                // Only a guarded server still has a valid group id, the
-                // unreaped guard's.
-                *pid = None;
-                if !guarded {
-                    *group = None;
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    // `try_wait` reaped it: its id is no longer ours to
+                    // signal. Only a guarded server still has a valid group
+                    // id, the unreaped guard's.
+                    *pid = None;
+                    if !guarded {
+                        *group = None;
+                    }
+                    return Probe::Done(Err(Ready::Ended(status)));
                 }
-                return Probe::Done(Err(Ready::Ended(status)));
+                Ok(None) => {}
+                Err(error) if error.kind() == ErrorKind::Interrupted => {
+                    // Retry the check: do not clear ownership or treat it as
+                    // exited.
+                }
+                Err(_) => {
+                    // `ECHILD` or another failed check: ownership of the
+                    // bare postmaster pid is no longer proven. Clear it (and
+                    // an unguarded group id) before failing, keeping only a
+                    // guarded server's still-owned guard group.
+                    *pid = None;
+                    if !guarded {
+                        *group = None;
+                    }
+                    return Probe::Done(Err(Ready::Lost));
+                }
             }
             Probe::Again
         })
@@ -1333,11 +1357,15 @@ impl Server {
             return;
         }
         // Either the postmaster is not reaped (its id and unguarded group
-        // are still ours) or `ready` reaped it and cleared them when there
-        // was no guard. A guarded group's id stays ours while its guard is
-        // unreaped.
+        // are still ours) or `ready` reaped/lost it and cleared them when
+        // there was no guard. A guarded group's id stays ours while its
+        // guard is unreaped.
         self.kill_group();
-        self.child.start_kill().ok();
+        if self.pid.take().is_some() {
+            // Only kill through the child handle while `pid` still proves
+            // the postmaster is our unreaped child.
+            self.child.start_kill().ok();
+        }
         let _waited = child::wait_bounded(&mut self.child, STOP_WAIT).await;
         self.finish().await;
     }

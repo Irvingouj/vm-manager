@@ -65,16 +65,18 @@ fn child_guards() -> ChildGuards {
 /// Runs the hidden process-guard entry.
 ///
 /// A process already leading a group cannot know whether that group is its
-/// own private group or a caller's, so it refuses with failure and never
-/// waits on or signals anything. Otherwise it creates a new private group
-/// with `setpgid` and verifies it leads that group before sending the one
-/// ready byte on standard output (the private readiness socket). Only
+/// own private group or a caller's, so it refuses: it creates no group,
+/// sends no readiness, and signals nothing, waiting only for its lifeline to
+/// close before exiting with failure. Otherwise it creates a new private
+/// group with `setpgid` and verifies it leads that group before sending the
+/// one ready byte on standard output (the private readiness socket). Only
 /// after that does it wait for its standard-input lifeline to close, and
 /// then kills only the group it created, after verifying again that it
 /// still leads it. No argument names a pid or a group.
 pub fn run_process_guard() -> ExitCode {
     let me = rustix::process::getpid();
     if rustix::process::getpgrp() == me {
+        wait_for_lifeline();
         return ExitCode::FAILURE;
     }
     if setpgid(Some(me), Some(me)).is_err() {
@@ -131,7 +133,7 @@ pub(crate) struct Guard {
     state: GuardState,
 }
 
-/// Ownership of the guard's child handle and therefore of its group id.
+/// Ownership of a guard child handle and therefore of its group id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GuardState {
     /// The guard is unreaped, so its pid is still our child and its group id
@@ -142,6 +144,116 @@ enum GuardState {
     /// `wait` failed or could not confirm a reap; ownership is no longer
     /// proven, so its pid/group is never signalled again.
     Lost,
+    /// A bounded reap timed out: the guard is unreaped, but no further
+    /// signal is sent; dropping hands the handle only to the orphan reaper.
+    Unreaped,
+    /// An unready guard handed its ownership to the handshaken guard.
+    Disarmed,
+}
+
+/// The owner of an unready guard child from spawn through the readiness
+/// handshake and failure cleanup. While it exists, cancellation or drop
+/// closes the parent lifeline and readiness ends and stops only the still
+/// owned, unreaped child process through `start_kill`; it never signals a
+/// process group. Only after the ready byte and group verification does it
+/// disarm into a handshaken [`Guard`].
+struct StartingGuard {
+    child: Option<tokio::process::Child>,
+    group: Option<Pid>,
+    lifeline: Option<UnixStream>,
+    ready: Option<tokio::net::UnixStream>,
+    state: GuardState,
+}
+
+impl StartingGuard {
+    fn new(
+        child: tokio::process::Child,
+        group: Option<Pid>,
+        lifeline: UnixStream,
+        ready: tokio::net::UnixStream,
+    ) -> Self {
+        Self {
+            child: Some(child),
+            group,
+            lifeline: Some(lifeline),
+            ready: Some(ready),
+            state: GuardState::Owned,
+        }
+    }
+
+    fn close_pipes(&mut self) {
+        drop(self.lifeline.take());
+        drop(self.ready.take());
+    }
+
+    /// Stops and reaps an unready guard. Only the guard process itself is
+    /// signalled through its still-owned child handle, never a group. Only
+    /// `Ok(Ok(_))` is a reap; a failed wait loses ownership and a timeout
+    /// stops further signals. If this cleanup future is cancelled, dropping
+    /// this owner closes the pipes and calls `start_kill` while the child is
+    /// still owned and unreaped.
+    async fn stop_and_reap(mut self) {
+        self.close_pipes();
+        if self.state != GuardState::Owned {
+            return;
+        }
+        let Some(child) = self.child.as_mut() else {
+            self.state = GuardState::Disarmed;
+            return;
+        };
+        child.start_kill().ok();
+        match wait_bounded(child, GUARD_REAP_WAIT).await {
+            BoundedWait::Reaped => self.state = GuardState::Reaped,
+            BoundedWait::Lost => self.state = GuardState::Lost,
+            BoundedWait::StillRunning => self.state = GuardState::Unreaped,
+        }
+    }
+
+    async fn handshake(mut self) -> io::Result<Guard> {
+        let Some(group) = self.group else {
+            self.stop_and_reap().await;
+            return Err(io::Error::other("the process guard has no process id"));
+        };
+        let result = match self.ready.as_mut() {
+            Some(ready) => read_ready(ready).await,
+            None => Err(io::Error::other(
+                "the process guard has no readiness socket",
+            )),
+        };
+        let failure = match result {
+            Ok(()) if getpgid(Some(group)).ok() == Some(group) => {
+                let Some(child) = self.child.take() else {
+                    return Err(io::Error::other("the process guard child handle was lost"));
+                };
+                let lifeline = self.lifeline.take();
+                drop(self.ready.take());
+                self.state = GuardState::Disarmed;
+                return Ok(Guard {
+                    child,
+                    group,
+                    lifeline,
+                    state: GuardState::Owned,
+                });
+            }
+            Ok(()) => io::Error::other("the process guard did not lead its own process group"),
+            Err(error) => error,
+        };
+        self.stop_and_reap().await;
+        Err(failure)
+    }
+}
+
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        self.close_pipes();
+        if self.state == GuardState::Owned
+            && let Some(child) = &mut self.child
+        {
+            // Tokio will not kill on drop (`kill_on_drop(false)`); stop the
+            // still-owned, unreaped guard process only, never its group.
+            child.start_kill().ok();
+        }
+    }
 }
 
 impl Guard {
@@ -150,7 +262,7 @@ impl Guard {
         let lifeline_reader: OwnedFd = lifeline_reader.into();
         let (ready_reader, ready_writer) = UnixStream::pair()?;
         ready_reader.set_nonblocking(true)?;
-        let mut ready_reader = tokio::net::UnixStream::from_std(ready_reader)?;
+        let ready_reader = tokio::net::UnixStream::from_std(ready_reader)?;
         let ready_writer: OwnedFd = ready_writer.into();
 
         // The command is dropped right after spawning so this process keeps
@@ -168,29 +280,10 @@ impl Guard {
                 .kill_on_drop(false);
             command.spawn()?
         };
-        let Some(group) = pid_of(child.id()) else {
-            stop_unready_guard(child).await;
-            return Err(io::Error::other("the process guard has no process id"));
-        };
-        match read_ready(&mut ready_reader).await {
-            Ok(()) if getpgid(Some(group)).ok() == Some(group) => {}
-            Ok(()) => {
-                stop_unready_guard(child).await;
-                return Err(io::Error::other(
-                    "the process guard did not lead its own process group",
-                ));
-            }
-            Err(error) => {
-                stop_unready_guard(child).await;
-                return Err(error);
-            }
-        }
-        Ok(Self {
-            child,
-            group,
-            lifeline: Some(lifeline),
-            state: GuardState::Owned,
-        })
+        let group = pid_of(child.id());
+        StartingGuard::new(child, group, lifeline, ready_reader)
+            .handshake()
+            .await
     }
 
     /// The guard's process-group id. This process is its parent and has not
@@ -221,8 +314,9 @@ impl Guard {
     /// lifeline closed), reaping it within [`GUARD_REAP_WAIT`]. Only
     /// `Ok(Ok(_))` marks it reaped. On `Ok(Err(_))` ownership is lost and
     /// the group is never signalled again. If the wait times out, the guard
-    /// is still unreaped and owned; dropping it leaves tokio's `kill_on_drop`
-    /// as the fallback.
+    /// is unreaped but no further signal is sent: `kill_on_drop(false)`
+    /// means dropping the handle never kills it; Tokio's orphan reaper only
+    /// waits and reaps, and this code does not signal it again.
     pub(crate) async fn reap(&mut self) {
         if self.state != GuardState::Owned {
             return;
@@ -232,7 +326,7 @@ impl Guard {
         match wait_bounded(&mut self.child, GUARD_REAP_WAIT).await {
             BoundedWait::Reaped => self.state = GuardState::Reaped,
             BoundedWait::Lost => self.state = GuardState::Lost,
-            BoundedWait::StillRunning => {}
+            BoundedWait::StillRunning => self.state = GuardState::Unreaped,
         }
     }
 
@@ -244,6 +338,10 @@ impl Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
+        // Only an owned, unreaped guard has a safe group id to signal. A
+        // reaped, lost or timed-out guard is never signalled again: with
+        // `kill_on_drop(false)`, dropping its handle only leaves it to
+        // Tokio's orphan reaper (wait/reap, never signal).
         if self.state == GuardState::Owned {
             self.kill_group();
             self.close_lifeline();
@@ -276,16 +374,6 @@ async fn read_ready(reader: &mut tokio::net::UnixStream) -> io::Result<()> {
             "the process guard sent an unexpected readiness record",
         ))
     }
-}
-
-/// Stops and reaps a guard whose private group was never verified. Only
-/// the guard process itself is killed (through its own child handle), never
-/// a group id it may not have created. Only `Ok(Ok(_))` from the bounded
-/// wait is a reap; a failed or timed-out wait falls back to dropping the
-/// child handle, without signalling any group.
-async fn stop_unready_guard(mut child: tokio::process::Child) {
-    child.start_kill().ok();
-    let _waited = wait_bounded(&mut child, GUARD_REAP_WAIT).await;
 }
 
 /// A guard for this child command when an MCP session owns the program run,

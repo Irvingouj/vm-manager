@@ -9,15 +9,20 @@
 //!   ended (before its leader is reaped: see `Group::stop`), and again (through [`Group`]'s `Drop`) if the run is given up
 //!   before that, as when the check's time is up and its future is dropped.
 //!   So nothing it started is left running, whichever way the check ends.
-//!   (A process that leaves the group on purpose is not followed.)
+//!   (A process that leaves the group on purpose is not followed.) The
+//!   child handles use `kill_on_drop(false)`: the group is stopped before
+//!   the handles drop, and Tokio's orphan reaper only waits and reaps the
+//!   unreaped handles afterwards, never sending its own kill-on-drop signal.
 //! - **When an MCP session owns the command**, each group also has a guard
 //!   leader of its own (the program itself, started with the hidden flag
-//!   `--vibe-process-guard`). The tool joins the guard's group, and the
-//!   program keeps the write end of the guard's private lifeline; if the
-//!   program dies without stopping the group, the lifeline closes, the guard
-//!   checks that it leads its own group, and kills that group. Ordinary
-//!   commands started outside an MCP session start no guard and keep the
-//!   exact earlier path.
+//!   `--vibe-process-guard`). The guard inherits the CLI's group, refuses
+//!   if already a leader, creates and verifies its own private group, and
+//!   sends one bounded readiness byte; only then is the tool started in
+//!   that group. The program keeps the write end of the guard's private
+//!   lifeline; if the program dies without stopping the group, the lifeline
+//!   closes, the guard checks that it leads the group it created, and kills
+//!   that group. Ordinary commands started outside an MCP session start no
+//!   guard and keep the exact earlier path.
 //! - **Bounded reading.** Standard output and standard error are read to
 //!   their end, at the same time as the tool is waited for, so that a full
 //!   pipe never stalls it; what is kept of them is a [`Sink`]'s to bound.
@@ -209,11 +214,13 @@ impl Group {
     /// is safe while the leader runs or has exited and is not yet reaped:
     /// that is when [`run`] calls it (it learns of the exit with a `waitid`
     /// that does not reap, then signals, then reaps), and when a run given
-    /// up is dropped (the leader is reaped only after, by tokio, as the
-    /// child is dropped). If `waitid` cannot tell, the group is still
-    /// stopped before the child is waited for and reaped, never after. For
-    /// a guarded group the leader is the guard, which [`Group::wait`] reaps
-    /// only after `stop` has signalled the group.
+    /// up is dropped: `Group` is declared after the child handle, so its
+    /// `Drop` stops the group before the child handle drops. Child handles
+    /// have `kill_on_drop(false)`, so Tokio never sends its own kill when
+    /// they drop; it only waits and reaps them through its orphan reaper.
+    /// If `waitid` reports lost ownership, an unguarded group clears its id
+    /// and is not signalled; a guarded group's leader is the guard, which
+    /// [`Group::wait`] reaps only after `stop` has signalled the group.
     fn stop(&mut self) {
         if !self.stopped {
             self.stopped = true;
@@ -263,7 +270,10 @@ impl Group {
             LeaderOutcome::Exited => {
                 // The leader is still unreaped, so its group id (the bare
                 // leader for an unguarded group, the guard for a guarded
-                // one) is safe to signal now, before tokio reaps it.
+                // one) is safe to signal now, before `child.wait()` reaps
+                // it. Child handles have `kill_on_drop(false)`; reaping is
+                // explicit here (or Tokio's orphan reaper reaps a handle
+                // left by cancellation, without a kill signal).
                 self.stop();
                 child.wait().await
             }
@@ -415,8 +425,10 @@ pub(super) async fn run_command<O: Sink, E: Sink>(
             return Err(error);
         }
     };
-    // Declared after the child, so dropped before it: the whole group is
-    // stopped first, then the leader is killed and left to be reaped.
+    // Declared after the child, so dropped before it: on cancellation the
+    // group is stopped first, then the child handle drops with
+    // `kill_on_drop(false)` and Tokio's orphan reaper only waits and reaps
+    // it. On the normal path `Group::wait` stops the group before reaping.
     let mut group = match guard {
         Some(guard) => Group::guarded(guard, child.id()),
         None => Group::led_by(child.id()),
