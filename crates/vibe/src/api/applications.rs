@@ -203,18 +203,20 @@ pub(super) async fn version_then_405<H: ApiHost>(
     wrong: WrongMethod,
 ) -> ApiError {
     let api = host.api();
-    let Some(standing) = (match api.standing(&name, &signed.user).await {
-        Ok(found) => found,
+    let found = match api.registry.admission(&name, &signed.user).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return ApiError::NoApplication,
         Err(error) => return error.into(),
-    }) else {
-        return ApiError::NoApplication;
     };
-    match api.may_read(standing, &signed.user) {
+    match api.may_read(found.standing, &signed.user) {
         Ok(true) => {}
         Ok(false) => return wrong.error(),
         Err(error) => return error,
     }
-    match api.version_of(&name, number.map(|number| number.0.0)).await {
+    match api
+        .version_of(found.id, &name, number.map(|number| number.0.0))
+        .await
+    {
         Ok(_) => wrong.error(),
         Err(error) => error,
     }
@@ -391,12 +393,14 @@ impl Api {
         &self,
         name: &ApplicationName,
         user: &User,
-    ) -> Result<(), ApiError> {
-        let standing = self.standing_of(name, user).await?;
-        if !self.may_read(standing, user)? {
+    ) -> Result<i64, ApiError> {
+        let Some(found) = self.registry.admission(name, user).await? else {
+            return Err(ApiError::NoApplication);
+        };
+        if !self.may_read(found.standing, user)? {
             return Err(ApiError::NotAContributor(Contributing::ReadVersions));
         }
-        Ok(())
+        Ok(found.id)
     }
 
     pub(super) async fn editor<'a>(
@@ -462,9 +466,9 @@ impl Api {
         name: &ApplicationName,
         query: Result<VersionsQuery, ApiError>,
     ) -> Result<Answer, ApiError> {
-        self.check_versions_reader(name, user).await?;
+        let id = self.check_versions_reader(name, user).await?;
         let limit = query?.limit();
-        let Some(versions) = self.registry.versions(name, limit).await? else {
+        let Some(versions) = self.registry.versions(id, name, limit).await? else {
             return Err(ApiError::NoApplication);
         };
         let versions = VersionHistory {
@@ -501,12 +505,13 @@ impl Api {
     /// number that cannot name one and for one that is not there.
     pub(super) async fn version_of(
         &self,
+        id: i64,
         name: &ApplicationName,
         number: Result<VersionNumber, ApiError>,
     ) -> Result<crate::registry::VersionRecord, ApiError> {
         let number = number?;
         self.registry
-            .version(name, number)
+            .version_for(id, name, number)
             .await?
             .ok_or(ApiError::NoVersion)
     }
@@ -520,8 +525,8 @@ impl Api {
         name: &ApplicationName,
         number: Result<VersionNumber, ApiError>,
     ) -> Result<crate::registry::VersionRecord, ApiError> {
-        self.check_versions_reader(name, user).await?;
-        self.version_of(name, number).await
+        let id = self.check_versions_reader(name, user).await?;
+        self.version_of(id, name, number).await
     }
 
     /// `POST /v1/applications/<name>/go-back` (blackbox/CONTRACT.md,

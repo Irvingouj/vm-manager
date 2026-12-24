@@ -27,8 +27,10 @@ use crate::calendar::Interval;
 use crate::platform_db::{Client, DbError, FromRow, Transaction, column};
 use crate::static_site::{Digest, File, Listed, MAX_FILE_BYTES, NotFound};
 
-use super::Registry;
+use super::applications::lock_name;
 use super::types::{ApplicationName, NewStatic};
+use super::{Decision, Denied, Registry};
+use crate::user::User;
 
 /// The most one piece of a file holds: every piece of a file but its last is
 /// this long.
@@ -63,22 +65,21 @@ pub enum ReceiveError {
     Database(#[from] DbError),
 }
 
-/// A stream can outlive the Application that accepted it. Bind its final
-/// publication to the same immutable id.
-struct Upload {
-    id: i64,
-    upload: i64,
+struct Destination<'db> {
+    transaction: Transaction<'db>,
+    id: Option<i64>,
 }
 
-impl FromRow for Upload {
-    type Error = DbError;
-    fn from_row(row: &Row) -> Result<Self, DbError> {
-        Ok(Self {
-            id: column(row, "id")?,
-            upload: column(row, "upload")?,
-        })
-    }
+struct Upload {
+    id: Option<i64>,
+    upload: i64,
+    duplicate: bool,
 }
+
+// Chosen by the agent: outside the range of piece numbers for a 25 MiB
+// file. Retention moves this empty piece with the rest, even if the name
+// is taken and released before the sender supplies the first byte.
+const FREE_MARKER: i32 = i32::MAX;
 
 /// A file held for a name: its digest and size.
 struct HeldRow {
@@ -234,40 +235,109 @@ impl Registry {
             .await;
     }
 
-    /// Of `asked`, the digests not held for `name`, in the order asked, each
-    /// once; and the ones that are held are kept for another hour.
-    pub async fn static_missing(
+    /// Look up the name only after creation has settled. An expired or
+    /// deleted row still owns the name; contributor() refuses it and checks
+    /// current Groups and standing under the Application lock for a live row.
+    async fn static_destination<'db>(
+        &self,
+        transaction: Transaction<'db>,
+        name: &ApplicationName,
+        user: &User,
+    ) -> Result<Decision<Destination<'db>>, DbError> {
+        lock_name(&transaction, name).await?;
+        let row = transaction
+            .query_opt(
+                "SELECT id FROM applications WHERE name=$1",
+                &[&name.as_str()],
+            )
+            .await?;
+        let Some(row) = row else {
+            return Ok(Decision::Allowed(Destination {
+                transaction,
+                id: None,
+            }));
+        };
+        let id = column(&row, "id")?;
+        Ok(match self.contributor(transaction, name, user, id).await? {
+            Decision::Allowed(checked) => Decision::Allowed(Destination {
+                transaction: checked.into_transaction(),
+                id: Some(id),
+            }),
+            Decision::Refused(why) => Decision::Refused(why),
+        })
+    }
+
+    /// Check standing before disclosing a form problem.
+    pub(crate) async fn static_access(
         &self,
         name: &ApplicationName,
+        user: &User,
+    ) -> Result<Decision<()>, DbError> {
+        self.database
+            .pool()
+            .run(async |client: &mut Client| {
+                Ok(
+                    match self
+                        .static_destination(client.transaction().await?, name, user)
+                        .await?
+                    {
+                        Decision::Allowed(_) => Decision::Allowed(()),
+                        Decision::Refused(why) => Decision::Refused(why),
+                    },
+                )
+            })
+            .await
+    }
+
+    /// Of `asked`, the digests not held for `name`, in the order asked, each
+    /// once; and the ones that are held are kept for another hour.
+    pub(crate) async fn static_missing(
+        &self,
+        name: &ApplicationName,
+        user: &User,
         asked: &[Digest],
-    ) -> Result<Vec<Digest>, DbError> {
+    ) -> Result<Decision<Vec<Digest>>, DbError> {
         self.sweep_static().await;
         let texts: Vec<&str> = asked.iter().map(Digest::as_str).collect();
         let rows = self
             .database
             .pool()
             .run(async |client: &mut Client| {
-                client
+                let transaction = match self
+                    .static_destination(client.transaction().await?, name, user)
+                    .await?
+                {
+                    Decision::Allowed(target) => target.transaction,
+                    Decision::Refused(why) => return Ok(Decision::Refused(why)),
+                };
+                let rows = transaction
                     .query(
                         "UPDATE static_files SET sent_at = now()
                           WHERE application_name = $1 AND sha256 = ANY ($2)
                           RETURNING sha256, size",
                         &[&name.as_str(), &texts],
                     )
-                    .await
-                    .map_err(DbError::from)
+                    .await?;
+                transaction.commit().await?;
+                Ok(Decision::Allowed(rows))
             })
             .await?;
+        let rows = match rows {
+            Decision::Allowed(rows) => rows,
+            Decision::Refused(why) => return Ok(Decision::Refused(why)),
+        };
         let mut held = std::collections::HashSet::with_capacity(rows.len());
         for row in &rows {
             held.insert(HeldRow::from_row(row)?.sha256);
         }
         let mut seen = std::collections::HashSet::new();
-        Ok(asked
-            .iter()
-            .filter(|digest| !held.contains(digest.as_str()) && seen.insert(digest.as_str()))
-            .cloned()
-            .collect())
+        Ok(Decision::Allowed(
+            asked
+                .iter()
+                .filter(|digest| !held.contains(digest.as_str()) && seen.insert(digest.as_str()))
+                .cloned()
+                .collect(),
+        ))
     }
 
     /// The sizes of those of `asked` held for `name`.
@@ -301,45 +371,61 @@ impl Registry {
     }
 
     /// Receives the file `claimed` for `name` from `body` as it arrives and
-    /// stores it, when its SHA-256 is `claimed`; `by` sent it. At most 25
+    /// stores it, when its SHA-256 is `claimed`; `user` sent it. At most 25
     /// MiB; the body is read a chunk at a time and never held whole.
-    pub async fn receive_static<B>(
+    pub(crate) async fn receive_static<B>(
         &self,
         name: &ApplicationName,
         claimed: &Digest,
-        by: &str,
+        user: &User,
         body: &mut Chunks<B>,
-    ) -> Result<Received, ReceiveError>
+    ) -> Result<Decision<Received>, ReceiveError>
     where
         B: hyper::body::Body<Data = Bytes> + Unpin,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         self.sweep_static().await;
-        let already = self
-            .static_held(name, std::slice::from_ref(claimed))
-            .await?
-            .get(claimed)
-            .copied();
-        let owner = self.upload_owner(name).await?;
-        let upload = owner.upload;
+        let owner = match self.upload_owner(name, claimed, user).await? {
+            Decision::Allowed(owner) => owner,
+            Decision::Refused(why) => return Ok(Decision::Refused(why)),
+        };
+        let result = self.stream_file(name, claimed, user, &owner, body).await;
+        if !matches!(result, Ok(Decision::Allowed(_))) {
+            self.unstage(name, claimed, owner.upload).await;
+        }
+        result
+    }
+
+    async fn stream_file<B>(
+        &self,
+        name: &ApplicationName,
+        claimed: &Digest,
+        user: &User,
+        owner: &Upload,
+        body: &mut Chunks<B>,
+    ) -> Result<Decision<Received>, ReceiveError>
+    where
+        B: hyper::body::Body<Data = Bytes> + Unpin,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         let mut hasher = Sha256::new();
         let mut size: u64 = 0;
         let mut piece: i32 = 0;
         // At most a piece and the chunk that completed it; the copy into it
         // is what makes a piece's statement one bind.
         let mut buffer: Vec<u8> = Vec::with_capacity(PIECE_BYTES);
-        let stored = loop {
+        loop {
             let chunk = match body.next().await {
                 Ok(Some(chunk)) => chunk,
-                Ok(None) => break Ok(()),
-                Err(failure) => break Err(ReceiveError::Body(failure)),
+                Ok(None) => break,
+                Err(failure) => return Err(ReceiveError::Body(failure)),
             };
             hasher.update(&chunk);
             size = size.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
             if size > MAX_FILE_BYTES {
-                break Err(ReceiveError::Body(ReadFailure::TooLarge));
+                return Err(ReceiveError::Body(ReadFailure::TooLarge));
             }
-            if already.is_some() {
+            if owner.duplicate {
                 continue;
             }
             let mut rest: &[u8] = &chunk;
@@ -349,71 +435,80 @@ impl Registry {
                 buffer.extend_from_slice(take);
                 rest = later;
                 if buffer.len() == PIECE_BYTES {
-                    if let Err(error) = self
-                        .stage_piece(name, claimed, &owner, piece, &buffer)
-                        .await
+                    if !self
+                        .stage_piece(name, claimed, owner, piece, &buffer)
+                        .await?
                     {
-                        self.unstage(name, claimed, upload).await;
-                        return Err(error.into());
+                        return Ok(Decision::Refused(Denied::Missing));
                     }
                     piece = piece.saturating_add(1);
                     buffer.clear();
                 }
             }
-        };
-        if let Err(error) = stored {
-            if already.is_none() {
-                self.unstage(name, claimed, upload).await;
-            }
-            return Err(error);
         }
-        let digest = Digest::of_hash(&hasher.finalize());
-        if digest != *claimed {
-            if already.is_none() {
-                self.unstage(name, claimed, upload).await;
-            }
+        if Digest::of_hash(&hasher.finalize()) != *claimed {
             return Err(ReceiveError::Mismatch);
         }
-        if let Some(held) = already {
-            return Ok(Received::Held(held));
-        }
-        if !buffer.is_empty()
-            && let Err(error) = self
-                .stage_piece(name, claimed, &owner, piece, &buffer)
-                .await
-        {
-            self.unstage(name, claimed, upload).await;
-            return Err(error.into());
-        }
-        match self.make_file(name, claimed, owner, size, by).await {
-            Ok(made) => Ok(made),
-            Err(error) => {
-                self.unstage(name, claimed, upload).await;
-                Err(error.into())
+        if !buffer.is_empty() {
+            if !self
+                .stage_piece(name, claimed, owner, piece, &buffer)
+                .await?
+            {
+                return Ok(Decision::Refused(Denied::Missing));
             }
+            piece = piece.saturating_add(1);
         }
+        Ok(self
+            .make_file(name, claimed, owner, size, piece, user)
+            .await?)
     }
 
-    /// The number of a new upload.
-    async fn upload_owner(&self, name: &ApplicationName) -> Result<Upload, DbError> {
-        let row = self
-            .database
+    async fn upload_owner(
+        &self,
+        name: &ApplicationName,
+        digest: &Digest,
+        user: &User,
+    ) -> Result<Decision<Upload>, DbError> {
+        self.database
             .pool()
             .run(async |client: &mut Client| {
-                client
-                    .query_one(
-                        "SELECT id, nextval('static_uploads') AS upload FROM applications
-                          WHERE name=$1 AND expires_at IS NULL",
-                        &[&name.as_str()],
+                let target = self
+                    .static_destination(client.transaction().await?, name, user)
+                    .await?;
+                let Destination { transaction, id } = match target {
+                    Decision::Allowed(target) => target,
+                    Decision::Refused(why) => return Ok(Decision::Refused(why)),
+                };
+                let row = transaction
+                    .query_one("SELECT nextval('static_uploads') AS upload", &[])
+                    .await?;
+                let upload = column(&row, "upload")?;
+                let duplicate = transaction
+                    .query_opt(
+                        "SELECT 1 FROM static_files WHERE application_name=$1 AND sha256=$2",
+                        &[&name.as_str(), &digest.as_str()],
                     )
-                    .await
-                    .map_err(DbError::from)
+                    .await?
+                    .is_some();
+                if id.is_none() {
+                    transaction.execute(
+                    "INSERT INTO static_file_pieces (application_name, sha256, upload, piece, bytes)
+                     VALUES ($1, $2, $3, $4, ''::bytea)",
+                    &[&name.as_str(), &digest.as_str(), &upload, &FREE_MARKER],
+                ).await?;
+                }
+                transaction.commit().await?;
+                Ok(Decision::Allowed(Upload {
+                    id,
+                    upload,
+                    duplicate,
+                }))
             })
-            .await?;
-        Upload::from_row(&row)
+            .await
     }
 
-    /// Stores one piece of an upload.
+    /// Lock the live row or free-name marker through this insert, so
+    /// quarantine cannot finish moving the upload out from under us.
     async fn stage_piece(
         &self,
         name: &ApplicationName,
@@ -421,24 +516,25 @@ impl Registry {
         owner: &Upload,
         piece: i32,
         bytes: &[u8],
-    ) -> Result<(), DbError> {
-        self.database
-            .pool()
-            .run(async |client: &mut Client| {
-                let staged = client
-                    .execute(
-                        "INSERT INTO static_file_pieces (application_name, sha256, upload, piece, bytes)
-                         SELECT a.name, $2, $3, $4, $5 FROM applications a
-                          WHERE a.name=$1 AND a.id=$6 AND a.expires_at IS NULL FOR SHARE",
-                        &[&name.as_str(), &digest.as_str(), &owner.upload, &piece, &bytes, &owner.id],
-                    )
-                    .await?;
-                if staged == 0 {
-                    return Err(DbError::unexpected("the Application of this upload is gone"));
-                }
-                Ok(())
-            })
-            .await
+    ) -> Result<bool, DbError> {
+        self.database.pool().run(async |client: &mut Client| {
+            let staged = match owner.id {
+                Some(id) => client.execute(
+                    "INSERT INTO static_file_pieces (application_name, sha256, upload, piece, bytes)
+                     SELECT a.name, $2, $3, $4, $5 FROM applications a
+                      WHERE a.name=$1 AND a.id=$6 AND a.expires_at IS NULL FOR SHARE",
+                    &[&name.as_str(), &digest.as_str(), &owner.upload, &piece, &bytes, &id],
+                ).await?,
+                None => client.execute(
+                    "INSERT INTO static_file_pieces (application_name, sha256, upload, piece, bytes)
+                     SELECT application_name, sha256, upload, $4, $5 FROM static_file_pieces
+                      WHERE application_name=$1 AND sha256=$2 AND upload=$3 AND piece=$6
+                        AND NOT EXISTS (SELECT FROM applications WHERE name=$1) FOR SHARE",
+                    &[&name.as_str(), &digest.as_str(), &owner.upload, &piece, &bytes, &FREE_MARKER],
+                ).await?,
+            };
+            Ok(staged == 1)
+        }).await
     }
 
     /// Removes what an upload that did not finish stored; a failure leaves
@@ -467,39 +563,65 @@ impl Registry {
         &self,
         name: &ApplicationName,
         digest: &Digest,
-        owner: Upload,
+        owner: &Upload,
         size: u64,
-        by: &str,
-    ) -> Result<Received, DbError> {
+        pieces: i32,
+        user: &User,
+    ) -> Result<Decision<Received>, DbError> {
         let stored = i64::try_from(size).map_err(|_| DbError::unexpected("a file's size"))?;
+        let expected =
+            u64::try_from(pieces).map_err(|_| DbError::unexpected("a negative piece count"))?;
         self.database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await?;
+                let target = self.static_destination(client.transaction().await?, name, user).await?;
+                let Destination { transaction, id } = match target {
+                    Decision::Allowed(target) => target,
+                    Decision::Refused(why) => return Ok(Decision::Refused(why)),
+                };
                 let upload = owner.upload;
-                let found = transaction.query_opt(
-                    "SELECT id FROM applications WHERE id=$1 AND name=$2 AND expires_at IS NULL FOR SHARE",
-                    &[&owner.id, &name.as_str()],
-                ).await?;
-                if found.is_none() {
-                    return Err(DbError::unexpected("the Application of this upload is gone"));
+                if id != owner.id {
+                    return Ok(Decision::Refused(Denied::Missing));
+                }
+                if id.is_none() && transaction.execute(
+                    "DELETE FROM static_file_pieces WHERE application_name=$1 AND sha256=$2 AND upload=$3 AND piece=$4",
+                    &[&name.as_str(), &digest.as_str(), &upload, &FREE_MARKER],
+                ).await? != 1 {
+                    return Ok(Decision::Refused(Denied::Missing));
+                }
+                // A duplicate skipped staging. The sweep may have removed it
+                // while the sender was streaming; never publish an empty shell.
+                if owner.duplicate {
+                    let held = transaction.query_opt(
+                        "SELECT 1 FROM static_files WHERE application_name=$1 AND sha256=$2 AND size=$3 FOR SHARE",
+                        &[&name.as_str(), &digest.as_str(), &stored],
+                    ).await?;
+                    if held.is_none() {
+                        return Ok(Decision::Refused(Denied::Missing));
+                    }
+                    transaction.commit().await?;
+                    return Ok(Decision::Allowed(Received::Held(size)));
                 }
                 let made = transaction
                     .execute(
                         "INSERT INTO static_files (application_name, sha256, size, sent_by)
                          VALUES ($1, $2, $3, $4)
                          ON CONFLICT (application_name, sha256) DO NOTHING",
-                        &[&name.as_str(), &digest.as_str(), &stored, &by],
+                        &[&name.as_str(), &digest.as_str(), &stored, &user.id.as_str()],
                     )
                     .await?;
                 let made = if made == 1 {
-                    transaction
+                    let promoted = transaction
                         .execute(
                             "UPDATE static_file_pieces SET upload = 0
                               WHERE application_name = $1 AND sha256 = $2 AND upload = $3",
                             &[&name.as_str(), &digest.as_str(), &upload],
                         )
                         .await?;
+                    // A long-running stream can lose its oldest pieces to SWEEP.
+                    if promoted != expected {
+                        return Ok(Decision::Refused(Denied::Missing));
+                    }
                     Received::Stored(size)
                 } else {
                     transaction
@@ -512,7 +634,7 @@ impl Registry {
                     Received::Held(size)
                 };
                 transaction.commit().await?;
-                Ok(made)
+                Ok(Decision::Allowed(made))
             })
             .await
     }
@@ -549,6 +671,7 @@ impl Registry {
     /// none, or there is no such Version), sorted by path bytewise.
     pub async fn version_static(
         &self,
+        id: i64,
         name: &ApplicationName,
         number: i32,
     ) -> Result<Option<VersionStatic>, DbError> {
@@ -561,8 +684,9 @@ impl Registry {
                     .query_opt(
                         "SELECT a.id, v.not_found FROM applications a
                            JOIN versions v ON v.application_id = a.id
-                          WHERE a.expires_at IS NULL AND a.name = $1 AND v.number = $2",
-                        &[&name.as_str(), &number],
+                          WHERE a.id = $1 AND a.expires_at IS NULL AND a.name = $2 AND v.number = $3
+                            FOR SHARE OF a",
+                        &[&id, &name.as_str(), &number],
                     )
                     .await?;
                 let Some(row) = row else {

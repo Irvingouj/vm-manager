@@ -2320,6 +2320,7 @@ The Application, wherever the API answers it (`POST /v1/applications`, `GET /v1/
 
 - `contributors` and `shared_with` are in the order they were added; an entry added again keeps its place, its `added_by` and its `added_at`. Every person's entry, in either list, has `name` and `email`; every entry has `added_by` and `added_at` (the creator's entry: the creator and the Application's `created_at`). Wherever an entry is answered (here, in the tool's `added`, `removed` and `visible_to`) it has these members; a removed one is shown as it was kept. `name` and `email` of a person are what the platform last read of them at a sign-in, null for someone who never signed in here (and always with the stand-in, which keeps no record of people). `contributor` says whether the asker is one.
 - `GET /v1/applications/<name>`: by whoever can open it, and by a Platform administrator. Anyone else: `403` `not-shared` (after `not-found`), the message saying to ask one of its Contributors. To someone who is neither a Contributor nor a Platform administrator, `shared_with` is null: they see who maintains it, not who else uses it.
+- A Version list, one Version and its static manifest each bind the authorization decision and the data returned to one live Application id. If that Application is deleted and the name reused while the request waits between checks, the request never returns the replacement's Versions, metadata or static files; it gets `404 not-found`, as the original is no longer served. Normal reads and the same-Application restore keep their existing answers.
 - `GET /v1/applications/<name>/versions` and `GET /v1/applications/<name>/versions/<number>`: by a Contributor, and by a Platform administrator, as the logs are; someone it is only shared with uses the Application and does not read how it is made. Anyone else: `403` `not-a-contributor`, after the `not-found` of the Application and `method-not-allowed`, and before anything is said of a Version or of `?limit` (so that a Version's `not-found` tells nobody else how many there are): a number the Application has, one it has not, and a `<number>` that is no number are all that same `403` to them. `vibe versions`: exit code `3`.
 - `GET /v1/applications`: the Applications the User is a Contributor of (`contributor` true) and those they can open besides (`contributor` false), by name, each once; exactly those, for a Platform administrator as for anyone. An Application with no serving Version is listed like any other.
 - `POST /v1/applications/<name>/contributors` and `POST /v1/applications/<name>/sharing`, by a Contributor, with `{ "add": [ <entry>, ... ], "remove": [ <entry>, ... ] }` (each optional, together 1 to 100 entries): the change is made whole or not at all, and the answer is `200` with the Application as it is after (including `application_id` when the asker is still a Contributor, as `GET` does) and two more members, `added` and `removed`: the entries this request added and the entries it removed, as kept (a removed one as it was kept), in the order of the list (those added as the request gives them, those removed as they stood in it); both empty when everything was so already. Someone else's change at the same moment is never in them.
@@ -3874,6 +3875,17 @@ A Version's files are sent before the Version, each once for an Application's na
 - The body is at most 25 MiB (exactly 25 MiB is taken; more is `413` `too-large`, at once from the stated length, and from the bytes when none is stated). It has 30 seconds to go without a byte, not 30 seconds in all (`408` `timed-out`): this route is an exception to "A body is read whole, to a bound and within a time". An empty body is the empty file.
 - A stored file is not a Version's yet. **A file no Version of that name lists is removed one hour after it was sent** (and one that a Version lists is kept for as long as any Version lists it). Where files are kept is not promised; no black-box test waits an hour, so this is read in the code at review.
 - Versions of one name that list the same file hold it once. A file is held for a name, never for another name's use: a Version names a file only if it was sent for its own name.
+- A complete upload to a free name neither creates nor reserves it. The
+  file counts for that name by digest, even when another User creates the
+  Application. Uploading grants no access. From creation onward only
+  current Contributors can check for or send files. An upload still in
+  progress when the name is taken cannot publish into that Application.
+- A deleted name is reserved: both file operations give `404 not-found`
+  until restore. Restore preserves completed files. After expiry and
+  release, neither completed files nor unfinished transfers from the
+  previous Application can supply files to the next one. Recheck the
+  destination and Contributor standing before accepting a completed upload,
+  including a duplicate. A fresh upload to a released name works.
 
 **The Version.** `POST /v1/applications/<name>/versions` takes one more member, optional (absent or `null` is no static files):
 

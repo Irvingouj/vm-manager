@@ -14,7 +14,7 @@ use blackbox::people::{administrator, alice, bob, carol, wanda};
 use blackbox::postgres::{Platform, shared};
 use blackbox::sharing::{add, assert_cannot_open, remove, user};
 use blackbox::sql::Sql;
-use blackbox::static_files::{File, put_file, static_member};
+use blackbox::static_files::{File, put_file, static_member, version_with};
 use blackbox::{Vm, wait};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1015,4 +1015,214 @@ async fn forward(
         result = tokio::io::copy(&mut input, &mut requests) => result.map(|_| ()),
         result = downstream => result,
     }
+}
+
+#[derive(Clone, Copy)]
+enum VersionRead {
+    List,
+    One,
+    Static,
+}
+
+fn committed_board(api: &blackbox::Api<'_>, marker: &str, file: &File) {
+    api.create_application("board").expect_status(201);
+    put_file(api, "board", &file.bytes).expect_status(201);
+    let body = version_with(
+        &marked_bundle(marker),
+        &static_member("handler", std::slice::from_ref(file)),
+    );
+    api.send_version("board", &body).expect_status(201);
+}
+
+fn stale_version_read(route: VersionRead) {
+    let proxy = DbProxy::start(target());
+    let vm = empty(proxy.address());
+    let sql = platform_sql(&vm);
+    let old_file = File::new("index.html", "old");
+    let old_api = vm.api_as(&alice());
+    committed_board(&old_api, "old", &old_file);
+    let request = version_request(&old_api, route);
+    // Each fresh fixture has not prepared these reads yet, so the proxy
+    // sees the query's Parse bytes. The authorization query has answered
+    // old; hold the Version query before Postgres executes it.
+    proxy.arm(version_needle(route));
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| request.send());
+        wait::until(
+            "the stale reader waits before its second query",
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            || (proxy.held() > 0).then_some(()),
+        );
+        assert!(!pending.is_finished());
+        expire_board(&vm, &sql);
+        let fresh = vm.api_as(&carol());
+        let new_file = File::new("index.html", "new");
+        committed_board(&fresh, "new", &new_file);
+        assert_eq!(
+            fresh.get_version("board", 1).expect_status(200).json()["created_by"],
+            "carol"
+        );
+        assert_eq!(
+            fresh
+                .get("/v1/applications/board/versions/1/static")
+                .expect_status(200)
+                .json()["files"][0]["sha256"],
+            new_file.sha256()
+        );
+        proxy.release();
+        let answer = pending.join().unwrap();
+        blackbox::assert_api_error(&answer, 404, "not-found");
+        assert_eq!(old_api.list_versions("board").status, 403);
+        assert_eq!(
+            fresh.list_versions("board").expect_status(200).json()["versions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            fresh
+                .get("/v1/applications/board/versions/1/static")
+                .expect_status(200)
+                .json()["files"][0]["sha256"],
+            new_file.sha256()
+        );
+    });
+}
+
+#[test]
+fn a_version_list_cannot_cross_into_a_replacement_while_authorized() {
+    stale_version_read(VersionRead::List);
+}
+
+#[test]
+fn one_version_cannot_cross_into_a_replacement_while_authorized() {
+    stale_version_read(VersionRead::One);
+}
+
+#[test]
+fn a_static_manifest_cannot_cross_into_a_replacement_after_its_version_reads() {
+    stale_version_read(VersionRead::Static);
+}
+
+fn version_needle(route: VersionRead) -> &'static str {
+    match route {
+        VersionRead::List | VersionRead::One => "AS static_bytes",
+        VersionRead::Static => "SELECT a.id, v.not_found FROM applications a",
+    }
+}
+
+fn version_request(api: &blackbox::Api<'_>, route: VersionRead) -> blackbox::Request {
+    match route {
+        VersionRead::List => api.request("/v1/applications/board/versions"),
+        VersionRead::One => api.request("/v1/applications/board/versions/1"),
+        VersionRead::Static => api.request("/v1/applications/board/versions/1/static"),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Survival {
+    Restored,
+    Deleted,
+}
+
+fn same_application_version_read(route: VersionRead, outcome: Survival) {
+    let proxy = DbProxy::start(target());
+    let vm = empty(proxy.address());
+    let old_file = File::new("index.html", "old");
+    let old_api = vm.api_as(&alice());
+    committed_board(&old_api, "old", &old_file);
+    let request = version_request(&old_api, route);
+    proxy.arm(version_needle(route));
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| request.send());
+        wait::until(
+            "the same-owner reader waits for its Version query",
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            || (proxy.held() > 0).then_some(()),
+        );
+        old_api
+            .post(
+                "/v1/applications/board/delete",
+                &json!({"confirm": "board"}),
+            )
+            .expect_status(200);
+        if matches!(outcome, Survival::Restored) {
+            vm.api_as(&administrator())
+                .post("/v1/admin/applications/board/restore", &json!({}))
+                .expect_status(200);
+        }
+        proxy.release();
+        let answer = pending.join().unwrap();
+        if matches!(outcome, Survival::Deleted) {
+            blackbox::assert_api_error(&answer, 404, "not-found");
+            return;
+        }
+        let json = answer.expect_status(200).json();
+        match route {
+            VersionRead::List => assert_eq!(json["versions"][0]["created_by"], "alice"),
+            VersionRead::One => assert_eq!(json["created_by"], "alice"),
+            VersionRead::Static => {
+                assert_eq!(json["files"][0]["sha256"], old_file.sha256());
+            }
+        }
+    });
+}
+
+#[test]
+fn restoring_the_same_application_preserves_version_and_static_reads() {
+    for route in [VersionRead::List, VersionRead::One, VersionRead::Static] {
+        same_application_version_read(route, Survival::Restored);
+    }
+}
+
+#[test]
+fn deleting_without_a_replacement_does_not_serve_the_pending_version_read() {
+    for route in [VersionRead::List, VersionRead::One, VersionRead::Static] {
+        same_application_version_read(route, Survival::Deleted);
+    }
+}
+
+#[test]
+fn a_static_manifest_holds_its_application_while_deletion_waits() {
+    let proxy = DbProxy::start(target());
+    let vm = empty(proxy.address());
+    let sql = platform_sql(&vm);
+    let old_file = File::new("index.html", "old");
+    let old_api = vm.api_as(&alice());
+    committed_board(&old_api, "old", &old_file);
+    let request = version_request(&old_api, VersionRead::Static);
+    // The Version read has finished. Hold the manifest query by id before
+    // Postgres runs it, and try to delete the same Application meanwhile.
+    proxy.arm("size FROM version_static_files");
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| request.send());
+        wait::until(
+            "the manifest holds its file query",
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            || (proxy.held() > 0).then_some(()),
+        );
+        let cleanup = scope.spawn(|| {
+            let state = platform_sql(&vm);
+            expire_board(&vm, &state);
+        });
+        wait::until(
+            "deletion waits for the manifest's application read",
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            || sql.value("SELECT 1 FROM pg_locks WHERE NOT granted LIMIT 1"),
+        );
+        proxy.release();
+        let response = pending.join().unwrap();
+        let manifest = response.expect_status(200).json();
+        assert_eq!(manifest["files"][0]["sha256"], old_file.sha256());
+        cleanup.join().unwrap();
+        assert!(
+            sql.value("SELECT 1 FROM applications WHERE name='board'")
+                .is_none()
+        );
+    });
 }

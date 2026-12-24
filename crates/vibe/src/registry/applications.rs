@@ -6,7 +6,7 @@ use tokio_postgres::Row;
 use tokio_postgres::types::Json;
 
 use crate::calendar::Finite;
-use crate::platform_db::{DbError, FromRow, PendingWrite, all, column};
+use crate::platform_db::{DbError, FromRow, PendingWrite, Transaction, all, column};
 use crate::user::User;
 
 use super::Registry;
@@ -19,9 +19,9 @@ use super::types::{
 };
 use crate::who::{Asked, Resolved, resolved_to_add, unknown_group};
 
-pub(super) struct Admission {
-    pub(super) id: i64,
-    pub(super) standing: Standing,
+pub(crate) struct Admission {
+    pub(crate) id: i64,
+    pub(crate) standing: Standing,
 }
 
 impl FromRow for Admission {
@@ -107,6 +107,21 @@ impl FromRow for Standing {
     }
 }
 
+/// An absent Application has no row to lock. Serialize creation with static
+/// file operations on that name. A hash collision only makes another name wait.
+pub(super) async fn lock_name(
+    transaction: &Transaction<'_>,
+    name: &ApplicationName,
+) -> Result<(), DbError> {
+    transaction
+        .execute(
+            "SELECT pg_advisory_xact_lock(20261224, hashtext($1))",
+            &[&name.as_str()],
+        )
+        .await?;
+    Ok(())
+}
+
 impl Registry {
     /// Creates the Application `name`, with `creator` as its first
     /// Contributor (added by them, when it was created), shared with
@@ -127,6 +142,7 @@ impl Registry {
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
+                lock_name(&transaction, name).await?;
                 let made = transaction
                     .query_opt(
                         "WITH created AS (
@@ -327,7 +343,7 @@ impl Registry {
             .map(|found| found.standing))
     }
 
-    pub(super) async fn admission(
+    pub(crate) async fn admission(
         &self,
         name: &ApplicationName,
         user: &User,
