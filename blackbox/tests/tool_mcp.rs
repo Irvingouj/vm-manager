@@ -18,7 +18,9 @@ use blackbox::project::{
 };
 use blackbox::scenario::{READERS, RESOURCE, Scenario};
 use blackbox::structure::{STOCK, Stock, assert_no_grant_message, pull_into, pull_project};
-use blackbox::tool::{Machine, Run, TOOL_TIMEOUT, refs, sign_in_args, signed_in_as, windows_in};
+use blackbox::tool::{
+    Machine, Run, TOOL_TIMEOUT, assert_delete_help, refs, sign_in_args, signed_in_as, windows_in,
+};
 use blackbox::vm::vm;
 use blackbox::wait;
 use serde_json::{Value, json};
@@ -112,6 +114,15 @@ fn deletion_needs_fresh_confirmation_and_restore_is_unavailable_even_to_an_admin
     let machine = signed_in_as(&vm, &admin);
     let mut client = Client::ready(&machine);
     client.secret = Some(machine.kept_credential(&vm));
+    let listed = client.rpc("tools/list", &json!({}));
+    let delete_tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "vibe_delete")
+        .expect("vibe_delete is listed");
+    let description = delete_tool["description"].as_str().unwrap();
+    assert_delete_help(description);
     let assert_live = || {
         blackbox::api::assert_served_by(&vm, &vm.get_as(&bea(), name, "/"), name, "original", 1);
     };

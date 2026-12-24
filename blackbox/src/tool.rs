@@ -557,6 +557,46 @@ pub fn assert_wrong_command_line(run: &Run) {
     }
 }
 
+/// Fails unless delete help (CLI `--help` or the MCP tool description) tells
+/// the Coding agent what deletion needs and what it can lose.
+pub fn assert_delete_help(text: &str) {
+    let words = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    for phrase in [
+        "ask the builder first",
+        "every invocation",
+        "explicit agreement",
+        "for that deletion",
+        "--confirm",
+        "on this invocation",
+        "30-day",
+        "retention period",
+        "only a platform administrator",
+        "vibe admin restore",
+        "unavailable through mcp",
+        "own database",
+        "versions",
+        "static files",
+        "staged pieces",
+        "hosted git repository",
+        "push records",
+        "platform records",
+        "external git pushes",
+        "external git repositories",
+        "untouched",
+        "backups",
+        "copies",
+    ] {
+        assert!(
+            words.contains(phrase),
+            "delete help lacks {phrase:?}:\n{text}"
+        );
+    }
+}
+
 /// Arguments made as `String`s, borrowed as the `&str`s [`Machine::run`]
 /// takes.
 pub fn refs(args: &[String]) -> Vec<&str> {

@@ -27,7 +27,7 @@ use blackbox::sharing::{add, group, user};
 use blackbox::sql::Sql;
 use blackbox::static_files::{File, send_site};
 use blackbox::storage::{Stopped, Storage, kill, tree, version_body_with_kinds};
-use blackbox::tool::signed_in_as;
+use blackbox::tool::{assert_delete_help, signed_in_as};
 use blackbox::{Vm, assert_api_error, fixture_bundle, sdk, wait};
 use serde_json::{Value, json};
 
@@ -88,7 +88,9 @@ fn the_tool_requires_the_exact_name_and_warns_the_coding_agent_before_deleting()
     owner.create_with_bundle(APP, &marked_bundle("live"));
     let builder = signed_in_as(&vm, &alice());
     let admin = signed_in_as(&vm, &administrator());
-    asks_the_builder(&builder.run(&["delete", "--help"]).ok_text());
+    let help = builder.run(&["delete", "--help"]).ok_text();
+    asks_the_builder(&help);
+    assert_delete_help(&help);
     let missing = builder.run(&["delete", APP]).text_error(3);
     let wrong = builder
         .run(&["delete", "--json", APP, "--confirm", "other"])

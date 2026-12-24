@@ -211,33 +211,81 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
                 u32::try_from(statics.files.len()).unwrap_or(u32::MAX)
             })),
         );
-    // Whether this deploy created the Application and it has no Version
-    // that the tool knows of: set by `send`.
-    let created = Cell::new(Origin::Existing);
+    // What `send` has established about creation and the Version's outcome:
+    // kept outside the cancellable operation so an interruption still says
+    // what is known and what is not.
+    let progress = Progress::new();
     let mut recovery = source::Recovery::None;
     let sent = match signals
-        .within(sending, send(&ready, packed, &created, &mut recovery))
+        .within(sending, send(&ready, packed, &progress, &mut recovery))
         .await
     {
         Bounded::Ended(sent) => sent,
-        Bounded::TimedOut => Err(maybe_live(
+        Bounded::TimedOut => Err(sending_stopped(
             Unsure::Unreachable,
             &format!("it did not answer within {} s", sending.as_secs()),
+            &progress,
         )),
-        Bounded::Interrupted(signal) => Err(maybe_live(
+        Bounded::Interrupted(signal) => Err(sending_stopped(
             Unsure::Interrupted,
-            &format!("vibe deploy was interrupted ({signal}) while sending the Version"),
+            &format!("vibe deploy was interrupted ({signal}) while sending"),
+            &progress,
         )),
     };
     drop(own);
     sent.map_err(|ending| {
         let ending = recovery.warning(ending, &ready.name);
-        if created.get() == Origin::Created {
-            created_stays(ending, &ready.name)
-        } else {
-            ending
-        }
+        finish_created(
+            ending,
+            &ready.name,
+            progress.creation.get(),
+            progress.version.get(),
+        )
     })
+}
+
+/// What `send` has established, read after it returns or is cancelled.
+struct Progress {
+    /// The Application's creation.
+    creation: Cell<Creation>,
+    /// How far the Version submission got.
+    version: Cell<VersionPhase>,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self {
+            creation: Cell::new(Creation::Existing),
+            version: Cell::new(VersionPhase::NotAttempted),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Creation {
+    /// There was an Application before this deploy, or a create refusal
+    /// proved this deploy made none.
+    Existing,
+    /// The create request may have reached the installation without an
+    /// answer establishing that it was created.
+    Unknown,
+    /// A valid matching `201` confirmed that this deploy created it.
+    Created,
+    /// It was confirmed created, but a later identity check failed: the
+    /// current same-name Application may not be that creation.
+    CreatedOffName,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VersionPhase {
+    /// No Version request may have reached the installation.
+    NotAttempted,
+    /// Sending the Version began; no answer has been classified yet.
+    Attempted,
+    /// The Version's outcome is unknown: it may or may not have gone live.
+    Unknown,
+    /// A refusal or pre-send failure proves the Version was not taken.
+    DefiniteNotTaken,
 }
 
 words! {
@@ -248,21 +296,44 @@ words! {
     }
 }
 
-/// An ending after this deploy created the Application and before a
-/// Version of it was taken: the Application stays, and the error says so
-/// (`"created": true` beside its reason, and a sentence after its message).
-fn created_stays(ending: Ending, name: &str) -> Ending {
-    let unsure = Unsure::of(&ending.reason).is_some();
-    let sentence = if unsure {
-        format!(
-            "This deploy created the Application {name}, which stays: unless the Version went live, {name} now exists with no Version (nothing is at its address), and the next vibe deploy will send its first Version."
-        )
-    } else {
-        format!(
-            "This deploy created the Application {name}, which stays: it now exists with no Version (nothing is at its address), and the next vibe deploy will send its first Version."
-        )
-    };
+/// An ending after this deploy created the Application and its Version was
+/// definitely not taken: say so, without claiming the same-name Application
+/// is still there if its identity was not verified.
+fn created_not_taken(ending: Ending, name: &str) -> Ending {
+    let sentence = format!(
+        "This deploy created the Application {name}, and its Version was not taken: it has no Version yet (nothing is at its address), and the next vibe deploy will send its first Version."
+    );
     ending.amended(&sentence, "created", &true)
+}
+
+/// An ending after this deploy created the Application but its identity
+/// could not be checked: do not claim the current same-name Application is
+/// that creation or has no Version.
+fn created_identity_unknown(ending: Ending, name: &str) -> Ending {
+    let sentence = format!(
+        "This deploy created the Application {name}; that confirmed creation is recorded. Its current state under that name is not verified: check vibe applications and vibe versions before deploying again."
+    );
+    ending.amended(&sentence, "created", &true)
+}
+
+/// An ending whose create request may have reached the installation but no
+/// answer established whether the Application was created. The words name
+/// only what this command did and must do, never the installation's address
+/// or a guess about the current Application.
+fn unknown_creation(ending: &Ending, name: &str) -> Ending {
+    let message = format!(
+        "The request to create the Application {name} may have reached the installation, but no answer established whether it was created: the Application may have been created. Check vibe applications before retrying. A fresh explicit confirmation is required before trying again: ask the Builder and use the new confirmation."
+    );
+    Ending::new(Exit::Failed, &ending.reason, message)
+}
+
+/// An ending whose answer or failure does not establish whether the
+/// Version went live.
+fn version_uncertain(ending: Ending) -> Ending {
+    ending.with_sentence(
+        "The Version may or may not have gone live: check vibe applications, vibe versions and vibe pushes before deploying again.",
+        None,
+    )
 }
 
 /// An ending while the Version was being sent: it may or may not have gone
@@ -272,9 +343,63 @@ fn maybe_live(reason: Unsure, why: &str) -> Ending {
         Exit::Failed,
         reason.word(),
         format!(
-            "no answer the tool understands came back for the Version ({why}): it may or may not have gone live. Look with vibe applications (the Application's serving Version) before deploying again"
+            "no answer the tool understands came back for the Version ({why}): the Version may or may not have gone live. Check vibe applications, vibe versions and vibe pushes before deploying again"
         ),
     )
+}
+
+/// The deploy was stopped by its own time limit or a signal while sending:
+/// say whether it was creating the Application, sending a Version, or
+/// stopped before either, so the ending only claims what is known.
+fn sending_stopped(reason: Unsure, why: &str, progress: &Progress) -> Ending {
+    if progress.creation.get() == Creation::Unknown {
+        return Ending::new(
+            Exit::Failed,
+            reason.word(),
+            format!("vibe deploy stopped while creating the Application ({why})"),
+        );
+    }
+    if matches!(
+        progress.version.get(),
+        VersionPhase::Attempted | VersionPhase::Unknown
+    ) {
+        return maybe_live(reason, why);
+    }
+    Ending::new(
+        Exit::Failed,
+        reason.word(),
+        format!("vibe deploy stopped while sending to the installation ({why})"),
+    )
+}
+
+/// Finalize a deploy ending with what is known about creation and the
+/// Version, including identity failures that only the response reveals.
+fn finish_created(ending: Ending, name: &str, creation: Creation, version: VersionPhase) -> Ending {
+    match creation {
+        Creation::Existing => ending,
+        Creation::Unknown => unknown_creation(&ending, name),
+        Creation::Created | Creation::CreatedOffName => {
+            let identity_failed = creation == Creation::CreatedOffName
+                || ending.refused_for(RefusalReason::NotFound)
+                || ending.refused_for(RefusalReason::NotAContributor)
+                || ending.refused_for(RefusalReason::NotShared);
+            if identity_failed {
+                return created_identity_unknown(ending, name);
+            }
+            match version {
+                VersionPhase::Attempted | VersionPhase::Unknown => ending.amended(
+                    &format!(
+                        "This deploy created the Application {name}; that confirmed creation is recorded."
+                    ),
+                    "created",
+                    &true,
+                ),
+                VersionPhase::NotAttempted | VersionPhase::DefiniteNotTaken => {
+                    created_not_taken(ending, name)
+                }
+            }
+        }
+    }
 }
 
 /// The Application of the Manifest's name, when the installation has one.
@@ -1537,30 +1662,67 @@ pub(super) fn body(
 }
 
 /// The Application created: `POST /v1/applications`.
-async fn create(ready: &Ready) -> Result<IdentifiedApplication<'static>, Ending> {
+async fn create(
+    ready: &Ready,
+    progress: &Progress,
+) -> Result<IdentifiedApplication<'static>, Ending> {
     let kept = &ready.kept;
     let body = serde_json::to_vec(&CreateApplicationBody {
         name: &ready.name,
         description: ready.manifest.description.as_deref(),
     })
     .map_err(|_| tool_failed("vibe deploy", "cannot write the Application as JSON", &WHO))?;
-    let made = call(
-        kept,
+    // The callback runs after connection and handshake and before the
+    // request is sent: an interruption, lost reply or malformed answer from
+    // here on leaves the creation unknown, not confirmed.
+    let response = client::observed(
+        &kept.at(),
         Method::POST,
         &ApiPath::Applications.target(),
+        Sign::Credential(&kept.credential),
         Some(Bytes::from(body)),
-        &[StatusCode::CREATED],
+        client::ANSWER_TIMEOUT,
+        || progress.creation.set(Creation::Unknown),
     )
-    .await?
-    .map_err(|reply| not_success(kept.at(), &reply))?;
-    let made: IdentifiedApplication<'static> = shaped(kept.at(), made)?;
-    if made.application.name.as_ref() != ready.name.as_str()
-        || !made.application.contributor
-        || !made.application_id.is_some_and(|id| id > 0)
-    {
-        return Err(source::unavailable());
+    .await
+    .map_err(|failure| super::failed(kept.at(), failure))?;
+    let reply = response.reply;
+    if reply.status == StatusCode::UNAUTHORIZED {
+        progress.creation.set(Creation::Existing);
+        return Err(sign_in_expired(kept));
     }
-    Ok(made)
+    if reply.status.is_client_error() {
+        // A definite refusal proves this deploy did not create one.
+        progress.creation.set(Creation::Existing);
+        return Err(not_success(kept.at(), &reply));
+    }
+    if reply.status == StatusCode::CREATED {
+        let Some(json) = reply.json else {
+            return Err(super::unexpected(kept.at(), "its answer is not JSON"));
+        };
+        let made: IdentifiedApplication<'static> = shaped(kept.at(), json)?;
+        if made.application.name.as_ref() != ready.name.as_str()
+            || !made.application.contributor
+            || !made.application_id.is_some_and(|id| id > 0)
+        {
+            return Err(super::unexpected(
+                kept.at(),
+                "its answer to the creation is not the Application asked for",
+            ));
+        }
+        progress.creation.set(Creation::Created);
+        return Ok(made);
+    }
+    if reply.status.is_server_error() {
+        return Err(not_success(kept.at(), &reply));
+    }
+    Err(super::unexpected(
+        kept.at(),
+        &format!(
+            "it answered {} where the API answers otherwise",
+            reply.status
+        ),
+    ))
 }
 
 /// Whether `reply` is the API's refusal with this `reason`.
@@ -1580,22 +1742,24 @@ struct SentVersion {
 async fn send(
     ready: &Ready,
     packed: source::Packed,
-    creating: &Cell<Origin>,
+    progress: &Progress,
     recovery: &mut source::Recovery,
 ) -> Result<Done, Ending> {
     let kept = &ready.kept;
     let (application, created) = match &ready.existing {
         Some(_) => (None, Origin::Existing),
-        None => (Some(create(ready).await?), Origin::Created),
+        None => (Some(create(ready, progress).await?), Origin::Created),
     };
-    creating.set(created);
     let id = match &application {
         Some(made) => {
             let id = made.application_id.ok_or_else(source::unavailable)?;
-            let created = source::expected(kept, &ready.name, Some(id)).await?;
-            if created.id != Some(id) || created.destination.is_some() {
+            // Cancellation during this check also leaves the current identity unknown.
+            progress.creation.set(Creation::CreatedOffName);
+            let target = source::expected(kept, &ready.name, Some(id)).await?;
+            if target.id != Some(id) || target.destination.is_some() {
                 return Err(source::unavailable());
             }
+            progress.creation.set(Creation::Created);
             id
         }
         None => {
@@ -1644,6 +1808,7 @@ async fn send(
         Some(submission),
         SEND_TIMEOUT,
         || {
+            progress.version.set(VersionPhase::Attempted);
             if ready.target.destination.is_none() {
                 *recovery = source::Recovery::HostedVersion;
             }
@@ -1651,9 +1816,21 @@ async fn send(
     )
     .await
     .map_err(|failure| match failure {
-        failure if matches!(recovery, source::Recovery::None) => super::failed(kept.at(), failure),
-        Failure::Unreachable(why) | Failure::Unexpected(why) => {
-            maybe_live(Unsure::Unreachable, &why)
+        Failure::Unreachable(why) => {
+            if progress.version.get() == VersionPhase::Attempted {
+                progress.version.set(VersionPhase::Unknown);
+                maybe_live(Unsure::Unreachable, &why)
+            } else {
+                super::failed(kept.at(), Failure::Unreachable(why))
+            }
+        }
+        Failure::Unexpected(what) => {
+            if progress.version.get() == VersionPhase::Attempted {
+                progress.version.set(VersionPhase::Unknown);
+                maybe_live(Unsure::Unreachable, &what)
+            } else {
+                super::failed(kept.at(), Failure::Unexpected(what))
+            }
         }
         // The handshake failed, or the authorities could not be read:
         // nothing of the Version was sent.
@@ -1662,9 +1839,9 @@ async fn send(
         }
     })?
     .reply;
-    if matches!(recovery, source::Recovery::HostedVersion)
-        && (reply.status.is_client_error() || refusal(&reply).is_some())
-    {
+    // A 4xx refusal establishes that no Version was recorded, so a hosted
+    // push warning is no longer needed. A 5xx or unverified answer does not.
+    if matches!(recovery, source::Recovery::HostedVersion) && reply.status.is_client_error() {
         *recovery = source::Recovery::None;
     }
     let serving = ready
@@ -1672,15 +1849,26 @@ async fn send(
         .as_ref()
         .and_then(|existing| existing.application.serving_version);
     match reply.status {
-        StatusCode::CREATED => creating.set(Origin::Existing),
-        StatusCode::UNAUTHORIZED => return Err(sign_in_expired(kept)),
+        StatusCode::CREATED => (),
+        StatusCode::UNAUTHORIZED => {
+            progress.version.set(VersionPhase::DefiniteNotTaken);
+            return Err(sign_in_expired(kept));
+        }
         StatusCode::UNPROCESSABLE_ENTITY => {
+            progress.version.set(VersionPhase::DefiniteNotTaken);
             if let Some(ending) = load_refused(ready, &reply).await {
                 return Err(ending);
             }
             return Err(refused(kept, &reply, serving));
         }
-        _ => return Err(refused(kept, &reply, serving)),
+        status if status.is_client_error() => {
+            progress.version.set(VersionPhase::DefiniteNotTaken);
+            return Err(refused(kept, &reply, serving));
+        }
+        _ => {
+            progress.version.set(VersionPhase::Unknown);
+            return Err(version_uncertain(refused(kept, &reply, serving)));
+        }
     }
     let Some(sent) = reply
         .json
@@ -1713,14 +1901,15 @@ async fn send(
                 }
         })
     else {
-        return Err(Ending::new(
+        progress.version.set(VersionPhase::Unknown);
+        return Err(version_uncertain(Ending::new(
             Exit::Failed,
             "unexpected",
             format!(
-                "the Version was taken and went live, but the installation did not confirm its number and Git source: look with vibe versions {}, and tell the Builder",
+                "the installation answered the Version, but the tool could not verify its answer for Application {}",
                 ready.name
             ),
-        ));
+        )));
     };
     *recovery = source::Recovery::None;
     deployed(
@@ -2352,31 +2541,67 @@ mod refusal_tests {
         assert!(!super::refusal_is(&no_envelope, RefusalReason::NotShared));
     }
 
-    /// The Application a deploy created stays: its sentence, and `created`
-    /// beside the reason, said by whatever ended the deploy.
+    /// What the unified finalization says after this deploy created the
+    /// Application: a definite refusal keeps the no-Version wording, while
+    /// an unknown Version outcome says it may or may not have gone live and
+    /// never claims the Application has no Version.
     #[test]
     fn a_created_application_that_stays_says_so_in_the_error() {
-        let ending = super::created_stays(
-            super::Ending::new(super::Exit::Failed, "unreachable", "no answer".to_owned()),
+        for version in [
+            super::VersionPhase::NotAttempted,
+            super::VersionPhase::DefiniteNotTaken,
+        ] {
+            let ending = super::finish_created(
+                super::Ending::new(
+                    super::Exit::Failed,
+                    "migration-failed",
+                    "The migration failed".to_owned(),
+                ),
+                "app",
+                super::Creation::Created,
+                version,
+            );
+            let (_, done) = ending.printed();
+            let wire = shown(&done);
+            assert_eq!(wire["error"]["created"], json!(true));
+            let message = wire["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("has no Version")
+                    && message.contains("nothing is at its address")
+                    && message.contains("Version was not taken"),
+                "expected the definite refusal to keep the no-Version wording, got {message:?}"
+            );
+            assert!(
+                !message.contains("may or may not have gone live"),
+                "definite refusal must not say the Version may have gone live: {message:?}"
+            );
+        }
+
+        let ending = super::finish_created(
+            super::version_uncertain(super::Ending::new(
+                super::Exit::Failed,
+                "unavailable",
+                "the platform could not complete the request".to_owned(),
+            )),
             "app",
+            super::Creation::Created,
+            super::VersionPhase::Unknown,
         );
         let (_, done) = ending.printed();
         let wire = shown(&done);
         assert_eq!(wire["error"]["created"], json!(true));
+        let message = wire["error"]["message"].as_str().unwrap_or_default();
         assert!(
-            wire["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("unless the Version went live"))
+            message.contains("may or may not have gone live")
+                && message.contains("created the Application app")
+                && message.contains("confirmed creation is recorded"),
+            "expected the unknown Version outcome to say what is known, got {message:?}"
         );
-        let ending = super::created_stays(
-            super::Ending::new(super::Exit::Failed, "x", "no".to_owned()),
-            "app",
-        );
-        let (_, done) = ending.printed();
         assert!(
-            !shown(&done)["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("unless the Version went live"))
+            !message.contains("no Version")
+                && !message.contains("nothing is at its address")
+                && !message.contains("without a Version"),
+            "unknown Version outcome must not claim the Application has no Version: {message:?}"
         );
     }
 

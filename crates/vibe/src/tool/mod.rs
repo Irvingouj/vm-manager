@@ -316,9 +316,19 @@ pub enum ToolCommand {
     /// Contributors need a current Grant for details. Removed or retyped
     /// tables and columns are breaking. The report never stops serving.
     Drift(drift::ApplicationArgs),
-    /// Delete an Application. Ask the Builder first. Only with their explicit agreement,
-    /// confirm the exact name with --confirm. Serving stops immediately; after 30 days
-    /// the Versions and own database are permanently lost.
+    /// Delete an Application. Ask the Builder first.
+    ///
+    /// For every invocation, ask the Builder first and get explicit agreement
+    /// for that deletion before repeating the exact name with --confirm.
+    /// Serving stops immediately and the Application disappears from lists.
+    ///
+    /// Only a Platform administrator can restore it with vibe admin restore
+    /// <application> before the 30-day retention period ends; restoration is
+    /// unavailable through MCP. After 30 days, cleanup permanently removes
+    /// the own database, Versions, static files and staged pieces, and the
+    /// local hosted Git repository and its push records, including platform
+    /// records of external Git pushes. External Git repositories themselves
+    /// are untouched. Backups may still contain copies made before removal.
     Delete(admin::DeleteArgs),
     /// Serve an earlier Version again, at once: the one before the serving
     /// Version, or --to <number>. Migrations are not undone.
