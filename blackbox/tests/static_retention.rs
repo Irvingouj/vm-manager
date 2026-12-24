@@ -2,7 +2,7 @@
 //! Each disposable installation sees at most a few 2 MiB transfers while red.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::time::Duration;
 
 use blackbox::admin::{expire_board, platform_sql, start};
@@ -740,4 +740,156 @@ fn an_expired_unclaimed_application_cannot_be_restored() {
         Duration::from_millis(20),
         || sql.value("SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE name='board')"),
     );
+}
+
+#[test]
+fn an_existing_applications_zero_byte_staged_upload_cannot_publish_after_release_and_recreation() {
+    let vm = start();
+    let owner = vm.api_as(&alice());
+    owner.create_application(APP).expect_status(201);
+    let sql = platform_sql(&vm);
+    let original_id = sql
+        .value("SELECT id FROM applications WHERE name='board'")
+        .expect("the original Application");
+    let file = File::new("one.txt", "x");
+    // Withhold the only byte after 100 Continue. The upload belongs to the
+    // existing Application, with no body byte sent and nothing staged.
+    let pending = Transfer::begin(&vm, &alice(), &file);
+    assert_eq!(staged_pieces(&sql, &file), 0);
+    expire_board(&vm, &sql);
+    owner.create_application(APP).expect_status(201);
+    let recreated_id = sql
+        .value("SELECT id FROM applications WHERE name='board'")
+        .expect("the recreated Application");
+    assert_ne!(original_id, recreated_id);
+    let response = pending.finish();
+    assert!(response.status >= 400, "{}", response.describe());
+    assert_eq!(
+        missing_of(&owner, APP, std::slice::from_ref(&file)),
+        [file.sha256()]
+    );
+    assert_eq!(
+        static_rows_at(&sql, APP, &file.sha256()),
+        (0, 0),
+        "the recreated Application received static rows from the old upload"
+    );
+    let retired = format!(":{original_id}:{APP}");
+    assert_eq!(
+        static_rows_at(&sql, &retired, &file.sha256()),
+        (0, 0),
+        "the retired Application kept static rows of the old upload"
+    );
+}
+
+#[test]
+fn a_truncated_static_upload_does_not_publish_its_staged_bytes() {
+    let vm = start();
+    let owner = vm.api_as(&alice());
+    owner.create_application(APP).expect_status(201);
+    let piece_size = 256 * 1024;
+    let file = File::new("cut.bin", pattern(piece_size + 1024));
+    let digest = file.sha256();
+    let timeout = Duration::from_secs(10);
+    let mut socket = TcpStream::connect_timeout(&vm.address(), timeout).unwrap();
+    socket.set_read_timeout(Some(timeout)).unwrap();
+    socket.set_write_timeout(Some(timeout)).unwrap();
+    write!(
+        socket,
+        "PUT /v1/applications/{APP}/static/files/{digest} HTTP/1.1\r\nHost: {}\r\nx-vm-stand-in-user: {}\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+        vm.api_host(),
+        alice().id,
+        file.bytes.len() + 1,
+    )
+    .unwrap();
+    let head = blackbox::http::read_head_lossy(&mut socket);
+    assert!(
+        head.starts_with(b"HTTP/1.1 100 "),
+        "{}",
+        String::from_utf8_lossy(&head)
+    );
+    socket.write_all(&file.bytes).unwrap();
+    let sql = platform_sql(&vm);
+    wait::until(
+        "a staged piece of the truncated upload",
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+        || (staged_pieces(&sql, &file) > 0).then_some(()),
+    );
+    // End the body after a committed piece but before the stated length.
+    // The bytes sent so far already hash to the digest in the path, so only
+    // the cut itself can keep them from being published.
+    socket.shutdown(Shutdown::Write).unwrap();
+    let mut raw = String::new();
+    (&mut socket)
+        .take(64 * 1024)
+        .read_to_string(&mut raw)
+        .unwrap();
+    let response = Response::parse_for_tests(&raw);
+    assert!(response.status >= 400, "{}", response.describe());
+    assert_eq!(
+        static_rows_at(&sql, APP, &digest).0,
+        0,
+        "a truncated upload published a static file"
+    );
+    assert_eq!(
+        missing_of(&owner, APP, std::slice::from_ref(&file)),
+        [digest]
+    );
+}
+
+#[test]
+fn an_unfinished_piece_older_than_an_hour_is_removed_by_the_next_static_request() {
+    let vm = start();
+    let owner = vm.api_as(&alice());
+    owner.create_application(APP).expect_status(201);
+    let listed = File::new("listed.txt", "listed");
+    let fresh = File::new("fresh.txt", "fresh");
+    for file in [&listed, &fresh] {
+        upload(&owner, file, 201);
+    }
+    list_in_version(&owner, std::slice::from_ref(&listed)).expect_status(201);
+
+    let unfinished = large();
+    let pending = Transfer::staged(&vm, &alice(), &unfinished);
+    let sql = platform_sql(&vm);
+    assert!(staged_pieces(&sql, &unfinished) > 0);
+    sql.batch(&format!(
+        "UPDATE static_file_pieces SET staged_at = now() - interval '61 minutes'
+          WHERE application_name = '{APP}' AND sha256 = '{}' AND upload <> 0",
+        unfinished.sha256()
+    ));
+
+    let files = [listed, fresh, unfinished];
+    assert_eq!(
+        missing_of(&owner, APP, &files),
+        [files[2].sha256()],
+        "the sweep should remove only the old unfinished pieces"
+    );
+    assert_eq!(
+        staged_pieces(&sql, &files[2]),
+        0,
+        "old unfinished pieces survived the static request"
+    );
+    assert_eq!(static_rows_at(&sql, APP, &files[2].sha256()), (0, 0));
+    for file in &files[..2] {
+        assert_eq!(
+            static_rows_at(&sql, APP, &file.sha256()),
+            (1, 1),
+            "the sweep removed a live completed file"
+        );
+    }
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT count(*) FROM version_static_files
+              WHERE application_name = '{APP}' AND sha256 = '{}'",
+            files[0].sha256()
+        ))
+        .as_deref(),
+        Some("1"),
+        "the sweep removed a Version's file reference"
+    );
+
+    let late = pending.finish();
+    assert!(late.status >= 400, "{}", late.describe());
+    assert_eq!(static_rows_at(&sql, APP, &files[2].sha256()), (0, 0));
 }
