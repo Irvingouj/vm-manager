@@ -707,6 +707,7 @@ impl Registry {
     pub async fn static_piece(
         &self,
         name: &ApplicationName,
+        application_id: i64,
         digest: &Digest,
         piece: i32,
     ) -> Result<Option<Bytes>, DbError> {
@@ -717,9 +718,10 @@ impl Registry {
                 client
                     .query_opt(
                         "SELECT bytes FROM static_file_pieces
-                          WHERE application_name = $1 AND sha256 = $2 AND upload = 0 AND piece = $3
-                            AND EXISTS (SELECT FROM applications WHERE name=$1 AND expires_at IS NULL)",
-                        &[&name.as_str(), &digest.as_str(), &piece],
+                          WHERE application_name = $1 AND sha256 = $3 AND upload = 0 AND piece = $4
+                            AND EXISTS (SELECT FROM applications
+                                         WHERE id = $2 AND name = $1 AND expires_at IS NULL)",
+                        &[&name.as_str(), &application_id, &digest.as_str(), &piece],
                     )
                     .await
                     .map_err(DbError::from)
