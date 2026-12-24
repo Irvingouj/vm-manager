@@ -5668,3 +5668,17 @@ an outside click keeps the text. Refocusing alone leaves dismissed links
 inactive. Arrows and Enter act only on visible results for the current
 query. The combobox exposes expansion and its active option; Enter opens
 that option (default: first) under the site's base path.
+
+Search loads `docs/search-index.json` under that base on the first nonblank
+query. Concurrent queries share one attempt. Only a successful HTTP response
+with a valid index (an array of entries with string page, heading, local
+documentation path and text) is cached. Only a successful search with zero
+matches says “Nothing found”. Network, HTTP, JSON and index format failures
+announce “Search unavailable” and explain how to retry in a visible status
+outside the collapsed listbox. Enter while that message is visible retries
+once for the current query. Editing after failure keeps the retry prompt;
+there are no automatic retries. Dismissal hides the status, too. Only the
+latest undismissed query can publish results or errors. Chosen by the agent:
+a ten-second timeout per attempt and Enter as the retry action.
+An explicit retry must reach the server even when the browser cached an
+invalid index with a fresh HTTP cache lifetime.
