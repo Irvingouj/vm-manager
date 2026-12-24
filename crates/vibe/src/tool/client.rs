@@ -35,9 +35,10 @@ use tokio::net::TcpStream;
 
 use crate::api_path::ApiTarget;
 use crate::open::Open;
-use crate::origin::HTTPS_PORT;
+use crate::origin::{HTTPS_PORT, Public, Scheme};
 
 use super::credential_file::Secret;
+use super::theirs::Theirs;
 
 /// The longest the installation may take to accept the connection.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -68,6 +69,18 @@ pub struct Installation<'a> {
 }
 
 impl Installation<'_> {
+    /// The Application's browser link. Connection overrides never replace
+    /// the hostname the installation returned.
+    pub(super) fn application_url(&self, host: &str) -> Theirs {
+        let public = match self.route {
+            Route::Plain(connect) => Public::new(Scheme::Http, connect.port()),
+            Route::Https { port, .. } => Public::new(Scheme::Https, port),
+        };
+        let mut url = public.origin(host, None);
+        url.push('/');
+        Theirs::from(url)
+    }
+
     /// `api.<domain>`.
     pub fn api_name(&self) -> String {
         format!("api.{}", self.domain)

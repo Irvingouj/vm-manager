@@ -1812,18 +1812,17 @@ fn deployed(
     let shared_with = application.shared_with.as_deref().unwrap_or(&[]);
     let words = |text: &str| Theirs::from(text).to_string();
     let disabled = application.disabled.is_some();
+    let address = ready.kept.at().application_url(&application.address);
     let mut text = if disabled {
         // Never that it is served: it is not, until it is enabled.
         format!(
-            "Deployed {} as Version {number}: a Platform administrator has disabled the Application, so {} answers that it is disabled until a Platform administrator enables it",
-            words(&ready.name),
-            words(&application.address)
+            "Deployed {} as Version {number}: a Platform administrator has disabled the Application, so {address} answers that it is disabled until a Platform administrator enables it",
+            words(&ready.name)
         )
     } else {
         format!(
-            "Deployed {}: it is live at {} as Version {number}",
-            words(&ready.name),
-            words(&application.address)
+            "Deployed {}: it is live at {address} as Version {number}",
+            words(&ready.name)
         )
     };
     text.push_str(if created == Origin::Created {
@@ -1854,7 +1853,7 @@ fn deployed(
     text.push_str(&visible_to_words(
         &ready.kept,
         &ready.name,
-        &Theirs::from(&*application.address),
+        &address,
         &application.contributors,
         Some(shared_with),
     ));

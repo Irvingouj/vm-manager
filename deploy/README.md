@@ -46,7 +46,7 @@ As downloaded, the installation is published on `127.0.0.1` only: it is reached 
 echo "VIBE_BIND=0.0.0.0" >> .env
 ```
 
-It listens on port 443. For another port, set `VIBE_HTTPS_PORT` (for example `echo "VIBE_HTTPS_PORT=8443" >> .env`); every address the platform writes then carries that port.
+It listens on port 443. For another port, set `VIBE_HTTPS_PORT` (for example `echo "VIBE_HTTPS_PORT=8443" >> .env`). Include that port in installation URLs and pass `--port 8443` to `vibe sign-in` for this example. The tool remembers the port for Application links such as `https://hello.vibe.example.com:8443/`. The API and `--json` keep the Application's hostname alone in `address`.
 
 ## 3. The certificate
 
