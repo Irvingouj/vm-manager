@@ -6122,3 +6122,49 @@ Deployment uses the actual shared database and starts with no local notes.
 The reference Application has no special routes to simulate other Users,
 forge Trusted context or reach undeclared Resources. Exercise those cases
 separately in the same demonstration.
+
+## One installation, from setup to the Operation log
+
+Run the eight steps of “Spec: Milestone 1” as one black-box test on a
+fresh installation. Use the real program, Postgres and a local OIDC
+provider throughout. For this walk the agent chose the built Linux tool
+and an installation started as a local process. Packaging has separate
+checks. Keep each person's tool credentials and browser session separate.
+Never supply an identity through the stand-in sign-in or insert platform
+records directly.
+
+1. Start the installation with sign-in unconnected and observe that state
+   through the installation API.
+2. Use the setup credential to connect OIDC through the tool. Sign in as a
+   Platform administrator, register the shared Postgres database `devops`
+   through the tool and grant a Group read access. Verify the resulting
+   Resource and Grant. Keep credentials out of diagnostics and project files.
+3. Sign in separately as a Builder in that Group. Discover `devops` with
+   `vibe resources`, create `incident-board` from the template and pull
+   `devops`. Use the reference Application's sources and local test rows.
+   Generate the own database migration and pass `vibe check`.
+4. Run that project against local stand-ins. The granted test User sees
+   local open incidents and can add a note. The outsider gets `no-grant`.
+   Preserve a distinct local note as evidence for the deployment check.
+5. Commit and deploy that same project as the Builder. Verify the first
+   serving Version, its Git commit, the applied migration and the
+   Application address. The deployed database starts with no local notes.
+6. As a signed-in User with Application access and a read Grant, see the
+   shared database's open incidents, add a note and edit it. Read its
+   Change history. Verify the before and after values, User, actor and
+   originating request ids against the actual responses.
+7. A different colleague with a read Grant finds the Application through
+   Group sharing on the Dashboard. Open the Dashboard's actual link with
+   the same browser session. Observe the edited note without a second
+   provider authorization. The colleague's tool lists the same shared
+   Application and address.
+8. A User with Application access but no Grant gets `no-grant`. On the
+   same installation exercise an undeclared Resource and a forged Trusted
+   context through separate fixture Applications. Verify that the actual
+   caller gains no additional access and refused statements do not reach
+   Postgres. Read the Operation log through `vibe admin operation-log` as
+   the Platform administrator. Match gateway calls to their HTTP request
+   ids, actual Users, Applications, Versions, actors, targets, operations,
+   outcomes and refusal reasons. Check the successful reads and own writes
+   as well as refusals. A `whoami` call alone creates no Operation log
+   entry; verify the forged context with an actual database request too.
