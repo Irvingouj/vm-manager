@@ -410,6 +410,29 @@ impl Txs {
         let sql = self.superuser_of(target);
         wait_for_none(timeout, || in_transaction(&sql, &database, &roles))
     }
+
+    /// The backend pids Postgres shows for sessions of the own database's
+    /// runtime role in that database, ordered, the harness's own session
+    /// left out.
+    pub fn own_runtime_sessions(&self) -> Vec<i64> {
+        self.own
+            .superuser()
+            .batch(&format!(
+                "SELECT pid FROM pg_stat_activity
+                  WHERE datname = {} AND usename = {} AND pid <> pg_backend_pid()
+                  ORDER BY pid",
+                literal(&self.own.name),
+                literal(&self.own.runtime)
+            ))
+            .into_iter()
+            .filter_map(|row| {
+                row.into_iter()
+                    .next()
+                    .flatten()
+                    .and_then(|pid| pid.parse().ok())
+            })
+            .collect()
+    }
 }
 
 /// Creates `name` as [`installer`], shares it with everyone, and sends
@@ -510,6 +533,19 @@ pub fn in_transaction(sql: &Sql, database: &str, roles: &[String]) -> Vec<String
 /// its last answer.
 pub fn wait_for_none(timeout: Duration, look: impl Fn() -> Vec<String>) -> Vec<String> {
     poll_until(timeout, Duration::from_millis(100), look, Vec::is_empty)
+}
+
+/// Interposes a server-side delay of `seconds` in this disposable own
+/// database's `vm.transaction_key()`, preserving its return type and result.
+pub fn delay_transaction_key(db: &OwnDatabase, seconds: &str) {
+    db.rows(&format!(
+        "DO $$ BEGIN
+        ALTER FUNCTION vm.transaction_key() RENAME TO original_transaction_key;
+        EXECUTE format('CREATE FUNCTION vm.transaction_key() RETURNS %s LANGUAGE sql AS
+            $body$ SELECT pg_sleep({seconds}); SELECT * FROM vm.original_transaction_key(); $body$',
+            pg_get_function_result('vm.original_transaction_key()'::regprocedure));
+    END $$;",
+    ));
 }
 
 /// Fails if the server log of `db` shows `text` in anything a login other
