@@ -20,22 +20,28 @@ use tokio::sync::oneshot;
 
 #[test]
 fn retry_after_losing_create_database_reuses_the_database_and_roles() {
-    interrupted(Fault::CreateReply, retry);
+    interrupted(Fault::CreateReply, Finish::Retry);
 }
 
 #[test]
 fn retry_after_restart_finishes_the_committed_installation() {
-    interrupted(Fault::Publish, retry);
+    interrupted(Fault::Publish, Finish::Retry);
 }
 
 #[test]
 fn expiry_reclaims_a_database_without_a_vm_schema() {
-    interrupted(Fault::CreateReply, expire);
+    interrupted(Fault::CreateReply, Finish::Expire);
 }
 
 #[test]
 fn expiry_reclaims_an_installed_but_unpublished_database() {
-    interrupted(Fault::Publish, expire);
+    interrupted(Fault::Publish, Finish::Expire);
+}
+
+#[derive(Clone, Copy)]
+enum Finish {
+    Retry,
+    Expire,
 }
 
 #[derive(Clone, Copy)]
@@ -58,7 +64,7 @@ fn deployment(marker: &str) -> Value {
     )
 }
 
-fn interrupted(fault: Fault, finish: fn(Vm, &PrivatePostgres, &Sql, Catalog, Fault)) {
+fn interrupted(fault: Fault, finish: Finish) {
     let pg = PrivatePostgres::start().unwrap();
     let target = format!("{}:{}", pg.host(), pg.port()).parse().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -67,8 +73,7 @@ fn interrupted(fault: Fault, finish: fn(Vm, &PrivatePostgres, &Sql, Catalog, Fau
     let armed = Arc::new(AtomicBool::new(false));
     thread::scope(|scope| {
         let (stop, done) = oneshot::channel();
-        let switch = Arc::clone(&armed);
-        scope.spawn(move || proxy(listener, target, switch, done));
+        scope.spawn(|| proxy(listener, target, &armed, done));
         let vm = Vm::start(&admin::options().platform(&platform));
         let sql = Sql::connect(&pg.url(platform.name())).unwrap();
         let api = vm.api_as(&alice());
@@ -107,7 +112,10 @@ fn interrupted(fault: Fault, finish: fn(Vm, &PrivatePostgres, &Sql, Catalog, Fau
         answer.expect_status(503);
         let original = Catalog::board(&sql);
         original.assert_unfinished(&vm, &pg, &sql, fault);
-        finish(vm, &pg, &sql, original, fault);
+        match finish {
+            Finish::Retry => retry(vm, &pg, &sql, &original, fault),
+            Finish::Expire => expire(&vm, &pg, &sql, &original),
+        }
         drop(stop);
     });
 }
@@ -195,7 +203,7 @@ impl Catalog {
     }
 }
 
-fn retry(vm: Vm, pg: &PrivatePostgres, sql: &Sql, original: Catalog, fault: Fault) {
+fn retry(vm: Vm, pg: &PrivatePostgres, sql: &Sql, original: &Catalog, fault: Fault) {
     let vm = match fault {
         Fault::CreateReply => vm,
         Fault::Publish => {
@@ -204,7 +212,7 @@ fn retry(vm: Vm, pg: &PrivatePostgres, sql: &Sql, original: Catalog, fault: Faul
             restarted
         }
     };
-    assert_eq!(deploy_board(&vm, pg, sql, "original"), original);
+    assert_eq!(&deploy_board(&vm, pg, sql, "original"), original);
 }
 
 fn deploy_board(vm: &Vm, pg: &PrivatePostgres, sql: &Sql, marker: &str) -> Catalog {
@@ -230,7 +238,7 @@ fn deploy_board(vm: &Vm, pg: &PrivatePostgres, sql: &Sql, marker: &str) -> Catal
     catalog
 }
 
-fn expire(vm: Vm, pg: &PrivatePostgres, sql: &Sql, original: Catalog, _: Fault) {
+fn expire(vm: &Vm, pg: &PrivatePostgres, sql: &Sql, original: &Catalog) {
     let holder = Sql::connect(&pg.url(&original.name)).unwrap();
     holder.batch("BEGIN");
     let roles = format!("starts_with(rolname, '{}_')", original.name);
@@ -241,7 +249,7 @@ fn expire(vm: Vm, pg: &PrivatePostgres, sql: &Sql, original: Catalog, _: Fault) 
     thread::scope(|scope| {
         let cleanup = scope.spawn(|| {
             let state = Sql::connect(&pg.url(vm.platform().name())).unwrap();
-            admin::expire_board(&vm, &state);
+            admin::expire_board(vm, &state);
         });
         wait::until(
             "retirement with credentials closed while DROP is blocked",
@@ -272,7 +280,7 @@ fn expire(vm: Vm, pg: &PrivatePostgres, sql: &Sql, original: Catalog, _: Fault) 
     vm.api_as(&alice())
         .create_application("board")
         .expect_status(201);
-    let fresh = deploy_board(&vm, pg, sql, "replacement");
+    let fresh = deploy_board(vm, pg, sql, "replacement");
     assert_ne!(fresh.name, original.name);
     assert_ne!(fresh.database, original.database);
     for role in fresh.roles {
@@ -284,7 +292,7 @@ fn expire(vm: Vm, pg: &PrivatePostgres, sql: &Sql, original: Catalog, _: Fault) 
 fn proxy(
     listener: TcpListener,
     target: SocketAddr,
-    armed: Arc<AtomicBool>,
+    armed: &Arc<AtomicBool>,
     mut done: oneshot::Receiver<()>,
 ) {
     tokio::runtime::Builder::new_current_thread()
@@ -300,7 +308,7 @@ fn proxy(
                     Some(_) = connections.join_next() => (),
                     accepted = listener.accept(), if connections.len() < 64 => {
                         let (client, _) = accepted.unwrap();
-                        connections.spawn(relay(client, target, Arc::clone(&armed)));
+                        connections.spawn(relay(client, target, Arc::clone(armed)));
                     }
                 }
             }

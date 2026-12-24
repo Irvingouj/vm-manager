@@ -380,10 +380,7 @@ fn a_retained_application_upgrades_before_restore_and_keeps_its_deadline_and_his
         vm: stopped.start(),
     };
     let sql = platform_sql(&db);
-    assert_eq!(
-        sql.value("SELECT form FROM own_databases").as_deref(),
-        Some("5")
-    );
+    assert_form(&db, CURRENT_FORM);
     update_trigger(&db);
     assert_eq!(
         sql.value(&format!(
@@ -428,7 +425,6 @@ fn startup_upgrades_form_four_once_preserving_history_and_statement_capture() {
     let platform = own.vm.platform().clone();
     drop(own);
     return_to_form_four(&db);
-    let admin = platform_sql(&db);
     let options = VmOptions::new().platform(&platform);
     let upgraded = Own::start_with(&options);
     update_trigger(&db);
