@@ -240,12 +240,29 @@ pub struct Dev<'a> {
     pub port: u16,
     pub application: String,
     pub json: bool,
+    frontend: Frontend,
     running: Option<Running>,
     /// What chose the port, when the harness did (so that a refusal of it
     /// as taken is tried again on another it chooses), and how many ports
     /// were tried.
     choose: Option<Box<dyn FnMut() -> u16 + 'a>>,
     attempt: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Frontend {
+    Static,
+    Vite,
+}
+
+impl Frontend {
+    fn args(self, dir: &Path, port: u16, json: bool) -> Vec<String> {
+        let mut args = dev_args(dir, port, json);
+        if matches!(self, Self::Vite) {
+            args.push("--vite".to_owned());
+        }
+        args
+    }
 }
 
 /// The arguments of `vibe dev --project <dir> --port <port> [--json]`.
@@ -369,7 +386,7 @@ impl<'a> Dev<'a> {
             .choose
             .as_mut()
             .map_or_else(free_port, |choose| choose());
-        let args = dev_args(&self.dir, self.port, self.json);
+        let args = self.frontend.args(&self.dir, self.port, self.json);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         self.running = Some(self.local.spawn(&refs, &[]));
     }
@@ -389,8 +406,35 @@ impl<'a> Dev<'a> {
 
     /// Starts `vibe dev` and returns at once, before it listens.
     pub fn spawn(local: &'a Local, dir: &Path, application: &str, port: u16, json: bool) -> Self {
+        Self::spawn_mode(local, dir, application, port, json, Frontend::Static)
+    }
+
+    /// Start `dev --vite --json`, retaining the flag across port retries.
+    pub fn spawn_vite(local: &'a Local, dir: &Path, application: &str, port: Option<u16>) -> Self {
+        let mut dev = Self::spawn_mode(
+            local,
+            dir,
+            application,
+            port.unwrap_or_else(free_port),
+            true,
+            Frontend::Vite,
+        );
+        if port.is_none() {
+            dev.choose = Some(Box::new(free_port));
+        }
+        dev
+    }
+
+    fn spawn_mode(
+        local: &'a Local,
+        dir: &Path,
+        application: &str,
+        port: u16,
+        json: bool,
+        frontend: Frontend,
+    ) -> Self {
         local.watch(dir);
-        let args = dev_args(dir, port, json);
+        let args = frontend.args(dir, port, json);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let running = local.spawn(&refs, &[]);
         Self {
@@ -399,6 +443,7 @@ impl<'a> Dev<'a> {
             port,
             application: application.to_owned(),
             json,
+            frontend,
             running: Some(running),
             choose: None,
             attempt: 1,
