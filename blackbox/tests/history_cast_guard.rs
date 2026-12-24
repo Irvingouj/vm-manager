@@ -12,9 +12,7 @@ use blackbox::out_of_reach::{assert_answer, failed, refused, start};
 use blackbox::own_database::{Migration, Own, OwnDatabase, assert_did_not_run, ident, own_execute};
 use blackbox::people::alice;
 
-// ---------------------------------------------------------------------------
 // VM003 guard correctness, recovery, and allowed/refused cast coexistence.
-// ---------------------------------------------------------------------------
 
 fn guard_migrations() -> Vec<Migration> {
     vec![Migration::new(
@@ -88,6 +86,21 @@ fn drop_refused_json_cast(db: &OwnDatabase) {
         .batch(r#"DROP CAST (public."mood_bad" AS json)"#);
 }
 
+fn create_refused_jsonb_cast(db: &OwnDatabase) {
+    as_owner(
+        db,
+        r#"CREATE OR REPLACE FUNCTION public."mood_bad_jsonb"(m public."mood_bad") RETURNS jsonb LANGUAGE sql AS $f$
+               SELECT pg_catalog.to_jsonb(m::text)
+           $f$;
+           CREATE CAST (public."mood_bad" AS jsonb) WITH FUNCTION public."mood_bad_jsonb"(public."mood_bad");"#,
+    );
+}
+
+fn drop_refused_jsonb_cast(db: &OwnDatabase) {
+    db.superuser()
+        .batch(r#"DROP CAST (public."mood_bad" AS jsonb)"#);
+}
+
 fn guard_rows(db: &OwnDatabase) -> String {
     format!(
         "items={:?}\nparts={:?}\n",
@@ -123,7 +136,7 @@ fn permitted_cast_count(db: &OwnDatabase) -> String {
 }
 
 #[test]
-fn refused_json_cast_refuses_capture_points_without_side_effects_and_recovers() {
+fn refused_json_cast_refuses_capture_points_and_recovers() {
     let (own, db, mut sent) = guard_fixture();
     let rows_before = guard_rows(&db);
     let history_before = history(&db);
@@ -281,7 +294,59 @@ fn refused_json_cast_refuses_capture_points_without_side_effects_and_recovers() 
 }
 
 #[test]
-fn permitted_json_cast_does_not_refuse_capture_points() {
+fn refused_jsonb_cast_refuses_writes_and_recovers() {
+    let (own, db, _sent) = guard_fixture();
+    let rows_before = guard_rows(&db);
+    let history_before = history(&db);
+    assert_eq!(history_before.len(), 4);
+    create_refused_jsonb_cast(&db);
+    for (actor, sql) in [
+        (
+            "user",
+            "INSERT INTO items (id, label, n) VALUES (3, 'three', 30)",
+        ),
+        ("application", "UPDATE items SET n = 11 WHERE id = 1"),
+        ("user", "DELETE FROM items WHERE id = 2"),
+        ("application", "UPDATE parts SET id = 50 WHERE id = 5"),
+    ] {
+        assert_vm003(&own, actor, sql);
+    }
+    assert_eq!(
+        guard_rows(&db),
+        rows_before,
+        "refused jsonb writes must leave rows unchanged"
+    );
+    assert_eq!(
+        history(&db),
+        history_before,
+        "refused jsonb writes must leave no Change history"
+    );
+    assert_eq!(outbox_count(&db), 0);
+
+    drop_refused_jsonb_cast(&db);
+    let insert = write(
+        &own,
+        APP,
+        &alice(),
+        "user",
+        "INSERT INTO items (id, label, n) VALUES (3, 'three', 30)",
+    );
+    let update = write(
+        &own,
+        APP,
+        &alice(),
+        "application",
+        "UPDATE items SET n = 11 WHERE id = 1",
+    );
+    let after = history(&db);
+    assert_eq!(after.len(), history_before.len() + 2);
+    assert_eq!(&after[..history_before.len()], &history_before[..]);
+    assert_eq!(keyed_by(&after, &insert)["kind"], "insert");
+    assert_eq!(changed_columns(keyed_by(&after, &update)), ["n"]);
+}
+
+#[test]
+fn permitted_json_cast_allows_capture_points() {
     let (own, db, mut sent) = guard_fixture();
     create_permitted_json_casts(&db);
     assert_eq!(permitted_cast_count(&db), "2");
@@ -355,7 +420,7 @@ fn permitted_json_cast_does_not_refuse_capture_points() {
     for row in &row_updates {
         assert_eq!(row["migration"], migration);
         assert!(
-            changed_columns(row).contains(&"n".to_owned()),
+            changed_columns(row).contains(&"n"),
             "rewrite changed n: {row}"
         );
     }
@@ -393,7 +458,7 @@ fn permitted_json_cast_does_not_refuse_capture_points() {
 }
 
 #[test]
-fn refused_cast_coexisting_with_permitted_cast_still_fails_and_dropping_it_recovers() {
+fn refused_cast_with_permitted_cast_fails_then_recovers() {
     let (own, db, _sent) = guard_fixture();
     create_permitted_json_casts(&db);
     assert_eq!(permitted_cast_count(&db), "2");

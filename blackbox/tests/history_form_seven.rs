@@ -26,14 +26,11 @@ enum Drift {
     AfterFailedPublication,
 }
 
-// ---------------------------------------------------------------------------
 // Form 6 -> form 7 startup upgrade.
-// ---------------------------------------------------------------------------
 
 #[test]
-fn form_six_database_from_real_older_program_is_brought_to_form_seven_preserving_history_and_included_payloads()
- {
-    let test = "form_six_database_from_real_older_program_is_brought_to_form_seven_preserving_history_and_included_payloads";
+fn form_six_database_upgrades_to_form_seven_with_include_payload() {
+    let test = "form_six_database_upgrades_to_form_seven_with_include_payload";
     with_programs(test, &FORM_SIX, |programs| {
         let earlier = Own::start();
         let db = earlier.install(
@@ -217,10 +214,8 @@ fn form_six_database_from_real_older_program_is_brought_to_form_seven_preserving
     });
 }
 
-// ---------------------------------------------------------------------------
 // A form 6 upgrade commits in the own database but platform publication fails;
 // the form 7 program retries at startup and handles drift exactly once.
-// ---------------------------------------------------------------------------
 
 fn form_six_retry(drift: &Drift, programs: &Programs) {
     programs.use_earlier();
@@ -385,8 +380,8 @@ fn outside_reports(own: &Own, application: &str) -> Vec<Value> {
 }
 
 #[test]
-fn form_six_committed_without_publication_retries_without_false_drift() {
-    let test = "form_six_committed_without_publication_retries_without_false_drift";
+fn form_six_retry_without_drift_has_no_false_report() {
+    let test = "form_six_retry_without_drift_has_no_false_report";
     binary_of(&FORM_SIX);
     with_programs(test, &FORM_FOUR, |programs| {
         form_six_retry(&Drift::Clean, programs);
@@ -394,8 +389,8 @@ fn form_six_committed_without_publication_retries_without_false_drift() {
 }
 
 #[test]
-fn form_six_committed_without_publication_retries_with_drift_before_publication() {
-    let test = "form_six_committed_without_publication_retries_with_drift_before_publication";
+fn form_six_retry_reports_drift_before_publication() {
+    let test = "form_six_retry_reports_drift_before_publication";
     binary_of(&FORM_SIX);
     with_programs(test, &FORM_FOUR, |programs| {
         form_six_retry(&Drift::BeforePublication, programs);
@@ -403,8 +398,8 @@ fn form_six_committed_without_publication_retries_with_drift_before_publication(
 }
 
 #[test]
-fn form_six_committed_without_publication_retries_with_drift_after_failed_publication() {
-    let test = "form_six_committed_without_publication_retries_with_drift_after_failed_publication";
+fn form_six_retry_reports_drift_after_failed_publication() {
+    let test = "form_six_retry_reports_drift_after_failed_publication";
     binary_of(&FORM_SIX);
     with_programs(test, &FORM_FOUR, |programs| {
         form_six_retry(&Drift::AfterFailedPublication, programs);

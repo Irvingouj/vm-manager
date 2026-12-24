@@ -533,14 +533,18 @@ pub fn assert_change(row: &Value, want: &Change<'_>, context: &str) {
 }
 
 /// The columns a change names in `changed`, sorted for order-independent
-/// checks.
-pub fn changed_columns(row: &Value) -> Vec<String> {
-    let mut columns: Vec<String> = row["changed"]
+/// checks. `changed` must be an array of strings.
+pub fn changed_columns(row: &Value) -> Vec<&str> {
+    let changed = row["changed"]
         .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
+        .unwrap_or_else(|| panic!("expected the change's `changed` to be an array, got {row}"));
+    let mut columns: Vec<&str> = changed
+        .iter()
+        .map(|column| {
+            column.as_str().unwrap_or_else(|| {
+                panic!("expected every member of `changed` to be a string, got {column} in {row}")
+            })
+        })
         .collect();
     columns.sort_unstable();
     columns
