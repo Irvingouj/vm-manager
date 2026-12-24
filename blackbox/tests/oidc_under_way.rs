@@ -96,11 +96,11 @@ fn the_state_the_provider_got_is_refused_in_another_browser_that_began_its_own()
     // on the sign-in address.
     let mut grace_browser = at.browser_as(GRACE);
     at.walk_to_callback(&mut grace_browser, "honest", "/");
-    let answer = grace_browser.open(&callback);
+    let answer = at.refused_callback(&mut grace_browser, &callback);
     assert_failure_page(
         &answer.response,
         &[400],
-        Link::NowhereOrTo(&at.app_origin("honest")),
+        Link::Nowhere,
         &at.provider.issued(),
         "Ada's state in Grace's browser",
     );
@@ -129,7 +129,7 @@ fn a_state_changed_by_one_character_is_refused_and_its_page_links_nowhere() {
         query_param(&callback, "code").unwrap(),
         url::form_urlencoded::byte_serialize(changed.as_bytes()).collect::<String>()
     )));
-    let answer = browser.open(&forged);
+    let answer = at.refused_callback(&mut browser, &forged);
     assert_failure_page(
         &answer.response,
         &[400],
@@ -220,11 +220,13 @@ fn two_pages_of_one_application_signing_in_at_once_in_one_browser_both_land() {
     let to_provider = browser.follow(&first);
     let back = browser.follow(&to_provider);
     let callback = browser.follow(&back);
+    at.assert_callback_redirect(&callback);
+    let result = browser.follow(&callback);
     assert_eq!(
-        callback.location().path(),
+        result.location().path(),
         "/_vm/session",
         "{}",
-        callback.response.describe()
+        result.response.describe()
     );
     let second_sign_in = browser.follow(&second);
     assert_eq!(
@@ -233,7 +235,7 @@ fn two_pages_of_one_application_signing_in_at_once_in_one_browser_both_land() {
         "{}",
         second_sign_in.response.describe()
     );
-    for (step, next) in [(&callback, "/first"), (&second_sign_in, "/second")] {
+    for (step, next) in [(&result, "/first"), (&second_sign_in, "/second")] {
         let session = browser.follow(step);
         assert_eq!(
             session.response.status,
@@ -272,7 +274,7 @@ fn a_failure_page_links_to_the_application_only_when_it_is_known() {
         "a name no Application could have",
     );
     // A callback without a state: no link.
-    let bare = browser.open(&at.auth_url("/callback?code=x"));
+    let bare = at.refused_callback(&mut browser, &at.auth_url("/callback?code=x"));
     assert_failure_page(
         &bare.response,
         &[400],
@@ -283,7 +285,7 @@ fn a_failure_page_links_to_the_application_only_when_it_is_known() {
     // The provider's error for a sign-in to honest: a link to honest.
     at.provider.deny(true);
     let steps = at.walk_to_callback(&mut browser, "honest", "/");
-    let denied = browser.follow(steps.last().unwrap());
+    let denied = at.refused_callback(&mut browser, &steps.last().unwrap().location());
     assert_failure_page(
         &denied.response,
         &[400],

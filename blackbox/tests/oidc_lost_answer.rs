@@ -7,7 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use blackbox::administrators::{Entry, PATH, change_body};
-use blackbox::browser::{origin_of, query_param};
+use blackbox::browser::{Browser, origin_of, query_param};
 use blackbox::connection::Connection;
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, abandon_write, lose_held};
 use blackbox::oidc::Provider;
@@ -16,7 +16,7 @@ use blackbox::sessions::{
 };
 use blackbox::tool::bearer;
 use blackbox::tool_sign_ins::{Challenge, Decision};
-use blackbox::{DOMAIN, Request, Response, admin, assert_api_error, wait};
+use blackbox::{DOMAIN, Request, admin, assert_api_error, wait};
 use serde_json::json;
 
 const POLL: Duration = Duration::from_millis(80);
@@ -167,11 +167,10 @@ enum Callback {
 
 /// Walk as Grace as far as the callback. A new browser leaves other
 /// sign-ins intact so they can independently observe the outcome.
-fn callback(at: &Installation, flow: Callback) -> Request {
-    let mut browser = at.browser_as(GRACE);
+fn callback(at: &Installation, browser: &mut Browser, flow: Callback) -> url::Url {
     let url = match flow {
         Callback::Browser => at
-            .walk_to_callback(&mut browser, "honest", "/")
+            .walk_to_callback(browser, "honest", "/")
             .last()
             .unwrap()
             .location(),
@@ -182,7 +181,7 @@ fn callback(at: &Installation, flow: Callback) -> Request {
         }
     };
     assert!(url.as_str().starts_with(&at.callback()));
-    browser.navigation(&url)
+    url
 }
 
 #[test]
@@ -209,8 +208,17 @@ fn replace_during_callback(flow: Callback) {
     )
     .expect_status(200);
     at.provider.set_email(GRACE, Some(ADDRESS));
-    let request = callback(&at, flow);
-    let response = replace_during_exchange(&at, request, &change);
+    let mut browser = at.browser_as(GRACE);
+    let url = callback(&at, &mut browser, flow);
+    let redirect = replace_during_exchange(&at, || browser.open(&url), &change);
+    at.assert_callback_redirect(&redirect);
+    let response = browser.follow(&redirect).response;
+    assert!(
+        browser
+            .jar
+            .get(&at.auth_host(), blackbox::sessions::SESSION_COOKIE)
+            .is_none()
+    );
     at.assert_none_in_log(&at.provider.issued(), "callback after replacement");
     assert_eq!(response.status, 503);
     assert!(response.header("location").is_none());
@@ -224,11 +232,15 @@ fn replace_during_callback(flow: Callback) {
     );
 }
 
-fn replace_during_exchange(at: &Installation, request: Request, change: &Request) -> Response {
+fn replace_during_exchange<T: Send>(
+    at: &Installation,
+    send: impl FnOnce() -> T + Send,
+    change: &Request,
+) -> T {
     let before = at.provider.token_requests_received();
     at.provider.token_delay(Duration::from_secs(3));
     thread::scope(|scope| {
-        let sending = scope.spawn(move || request.send());
+        let sending = scope.spawn(send);
         wait::until("old token exchange", Duration::from_secs(2), POLL, || {
             (at.provider.token_requests_received() > before).then_some(())
         });
@@ -254,7 +266,8 @@ fn replacing_the_issuer_during_renewal_does_not_revive_the_tool_credential() {
     let new = replacement();
     let change = connect(&at, &admin, &Connection::to(&new).client_id(CLIENT));
     let read = || bearer(&at.vm, "/v1/me", &tool);
-    let racing = replace_during_exchange(&at, read(), &change);
+    let request = read();
+    let racing = replace_during_exchange(&at, move || request.send(), &change);
     assert!(
         matches!(racing.status, 401 | 503),
         "renewal answered {}",
@@ -412,7 +425,9 @@ fn bind_during_callback(flow: Callback) {
     assert_eq!(decisions(), (json!([]), [403, 403, 403]));
 
     at.provider.set_email(GRACE, Some(ADDRESS));
-    let request = callback(&at, flow);
+    let mut browser = at.browser_as(GRACE);
+    let url = callback(&at, &mut browser, flow);
+    let request = browser.navigation(&url);
     let before = at.provider.grants("authorization_code").len();
     abandon_write(
         &postgres,

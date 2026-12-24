@@ -85,9 +85,9 @@ fn more_than_a_thousand_groups_or_one_longer_than_256_bytes_fails_the_sign_in() 
     for sub in ["too-many", "too-long"] {
         let mut browser = at.browser_as(sub);
         let steps = at.walk_to_callback(&mut browser, "honest", "/");
-        let callback = browser.follow(steps.last().unwrap());
+        let result = at.refused_callback(&mut browser, &steps.last().unwrap().location());
         assert_failure_page(
-            &callback.response,
+            &result.response,
             &[400],
             Link::To(&at.app_origin("honest")),
             &at.provider.issued(),

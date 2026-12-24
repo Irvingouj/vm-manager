@@ -12,16 +12,16 @@ use blackbox::sessions::{
 };
 
 /// Goes through steps 1 to 3 and the callback with a fresh browser, and
-/// fails unless the callback is a failure page with one of `statuses`
+/// fails unless the result is a failure page with one of `statuses`
 /// and no session began.
 fn assert_sign_in_fails(at: &Installation, statuses: &[u16], context: &str) {
     let mut browser = at.browser_as(ADA);
     let steps = at.walk_to_callback(&mut browser, "honest", "/");
-    let callback = browser.follow(steps.last().unwrap());
+    let result = at.refused_callback(&mut browser, &steps.last().unwrap().location());
     let mut hidden = at.provider.issued();
     hidden.push(at.provider.client_secret().expose().to_owned());
     assert_failure_page(
-        &callback.response,
+        &result.response,
         statuses,
         Link::To(&at.app_origin("honest")),
         &hidden,
@@ -126,9 +126,9 @@ fn a_provider_that_closes_the_connection_at_the_callback_is_a_502_page() {
     let mut browser = at.browser_as(ADA);
     let steps = at.walk_to_callback(&mut browser, "honest", "/");
     at.provider.set_outage(Outage::Close);
-    let callback = browser.follow(steps.last().unwrap());
+    let result = at.refused_callback(&mut browser, &steps.last().unwrap().location());
     assert_failure_page(
-        &callback.response,
+        &result.response,
         &[502],
         Link::To(&at.app_origin("honest")),
         &at.provider.issued(),
@@ -160,9 +160,9 @@ fn a_code_the_provider_refuses_is_a_400_page() {
     // Disabled between the authorization and the exchange: the provider
     // answers `invalid_grant` to the code.
     at.provider.disable(ADA);
-    let callback = browser.follow(steps.last().unwrap());
+    let result = at.refused_callback(&mut browser, &steps.last().unwrap().location());
     assert_failure_page(
-        &callback.response,
+        &result.response,
         &[400],
         Link::To(&at.app_origin("honest")),
         &at.provider.issued(),

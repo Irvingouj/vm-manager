@@ -17,7 +17,8 @@
 //!    platform keeps nothing of it.
 //! 3. `/callback`: the code exchanged, the ID token checked ([`token`]),
 //!    the User's record and a platform session made ([`sessions`]), then
-//!    on as in 2.
+//!    a redirect to `/sign-in/result` ([`callback`]). The browser that
+//!    started the sign-in continues there as in 2.
 //! 4. [`Oidc::session_step`], `<application address>/_vm/session`: the
 //!    one-time code used up, the Application's session cookie set.
 //!
@@ -39,6 +40,7 @@
 //! provider, bounded), [`token`], [`crate::credentials::seal`] (what is kept secret, at rest
 //! and in `state`), [`under_way`], [`sessions`], [`tool`], [`pages`].
 
+mod callback;
 pub mod connection;
 pub mod directory;
 pub mod http;
@@ -76,11 +78,11 @@ use crate::origin::{AUTH_NAME, DASHBOARD_NAME, Public, Scheme};
 use crate::platform_db::PlatformDatabase;
 use crate::registry::{ApplicationName, Registry};
 use crate::tool_credentials::ToolCredentials;
-use connection::{Connected, Live, Pinned};
+use connection::{Connected, Live};
 use directory::{Asked, Stopped, Told};
 use provider::{Configuration, Problem, Tokens};
 use sessions::{Current, Outcome, Sessions, log_database};
-use under_way::{Begun, MAX_NEXT, MAX_STEP_ONE_STATE, NotTaken, Opened, States};
+use under_way::{Begun, MAX_NEXT, MAX_STEP_ONE_STATE, States};
 
 /// How long the cookie of a sign-in under way lives.
 pub const SIGN_IN_COOKIE_LIFETIME: Duration = Duration::from_secs(600);
@@ -98,6 +100,7 @@ pub struct Oidc {
     live: Arc<Live>,
     sessions: Sessions,
     states: States,
+    results: callback::Results,
     /// Seals the connection's client secret at rest.
     client_secrets: Sealer,
     database: Arc<PlatformDatabase>,
@@ -341,6 +344,7 @@ impl Oidc {
             live,
             sessions,
             states: States::new(key)?,
+            results: callback::Results::default(),
             client_secrets: Sealer::new(key, Use::ClientSecret)?,
             database: with.database,
             credentials: with.credentials,
@@ -585,7 +589,7 @@ impl Oidc {
         match self.platform_session(parts).await {
             Current::User { session, .. } => {
                 return self
-                    .to_application(session, &application, &next, state, port, Vec::new())
+                    .to_application(session, &application, &next, state, port)
                     .await;
             }
             Current::Unavailable => return pages::unavailable(&self.domain, again),
@@ -635,18 +639,11 @@ impl Oidc {
         next: &str,
         state: &str,
         port: Option<u16>,
-        cookies: Vec<HeaderValue>,
     ) -> Answer {
         let again = format!("{}{next}", self.app_origin(application, port));
         let again = Some(again.as_str());
         if application.as_str() != DASHBOARD_NAME && !self.registry.may_serve(application) {
-            let mut answer = pages::no_application(&self.domain, application.as_str());
-            for cookie in cookies {
-                answer
-                    .headers_mut()
-                    .append(hyper::header::SET_COOKIE, cookie);
-            }
-            return answer;
+            return pages::no_application(&self.domain, application.as_str());
         }
         let Some(code) = Secret::random() else {
             return pages::unavailable(&self.domain, again);
@@ -669,123 +666,7 @@ impl Oidc {
             self.app_origin(application, port),
             path::OidcPattern::Session.word()
         );
-        pages::redirect(&location, cookies)
-    }
-
-    /// Step 3, for the sign-in of an Application or of the tool.
-    async fn callback_step(
-        &self,
-        pin: &Pinned,
-        parts: &Parts,
-        port: Option<u16>,
-        query: CallbackParams,
-    ) -> Answer {
-        let connected = pin.connection();
-        // Until the `state` opens, it is not known which Application the
-        // sign-in was for: these pages link nowhere.
-        let Given::Short(state) = given(&query.state) else {
-            // Absent or over-long: it names no sign-in.
-            return pages::failed(
-                &self.domain,
-                StatusCode::BAD_REQUEST,
-                "The sign-in came back without saying which sign-in it was.",
-                None,
-            );
-        };
-        let browser =
-            cookies::find(&parts.headers, cookies::sign_in_name(self.scheme())).map(digest);
-        let opened = match self.states.open(state, browser.as_ref()) {
-            Ok(opened) => opened,
-            Err(NotTaken::Unreadable) => {
-                return pages::failed(
-                    &self.domain,
-                    StatusCode::BAD_REQUEST,
-                    "This browser did not start this sign-in.",
-                    None,
-                );
-            }
-            Err(NotTaken::NoClock) => {
-                // The platform's own failing, as `begin` answers it.
-                return pages::unavailable(&self.domain, None);
-            }
-            Err(NotTaken::TooOld) => {
-                return pages::failed(
-                    &self.domain,
-                    StatusCode::BAD_REQUEST,
-                    "The sign-in took more than 10 minutes.",
-                    None,
-                );
-            }
-        };
-        let pending = match opened {
-            Opened::Application(pending) => pending,
-            Opened::Tool(tool) => {
-                // The `state` opened with it, so it is there.
-                let Some(browser) = browser else {
-                    return pages::tool_over(&self.domain);
-                };
-                return match self
-                    .exchanged(connected, &query, &tool.verifier(), &tool.nonce(), port)
-                    .await
-                {
-                    Ok(tokens) => self.tool_awaiting(pin, &tool, &browser, &tokens).await,
-                    Err(problem) => {
-                        pages::tool_failed(&self.domain, problem.status(), &problem.to_string())
-                    }
-                };
-            }
-        };
-        let again = format!(
-            "{}{}",
-            self.app_origin(&pending.application, port),
-            pending.next
-        );
-        let again = Some(again.as_str());
-        let tokens = match self
-            .exchanged(
-                connected,
-                &query,
-                &pending.verifier(),
-                &pending.nonce(),
-                port,
-            )
-            .await
-        {
-            Ok(tokens) => tokens,
-            Err(problem) => {
-                return pages::failed(&self.domain, problem.status(), &problem.to_string(), again);
-            }
-        };
-        let Some(value) = Secret::random() else {
-            return pages::unavailable(&self.domain, again);
-        };
-        let session = match self
-            .sessions
-            .begin(
-                pin,
-                &value.digest(),
-                &tokens.claims,
-                &tokens.told,
-                tokens.refresh_token.as_ref(),
-            )
-            .await
-        {
-            Ok(session) => session,
-            Err(error) => {
-                log_database(&error);
-                return pages::unavailable(&self.domain, again);
-            }
-        };
-        let cookies: Vec<HeaderValue> = self.session_cookie(&value).into_iter().collect();
-        self.to_application(
-            session,
-            &pending.application,
-            &pending.next,
-            &pending.state,
-            port,
-            cookies,
-        )
-        .await
+        pages::redirect(&location, Vec::new())
     }
 
     /// What came back at `/callback`, its code exchanged and the ID token

@@ -43,8 +43,8 @@ fn a_browser_without_a_session_goes_through_the_identity_provider_and_lands_sign
     let steps = at.sign_in(&mut browser, "honest", target);
     assert_eq!(
         steps.len(),
-        6,
-        "expected six steps: the Application, the sign-in address, the provider, the callback, /_vm/session, the Application\n{}",
+        7,
+        "expected seven steps: the Application, the sign-in address, the provider, the callback, the result, /_vm/session, the Application\n{}",
         describe_steps(&steps)
     );
 
@@ -139,7 +139,10 @@ fn a_browser_without_a_session_goes_through_the_identity_provider_and_lands_sign
         browser.jar.get(&at.auth_host(), SESSION_COOKIE).is_some(),
         "the platform session's cookie is kept for the sign-in address"
     );
-    let session = callback.location();
+    at.assert_callback_redirect(callback);
+    let result = &steps[4];
+    assert_eq!(result.response.status, 302);
+    let session = result.location();
     assert_eq!(
         format!(
             "{}{}",
@@ -172,7 +175,7 @@ fn a_browser_without_a_session_goes_through_the_identity_provider_and_lands_sign
 
     // 4. /_vm/session sets the Application's own cookie and sends the
     // browser to `next`.
-    let fourth = &steps[4];
+    let fourth = &steps[5];
     assert_eq!(fourth.response.status, 302, "/_vm/session");
     at.vm
         .records_of(&fourth.response)
@@ -195,7 +198,7 @@ fn a_browser_without_a_session_goes_through_the_identity_provider_and_lands_sign
     );
 
     // Landed, signed in as Ada.
-    let user = steps[5].response.json()["user"].clone();
+    let user = steps[6].response.json()["user"].clone();
     assert_eq!(user, json!({ "id": ADA, "groups": ["finance"] }));
 }
 
@@ -464,14 +467,12 @@ fn a_callback_with_a_state_this_browser_did_not_start_begins_no_session() {
     let steps = at.walk_to_callback(&mut ada_browser, "honest", "/");
     let callback = steps.last().unwrap().location();
     let mut other = at.browser_as(GRACE);
-    let answer = other.open(&callback);
+    let answer = at.refused_callback(&mut other, &callback);
     let hidden = at.provider.issued();
     assert_failure_page(
         &answer.response,
         &[400],
-        // The state opens, but not in this browser: the contract does not
-        // say whether the Application then counts as known.
-        Link::NowhereOrTo(&at.app_origin("honest")),
+        Link::Nowhere,
         &hidden,
         "another browser's callback",
     );
@@ -486,7 +487,7 @@ fn a_callback_with_a_state_this_browser_did_not_start_begins_no_session() {
         "code={}&state=not-a-state-of-this-browser",
         query_param(&callback, "code").unwrap()
     )));
-    let answer = ada_browser.open(&forged);
+    let answer = at.refused_callback(&mut ada_browser, &forged);
     assert_failure_page(
         &answer.response,
         &[400],
@@ -494,7 +495,7 @@ fn a_callback_with_a_state_this_browser_did_not_start_begins_no_session() {
         &hidden,
         "a forged state",
     );
-    let bare = ada_browser.open(&at.auth_url("/callback"));
+    let bare = at.refused_callback(&mut ada_browser, &at.auth_url("/callback"));
     assert_failure_page(
         &bare.response,
         &[400],
@@ -516,7 +517,7 @@ fn an_error_from_the_identity_provider_is_a_page_with_a_way_to_try_again() {
     at.provider.deny(true);
     let mut browser = at.browser_as(ADA);
     let steps = at.walk_to_callback(&mut browser, "honest", "/");
-    let answer = browser.follow(steps.last().unwrap());
+    let answer = at.refused_callback(&mut browser, &steps.last().unwrap().location());
     assert_failure_page(
         &answer.response,
         &[400],
@@ -735,7 +736,7 @@ fn a_token_endpoint_that_does_not_answer_within_ten_seconds_is_a_502_page() {
     let steps = at.walk_to_callback(&mut browser, "honest", "/");
     at.provider.token_delay(Duration::from_secs(20));
     let began = Instant::now();
-    let answer = browser.follow(steps.last().unwrap());
+    let answer = at.refused_callback(&mut browser, &steps.last().unwrap().location());
     let took = began.elapsed();
     assert_failure_page(
         &answer.response,

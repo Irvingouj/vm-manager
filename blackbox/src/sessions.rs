@@ -462,7 +462,52 @@ impl Installation {
         steps
     }
 
-    /// Steps 1 to 3 and the callback (step 3's end): returns the address of
+    /// Check the raw callback before allowing the browser to follow it.
+    pub fn assert_callback_redirect(&self, callback: &Step) {
+        assert_eq!(callback.url.path(), "/callback");
+        let response = &callback.response;
+        assert_eq!(response.status, 302, "the callback must redirect");
+        assert!(response.body().is_empty());
+        assert_eq!(response.header("cache-control"), Some("no-store"));
+        assert_eq!(response.header("referrer-policy"), Some("no-referrer"));
+        let result = callback.location();
+        // A TLS front can give the browser a different scheme from the rig's default.
+        assert_eq!(callback.url.host_str(), Some(self.auth_host().as_str()));
+        assert_eq!(result.origin(), callback.url.origin());
+        assert_eq!(result.path(), "/sign-in/result");
+        assert!(result.username().is_empty() && result.password().is_none());
+        assert!(result.fragment().is_none());
+        if result.query().is_some() {
+            let mut pairs = result.query_pairs();
+            assert!(
+                pairs
+                    .next()
+                    .is_some_and(|(k, v)| k == "view" && !v.is_empty())
+            );
+            assert!(pairs.next().is_none());
+        }
+        for (_, value) in callback.url.query_pairs().filter(|(_, v)| v.len() >= 8) {
+            assert!(!result.as_str().contains(value.as_ref()));
+        }
+    }
+
+    /// Visit a refused callback, checking neither response issues a session.
+    pub fn refused_callback(&self, browser: &mut Browser, url: &Url) -> Step {
+        let callback = browser.open(url);
+        self.assert_callback_redirect(&callback);
+        let result = browser.follow(&callback);
+        for step in [&callback, &result] {
+            assert!(
+                step.set_cookies()
+                    .iter()
+                    .all(|c| c.name != SESSION_COOKIE
+                        && c.name != format!("__Host-{SESSION_COOKIE}"))
+            );
+        }
+        result
+    }
+
+    /// Steps 1 to 3 including the result: returns the address of
     /// step 4, `<application address>/_vm/session?code=...`, not yet
     /// visited.
     pub fn walk_to_session_code(
@@ -474,18 +519,19 @@ impl Installation {
         let mut steps = self.walk_to_callback(browser, application, target);
         let last = steps.last().unwrap_or_else(|| panic!("no steps"));
         let callback = browser.follow(last);
-        steps.push(callback);
-        let callback = steps.last().unwrap_or_else(|| panic!("no steps"));
-        let to_session = callback.is_redirect()
-            && callback.location().host_str() == Some(format!("{application}.{DOMAIN}").as_str())
-            && callback.location().path() == "/_vm/session";
+        self.assert_callback_redirect(&callback);
+        let result = browser.follow(&callback);
+        let to_session = result.is_redirect()
+            && result.location().host_str() == Some(format!("{application}.{DOMAIN}").as_str())
+            && result.location().path() == "/_vm/session";
         if !to_session {
+            steps.extend([callback, result]);
             self.vm.fail(&format!(
-                "expected the callback to send the browser to {application}'s /_vm/session, but the way went:\n{}",
+                "expected the result to send the browser to {application}'s /_vm/session, but the way went:\n{}",
                 describe_steps(&steps)
             ));
         }
-        callback.location()
+        result.location()
     }
 
     /// Fails unless the navigation ended with `200` at the Application's
@@ -594,6 +640,9 @@ impl Installation {
     pub fn walk_tool_to_page(&self, browser: &mut Browser, address: &Url) -> Vec<Step> {
         let steps = browser.navigate(address);
         let last = steps.last().unwrap_or_else(|| panic!("no steps"));
+        let callback = steps.iter().rev().nth(1).expect("a tool callback");
+        self.assert_callback_redirect(callback);
+        assert!(query_param(&last.url, "view").is_some());
         let on_auth = last.url.host_str() == Some(self.auth_host().as_str());
         if last.response.status != 200 || !on_auth || self.tool_form(last).is_none() {
             self.vm.fail(&format!(

@@ -1067,12 +1067,12 @@ fn a_wrong_client_secret_is_taken_and_shows_at_the_first_sign_in() {
     );
     let mut browser = at.browser_as(ADA);
     let steps = at.walk_to_callback(&mut browser, "honest", "/");
-    let callback = browser.follow(steps.last().unwrap());
+    let result = at.refused_callback(&mut browser, &steps.last().unwrap().location());
     let mut hidden = at.provider.issued();
     hidden.push(at.provider.client_secret().expose().to_owned());
     hidden.push(wrong.secret().expose().to_owned());
     blackbox::sessions::assert_failure_page(
-        &callback.response,
+        &result.response,
         &[400],
         blackbox::sessions::Link::To(&at.app_origin("honest")),
         &hidden,

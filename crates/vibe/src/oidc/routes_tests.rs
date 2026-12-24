@@ -50,6 +50,10 @@ impl SignInHost for Fake {
         Some(said_by("callback", &format!("{params:?}")))
     }
 
+    async fn callback_result(&self, _: &Parts, view: &str) -> Answer {
+        said_by("callback_result", view)
+    }
+
     async fn tool_begin(
         &self,
         _: &Parts,
@@ -148,9 +152,10 @@ fn auth(connected: bool) -> axum::Router {
     routes(Arc::new(Fake { connected }))
 }
 
-const PATHS: [(&str, &[Method]); 5] = [
+const PATHS: [(&str, &[Method]); 6] = [
     ("/sign-in", &[Method::GET, Method::HEAD]),
     ("/callback", &[Method::GET, Method::HEAD]),
+    ("/sign-in/result", &[Method::GET, Method::HEAD]),
     ("/tool", &[Method::GET, Method::HEAD, Method::POST]),
     ("/me", &[Method::GET, Method::HEAD]),
     ("/sign-out", &[Method::GET, Method::HEAD, Method::POST]),
@@ -213,6 +218,7 @@ async fn another_origin_is_refused_in_plain_text_before_connected_or_the_path_or
         for (path, method) in [
             ("/sign-out", Method::POST),
             ("/tool", Method::POST),
+            ("/sign-in/result", Method::GET),
             ("/nowhere", Method::POST),
             ("/me", Method::PUT),
         ] {
@@ -242,6 +248,7 @@ async fn with_no_connection_every_path_and_method_is_the_404_page() {
     for path in [
         "/sign-in",
         "/callback",
+        "/sign-in/result",
         "/tool",
         "/me",
         "/sign-out",
@@ -278,12 +285,39 @@ async fn an_applications_session_step_takes_only_a_get_and_says_so_with_the_way_
 }
 
 #[tokio::test]
+async fn malformed_callbacks_redirect_to_a_generic_result() {
+    for uri in ["/callback?code=a&code=b", "/callback?state=%zz"] {
+        for method in [Method::GET, Method::HEAD] {
+            let said = send(auth(true), method, uri, &[], "auth").await;
+            assert_eq!(said.status, StatusCode::FOUND, "{uri}");
+            assert!(said.text.is_empty());
+            assert!(matches!(
+                said.headers[header::LOCATION].to_str(),
+                Ok("/sign-in/result" | "http://auth.example.test/sign-in/result")
+            ));
+            assert_eq!(said.headers[header::REFERRER_POLICY], "no-referrer");
+            assert_eq!(said.headers[header::CACHE_CONTROL], "no-store");
+            assert!(said.headers.get(header::ALLOW).is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_result_route_passes_the_view_to_the_host() {
+    let uri = "/sign-in/result?view=example";
+    let get = send(auth(true), Method::GET, uri, &[], "auth").await;
+    assert_eq!(get.status, StatusCode::OK);
+    assert_eq!(get.text, "callback_result example");
+    let head = send(auth(true), Method::HEAD, uri, &[], "auth").await;
+    assert_eq!(head.status, StatusCode::OK);
+    assert!(head.text.is_empty());
+}
+
+#[tokio::test]
 async fn a_query_given_twice_or_with_a_broken_escape_is_the_400_page_of_a_failed_sign_in() {
     for (uri, name) in [
         ("/sign-in?state=a&state=b", "auth"),
         ("/sign-in?application=notes&x=%zz", "auth"),
-        ("/callback?code=a&code=b", "auth"),
-        ("/callback?state=%zz", "auth"),
         ("/_vm/session?code=a&code=b", "notes"),
         ("/_vm/session?next=%", "notes"),
     ] {
