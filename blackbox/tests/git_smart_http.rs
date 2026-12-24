@@ -711,6 +711,35 @@ fn deletion_blocks_tool_source_commands_and_restore_keeps_verified_versions() {
         assert!(version["source"]["receipt"].is_string());
         assert_eq!(version["git_commit"], result["git_commit"]);
     }
+    contributors_ok(&vm.api_as(&dana()), &vm, APP, &add(&[user("alice")]));
+    let first_sha = first["git_commit"].as_str().unwrap();
+    let second_sha = second["git_commit"].as_str().unwrap();
+    let manifest = fs::read_to_string(project.dir.join("manifest.ts")).unwrap();
+    let index = fs::read_to_string(project.dir.join("src/index.ts")).unwrap();
+    let reader = Client::new(&vm, Some(&alice()));
+    reader.init();
+    for (sha, note) in [(first_sha, None), (second_sha, Some("second"))] {
+        reader.ok(&["fetch", &reader.remote(&vm), sha]);
+        assert_eq!(reader.ok(&["rev-parse", "FETCH_HEAD"]), sha);
+        let shown_manifest = reader.git(&["show", &format!("{sha}:manifest.ts")]);
+        assert!(
+            shown_manifest.status.unwrap().success(),
+            "{}",
+            shown_manifest.stderr
+        );
+        assert_eq!(shown_manifest.stdout, manifest);
+        let shown_index = reader.git(&["show", &format!("{sha}:src/index.ts")]);
+        assert!(
+            shown_index.status.unwrap().success(),
+            "{}",
+            shown_index.stderr
+        );
+        assert_eq!(shown_index.stdout, index);
+        match note {
+            Some(text) => assert_eq!(reader.ok(&["show", &format!("{sha}:note.txt")]), text),
+            None => reader.denied(&["cat-file", "-e", &format!("{sha}:note.txt")]),
+        }
+    }
     let before = audit(
         &vm,
         &[
@@ -725,6 +754,8 @@ fn deletion_blocks_tool_source_commands_and_restore_keeps_verified_versions() {
     project.write("note.txt", "withheld");
     commit_all(&project.dir, "withheld");
     let consent = blackbox::deploy::source_target(&machine, &project.dir, Some(APP), &[]);
+    let blocked = Client::new(&vm, Some(&alice()));
+    blocked.init();
     admin::delete(&api, APP);
     let path = tool_path(&machine);
     for args in [
@@ -746,6 +777,12 @@ fn deletion_blocks_tool_source_commands_and_restore_keeps_verified_versions() {
             .json_error(3, "not-found");
     }
     assert!(!machine.cwd().join("hidden/.git").exists());
+    for sha in [first_sha, second_sha] {
+        blocked.denied(&["fetch", &blocked.remote(&vm), sha]);
+        blocked.denied(&["cat-file", "-e", &format!("{sha}^{{commit}}")]);
+    }
+    assert_eq!(blocked.ok(&["rev-list", "--all"]), "");
+    assert!(!blocked.repo().join("note.txt").exists());
     let vm = vm.restart();
     admin::restore(&vm, APP);
     let vm = vm.restart();
@@ -759,6 +796,38 @@ fn deletion_blocks_tool_source_commands_and_restore_keeps_verified_versions() {
             .json(),
         before
     );
+    let restored = Client::new(&vm, Some(&alice()));
+    restored.init();
+    for (sha, note) in [(first_sha, None), (second_sha, Some("second"))] {
+        restored.ok(&["fetch", &restored.remote(&vm), sha]);
+        assert_eq!(restored.ok(&["rev-parse", "FETCH_HEAD"]), sha);
+        let shown_manifest = restored.git(&["show", &format!("{sha}:manifest.ts")]);
+        assert!(
+            shown_manifest.status.unwrap().success(),
+            "{}",
+            shown_manifest.stderr
+        );
+        assert_eq!(shown_manifest.stdout, manifest);
+        let shown_index = restored.git(&["show", &format!("{sha}:src/index.ts")]);
+        assert!(
+            shown_index.status.unwrap().success(),
+            "{}",
+            shown_index.stderr
+        );
+        assert_eq!(shown_index.stdout, index);
+        match note {
+            Some(text) => assert_eq!(restored.ok(&["show", &format!("{sha}:note.txt")]), text),
+            None => restored.denied(&["cat-file", "-e", &format!("{sha}:note.txt")]),
+        }
+    }
+    assert_eq!(
+        vm.api_as(&dana())
+            .get(&format!("/v1/applications/{APP}/pushes"))
+            .expect_status(200)
+            .json(),
+        before
+    );
+    assert_eq!(push_count(&admin::platform_sql(&vm)), "2");
     let path = tool_path(&fresh);
     let cloned = fresh
         .run_into_files(
