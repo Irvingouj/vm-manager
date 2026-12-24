@@ -1345,7 +1345,7 @@ BEGIN
        OR pg_catalog.current_query() NOT IN (
            'SELECT vm.rewrite_begin($1)',
            'SELECT vm.rewrite_before($1, $2::pg_catalog.text[])',
-           'SELECT r.relid, r.s, r.n, r.read FROM vm.rewrite_after($1) r',
+           'SELECT r.relid, r.s, r.n, coalesce(r.read, true) AS read FROM vm.rewrite_after($1) r WHERE r.read IS NOT NULL OR $2',
            'SELECT vm.rewrite_record_after($1, $2::pg_catalog.oid[])',
            'SELECT vm.rewrite_done($1, false)',
            'SELECT vm.rewrite_done($1, true)') THEN
@@ -1575,11 +1575,13 @@ BEGIN
         END IF;
     END LOOP;
     -- A root already read for a rewrite includes all its incoming rows.
-    -- Other attachments need no before image and no learning run: `read`
-    -- tells the host it can proceed directly to rewrite_record_after.
+    -- NULL marks a new leaf that might have brought rows with it. Only
+    -- for a standalone ATTACH does the host select it for an after-only
+    -- reading. A block may have filled it through the captured parent.
     RETURN QUERY
     SELECT t.relid, t.s, t.n,
-           NOT t.history OR EXISTS (SELECT FROM vm.rewrite_columns k WHERE k.relid = t.relid AND k.phase = 0)
+           CASE WHEN t.history THEN EXISTS (
+               SELECT FROM vm.rewrite_columns k WHERE k.relid = t.relid AND k.phase = 0) END
       FROM vm.rewrite_nodes t
      WHERE t.relid = ANY (v_tops)
         OR (t.relid = ANY (v_attached) AND vm.partition_history(t.relid) IS NOT NULL

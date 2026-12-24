@@ -249,6 +249,57 @@ fn a_partition_made_during_migration_captures_direct_changes_immediately() {
     );
 }
 
+fn create_partition_and_write_through_parent(migration: &str, write: &str) -> Value {
+    let own = Own::start();
+    let mut sent = partitions();
+    let db = own.install(APP, &sent);
+    let block = format!(
+        "DO $$ BEGIN
+            CREATE TABLE high PARTITION OF parts FOR VALUES FROM (20) TO (30);
+            {write}
+        END $$;"
+    );
+    send_later_ok(&own, &mut sent, &[Migration::new(migration, &[&block])]);
+    let rows = history(&db);
+    assert_eq!(rows.len(), 1, "{block}: {rows:#?}");
+    rows.into_iter().next().unwrap()
+}
+
+#[test]
+fn a_parent_insert_in_the_block_that_creates_the_partition_is_recorded_once() {
+    let migration = "0001_insert_in_block";
+    let row =
+        create_partition_and_write_through_parent(migration, "INSERT INTO parts VALUES (21, 7);");
+    assert_change(
+        &row,
+        &Change::by_migration(INSTALLER, migration)
+            .on("public", "parts")
+            .insert(json!({"id":21}), json!({"id":21,"v":7})),
+        "one insert through the parent",
+    );
+}
+
+#[test]
+fn a_parent_move_in_the_block_that_creates_the_partition_is_one_update() {
+    let migration = "0001_move_in_block";
+    let row = create_partition_and_write_through_parent(
+        migration,
+        "UPDATE parts SET id = 21 WHERE id = 1;",
+    );
+    assert_change(
+        &row,
+        &Change::by_migration(INSTALLER, migration)
+            .on("public", "parts")
+            .update(
+                json!({"id":1}),
+                json!({"id":1,"v":7}),
+                json!({"id":21,"v":7}),
+                json!(["id"]),
+            ),
+        "one move through the parent with the original key",
+    );
+}
+
 fn check_attachment(before_attach: &[&str]) {
     let own = Own::start();
     let mut sent = partitions();

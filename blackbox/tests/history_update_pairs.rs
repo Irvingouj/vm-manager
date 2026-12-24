@@ -172,7 +172,7 @@ fn inherited_updates_use_the_named_tables_columns_and_key() {
                     json!({"id":id}),
                     json!({"id":id,"doc":null,"other":null,"stable":null}),
                     json!({"id":id+10,"doc":null,"other":null,"stable":null}),
-                    json!(["id","doc","other"]),
+                    json!(["id", "doc", "other"]),
                 ),
             "UPDATE parent projects inherited rows onto parent",
         );
@@ -186,7 +186,7 @@ fn inherited_updates_use_the_named_tables_columns_and_key() {
                 json!({"local_id":42}),
                 image.clone(),
                 image,
-                json!(["doc","other","extra"]),
+                json!(["doc", "other", "extra"]),
             ),
         "UPDATE child includes its own columns and uses its own key",
     );
