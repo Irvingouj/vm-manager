@@ -3,16 +3,14 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
 use std::net::TcpListener;
-use std::os::fd::OwnedFd;
-use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
-use blackbox::deploy::{self, DEPLOY_TIMEOUT, Deployed, commit_all, notes_project, versions_of};
-use blackbox::dev::{STOP_WAIT, assert_nothing_left, free_port};
+use blackbox::deploy::{self, Deployed, commit_all, notes_project, versions_of};
+use blackbox::dev::{assert_nothing_left, free_port};
 use blackbox::generate::{Generated, generate};
 use blackbox::local::{Local, OUTSIDER, Requested, local_project, port_open, postmaster_of};
+use blackbox::mcp::{Client, LATEST, MARKER, command_json};
 use blackbox::people::{bea, nora, rita};
 use blackbox::project::{
     KillOnDrop, NOTES_SCHEMA_TS, check, help_commands, pids_in, sql_files, stand_ins,
@@ -20,172 +18,10 @@ use blackbox::project::{
 };
 use blackbox::scenario::{READERS, RESOURCE, Scenario};
 use blackbox::structure::{STOCK, Stock, assert_no_grant_message, pull_into, pull_project};
-use blackbox::tool::{
-    Machine, Run, Running, TOOL_TIMEOUT, refs, sign_in_args, signed_in_as, windows_in,
-};
+use blackbox::tool::{Machine, Run, TOOL_TIMEOUT, refs, sign_in_args, signed_in_as, windows_in};
 use blackbox::vm::vm;
 use blackbox::wait;
 use serde_json::{Value, json};
-
-const LATEST: &str = "2025-11-25";
-const MARKER: &str = "private-input-do-not-reflect";
-
-struct Client {
-    input: UnixStream,
-    process: Running,
-    replies: usize,
-    secret: Option<String>,
-}
-
-impl Client {
-    fn start(machine: &Machine, env: &[(&str, &str)]) -> Self {
-        // A socket pair lets even a write over the line limit time out.
-        let (input, reader) = UnixStream::pair().unwrap();
-        input.set_write_timeout(Some(TOOL_TIMEOUT)).unwrap();
-        let process =
-            machine.spawn_with_input(&machine.cwd(), &["mcp"], env, OwnedFd::from(reader).into());
-        Self {
-            input,
-            process,
-            replies: 0,
-            secret: None,
-        }
-    }
-
-    fn ready(machine: &Machine) -> Self {
-        let mut client = Self::start(machine, &[("PATH", &deploy::tool_path(machine))]);
-        client.initialize(LATEST);
-        client
-    }
-
-    fn local(local: &Local) -> Self {
-        let env = local.env();
-        let vars: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        let mut client = Self::start(&local.machine, &vars);
-        client.initialize(LATEST);
-        client
-    }
-
-    fn send(&mut self, line: &str) {
-        writeln!(self.input, "{line}").expect("MCP server closed stdin or stopped reading");
-    }
-
-    fn read(&mut self, timeout: Duration) -> Value {
-        let line = wait::until(
-            "a complete MCP reply",
-            timeout,
-            Duration::from_millis(25),
-            || {
-                let output = self.process.stdout_so_far();
-                if let Some(line) = output.split_terminator('\n').nth(self.replies)
-                    && output.ends_with('\n')
-                {
-                    return Some(line.to_owned());
-                }
-                assert!(
-                    !self.process.has_ended(),
-                    "vibe mcp exited before reply {}",
-                    self.replies + 1
-                );
-                None
-            },
-        );
-        self.replies += 1;
-        assert!(!line.contains(MARKER));
-        if let Some(secret) = &self.secret {
-            assert!(windows_in(&[("reply".into(), line.clone())], secret).is_empty());
-        }
-        let reply: Value = serde_json::from_str(&line).expect("one JSON object per line");
-        assert_eq!(reply["jsonrpc"], "2.0");
-        assert!(reply.get("id").is_some());
-        assert_ne!(reply.get("result").is_some(), reply.get("error").is_some());
-        reply
-    }
-
-    fn rpc(&mut self, method: &str, params: &Value) -> Value {
-        let id = self.replies + 1;
-        self.send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string());
-        let reply = self.read(if method == "tools/call" {
-            DEPLOY_TIMEOUT
-        } else {
-            TOOL_TIMEOUT
-        });
-        assert_eq!(reply["id"], id, "{reply}");
-        reply
-    }
-
-    fn initialize(&mut self, version: &str) {
-        let answer = self.rpc(
-            "initialize",
-            &json!({
-                "protocolVersion": version, "capabilities":{},
-                "clientInfo":{"name":"blackbox","version":"1"}
-            }),
-        );
-        let result = &answer["result"];
-        let expected = if version == "unknown" {
-            LATEST
-        } else {
-            version
-        };
-        assert_eq!(result["protocolVersion"], expected, "{answer}");
-        assert!(result["capabilities"]["tools"].is_object());
-        for key in ["name", "version"] {
-            assert!(!result["serverInfo"][key].as_str().unwrap().is_empty());
-        }
-        self.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
-    }
-
-    fn ping(&mut self) {
-        self.send(r#"{"jsonrpc":"2.0","id":"still here","method":"ping"}"#);
-        assert_eq!(
-            self.read(TOOL_TIMEOUT),
-            json!({"jsonrpc":"2.0","id":"still here","result":{}})
-        );
-    }
-
-    fn call(&mut self, name: &str, args: &[&str]) -> Value {
-        let reply = self.rpc(
-            "tools/call",
-            &json!({"name":name,"arguments":{"args":args}}),
-        );
-        assert!(reply["result"].is_object(), "{name}: {reply}");
-        reply["result"].clone()
-    }
-
-    fn ok(&mut self, name: &str, args: &[&str]) -> Value {
-        command_json(&self.call(name, args), false)
-    }
-
-    fn refused(&mut self, name: &str, args: &[&str]) -> Value {
-        command_json(&self.call(name, args), true)
-    }
-
-    fn finish(self) {
-        drop(self.input);
-        let run = self.process.wait(STOP_WAIT);
-        if let Some(secret) = self.secret {
-            assert!(windows_in(&run.texts(), &secret).is_empty());
-        }
-        assert!(!run.stderr.contains(MARKER));
-        run.expect_code(0);
-        assert_eq!(
-            run.stdout.lines().count(),
-            self.replies,
-            "extra output on stdout"
-        );
-    }
-}
-
-fn command_json(result: &Value, failed: bool) -> Value {
-    assert_eq!(result["isError"], failed, "{result}");
-    let content = result["content"].as_array().unwrap();
-    assert_eq!(content.len(), 1);
-    assert_eq!(content[0]["type"], "text");
-    let body: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
-    assert!(body.is_object());
-    body
-}
 
 // Reuse the shell rig's full response checks even where two real runs
 // necessarily carry different request ids, Versions or timestamps.
@@ -387,13 +223,7 @@ fn stand_in_sign_in_and_sign_out_share_the_shell_credential_without_disclosing_i
     // Only now can we check the first reply. Keep the credential for the
     // whole transcript check in finish(), including after sign-out.
     let secret = machine.kept_credential(&vm);
-    assert!(
-        windows_in(
-            &[("sign-in".into(), client.process.stdout_so_far())],
-            &secret
-        )
-        .is_empty()
-    );
+    assert!(windows_in(&[("sign-in".into(), client.stdout_so_far())], &secret).is_empty());
     client.secret = Some(secret);
     assert_eq!(signed_in["user"], user.id);
     assert_eq!(signed_in["groups"], json!([READERS]));
@@ -701,15 +531,14 @@ exec /bin/sleep 60"#,
         || pids_in(&pid_file).first().copied(),
     );
     let streams: Vec<_> = (0..=2)
-        .map(|fd| fs::read_link(format!("/proc/{}/fd/{fd}", client.process.pid())).unwrap())
+        .map(|fd| fs::read_link(format!("/proc/{}/fd/{fd}", client.pid())).unwrap())
         .collect();
     for entry in fs::read_dir(format!("/proc/{pid}/fd")).unwrap().flatten() {
         if let Ok(target) = fs::read_link(entry.path()) {
             assert!(!streams.contains(&target), "node inherited {target:?}");
         }
     }
-    drop(client.input);
-    let run = client.process.wait(Duration::from_secs(15));
+    let run = client.close_input().wait(Duration::from_secs(15));
     assert!(run.code.is_some(), "MCP did not exit on EOF during check");
     assert!(still_running_after(&[pid], Duration::from_secs(3)).is_empty());
 }

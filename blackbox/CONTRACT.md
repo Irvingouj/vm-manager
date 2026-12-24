@@ -6038,6 +6038,15 @@ Builder. With Git still unavailable, `deploy --json` must exit 1 with
 `git-missing` and leave the Application absent. No source upload or
 data-loss approval is given. Keep Postgres discovery offline throughout.
 
+Then restore a `PATH` with Git for a separate MCP session through the
+installed npm command. Reuse the signed-in Builder and disposable
+installation. With a clean committed project and an Application owned
+by another User, initialize MCP and call `vibe_deploy` without approval
+flags. Require a tool error with `not-a-contributor`, unchanged Application
+and Versions, no publication request and an unchanged checkout. The
+session must still answer a ping, exit zero on EOF and leave no observed
+processes. This checks Contributor standing before any upload approval.
+
 Check for a stopped Postgres after each run. Remove the trial's scratch
 and project directories on success and failure. The Linux rig also checks
 for surviving processes. Leave the original version-only trial available
