@@ -123,6 +123,13 @@ pub struct Made {
     pub expires_at: Timestamp,
 }
 
+/// How much of the signed-in person's identity the caller requested.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IdentityDetails {
+    IdOnly,
+    NameAndEmail,
+}
+
 /// The one answer that hands a credential out, once: `POST
 /// /v1/tool-credentials` (`api::credentials`) and a confirmed sign-in of the
 /// tool through the browser (`POST /v1/tool-sign-ins`, `oidc::tool`). The
@@ -132,6 +139,8 @@ pub struct MadeView<'a> {
     #[serde(serialize_with = "crate::hidden::store")]
     pub credential: &'a HiddenText,
     pub user: &'a UserId,
+    #[serde(flatten)]
+    pub person: crate::who::PersonShown,
     pub groups: &'a [String],
     pub platform_administrator: bool,
     pub expires_at: Timestamp,

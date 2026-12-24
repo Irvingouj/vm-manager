@@ -40,6 +40,10 @@ use crate::user::UserId;
 use crate::who::HolderView;
 use authz::AccessLevel;
 
+/// Opt in to the signed-in person's details for this reply only.
+pub(crate) const SHOW_IDENTITY: &str = "vibe-show-identity";
+pub(crate) const SHOW_IDENTITY_VALUE: &str = "1";
+
 /// Sent once by the administrator's tool. Only `Binding` comes back.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

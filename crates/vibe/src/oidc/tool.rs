@@ -61,7 +61,7 @@ use crate::cookies;
 use crate::credentials::secret::{Secret, digest, looks_random, same};
 use crate::log;
 use crate::platform_db::{DbError, FromRow, all, column};
-use crate::tool_credentials::{FromSignIn, MadeView, MakeError, NotSealed};
+use crate::tool_credentials::{FromSignIn, IdentityDetails, MadeView, MakeError, NotSealed};
 use crate::user::{GroupsRead, ProviderGroup, User, UserId};
 
 /// The most sign-ins of the tool awaiting an answer for one User.
@@ -243,6 +243,7 @@ impl FromRow for Confirmed {
                 .map_err(|_| DbError::unexpected("a sign-in of the tool's digest"))?,
             with_port: column(row, "with_port")?,
             grant: grant.and_then(|g| <[u8; 32]>::try_from(g.as_slice()).ok()),
+            person: crate::who::PersonShown::from_row(row)?,
             user: UserId::from_owned(column(row, "user_id")?)
                 .map_err(|_| DbError::unexpected("a stored user id"))?,
             groups: column(row, "groups")?,
@@ -653,7 +654,7 @@ impl Oidc {
 
     /// Step 4: `POST /v1/tool-sign-ins`, by anyone, with `{ verifier,
     /// grant? }`.
-    pub async fn take_tool_sign_in(&self, body: TakeBody) -> Answer {
+    pub async fn take_tool_sign_in(&self, body: TakeBody, details: IdentityDetails) -> Answer {
         let not_confirmed = || {
             Answer::error(
                 StatusCode::CONFLICT,
@@ -754,6 +755,10 @@ impl Oidc {
             &MadeView {
                 credential: made.credential.hidden(),
                 user: &user.id,
+                person: match details {
+                    IdentityDetails::IdOnly => crate::who::PersonShown::default(),
+                    IdentityDetails::NameAndEmail => taken.person,
+                },
                 groups: &user.groups,
                 platform_administrator: administrator,
                 expires_at: made.expires_at,
@@ -771,7 +776,7 @@ impl Oidc {
                 client
                     .query(
                         "SELECT id, digest, port IS NOT NULL AS with_port, grant_digest, user_id, groups,
-                                groups_read, refresh_token
+                                name, email, groups_read, refresh_token
                          FROM tool_sign_ins
                          WHERE challenge = $1 AND confirmed
                            AND made_at > now() - $2::interval
@@ -793,6 +798,7 @@ struct Confirmed {
     with_port: bool,
     grant: Option<[u8; 32]>,
     user: UserId,
+    person: crate::who::PersonShown,
     groups: Vec<String>,
     groups_read: GroupsRead,
     refresh_token: Option<Vec<u8>>,

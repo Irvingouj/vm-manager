@@ -434,9 +434,11 @@ pub async fn unknown_group<'a, C: Prepared>(
 }
 
 /// A person's name and email as the platform last read them at a sign-in.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PersonShown {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
 }
 
