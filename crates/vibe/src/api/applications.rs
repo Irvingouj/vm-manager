@@ -320,6 +320,18 @@ impl Api {
         Ok(standing.may_read(self.administrator_standing(user))?)
     }
 
+    pub(super) async fn check_versions_reader(
+        &self,
+        name: &ApplicationName,
+        user: &User,
+    ) -> Result<(), ApiError> {
+        let standing = self.standing_of(name, user).await?;
+        if !self.may_read(standing, user)? {
+            return Err(ApiError::NotAContributor(Contributing::ReadVersions));
+        }
+        Ok(())
+    }
+
     async fn editor<'a>(
         &'a self,
         name: &'a ApplicationName,
@@ -378,10 +390,7 @@ impl Api {
         name: &ApplicationName,
         query: Result<VersionsQuery, ApiError>,
     ) -> Result<Answer, ApiError> {
-        let standing = self.standing_of(name, user).await?;
-        if !self.may_read(standing, user)? {
-            return Err(ApiError::NotAContributor(Contributing::ReadVersions));
-        }
+        self.check_versions_reader(name, user).await?;
         let limit = query?.limit();
         let Some(versions) = self.registry.versions(name, limit).await? else {
             return Err(ApiError::NoApplication);
@@ -438,10 +447,7 @@ impl Api {
         name: &ApplicationName,
         number: Result<VersionNumber, ApiError>,
     ) -> Result<crate::registry::VersionRecord, ApiError> {
-        let standing = self.standing_of(name, user).await?;
-        if !self.may_read(standing, user)? {
-            return Err(ApiError::NotAContributor(Contributing::ReadVersions));
-        }
+        self.check_versions_reader(name, user).await?;
         self.version_of(name, number).await
     }
 

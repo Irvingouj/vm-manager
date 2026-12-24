@@ -39,6 +39,8 @@ words! {
         Job => "/v1/applications/{name}/jobs/{id}",
         Secret => "/v1/applications/{name}/secrets/{binding}",
         Versions => "/v1/applications/{name}/versions",
+        Drift => "/v1/applications/{name}/drift",
+        AdminDrift => "/v1/admin/drift",
         Version => "/v1/applications/{name}/versions/{number}",
         VersionStatic => "/v1/applications/{name}/versions/{number}/static",
         StaticMissing => "/v1/applications/{name}/static/missing",
@@ -98,6 +100,8 @@ pub(crate) enum ApiPath<'a> {
         binding: &'a str,
     },
     Versions(&'a str),
+    Drift(&'a str),
+    AdminDrift,
     Version(&'a str, u64),
     /// A Version's static files, listed.
     #[cfg_attr(
@@ -172,6 +176,8 @@ impl ApiPath<'_> {
             Self::Job { .. } => ApiPattern::Job,
             Self::Secret { .. } => ApiPattern::Secret,
             Self::Versions(_) => ApiPattern::Versions,
+            Self::Drift(_) => ApiPattern::Drift,
+            Self::AdminDrift => ApiPattern::AdminDrift,
             Self::Version(..) => ApiPattern::Version,
             Self::VersionStatic(..) => ApiPattern::VersionStatic,
             Self::StaticMissing(_) => ApiPattern::StaticMissing,
@@ -258,6 +264,7 @@ impl fmt::Display for ApiPath<'_> {
             | Self::Jobs(a)
             | Self::Secrets { application: a }
             | Self::Versions(a)
+            | Self::Drift(a)
             | Self::StaticMissing(a)
             | Self::GoBack(a)
             | Self::Logs(a)
@@ -297,6 +304,7 @@ impl fmt::Display for ApiPath<'_> {
             | Self::Oidc
             | Self::Applications
             | Self::AdminApplications
+            | Self::AdminDrift
             | Self::AdminResources
             | Self::AdminGrants
             | Self::OperationLog
@@ -330,6 +338,11 @@ impl fmt::Display for ApiPath<'_> {
 /// Builder gave them, so that the API's refusal is what the Builder reads.
 pub(crate) mod shape {
     use serde::{Deserialize, Serialize};
+
+    #[derive(Deserialize, Serialize)]
+    pub(crate) struct DriftQuery<A> {
+        pub(crate) after: Option<A>,
+    }
 
     /// `?limit` alone: `GET /v1/applications/<name>/versions`, and the
     /// `limit` of the Operation log's reading beside the filters.
@@ -431,6 +444,7 @@ mod tests {
             },
             ApiPath::GoBack(name),
             ApiPath::Logs(name),
+            ApiPath::Drift(name),
             ApiPath::Contributors(name),
             ApiPath::Sharing(name),
             ApiPath::Secrets { application: name },
@@ -446,6 +460,7 @@ mod tests {
             ApiPath::Disable(name),
             ApiPath::Enable(name),
             ApiPath::AdminApplications,
+            ApiPath::AdminDrift,
             ApiPath::AdminResources,
             ApiPath::AdminResource(name),
             ApiPath::AdminGrants,
@@ -589,6 +604,7 @@ mod tests {
                     | ApiPath::Oidc
                     | ApiPath::Applications
                     | ApiPath::AdminApplications
+                    | ApiPath::AdminDrift
                     | ApiPath::AdminResources
                     | ApiPath::AdminGrants
                     | ApiPath::OperationLog

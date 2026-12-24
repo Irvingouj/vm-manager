@@ -5795,3 +5795,65 @@ When the website splits `deploy/README.md`, a fragment link still leads to
 the same section. Keep local fragments on the current page and link across
 pages to the generated destination under the configured base path, including
 `/` and `/vm-manager/`. Keep the repository guide's Markdown URLs unchanged.
+
+## The drift report (ADR 0004)
+
+Choices made by the agent for this ticket:
+
+- `GET /v1/admin/drift` (`vibe admin drift`) requires a Platform administrator
+  (`403 not-an-administrator` otherwise). `GET /v1/applications/<name>/drift`
+  (`vibe drift <name>`) has the same access and refusals as reading that
+  Application's Versions, including Group Contributors. Sharing alone gives
+  no access. Both commands accept `--json` (the API answer) and otherwise
+  describe the same findings in words, including breaking changes and gaps.
+- A successful shared database pull by any User records the visible structure
+  durably, including a deploy's pull. Compare the last successful observation
+  with the fingerprint recorded for each declared Postgres Resource of the
+  serving Version (including while disabled). Follow go-backs. Skip equal
+  fingerprints, missing Version fingerprints (including legacy Versions),
+  Storage, and Resources never observed. Never infer a baseline from a deploy
+  or change a Version. Reports make no external database calls and gate
+  neither deployment nor serving.
+- `200 {"entries":[{"application":"shop","version":1,"resource":"orders",
+  "built":"sha256:…","current":"sha256:…","breaking":true,
+  "changes":[{"schema":"public","table":"items","column":"price",
+  "change":"retyped","breaking":true}],"more":0}],"next":null}`.
+  By Application then Resource in byte order, ten entries per page.
+  `next` when more follow is the last pair as `application:resource`;
+  pass as `?after=` or `--after` (exclusive; malformed pairs refused).
+  The words give the continuation. At most 50 changes per entry, `more`
+  counts omitted changes; overall `breaking` covers all changes.
+- Match by schema, relation and column name. Report a whole relation once
+  (`column:null`) for addition or removal. `removed` and `retyped` (including
+  relation kind and printed column type changes) are breaking. `added` and
+  other fingerprint changes (`changed`, e.g. constraints, defaults, enums)
+  are informational. Identify the affected object, without expression text,
+  row data, credentials or objects absent from both visible structures.
+- Platform administrators see details. Other Contributors need a current
+  Grant at any level on that Resource for details. Without it, return the
+  entry with `current`, `changes`, `breaking` and `more` null. With access
+  but no saved baseline for that fingerprint (e.g. pre-upgrade or supplied
+  by a client), show `current` and leave the other three null. Explain
+  unavailable details in words. Never guess that an unknown change is safe.
+
+### Publishing a pull and upgrading an installation
+
+- Platform database step 28 creates empty `pulled_structures` and
+  `latest_pulls` tables. Startup applies it once. It neither contacts shared
+  databases nor rewrites Versions. After an upgrade the report stays empty
+  until a successful pull. An older Version with a different fingerprint
+  but no matching snapshot has unknown changes; one without a fingerprint
+  stays out of the report. A later pull of the exact build structure can
+  supply a missing baseline.
+- A successful database pull commits its snapshot, latest observation and
+  `allowed` completion of its own started Operation log entry together,
+  after encoding. Among overlapping successes the highest started entry id
+  wins. No refusal, failed catalog read, failed encoding, failed snapshot
+  write or failed log completion advances the observation or saves a new
+  baseline. A platform database write failure answers `503 unavailable`.
+  Attempt to mark a failed pull `failed` only while its entry is still
+  `unfinished`; if even that fails, emit `operation-log-unwritten`.
+- Success here means a committed platform operation. A lost commit reply
+  can give the caller `503` despite a durable `allowed` and its snapshot.
+  A disconnect after the read or a later failure writing local project
+  files cannot undo a commit. Never label a committed observation `failed`.

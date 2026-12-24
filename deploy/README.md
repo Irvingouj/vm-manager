@@ -321,6 +321,41 @@ docker compose exec postgres psql -U postgres
 
 `CONNECT` on the databases `postgres` and `template1` is taken from `PUBLIC` at its first start.
 
+### Shared database drift history
+
+Platform database step 28 adds `pulled_structures` and `latest_pulls`.
+This applies to both bundled and external Postgres. Upgrading creates
+empty tables. No shared database is contacted and no Version is rewritten.
+The first successful pull of each shared database starts its history.
+`vibe admin drift` skips Versions without a build fingerprint. A different
+fingerprint with no saved build snapshot gives unknown changes until a
+pull observes that exact build structure.
+
+Budget up to **16 MiB per distinct fingerprint per Resource** for snapshot
+payloads. For example, 100 Resources with ten distinct structures each
+can require up to 15.625 GiB of payloads. Add room for Postgres tables,
+indexes, WAL and backups. Repeated pulls of an unchanged structure reuse
+its snapshot. To measure current disk use including indexes and TOAST,
+run this in the platform database:
+
+```sql
+SELECT pg_size_pretty(pg_total_relation_size('pulled_structures')
+                    + pg_total_relation_size('latest_pulls')) AS drift_history;
+```
+
+There is no age or count limit. An earlier Version can serve again after
+a go-back, so its build structure must remain available for comparison.
+Operation log expiry does not prune history. Removing a Resource deletes
+its snapshots; existing backups retain their copies. Protect backups as
+you would the platform database: snapshots contain historical schema,
+table and column names, including names that have since disappeared.
+
+The platform commits the observation and the successful Operation log
+entry together. A failed publication leaves the previous observation
+in place. If the commit reply is lost, the caller can receive `503`
+even though the operation committed. Check the Operation log for the
+request and repeat the pull once the database is available.
+
 ## Backing up and restoring
 
 Keep one stopped installation as a set:

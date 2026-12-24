@@ -255,10 +255,11 @@ async fn a_refusal_at_the_gate_carries_the_json_content_type_but_the_plain_401_i
 /// Grants, `disable` and `enable`) need the platform's parts for that, and
 /// are held by black-box tests (`blackbox/tests/api_*.rs`, `resources_*.rs`);
 /// what is answered before the lookup is tested below.
-const PLAIN: [(&str, &str); 17] = [
+const PLAIN: [(&str, &str); 18] = [
     ("/v1/applications", "GET, POST"),
     ("/v1/administrators", "GET, POST"),
     ("/v1/admin/applications", "GET"),
+    ("/v1/admin/drift", "GET"),
     ("/v1/admin/resources", "GET"),
     ("/v1/admin/resources/orders", "GET"),
     ("/v1/admin/grants", "GET"),
@@ -324,7 +325,7 @@ struct Policy {
     others: Who,
 }
 
-const POLICY: [Policy; 44] = {
+const POLICY: [Policy; 46] = {
     use Who::{Admin, Anyone, SetupOrAdmin, User};
     [
         Policy {
@@ -372,6 +373,12 @@ const POLICY: [Policy; 44] = {
         Policy {
             uri: "/v1/applications/a",
             pattern: "/v1/applications/{name}",
+            taken: &[("GET", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/drift",
+            pattern: "/v1/applications/{name}/drift",
             taken: &[("GET", User)],
             others: User,
         },
@@ -468,6 +475,12 @@ const POLICY: [Policy; 44] = {
         Policy {
             uri: "/v1/admin/applications",
             pattern: "/v1/admin/applications",
+            taken: &[("GET", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/admin/drift",
+            pattern: "/v1/admin/drift",
             taken: &[("GET", Admin)],
             others: Admin,
         },

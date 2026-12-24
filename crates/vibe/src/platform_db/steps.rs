@@ -953,6 +953,26 @@ pub const STEPS: &[Step] = &[
             WHERE ended_at IS NOT NULL;
     ",
     },
+    Step {
+        number: 28,
+        name: "visible shared database structures and the latest successful pull",
+        sql: "
+        CREATE TABLE pulled_structures (
+            resource_id bigint NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+            fingerprint text NOT NULL,
+            snapshot bytea NOT NULL CHECK (octet_length(snapshot) <= 16777216),
+            PRIMARY KEY (resource_id, fingerprint)
+        );
+        CREATE TABLE latest_pulls (
+            resource_id bigint PRIMARY KEY,
+            fingerprint text NOT NULL,
+            -- The Operation log can expire independently.
+            pull_id bigint NOT NULL,
+            FOREIGN KEY (resource_id, fingerprint)
+                REFERENCES pulled_structures(resource_id, fingerprint) ON DELETE CASCADE
+        );
+        ",
+    },
 ];
 
 /// The advisory lock every step's transaction takes first: "vm steps".
