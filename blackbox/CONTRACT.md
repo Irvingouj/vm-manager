@@ -3260,7 +3260,11 @@ A key is taken when every one of these holds; otherwise the operation fails `{ e
 
 ### Through the raw interface
 
-Five operations. Each takes `resource` (the Resource's name) and optionally `as`, as `query` does ("Operations on the own database"): `as: "application"` is refused `not-own-database`; `own` is `malformed` here, and so is any other argument the operation does not take.
+Five operations. Each takes exactly one target and optionally `as`, as `query` does ("Operations on the own database"):
+
+- `resource` (the Resource's name) for shared Storage: `as: "application"` is refused `not-own-database`.
+- `own: true` for private files: `as: "user"` (the default) selects the current User's namespace in this Application; `as: "application"` selects this Application's files.
+- Both targets, neither, an `own` other than `true`, or any argument the operation does not take (including an owner id) are `malformed`. A shared SDK call with a missing name never becomes a private call.
 
 ```js
 env.VM.invoke("storage.head",   { resource: "marketing", key: "reports/q3.pdf" })

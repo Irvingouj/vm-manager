@@ -246,7 +246,16 @@ A Storage Resource is a shared folder of files that Applications read and write 
 mkdir -p storage && sudo chown 65532:65532 storage
 ```
 
-Make one folder in it for each Storage Resource, as the image's user:
+Private Storage needs only the writable root. The platform creates its own
+directories there on demand. `ctx.app().ownStorage()` lets Application code
+decide who can use a file. `ctx.user().ownStorage()` isolates files by both
+Application and User. Neither requires a Resource or a Grant. Keep the entire
+tree, including hidden directories, when moving or backing up Storage.
+Disabling an Application or changing its serving Version retains its files.
+The 5 GiB limit is per file; all namespaces share the filesystem's capacity
+and quota. Monitor free space and inodes for the whole mount.
+
+For shared files, make one folder in it for each Storage Resource, as the image's user:
 
 ```sh
 sudo -u '#65532' mkdir storage/marketing
