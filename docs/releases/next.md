@@ -13,3 +13,7 @@ New projects made with the default `vibe new` template have a mobile layout, lig
 ## Administrator guide
 
 The website's update instructions now link directly to the relevant backup, verification and Storage sections.
+
+## Larger text on narrow screens
+
+The website navigation, documentation search results and local test User chooser now fit a 320 px screen with the text size doubled.
