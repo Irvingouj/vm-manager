@@ -18,7 +18,10 @@ use std::collections::BTreeSet;
 
 use blackbox::people::{rex, rita, walt, wanda};
 use blackbox::postgres::SUPERUSER;
-use blackbox::scenario::{READERS, RESOURCE, Scenario, WRITERS, hidden_set, op, sql_on};
+use blackbox::scenario::{
+    READERS, RESOURCE, RequestLog, Scenario, WRITERS, assert_entries_for_answers,
+    assert_spread_entries, hidden_set, lines, op, sql_on,
+};
 use blackbox::shared_database::{Session, observe_insert, observe_select, token};
 use serde_json::{Value, json};
 
@@ -104,28 +107,23 @@ fn assert_all_ran_as(sessions: &[Session], login: &str, context: &str) {
 fn no_role_is_reached_from_a_read() {
     let s = Scenario::writable();
     let reader = s.db.reader.role.clone();
+    let walt_both = walt().in_groups(&[WRITERS, READERS]);
     // In the statement itself.
-    let (_, answer) = s.one(
-        &walt().in_groups(&[WRITERS, READERS]),
-        "board",
-        &op("query", &sql_on(RESOURCE, &reset_then_who())),
-    );
+    let first_call = op("query", &sql_on(RESOURCE, &reset_then_who()));
+    let (first_response, first_answer) = s.one(&walt_both, "board", &first_call);
     assert_eq!(
-        answer["ok"]["rows"],
+        first_answer["ok"]["rows"],
         json!([[reader, reader]]),
-        "expected a read to stay its login right after a hidden RESET ROLE, got {answer}"
+        "expected a read to stay its login right after a hidden RESET ROLE, got {first_answer}"
     );
     // Every attempt, then many operations at once.
     let calls: Vec<Value> = attempts(&s)
         .iter()
         .map(|sql| op("query", &sql_on(RESOURCE, sql)))
         .collect();
-    let (_, answers) = s.run(
-        &walt().in_groups(&[WRITERS, READERS]),
-        "board",
-        &json!({ "calls": calls }),
-    );
-    for answer in &answers {
+    let (attempts_response, attempt_answers) =
+        s.run(&walt_both, "board", &json!({ "calls": &calls }));
+    for answer in &attempt_answers {
         if let Some(rows) = answer["ok"]["rows"].as_array() {
             let text = json!(rows).to_string();
             assert!(
@@ -135,44 +133,91 @@ fn no_role_is_reached_from_a_read() {
         }
     }
     let marker = format!("read-after-{}", token());
-    let sessions = s.observe_spread(
-        &[
-            (walt().in_groups(&[WRITERS, READERS]), "board"),
-            (rita().in_groups(&[READERS]), "viewer"),
-            (walt().in_groups(&[WRITERS, READERS]), "viewer"),
-            (rex().in_groups(&[READERS]), "board"),
-        ],
-        &op("query", &sql_on(RESOURCE, &observe_select(100))),
-        8,
-    );
+    let read_spread_call = op("query", &sql_on(RESOURCE, &observe_select(100)));
+    let read_requests = [
+        (walt_both.clone(), "board"),
+        (rita().in_groups(&[READERS]), "viewer"),
+        (walt_both.clone(), "viewer"),
+        (rex().in_groups(&[READERS]), "board"),
+    ];
+    let read_spread = s.spread_with_responses(&read_requests, &read_spread_call, 8);
+    let sessions = s.observed_sessions(read_spread.iter().flat_map(|(_, answers)| answers));
     assert_all_ran_as(&sessions, &reader, "the reads after the attempts");
     // The server's log: every statement of a read came from the read login.
-    let (_, answer) = s.one(
-        &walt().in_groups(&[WRITERS, READERS]),
-        "board",
-        &op(
-            "query",
-            &sql_on(RESOURCE, &format!("select '{marker}' as m")),
-        ),
+    let marker_call = op(
+        "query",
+        &sql_on(RESOURCE, &format!("select '{marker}' as m")),
     );
-    assert!(answer["ok"].is_object(), "{answer}");
+    let (marker_response, marker_answer) = s.one(&walt_both, "board", &marker_call);
+    assert!(marker_answer["ok"].is_object(), "{marker_answer}");
     s.db.assert_marker_came_from(&marker, &s.db.reader, "a read after the attempts");
     assert_statements_came_from_the_logins(&s);
+    // Every gateway operation's Operation log entry, and no entry invented
+    // for the harness's direct checks on Postgres.
+    let log = s.whole_log();
+    let mut checked = assert_entries_for_answers(
+        &log,
+        &RequestLog::one(
+            &first_response,
+            &walt_both.id,
+            "board",
+            1,
+            &first_call,
+            &first_answer,
+        ),
+    );
+    checked += assert_entries_for_answers(
+        &log,
+        &RequestLog {
+            response: &attempts_response,
+            user: &walt_both.id,
+            application: "board",
+            version: 1,
+            calls: &calls,
+            answers: &attempt_answers,
+        },
+    );
+    checked += assert_spread_entries(
+        &log,
+        &read_requests,
+        &read_spread_call,
+        8,
+        &read_spread,
+        1,
+        "the reads after the attempts",
+    );
+    checked += assert_entries_for_answers(
+        &log,
+        &RequestLog::one(
+            &marker_response,
+            &walt_both.id,
+            "board",
+            1,
+            &marker_call,
+            &marker_answer,
+        ),
+    );
+    assert_eq!(
+        log.len(),
+        checked,
+        "expected one Operation log entry for each gateway operation ({checked}), got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
 }
 
 #[test]
 fn no_role_is_reached_from_a_write() {
     let s = Scenario::writable();
     let writer = s.db.writer.role.clone();
-    let (_, answer) = s.execute(
-        &wanda().in_groups(&[WRITERS]),
-        "board",
-        &sql_on(RESOURCE, &reset_then_who_writes()),
-    );
+    let wanda_writer = wanda().in_groups(&[WRITERS]);
+    let walt_both = walt().in_groups(&[WRITERS, READERS]);
+    let first_call = op("execute", &sql_on(RESOURCE, &reset_then_who_writes()));
+    let (first_response, first_answer) = s.one(&wanda_writer, "board", &first_call);
     assert_eq!(
-        answer["ok"]["rows"],
+        first_answer["ok"]["rows"],
         json!([[format!("{writer}/{writer}"), writer, writer]]),
-        "expected a write to stay its login right after a hidden RESET ROLE, got {answer}"
+        "expected a write to stay its login right after a hidden RESET ROLE, got {first_answer}"
     );
     let calls: Vec<Value> = attempts(&s)
         .iter()
@@ -189,12 +234,9 @@ fn no_role_is_reached_from_a_write() {
                 .map(|sql| op("execute", &sql_on(RESOURCE, &sql))),
         )
         .collect();
-    let (_, answers) = s.run(
-        &wanda().in_groups(&[WRITERS]),
-        "board",
-        &json!({ "calls": calls }),
-    );
-    for answer in &answers {
+    let (attempts_response, attempt_answers) =
+        s.run(&wanda_writer, "board", &json!({ "calls": &calls }));
+    for answer in &attempt_answers {
         if let Some(rows) = answer["ok"]["rows"].as_array() {
             let text = json!(rows).to_string();
             assert!(
@@ -203,16 +245,15 @@ fn no_role_is_reached_from_a_write() {
             );
         }
     }
-    let sessions = s.observe_spread(
-        &[
-            (wanda().in_groups(&[WRITERS]), "board"),
-            (walt().in_groups(&[WRITERS, READERS]), "board"),
-            (wanda().in_groups(&[WRITERS]), "board"),
-            (walt().in_groups(&[WRITERS, READERS]), "board"),
-        ],
-        &op("execute", &sql_on(RESOURCE, &observe_insert(100))),
-        8,
-    );
+    let write_spread_call = op("execute", &sql_on(RESOURCE, &observe_insert(100)));
+    let write_requests = [
+        (wanda_writer.clone(), "board"),
+        (walt_both.clone(), "board"),
+        (wanda_writer.clone(), "board"),
+        (walt_both.clone(), "board"),
+    ];
+    let write_spread = s.spread_with_responses(&write_requests, &write_spread_call, 8);
+    let sessions = s.observed_sessions(write_spread.iter().flat_map(|(_, answers)| answers));
     assert_all_ran_as(&sessions, &writer, "the writes after the attempts");
     // Who wrote every row of notes, as Postgres recorded it.
     let writers =
@@ -224,16 +265,62 @@ fn no_role_is_reached_from_a_write() {
         "expected every row written by the write login, logged in as itself"
     );
     // Reads in the same program still run as the read login.
-    let reads = s.observe_spread(
-        &[
-            (walt().in_groups(&[WRITERS, READERS]), "board"),
-            (walt().in_groups(&[WRITERS, READERS]), "viewer"),
-        ],
-        &op("query", &sql_on(RESOURCE, &observe_select(100))),
-        8,
-    );
+    let read_spread_call = op("query", &sql_on(RESOURCE, &observe_select(100)));
+    let read_requests = [(walt_both.clone(), "board"), (walt_both, "viewer")];
+    let read_spread = s.spread_with_responses(&read_requests, &read_spread_call, 8);
+    let reads = s.observed_sessions(read_spread.iter().flat_map(|(_, answers)| answers));
     assert_all_ran_as(&reads, &s.db.reader.role, "the reads after the writes");
     assert_statements_came_from_the_logins(&s);
+    // Every gateway operation's Operation log entry, and no entry invented
+    // for the harness's direct checks on Postgres.
+    let log = s.whole_log();
+    let mut checked = assert_entries_for_answers(
+        &log,
+        &RequestLog::one(
+            &first_response,
+            &wanda_writer.id,
+            "board",
+            1,
+            &first_call,
+            &first_answer,
+        ),
+    );
+    checked += assert_entries_for_answers(
+        &log,
+        &RequestLog {
+            response: &attempts_response,
+            user: &wanda_writer.id,
+            application: "board",
+            version: 1,
+            calls: &calls,
+            answers: &attempt_answers,
+        },
+    );
+    checked += assert_spread_entries(
+        &log,
+        &write_requests,
+        &write_spread_call,
+        8,
+        &write_spread,
+        1,
+        "the writes after the attempts",
+    );
+    checked += assert_spread_entries(
+        &log,
+        &read_requests,
+        &read_spread_call,
+        8,
+        &read_spread,
+        1,
+        "the reads after the writes",
+    );
+    assert_eq!(
+        log.len(),
+        checked,
+        "expected one Operation log entry for each gateway operation ({checked}), got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
 }
 
 /// Fails unless every statement the shared database received came from its

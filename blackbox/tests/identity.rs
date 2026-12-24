@@ -17,7 +17,7 @@ use blackbox::history::{
 };
 use blackbox::own_database::{ACTORS, Own, assert_ok, own_execute, own_query};
 use blackbox::people::{alice, bob};
-use blackbox::scenario::{assert_rows, op};
+use blackbox::scenario::{RequestLog, assert_rows, lines, op};
 use serde_json::json;
 
 #[test]
@@ -37,6 +37,14 @@ fn vm_identity_answers_who_the_operation_is_for_in_query_and_execute_for_both_ac
             }
         }
         let (response, answers) = own.run(&user, APP, &calls);
+        own.assert_operation_log(&RequestLog {
+            response: &response,
+            user: &user.id,
+            application: APP,
+            version: 1,
+            calls: &calls,
+            answers: &answers,
+        });
         let request = response.request_id();
         for ((operation, actor), answer) in what.iter().zip(&answers) {
             assert_rows(
@@ -50,6 +58,14 @@ fn vm_identity_answers_who_the_operation_is_for_in_query_and_execute_for_both_ac
             );
         }
     }
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        8,
+        "expected one Operation log entry for each of the two Users' four operations, got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
 }
 
 #[test]
@@ -58,17 +74,17 @@ fn vm_ctx_is_readable_text_and_the_label_is_still_set() {
     own.install(APP, &history_standard());
     let alice = alice();
     for actor in ACTORS {
-        let (response, answer) = own.one(
-            &alice,
-            APP,
-            &own_query(
-                actor,
-                "select current_setting('vm.ctx') as ctx, current_setting('vm.user') as u,
-                        current_setting('vm.application') as a, current_setting('vm.request') as r,
-                        current_setting('vm.actor') as k",
-            ),
+        let call = own_query(
+            actor,
+            "select current_setting('vm.ctx') as ctx, current_setting('vm.user') as u,
+                    current_setting('vm.application') as a, current_setting('vm.request') as r,
+                    current_setting('vm.actor') as k",
         );
+        let (response, answer) = own.one(&alice, APP, &call);
         assert_ok(&answer, &format!("reading vm.ctx as the {actor}"));
+        own.assert_operation_log(&RequestLog::one(
+            &response, &alice.id, APP, 1, &call, &answer,
+        ));
         let row = &answer["ok"]["rows"][0];
         assert!(
             row[0].as_str().is_some_and(|ctx| !ctx.is_empty()),
@@ -87,6 +103,14 @@ fn vm_ctx_is_readable_text_and_the_label_is_still_set() {
             "expected the label still set as the {actor}, got {answer}"
         );
     }
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        2,
+        "expected one Operation log entry for each actor's vm.ctx read, got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
 }
 
 #[test]
@@ -117,6 +141,12 @@ fn with_nothing_attached_vm_identity_raises_vm001_for_every_role() {
         );
         sql.batch("ROLLBACK");
     }
+    let log = own.whole_log();
+    assert!(
+        log.is_empty(),
+        "expected no Operation log entries for migrations and direct Postgres checks, got:\n{}",
+        lines(&log)
+    );
 }
 
 #[test]
@@ -124,24 +154,29 @@ fn a_change_with_no_identity_fails_with_vm001_for_the_runtime_role_the_owner_and
     let own = Own::start();
     let db = own.install(APP, &history_standard());
     let alice = alice();
-    let (_, answers) = own.run(
-        &alice,
-        APP,
-        &[
-            own_execute(
-                "user",
-                "insert into things (title, size) values ('there', 1)",
-            ),
-            own_execute(
-                "application",
-                "insert into keyless (a, b) values ('there', 1)",
-            ),
-            own_execute(
-                "user",
-                "insert into inventory.stock (sku, warehouse, qty) values ('s', 'w', 1)",
-            ),
-        ],
-    );
+    let calls = [
+        own_execute(
+            "user",
+            "insert into things (title, size) values ('there', 1)",
+        ),
+        own_execute(
+            "application",
+            "insert into keyless (a, b) values ('there', 1)",
+        ),
+        own_execute(
+            "user",
+            "insert into inventory.stock (sku, warehouse, qty) values ('s', 'w', 1)",
+        ),
+    ];
+    let (response, answers) = own.run(&alice, APP, &calls);
+    own.assert_operation_log(&RequestLog {
+        response: &response,
+        user: &alice.id,
+        application: APP,
+        version: 1,
+        calls: &calls,
+        answers: &answers,
+    });
     for answer in &answers {
         assert_ok(answer, "seeding rows through the Application");
     }
@@ -199,4 +234,12 @@ fn a_change_with_no_identity_fails_with_vm001_for_the_runtime_role_the_owner_and
     assert_nothing_attached(&sql, "the runtime role in a transaction of its own");
     sql.batch("ROLLBACK");
     assert_eq!(snapshot(&db), before);
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        3,
+        "expected the three seeding operations only in the Operation log (direct Postgres attempts add none), got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
 }

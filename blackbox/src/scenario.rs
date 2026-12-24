@@ -7,6 +7,12 @@
 //! Grants", "Operations on a shared database", "The Operation log",
 //! "Writing to a shared database, and the role as the boundary").
 
+mod operation_log;
+pub use operation_log::{
+    LogEnding, RequestEvidence, RequestLog, answer_unlogged, assert_entries_for_answers,
+    assert_requests_for_calls, assert_spread_entries, call_unlogged,
+};
+
 use std::sync::Barrier;
 use std::thread;
 use std::time::Duration;
@@ -240,6 +246,20 @@ impl Scenario {
         call: &Value,
         per_request: usize,
     ) -> Vec<Value> {
+        self.spread_with_responses(requests, call, per_request)
+            .into_iter()
+            .flat_map(|(_, answers)| answers)
+            .collect()
+    }
+
+    /// As [`Scenario::spread`], keeping each request's answer and the
+    /// answers of its calls, in the order the requests were given.
+    pub fn spread_with_responses(
+        &self,
+        requests: &[(User, &str)],
+        call: &Value,
+        per_request: usize,
+    ) -> Vec<(Response, Vec<Value>)> {
         let bodies: Vec<(User, &str, Value)> = requests
             .iter()
             .map(|(user, application)| {
@@ -251,9 +271,6 @@ impl Scenario {
             })
             .collect();
         self.at_once(&bodies)
-            .into_iter()
-            .flat_map(|(_, answers)| answers)
-            .collect()
     }
 
     /// As [`Scenario::spread`] with a call that observes its session
@@ -266,8 +283,18 @@ impl Scenario {
         call: &Value,
         per_request: usize,
     ) -> Vec<Session> {
-        self.spread(requests, call, per_request)
-            .iter()
+        let answers = self.spread(requests, call, per_request);
+        self.observed_sessions(&answers)
+    }
+
+    /// What each answer of a spread with a call that observes its session
+    /// said, failing the test unless every answer is one.
+    pub fn observed_sessions<'a>(
+        &self,
+        answers: impl IntoIterator<Item = &'a Value>,
+    ) -> Vec<Session> {
+        answers
+            .into_iter()
             .map(|answer| {
                 Session::from_answer(answer).unwrap_or_else(|| {
                     self.vm.fail(&format!(
@@ -418,6 +445,12 @@ impl Scenario {
         self.admin().operation_log_entries()
     }
 
+    /// Every entry of the Operation log, read by the administrator, paged
+    /// by `before` until no older entry remains.
+    pub fn whole_log(&self) -> Vec<Value> {
+        crate::admin::every_entry(&self.vm, "", 1000).0
+    }
+
     /// The entries of the Operation log for the request this answers.
     pub fn entries_of(&self, response: &Response) -> Vec<Value> {
         entries_for(self.log(), response)
@@ -428,6 +461,14 @@ impl Scenario {
     pub fn entry_of(&self, response: &Response) -> Value {
         let entries = self.entries_of(response);
         the_one_entry(&self.vm, response, &entries)
+    }
+
+    /// Fails unless the Operation log holds exactly the documented entries
+    /// for this request's gateway operations; returns how many matched. For
+    /// several requests, read [`Scenario::whole_log`] once and call
+    /// [`assert_entries_for_answers`].
+    pub fn assert_operation_log(&self, request: &RequestLog<'_>) -> usize {
+        assert_entries_for_answers(&self.log(), request)
     }
 }
 
@@ -743,93 +784,19 @@ fn absent_or_null(entry: &Value, key: &str) -> bool {
 /// Fails unless `entry` is an Operation log entry saying what `want` says,
 /// with every field of the contract.
 pub fn assert_entry(entry: &Value, want: &Expected<'_>, context: &str) {
-    let fail =
-        |what: &str| -> ! { panic!("{context}: {what}\nexpected {want:?}\ngot the entry {entry}") };
-    if !entry["id"].is_u64() {
-        fail("expected a numeric `id`");
-    }
+    assert_entry_fields(entry, want, context);
     assert_recent_rfc3339(
         &entry["time"],
         120,
         &format!("{context}, the entry's `time`"),
     );
-    if entry["request"].as_str() != want.request {
-        fail("expected `request` to be the request's id (or null with no request)");
-    }
-    if entry["user"].as_str() != want.user {
-        fail("expected `user` to be the User's id (or null with no request)");
-    }
-    if entry["application"].as_str() != Some(want.application) {
-        fail("expected `application` to name the Application");
-    }
-    if entry["version"].as_u64() != Some(want.version) {
-        fail("expected `version` to be the Version's number");
-    }
-    match want.resource {
-        Some(resource) if entry["resource"].as_str() != Some(resource) => {
-            fail("expected `resource` to name the Resource asked for");
-        }
-        None if !absent_or_null(entry, "resource") => {
-            fail("expected `resource` null for the own database");
-        }
-        _ => {}
-    }
-    if let Some(actor) = want.actor
-        && entry["actor"].as_str() != Some(actor)
-    {
-        fail(&format!("expected `actor` {actor:?}"));
-    }
-    if let Some(own) = want.own_database
-        && entry["own_database"].as_bool() != Some(own)
-    {
-        fail(&format!("expected `own_database` {own}"));
-    }
-    if entry["operation"].as_str() != Some(want.operation) {
-        fail(&format!("expected `operation` {:?}", want.operation));
-    }
-    match want.statement {
-        Some(statement) if entry["statement"].as_str() != Some(statement) => {
-            fail(&format!("expected `statement` {statement:?}"));
-        }
-        _ if !entry["statement"].is_string() => fail("expected `statement` as a string"),
-        _ => {}
-    }
-    if entry["outcome"].as_str() != Some(want.outcome) {
-        fail(&format!("expected `outcome` {:?}", want.outcome));
-    }
-    match want.reason {
-        Some(reason) if entry["reason"].as_str() != Some(reason) => {
-            fail(&format!("expected `reason` {reason:?}"));
-        }
-        None if !absent_or_null(entry, "reason") => fail("expected no `reason` unless refused"),
-        _ => {}
-    }
-    match want.error {
-        Some(error) if entry["error"].as_str() != Some(error) => {
-            fail(&format!("expected `error` {error:?}"));
-        }
-        None if !absent_or_null(entry, "error") => fail("expected no `error` unless failed"),
-        _ => {}
-    }
-    if want.ran == Some(true) {
-        if !entry["duration_ms"].is_u64() {
-            fail(
-                "expected `duration_ms`, a whole number of milliseconds, for a statement that ran",
-            );
-        }
-        match want.rows {
-            Some(rows) if entry["rows"].as_u64() != Some(rows) => {
-                fail(&format!("expected `rows` {rows}"))
-            }
-            None if !(entry["rows"].is_u64() || entry["rows"].is_null()) => {
-                fail("expected `rows` to be a number or null");
-            }
-            _ => {}
-        }
-    } else if want.ran == Some(false)
-        && (!entry["rows"].is_null() || !entry["duration_ms"].is_null())
-    {
-        fail("expected `rows` and `duration_ms` null for a statement that did not run");
+}
+
+/// As [`assert_entry`] for the entry's fields, checking every field except
+/// that `time` is recent: for checks of an entry already checked when fresh.
+fn assert_entry_fields(entry: &Value, want: &Expected<'_>, context: &str) {
+    if let Err(what) = operation_log::check_fields(entry, want) {
+        panic!("{context}: {what}\nexpected {want:?}\ngot the entry {entry}");
     }
 }
 
