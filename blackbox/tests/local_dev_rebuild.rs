@@ -258,6 +258,9 @@ fn a_project_that_does_not_build_is_answered_500_with_the_reason_and_message_unt
     );
     // Every request until it is corrected; not the Version built before.
     assert_eq!(browser.get("/").status, 500);
+    let chooser = browser.get("/_vm/test-user");
+    assert_eq!(chooser.status, 500, "{}", chooser.describe());
+    assert!(!chooser.text().contains("local Version 1"));
     project.write("src/index.ts", &good);
     let fixed = browser.get("/");
     assert_eq!(
@@ -267,6 +270,13 @@ fn a_project_that_does_not_build_is_answered_500_with_the_reason_and_message_unt
         fixed.describe()
     );
     assert_eq!(fixed.json(), json!({ "user": OUTSIDER }));
+    let chooser = browser.get("/_vm/test-user");
+    assert_eq!(chooser.status, 200, "{}", chooser.describe());
+    let version = &dev.events("rebuilt")[0]["version"];
+    assert!(
+        chooser.text().contains(&format!("local Version {version}")),
+        "expected local Version {version} after recovery"
+    );
     dev.stop("INT").expect_code(0);
 }
 

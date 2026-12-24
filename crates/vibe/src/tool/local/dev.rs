@@ -69,7 +69,6 @@ use tokio::sync::{RwLock, RwLockWriteGuard, mpsc, oneshot, watch};
 use super::super::project_tools::{
     Bounded, DEFAULT_TIMEOUT, Scratch, Signals, Who, own_folder_failed,
 };
-use super::super::test_users::TestUsersFile;
 use super::super::theirs::Theirs;
 use super::super::wire::{Report, Rest};
 use super::super::{Done, Ending, Exit, json_line};
@@ -128,15 +127,6 @@ pub(super) const HTML_MIME: &str = "text/html";
 
 /// The longest a body sent to the local run's own paths may take to come.
 const BODY_WAIT: Duration = Duration::from_secs(30);
-
-/// Whether the pulled Resources are listed beside the test Users.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pulled {
-    /// They are: the page's.
-    Listed,
-    /// They are not.
-    Skipped,
-}
 
 /// The private Postgres and the installation's parts on it.
 struct Session {
@@ -325,10 +315,11 @@ pub(in super::super) async fn dev(args: &DevArgs) -> Result<Done, Ending> {
             version: brought.version,
         },
         &format!(
-            "vibe dev serves {} at {} (local Version {}), as the test User you choose there. It runs until interrupted (Ctrl-C).",
+            "vibe dev serves {} at {} (local Version {}), as the test User you choose there. Switch test Users at {}. It runs until interrupted (Ctrl-C).",
             Theirs::from(application.as_str()),
             front.address(&application),
-            brought.version
+            brought.version,
+            control::local_address(&application, args.port, page::CHOOSER)
         ),
     );
     if !looking {
@@ -1322,46 +1313,46 @@ impl Front {
             })
     }
 
-    /// The kind the Manifest declared for each Resource, as the last
-    /// bring-up read it: the page shows a Grant at `structure` on a Storage
-    /// Resource as holding nothing. Empty before a bring-up.
-    async fn manifest_kinds(&self) -> std::collections::BTreeMap<String, String> {
-        match tokio::time::timeout(READ_WAIT, self.state.read()).await {
-            Ok(state) => state
-                .last
-                .as_ref()
-                .map(|brought| brought.kinds.clone())
-                .unwrap_or_default(),
-            Err(_) => std::collections::BTreeMap::new(),
-        }
-    }
-
-    /// `vibe.dev.json` as it is now, and (for the page, [`Pulled::Listed`]) the
-    /// pulled Resources with the kind the Manifest declares, read off the
-    /// async workers.
-    async fn users(
+    /// Read the Version and Resource kinds from the same successful build.
+    async fn choices(
         &self,
-        pulled_names: Pulled,
-    ) -> Result<(TestUsersFile, Vec<standins::PulledName>), Ending> {
-        let with_pulled = pulled_names == Pulled::Listed;
-        let kinds = if with_pulled {
-            self.manifest_kinds().await
-        } else {
-            std::collections::BTreeMap::new()
+        application: &ApplicationName,
+    ) -> Result<page::Choices, Box<Response<Full<Bytes>>>> {
+        self.up_to_date().await?;
+        let state = tokio::time::timeout(READ_WAIT, self.state.read())
+            .await
+            .map_err(|_| Box::new(page::unavailable("vibe dev is busy: try again shortly.")))?;
+        if let Some((_, report)) = &state.failed {
+            return Err(Box::new(page::failed(error_of(report).as_ref())));
+        }
+        let Some(brought) = &state.last else {
+            return Err(Box::new(page::unavailable(
+                "vibe dev is starting the local databases over.",
+            )));
         };
+        if &brought.application != application {
+            return Err(Box::new(page::misdirected(
+                &self.address(&brought.application),
+            )));
+        }
+        let version = brought.version;
+        // The file worker owns the kinds after we release the state for rebuilds.
+        let kinds = brought.kinds.clone();
+        drop(state);
         let project = Arc::clone(&self.project);
         run::off_thread(move || {
             let file = run::test_users_of(&project, WHO.command)?;
-            let mut pulled = if with_pulled {
-                standins::pulled_names(&project, &kinds)
-            } else {
-                Vec::new()
-            };
+            let mut pulled = standins::pulled_names(&project, &kinds);
             pulled.sort_by(|a, b| a.resource.cmp(&b.resource));
-            Ok((file, pulled))
+            Ok(page::Choices {
+                version,
+                file,
+                pulled,
+            })
         })
         .await
         .unwrap_or_else(|| Err(run::read_failed(WHO.command)))
+        .map_err(|ending| Box::new(page::failed(error_of(&ending.printed().1).as_ref())))
     }
 
     /// `GET /_vm/test-user`.
@@ -1378,17 +1369,16 @@ impl Front {
             .map(|f| f.value);
         let next = page::local_path(next.as_deref());
         let chosen = Self::chosen(request.headers());
-        match self.users(Pulled::Listed).await {
-            Ok((file, pulled)) => page::chooser(
+        match self.choices(application).await {
+            Ok(choices) => page::chooser(
                 StatusCode::OK,
                 application,
-                &file,
-                &pulled,
+                &choices,
                 chosen.as_deref(),
                 &next,
                 &page::Said::Nothing,
             ),
-            Err(ending) => page::failed(error_of(&ending.printed().1).as_ref()),
+            Err(answer) => *answer,
         }
     }
 
@@ -1421,19 +1411,18 @@ impl Front {
                 .map(|f| f.value.as_str())
         };
         let next = page::local_path(field("next"));
-        let (file, pulled) = match self.users(Pulled::Listed).await {
+        let choices = match self.choices(application).await {
             Ok(read) => read,
-            Err(ending) => return page::failed(error_of(&ending.printed().1).as_ref()),
+            Err(answer) => return *answer,
         };
         let user = field("user").unwrap_or_default();
-        if file.user(user).is_some() {
+        if choices.file.user(user).is_some() {
             page::chosen(&next, user)
         } else {
             page::chooser(
                 StatusCode::BAD_REQUEST,
                 application,
-                &file,
-                &pulled,
+                &choices,
                 chosen.as_deref(),
                 &next,
                 &page::Said::NotInFile(user),
@@ -1520,7 +1509,7 @@ impl Front {
         request: Request<Incoming>,
         address: &str,
     ) -> Response<Sent> {
-        let users = self.users(Pulled::Skipped).await;
+        let users = run::test_users(&self.project, &WHO).await;
         let Ok(state) = tokio::time::timeout(READ_WAIT, self.state.read()).await else {
             return page::unavailable("vibe dev is busy: try again shortly.").map(Sent::from);
         };
@@ -1532,7 +1521,7 @@ impl Front {
                 .map(Sent::from);
         };
         let file = match users {
-            Ok((file, _)) => file,
+            Ok(file) => file,
             Err(ending) => {
                 return page::failed(error_of(&ending.printed().1).as_ref()).map(Sent::from);
             }

@@ -14,6 +14,19 @@ use serde_json::json;
 const NAME: &str = "walk-board";
 const REVIEWER: &str = "reviewer";
 
+fn assert_context(browser: &mut Firefox, version: &serde_json::Value) {
+    let text = browser.text();
+    let (above, _) = text.split_once(OUTSIDER).expect("first test User");
+    let label = format!("local Version {version}");
+    assert!(
+        above.contains(NAME)
+            && above
+                .split_once(&label)
+                .is_some_and(|(_, tail)| !tail.starts_with(|c: char| c.is_ascii_digit())),
+        "expected {NAME} and local Version {version} above the cards\n{text}"
+    );
+}
+
 #[test]
 fn the_browser_is_shown_the_test_users_chooses_one_by_its_form_and_then_another() {
     firefox::required();
@@ -38,6 +51,16 @@ fn the_browser_is_shown_the_test_users_chooses_one_by_its_form_and_then_another(
         browser.describe()
     );
     assert_eq!(browser.status(), Some(200), "{}", browser.describe());
+    let switch = format!("{address}_vm/test-user");
+    assert_context(&mut browser, &dev.events("listening")[0]["version"]);
+    assert_eq!(
+        browser.script(
+            "return Array.from(document.links).some(a => a.href === arguments[0] && a.checkVisibility());",
+            &[json!(switch)],
+        ),
+        json!(true),
+        "expected a bookmarkable link to {switch}"
+    );
     let text = browser.text();
     for id in [OUTSIDER, REVIEWER] {
         assert!(
@@ -49,10 +72,25 @@ fn the_browser_is_shown_the_test_users_chooses_one_by_its_form_and_then_another(
 
     for chosen in [OUTSIDER, REVIEWER] {
         if chosen != OUTSIDER {
-            browser.navigate(&format!(
-                "http://{NAME}.localhost:{}/_vm/test-user",
-                dev.port
-            ));
+            let path = project.path("src/index.ts");
+            let code = std::fs::read_to_string(&path).unwrap();
+            let changed = code.replace("user: ctx.user().id", "user: ctx.user().id, rebuilt: true");
+            assert_ne!(code, changed);
+            std::fs::write(&path, changed).unwrap();
+            browser.navigate(&switch);
+            assert_eq!(browser.status(), Some(200));
+            let rebuilt = dev.events("rebuilt");
+            assert_eq!(rebuilt[0]["version"], json!(2));
+            assert_context(&mut browser, &rebuilt[0]["version"]);
+
+            let button = submit_button_for_user(&mut browser, REVIEWER);
+            browser.script(
+                "document.querySelector('[name=user][value=reviewer]').value = 'nobody-here';",
+                &[],
+            );
+            click_to_another_page(&mut browser, &button);
+            assert_eq!(browser.status(), Some(400));
+            assert_context(&mut browser, &rebuilt[0]["version"]);
         }
         let button = submit_button_for_user(&mut browser, chosen);
         click_to_another_page(&mut browser, &button);
@@ -65,7 +103,11 @@ fn the_browser_is_shown_the_test_users_chooses_one_by_its_form_and_then_another(
         );
         assert_eq!(
             page_json(&mut browser),
-            json!({ "user": chosen }),
+            if chosen == OUTSIDER {
+                json!({ "user": chosen })
+            } else {
+                json!({ "user": chosen, "rebuilt": true })
+            },
             "expected the Application's page for {chosen}\n{}",
             browser.describe()
         );

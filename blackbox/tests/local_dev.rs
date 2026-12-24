@@ -120,9 +120,16 @@ fn in_words_it_gives_the_address_and_that_it_runs_until_interrupted_then_a_line_
     let project = project(&local);
     let dev = Dev::start_on_a_free_port(&local, &project.dir, NAME, false);
     let words = dev.stdout();
+    let address = dev.url();
+    let switch = format!("{address}_vm/test-user");
     assert!(
-        words.contains(&dev.url()),
-        "expected the address in words, got\n{words}"
+        words.lines().any(|line| {
+            let mut urls = line
+                .split_whitespace()
+                .map(|word| word.trim_end_matches(['.', ',', ';']));
+            urls.clone().any(|word| word == address) && urls.any(|word| word == switch)
+        }),
+        "expected the Application and switch URLs together, got\n{words}"
     );
     let lower = words.to_lowercase();
     assert!(

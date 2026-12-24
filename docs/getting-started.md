@@ -204,7 +204,7 @@ With a tool that lists `sdk` in `vibe --help`, run `vibe sdk update` in the proj
 vibe dev
 ```
 
-Open `http://hello.localhost:7480/` in your browser. You choose there which test User you are; the test Users are in `vibe.dev.json`. The project is built again each time you change it. Stop it with `Ctrl+C`.
+Open `http://hello.localhost:7480/` in your browser. You choose there which test User you are; the test Users are in `vibe.dev.json`. To switch test Users, open `http://hello.localhost:7480/_vm/test-user`. If you chose another port, use the switch URL printed by `vibe dev`. The project is built again each time you change it. Stop it with `Ctrl+C`.
 
 The first run downloads Postgres 18 once, for the Application's own database on your computer. You can also send one request without a browser:
 
