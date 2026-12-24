@@ -85,6 +85,12 @@ Postgres fires the row trigger on the physical child and the statement trigger o
 
 An UPDATE naming the existing parent consumes the child's pairs using the parent's columns and original key. An UPDATE naming the new child consumes its pairs without writing history: the [data-modifying `DELETE` in `WITH`](https://www.postgresql.org/docs/18/queries-with.html#QUERIES-WITH-MODIFYING) runs to completion even when the outbox insert selects no rows. Direct inserts also leave no history. From the next migration onward, a direct UPDATE uses the child's own columns and key. Discovery happens between statements; it cannot install a trigger between commands inside one `DO` block.
 
+## Addendum: primary keys with INCLUDE in form 6
+
+Postgres lists the key columns first in [`pg_index.indkey`](https://www.postgresql.org/docs/18/catalog-pg-index.html). Capture, partition attachment, rewrite pairing and history lookup use the first `indnkeyatts` positions in index order. Included columns remain in row images and appear in `changed` when their values change.
+
+The development default for [How should keyed Change history reads treat ambiguous legacy INCLUDE keys? (#206)](https://github.com/Irvingouj/vm-manager/issues/206) preserves every stored key. An earlier `{id,v}` could represent a composite primary key or a primary key on `id` with `v` included. Today's catalog cannot prove which definition applied when the entry was recorded. Table-wide reads retain both kinds of entry. A lookup by `{id}` continues to use indexed equality and matches only the exact stored key, with the same structure entries, ordering, pagination and limits.
+
 ## Addendum: the transaction key in form 5
 
 Read-write setup uses [pg_current_xact_id()](https://www.postgresql.org/docs/18/functions-info.html#FUNCTIONS-PG-SNAPSHOT) for the top-level transaction id, together with the backend pid and transaction start. This avoids a cluster-wide lock snapshot for each key lookup, including those during a migration. Read-only transactions retain the virtual id. The check before commit still inspects locks for changes of authority or structure. The host's single-operation statement deadline covers key lookup, any stale connection replacement and execution. Commit and rollback keep their existing time bounds.

@@ -349,10 +349,13 @@ BEGIN
              WHERE c.oid = v_relation;
         END IF;
     END IF;
+    -- indkey is zero-based. Only positions below indnkeyatts identify
+    -- the row; the remaining INCLUDE columns belong to the images alone.
     SELECT pg_catalog.array_agg(a.attname::text ORDER BY pg_catalog.array_position(i.indkey::int2[], a.attnum))
       INTO v_key
       FROM pg_catalog.pg_index i
-      JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid
+       AND pg_catalog.array_position(i.indkey::int2[], a.attnum) < i.indnkeyatts
      WHERE i.indrelid = v_relation AND i.indisprimary;
     IF TG_OP = 'UPDATE' AND EXISTS (
         SELECT FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID AND c.relkind = 'r' AND NOT c.relispartition) THEN
@@ -1719,9 +1722,11 @@ BEGIN
     SELECT ns.nspname, c.relname INTO STRICT v_schema, v_table
       FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace ns ON ns.oid = c.relnamespace
      WHERE c.oid = p_root;
-    SELECT pg_catalog.array_agg(a.attname::text) INTO v_key
+    SELECT pg_catalog.array_agg(a.attname::text ORDER BY pg_catalog.array_position(i.indkey::int2[], a.attnum))
+      INTO v_key
       FROM pg_catalog.pg_index i
-      JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid
+       AND pg_catalog.array_position(i.indkey::int2[], a.attnum) < i.indnkeyatts
      WHERE i.indrelid = p_root AND i.indisprimary;
     INSERT INTO vm.outbox (at, schema_name, table_name, kind, key, new,
                            user_id, application, actor, migration, json_nulls)
@@ -1775,7 +1780,8 @@ BEGIN
         SELECT p_relid, p_phase, a.attnum, a.attname::text, a.attgenerated = 'v',
                (SELECT pg_catalog.array_position(i.indkey::int2[], a.attnum)::smallint
                   FROM pg_catalog.pg_index i
-                 WHERE i.indrelid = p_relid AND i.indisprimary)
+                 WHERE i.indrelid = p_relid AND i.indisprimary
+                   AND pg_catalog.array_position(i.indkey::int2[], a.attnum) < i.indnkeyatts)
           FROM pg_catalog.pg_attribute a
          WHERE a.attrelid = p_relid AND a.attnum > 0 AND NOT a.attisdropped;
         GET DIAGNOSTICS v_made = ROW_COUNT;
