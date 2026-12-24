@@ -100,6 +100,11 @@ pub enum AdminCommand {
     /// Declared access, Contributors, sharing, whether it is disabled, and
     /// its usage over the last 30 days.
     Applications(ApplicationsArgs),
+    /// Report shared database drift for all serving Versions, including disabled Applications.
+    ///
+    /// Compare each build with the latest successful pull. A missing baseline
+    /// means the platform cannot say whether the change is breaking.
+    Drift(super::drift::Page),
     /// Disable an Application: its address answers that it is disabled,
     /// requests in flight included, and none of its code runs, until it is
     /// enabled.
@@ -667,6 +672,7 @@ impl AdminArgs {
         match self.command {
             AdminCommand::ConnectOidc(args) => args.output.run(connect_oidc(&args)),
             AdminCommand::Applications(args) => args.output.run(applications(&args)),
+            AdminCommand::Drift(page) => page.run(None),
             AdminCommand::Disable(args) => args.output.run(switch(&args, Switch::Disable)),
             AdminCommand::Enable(args) => args.output.run(switch(&args, Switch::Enable)),
             AdminCommand::OperationLog(args) => args.output.run(operation_log(&args)),

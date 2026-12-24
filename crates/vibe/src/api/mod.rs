@@ -59,6 +59,7 @@ mod admin;
 mod administrators;
 mod applications;
 mod credentials;
+pub(crate) mod drift;
 mod error;
 mod extract;
 mod forms;
@@ -448,6 +449,17 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
             .signed_in_others()
             .put(Administrators, secrets::set::<H>)
             .delete(Administrators, secrets::remove::<H>)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::Drift,
+        &route().small().get(Users, drift::application::<H>).finish(),
+    );
+    table.register(
+        ApiPattern::AdminDrift,
+        &route()
+            .small()
+            .get(Administrators, drift::all::<H>)
             .finish(),
     );
     table.register(

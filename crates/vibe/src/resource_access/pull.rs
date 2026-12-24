@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use super::{OperationLogUnwritten, ReadProblem, held};
 use crate::log;
 use crate::oplog::{Ending, OperationLog, Outcome, Pull};
-use crate::platform_db::DbError;
+use crate::platform_db::{Client, DbError, PlatformDatabase};
 use crate::request_id::RequestId;
 use crate::resource_name::ResourceName;
 use crate::resources::{Resource, ResourceKind, Resources};
@@ -58,6 +58,7 @@ struct Grant {
 }
 
 struct Started<'a> {
+    database: &'a PlatformDatabase,
     log: &'a OperationLog,
     id: i64,
     resource: &'a Resource,
@@ -129,6 +130,7 @@ impl Resources {
         // Only the id is needed after the caller goes away, not its Groups.
         let user = user.id.clone();
         let (mut reply, answer) = oneshot::channel();
+        let database = self.pull_database();
         self.own_pull(async move {
             let pull = Pull {
                 request: &request,
@@ -139,6 +141,7 @@ impl Resources {
             let outcome = match log.begin_structure(&pull).await {
                 Ok(id) => {
                     let started = Started {
+                        database: &database,
                         log: &log,
                         id,
                         resource: &resource,
@@ -152,8 +155,9 @@ impl Resources {
             };
             let _delivered = reply.send(outcome);
         })?;
-        // The individual deadlines still govern both writes and the pull.
-        let wait = structure::PULL_TIME + 2 * crate::oplog::WRITE_TIMEOUT + Duration::from_secs(1);
+        // The two log writes, snapshot publication and the pull each
+        // have their own deadline.
+        let wait = structure::PULL_TIME + 3 * crate::oplog::WRITE_TIMEOUT + Duration::from_secs(1);
         tokio::time::timeout(wait, answer)
             .await
             .map_err(|_| DbError::timed_out("waiting for a structure pull", wait))?
@@ -226,18 +230,62 @@ impl Database<'_> {
         // Measure the pull itself. Encoding can still turn a database
         // result into a refusal at the byte bound.
         let took = began.elapsed();
-        let answer = result.and_then(|pulled| {
-            encode(Structure::Database {
-                level: self.started.level,
-                contact: &resource.contact(),
-                pulled: &pulled,
-            })
-        });
+        let answer = match result {
+            Err(error) => Err(error),
+            Ok(pulled) => {
+                let answer = encode(Structure::Database {
+                    level: self.started.level,
+                    contact: &resource.contact(),
+                    pulled: &pulled,
+                });
+                if answer.is_ok()
+                    && let Err(error) = self.started.observe(&pulled).await
+                {
+                    self.started
+                        .finish(Some(structure::Failed::Unavailable.word()), Some(took))
+                        .await;
+                    return Err(error.into());
+                }
+                answer
+            }
+        };
         self.started.complete(answer, took).await
     }
 }
 
 impl Started<'_> {
+    /// Publish only after the API accepts the encoded size. Overlapping
+    /// pulls are ordered by their started entries, never by how long a
+    /// definition takes to build. Both remain usable as build baselines.
+    async fn observe(&self, pulled: &structure::Pulled) -> Result<(), DbError> {
+        let limit = crate::oplog::WRITE_TIMEOUT;
+        let save = self.database.pool().run(async |client: &mut Client| {
+            client
+                .execute(
+                    "WITH saved AS (
+                       INSERT INTO pulled_structures(resource_id, fingerprint, snapshot)
+                       VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
+                     )
+                     INSERT INTO latest_pulls(resource_id, fingerprint, pull_id)
+                     VALUES ($1, $2, $4)
+                     ON CONFLICT (resource_id) DO UPDATE
+                     SET fingerprint = excluded.fingerprint, pull_id = excluded.pull_id
+                     WHERE latest_pulls.pull_id < excluded.pull_id",
+                    &[
+                        &self.resource.id(),
+                        &pulled.fingerprint.as_str(),
+                        &pulled.snapshot,
+                        &self.id,
+                    ],
+                )
+                .await?;
+            Ok(())
+        });
+        tokio::time::timeout(limit, save)
+            .await
+            .map_err(|_| DbError::timed_out("recording a structure pull", limit))?
+    }
+
     async fn complete<T>(
         self,
         answer: Result<T, structure::Failed>,

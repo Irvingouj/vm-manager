@@ -32,6 +32,7 @@
 mod catalogs;
 mod definition;
 mod naming;
+pub(crate) mod snapshot;
 mod standin;
 mod table_name;
 mod ts_text;
@@ -134,6 +135,7 @@ pub const MAX_BYTES: usize = 4 * 1024 * 1024;
 /// What a pull answers.
 #[derive(Debug)]
 pub struct Pulled {
+    pub(crate) snapshot: Vec<u8>,
     pub fingerprint: Fingerprint,
     /// The definition.
     pub schema_ts: String,
@@ -264,6 +266,7 @@ fn build(
     )?;
     let standin_sql = standin::statements(structure);
     Ok(Pulled {
+        snapshot: snapshot::encode(structure)?,
         fingerprint,
         schema_ts,
         unsupported,
@@ -364,14 +367,14 @@ words! {
 }
 
 /// A primary key or a unique constraint.
-#[derive(Debug)]
+#[derive(Debug, Serialize, serde::Deserialize)]
 struct Key {
     name: String,
     /// Column names, in the constraint's order.
     columns: Vec<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, serde::Deserialize)]
 struct ForeignKey {
     name: String,
     columns: Vec<String>,
