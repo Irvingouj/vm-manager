@@ -18,6 +18,10 @@ process limit and can end other requests of that Application.
 Change history reads waiting for shipment leave operation places free for
 queries and writes. The Operation log shows one entry from the start of
 the wait through the query. Both share the same ten-second deadline.
+Up to 128 reads per Application and 512 across the program can be
+outstanding, including Operation log writes. Excess reads return
+`unavailable` immediately. The program records `operations-busy` and
+creates no Operation log entry for them.
 
 ## Builder commands through MCP
 

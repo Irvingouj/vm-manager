@@ -34,6 +34,11 @@ const TRANSACTIONS_AT_ONCE: usize = 16;
 /// way").
 pub const OPERATIONS_SHARE: usize = 64;
 
+/// Outstanding reads, including shipment and audit. Each Application has
+/// room for two groups of 64 without taking another Application's share.
+const HISTORY_AT_ONCE: usize = 512;
+const HISTORY_SHARE: usize = 128;
+
 /// How long an operation waits to start when its Application's share or
 /// [`OPERATIONS_AT_ONCE`] are under way, both waits together; then it is
 /// answered `{ error: { kind: "unavailable" } }`.
@@ -92,6 +97,7 @@ pub(super) struct Operations {
     // History needs an owner before it can take either operation place.
     // Bound those owners separately, including their final log writes.
     histories: Arc<Semaphore>,
+    history_shares: Places,
     transactions: Arc<Semaphore>,
 }
 
@@ -128,7 +134,8 @@ impl Operations {
                 permits: Arc::new(Semaphore::new(OPERATIONS_AT_ONCE)),
                 shares: Places::shared(OPERATIONS_SHARE, mentions, crate::shares::Kind::Operations),
             }),
-            histories: Arc::new(Semaphore::new(OPERATIONS_AT_ONCE)),
+            histories: Arc::new(Semaphore::new(HISTORY_AT_ONCE)),
+            history_shares: Places::new(HISTORY_SHARE),
             transactions: Arc::new(Semaphore::new(TRANSACTIONS_AT_ONCE)),
         }
     }
@@ -226,14 +233,21 @@ impl Operations {
     where
         Fut: Future<Output = Said> + Send + 'static,
     {
+        let application = work.audit().in_flight.facts.application();
+        let Some(share) = self.history_shares.try_place(application) else {
+            return Decision::answered(None, work.busy());
+        };
         let Ok(owner) = Arc::clone(&self.histories).try_acquire_owned() else {
             return Decision::answered(None, work.busy());
         };
         let admission = Arc::clone(&self.admission);
         let (reply, answer) = oneshot::channel();
         self.spawn(async move {
-            let _owner = owner;
-            reply.send(task(work, admission).await).ok();
+            let result = task(work, admission).await;
+            // A retry after the reply must find both places returned.
+            drop(owner);
+            drop(share);
+            reply.send(result).ok();
         });
         Decision::pending(None, operation_answer(answer))
     }
