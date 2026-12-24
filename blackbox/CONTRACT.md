@@ -6015,6 +6015,11 @@ address from service immediately (ADR 0016) leaves the name reserved.
   under the Application lock. Leave unexpired Applications restorable.
   Final shipment must work with the installation's ordinary PostgreSQL
   `LOGIN CREATEDB CREATEROLE NOSUPERUSER` role.
+- Deletion cancels an in-flight `history` read while it waits for
+  shipment, waits for an operation place or reads Change history. Finish
+  its original Operation log entry without returning changes. Expiry
+  and reuse of the name must leave the old history isolated, the old
+  database removed and the replacement able to read its own changes.
 - Before dropping a provisioned own database, finish shipping committed
   `vm.outbox` changes, including writes still in flight at expiry. Use
   bounded batches and the immutable Application id. A failed shipment
