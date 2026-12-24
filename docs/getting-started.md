@@ -1,6 +1,6 @@
 # Getting started
 
-This page takes you from nothing to an Application open in your browser. It uses the files of the release `v0.1.9` only. Read the [release's notes](releases/v0.1.9.md) first: this release is not for untrusted Applications or real company data.
+This page takes you from nothing to an Application open in your browser. It uses the files of the release `v0.1.10` only. Read the [release's notes](releases/v0.1.10.md) first: this release is not for untrusted Applications or real company data.
 
 There are two people in this page. They can be the same person.
 
@@ -31,9 +31,9 @@ On the server, make a folder and download the release's files into it:
 ```sh
 mkdir -p /opt/vibe/certs /opt/vibe/ca
 cd /opt/vibe
-curl -fLO https://github.com/Irvingouj/vm-manager/releases/download/v0.1.9/compose.yaml
-curl -fLO https://github.com/Irvingouj/vm-manager/releases/download/v0.1.9/env.example
-curl -fLO https://github.com/Irvingouj/vm-manager/releases/download/v0.1.9/SHA256SUMS
+curl -fLO https://github.com/Irvingouj/vm-manager/releases/download/v0.1.10/compose.yaml
+curl -fLO https://github.com/Irvingouj/vm-manager/releases/download/v0.1.10/env.example
+curl -fLO https://github.com/Irvingouj/vm-manager/releases/download/v0.1.10/SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
@@ -103,23 +103,23 @@ On each computer that uses the tool: the administrator's for the next step, and 
 On Linux (`x86-64`):
 
 ```sh
-curl -fLO https://github.com/Irvingouj/vm-manager/releases/download/v0.1.9/vibe-0.1.9-x86_64-unknown-linux-gnu.tar.gz
-curl -fLO https://github.com/Irvingouj/vm-manager/releases/download/v0.1.9/SHA256SUMS
+curl -fLO https://github.com/Irvingouj/vm-manager/releases/download/v0.1.10/vibe-0.1.10-x86_64-unknown-linux-gnu.tar.gz
+curl -fLO https://github.com/Irvingouj/vm-manager/releases/download/v0.1.10/SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
-tar -xzf vibe-0.1.9-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf vibe-0.1.10-x86_64-unknown-linux-gnu.tar.gz
 mkdir -p ~/.local/bin
-cp vibe-0.1.9-x86_64-unknown-linux-gnu/vibe ~/.local/bin/vibe
+cp vibe-0.1.10-x86_64-unknown-linux-gnu/vibe ~/.local/bin/vibe
 ```
 
 On macOS (Apple silicon):
 
 ```sh
-curl -fLO https://github.com/Irvingouj/vm-manager/releases/download/v0.1.9/vibe-0.1.9-aarch64-apple-darwin.tar.gz
-curl -fLO https://github.com/Irvingouj/vm-manager/releases/download/v0.1.9/SHA256SUMS
+curl -fLO https://github.com/Irvingouj/vm-manager/releases/download/v0.1.10/vibe-0.1.10-aarch64-apple-darwin.tar.gz
+curl -fLO https://github.com/Irvingouj/vm-manager/releases/download/v0.1.10/SHA256SUMS
 shasum -a 256 --check --ignore-missing SHA256SUMS
-tar -xzf vibe-0.1.9-aarch64-apple-darwin.tar.gz
+tar -xzf vibe-0.1.10-aarch64-apple-darwin.tar.gz
 mkdir -p ~/.local/bin
-cp vibe-0.1.9-aarch64-apple-darwin/vibe ~/.local/bin/vibe
+cp vibe-0.1.10-aarch64-apple-darwin/vibe ~/.local/bin/vibe
 ```
 
 The macOS program is not signed by a developer and not notarised by Apple. Downloaded with `curl`, as above, it runs. If you downloaded the archive with a browser, macOS holds the program back. Remove its quarantine mark:
@@ -140,7 +140,7 @@ Check it:
 vibe --version
 ```
 
-The first line says `vibe 0.1.9`. Each archive also holds `THIRD-PARTY-LICENSES`: the licences of what the program is built from.
+The first line says `vibe 0.1.10`. Each archive also holds `THIRD-PARTY-LICENSES`: the licences of what the program is built from.
 
 ## 4. Connect OIDC
 
@@ -194,6 +194,33 @@ vibe check
 
 `hello` is the Application's name. It becomes its address: `https://hello.vibe.example.com/`. The project's `AGENTS.md` tells you and your coding agent how to work in it.
 
+### If the page needs browser packages
+
+Use this alternative **instead of** the commands above. The default page needs no frontend build. For Vite, use Node.js 22.12 or later on the Node 22 or 24 LTS line:
+
+```sh
+vibe new hello --template vite
+cd hello
+npm ci
+npm test
+npm run build
+vibe check
+```
+
+On a fresh checkout, start at `npm ci`. `npm test` checks `browser/` with browser types and `src/` with the SDK's server types. The page gets the current User's id from `/api/hello` and shows when a lazy module loads and a Web Worker replies.
+
+For live edits, run `vibe dev --vite` after `npm ci`. This runs the installed frontend tools as your local account. Use trusted projects only. Choose a test User at the printed address. Vite applies accepted updates in place and can reload the page for other edits. No `public/` is needed or generated. Stop with Ctrl+C.
+
+After browser changes, repeat `npm test` and `npm run build` before plain `vibe dev` or `vibe check`. Vite replaces `public/` on each build. For ordinary `vibe deploy`, commit the sources, `package-lock.json`, `.vibe/packages/` and the built `public/` together.
+
+### Deploy without committing generated browser files
+
+For the Vite starter, add `/public/` to `.gitignore`. If already tracked, run `git rm -r --cached public` to stop tracking the output while keeping your local copy. Commit that change with the sources, root `package.json`, `package-lock.json` and `.vibe/packages/` SDK archive. Check `git status --short` is empty.
+
+Run `vibe deploy --build-static --json` on every deployment of this layout. The tool copies only the root package and lock files, SDK archives and non-hidden `browser/` sources from the selected commit into a fresh folder. It runs `npm ci --ignore-scripts --no-audit --no-fund` and `npm run build`, then checks and sends the new `public/` alongside the normal server bundle. Your local `public/` is neither read nor replaced. Failed builds stop before migrations. Keep `git_commit` and `static.sha256` from the deploy result. Going back uses the Version's original files without a build.
+
+Only do this with trusted source, dependencies and tools. Use a Builder account or disposable runner without sensitive host access. The build gets a fresh home and cache, no inherited sign-in, npm credentials or Resource bindings, and no project `.npmrc`. It may need registry network access. Like other local commands it can deliberately read files accessible to that account or use its network. The installation never runs npm.
+
 ### Updating an existing project
 
 With a tool that lists `sdk` in `vibe --help`, run `vibe sdk update` in the project, then `vibe check`. The command installs the SDK bundled with **the tool you are running**. If `vibe check` reports a different SDK, check `vibe --version` first: the tool on this computer might be older than the one that last updated the project. Commit the new `.vibe/packages/` tarball, `package.json` and `package-lock.json` together.
@@ -204,7 +231,7 @@ With a tool that lists `sdk` in `vibe --help`, run `vibe sdk update` in the proj
 vibe dev
 ```
 
-Open `http://hello.localhost:7480/` in your browser. You choose there which test User you are; the test Users are in `vibe.dev.json`. The project is built again each time you change it. Stop it with `Ctrl+C`.
+Open `http://hello.localhost:7480/` in your browser. You choose there which test User you are; the test Users are in `vibe.dev.json`. The tool rebuilds server code as you edit it. For live browser updates in a Vite project, use `vibe dev --vite`. Stop it with `Ctrl+C`.
 
 The first run downloads Postgres 18 once, for the Application's own database on your computer. You can also send one request without a browser:
 
@@ -314,4 +341,4 @@ The installation runs up to four Jobs at once. Each User can have up to 100 live
 
 - `vibe --help` lists every command, and `vibe <command> --help` says what each one does.
 - The Dashboard is at `https://dashboard.vibe.example.com/`.
-- What this release does not have yet is in the [release's notes](releases/v0.1.9.md).
+- What this release does not have yet is in the [release's notes](releases/v0.1.10.md).
