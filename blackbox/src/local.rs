@@ -149,6 +149,11 @@ impl Local {
     /// `TMPDIR=<machine>/tmp` and `VIBE_LOCAL_POSTGRES_BIN` the harness's own
     /// Postgres.
     pub fn new() -> Self {
+        Self::new_with_bin(local_postgres_bin())
+    }
+
+    /// Use a supplied directory without first finding or downloading Postgres.
+    pub fn new_with_bin(bin: String) -> Self {
         let machine = Machine::new();
         for dir in [machine.root().join("tmp"), machine.root().join("data")] {
             fs::create_dir_all(&dir)
@@ -157,7 +162,7 @@ impl Local {
         Self {
             machine,
             mark: token(),
-            bin: Some(local_postgres_bin()),
+            bin: Some(bin),
             mirror: None,
             data_home: DataHome::Absolute,
             watched: Mutex::new(Vec::new()),

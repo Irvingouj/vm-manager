@@ -41,6 +41,27 @@ operation. Read-write transactions allocate a transaction ID even when
 they change no rows. Use read-only transactions for reads and monitor
 [transaction ID age and autovacuum](../adr/0017-the-change-history-is-kept-out-of-a-contributors-reach.md#addendum-the-transaction-key-in-form-5).
 
+## Request limits and Change history
+
+A request can have 10,000 pending timers and 16,384 unanswered host calls.
+Exceeding either bound raises `RangeError`. Clearing a timer frees its place
+immediately. A stream accepts one read at a time and ends once.
+Binding names and commands longer than 1 KiB raise `TypeError`.
+
+The engine limits copies of console lines to 64 KiB and error text to
+16 KiB, marking truncated log records. On Linux with glibc it returns
+freed memory to the system after requests end. WebAssembly memory and
+compiled WebAssembly still count against the Application's 2 GiB engine
+process limit and can end other requests of that Application.
+
+Change history reads waiting for shipment leave operation places free for
+queries and writes. The Operation log shows one entry from the start of
+the wait through the query. Both share the same ten-second deadline.
+Up to 128 reads per Application and 512 across the program can be
+outstanding, including Operation log writes. Excess reads return
+`unavailable` immediately. The program records `operations-busy` and
+creates no Operation log entry for them.
+
 ## Builder commands through MCP
 
 Coding agents can now start `vibe mcp` over standard input and output.

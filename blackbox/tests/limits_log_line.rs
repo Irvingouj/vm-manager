@@ -46,16 +46,6 @@ const LINE: usize = 65_536;
 const ERROR: usize = 16_384;
 const MIB: usize = 1024 * 1024;
 
-/// The `printed` records of the request `response` answers.
-fn printed_of(h: &Limited, response: &blackbox::Response) -> Vec<Value> {
-    h.vm()
-        .records_of(response)
-        .printed()
-        .into_iter()
-        .cloned()
-        .collect()
-}
-
 /// `GET /print-long` with these parts; must be `200`.
 fn print(h: &Limited, before: usize, char: &str, after: usize, times: usize) -> blackbox::Response {
     let response = h.get(&format!(
@@ -70,7 +60,7 @@ fn print(h: &Limited, before: usize, char: &str, after: usize, times: usize) -> 
 fn a_line_of_65536_bytes_is_whole_and_one_of_65537_is_cut_with_truncated() {
     let h = Limited::start();
     let whole = print(&h, LINE, "", 0, 1);
-    let records = printed_of(&h, &whole);
+    let records = h.printed_of(&whole);
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(
         records[0]["message"].as_str().map(str::len),
@@ -83,7 +73,7 @@ fn a_line_of_65536_bytes_is_whole_and_one_of_65537_is_cut_with_truncated() {
         records[0].get("truncated")
     );
     let cut = print(&h, LINE + 1, "", 0, 1);
-    let records = printed_of(&h, &cut);
+    let records = h.printed_of(&cut);
     assert_eq!(records.len(), 1, "one record for the line");
     assert_eq!(
         records[0]["message"].as_str().map(str::len),
@@ -99,7 +89,7 @@ fn a_line_whose_65536th_byte_is_inside_a_character_is_cut_before_it() {
     // 65,535 `a`s, then `€` (3 bytes: the 65,536th to the 65,538th), then
     // more: the cut falls inside the `€`.
     let response = print(&h, LINE - 1, "\u{20ac}", 100, 1);
-    let records = printed_of(&h, &response);
+    let records = h.printed_of(&response);
     let message = records[0]["message"].as_str().unwrap_or_default();
     assert_eq!(
         message.len(),
@@ -150,7 +140,7 @@ fn the_log_entry_keeps_its_own_bounds() {
     let kept = entry["printed"][0]["message"].as_str().unwrap_or_default();
     assert_eq!(kept.len(), 8192, "the entry keeps the first 8,192 bytes");
     assert_eq!(entry["truncated"], true, "the entry's own `truncated`");
-    let records = printed_of(&h, &response);
+    let records = h.printed_of(&response);
     assert_eq!(
         records[0]["message"].as_str().map(str::len),
         Some(LINE),
@@ -187,12 +177,12 @@ fn a_hundred_lines_of_32_mib_in_one_request_are_a_hundred_records_of_64_kib() {
     set(h.vm(), "request-memory", 128);
     // A line of 32 MiB once: one record of 65,536 bytes.
     let once = print(&h, 32 * MIB, "", 0, 1);
-    let records = printed_of(&h, &once);
+    let records = h.printed_of(&once);
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["message"].as_str().map(str::len), Some(LINE));
     // A hundred: served, a hundred records, the program within 64 MiB.
     let (before, most, response) = rss_during(h.vm().pid(), || print(&h, 32 * MIB, "", 0, 100));
-    let records = printed_of(&h, &response);
+    let records = h.printed_of(&response);
     assert_eq!(records.len(), 100, "a hundred records, one a line");
     assert!(
         records
@@ -212,7 +202,7 @@ fn a_hundred_lines_of_32_mib_in_one_request_are_a_hundred_records_of_64_kib() {
 fn every_line_keeps_its_record_in_order_when_some_are_cut() {
     let h = Limited::start();
     let response = print(&h, LINE + 10, "", 0, 3);
-    let records = printed_of(&h, &response);
+    let records = h.printed_of(&response);
     assert_eq!(records.len(), 3, "three lines, three records");
     let all = h.vm().records_of(&response);
     let printed_events = all.all.iter().filter(|r| event(r) == "printed").count();
