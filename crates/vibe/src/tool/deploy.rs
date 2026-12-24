@@ -456,6 +456,8 @@ struct Ready {
 /// The static files of a deploy, read from the folder and hashed.
 pub(super) struct Statics {
     not_found: crate::static_site::NotFound,
+    /// The project root the files sit beneath.
+    root: PathBuf,
     files: Vec<Carried>,
     source: StaticSource,
 }
@@ -463,7 +465,7 @@ pub(super) struct Statics {
 /// A static file of a deploy: where it is, and its digest and size.
 struct Carried {
     path: String,
-    on_disk: PathBuf,
+    beneath: PathBuf,
     digest: crate::static_site::Digest,
     size: u64,
 }
@@ -603,7 +605,7 @@ async fn prepared(
             if args.build_static == StaticSource::Build && files.folder.files.is_empty() {
                 return Err(static_build::missing_output());
             }
-            Some(hashed(files.not_found, files.folder, args.build_static)?)
+            Some(hashed(files.not_found, files.folder, args.build_static).await?)
         }
         None => None,
     };
@@ -676,26 +678,32 @@ async fn prepared(
 
 /// The files of the folder, each read once to its digest and size as it is
 /// now (the installation checks the bytes it is sent against the digest).
-fn hashed(
+async fn hashed(
     not_found: crate::static_site::NotFound,
     folder: super::static_folder::Folder,
     source: StaticSource,
 ) -> Result<Statics, Ending> {
-    let mut files = Vec::with_capacity(folder.files.len());
-    for entry in folder.files {
-        let hashed = super::static_folder::hash(&entry.on_disk).map_err(|error| {
-            Ending::new(
-                Exit::Failed,
-                "project-file",
-                format!(
-                    "the static file {} cannot be read ({error}): make it readable by you, then run vibe deploy again",
-                    Theirs::from(entry.path.as_str())
-                ),
-            )
-        })?;
+    let super::static_folder::Folder {
+        root,
+        files: entries,
+    } = folder;
+    let mut files = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let hashed = super::static_folder::hash(&root, &entry.beneath)
+            .await
+            .map_err(|error| {
+                Ending::new(
+                    Exit::Failed,
+                    "project-file",
+                    format!(
+                        "the static file {} changed after it was checked or cannot be read ({error}): make it readable by you, or restore it as it was checked, then run vibe deploy again",
+                        Theirs::from(entry.path.as_str())
+                    ),
+                )
+            })?;
         files.push(Carried {
             path: entry.path,
-            on_disk: entry.on_disk,
+            beneath: entry.beneath,
             digest: hashed.digest,
             size: hashed.size,
         });
@@ -706,6 +714,7 @@ fn hashed(
     }
     Ok(Statics {
         not_found,
+        root,
         files,
         source,
     })
@@ -1973,17 +1982,31 @@ async fn send_files(ready: &Ready, id: i64, statics: &Statics) -> Result<StaticO
         .iter()
         .filter(|file| lacking.contains(file.digest.as_str()))
     {
-        let bytes = std::fs::read(&file.on_disk).map_err(|error| {
-            Ending::new(
+        let limit = file.size.saturating_add(1);
+        let bytes = super::static_folder::read_again(&statics.root, &file.beneath, limit)
+            .await
+            .map_err(|error| {
+                Ending::new(
+                    Exit::Failed,
+                    "project-file",
+                    format!(
+                        "the static file {} changed after it was checked and cannot be read as it was ({error}): restore it as it was checked, then run vibe deploy again",
+                        Theirs::from(file.path.as_str())
+                    ),
+                )
+            })?;
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if size != file.size || crate::static_site::Digest::of(&bytes) != file.digest {
+            return Err(Ending::new(
                 Exit::Failed,
                 "project-file",
                 format!(
-                    "the static file {} cannot be read ({error}): make it readable by you, then run vibe deploy again",
-                    Theirs::from(file.path.as_str())
+                    "the static file {} changed after it was checked (it is no longer the {} bytes with its checked SHA-256): restore it as it was checked, then run vibe deploy again",
+                    Theirs::from(file.path.as_str()),
+                    file.size
                 ),
-            )
-        })?;
-        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            ));
+        }
         let reply = client::send_waiting(
             &kept.at(),
             Method::PUT,
