@@ -12,9 +12,9 @@
 -- Every function pins its search path to the catalog (then nothing: no
 -- role of the Application can make a temporary object), and names the
 -- platform's own objects with `vm.`, so that no name a migration or
--- Application SQL could make is found first. No function here reads a
--- table of the Application's, and none calls a function of the
--- Application's: the capture reads only its transition tables and the
+-- Application SQL could make is found first. Only the migration role
+-- reads Application tables for rewrites and attachments. With the
+-- platform's rights the capture reads only its transition tables and the
 -- catalog, and refuses to convert rows while a user-made cast to json
 -- exists (Postgres would call it inside `to_jsonb`).
 --
@@ -234,8 +234,12 @@ SET extra_float_digits = 1
 SET IntervalStyle = 'postgres'
 SET DateStyle = 'ISO, YMD'
 SET bytea_output = 'hex'
+SET lc_monetary = 'C'
 AS $f$
 DECLARE
+    v_relation oid := TG_RELID;
+    v_schema text := TG_TABLE_SCHEMA;
+    v_table text := TG_TABLE_NAME;
     v_who jsonb;
     v_at timestamptz;
     v_key text[];
@@ -254,11 +258,21 @@ BEGIN
     v_who := vm.attached();
     PERFORM vm.capture_guard();
     v_at := pg_catalog.clock_timestamp();
+    -- A partition made during this migration has no independent history
+    -- yet. Use the highest ancestor with history for attribution, key and
+    -- column order. The transition rows themselves are read by name.
+    IF v_who ->> 'actor' = 'migration' AND EXISTS (
+        SELECT FROM vm.rewrite_nodes t WHERE t.relid = TG_RELID AND NOT t.history) THEN
+        v_relation := coalesce(vm.partition_history(TG_RELID), TG_RELID);
+        SELECT ns.nspname, c.relname INTO STRICT v_schema, v_table
+          FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace ns ON ns.oid = c.relnamespace
+         WHERE c.oid = v_relation;
+    END IF;
     SELECT pg_catalog.array_agg(a.attname::text ORDER BY pg_catalog.array_position(i.indkey::int2[], a.attnum))
       INTO v_key
       FROM pg_catalog.pg_index i
       JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
-     WHERE i.indrelid = TG_RELID AND i.indisprimary;
+     WHERE i.indrelid = v_relation AND i.indisprimary;
     -- One test per json or jsonb column: (its name, whether it is JSON null).
     SELECT pg_catalog.string_agg(
                pg_catalog.format('(%L, pg_catalog.%s(vm_row.%I) OPERATOR(pg_catalog.=) %L)',
@@ -269,7 +283,7 @@ BEGIN
                ', ' ORDER BY a.attnum)
       INTO v_tests
       FROM pg_catalog.pg_attribute a
-     WHERE a.attrelid = TG_RELID AND a.attnum > 0 AND NOT a.attisdropped
+     WHERE a.attrelid = v_relation AND a.attnum > 0 AND NOT a.attisdropped
        AND a.atttypid IN ('pg_catalog.json'::pg_catalog.regtype, 'pg_catalog.jsonb'::pg_catalog.regtype);
     IF v_tests IS NOT NULL THEN
         IF TG_OP IN ('INSERT', 'UPDATE') THEN
@@ -288,7 +302,7 @@ BEGIN
     IF TG_OP = 'INSERT' THEN
         INSERT INTO vm.outbox (at, schema_name, table_name, kind, key, old, new, changed,
                                user_id, application, actor, request, migration, json_nulls)
-        SELECT v_at, TG_TABLE_SCHEMA::text, TG_TABLE_NAME::text, 'insert',
+        SELECT v_at, v_schema, v_table, 'insert',
                CASE WHEN v_key IS NULL THEN NULL
                     ELSE (SELECT pg_catalog.jsonb_object_agg(c, r.j -> c) FROM pg_catalog.unnest(v_key) c) END,
                NULL, r.j, NULL,
@@ -301,7 +315,7 @@ BEGIN
     ELSIF TG_OP = 'DELETE' THEN
         INSERT INTO vm.outbox (at, schema_name, table_name, kind, key, old, new, changed,
                                user_id, application, actor, request, migration, json_nulls)
-        SELECT v_at, TG_TABLE_SCHEMA::text, TG_TABLE_NAME::text, 'delete',
+        SELECT v_at, v_schema, v_table, 'delete',
                CASE WHEN v_key IS NULL THEN NULL
                     ELSE (SELECT pg_catalog.jsonb_object_agg(c, r.j -> c) FROM pg_catalog.unnest(v_key) c) END,
                r.j, NULL, NULL,
@@ -315,16 +329,18 @@ BEGIN
         SELECT pg_catalog.array_agg(a.attname::text ORDER BY a.attnum)
           INTO v_columns
           FROM pg_catalog.pg_attribute a
-         WHERE a.attrelid = TG_RELID AND a.attnum > 0 AND NOT a.attisdropped;
+         WHERE a.attrelid = v_relation AND a.attnum > 0 AND NOT a.attisdropped;
         INSERT INTO vm.outbox (at, schema_name, table_name, kind, key, old, new, changed,
                                user_id, application, actor, request, migration, json_nulls)
-        SELECT v_at, TG_TABLE_SCHEMA::text, TG_TABLE_NAME::text, 'update',
+        SELECT v_at, v_schema, v_table, 'update',
                CASE WHEN v_key IS NULL THEN NULL
                     ELSE (SELECT pg_catalog.jsonb_object_agg(c, o.j -> c) FROM pg_catalog.unnest(v_key) c) END,
                o.j, n.j,
                (SELECT coalesce(pg_catalog.jsonb_agg(u.c ORDER BY u.p), '[]'::jsonb)
                   FROM pg_catalog.unnest(v_columns) WITH ORDINALITY u(c, p)
-                 WHERE (o.j -> u.c) IS DISTINCT FROM (n.j -> u.c)
+                 -- JSONB equality ignores numeric scale. Compare the
+                 -- recorded spelling, even under a nondeterministic collation.
+                 WHERE (o.j -> u.c)::text COLLATE "C" IS DISTINCT FROM (n.j -> u.c)::text
                     OR (v_old_nulls -> (o.i - 1)::integer ? u.c)
                        IS DISTINCT FROM (v_new_nulls -> (o.i - 1)::integer ? u.c)),
                v_who ->> 'user_id', v_who ->> 'application', v_who ->> 'actor',
@@ -378,10 +394,9 @@ $f$;
 -- rights, which may make triggers on the migration role's tables through
 -- its inheriting membership; a table of another role's (a superuser made
 -- it there) is left as it is, and `vm.capture_problems()` names it.
--- Called by the host after each migration, inside the migrations'
--- transaction, and when the capture is put back; answers how many
--- triggers it made.
-CREATE OR REPLACE FUNCTION vm.capture_new_tables() RETURNS integer
+-- Install on just the partitions discovered after a statement, or on
+-- all tables (NULL) at migration end or when restoring the capture.
+CREATE OR REPLACE FUNCTION vm.install_capture(p_tables oid[]) RETURNS integer
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER PARALLEL UNSAFE
 SET search_path = pg_catalog, pg_temp
 AS $f$
@@ -402,6 +417,7 @@ BEGIN
            AND n.nspname <> 'vm' AND n.nspname <> 'information_schema'
            AND pg_catalog.left(n.nspname, 3) <> 'pg_'
            AND pg_catalog.pg_has_role(c.relowner, 'USAGE')
+           AND (p_tables IS NULL OR c.oid = ANY (p_tables))
            AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger t
                             WHERE t.tgrelid = c.oid AND t.tgname = 'vm_capture_' || e.event)
          ORDER BY c.oid, e.event
@@ -413,6 +429,40 @@ BEGIN
         v_made := v_made + 1;
     END LOOP;
     RETURN v_made;
+END
+$f$;
+
+-- Remember the same catalog facts as capture_state for a partition
+-- whose triggers did not exist at the start of the migration.
+CREATE OR REPLACE FUNCTION vm.capture_stamp(p_table oid) RETURNS text
+LANGUAGE sql STABLE PARALLEL UNSAFE
+SET search_path = pg_catalog, pg_temp
+AS $f$
+SELECT coalesce((SELECT pg_catalog.string_agg(
+                            pg_catalog.format('%s|%s|%s|%s|%s', g.tgname, g.oid, g.xmin, g.ctid, g.tgenabled),
+                            ';' ORDER BY g.oid)
+                   FROM pg_catalog.pg_trigger g
+                  WHERE g.tgrelid = p_table
+                    AND g.tgname LIKE 'vm\_capture\_%'), '')
+$f$;
+
+CREATE OR REPLACE FUNCTION vm.capture_new_tables() RETURNS integer
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER PARALLEL UNSAFE
+SET search_path = pg_catalog, pg_temp
+AS $f$
+DECLARE
+    v_changed oid;
+BEGIN
+    SELECT t.relid INTO v_changed
+      FROM vm.rewrite_nodes t JOIN pg_catalog.pg_class c ON c.oid = t.relid
+     WHERE NOT t.history AND t.stamp IS DISTINCT FROM vm.capture_stamp(t.relid)
+     LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = 'VM004', MESSAGE = pg_catalog.format(
+            'a Change history capture trigger of the new partition %s was changed during the migration',
+            v_changed::pg_catalog.regclass);
+    END IF;
+    RETURN vm.install_capture(NULL);
 END
 $f$;
 
@@ -1090,7 +1140,9 @@ $f$;
 -- rewrite of a table whose rows cannot be paired; VM006 row security that
 -- applies to a rewrite's reading.
 --
--- `vm.rewrite_nodes`: `history`, whether the table was there when the
+-- `vm.rewrite_nodes`: `stamp`, the trigger tuples checked at migration
+-- end for a partition first seen during the migration (the host has the
+-- other tables' tuples); `history`, whether the table was there when the
 -- migration began (a partition made by the migration is not, until the
 -- next migration); `node`, its file node when last looked at (none for a
 -- partitioned table); `kids`, a partitioned table's partitions when last
@@ -1119,6 +1171,20 @@ CREATE UNLOGGED TABLE IF NOT EXISTS vm.rewrite_nodes (
     history boolean NOT NULL,
     kids oid[]
 );
+ALTER TABLE vm.rewrite_nodes ADD COLUMN IF NOT EXISTS stamp text;
+
+-- A new partition belongs to the highest ancestor that already had
+-- history when the migration began. A detached subtree can have none.
+CREATE OR REPLACE FUNCTION vm.partition_history(p_table oid) RETURNS oid
+LANGUAGE sql STABLE PARALLEL UNSAFE
+SET search_path = pg_catalog, pg_temp
+AS $f$
+SELECT t.relid
+  FROM pg_catalog.pg_partition_ancestors(p_table) WITH ORDINALITY a(id, depth)
+  JOIN vm.rewrite_nodes t ON t.relid = a.id AND t.history
+ ORDER BY a.depth DESC LIMIT 1
+$f$;
+
 CREATE UNLOGGED TABLE IF NOT EXISTS vm.rewrite_columns (
     relid oid NOT NULL,
     phase smallint NOT NULL,
@@ -1292,6 +1358,8 @@ AS $f$
 DECLARE
     v_moved oid[];
     v_made oid[] := '{}';
+    v_new oid[] := '{}';
+    v_attached oid[] := '{}';
     v_tops oid[] := '{}';
     v_table oid;
     v_up oid;
@@ -1346,8 +1414,13 @@ BEGIN
              WHERE c.oid = v_table AND c.relispartition AND c.relkind IN ('r', 'p')
             RETURNING vm.rewrite_nodes.node, vm.rewrite_nodes.kids INTO v_node, v_kids;
             IF FOUND THEN
+                v_new := v_new || v_table;
                 IF v_node <> v_table THEN
                     v_made := v_made || v_table;
+                ELSIF v_kids IS NULL AND pg_catalog.pg_relation_size(v_table) > 0 THEN
+                    -- Without a rewrite, only a nonempty heap could bring
+                    -- rows in. Read that leaf alone, once, as the invoker.
+                    v_attached := v_attached || v_table;
                 END IF;
                 IF v_kids IS NOT NULL THEN
                     v_next := v_next || v_kids;
@@ -1356,6 +1429,11 @@ BEGIN
         END LOOP;
         v_todo := v_next;
     END LOOP;
+    IF pg_catalog.cardinality(v_new) > 0 THEN
+        PERFORM vm.install_capture(v_new);
+        UPDATE vm.rewrite_nodes t SET stamp = vm.capture_stamp(t.relid)
+         WHERE t.relid = ANY (v_new);
+    END IF;
     UPDATE vm.rewrite_mark m SET inherits = vm.rewrite_inherits()
      WHERE m.inherits IS DISTINCT FROM vm.rewrite_inherits();
     FOREACH v_table IN ARRAY v_moved || v_made LOOP
@@ -1373,11 +1451,16 @@ BEGIN
             v_tops := v_tops || v_best;
         END IF;
     END LOOP;
+    -- A root already read for a rewrite includes all its incoming rows.
+    -- Other attachments need no before image and no learning run: `read`
+    -- tells the host it can proceed directly to rewrite_record_after.
     RETURN QUERY
     SELECT t.relid, t.s, t.n,
-           EXISTS (SELECT FROM vm.rewrite_columns k WHERE k.relid = t.relid AND k.phase = 0)
+           NOT t.history OR EXISTS (SELECT FROM vm.rewrite_columns k WHERE k.relid = t.relid AND k.phase = 0)
       FROM vm.rewrite_nodes t
      WHERE t.relid = ANY (v_tops)
+        OR (t.relid = ANY (v_attached) AND vm.partition_history(t.relid) IS NOT NULL
+            AND vm.partition_history(t.relid) <> ALL (v_tops))
      ORDER BY t.s, t.n;
 END
 $f$;
@@ -1407,6 +1490,40 @@ BEGIN
 END
 $f$;
 
+-- No before image exists for a new leaf. Write its rows in the reader's
+-- bounded batches without staging a copy or pairing them by a key.
+CREATE OR REPLACE FUNCTION vm.record_attachment(p_who jsonb, p_root oid,
+                                                p_rows jsonb[], p_nulls jsonb[])
+RETURNS integer
+LANGUAGE plpgsql VOLATILE PARALLEL UNSAFE
+SET search_path = pg_catalog, pg_temp
+AS $f$
+DECLARE
+    v_schema text;
+    v_table text;
+    v_key text[];
+    v_at timestamptz := pg_catalog.clock_timestamp();
+    v_made integer;
+BEGIN
+    SELECT ns.nspname, c.relname INTO STRICT v_schema, v_table
+      FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace ns ON ns.oid = c.relnamespace
+     WHERE c.oid = p_root;
+    SELECT pg_catalog.array_agg(a.attname::text) INTO v_key
+      FROM pg_catalog.pg_index i
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+     WHERE i.indrelid = p_root AND i.indisprimary;
+    INSERT INTO vm.outbox (at, schema_name, table_name, kind, key, new,
+                           user_id, application, actor, migration, json_nulls)
+    SELECT v_at, v_schema, v_table, 'insert',
+           (SELECT pg_catalog.jsonb_object_agg(c, x.j -> c) FROM pg_catalog.unnest(v_key) c),
+           x.j, p_who ->> 'user_id', p_who ->> 'application', p_who ->> 'actor',
+           p_who ->> 'migration', vm.json_nulls(NULL, x.n)
+      FROM ROWS FROM (pg_catalog.unnest(p_rows), pg_catalog.unnest(p_nulls)) x(j, n);
+    GET DIAGNOSTICS v_made = ROW_COUNT;
+    RETURN v_made;
+END
+$f$;
+
 -- Keeps what a reading `p_phase` (0 before the statement, 1 after) of
 -- the table `p_relid` read. Without rows, it begins: the table's columns
 -- as the reading sees them (number, name, whether virtual, place in the
@@ -1421,8 +1538,19 @@ SET search_path = pg_catalog, pg_temp
 AS $f$
 DECLARE
     v_made integer;
+    v_who jsonb := vm.rewrite_who(p_token);
+    v_root oid;
 BEGIN
-    PERFORM vm.rewrite_who(p_token);
+    IF p_phase = 1 AND EXISTS (SELECT FROM vm.rewrite_nodes t WHERE t.relid = p_relid AND NOT t.history) THEN
+        v_root := vm.partition_history(p_relid);
+        IF v_root IS NULL THEN
+            RAISE EXCEPTION USING ERRCODE = 'VM001', MESSAGE = 'the partition has no table with history';
+        END IF;
+        IF p_rows IS NULL THEN
+            RETURN 0;
+        END IF;
+        RETURN vm.record_attachment(v_who, v_root, p_rows, p_nulls);
+    END IF;
     IF p_rows IS NULL THEN
         IF NOT EXISTS (SELECT FROM vm.rewrite_nodes t WHERE t.relid = p_relid AND t.history) THEN
             RAISE EXCEPTION USING ERRCODE = 'VM001',
@@ -1574,8 +1702,9 @@ BEGIN
 END
 $f$;
 
--- After a statement that rewrote the tables `p_relids` (each read before
--- it): their rows read again, as the migration role, and recorded.
+-- After a statement: read each rewritten root again, or an attached leaf
+-- for the first time, as the migration role. A leaf's rows are recorded
+-- during the reading, so rewrite_record returns NULL for those.
 -- Answers how many entries.
 CREATE OR REPLACE FUNCTION vm.rewrite_record_after(p_token text, p_relids oid[])
 RETURNS bigint
@@ -1584,11 +1713,12 @@ SET search_path = pg_catalog, pg_temp
 AS $f$
 DECLARE
     v_root oid;
+    v_read bigint;
     v_made bigint := 0;
 BEGIN
     FOREACH v_root IN ARRAY p_relids LOOP
-        PERFORM vm.rewrite_read(p_token, v_root, 1::smallint);
-        v_made := v_made + vm.rewrite_record(p_token, v_root);
+        v_read := vm.rewrite_read(p_token, v_root, 1::smallint);
+        v_made := v_made + coalesce(vm.rewrite_record(p_token, v_root), v_read);
     END LOOP;
     RETURN v_made;
 END
@@ -1618,6 +1748,10 @@ DECLARE
     v_changed text;
     v_made bigint;
 BEGIN
+    -- A new leaf's reading already recorded every row in rewrite_keep.
+    IF EXISTS (SELECT FROM vm.rewrite_nodes t WHERE t.relid = p_relid AND NOT t.history) THEN
+        RETURN NULL;
+    END IF;
     IF NOT EXISTS (SELECT FROM vm.rewrite_columns k WHERE k.relid = p_relid AND k.phase = 0)
        OR NOT EXISTS (SELECT FROM vm.rewrite_columns k WHERE k.relid = p_relid AND k.phase = 1) THEN
         RAISE EXCEPTION USING ERRCODE = 'VM001',
