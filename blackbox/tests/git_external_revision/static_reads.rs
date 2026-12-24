@@ -26,6 +26,23 @@ enum Change {
     DirectorySymlink,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WalkChange {
+    Grow,
+    Shrink,
+}
+
+#[cfg(target_os = "linux")]
+impl WalkChange {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Grow => "grow",
+            Self::Shrink => "shrink",
+        }
+    }
+}
+
 impl Change {
     fn label(self) -> &'static str {
         match self {
@@ -82,13 +99,13 @@ fn a_static_file_beneath_a_linked_directory_after_checking_refuses_put() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_static_file_grown_after_the_folder_walk_is_refused_as_project_file() {
-    walk::run_walk_change_case("grow", LONGER);
+    walk::run_walk_change_case(WalkChange::Grow, LONGER);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn a_static_file_shrunk_after_the_folder_walk_is_refused_as_project_file() {
-    walk::run_walk_change_case("shrink", SHORTER);
+    walk::run_walk_change_case(WalkChange::Shrink, SHORTER);
 }
 
 #[cfg(target_os = "linux")]
@@ -168,57 +185,6 @@ mod walk {
         };
     }
 
-    fn drain_inotify(
-        inotify: &OwnedFd,
-        first_wd: i32,
-        target_wd: i32,
-        phase: &mut WalkPhase,
-        count: &mut usize,
-    ) {
-        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
-        let mut reader = inotify::Reader::new(inotify, &mut buf);
-        loop {
-            match reader.next() {
-                Ok(event) => {
-                    *count += 1;
-                    if *count > MAX_WALK_EVENTS {
-                        *phase = WalkPhase::Miss("inotify event bound exceeded");
-                        break;
-                    }
-                    let wd = event.wd();
-                    let flags = event.events();
-                    if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
-                        advance(phase, InotifyEvent::Overflow);
-                    } else if wd == first_wd && flags.contains(ReadFlags::ACCESS) {
-                        advance(phase, InotifyEvent::FirstAccess);
-                    } else if wd == target_wd {
-                        let modify = flags.contains(ReadFlags::MODIFY);
-                        let open = flags.contains(ReadFlags::OPEN);
-                        let event = if modify && open {
-                            InotifyEvent::Ambiguous
-                        } else if modify {
-                            InotifyEvent::TargetModify
-                        } else if open {
-                            InotifyEvent::TargetOpen
-                        } else {
-                            continue;
-                        };
-                        advance(phase, event);
-                    }
-                    if matches!(phase, WalkPhase::Miss(_)) {
-                        break;
-                    }
-                }
-                Err(Errno::INTR) => continue,
-                Err(error) if error == Errno::AGAIN || error == Errno::WOULDBLOCK => break,
-                Err(_) => {
-                    *phase = WalkPhase::Miss("inotify read failed");
-                    break;
-                }
-            }
-        }
-    }
-
     struct WatchQueue {
         inotify: OwnedFd,
         first_wd: i32,
@@ -252,7 +218,49 @@ mod walk {
                 phase,
                 events,
             } = self;
-            drain_inotify(inotify, *first_wd, *target_wd, phase, events);
+            let (first_wd, target_wd) = (*first_wd, *target_wd);
+            let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+            let mut reader = inotify::Reader::new(&*inotify, &mut buf);
+            loop {
+                match reader.next() {
+                    Ok(event) => {
+                        *events += 1;
+                        if *events > MAX_WALK_EVENTS {
+                            *phase = WalkPhase::Miss("inotify event bound exceeded");
+                            break;
+                        }
+                        let wd = event.wd();
+                        let flags = event.events();
+                        if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
+                            advance(phase, InotifyEvent::Overflow);
+                        } else if wd == first_wd && flags.contains(ReadFlags::ACCESS) {
+                            advance(phase, InotifyEvent::FirstAccess);
+                        } else if wd == target_wd {
+                            let modify = flags.contains(ReadFlags::MODIFY);
+                            let open = flags.contains(ReadFlags::OPEN);
+                            let event = if modify && open {
+                                InotifyEvent::Ambiguous
+                            } else if modify {
+                                InotifyEvent::TargetModify
+                            } else if open {
+                                InotifyEvent::TargetOpen
+                            } else {
+                                continue;
+                            };
+                            advance(phase, event);
+                        }
+                        if matches!(phase, WalkPhase::Miss(_)) {
+                            break;
+                        }
+                    }
+                    Err(Errno::INTR) => continue,
+                    Err(error) if error == Errno::AGAIN || error == Errno::WOULDBLOCK => break,
+                    Err(_) => {
+                        *phase = WalkPhase::Miss("inotify read failed");
+                        break;
+                    }
+                }
+            }
         }
 
         fn wait_for_first(&mut self, within: Duration) -> Result<(), String> {
@@ -282,7 +290,7 @@ mod walk {
         id: i64,
     }
 
-    pub(super) fn run_walk_change_case(mode: &str, changed: &[u8]) {
+    pub(super) fn run_walk_change_case(change: WalkChange, changed: &[u8]) {
         assert_eq!(ORIGINAL.len(), SAME_LENGTH.len());
         assert!(LONGER.len() > ORIGINAL.len());
         assert!(SHORTER.len() < ORIGINAL.len());
@@ -300,9 +308,9 @@ mod walk {
         assert_eq!(names.last().copied(), Some(INOTIFY_TARGET));
         let mut misses = Vec::new();
         for attempt in 1..=MAX_WALK_ATTEMPTS {
-            match run_walk_attempt(mode, changed, attempt, &files) {
+            match run_walk_attempt(change, changed, attempt, &files) {
                 Ok(hit) => {
-                    assert_walk_hit(mode, changed, hit);
+                    assert_walk_hit(change, changed, hit);
                     return;
                 }
                 Err(reason) => misses.push(format!("attempt {attempt}: {reason}")),
@@ -326,21 +334,24 @@ mod walk {
         files
     }
 
-    fn mutate_walk_target(target: &mut fs::File, mode: &str, changed: &[u8]) {
-        match mode {
-            "grow" => {
-                target.seek(SeekFrom::Start(0)).unwrap();
-                target.write_all(changed).unwrap();
+    impl WalkChange {
+        fn mutate(self, target: &mut fs::File, changed: &[u8]) {
+            match self {
+                Self::Grow => {
+                    target.seek(SeekFrom::Start(0)).unwrap();
+                    target.write_all(changed).unwrap();
+                }
+                Self::Shrink => {
+                    target
+                        .set_len(u64::try_from(changed.len()).unwrap())
+                        .unwrap();
+                }
             }
-            "shrink" => {
-                target.set_len(changed.len() as u64).unwrap();
-            }
-            _ => unreachable!(),
         }
     }
 
     fn run_walk_attempt(
-        mode: &str,
+        change: WalkChange,
         changed: &[u8],
         attempt: usize,
         files: &[File],
@@ -352,7 +363,7 @@ mod walk {
             created["application_id"].as_i64().unwrap()
         };
         let project = static_project(
-            &format!("static-walk-{mode}-{attempt}"),
+            &format!("static-walk-{}-{attempt}", change.label()),
             APP,
             Some(STATIC_PUBLIC),
             files,
@@ -401,7 +412,7 @@ mod walk {
         let mut running = machine.spawn_into_files(&cwd, &args, &[("PATH", &path)]);
         let deadline = Instant::now() + WALK_BOUND;
         queue.wait_for_first(deadline.saturating_duration_since(Instant::now()))?;
-        mutate_walk_target(&mut target_file, mode, changed);
+        change.mutate(&mut target_file, changed);
         queue.phase = WalkPhase::Mutated;
         let left = deadline.saturating_duration_since(Instant::now());
         let (last_phase, _ended) = blackbox::wait::poll_until(
@@ -442,7 +453,7 @@ mod walk {
         })
     }
 
-    fn assert_walk_hit(mode: &str, changed: &[u8], hit: WalkHit) {
+    fn assert_walk_hit(change: WalkChange, changed: &[u8], hit: WalkHit) {
         let WalkHit {
             vm,
             run,
@@ -453,24 +464,29 @@ mod walk {
         assert_preparation_change_message(&message, INOTIFY_TARGET);
         assert!(
             events.is_empty(),
-            "{mode}: expected no Source publication, static PUT or Version, got {events:?}\n{}",
+            "{}: expected no Source publication, static PUT or Version, got {events:?}\n{}",
+            change.label(),
             run.describe()
         );
         let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
         let current = owner.application(APP);
         assert_eq!(
-            current["application_id"], id,
-            "{mode}: the existing Application was replaced"
+            current["application_id"],
+            id,
+            "{}: the existing Application was replaced",
+            change.label()
         );
         assert!(
             owner.versions(APP).is_empty(),
-            "{mode}: a Version was stored"
+            "{}: a Version was stored",
+            change.label()
         );
         let pushes = owner.get(PUSHES).expect_status(200).json();
         assert_eq!(
             pushes["pushes"],
             json!([]),
-            "{mode}: a push was recorded: {pushes}"
+            "{}: a push was recorded: {pushes}",
+            change.label()
         );
         let original = File::new(INOTIFY_TARGET, WALK_ORIGINAL);
         let changed_file = File::new(INOTIFY_TARGET, changed);
@@ -479,7 +495,8 @@ mod walk {
         assert_eq!(
             missing,
             vec![original.sha256(), changed_file.sha256()],
-            "{mode}: a static file was stored on the installation"
+            "{}: a static file was stored on the installation",
+            change.label()
         );
     }
 
