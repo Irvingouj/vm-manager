@@ -189,6 +189,8 @@ For an agent that supports MCP over standard input and output, set its server co
 
 The agent can list Builder commands as tools. For example, call `vibe_resources` without arguments or `vibe_request` with `{"args":["/","--as","builder"]}`. Give each argument its own string and omit `--json`. Read the command's JSON in the text result, including the reason and next step when `isError` is true.
 
+As a Contributor, call `vibe_drift` with `{"args":["my-app"]}` to compare the serving Version of `my-app` with the latest pulls. A current Grant is required to see change details. Administrator commands are unavailable through MCP.
+
 Use inline `--data` for requests and take snapshots of logs. A `vibe_dev` call returns the listening event; disconnect to stop that local run. Wait for each call before starting the next. If generation or deployment stops for data loss, show the Builder exactly what would be lost and obtain explicit agreement for that operation before passing `--allow-data-loss`.
 
 ## 6. Make a project

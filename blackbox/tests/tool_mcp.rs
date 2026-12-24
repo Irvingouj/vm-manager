@@ -18,7 +18,7 @@ use blackbox::project::{
     KillOnDrop, NOTES_SCHEMA_TS, check, help_commands, pids_in, sql_files, stand_ins,
     still_running_after,
 };
-use blackbox::scenario::READERS;
+use blackbox::scenario::{READERS, RESOURCE, Scenario};
 use blackbox::structure::{STOCK, Stock, assert_no_grant_message, pull_into, pull_project};
 use blackbox::tool::{
     Machine, Run, Running, TOOL_TIMEOUT, refs, sign_in_args, signed_in_as, windows_in,
@@ -254,6 +254,8 @@ fn discovery_matches_every_builder_command_and_only_those_commands() {
     ] {
         assert!(expected.contains(name));
     }
+    assert!(names.contains("vibe_drift"));
+    assert!(!names.contains("vibe_admin_drift"));
     assert_eq!(names, expected);
     client.finish();
 }
@@ -495,6 +497,88 @@ fn check_and_local_request_match_the_shell_and_only_inline_bodies_are_allowed() 
     assert_eq!(
         requested.json()["body"],
         inline.strip_prefix("--data=").unwrap()
+    );
+    client.finish();
+}
+
+#[test]
+fn contributor_drift_matches_the_shell_with_and_without_a_current_grant() {
+    let scenario = Scenario::ready();
+    scenario.grant(RESOURCE, deploy::BUILDERS, "read");
+    let machine = deploy::signed_in(&scenario.vm);
+    let name = "agent-drift";
+    let project = deploy::deploy_project("mcp-drift", name);
+    project.write(
+        "manifest.ts",
+        &blackbox::local::declaring(name, &[(RESOURCE, "read")]),
+    );
+    project.write("src/index.ts", deploy::READS_INCIDENTS_TS);
+    pull_into(&machine, &project.dir, RESOURCE);
+    commit_all(&project.dir, "Read incidents");
+    deploy::deploy_ok(&machine, &project.dir);
+    scenario
+        .db
+        .superuser()
+        .batch("ALTER TABLE incidents ADD COLUMN district text");
+    pull_into(&machine, &project.dir, RESOURCE);
+
+    let mut client = Client::ready(&machine);
+    client.secret = Some(machine.kept_credential(&scenario.vm));
+    let admin = client.rpc(
+        "tools/call",
+        &json!({"name":"vibe_admin_drift","arguments":{}}),
+    );
+    assert_eq!(admin["error"]["code"], -32602, "{admin}");
+    let report = || machine.run(&["drift", name, "--json"]).ok_json();
+    let full = report();
+    assert_eq!(full["entries"][0]["changes"][0]["column"], "district");
+    assert_eq!(client.ok("vibe_drift", &[name]), full);
+
+    blackbox::resources::revoke(&scenario.admin(), RESOURCE, deploy::BUILDERS).expect_status(200);
+    let hidden = report();
+    assert_eq!(hidden["entries"][0]["resource"], RESOURCE);
+    assert_eq!(hidden["entries"][0]["changes"], Value::Null);
+    assert_eq!(client.ok("vibe_drift", &[name]), hidden);
+    client.finish();
+}
+
+#[test]
+fn a_real_migration_timeout_preserves_the_serving_version_and_the_mcp_session() {
+    let vm = vm();
+    let machine = deploy::signed_in(&vm);
+    let name = "agent-timeout";
+    let project = deploy::deploy_project("mcp-timeout", name);
+    let first = deploy::deploy_ok(&machine, &project.dir);
+    assert_eq!(first.version, 1);
+    // Separate statements stay within each statement's limit. Even if
+    // the shared deadline is missing the seven pauses total 49 seconds.
+    let sql = ["SELECT pg_sleep(7);"; 7].join("\n--> statement-breakpoint\n");
+    deploy::hand_written(&machine, &project, "seven_pauses", &sql);
+    commit_all(&project.dir, "Exceed the shared migration limit");
+    let mut client = Client::ready(&machine);
+    client.secret = Some(machine.kept_credential(&vm));
+    let result = client.refused("vibe_deploy", &["--project", project.dir.to_str().unwrap()]);
+    let error = &result["error"];
+    assert_eq!(error["reason"], "migration-timed-out", "{result}");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("45")),
+        "{result}"
+    );
+    assert!(
+        vm.records().iter().any(|record| {
+            record["event"] == "request"
+                && record["method"] == "POST"
+                && record["path"] == "/v1/applications/agent-timeout/versions"
+                && record["status"] == 422
+        }),
+        "the installation must have answered the deployment with HTTP 422"
+    );
+    assert_eq!(versions_of(&vm, name), (1, json!(1)));
+    assert_eq!(
+        client.ok("vibe_show", &[name]),
+        machine.run(&["show", name, "--json"]).ok_json()
     );
     client.finish();
 }

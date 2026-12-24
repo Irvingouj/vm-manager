@@ -2,6 +2,17 @@
 
 These are the notes of changes on `main` that no release has shipped yet. When the next release is made, they move into `docs/releases/v<version>.md` (which `scripts/release-check.sh` requires) and this file is left with this heading and paragraph only (`docs/releasing.md`, step 3).
 
+## Builder commands through MCP
+
+Coding agents can now start `vibe mcp` over standard input and output.
+It uses the Builder's existing tool sign-in. [Connect the agent](../getting-started.md#connect-a-coding-agent-through-mcp)
+from a trusted project without putting credentials in its configuration.
+
+`vibe_drift` shows the Contributor's report. Administrator commands stay
+outside MCP. A refused command returns its JSON reason and message, including
+`migration-timed-out` on deployment. Generation and deployment each stop
+for data loss. Ask the Builder before confirming either operation.
+
 ## Shared database drift and platform database step 28
 
 Take a [cold backup](../../deploy/README.md#backing-up-and-restoring) before

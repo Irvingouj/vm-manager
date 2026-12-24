@@ -1426,6 +1426,13 @@ show the Builder exactly what would be lost and ask before passing it
 unless they already explicitly agreed. Generation and deployment each stop
 independently. A refusal leaves the session usable.
 
+`vibe_drift` takes the Application name and returns the Contributor's
+report with the same Grant checks as `vibe drift`. `vibe_admin_drift`
+is neither listed nor callable. When the installation answers deployment
+with `422 migration-timed-out`, `vibe_deploy` returns a tool error with
+that reason and the message naming the 45-second limit. The previous
+Version keeps serving.
+
 ```
 vibe pull <resource> [--project <directory>] [--json]
 ```
