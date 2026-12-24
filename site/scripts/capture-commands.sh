@@ -18,6 +18,8 @@ cmd() {
   printf 'Every command of the tool `vibe` %s, as `vibe <command> --help` prints it. `vibe --help` lists them all; that list and the exit codes are at the end of this page.\n' "$("$B" --version | head -n 1 | cut -d' ' -f2)"
   sec "Signing in"
   for c in sign-in sign-out whoami; do cmd "$c"; done
+  sec "The agent interface"
+  cmd mcp
   sec "Making an Application"
   for c in new docs check generate; do cmd "$c"; done
   cmd sdk; cmd sdk update

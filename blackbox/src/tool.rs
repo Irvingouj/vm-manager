@@ -321,7 +321,9 @@ impl Machine {
         self.spawn_with_input(cwd, args, env, Stdio::null())
     }
 
-    fn spawn_with_input(
+    /// Like `spawn_into_files`, keeping the caller's input stream for an
+    /// interactive session. Closing its writer delivers EOF to the tool.
+    pub fn spawn_with_input(
         &self,
         cwd: &Path,
         args: &[&str],

@@ -2,6 +2,35 @@
 
 These are the notes of changes on `main` that no release has shipped yet. When the next release is made, they move into `docs/releases/v<version>.md` (which `scripts/release-check.sh` requires) and this file is left with this heading and paragraph only (`docs/releasing.md`, step 3).
 
+## Change history and own database upgrades
+
+At startup the platform upgrades own databases to form 5. Take a
+[cold backup](../../deploy/README.md#backing-up-and-restoring) before
+upgrading. Ordinary tables now pair each update's old and new values
+directly, even when every key changes. Bulk updates need temporary disk
+space proportional to the rows changed. Existing history is preserved.
+
+For partitioned tables, split partition creation, attachment and writes
+into separate migration statements. Direct writes to a new partition
+inside the same `DO` block can go unrecorded. Multi-row partition updates
+still lack a reliable guarantee that old and new values are paired correctly.
+
+Identity setup now shares the statement deadline for a single own database
+operation. Read-write transactions allocate a transaction ID even when
+they change no rows. Use read-only transactions for reads and monitor
+[transaction ID age and autovacuum](../adr/0017-the-change-history-is-kept-out-of-a-contributors-reach.md#addendum-the-transaction-key-in-form-5).
+
+## Builder commands through MCP
+
+Coding agents can now start `vibe mcp` over standard input and output.
+It uses the Builder's existing tool sign-in. [Connect the agent](../getting-started.md#connect-a-coding-agent-through-mcp)
+from a trusted project without putting credentials in its configuration.
+
+`vibe_drift` shows the Contributor's report. Administrator commands stay
+outside MCP. A refused command returns its JSON reason and message, including
+`migration-timed-out` on deployment. Generation and deployment each stop
+for data loss. Ask the Builder before confirming either operation.
+
 ## Shared database drift and platform database step 28
 
 Take a [cold backup](../../deploy/README.md#backing-up-and-restoring) before

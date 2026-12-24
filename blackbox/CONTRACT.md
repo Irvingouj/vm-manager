@@ -559,8 +559,12 @@ Every table an Application's migrations make, in any schema but `vm`, is capture
 | `migration` | `text` | For `migration`: the migration's name. Null otherwise. |
 
 - A statement that changes many rows leaves one history row per changed row. A row changed because of another (a cascading delete, an `ON CONFLICT DO UPDATE`) is recorded like any other, under the same identity.
+- For an `UPDATE`, `old` and `new` belong to the same row even when every primary key changes or the table has no key. `changed` compares the text of each recorded JSONB value byte for byte (chosen by the agent), distinguishing SQL null from JSON null. Thus `numeric` `1.0` to `1.00` changes the column. A migration's table rewrite has its own comparison below. Capture uses `lc_monetary = 'C'` even when the writer sets another locale.
+- An insert, update or delete through a partitioned table is recorded once under that table. Moving a row between partitions is one update with its original key. A partition made under a table with history gets independent capture before the next migration statement, including writes naming the new partition directly. Each row brought into the table by a standalone `ALTER TABLE ... ATTACH PARTITION` of a populated partition made in that migration is one migration insert under the partitioned table, whether or not the partition was written anew before attachment.
+- Known gap in the pairing requirement above: partitioned updates still rely on transition table order, which Postgres does not guarantee. Multi-row updates, including partition moves, can therefore associate the wrong old and new values (issue #204).
+- Inside a `DO` block that creates a partition, a parent insert or move must not acquire an extra insert from the final contents of the leaf. Direct writes to that leaf before the block ends can escape capture (issue #197); the final contents alone cannot reconstruct them.
 - A change that is rolled back leaves no history row; a history row is never left for a change that did not happen.
-- Rows a migration changes in a table that an earlier migration made are recorded with `actor` `migration`, `user_id` the Contributor who sent the Version, the migration's name, and no request. Rows a migration puts into a table it makes itself are not recorded: that table's history begins when the migration ends.
+- Rows a migration changes in a table that an earlier migration made are recorded with `actor` `migration`, `user_id` the Contributor who sent the Version, the migration's name, and no request. Except for partitions of a table with history as above, rows a migration puts into a table it makes itself are not recorded: that table's history begins when the migration ends.
 - The runtime role may read `vm.history` (`SELECT`), so an Application can show its own history through `query`, under the usual limits. Whoever can use the Application can therefore read its history, as ADR 0005 says.
 
 ### A change with no identity fails
@@ -810,6 +814,10 @@ For an Application the platform numbers `n`, with `<p>` the platform database's 
 - `<p>_app_<n>_runtime`: as before.
 - The platform still needs only `CREATEDB` and `CREATEROLE`.
 - An own database in the earlier form (its `vm` owned by `_owner`) is brought to this form when the program starts, before it serves; its history, its keys and its tables' rows are unchanged.
+- This startup check also covers ready own databases from before the `vm` schema existed. With working credentials and an available database, capture is installed before the program listens, without an Application request.
+- In own database form 5, an ordinary, non-partitioned table's update capture includes an `AFTER UPDATE FOR EACH ROW` trigger. Postgres supplies `OLD` and `NEW` as one pair. The platform verifies identity once per statement that updates rows. An update that leaves every value unchanged still records its pair with `changed: []`. Rolling back discards the pairs. Upgrading from form 4 replaces the old capture atomically, preserving existing history; restarting again leaves the triggers intact. The same protection against disabling, renaming or dropping capture applies to the row trigger.
+- For a single own database operation outside an explicit transaction, waiting for the transaction key uses the same statement budget as running the operation. A slow key lookup leaves only the remaining time for the statement. An explicit begin retains its single deadline.
+- The transaction key identifies the backend, transaction and transaction start. In a read-write transaction, even one that writes no rows, it uses the top-level `xid8` allocated during setup. In a read-only transaction it still uses the virtual transaction id and allocates no permanent transaction id. The key remains stable across statements, nested calls and savepoint rollback, including in migrations. The check before commit still applies.
 
 ### What a migration cannot do
 
@@ -847,7 +855,8 @@ Whatever else a migration tries that Postgres refuses to a role without superuse
 
 After the last migration's last statement, and before the commit, the platform makes sure nothing of the migration's can still run, then checks. A broken rule is `migration-refused`:
 
-- `capture-changed`: a capture trigger that existed before one of the Version's migrations (the capture of a table is made at the end of the migration that makes the table) was disabled, dropped or renamed during a later one, **also when it was put back** (disable, change rows, enable). The message names the table. (A migration that drops one and tries to make it again fails at that statement with `42501`, which is `migration-failed`.)
+- `capture-changed`: a capture trigger that existed before one of the Version's migrations was disabled, dropped or renamed during a later one, **also when it was put back** (disable, change rows, enable). The message names the table. (A migration that drops one and tries to make it again fails at that statement with `42501`, which is `migration-failed`.)
+- A new partition under a table with history gets its own capture after the statement that creates or attaches it. Changing those triggers in the same migration, even if restored, fails the migration (`VM004`).
 - `capture-missing`: a table outside `vm` is without its whole capture at the end, or carries another trigger that calls a function of `vm`.
 - `deferrable`: a trigger or a constraint that is `DEFERRABLE`. Their work would run at the commit, after the checks. (A constraint that failed when made immediate is `migration-failed` with its own SQLSTATE.)
 - `json-cast`: a cast from one of the Application's types to `json` or `jsonb` whose function is not Postgres's own. Postgres would call it inside the capture, with the platform's rights.
@@ -1116,6 +1125,8 @@ ADR 0017, third slice. A migration can change every value of a table with no row
 - It is recorded for a table that had history when the migration began (it was made by an earlier migration, of this Version or of an earlier one) and is still there after the statement. A table the same migration made has no such entries, as it has no `structure` entries.
 - A partitioned table's rows are in its partitions: when a statement writes a partition anew, the rows are recorded under the name of the partitioned table at the top, where the Application reads them. "At the top" among the tables that had history when the migration began: when the migration itself puts such a table under a new partitioned table and rewrites it through that one, the rows are recorded under the table's own name. A partition the migration itself made under a partitioned table with history is part of that table: when a statement writes it anew, also the statement that made it, the partitioned table's rows are recorded as above. So is one made at any depth under it (a partition of a partitioned table the migration made under the table with history), and so it is whatever the own database's server has `track_counts` set to. A partition the migration only makes or attaches records no row: only a statement that writes rows anew does. A table with history that the migration attaches under a partitioned table with history is part of that table from then on: when a later statement writes it anew, its rows are recorded under the partitioned table's name. A partition the migration detaches is a table of its own from then on: when a later statement writes it anew, its rows are recorded under its own name. A table that inherits from another (`INHERITS`) is a table of its own: a statement that retypes a column of the parent writes both anew, and each has its own rows' entries under its own name (the parent's rows are those it holds itself, not its children's).
 
+The preceding rule about making or attaching a partition with no row entry covers empty partitions and tables that already had history. A populated partition made in this migration brings in rows as described in “Change history” above.
+
 ### What is recorded
 
 The platform takes the table's rows before the statement and after it, and pairs them by primary key.
@@ -1376,6 +1387,62 @@ The Structure puller (ADR 0003, ADR 0012, ADR 0014). The platform reads a shared
 - No relations are generated in this ticket: `resources/<name>/relations.ts`, when a project has one, is the Builder's.
 
 ### The tool
+
+#### The agent interface (MCP)
+
+`vibe mcp` serves one Coding agent over standard input and output. The
+transport choices here are chosen by the agent (ADR 0006 and ADR 0015).
+Use UTF-8 JSON-RPC 2.0, one object per line, in order. `initialize`
+negotiates `2025-11-25`, `2025-06-18`, `2025-03-26` or `2024-11-05`
+(offer the newest for an unknown version), gives serverInfo and advertises
+tools. Send `notifications/initialized` before discovery or calls. No
+notification gets a reply. Support `ping`. Preserve string and integer ids.
+Malformed JSON, invalid requests, unknown methods and invalid parameters
+use the standard RPC errors without echoing input. Discard a line over
+1 MiB through its newline and resume. Only protocol replies go to stdout.
+
+`tools/list` gives one tool per executable Builder command, including
+nested commands. Use `vibe_` followed by the command path with spaces and
+hyphens changed to underscores (`vibe_go_back`, `vibe_local_reset`).
+Each description explains its use and arguments. No administrator, setup,
+server, engine, recursive MCP or arbitrary command tool. `tools/call` takes
+`name` and optional `arguments`, a closed object with optional `args`, an
+array of individual command arguments after that fixed path. For example
+`vibe_request` takes `{"args":["/","--as","builder"]}`. Never interpret a
+shell string. The adapter supplies JSON output. Use `vibe_logs` for a
+snapshot (no `--follow`). `vibe_dev` returns its listening event and the
+session owns that local run until disconnect. Allow one local run and
+one foreground call per session. End owned work on EOF, including during
+a call. Give child commands closed input and private output, never the
+protocol streams. Limit captured command output to 64 MiB per result;
+stop an overflowing command and return a tool error without partial data.
+Apply option restrictions to parsed command arguments, including equivalent
+spellings, leaving option-like text in a value untouched.
+Manual sign-in (`--no-browser`) needs the terminal's prompt: return a
+usage result directing the Builder there before contacting an installation.
+Accept up to 4,096 arguments. Stop the session on overflow of its 16
+queued lines. Stop a foreground command after 75 minutes, and report
+that its outcome should be checked before a retry.
+
+The result has `content` with one `text` item containing the command's
+JSON object, and `isError` true for a nonzero exit. Command failures,
+invalid command arguments and refusals are tool results. Preserve reason,
+message, contact and details. Reuse the current tool sign-in; accept no
+credential override and never return the credential or raw diagnostics.
+Use only trusted local projects as with the shell tool. A local request
+can take inline data; refuse `--data-file` over MCP to prevent reading the
+credential file as a request body. Keep the same authorization, checks
+and consent as the command. Never supply `--allow-data-loss` automatically:
+show the Builder exactly what would be lost and ask before passing it
+unless they already explicitly agreed. Generation and deployment each stop
+independently. A refusal leaves the session usable.
+
+`vibe_drift` takes the Application name and returns the Contributor's
+report with the same Grant checks as `vibe drift`. `vibe_admin_drift`
+is neither listed nor callable. When the installation answers deployment
+with `422 migration-timed-out`, `vibe_deploy` returns a tool error with
+that reason and the message naming the 45-second limit. The previous
+Version keeps serving.
 
 ```
 vibe pull <resource> [--project <directory>] [--json]

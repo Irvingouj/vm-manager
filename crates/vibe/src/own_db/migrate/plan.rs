@@ -1,8 +1,6 @@
 //! Keep each statement attached to the SQL the parser checked. The
 //! transaction can only select a suffix of this same Version's plan.
 
-use std::ops::Range;
-
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -20,7 +18,7 @@ pub(super) struct Plan<'m> {
 pub(super) struct Checked<'m> {
     position: usize,
     migration: &'m Migration,
-    statements: Vec<Range<usize>>,
+    statements: Vec<migration_text::CheckedStatement>,
 }
 
 impl<'m> Checked<'m> {
@@ -37,7 +35,8 @@ impl<'m> Checked<'m> {
     pub(super) fn statements(&self) -> impl Iterator<Item = Result<Statement<'_>, Problem>> {
         self.statements
             .iter()
-            .map(|range| {
+            .map(|statement| {
+                let range = &statement.range;
                 let sql =
                     self.migration.sql.get(range.clone()).ok_or_else(|| {
                         Problem::internal(steps::MIGRATE.said(
@@ -47,11 +46,13 @@ impl<'m> Checked<'m> {
                 Ok(Statement {
                     sql,
                     line: Some(range.start),
+                    kind: statement.kind,
                 })
             })
             .chain([Ok(Statement {
                 sql: "SET CONSTRAINTS ALL IMMEDIATE",
                 line: None,
+                kind: migration_text::StatementKind::Other,
             })])
     }
 }
@@ -59,6 +60,7 @@ impl<'m> Checked<'m> {
 pub(super) struct Statement<'m> {
     sql: &'m str,
     line: Option<usize>,
+    pub(super) kind: migration_text::StatementKind,
 }
 
 impl<'m> Statement<'m> {
@@ -214,7 +216,7 @@ async fn parse(
     databases: &OwnDatabases,
     pending: &[Migration],
     deadline: Instant,
-) -> Result<Vec<Vec<Range<usize>>>, Problem> {
+) -> Result<Vec<Vec<migration_text::CheckedStatement>>, Problem> {
     ensure_time(deadline)?;
     // A blocking parser needs its own text. Only SQL crosses the
     // thread boundary. The names, digests and original SQL stay here.
@@ -236,7 +238,7 @@ async fn parse(
                 if done.is_closed() {
                     return;
                 }
-                match migration_text::statements(&sql) {
+                match migration_text::checked_statements(&sql) {
                     Ok(statements) => ranges.push(statements),
                     Err(refusal) => {
                         drop(done.send(Err((index, refusal))));
