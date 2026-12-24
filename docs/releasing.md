@@ -18,6 +18,24 @@ A release is the image on GitHub's container registry and a GitHub release with 
 5. Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and the test files that touch what the release changes (`AGENTS.md`, "The loop for every ticket", step 6). The whole gate (`scripts/gate.sh`) and the install gate (`scripts/install-gate.sh`) are run only when the product owner asks. Say in the notes what was run.
 6. Commit, and push to `main`.
 
+## Memory limits for tests
+
+Run individual black-box files with `scripts/test-capped.sh <target> ...`.
+That launcher and all three gates require Linux, `systemd-run` and a user
+manager that can enforce memory and swap limits. Each scope has `MemoryMax=6G`
+and `MemorySwapMax=0` by default. Set `VIBE_TEST_SCOPE_CAP` to a finite
+positive size such as `892M` to change the memory limit. If systemd refuses
+a scope, the launcher fails without running the command outside it.
+
+`scripts/gate.sh` scopes the locked workspace test command, including its
+build and doctests. Cargo's native target runner starts a fresh scope for
+each test executable. `scripts/gate-hosted.sh` gives each retry its own
+scope. `scripts/install-gate.sh` runs one ignored install file per scope;
+`--no-fail-fast` continues through the remaining files and reports failure
+if any file failed. The scope covers the test's Docker client and ordinary
+descendants. Set separate limits for builds and containers managed by the
+Docker daemon.
+
 ## A rehearsal
 
 Start the workflow by hand on `main` (on GitHub: Actions, "release", "Run workflow"; or `gh workflow run release.yml --ref main`). It runs every job but `publish`: the release check (without a tag, so a missing `LICENSE` is said and does not fail it), the image built, the tool built, packed and tried on Linux and on macOS, and the release's files. Its files are kept for 7 days as the run's artefacts: `image` (the image that was built, as `docker save` writes it), `tool-<target>` (each archive), and `release-files` (everything the release would hold, with `SHA256SUMS`).

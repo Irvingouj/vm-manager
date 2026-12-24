@@ -759,15 +759,75 @@ impl GateStandIns {
         fs::create_dir_all(stand_ins.folder.path().join("bin")).unwrap();
         stand_ins.write_stand_in("cargo", cargo);
         stand_ins.write_stand_in("npm", npm);
+        stand_ins.write_stand_in("docker", &[]);
+        stand_in_program(&stand_ins.bin(), "rustc", "host: aarch64-unknown-linux-gnu");
+        crate::program::write_program(
+            &stand_ins.bin().join("systemd-run"),
+            br#"#!/bin/sh
+user= scope= max= swap=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --user) user=yes ;;
+        --scope) scope=yes ;;
+        -p|--property) shift; continue ;;
+        MemoryMax=*|-pMemoryMax=*|--property=MemoryMax=*) max=${1##*=} ;;
+        MemorySwapMax=*|-pMemorySwapMax=*|--property=MemorySwapMax=*) swap=${1##*=} ;;
+        --) shift; break ;;
+        -*) ;;
+        *) break ;;
+    esac
+    shift
+done
+if [ "$user$scope:$max:$swap" != "yesyes:${VIBE_TEST_SCOPE_CAP:-6G}:0" ]; then
+    echo "wrong scope: $user $scope $max $swap" >&2
+    exit 64
+fi
+case "$*" in
+    *"${DENY_SCOPE_FOR:-never-match}"*) echo 'systemd-run: scope refused' >&2; exit 75 ;;
+esac
+export FAKE_SCOPE=$$
+exec "$@"
+"#,
+        )
+        .unwrap();
+        crate::program::write_program(
+            &stand_ins.bin().join("probe"),
+            br#"#!/bin/sh
+[ "$#" = 1 ] && [ "$1" = 'two words' ] || exit 65
+echo "${FAKE_SCOPE:-none}" >> "$GATE_LOG/executable.calls"
+"#,
+        )
+        .unwrap();
         stand_ins
     }
 
     fn write_stand_in(&self, program: &str, rules: &[Rule]) {
         let calls = self.folder.path().join(format!("{program}.calls"));
         let mut text = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
             calls.display()
         );
+        if program == "cargo" {
+            text.push_str(
+                r#"if [ -n "$GATE_LOG" ] && [ "$1" = test ]; then
+    case " $* " in *" --no-run "*) exit 0 ;; esac
+    echo "${FAKE_SCOPE:-none}" >> "$GATE_LOG/test.calls"
+    echo "$VIBE_INSTALL_IMAGE" >> "$GATE_LOG/image.calls"
+    runner=$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER
+    if [ "$2" = --workspace ] && [ -n "$runner" ]; then
+        for file in first second; do
+            "$runner" "$GATE_LOG/bin/$file" 'two words' || exit 101
+        done
+    fi
+    if [ "$FAIL_FIRST_TEST" = yes ] && [ ! -e "$GATE_LOG/failed" ]; then
+        : > "$GATE_LOG/failed"
+        exit 101
+    fi
+fi
+"#,
+            );
+        }
+        text.push_str("case \"$*\" in\n");
         for (at, rule) in rules.iter().enumerate() {
             assert!(
                 !rule.prefix.contains(['"', '\'', '\\', '*', '?', '[']),
@@ -808,6 +868,16 @@ impl GateStandIns {
     /// Runs `scripts/<name> <args>` of the repository with the stand-ins
     /// first on the path, at most `timeout`.
     pub fn run(&self, name: &str, args: &[&str], timeout: Duration) -> Ran {
+        self.run_with(name, args, timeout, &[])
+    }
+
+    pub fn run_with(
+        &self,
+        name: &str,
+        args: &[&str],
+        timeout: Duration,
+        env: &[(&str, &str)],
+    ) -> Ran {
         let root = repository_root();
         let path = script(&root, name);
         let mut command = Command::new(&path);
@@ -817,12 +887,44 @@ impl GateStandIns {
             self.bin().display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        command.env("PATH", search).env_remove("CARGO");
+        for file in ["first", "second"] {
+            fs::copy(self.bin().join("probe"), self.bin().join(file)).unwrap();
+        }
+        let browser = self.bin().join("browser");
+        crate::program::write_program(&browser, b"#!/bin/sh\necho 'Mozilla Firefox 140.0'\n")
+            .unwrap();
+        command
+            .env("PATH", search)
+            .env("GATE_LOG", self.folder.path())
+            .env("VIBE_TEST_BROWSER", browser)
+            .env_remove("CARGO")
+            .env_remove("RUSTC")
+            .env_remove("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER")
+            .env_remove("VIBE_TEST_SCOPE_CAP")
+            .env_remove("VIBE_INSTALL_IMAGE")
+            .env_remove("FAKE_SCOPE")
+            .env_remove("FAIL_FIRST_TEST")
+            .env_remove("DENY_SCOPE_FOR")
+            .envs(env.iter().copied());
         let mut ran = run(command, timeout);
         ran.command = format!(
             "scripts/{name} {} (cargo and npm stand-ins)",
             args.join(" ")
         );
         ran
+    }
+
+    pub fn assert_scopes(&self, tests: usize, executables: usize) {
+        let mut ids = self.calls("test");
+        assert_eq!(ids.len(), tests, "{:?}", self.calls("cargo"));
+        let files = self.calls("executable");
+        assert_eq!(files.len(), executables);
+        ids.extend(files);
+        assert!(!ids.iter().any(|id| id == "none"), "unscoped: {ids:?}");
+        assert_eq!(
+            ids.iter().collect::<BTreeSet<_>>().len(),
+            ids.len(),
+            "shared scope: {ids:?}"
+        );
     }
 }

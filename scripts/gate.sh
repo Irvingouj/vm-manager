@@ -128,6 +128,8 @@ if [ "$((10#$browser_major))" -lt "$min_firefox" ]; then
 fi
 echo "browser: $browser, $(head -n 1 <<<"$browser_said") (looked for $looked_for)"
 
+scripts/test-scope.sh --check
+
 echo "== cargo fmt"
 cargo fmt --all --check
 echo "== cargo clippy"
@@ -151,7 +153,17 @@ fi
 
 echo "== cargo test"
 cargo_failed=0
-cargo test --workspace --locked "$@" || cargo_failed=1
+# Keep Cargo's workspace selection (including unit tests and doctests).
+# Cargo splits runner strings on whitespace, so find the executable on PATH
+# even when the checkout's name contains spaces.
+if ! host=$(rustc -vV | awk '/^host: / {print $2}') || [[ ! $host =~ ^[a-zA-Z0-9_-]+$ ]]; then
+  echo "cannot determine the native test runner target from rustc -vV" >&2
+  cargo_failed=1
+else
+  host=${host//-/_}
+  env "CARGO_TARGET_${host^^}_RUNNER=test-scope.sh" PATH="$PWD/scripts:$PATH" \
+    scripts/test-scope.sh cargo test --workspace --locked "$@" || cargo_failed=1
+fi
 
 # The closing lines: which steps failed, when the gate went on past one
 # (--no-fail-fast). scripts/gate-hosted.sh reads them.

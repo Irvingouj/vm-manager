@@ -131,6 +131,22 @@ fn assert_code(ran: &Ran, zero: bool, why: &str) {
 }
 
 #[test]
+fn a_retry_needs_its_own_scope_even_when_the_target_would_pass() {
+    let target = "-p blackbox --test a";
+    let stand_ins = GateStandIns::new(&[Rule::new(WHOLE, 101, &failed(target))], &[]);
+    let ran = stand_ins.run_with(
+        "gate-hosted.sh",
+        &[],
+        GATE_TIMEOUT,
+        &[("DENY_SCOPE_FOR", target)],
+    );
+    assert_code(&ran, false, "the retry scope was refused");
+    assert!(ran.said().contains("scope refused"), "{}", ran.describe());
+    assert_ran_again(&stand_ins, &ran, &[]);
+    stand_ins.assert_scopes(1, 2);
+}
+
+#[test]
 fn when_everything_passes_the_first_time_it_ends_with_0_and_runs_nothing_again() {
     let (stand_ins, ran) = gate_hosted(&[], &[]);
     assert_code(&ran, true, "every step passed");
@@ -251,6 +267,7 @@ fn a_file_named_twice_by_cargo_is_run_again_once() {
     );
     assert_code(&ran, true, "both passed alone");
     assert_ran_again(&stand_ins, &ran, &targets);
+    stand_ins.assert_scopes(3, 2);
 }
 
 #[test]

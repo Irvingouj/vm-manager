@@ -3,7 +3,7 @@
 # Compose file"): builds the image from the working tree and runs
 # blackbox/tests/install_*.rs against it. They are not part of the gate
 # (scripts/gate.sh): they need Docker with Compose, and a build of the image.
-# The release workflow runs this before it publishes anything.
+# Docker daemon builds and containers need their own memory limits.
 #
 #   scripts/install-gate.sh                    build the image, run the tests
 #   VIBE_INSTALL_IMAGE=<image> scripts/install-gate.sh
@@ -13,6 +13,7 @@
 # Arguments are given to `cargo test` (for one: --no-fail-fast).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+scripts/test-scope.sh --check
 
 if ! docker compose version >/dev/null 2>&1; then
   echo "the install tests need Docker with Compose (docker compose version failed)" >&2
@@ -33,12 +34,24 @@ if [ ! -d node_modules ] || [ package-lock.json -nt node_modules/.package-lock.j
   npm ci --no-audit --no-fund
 fi
 
-tests=()
-for file in blackbox/tests/install_*.rs; do
-  [ -e "$file" ] || { echo "no install tests (blackbox/tests/install_*.rs)" >&2; exit 1; }
-  tests+=(--test "$(basename "$file" .rs)")
+keep_going=0
+for arg in "$@"; do
+  if [[ $arg == --no-fail-fast ]]; then
+    keep_going=1
+  fi
 done
 
 echo "== install tests against $VIBE_INSTALL_IMAGE"
-# One at a time: each starts an installation of its own with Compose.
-cargo test -p blackbox --locked "${tests[@]}" "$@" -- --ignored --test-threads=1
+failed=0
+for file in blackbox/tests/install_*.rs; do
+  [ -e "$file" ] || { echo "no install tests (blackbox/tests/install_*.rs)" >&2; exit 1; }
+  target=$(basename "$file" .rs)
+  if ! scripts/test-scope.sh cargo test -p blackbox --locked --test "$target" "$@" -- --ignored --test-threads=1; then
+    echo "install-gate: $target failed" >&2
+    failed=1
+    if [ "$keep_going" = 0 ]; then
+      break
+    fi
+  fi
+done
+exit "$failed"

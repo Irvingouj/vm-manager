@@ -13,7 +13,6 @@
 set -u
 export PATH="$HOME/.cargo/bin:$PATH"
 
-cap=${VIBE_TEST_SCOPE_CAP:-6G}
 threads=${VIBE_TEST_THREADS:-4}
 
 if [ $# -eq 0 ]; then
@@ -21,12 +20,8 @@ if [ $# -eq 0 ]; then
     exit 2
 fi
 
-if ! command -v systemd-run > /dev/null; then
-    echo "test-capped: no systemd-run on this machine; nothing was run" >&2
-    exit 2
-fi
-
 cd "$(dirname "$0")/.." || exit 2
+cap=$(scripts/test-scope.sh --check --print-cap) || exit 2
 
 failed=0
 
@@ -37,8 +32,7 @@ for file in "$@"; do
         continue
     fi
 
-    if ! systemd-run --user --scope --quiet -p MemoryMax="$cap" -p MemorySwapMax=0 -- \
-        cargo test -p blackbox --test "$file" -- --test-threads="$threads"; then
+    if ! scripts/test-scope.sh cargo test -p blackbox --test "$file" -- --test-threads="$threads"; then
         echo "test-capped: $file failed (limit $cap)" >&2
         failed=1
     fi

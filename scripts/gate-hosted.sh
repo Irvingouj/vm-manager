@@ -94,7 +94,7 @@ while IFS= read -r target; do
   [ -n "$target" ] || continue
   read -r -a words <<< "$target"
   say "running again alone: $target"
-  if cargo test --locked "${words[@]}" -- --test-threads=1 < /dev/null; then
+  if scripts/test-scope.sh cargo test --locked "${words[@]}" -- --test-threads=1 < /dev/null; then
     results+=("$target, run again alone: passed")
   else
     results+=("$target, run again alone: FAILED again")
