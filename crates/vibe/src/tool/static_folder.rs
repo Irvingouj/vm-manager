@@ -388,7 +388,7 @@ fn shown(prefix: &str, name: &OsStr) -> String {
 }
 
 /// The most a file read is given before it is stopped.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Opens `root` as the project folder (following whatever its own path
 /// names), then `beneath` one component at a time below it, never following

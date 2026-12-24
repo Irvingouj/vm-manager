@@ -40,6 +40,9 @@ const MAP_FILE: &str = "bundle.map.json";
 /// How long the engine processes of the check are given to end.
 const STOP_WAIT: Duration = Duration::from_secs(5);
 
+/// The most the tooling's `positions` command is given to map a place.
+pub(super) const MAPPING_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The user the check loads the bundle as: nobody of the installation (no
 /// request is made, and every call is refused).
 const LOADED_BY: &str = "builder";
@@ -231,21 +234,23 @@ impl Mapper<'_> {
         let Ok(asked) = serde_json::to_string(asked) else {
             return Mapped::default();
         };
-        let ran = self
-            .cx
-            .run(
-                &[
-                    self.tooling.as_os_str(),
-                    OsStr::new("positions"),
-                    map.as_os_str(),
-                    OsStr::new(&asked),
-                ],
+        let args = [
+            self.tooling.as_os_str(),
+            OsStr::new("positions"),
+            map.as_os_str(),
+            OsStr::new(&asked),
+        ];
+        let ran = tokio::time::timeout(
+            MAPPING_TIMEOUT,
+            self.cx.run(
+                &args,
                 KeptOutput::up_to(TEXT_BYTES),
                 KeptOutput::up_to(TEXT_BYTES),
-            )
-            .await;
+            ),
+        )
+        .await;
         match ran {
-            Ok(ran) if ran.status.success() => Open::read(ran.out.bytes())
+            Ok(Ok(ran)) if ran.status.success() => Open::read(ran.out.bytes())
                 .ok()
                 .and_then(|open| open.to::<Mapped>().ok())
                 .unwrap_or_default(),

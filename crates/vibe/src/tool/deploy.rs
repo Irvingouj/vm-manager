@@ -145,6 +145,9 @@ const WHO: Who = Who {
 /// connected: its migrations run before it answers.
 const SEND_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The fixed scheduling slack added once to the sending fallback.
+const SENDING_SLACK: Duration = Duration::from_secs(5);
+
 /// The most a Version may take: the API's limit on a body.
 const MAX_VERSION_BYTES: usize = crate::api::MAX_BODY_BYTES;
 
@@ -195,22 +198,9 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
     // source map, which places an installation's refusal of the load in the
     // project.
     let (ready, packed) = prepared?;
-    // Its own ends are the requests'; this one is above them, so that only
-    // a signal ends the sending here.
-    let sending = SEND_TIMEOUT
-        .saturating_add(client::ANSWER_TIMEOUT)
-        .saturating_add(client::CONNECT_TIMEOUT)
-        .saturating_add(client::ANSWER_TIMEOUT)
-        .saturating_add(client::CONNECT_TIMEOUT.saturating_mul(2))
-        .saturating_add(Duration::from_secs(5))
-        // Each static file is sent in a time of its own, and which are
-        // lacking is asked once.
-        .saturating_add(client::ANSWER_TIMEOUT)
-        .saturating_add(
-            SEND_TIMEOUT.saturating_mul(ready.statics.as_ref().map_or(0, |statics| {
-                u32::try_from(statics.files.len()).unwrap_or(u32::MAX)
-            })),
-        );
+    // Its own ends are the requests' and local steps'; this one is above
+    // them, so that only a signal ends the sending here.
+    let sending = sending_fallback(&ready);
     // What `send` has established about creation and the Version's outcome:
     // kept outside the cancellable operation so an interruption still says
     // what is known and what is not.
@@ -468,6 +458,44 @@ struct Carried {
     beneath: PathBuf,
     digest: crate::static_site::Digest,
     size: u64,
+}
+
+/// The outer fallback of the sending stage: every request and local step
+/// `ready` can take, each at its own limit, plus one scheduling slack. All
+/// arithmetic saturates.
+fn sending_fallback(ready: &Ready) -> Duration {
+    let request = client::CONNECT_TIMEOUT.saturating_add(client::ANSWER_TIMEOUT);
+    let mut total = Duration::ZERO;
+    if ready.existing.is_none() {
+        // Create, then the post-create pushes check.
+        total = total.saturating_add(request.saturating_mul(2));
+    }
+    // Source publication.
+    total = total.saturating_add(request);
+    if let Some(statics) = &ready.statics {
+        // Files with the same digest are one unique file, sent once.
+        let unique: BTreeSet<&str> = statics
+            .files
+            .iter()
+            .map(|file| file.digest.as_str())
+            .collect();
+        let files = u32::try_from(unique.len()).unwrap_or(u32::MAX);
+        if files > 0 {
+            let most = u32::try_from(crate::static_site::MAX_FILES).unwrap_or(u32::MAX);
+            let groups = files.saturating_add(most).saturating_sub(1) / most;
+            total = total.saturating_add(request.saturating_mul(groups));
+            let each = super::static_folder::READ_TIMEOUT
+                .saturating_add(client::CONNECT_TIMEOUT)
+                .saturating_add(SEND_TIMEOUT);
+            total = total.saturating_add(each.saturating_mul(files));
+        }
+    }
+    // The Version.
+    total = total.saturating_add(client::CONNECT_TIMEOUT.saturating_add(SEND_TIMEOUT));
+    if ready.map.is_some() {
+        total = total.saturating_add(super::load::MAPPING_TIMEOUT);
+    }
+    total.saturating_add(SENDING_SLACK)
 }
 
 /// What `vibe deploy --json` says of the static files: `static`, only when

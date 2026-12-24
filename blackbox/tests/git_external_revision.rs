@@ -2190,3 +2190,6 @@ mod recovery;
 
 #[path = "git_external_revision/static_reads.rs"]
 mod static_reads;
+
+#[path = "git_external_revision/mapper.rs"]
+mod mapper;
