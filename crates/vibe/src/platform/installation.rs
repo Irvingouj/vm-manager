@@ -130,7 +130,17 @@ pub struct Installation {
 impl Installation {
     pub async fn serve(site: Site<'_>, stop: impl Future<Output = ()>) -> Result<(), StartError> {
         let workers = Workers::start()?;
-        let serving = match Self::open(site, &workers).await {
+
+        let Self {
+            installed,
+            listener,
+            tls,
+            mut watching,
+            // Keep these tasks alive through worker shutdown. Locals drop in reverse order.
+            follower: _follower,
+            usage_writer: _usage_writer,
+            writer: _writer,
+        } = match Self::open(site, &workers).await {
             Ok(serving) => serving,
             Err(error) => {
                 workers.stop().await;
@@ -145,16 +155,6 @@ impl Installation {
                 return Err(error);
             }
         };
-        let Self {
-            installed,
-            listener,
-            tls,
-            mut watching,
-            // Keep these tasks alive through worker shutdown. Locals drop in reverse order.
-            follower: _follower,
-            usage_writer: _usage_writer,
-            writer: _writer,
-        } = serving;
 
         {
             let _scheduler = crate::scheduler::start(Arc::clone(&installed));
