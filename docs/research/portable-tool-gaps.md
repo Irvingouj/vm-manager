@@ -14,7 +14,7 @@ started or inspected for this assessment.
 | Target | Read from source | Verified here | Not verified here |
 | --- | --- | --- | --- |
 | `x86_64-unknown-linux-gnu` | `ubuntu-22.04` builds the release tool and checks that the newest required glibc symbol is at most 2.35. | Debug tool, private npm installation, real local requests and Postgres 18.6. | Release build, glibc floor on an older host, published npm installation. |
-| `aarch64-apple-darwin` | `macos-15` builds and tries the archive. [ADR 0024](../adr/0024-each-applications-code-runs-in-a-process-of-its-own.md) records a successful request in [rehearsal 46555053777](https://github.com/Irvingouj/vm-manager/actions/runs/46555053777). | Offline dependency resolution only. | This revision on a Mac, npm installation, complete local loop, CPU enforcement and cleanup. No Intel Mac release target. |
+| `aarch64-apple-darwin` | `macos-15` builds and tries the archive. [ADR 0024](../adr/0024-each-applications-code-runs-in-a-process-of-its-own.md) records a successful request in [rehearsal 46555053777](https://github.com/Irvingouj/vm-manager/actions/runs/46555053777). | Offline dependency resolution and [simulated Darwin npm packaging and selection on Linux](#darwin-arm64-package-selection-on-linux). | This revision on a Mac, native npm installation, complete local loop, CPU enforcement and cleanup. No Intel Mac release target. |
 | `x86_64-pc-windows-msvc` | The private npm fixture names this target. The release matrix omits it. Both engine IPC endpoints reject non-Unix operation. | Offline dependency resolution only. | Native build, installation, standard-user operation, path fallback, process cleanup and CPU enforcement. |
 
 **Read from source.** The [release workflow](../../.github/workflows/release.yml)
@@ -385,8 +385,148 @@ can resolve back to its original short path. The npm CLI can be symlinked.
       node -p 'process.version + " path bytes " + Buffer.byteLength(process.execPath)'
       env VIBE_TEST_PG_BIN="${pg_bin:?}" CARGO_NET_OFFLINE=true \
         CARGO_BUILD_JOBS=1 VIBE_TEST_THREADS=1 VIBE_TEST_SCOPE_CAP=6G \
-        nice -n 18 scripts/test-scope.sh scripts/test-capped.sh npm_tool
+      nice -n 18 scripts/test-scope.sh scripts/test-capped.sh npm_tool
     )
   done
 )
 ```
+
+## Darwin arm64 package selection on Linux
+
+**Verified on Linux x64 glibc at `8c0442cf`, private packages 0.1.10.**
+With only the local wrapper as input and no lockfile, npm 11.21.3 on
+Node 26.15.1 fetched one native archive per install. Each fresh install
+made one metadata GET for **each** of `@vibe-local/tool-darwin-arm64`,
+`@vibe-local/tool-linux-x64` and `@vibe-local/tool-win32-x64`. The table
+lists every subsequent archive GET. The registry saw no other requests.
+
+| npm target flags | Process umask | Sole archive GET | Installed `vibe.mjs` and native `vibe` | Both notices |
+| --- | --- | --- | --- | --- |
+| `--os=darwin --cpu=arm64` | `022` | `/tool-darwin-arm64.tgz` | `0755` | `0644` |
+| `--os=darwin --cpu=arm64` | `077` | `/tool-darwin-arm64.tgz` | `0700` | `0600` |
+| `--os=linux --cpu=x64` | `022` | `/tool-linux-x64.tgz` | `0755` | `0644` |
+| `--os=linux --cpu=x64` | `077` | `/tool-linux-x64.tgz` | `0700` | `0600` |
+
+Each installation contained exactly the wrapper and the selected package
+under `node_modules/@vibe-local`. The `.bin/vibe` symlink resolved to
+`tool/vibe.mjs`. The native file matched the selected fixture byte for
+byte. After the registry closed, the installed command printed
+`vibe 0.1.10` with empty stderr. The Darwin run simulated the launcher's
+host and executed a shell stand-in. npm itself ran as Linux x64 throughout.
+
+### What the offline controls establish
+
+**Verified with Node 22.15.0/npm 10.9.2 and Node 26.15.1/npm 11.21.3,
+each under `022` and `077`.** The two npm versions agreed:
+
+- Explicitly installing both local archives makes the native package a
+  required dependency. On Linux, `npm install --offline --os=darwin
+  --cpu=arm64 tool.tgz native.tgz` rejected the Darwin package with
+  `EBADPLATFORM`, reporting Linux x64 as the current host. Supplying the
+  Linux pair with Linux x64 flags succeeded. No run used `--force`.
+- With only the wrapper declared and all candidates already resolved in
+  a fixture lockfile, `npm ci --offline` installed the matching optional
+  package for Darwin arm64 and Linux x64. Darwin x64 left only the wrapper;
+  the [target list](../../scripts/npm-tool/target.mjs) has no Intel Mac
+  package and the packer refused that target. This control exercises
+  filtering. Only the unlocked npm 11 trial above measured registry GETs.
+- `bsdtar` 3.8.11 on Linux listed exactly `package/{package.json,target.mjs,vibe.mjs}`
+  in `tool.tgz` and `package/{package.json,vibe,LICENSE,THIRD-PARTY-LICENSES}`
+  in `native.tgz`. All entries were regular files. `._vibe`, `.DS_Store`
+  and an unrelated file stayed out. Both archived executables were `0755`;
+  each generated `package.json` was `0644` under `022` and `0600` under
+  `077`. After BSD tar extraction and after npm installation, executable
+  modes matched the table. Both installed programs ran as the installing
+  user. Only the Linux package specified `libc: ["glibc"]`.
+
+**Read from source.** The [packer](../../scripts/npm-tool/pack.mjs)
+sets the wrapper's executable mode and copies the native input. Only the
+wrapper declares `bin`. In npm 11.21.3, Arborist's
+[`build-ideal-tree.js`](https://github.com/npm/cli/blob/v11.21.3/workspaces/arborist/lib/arborist/build-ideal-tree.js)
+calls `checkPlatform` with the requested CPU, OS and libc for optional
+packages. Its required-package call omits those overrides. This explains
+why the explicit Darwin install is a poor proxy for wrapper-only selection.
+
+### Repeat the two trials
+
+1. Use the Node/npm pairs above, one at a time, with the selected `bin`
+   first on `PATH`. Start a fresh disposable directory for each umask.
+   Set the umask **before** packing. Give each input directory a `0755`
+   `vibe` shell script that prints `vibe 0.1.10` and a distinct target
+   comment, plus `0644` fixture notices. For the archive checks also add
+   the three exclusion controls above. Use only trusted stand-ins:
+   `pack.mjs` executes `vibe --version`.
+2. Run `node scripts/npm-tool/pack.mjs INPUT OUTPUT` for Linux. For Darwin
+   insert `--require /absolute/path/to/sim.cjs` after `node`, using this
+   temporary file. Use separate output directories. Apply the same preload
+   only to the Darwin launcher smoke test, never to npm. Change `arm64` to
+   `x64` for the unsupported packer control.
+
+   ```js
+   Object.defineProperties(process, {
+     platform: { value: "darwin" }, arch: { value: "arm64" }
+   });
+   ```
+
+3. Inspect each archive with `bsdtar -tzf ARCHIVE` and Python
+   `tarfile` (`TarInfo.isfile()` and `TarInfo.mode`). Extract into an
+   empty directory with `bsdtar -xzf ARCHIVE -C DEST --strip-components=1`.
+   Compare contents, manifest constraints and modes with the inputs.
+4. For the offline trials use `--ignore-scripts --offline --no-audit
+   --no-fund --no-update-notifier`. Try the explicit pairs above first.
+   For `npm ci`, create a fresh private project whose sole dependency is
+   `@vibe-local/tool` at `file:` plus the absolute path to `tool.tgz`.
+   In a v3 lockfile put the root manifest at `packages[""]` and the four
+   package manifests under their `node_modules/@vibe-local/...` keys.
+   Add `resolved` local `file:` URLs and `integrity` (`sha512-` plus
+   base64 of the archive digest). Mark the three native entries
+   `optional: true`. Use a manifest-only Windows tarball with the matching
+   version, `os: ["win32"]` and `cpu: ["x64"]`. Repeat with each OS/CPU
+   pair, including Darwin x64.
+5. For the unlocked trial use Node 26 and the
+   [loopback fixture](../../blackbox/fixtures/npm_tool_install.mjs) as a
+   template. Bind a new HTTP server to `127.0.0.1:0` per install. Keep its
+   three metadata responses and exact versions. Log decoded paths before
+   filtering. Serve **both** Linux and Darwin `native.tgz` files at the
+   corresponding URLs in the table, regardless of the requested target.
+   Reject credentials, unexpected Host headers, non-GETs and unknown paths.
+   Count any request for the Windows archive even though it returns 404.
+6. Start with an empty HOME, fresh cache, unused user/global npmrc paths,
+   no inherited credentials or proxies, and a separate project containing
+   only `{"private":true}` in `package.json`. Set `npm_config_registry`
+   to `http://127.0.0.1:PORT/` using the bound port. For npm alone, set
+   `ONLY_PORT` to that port and `NODE_OPTIONS=--require=/absolute/path/to/guard.cjs`.
+   This guard restricts Node TCP connections in the fixture:
+
+   ```js
+   const net = require("node:net");
+   const connect = net.Socket.prototype.connect;
+   net.Socket.prototype.connect = function (...args) {
+     const o = Array.isArray(args[0]) ? args[0][0] : args[0];
+     if (o?.host !== "127.0.0.1" || String(o.port) !== process.env.ONLY_PORT || o.path)
+       process.exit(92);
+     return connect.apply(this, args);
+   };
+   ```
+
+   Run the following in the project
+   with a 30-second child timeout. Use the **same local wrapper** for
+   both targets. Do not pass a native archive or `--offline` here.
+
+   ```sh
+   npm install --no-package-lock --ignore-scripts --no-audit --no-fund \
+     --no-update-notifier --fetch-retries=0 --fetch-timeout=5000 \
+     --os="$os" --cpu="$cpu" "$wrapper"
+   ```
+
+7. Close the server, check the request list, installed files, modes and
+   symlink, then run `node_modules/.bin/vibe --version` offline with the
+   npm guard removed and `NODE_OPTIONS=--require=/absolute/path/to/sim.cjs`
+   for Darwin only. Remove
+   the disposable project, cache, server files and archives after checking.
+
+**Not verified.** These runs used Linux, a simulated Darwin target and
+private fixtures. Apple tar, APFS case and Unicode behavior, extended
+attributes, quarantine and Gatekeeper, Mach-O loading, real macOS npm
+permissions, Postgres, CPU limits and cleanup still need a native Apple
+silicon run. No public registry or release binary was tested.
