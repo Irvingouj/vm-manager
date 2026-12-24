@@ -449,7 +449,7 @@ Options:
       --build-static
           Run the trusted commit's npm build locally and deploy its fresh public/ files. Commit package.json, package-lock.json and browser/ sources. Ignore /public/ in .gitignore and untrack previous output with git rm -r --cached public
       --timeout <TIMEOUT>
-          The longest the deploy may take on this machine, in seconds (1 to 3600; 300 without it). Sending the Version has its own end
+          Limit preparation to 1–3600 seconds (default: 300). Creating the Application, publishing Source, sending static files and sending the Version each have their own limits
       --json
           Print exactly one JSON object on standard output
   -h, --help

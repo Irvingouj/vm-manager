@@ -18,10 +18,13 @@
 //! without it, `deploy-timed-out`) and ended by `SIGINT`, `SIGTERM` and
 //! `SIGHUP` (`interrupted`), as for `vibe check`: the future is dropped,
 //! which stops every tool's process group, and the own folder is removed
-//! after. Sending has its own ends: [`client::ANSWER_TIMEOUT`] to create
-//! the Application, [`SEND_TIMEOUT`] for the Version's answer (migrations
-//! run before it); past it, or interrupted while sending, the message says
-//! the Version may or may not have gone live.
+//! after. Sending has separate limits: connection and answer limits for
+//! create, the pushes check, Source, static queries and files, and the
+//! Version; a bounded local read and size/digest check before each static
+//! PUT; and a bounded positions mapping after a load refusal. An outer
+//! sending fallback sits above those per-step limits, and a signal still
+//! ends sending at once, reporting what is known about creation and the
+//! Version.
 //!
 //! **Bounds.** What is sent is at most [`MAX_VERSION_BYTES`] (the API's
 //! limit): the bundle is kept to that much of the tooling's output, the
@@ -118,8 +121,9 @@ pub struct DeployArgs {
     /// in .gitignore and untrack previous output with git rm -r --cached public.
     #[arg(long, action = clap::ArgAction::SetTrue, value_parser = clap::builder::TypedValueParser::map(clap::builder::BoolishValueParser::new(), |build| if build { StaticSource::Build } else { StaticSource::Project }))]
     build_static: StaticSource,
-    /// The longest the deploy may take on this machine, in seconds (1 to
-    /// 3600; 300 without it). Sending the Version has its own end.
+    /// Limit preparation to 1–3600 seconds (default: 300). Creating the
+    /// Application, publishing Source, sending static files and sending the
+    /// Version each have their own limits.
     #[arg(long, value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(1..=3600), std::time::Duration::from_secs))]
     pub timeout: Option<std::time::Duration>,
     #[command(flatten)]

@@ -33,6 +33,32 @@ command. In MCP use `vibe_source_target` and pass both flags in `args` with
 the confirmation as a separate argument. Ask again for every operation.
 Keep `--allow-data-loss` approval separate.
 
+`vibe deploy --timeout` limits preparation only: build, checks, Resource
+refresh and the other work before sending. Sending has its own limits.
+Creating the Application, checking its pushes, publishing Source and asking
+which static files are missing each have 5 seconds to connect and 30 seconds
+for the answer. Sending a Version has 5 seconds to connect and 120 seconds
+for the answer, with migrations included in that answer time.
+
+The initial hash during preparation reads no more than the size recorded by
+the folder walk and rejects a file whose size differs; it does not compare
+content with an earlier digest there. Before a static file is actually
+uploaded, the deploy opens it from the project root without following links,
+reads it within 30 seconds, and checks its recorded size and SHA-256; only
+those verified bytes are sent, and that upload then has 5 seconds to connect
+and 120 seconds to finish. If a file disappears, becomes a link, or changes
+size or content after it was checked, that upload stops with `project-file`
+and no Version is sent; restore it as it was checked and run `vibe deploy`
+again. This check is made only for a file about to be uploaded: a digest the
+installation already holds and duplicate copies skipped by deduplication are
+not necessarily reopened, so not every change in the folder is detected.
+
+A load refusal from the installation is still reported when its
+source-position mapping cannot finish within 10 seconds: project positions
+are null and the bundle position (`bundle_line`/`bundle_column`) is given
+when one is known. Local `vibe check`, deploy preparation and local runs keep
+their own timeout behavior.
+
 A lost reply, timeout or interruption may leave the remote updated.
 Check `vibe pushes <name>`, `vibe versions <name>` and the hosted
 `refs/heads/main` or external `refs/heads/vibe/<commit>` before retrying,

@@ -113,6 +113,10 @@ New projects made with the default `vibe new` template have a mobile layout, lig
 
 When the identity provider sends you back, the browser leaves the platform’s callback address before showing a tool confirmation or a refusal such as “No such Application”. The provider’s `code` and `state` no longer appear in the address bar on those pages. If you reload a used link, start sign-in again from the Application or run `vibe sign-in` again.
 
+## Deployment recovery and time limits
+
+`vibe deploy --timeout` limits preparation only; creating the Application, publishing Source, static-file queries and uploads, and sending the Version each have their own limits. The initial static-file hash rejects a size change from the folder walk; before a file is actually uploaded, its recorded size and SHA-256 are checked without following links, and a changed file ends `project-file`. Only files about to be uploaded are checked; an already-held digest or duplicate copy skipped by deduplication is not necessarily reopened. A load refusal keeps project positions null and reports the bundle position when one is known if mapping exceeds 10 seconds. Local `vibe check`, deploy preparation and local runs keep their existing timeout behavior.
+
 ## Builders: own database migrations
 
 All pending migrations in a Version share 45 seconds, including time spent waiting for locks. If time runs out before commit, `vibe deploy` reports `migration-timed-out` (HTTP 422). The previous Version keeps serving. Check for lock waits and slow statements before trying again.
