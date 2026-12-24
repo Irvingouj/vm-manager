@@ -119,7 +119,9 @@ code{background:var(--surface-2);padding:.125rem .375rem;border-radius:.375rem}
 .small .i,.pill .i,.btn.compact .i{width:1rem;height:1rem}
 .top{border-bottom:1px solid var(--line)}
 .top-in{max-width:56rem;margin:0 auto;padding:.5rem 1rem;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.25rem 1rem;min-height:3.75rem}
-.brand{display:inline-flex;align-items:center;gap:.5rem;min-height:2.75rem;color:var(--ink);text-decoration:none;font:600 1.125rem/1.75rem var(--serif);letter-spacing:-.01em;white-space:nowrap}
+.brand{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.5rem;min-height:2.75rem;color:var(--ink);text-decoration:none;font:600 1.125rem/1.75rem var(--serif);letter-spacing:-.01em}
+/* Leave room for the logo and gap on the name's line. */
+.brand>.logo+span{max-width:calc(100% - 1.5rem)}
 a.brand:hover{color:var(--ink)}
 .logo{width:1rem;height:1rem;flex:none;color:var(--accent)}
 .place{font:600 .75rem/1rem var(--sans);letter-spacing:.06em;text-transform:uppercase;color:var(--ink-3);padding-left:.5rem;border-left:1px solid var(--line)}

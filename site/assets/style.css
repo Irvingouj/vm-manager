@@ -74,6 +74,8 @@ img, video { max-width: 100%; height: auto; }
 
 .topbar {
   position: sticky; top: 0; z-index: 5;
+  container-type: inline-size;
+  flex-wrap: wrap;
   display: flex; align-items: center; gap: 1rem;
   min-height: 3.5rem;
   padding: 0.5rem clamp(1rem, 4vw, 2.5rem);
@@ -86,7 +88,7 @@ img, video { max-width: 100%; height: auto; }
   font: 700 1.2rem/1 var(--serif);
   letter-spacing: -0.01em;
   text-decoration: none;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .mark {
   width: 1.1rem; height: 1.1rem; flex: none;
@@ -94,7 +96,7 @@ img, video { max-width: 100%; height: auto; }
   clip-path: polygon(0 0, 100% 0, 50% 100%);
 }
 .crumb { font: 600 0.8rem/1 var(--mono); text-transform: uppercase; letter-spacing: 0.1em; color: var(--ink-3); text-decoration: none; }
-.toplinks { margin-left: auto; display: flex; gap: 1.1rem; font-size: 0.9rem; }
+.toplinks { margin-left: auto; display: flex; flex-wrap: wrap; gap: 0.5rem 1.1rem; font-size: 0.9rem; }
 .toplinks a { text-decoration: none; color: var(--ink-2); }
 .toplinks a:hover { color: var(--accent); }
 
@@ -118,6 +120,7 @@ img, video { max-width: 100%; height: auto; }
 .actions { display: flex; flex-wrap: wrap; gap: 0.75rem; margin: 0 0 2.5rem; }
 .button {
   display: inline-block;
+  overflow-wrap: anywhere;
   padding: 0.7rem 1.15rem;
   border: 1.5px solid var(--ink);
   border-radius: 2px;
@@ -213,7 +216,6 @@ img, video { max-width: 100%; height: auto; }
 .search kbd { position: absolute; right: 0.55rem; top: 50%; transform: translateY(-50%); color: var(--ink-3); border: 1px solid var(--rule); border-radius: 3px; padding: 0 0.3rem; font-size: 0.72rem; pointer-events: none; }
 .results {
   position: absolute; top: calc(100% + 0.4rem); left: 0; right: 0;
-  min-width: min(28rem, calc(100vw - 2rem));
   max-height: min(70vh, 32rem); overflow-y: auto;
   background: var(--paper); border: 1px solid var(--rule); border-radius: 4px;
   box-shadow: 0 12px 40px rgb(0 0 0 / 0.18);
@@ -293,11 +295,17 @@ img, video { max-width: 100%; height: auto; }
 .pager span { display: block; font: 600 0.68rem/1.4 var(--mono); text-transform: uppercase; letter-spacing: 0.12em; color: var(--ink-3); margin-bottom: 0.2rem; }
 .pager .next { text-align: right; }
 
-@media (max-width: 40rem) {
-  .topbar { position: static; }
-  .topbar { flex-wrap: wrap; gap: 0.5rem 0.9rem; }
+/* Widen the popup only when the wordmark and Docs leave room beside them. */
+@container (min-width: 43rem) {
+  .results { min-width: 28rem; }
+}
+/* Match the space the header text needs even when only text is enlarged. */
+@container (max-width: 37rem) {
   .docs .search { order: 3; flex-basis: 100%; max-width: none; }
   .docs .toplinks { margin-left: auto; }
+}
+@media (max-width: 40rem) {
+  .topbar { position: static; gap: 0.5rem 0.9rem; }
   .pager { grid-template-columns: 1fr; }
   .pager .next { text-align: left; }
 }

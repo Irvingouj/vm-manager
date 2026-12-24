@@ -648,6 +648,22 @@ fn the_local_runs_test_user_page_is_no_wider_than_a_window_320_css_pixels_wide()
     ));
     assert_eq!(browser.status(), Some(200), "{}", browser.describe());
     assert_narrow(&mut browser, "the local run's test-User page");
+    browser.script("document.documentElement.style.fontSize = '200%';", &[]);
+    let walk = blackbox::look::walk_focus(&mut browser);
+    let controls = browser.find_all("a[href], button");
+    assert!(controls.len() >= 2, "expected a bookmark and User buttons");
+    assert_eq!(walk.wanted.len(), controls.len());
+    for (index, control) in walk.wanted.iter().enumerate() {
+        assert!(
+            walk.steps.iter().any(|step| {
+                step["index"] == index
+                    && step["focus_visible"] == true
+                    && step["width"].as_f64().is_some_and(|width| width > 0.0)
+            }),
+            "Tab should visibly focus {control} at double text size"
+        );
+    }
+    assert_narrow(&mut browser, "the test-User chooser at double text size");
     drop(browser);
     dev.stop("INT").expect_code(0);
 }

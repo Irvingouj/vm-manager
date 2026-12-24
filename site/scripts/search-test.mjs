@@ -14,7 +14,7 @@ const docs = `${base}docs/`
 const index = `${docs}search-index.json`
 const browser = await chromium.launch({ executablePath: process.env.CHROME })
 
-async function open(t, holdIndex, respond, clock = false) {
+async function sitePage(t, holdIndex, respond, clock) {
   const page = await browser.newPage()
   t.after(() => page.close())
   if (clock) await page.clock.install()
@@ -29,9 +29,14 @@ async function open(t, holdIndex, respond, clock = false) {
       await holdIndex
     }
     const path = new URL(url).pathname.slice(prefix.length + 1)
-    const file = path.endsWith('/') ? `${path}index.html` : path
+    const file = !path || path.endsWith('/') ? `${path}index.html` : path
     await route.fulfill({ path: fileURLToPath(new URL(`../dist/${file}`, import.meta.url)) })
   })
+  return { page, attempts: () => attempts }
+}
+
+async function open(t, holdIndex, respond, clock = false) {
+  const { page, attempts } = await sitePage(t, holdIndex, respond, clock)
   const request = holdIndex && page.waitForRequest(index)
   await page.goto(docs)
   const search = page.getByRole('search')
@@ -40,8 +45,74 @@ async function open(t, holdIndex, respond, clock = false) {
   await page.keyboard.press('/')
   assert.ok(await input.evaluate(el => el === document.activeElement))
   assert.equal(await input.inputValue(), '')
-  return { page, input, links, request, attempts: () => attempts }
+  return { page, input, links, request, attempts }
 }
+
+async function reflow(page, width, colorScheme, size) {
+  await page.setViewportSize({ width, height: 800 })
+  await page.emulateMedia({ colorScheme })
+  await page.evaluate(size => { document.documentElement.style.fontSize = size }, size)
+}
+
+async function fits(page) {
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), page.viewportSize().width)
+}
+
+for (const colorScheme of ['light', 'dark']) {
+  for (const url of [base, docs]) {
+    await test(`header reflow and Tab focus on ${url} in ${colorScheme}`, async t => {
+      for (const size of ['', '200%']) {
+        const { page } = await sitePage(t)
+        await page.goto(url)
+        await reflow(page, 320, colorScheme, size)
+        const controls = page.locator('header :is(a[href], button, input)')
+        const count = await controls.count()
+        assert.ok(count >= (url === docs ? 5 : 4))
+        await fits(page)
+        const reached = new Set()
+        // Allow a skip link before the header.
+        for (let i = 0; i <= count; i++) {
+          await page.keyboard.press('Tab')
+          const focused = await controls.evaluateAll(els => {
+            const el = document.activeElement
+            const box = el.getBoundingClientRect()
+            return el.matches(':focus-visible') && parseFloat(getComputedStyle(el).outlineWidth) > 0
+              && box.width > 0 && box.left >= 0 && box.right <= innerWidth ? els.indexOf(el) : -1
+          })
+          if (focused >= 0) reached.add(focused)
+        }
+        assert.equal(reached.size, count, `visible header focus at ${size || 'normal size'}`)
+      }
+    })
+  }
+
+  for (const width of [320, 768, 1280]) {
+    await test(`search results fit at ${width}px in ${colorScheme}`, async t => {
+      const { page, input, links } = await open(t)
+      for (const size of ['', '200%']) {
+        await reflow(page, width, colorScheme, size)
+        await input.fill('deploy')
+        await links.first().waitFor()
+        const box = await page.getByRole('listbox').boundingBox()
+        assert.ok(box.x >= 0 && box.x + box.width <= width, `${size || 'normal'}: ${JSON.stringify(box)}`)
+        await fits(page)
+        await input.fill('')
+      }
+    })
+  }
+}
+
+await test('long documentation samples scroll inside the code block at double text size', async t => {
+  const { page } = await sitePage(t)
+  await page.goto(`${docs}builders/commands/`)
+  await reflow(page, 320, 'light', '200%')
+  assert.ok(await page.locator('pre').evaluateAll(blocks => blocks.some(block => {
+    if (!['auto', 'scroll'].includes(getComputedStyle(block).overflowX)) return false
+    block.scrollLeft = 20
+    return block.scrollLeft > 0
+  })))
+  await fits(page)
+})
 
 async function collapsed({ page, input, links }) {
   assert.equal(page.url(), docs)
