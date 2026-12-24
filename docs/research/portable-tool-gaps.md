@@ -262,3 +262,68 @@ after its one-second grace period. The targeted capped run passed
 `npm_tool`, `tool_mcp` and `structure_rig` (1 + 14 + 12 tests).
 The installed session exercised Contributor standing. Source upload
 approval on a Git-hosting installation remains unverified here.
+
+## POSIX launcher environment at the Node version boundaries
+
+**Verified on Linux x64 glibc, starting at `5abf1261`.** The private
+[launcher](../../scripts/npm-tool/vibe.mjs) called `process.execve` with
+the executable and argument vector only. On both Node 22.15.0 and 23.11.0
+the installed `vibe --version` succeeded and the MCP process kept its PID,
+but a native probe saw none of three dedicated environment variables.
+Running the probe directly, or passing `process.env` as the third argument,
+preserved all three. The probe examined only synthetic values: Unicode
+text, an empty string and text containing `=`. On 22.14.0 and 23.10.0
+the API was absent. npm warned about the engine range and the installed
+launcher exited 1 with one diagnostic, empty stdout and no native call.
+
+**Read from source.** The initial implementations in
+[22.15.0](https://github.com/nodejs/node/blob/v22.15.0/lib/internal/process/per_thread.js)
+and [23.11.0](https://github.com/nodejs/node/blob/v23.11.0/lib/internal/process/per_thread.js)
+start with an empty environment array and fill it only when `env` is
+supplied. Checking that the function exists cannot detect this behavior.
+
+**Verified distribution inputs for the regression runs.** For each
+release, `gpgv` verified `SHASUMS256.txt.asc` using the
+[Node.js release keyring](https://github.com/nodejs/release-keys).
+The primary fingerprint matched the release's tagged README. Before
+extraction, `sha256sum` checked `node-v<VERSION>-linux-x64.tar.xz` against
+the signed text. Both distributions include npm 10.9.2.
+
+| Official distribution | Primary key fingerprint | Archive SHA-256 |
+| --- | --- | --- |
+| [22.15.0](https://nodejs.org/dist/v22.15.0/) | `A363A499291CBBC940DD62E41F10027AF002F8B0` | `dafe2e8f82cb97de1bd10db9e2ec4c07bbf53389b0799b1e095a918951e78fd4` |
+| [23.11.0](https://nodejs.org/dist/v23.11.0/) | `C0D6248439F1D5604AAFFB4021D900FFDB233756` | `fa9ae28d8796a6cfb7057397e1eea30ca1c61002b42b8897f354563a254e7cf5` |
+
+**Verified regression.** Before the fix, the new
+[installed command probe](../../blackbox/fixtures/npm_tool.mjs) failed
+on both minimum versions at the environment assertion, before the local
+trial. Passing `process.env` explicitly kept all three values and left
+the absent control unset. The stand-in reports only the dedicated
+variables. The test restores the real debug tool (0.1.10) before the
+local trial.
+
+| Node / npm | Capped Linux x64 glibc results with Postgres 18.6 |
+| --- | --- |
+| 22.15.0 / 10.9.2 | `npm_tool` passed (1/1) |
+| 23.11.0 / 10.9.2 | `npm_tool` passed (1/1) |
+| 26.15.1 / 11.21.3 | `npm_tool`, `tool_mcp`, `structure_rig`, `local_postgres_paths`, `limits_local` passed (1 + 14 + 12 + 3 + 5) |
+
+Each [npm run](../../blackbox/tests/npm_tool.rs) exercised both installation
+paths, eight local commands including reset, and `dev` with a Node-only
+`PATH`. It checked the native executable, CPU refusal and recovery,
+SIGINT and SIGTERM handling, missing Git during deployment and Contributor
+refusal through MCP. **Not verified:** macOS, Windows, published packages
+or a release build. The minimum-version runs used the private packages.
+
+To repeat with the prerequisites in [Reproduce the Linux evidence](#reproduce-the-linux-evidence),
+set `node_bin` to the extracted distribution's absolute `bin` directory
+and `pg_bin` to the existing Postgres 18 `bin` directory. Run once per
+distribution. The test uses a disposable loopback registry for the
+wrapper-only installation. The two-archive install runs offline.
+
+```sh
+env PATH="${node_bin:?}:$PATH" VIBE_TEST_PG_BIN="${pg_bin:?}" \
+  CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1 VIBE_TEST_THREADS=1 \
+  VIBE_TEST_SCOPE_CAP=6G nice -n 18 scripts/test-scope.sh \
+  scripts/test-capped.sh npm_tool
+```
