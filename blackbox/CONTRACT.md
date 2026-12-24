@@ -5948,3 +5948,40 @@ Choices made by the agent for this ticket:
   can give the caller `503` despite a durable `allowed` and its snapshot.
   A disconnect after the read or a later failure writing local project
   files cannot undo a commit. Never label a committed observation `failed`.
+
+## The tool as a local npm package
+
+Local rehearsal only, chosen by the agent for “The tool on Linux, macOS
+and Windows, installed as an npm package”. No release files change. From
+any directory, `node scripts/npm-tool/pack.mjs INPUT OUTPUT` takes a trusted
+unpacked tool directory (`vibe`, or `vibe.exe` on Windows, `LICENSE` and
+`THIRD-PARTY-LICENSES`) and a new output directory. It checks the native
+program's first `--version` line against the repository's vibe package,
+and refuses a failed probe, wrong version or missing file with a diagnostic,
+nonzero exit and no output packages. Ignore unrelated input files.
+
+Make two private npm tarballs, `tool.tgz` and `native.tgz`. The former
+exposes `vibe` and names all native packages as exact-version optional
+dependencies. The latter carries the host program and both licence files.
+Fixture names only: `@vibe-local/tool` and `@vibe-local/tool-<os>-<cpu>`.
+Use npm `os` and `cpu` constraints for linux-x64 (also `libc: ["glibc"]`),
+darwin-arm64 and win32-x64. These are packaging targets, not support claims.
+Use no install scripts or downloads. Keep npm offline with disposable home,
+configuration and cache, without credentials.
+
+In an empty disposable project (including spaces and non-ASCII characters),
+one offline npm install of both local archives with scripts disabled gives
+a working `node_modules/.bin/vibe`. Forward arguments literally, inherit
+standard streams and working directory and preserve the exit status.
+Select only the host package at the wrapper's version. A missing or
+mismatched package or unsupported host fails clearly without trying a
+global `vibe` or downloading anything.
+
+Also install just the top-level package into a second empty project. Use
+an isolated cache and a disposable loopback registry as the only network
+exception: npm resolves and installs the host dependency itself. Check
+the installed tool runs. On Linux, sending SIGINT or SIGTERM to the
+launcher PID alone must reach the native command, including long-running
+`dev` and `mcp` invocations. Preserve its termination and leave no
+launcher or native process behind. Check Ctrl+C semantics separately
+on Windows before claiming support there.
