@@ -39,7 +39,7 @@ impl KillGuard {
         })
         .unwrap_or_else(|error| {
             panic!(
-                "the MCP session at {mcp_pid} did not show a verified CLI -> node -> child chain (with any guard leader) within {PROCESS_APPEAR_WAIT:?}: {error}"
+                "the MCP session at {mcp_pid} did not show a verified (optional) supervisor -> CLI -> node -> child chain (with any guard leader) within {PROCESS_APPEAR_WAIT:?}: {error}"
             )
         });
         let index = self.sessions.len();
@@ -67,6 +67,9 @@ impl Drop for KillGuard {
                 // means it already ended. Dropping must not panic while a test
                 // unwinds, and a failed send cannot reach another process.
                 let _sent = pidfd_send_signal(&handle.pidfd, Signal::KILL);
+            }
+            if let Some(supervisor) = &session.supervisor {
+                let _sent = pidfd_send_signal(&supervisor.pidfd, Signal::KILL);
             }
             if let Some(leader) = &session.guard_leader {
                 let _sent = pidfd_send_signal(&leader.pidfd, Signal::KILL);

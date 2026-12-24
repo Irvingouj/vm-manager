@@ -1,6 +1,9 @@
-//! Verification of the MCP -> CLI -> (node, optional guard leader) -> child
-//! process chain: snapshots, pidfds opened before re-reading, and the
-//! ancestry, group, session and executable assertions.
+//! Verification of the MCP -> (optional supervisor) -> CLI -> (node,
+//! optional guard leader) -> child process chain: snapshots, pidfds opened
+//! before re-reading, and the ancestry, group, session and executable
+//! assertions. Both the old direct MCP -> CLI chain and the supervised
+//! MCP -> supervisor -> CLI chain are verified; when a supervisor is present
+//! every ancestry, identity, group, isolation and cleanup check uses it.
 
 use std::os::fd::OwnedFd;
 use std::path::Path;
@@ -10,6 +13,7 @@ use super::process::{ProcSnapshot, ProcessHandle, open_pidfd, read_pid};
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SessionGroups {
     mcp: u32,
+    supervisor: Option<u32>,
     cli: u32,
     tool: u32,
 }
@@ -17,6 +21,9 @@ pub(super) struct SessionGroups {
 #[derive(Debug)]
 pub(super) struct VerifiedProcesses {
     pub(super) mcp: ProcessHandle,
+    /// Present for the new managed Linux chain MCP -> supervisor -> CLI;
+    /// absent for the old direct MCP -> CLI baseline.
+    pub(super) supervisor: Option<ProcessHandle>,
     pub(super) cli: ProcessHandle,
     pub(super) node: ProcessHandle,
     pub(super) child: ProcessHandle,
@@ -24,6 +31,7 @@ pub(super) struct VerifiedProcesses {
     /// leading its own group.
     pub(super) guard_leader: Option<ProcessHandle>,
     mcp_group: u32,
+    supervisor_group: Option<u32>,
     cli_group: u32,
     tool_group: u32,
 }
@@ -32,13 +40,17 @@ impl VerifiedProcesses {
     pub(super) fn groups(&self) -> SessionGroups {
         SessionGroups {
             mcp: self.mcp_group,
+            supervisor: self.supervisor_group,
             cli: self.cli_group,
             tool: self.tool_group,
         }
     }
 
     pub(super) fn all_gone(&self) -> bool {
-        !self.cli.running()
+        self.supervisor
+            .as_ref()
+            .is_none_or(|supervisor| !supervisor.running())
+            && !self.cli.running()
             && !self.node.running()
             && !self.child.running()
             && self
@@ -48,12 +60,16 @@ impl VerifiedProcesses {
     }
 
     pub(super) fn state_summary(&self) -> String {
+        let supervisor = self.supervisor.as_ref().map_or_else(
+            || "none".to_owned(),
+            |supervisor| format!("{} (pid {})", supervisor.running(), supervisor.id.pid),
+        );
         let guard_leader = self.guard_leader.as_ref().map_or_else(
             || "none".to_owned(),
             |leader| format!("{} (pid {})", leader.running(), leader.id.pid),
         );
         format!(
-            "cli={} (pid {}), node={} (pid {}), child={} (pid {}), guard_leader={guard_leader}",
+            "supervisor={supervisor}, cli={} (pid {}), node={} (pid {}), child={} (pid {}), guard_leader={guard_leader}",
             self.cli.running(),
             self.cli.id.pid,
             self.node.running(),
@@ -67,16 +83,18 @@ impl VerifiedProcesses {
 /// Pidfds opened for one process chain, before the chain is re-verified.
 struct OpenedPidfds {
     mcp: OwnedFd,
+    supervisor: Option<OwnedFd>,
     cli: OwnedFd,
     node: OwnedFd,
     child: OwnedFd,
     guard_leader: Option<OwnedFd>,
 }
 
-/// One complete MCP -> CLI -> (node, optional guard leader) -> child process
-/// chain and the executable identities it must have.
+/// One complete MCP -> (optional supervisor) -> CLI -> (node, optional guard
+/// leader) -> child process chain and the executable identities it must have.
 pub(super) struct ProcessChain<'a> {
     mcp: ProcSnapshot,
+    supervisor: Option<ProcSnapshot>,
     cli: ProcSnapshot,
     node: ProcSnapshot,
     child: ProcSnapshot,
@@ -99,6 +117,11 @@ impl<'a> ProcessChain<'a> {
         let child_pid = read_pid(&records.join("child.pid"))?;
         let mcp = ProcSnapshot::read(mcp_pid, "MCP")?;
         let cli = ProcSnapshot::read(cli_pid, "CLI")?;
+        let supervisor = if cli.parent == mcp_pid {
+            None
+        } else {
+            Some(ProcSnapshot::read(cli.parent, "supervisor")?)
+        };
         let node = ProcSnapshot::read(node_pid, "node")?;
         let child = ProcSnapshot::read(child_pid, "child")?;
         let guard_leader_pid = (node.group != node.pid).then_some(node.group);
@@ -108,6 +131,7 @@ impl<'a> ProcessChain<'a> {
         };
         Ok(Self {
             mcp,
+            supervisor,
             cli,
             node,
             child,
@@ -119,6 +143,10 @@ impl<'a> ProcessChain<'a> {
 
     fn reread(&self) -> Result<Self, String> {
         let mcp = ProcSnapshot::read(self.mcp.pid, "MCP")?;
+        let supervisor = match self.supervisor.as_ref() {
+            Some(supervisor) => Some(ProcSnapshot::read(supervisor.pid, "supervisor")?),
+            None => None,
+        };
         let cli = ProcSnapshot::read(self.cli.pid, "CLI")?;
         let node = ProcSnapshot::read(self.node.pid, "node")?;
         let child = ProcSnapshot::read(self.child.pid, "child")?;
@@ -128,6 +156,7 @@ impl<'a> ProcessChain<'a> {
         };
         Ok(Self {
             mcp,
+            supervisor,
             cli,
             node,
             child,
@@ -145,17 +174,36 @@ impl<'a> ProcessChain<'a> {
             ));
         }
         self.validate_ancestry()?;
+        self.validate_supervisor()?;
         self.validate_groups(other)?;
         self.validate_guard_leader()?;
         self.validate_executables()
     }
 
     fn validate_ancestry(&self) -> Result<(), String> {
-        if self.cli.parent != self.mcp.pid {
-            return Err(format!(
-                "CLI {} has parent {}, expected MCP {}",
-                self.cli.pid, self.cli.parent, self.mcp.pid
-            ));
+        match &self.supervisor {
+            Some(supervisor) => {
+                if supervisor.parent != self.mcp.pid {
+                    return Err(format!(
+                        "supervisor {} has parent {}, expected MCP {}",
+                        supervisor.pid, supervisor.parent, self.mcp.pid
+                    ));
+                }
+                if self.cli.parent != supervisor.pid {
+                    return Err(format!(
+                        "CLI {} has parent {}, expected supervisor {}",
+                        self.cli.pid, self.cli.parent, supervisor.pid
+                    ));
+                }
+            }
+            None => {
+                if self.cli.parent != self.mcp.pid {
+                    return Err(format!(
+                        "CLI {} has parent {}, expected MCP {} (or a supervisor child of it for a supervised chain)",
+                        self.cli.pid, self.cli.parent, self.mcp.pid
+                    ));
+                }
+            }
         }
         if self.node.parent != self.cli.pid {
             return Err(format!(
@@ -167,6 +215,49 @@ impl<'a> ProcessChain<'a> {
             return Err(format!(
                 "child {} has parent {}, expected node {}",
                 self.child.pid, self.child.parent, self.node.pid
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_supervisor(&self) -> Result<(), String> {
+        let Some(supervisor) = &self.supervisor else {
+            return Ok(());
+        };
+        if supervisor.exe.as_path() != self.mcp.exe.as_path() {
+            return Err(format!(
+                "supervisor executable {} does not match the MCP/CLI executable {}",
+                supervisor.exe.display(),
+                self.mcp.exe.display()
+            ));
+        }
+        if supervisor.pid == self.cli.pid
+            || supervisor.pid == self.node.pid
+            || supervisor.pid == self.child.pid
+        {
+            return Err(format!(
+                "supervisor {} is not distinct from CLI {} node {} or child {}",
+                supervisor.pid, self.cli.pid, self.node.pid, self.child.pid
+            ));
+        }
+        if supervisor.session != self.cli.session
+            || (supervisor.session != self.mcp.session && supervisor.session != supervisor.pid)
+        {
+            return Err(format!(
+                "supervisor {} session {} must match CLI {} session {} and be the MCP {} session {} or the supervisor's own session {}",
+                supervisor.pid,
+                supervisor.session,
+                self.cli.pid,
+                self.cli.session,
+                self.mcp.pid,
+                self.mcp.session,
+                supervisor.pid
+            ));
+        }
+        if supervisor.group == self.cli.group || supervisor.group == self.node.group {
+            return Err(format!(
+                "supervisor {} group {} is not distinct from CLI {} group {} or tool group {}",
+                supervisor.pid, supervisor.group, self.cli.pid, self.cli.group, self.node.group
             ));
         }
         Ok(())
@@ -198,6 +289,7 @@ impl<'a> ProcessChain<'a> {
                 self.node.pid
             ));
         }
+
         if tool_group == self.node.pid {
             if let Some(leader) = &self.guard_leader {
                 return Err(format!(
@@ -272,6 +364,31 @@ impl<'a> ProcessChain<'a> {
                 self.cli.group
             ));
         }
+        if let Some(supervisor) = &self.supervisor {
+            if supervisor.group == other.cli || supervisor.group == other.tool {
+                return Err(format!(
+                    "this session's supervisor group {} is another session's CLI or tool group",
+                    supervisor.group
+                ));
+            }
+            if let Some(other_supervisor) = other.supervisor
+                && supervisor.group != self.mcp.group
+                && supervisor.group == other_supervisor
+            {
+                return Err(format!(
+                    "this session's supervisor group {} is the other session's supervisor group",
+                    supervisor.group
+                ));
+            }
+        }
+        if let Some(other_supervisor) = other.supervisor
+            && other_supervisor != other.mcp
+            && (other_supervisor == self.cli.group || other_supervisor == self.mcp.group)
+        {
+            return Err(format!(
+                "the other session's supervisor group {other_supervisor} is this session's CLI or MCP group"
+            ));
+        }
         Ok(())
     }
 
@@ -296,11 +413,24 @@ impl<'a> ProcessChain<'a> {
                 self.mcp.exe.display()
             ));
         }
-        if leader.pid == self.cli.pid || leader.pid == self.node.pid || leader.pid == self.child.pid
+        if leader.pid == self.cli.pid
+            || leader.pid == self.node.pid
+            || leader.pid == self.child.pid
+            || self
+                .supervisor
+                .as_ref()
+                .is_some_and(|supervisor| leader.pid == supervisor.pid)
         {
             return Err(format!(
-                "guard leader {} is not distinct from CLI {} node {} or child {}",
-                leader.pid, self.cli.pid, self.node.pid, self.child.pid
+                "guard leader {} is not distinct from CLI {} node {} child {} or supervisor {}",
+                leader.pid,
+                self.cli.pid,
+                self.node.pid,
+                self.child.pid,
+                self.supervisor.as_ref().map_or_else(
+                    || "none".to_owned(),
+                    |supervisor| supervisor.pid.to_string()
+                )
             ));
         }
         Ok(())
@@ -333,6 +463,13 @@ impl<'a> ProcessChain<'a> {
 
     fn unchanged(&self, after: &Self) -> Result<(), String> {
         self.mcp.unchanged(&after.mcp, "MCP")?;
+        match (&self.supervisor, &after.supervisor) {
+            (Some(before), Some(after)) => before.unchanged(after, "supervisor")?,
+            (None, None) => {}
+            _ => {
+                return Err("supervisor changed while its pidfd was being opened".to_owned());
+            }
+        }
         self.cli.unchanged(&after.cli, "CLI")?;
         self.node.unchanged(&after.node, "node")?;
         self.child.unchanged(&after.child, "child")?;
@@ -348,6 +485,10 @@ impl<'a> ProcessChain<'a> {
 
     fn open_pidfds(&self) -> Result<OpenedPidfds, String> {
         let mcp = open_pidfd(self.mcp.pid)?;
+        let supervisor = match self.supervisor.as_ref() {
+            Some(supervisor) => Some(open_pidfd(supervisor.pid)?),
+            None => None,
+        };
         let cli = open_pidfd(self.cli.pid)?;
         let node = open_pidfd(self.node.pid)?;
         let child = open_pidfd(self.child.pid)?;
@@ -357,6 +498,7 @@ impl<'a> ProcessChain<'a> {
         };
         Ok(OpenedPidfds {
             mcp,
+            supervisor,
             cli,
             node,
             child,
@@ -387,6 +529,11 @@ impl<'a> ProcessChain<'a> {
     }
 
     fn into_verified(self, pidfds: OpenedPidfds) -> Result<VerifiedProcesses, String> {
+        let supervisor = match (pidfds.supervisor, self.supervisor.as_ref()) {
+            (Some(pidfd), Some(snapshot)) => Some(ProcessHandle::verified(snapshot, pidfd)),
+            (None, None) => None,
+            _ => return Err("supervisor handle changed while it was being verified".to_owned()),
+        };
         let guard_leader = match (pidfds.guard_leader, self.guard_leader.as_ref()) {
             (Some(pidfd), Some(snapshot)) => Some(ProcessHandle::verified(snapshot, pidfd)),
             (None, None) => None,
@@ -394,23 +541,29 @@ impl<'a> ProcessChain<'a> {
         };
         Ok(VerifiedProcesses {
             mcp: ProcessHandle::verified(&self.mcp, pidfds.mcp),
+            supervisor,
             cli: ProcessHandle::verified(&self.cli, pidfds.cli),
             node: ProcessHandle::verified(&self.node, pidfds.node),
             child: ProcessHandle::verified(&self.child, pidfds.child),
             guard_leader,
             mcp_group: self.mcp.group,
+            supervisor_group: self.supervisor.as_ref().map(|supervisor| supervisor.group),
             cli_group: self.cli.group,
             tool_group: self.node.group,
         })
     }
 
     fn state_summary(&self) -> String {
+        let supervisor = self
+            .supervisor
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), ProcSnapshot::summary);
         let guard_leader = self
             .guard_leader
             .as_ref()
             .map_or_else(|| "none".to_owned(), ProcSnapshot::summary);
         format!(
-            "MCP {}, CLI {}, node {}, child {}, guard leader {guard_leader}",
+            "MCP {}, supervisor {supervisor}, CLI {}, node {}, child {}, guard leader {guard_leader}",
             self.mcp.summary(),
             self.cli.summary(),
             self.node.summary(),

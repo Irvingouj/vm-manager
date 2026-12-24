@@ -1435,6 +1435,22 @@ session of a local run's Postgres postmaster and its backends remain owned
 work of that session even if the database server changes them. Keep normal
 graceful shutdown, protocol stream privacy and local database cleanup as
 before.
+Every MCP-managed command except sign-in runs under one private
+per-command supervisor between the session and the CLI; sign-in keeps its
+direct session child, and its released browser belongs to the person. A
+session treats a command as complete only after the CLI and all owned
+descendants and process groups, including a private Postgres postmaster and
+its backends, are ended; supervisor exit alone, a closed control connection,
+a missing or invalid terminal record, a wait failure, a cleanup timeout or
+any cleanup that cannot be confirmed is never success. While the RPC is
+still connected, an unconfirmed cleanup or control-connection failure is an
+explicit failure result, never success or ordinary successful output; on
+EOF it makes the session exit nonzero. Private supervisor control data
+never appears in command output, protocol streams or error text. The CLI's
+original exit status and existing command error mappings are preserved and
+are never changed or replaced by supervisor or cleanup status. On a
+platform without an equivalent unprivileged completion primitive, a timeout
+or fixed delay is not reported as success.
 Give child commands closed input and private output, never the
 protocol streams. Limit captured command output to 64 MiB per result;
 stop an overflowing command and return a tool error without partial data.

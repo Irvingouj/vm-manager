@@ -352,7 +352,7 @@ impl ProcessId {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct ProcSnapshot {
     pub(super) pid: u32,
     pub(super) parent: u32,
@@ -504,12 +504,20 @@ pub(super) fn cmdline_args(pid: u32) -> Result<Vec<String>, String> {
         .ok_or_else(|| format!("cannot read /proc/{pid}/cmdline: process is not running"))
 }
 
+/// The verified CLI command of one MCP session, and its private per-command
+/// supervisor when the new managed Linux chain has one (`MCP -> supervisor ->
+/// CLI`). The old direct chain has no supervisor (`MCP -> CLI`).
+pub(super) struct FoundCliChain {
+    pub(super) cli: ProcSnapshot,
+    pub(super) supervisor: Option<ProcSnapshot>,
+}
+
 pub(super) fn find_mcp_cli_child(
     mcp_pid: u32,
     mcp_exe: &Path,
     project: &str,
     port: &str,
-) -> Result<ProcSnapshot, String> {
+) -> Result<FoundCliChain, String> {
     require_procfs_mounted()?;
     let mut edges = 0usize;
     let children = process_children(mcp_pid, &mut edges)?.unwrap_or_default();
@@ -519,39 +527,101 @@ pub(super) fn find_mcp_cli_child(
         ));
     }
     let test_pid = std::process::id();
-    let mut candidates = Vec::new();
+    let matches_command = |pid: u32| -> Result<bool, String> {
+        let Some(args) = cmdline_args_if_running(pid)? else {
+            return Ok(false);
+        };
+        let has = |needle: &str| args.iter().any(|arg| arg == needle);
+        Ok(has("dev") && has("--project") && has(project) && has("--port") && has(port))
+    };
+    let mut direct_matches = Vec::new();
+    let mut supervised_matches = Vec::new();
     for pid in children {
         if pid == mcp_pid || pid == test_pid {
             continue;
         }
-        let Some(snapshot) = ProcSnapshot::probe(pid, "CLI child")? else {
+        let Some(parent_snapshot) = ProcSnapshot::probe(pid, "MCP child")? else {
             continue;
         };
-        if snapshot.parent != mcp_pid || snapshot.exe.as_path() != mcp_exe {
+        if parent_snapshot.parent != mcp_pid || parent_snapshot.exe.as_path() != mcp_exe {
             continue;
         }
-        let Some(args) = cmdline_args_if_running(pid)? else {
-            continue;
-        };
-        let has = |needle: &str| args.iter().any(|arg| arg == needle);
-        if has("dev") && has("--project") && has(project) && has("--port") && has(port) {
-            candidates.push(snapshot);
+        let child_candidates = process_children(pid, &mut edges)?.unwrap_or_default();
+        if child_candidates.len() >= MAX_DISCOVERY_NODES {
+            return Err(format!(
+                "MCP child {pid} has more than {MAX_DISCOVERY_NODES} direct children"
+            ));
+        }
+        let mut child_matches = Vec::new();
+        for child_pid in child_candidates {
+            if child_pid == pid || child_pid == mcp_pid || child_pid == test_pid {
+                continue;
+            }
+            let Some(child_snapshot) = ProcSnapshot::probe(child_pid, "CLI child")? else {
+                continue;
+            };
+            if child_snapshot.parent != pid || child_snapshot.exe.as_path() != mcp_exe {
+                continue;
+            }
+            if matches_command(child_pid)? {
+                child_matches.push(child_snapshot);
+            }
+        }
+        match child_matches.as_slice() {
+            [child] => supervised_matches.push((parent_snapshot.clone(), child.clone())),
+            [] => {}
+            _ => {
+                return Err(format!(
+                    "expected at most one matching CLI child under MCP child {pid}, found {}: {:?}",
+                    child_matches.len(),
+                    child_matches
+                        .iter()
+                        .map(|snapshot| snapshot.pid)
+                        .collect::<Vec<_>>()
+                ));
+            }
+        }
+        if matches_command(pid)? {
+            direct_matches.push(parent_snapshot);
         }
     }
-    match candidates.len() {
-        0 => Err(format!(
-            "no direct child of MCP {mcp_pid} runs the same executable with dev, --project {project:?} and --port {port}"
-        )),
-        1 => candidates
-            .into_iter()
-            .next()
-            .ok_or_else(|| "expected one verified CLI child".to_owned()),
-        count => Err(format!(
-            "expected one direct child of MCP {mcp_pid} running dev for the project, found {count}: {:?}",
-            candidates
-                .iter()
+    match (supervised_matches.len(), direct_matches.len()) {
+        (1, _) => {
+            let (supervisor, cli) = supervised_matches
+                .into_iter()
+                .next()
+                .ok_or_else(|| "expected one supervised CLI child".to_owned())?;
+            let other_direct: Vec<u32> = direct_matches
+                .into_iter()
+                .filter(|snapshot| snapshot.pid != supervisor.pid)
                 .map(|snapshot| snapshot.pid)
-                .collect::<Vec<_>>()
+                .collect();
+            if !other_direct.is_empty() {
+                return Err(format!(
+                    "MCP {mcp_pid} has both a supervised CLI under supervisor {} and direct matching children {other_direct:?}",
+                    supervisor.pid
+                ));
+            }
+            Ok(FoundCliChain {
+                cli,
+                supervisor: Some(supervisor),
+            })
+        }
+        (0, 1) => {
+            let cli = direct_matches
+                .into_iter()
+                .next()
+                .ok_or_else(|| "expected one verified CLI child".to_owned())?;
+            Ok(FoundCliChain {
+                cli,
+                supervisor: None,
+            })
+        }
+        (0, 0) => Err(format!(
+            "no direct child of MCP {mcp_pid}, nor child of a same-executable direct child, runs the same executable with dev, --project {project:?} and --port {port}"
+        )),
+        (supervised, direct) => Err(format!(
+            "expected one CLI child of MCP {mcp_pid} (direct or under one supervisor), found {supervised} supervised and {direct} direct candidates"
         )),
     }
 }
