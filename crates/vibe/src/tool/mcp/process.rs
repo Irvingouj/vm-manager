@@ -1,5 +1,6 @@
 //! The session owns both child handles outside the cancellable RPC future.
 
+use std::io;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -8,7 +9,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-use super::super::child::Group;
+use super::super::child::{GUARD_CHILDREN_ARGUMENT, Group};
+#[cfg(target_os = "linux")]
+use super::supervisor::{self, CliCompletion};
+use super::supervisor::{CleanupFailure, within};
 use super::wire::Output;
 use crate::open;
 use crate::task::OwnedTask;
@@ -16,6 +20,9 @@ use crate::task::OwnedTask;
 const MAX_OUTPUT: u64 = 64 * 1024 * 1024;
 // Allow the full one-hour project timeout plus sending and cleanup.
 const CALL_LIMIT: Duration = Duration::from_secs(75 * 60);
+const START_FAILED: &str =
+    "Could not start the command. Check argument sizes and the installation.";
+const DIRECT_FORCE_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(PartialEq, Eq)]
 pub(super) enum Mode {
@@ -43,9 +50,7 @@ impl Work {
             );
         }
         let Ok(child) = Running::start(argv, mode) else {
-            return Output::failure(
-                "Could not start the command. Check argument sizes and the installation.",
-            );
+            return Output::failure(START_FAILED);
         };
         let child = self.foreground.insert(child);
         match timeout(CALL_LIMIT, child.output()).await {
@@ -58,7 +63,19 @@ impl Work {
                 output
             }
             error => {
-                stop(&mut self.foreground).await;
+                let stopped = stop(&mut self.foreground).await;
+                match error {
+                    #[cfg(target_os = "linux")]
+                    Ok(Err(Failure::Cleanup(failure))) => {
+                        return Output::failure(&failure.words());
+                    }
+                    #[cfg(target_os = "linux")]
+                    Ok(Err(Failure::Start)) => return Output::failure(START_FAILED),
+                    _ => {}
+                }
+                if let Err(failure) = stopped {
+                    return Output::failure(&failure.words());
+                }
                 match error {
                     Err(_) => {
                         Output::failure("Command timed out. Check its outcome before retrying.")
@@ -74,30 +91,147 @@ impl Work {
         }
     }
 
-    pub(super) async fn shutdown(&mut self) {
-        tokio::join!(stop(&mut self.foreground), stop(&mut self.dev));
+    /// Stops both owned commands. False means some cleanup could not be
+    /// confirmed, so an EOF session exits nonzero.
+    pub(super) async fn shutdown(&mut self) -> bool {
+        let (foreground, dev) = tokio::join!(stop(&mut self.foreground), stop(&mut self.dev));
+        foreground.is_ok() && dev.is_ok()
     }
 }
 
-// Keep the handle in its slot throughout: EOF may also interrupt a stop.
-async fn stop(slot: &mut Option<Running>) {
-    if let Some(running) = slot {
-        running.group.interrupt();
+fn grace_of(mode: &Mode) -> Duration {
+    match mode {
         // The private Postgres can take three 15 s stages to stop.
-        let grace = match running.mode {
-            Mode::Dev | Mode::Local => Duration::from_secs(50),
-            Mode::SignIn | Mode::Once => Duration::from_secs(10),
+        Mode::Dev | Mode::Local => Duration::from_secs(50),
+        Mode::SignIn | Mode::Once => Duration::from_secs(10),
+    }
+}
+
+fn direct_failure() -> CleanupFailure {
+    CleanupFailure::unconfirmed()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectStop {
+    NotStarted,
+    Grace(tokio::time::Instant),
+    Forced(tokio::time::Instant),
+    Failed,
+}
+
+struct Direct {
+    group: Group,
+    child: Child,
+    stop: DirectStop,
+}
+
+/// Stops a direct CLI child (sign-in, or the non-Linux fallback). A released
+/// browser's group is never signalled. On grace expiry the owned group is
+/// stopped explicitly and the child is bounded-reaped; an unconfirmed wait
+/// or forced reap is an explicit failure.
+async fn stop_direct(direct: &mut Direct, grace: Duration) -> Result<(), CleanupFailure> {
+    if direct.group.released() {
+        return match direct.child.try_wait() {
+            Ok(Some(_status)) => Ok(()),
+            _ => {
+                direct.stop = DirectStop::Failed;
+                Err(direct_failure())
+            }
         };
-        let _stopped = timeout(grace, running.group.wait(&mut running.child)).await;
-        // Group drops before the child and escalates to KILL on timeout.
-        *slot = None;
+    }
+    loop {
+        match direct.stop {
+            DirectStop::NotStarted => {
+                direct.group.interrupt();
+                direct.stop = DirectStop::Grace(within(grace));
+            }
+            DirectStop::Grace(deadline) => {
+                match tokio::time::timeout_at(deadline, direct.group.wait(&mut direct.child)).await
+                {
+                    Ok(Ok(_status)) => return Ok(()),
+                    Ok(Err(_error)) => {
+                        direct.stop = DirectStop::Failed;
+                        return Err(direct_failure());
+                    }
+                    Err(_) => {
+                        if direct.group.released() {
+                            direct.stop = DirectStop::Failed;
+                            return Err(direct_failure());
+                        }
+                        direct.group.stop();
+                        direct.stop = DirectStop::Forced(within(DIRECT_FORCE_WAIT));
+                    }
+                }
+            }
+            DirectStop::Forced(deadline) => {
+                if direct.group.released() {
+                    direct.stop = DirectStop::Failed;
+                    return Err(direct_failure());
+                }
+                match tokio::time::timeout_at(deadline, direct.child.wait()).await {
+                    Ok(Ok(_status)) => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            return Ok(());
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            // No subreaper on this platform: killing the
+                            // direct group and reaping the CLI cannot prove
+                            // detached descendants ended, so do not report
+                            // confirmed completion from a forced timeout.
+                            return Err(direct_failure());
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        direct.stop = DirectStop::Failed;
+                        return Err(direct_failure());
+                    }
+                }
+            }
+            DirectStop::Failed => return Err(direct_failure()),
+        }
+    }
+}
+
+// Keep the handle in its slot throughout: EOF may also interrupt a stop, and
+// the supervised state (deadline, stop request, partial record, reaping) must
+// survive for the retry.
+async fn stop(slot: &mut Option<Running>) -> Result<(), CleanupFailure> {
+    let Some(running) = slot.as_mut() else {
+        return Ok(());
+    };
+    let outcome = match &mut running.execution {
+        Execution::Direct(direct) => stop_direct(direct, grace_of(&running.mode)).await,
+        #[cfg(target_os = "linux")]
+        Execution::Supervised(supervised) => {
+            let limit = supervisor::stop_limit(grace_of(&running.mode));
+            supervised.stop(limit).await
+        }
+    };
+    *slot = None;
+    outcome
+}
+
+enum Execution {
+    Direct(Direct),
+    #[cfg(target_os = "linux")]
+    Supervised(supervisor::Supervised),
+}
+
+impl Execution {
+    fn stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+        match self {
+            Self::Direct(direct) => direct.child.stdout.take(),
+            #[cfg(target_os = "linux")]
+            Self::Supervised(supervised) => supervised.stdout(),
+        }
     }
 }
 
 struct Running {
     mode: Mode,
-    group: Group,
-    child: Child,
+    execution: Execution,
     drain: Option<OwnedTask>,
 }
 
@@ -112,8 +246,14 @@ enum Failure {
     Overflow,
     #[error("missing or invalid command output")]
     Invalid,
+    #[cfg(target_os = "linux")]
+    #[error("command could not be started")]
+    Start,
+    #[cfg(target_os = "linux")]
+    #[error("command cleanup could not be confirmed")]
+    Cleanup(CleanupFailure),
     #[error("could not run command")]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
 }
 
 #[derive(Deserialize)]
@@ -123,25 +263,40 @@ enum Started {
 }
 
 impl Running {
-    fn start<'a>(argv: impl Iterator<Item = &'a str>, mode: Mode) -> std::io::Result<Self> {
+    fn start<'a>(argv: impl Iterator<Item = &'a str>, mode: Mode) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        if mode != Mode::SignIn {
+            let supervised = supervisor::Supervised::spawn(argv, grace_of(&mode))?;
+            return Ok(Self {
+                mode,
+                execution: Execution::Supervised(supervised),
+                drain: None,
+            });
+        }
         let child = Command::new(std::env::current_exe()?)
+            .arg(GUARD_CHILDREN_ARGUMENT)
             .args(argv)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
             .process_group(0)
-            .kill_on_drop(true)
+            // `Group` owns stopping the CLI's group before this handle is
+            // dropped; never signal a bare pid after lost ownership.
+            .kill_on_drop(false)
             .spawn()?;
         Ok(Self {
             mode,
-            group: Group::led_by(child.id()),
-            child,
+            execution: Execution::Direct(Direct {
+                group: Group::led_by(child.id()),
+                child,
+                stop: DirectStop::NotStarted,
+            }),
             drain: None,
         })
     }
 
     async fn output(&mut self) -> Result<Outcome, Failure> {
-        let pipe = self.child.stdout.take().ok_or(Failure::Invalid)?;
+        let pipe = self.execution.stdout().ok_or(Failure::Invalid)?;
         let mut reader = BufReader::new(pipe);
         let mut bytes = Vec::new();
         let mut limited = (&mut reader).take(MAX_OUTPUT + 1);
@@ -161,14 +316,39 @@ impl Running {
             }));
             return Ok(Outcome::Listening(Output::command(text, 0)));
         }
-        let status = if self.mode == Mode::SignIn {
-            let status = self.child.wait().await?;
-            self.group.release_browser();
-            status
-        } else {
-            self.group.wait(&mut self.child).await?
+        let code = match &mut self.execution {
+            Execution::Direct(direct) => {
+                let Direct { group, child, .. } = direct;
+                let status = if self.mode == Mode::SignIn {
+                    match child.wait().await {
+                        Ok(status) => {
+                            group.release_browser();
+                            status
+                        }
+                        Err(error) => {
+                            // Wait failed: ownership of the bare leader id is
+                            // not proven, so do not signal its old group on drop.
+                            group.lost_child();
+                            return Err(error.into());
+                        }
+                    }
+                } else {
+                    group.wait(child).await?
+                };
+                status.code().ok_or(Failure::Invalid)?
+            }
+            #[cfg(target_os = "linux")]
+            Execution::Supervised(supervised) => match supervised.finish().await {
+                Ok(record) => match record.cli {
+                    CliCompletion::Exited { code } => code,
+                    CliCompletion::StartFailed => return Err(Failure::Start),
+                    CliCompletion::Signaled { .. } | CliCompletion::StatusLost => {
+                        return Err(Failure::Invalid);
+                    }
+                },
+                Err(failure) => return Err(Failure::Cleanup(failure)),
+            },
         };
-        let code = status.code().ok_or(Failure::Invalid)?;
         if code == 2 {
             return Ok(Outcome::Finished(Output::usage(
                 "Check the arguments in the tool description.",

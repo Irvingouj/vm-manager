@@ -47,8 +47,10 @@ tokio-rustls.workspace = true
 # attribute `user.vibe.content-type`, and a FIFO planted. The workspace's
 # rustix, safe Rust; its `net` feature sets a socket's linger (a client that
 # resets its connection, `Raw::reset`); its `pty` feature gives the tool a
-# terminal for its standard input and error (`terminal.rs`).
-rustix = { workspace = true, features = ["net", "pty"] }
+# terminal for its standard input and error (`terminal.rs`); its `event`
+# feature polls the verified pidfds for exit readiness in the MCP cleanup
+# tests without a fixed sleep or a Tokio reactor.
+rustix = { workspace = true, features = ["net", "pty", "event"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [dev-dependencies]

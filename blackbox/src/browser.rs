@@ -46,6 +46,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde_json::Value;
 use url::{Host, Url};
 
 use crate::http::{Request, Response};
@@ -746,6 +747,13 @@ impl Browser {
             request = request.header("origin", origin_of(page));
         }
         request
+    }
+
+    /// A JSON request a script on `page` makes to `url` with `fetch`: the
+    /// headers of [`Browser::fetch_from`] and `body` as `application/json`.
+    pub fn fetch_json(&mut self, page: &Url, method: &str, url: &Url, body: &Value) -> Response {
+        let request = self.fetch_from(page, method, url).json(body);
+        self.send(url, &request)
     }
 
     /// A form of a page of the platform's (or any page this browser read)

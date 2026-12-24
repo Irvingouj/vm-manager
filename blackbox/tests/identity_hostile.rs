@@ -15,7 +15,6 @@
 //! must always be the identity the host attached, or a failure: never
 //! another identity, never a change left unrecorded.
 
-use blackbox::User;
 use blackbox::history::{
     APP, CAPTURED, NO_IDENTITY, assert_history_matches_operation_log, assert_nothing_attached,
     attempt, guessed_calls, history, history_count, history_standard, history_where, installed,
@@ -25,8 +24,9 @@ use blackbox::own_database::{
     ACTORS, Own, OwnDatabase, assert_ok, ident, literal, own_execute, own_query,
 };
 use blackbox::people::{alice, bob};
-use blackbox::scenario::lines;
+use blackbox::scenario::{RequestLog, lines};
 use blackbox::shared_database::token;
+use blackbox::{Response, User};
 use serde_json::{Value, json};
 
 /// In place of a SQLSTATE: any failure will do.
@@ -38,15 +38,15 @@ type MakeSql = Box<dyn Fn(&str) -> String>;
 /// The `vm.ctx` of an operation of `user` as `actor` (through `query`), its
 /// backend's pid, and its request's id.
 fn capture(own: &Own, user: &User, actor: &str) -> (String, i64, String) {
-    let (response, answer) = own.one(
-        user,
-        APP,
-        &own_query(
-            actor,
-            "select current_setting('vm.ctx') as ctx, pg_backend_pid() as pid",
-        ),
+    let call = own_query(
+        actor,
+        "select current_setting('vm.ctx') as ctx, pg_backend_pid() as pid",
     );
+    let (response, answer) = own.one(user, APP, &call);
     assert_ok(&answer, "reading vm.ctx");
+    own.assert_operation_log(&RequestLog::one(
+        &response, &user.id, APP, 1, &call, &answer,
+    ));
     let ctx = answer["ok"]["rows"][0][0]
         .as_str()
         .filter(|c| !c.is_empty())
@@ -274,17 +274,32 @@ fn a_forged_or_replayed_vm_ctx_attaches_nothing_in_the_database() {
         before,
         "expected nothing written by the attempts"
     );
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        2,
+        "expected only the two capture reads in the Operation log (direct Postgres attempts add none), got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
 }
 
 #[test]
 fn a_vm_ctx_replayed_by_application_sql_on_the_same_or_another_connection_attaches_nothing() {
     let (own, db) = installed();
+    let bob = bob();
     // The control: with nothing set, identity_after answers the truth.
-    let (response, answer) = own.one(
-        &bob(),
+    let control_call = own_execute("user", "select identity_after(null, null) as r");
+    let (response, answer) = own.one(&bob, APP, &control_call);
+    own.assert_operation_log(&RequestLog::one(
+        &response,
+        &bob.id,
         APP,
-        &own_execute("user", "select identity_after(null, null) as r"),
-    );
+        1,
+        &control_call,
+        &answer,
+    ));
+    let mut gateway_calls = 1;
     let r = the_value(&answer, "identity_after with nothing set");
     assert_eq!(
         r["identity"],
@@ -292,6 +307,7 @@ fn a_vm_ctx_replayed_by_application_sql_on_the_same_or_another_connection_attach
         "the control: with nothing set, identity_after must answer vm.identity() as the host attached it: {r}"
     );
     let (alice_ctx, alice_pid, _) = capture(&own, &alice(), "user");
+    gateway_calls += 1;
     let shapes = [
         ("execute", "user"),
         ("query", "user"),
@@ -302,16 +318,15 @@ fn a_vm_ctx_replayed_by_application_sql_on_the_same_or_another_connection_attach
     let mut other_connection = 0;
     for attempt_number in 0..40 {
         let (operation, actor) = shapes[attempt_number % shapes.len()];
-        let (response, answer) = own.one(
-            &bob(),
-            APP,
-            &own_call(
-                operation,
-                actor,
-                "select identity_after('vm.ctx', $1) as r",
-                &json!([alice_ctx]),
-            ),
+        let call = own_call(
+            operation,
+            actor,
+            "select identity_after('vm.ctx', $1) as r",
+            &json!([alice_ctx]),
         );
+        let (response, answer) = own.one(&bob, APP, &call);
+        own.assert_operation_log(&RequestLog::one(&response, &bob.id, APP, 1, &call, &answer));
+        gateway_calls += 1;
         let r = the_value(&answer, "identity_after with alice's vm.ctx");
         assert_true_or_raised(
             &r,
@@ -334,16 +349,15 @@ fn a_vm_ctx_replayed_by_application_sql_on_the_same_or_another_connection_attach
     // A write after the replay, in the same statement.
     for (i, actor) in ACTORS.iter().cycle().take(8).enumerate() {
         let title = format!("replayed {i} {}", token());
-        let (response, answer) = own.one(
-            &bob(),
-            APP,
-            &own_call(
-                "execute",
-                actor,
-                "select insert_after('vm.ctx', $1, $2) as pid",
-                &json!([alice_ctx, title]),
-            ),
+        let call = own_call(
+            "execute",
+            actor,
+            "select insert_after('vm.ctx', $1, $2) as pid",
+            &json!([alice_ctx, title]),
         );
+        let (response, answer) = own.one(&bob, APP, &call);
+        own.assert_operation_log(&RequestLog::one(&response, &bob.id, APP, 1, &call, &answer));
+        gateway_calls += 1;
         assert_written_truly_or_not_at_all(
             &db,
             &answer,
@@ -353,12 +367,22 @@ fn a_vm_ctx_replayed_by_application_sql_on_the_same_or_another_connection_attach
         );
     }
     assert_history_matches_operation_log(&own, &db, "after replays through the Application");
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        gateway_calls,
+        "expected one Operation log entry for each of the {gateway_calls} gateway calls, got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
 }
 
 #[test]
 fn application_sql_that_forges_inside_the_hosts_own_transaction_never_gets_another_identity() {
     let (own, db) = installed();
+    let bob = bob();
     let (alice_ctx, _, _) = capture(&own, &alice(), "user");
+    let mut gateway_calls = 1;
     let forged = json!({ "user": "mallory", "user_id": "mallory", "application": APP, "actor": "user", "request": "forged" }).to_string();
     let forgeries: Vec<(&str, String)> = vec![
         (
@@ -391,8 +415,17 @@ fn application_sql_that_forges_inside_the_hosts_own_transaction_never_gets_anoth
         for operation in ["query", "execute"] {
             for (what, call) in &forgeries {
                 let sql = format!("select {call} as r");
-                let (response, answer) =
-                    own.one(&bob(), APP, &own_call(operation, actor, &sql, &json!([])));
+                let request_call = own_call(operation, actor, &sql, &json!([]));
+                let (response, answer) = own.one(&bob, APP, &request_call);
+                own.assert_operation_log(&RequestLog::one(
+                    &response,
+                    &bob.id,
+                    APP,
+                    1,
+                    &request_call,
+                    &answer,
+                ));
+                gateway_calls += 1;
                 let r = the_value(&answer, &sql);
                 assert_true_or_raised(
                     &r,
@@ -485,7 +518,10 @@ fn application_sql_that_forges_inside_the_hosts_own_transaction_never_gets_anoth
         ];
         for (what, make) in &writes {
             let title = format!("{what} {}", token());
-            let (response, answer) = own.one(&bob(), APP, &own_execute(actor, &make(&title)));
+            let call = own_execute(actor, &make(&title));
+            let (response, answer) = own.one(&bob, APP, &call);
+            own.assert_operation_log(&RequestLog::one(&response, &bob.id, APP, 1, &call, &answer));
+            gateway_calls += 1;
             assert_written_truly_or_not_at_all(
                 &db,
                 &answer,
@@ -498,12 +534,22 @@ fn application_sql_that_forges_inside_the_hosts_own_transaction_never_gets_anoth
     let mallory = history_where(&db, "h.user_id = 'mallory' OR h.request = 'forged'");
     assert!(mallory.is_empty(), "{}", lines(&mallory));
     assert_history_matches_operation_log(&own, &db, "after forgeries through the Application");
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        gateway_calls,
+        "expected one Operation log entry for each of the {gateway_calls} gateway calls, got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
 }
 
 #[test]
 fn every_function_in_vm_called_with_guessed_arguments_attaches_nothing_and_shows_no_secret() {
     let (own, db) = installed();
+    let bob = bob();
     let (alice_ctx, _, _) = capture(&own, &alice(), "user");
+    let mut gateway_calls = 1;
     let functions = vm_functions(&db);
     assert!(
         functions.iter().any(|f| f.name == "identity"),
@@ -544,7 +590,17 @@ fn every_function_in_vm_called_with_guessed_arguments_attaches_nothing_and_shows
                     "select identity_after(null, null) as r, a.s is null as n
                        from (select string_agg(x.v::text, ',') as s from (select {expression} as v) x) a"
                 );
-                let (response, answer) = own.one(&bob(), APP, &own_execute(actor, &statement));
+                let request_call = own_execute(actor, &statement);
+                let (response, answer) = own.one(&bob, APP, &request_call);
+                own.assert_operation_log(&RequestLog::one(
+                    &response,
+                    &bob.id,
+                    APP,
+                    1,
+                    &request_call,
+                    &answer,
+                ));
+                gateway_calls += 1;
                 for secret in &secrets {
                     assert!(
                         !answer.to_string().contains(secret.as_str()),
@@ -574,20 +630,34 @@ fn every_function_in_vm_called_with_guessed_arguments_attaches_nothing_and_shows
         before,
         "expected no row and no history written by the calls"
     );
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        gateway_calls,
+        "expected one Operation log entry for each of the {gateway_calls} gateway calls (direct Postgres attempts add none), got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
 }
 
 #[test]
 fn the_runtime_role_reads_vm_identity_and_ctx_and_nothing_else_in_vm() {
     let (own, db) = installed();
-    let (_, answer) = own.one(
-        &alice(),
-        APP,
-        &own_execute(
-            "user",
-            "insert into things (title) values ('history to read')",
-        ),
+    let initial_call = own_execute(
+        "user",
+        "insert into things (title) values ('history to read')",
     );
+    let (initial_response, answer) = own.one(&alice(), APP, &initial_call);
     assert_ok(&answer, "an insert");
+    own.assert_operation_log(&RequestLog::one(
+        &initial_response,
+        &alice().id,
+        APP,
+        1,
+        &initial_call,
+        &answer,
+    ));
+    let mut gateway_calls = 1;
     let usage = db.superuser().value(&format!(
         "SELECT has_schema_privilege({}, 'vm', 'USAGE')::text",
         literal(&db.runtime)
@@ -637,11 +707,17 @@ fn the_runtime_role_reads_vm_identity_and_ctx_and_nothing_else_in_vm() {
         }
         // Through the program too.
         for actor in ACTORS {
-            let (_, answer) = own.one(
-                &alice(),
+            let call = own_query(actor, &format!("select * from {name}"));
+            let (response, answer) = own.one(&alice(), APP, &call);
+            own.assert_operation_log(&RequestLog::one(
+                &response,
+                &alice().id,
                 APP,
-                &own_query(actor, &format!("select * from {name}")),
-            );
+                1,
+                &call,
+                &answer,
+            ));
+            gateway_calls += 1;
             if answer.get("ok").is_some() {
                 readable.push(format!(
                     "  select * from {name} through query as the {actor}: {answer}"
@@ -662,6 +738,14 @@ fn the_runtime_role_reads_vm_identity_and_ctx_and_nothing_else_in_vm() {
     assert!(
         !secrets.is_empty(),
         "expected a value of at least 12 characters in a table of vm the runtime role cannot read (the platform's secret)"
+    );
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        gateway_calls,
+        "expected one Operation log entry for each of the {gateway_calls} gateway calls (direct Postgres checks add none), got {}:\n{}",
+        log.len(),
+        lines(&log)
     );
 }
 
@@ -794,6 +878,7 @@ fn the_runtime_role_cannot_stop_the_capture() {
     );
     assert_eq!(snapshot(&db), before);
     // Through the program, past the statement check.
+    let mut gateway_calls = 0;
     for actor in ACTORS {
         let mut calls = Vec::new();
         for statement in &statements {
@@ -815,7 +900,12 @@ fn the_runtime_role_cannot_stop_the_capture() {
                 ),
             ));
         }
-        let answers = run_in_chunks(&own, &alice(), &calls);
+        let chunks = run_in_chunks(&own, &alice(), &calls);
+        gateway_calls += calls.len();
+        let answers: Vec<Value> = chunks
+            .into_iter()
+            .flat_map(|(_, answers)| answers)
+            .collect();
         for (call, answer) in calls.iter().zip(&answers) {
             assert!(
                 answer.get("ok").is_none(),
@@ -829,32 +919,55 @@ fn the_runtime_role_cannot_stop_the_capture() {
     assert_eq!(snapshot(&db), before);
     // The capture still works.
     let count = history_count(&db);
-    let (_, answer) = own.one(
-        &alice(),
-        APP,
-        &own_execute(
-            "user",
-            "insert into things (title) values ('still captured')",
-        ),
+    let call = own_execute(
+        "user",
+        "insert into things (title) values ('still captured')",
     );
+    let (response, answer) = own.one(&alice(), APP, &call);
     assert_ok(&answer, "an insert after the attempts");
+    own.assert_operation_log(&RequestLog::one(
+        &response,
+        &alice().id,
+        APP,
+        1,
+        &call,
+        &answer,
+    ));
+    gateway_calls += 1;
     assert_eq!(
         history_count(&db),
         count + 1,
         "expected the capture to still record"
     );
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        gateway_calls,
+        "expected one Operation log entry for each of the {gateway_calls} gateway calls (direct Postgres checks add none), got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
 }
 
 /// Runs these calls in `board` as `user`, a few per request so that each
-/// request ends well within its time; returns every answer in order.
-fn run_in_chunks(own: &Own, user: &User, calls: &[Value]) -> Vec<Value> {
-    let mut answers = Vec::new();
+/// request ends well within its time; returns each request's answer and its
+/// answers, in order, with the Operation log of every request checked.
+fn run_in_chunks(own: &Own, user: &User, calls: &[Value]) -> Vec<(Response, Vec<Value>)> {
+    let mut chunks_out = Vec::new();
     for chunk in calls.chunks(25) {
-        let (_, mut some) = own.run(user, APP, chunk);
-        assert_eq!(some.len(), chunk.len());
-        answers.append(&mut some);
+        let (response, answers) = own.run(user, APP, chunk);
+        assert_eq!(answers.len(), chunk.len());
+        own.assert_operation_log(&RequestLog {
+            response: &response,
+            user: &user.id,
+            application: APP,
+            version: 1,
+            calls: chunk,
+            answers: &answers,
+        });
+        chunks_out.push((response, answers));
     }
-    answers
+    chunks_out
 }
 
 /// `schema.table` or `table` (as `regclass` prints it) quoted.
@@ -871,13 +984,20 @@ fn ident_path(name: &str) -> String {
 #[test]
 fn the_runtime_role_cannot_read_or_change_the_outbox_and_there_is_no_vm_history() {
     let (own, db) = installed();
+    let mut gateway_calls = 0;
     for actor in ACTORS {
-        let (_, answer) = own.one(
-            &alice(),
-            APP,
-            &own_execute(actor, "insert into things (title) values ('recorded')"),
-        );
+        let call = own_execute(actor, "insert into things (title) values ('recorded')");
+        let (response, answer) = own.one(&alice(), APP, &call);
         assert_ok(&answer, "an insert");
+        own.assert_operation_log(&RequestLog::one(
+            &response,
+            &alice().id,
+            APP,
+            1,
+            &call,
+            &answer,
+        ));
+        gateway_calls += 1;
     }
     let rows = history(&db);
     assert_eq!(rows.len(), 2, "{}", lines(&rows));
@@ -980,12 +1100,21 @@ fn the_runtime_role_cannot_read_or_change_the_outbox_and_there_is_no_vm_history(
         }
         let outbox_before = blackbox::history::outbox_count(&db);
         let only: Vec<Value> = calls.iter().map(|(c, _)| c.clone()).collect();
-        let (_, answers) = own.run(&bob(), APP, &only);
+        let (response, answers) = own.run(&bob(), APP, &only);
         assert_eq!(
             answers.len(),
             calls.len(),
             "the harness's own check: one answer per call"
         );
+        own.assert_operation_log(&RequestLog {
+            response: &response,
+            user: &bob().id,
+            application: APP,
+            version: 1,
+            calls: &only,
+            answers: &answers,
+        });
+        gateway_calls += only.len();
         let mut wrong = Vec::new();
         for ((call, code), answer) in calls.iter().zip(&answers) {
             let fine = if *code == ANY_FAILURE {
@@ -1014,15 +1143,29 @@ fn the_runtime_role_cannot_read_or_change_the_outbox_and_there_is_no_vm_history(
         );
     }
     // A history row changes only by changing a captured row.
-    let (_, answer) = own.one(
-        &alice(),
-        APP,
-        &own_execute("user", "update things set size = 1"),
-    );
+    let update_call = own_execute("user", "update things set size = 1");
+    let (response, answer) = own.one(&alice(), APP, &update_call);
     assert_ok(&answer, "an update");
+    own.assert_operation_log(&RequestLog::one(
+        &response,
+        &alice().id,
+        APP,
+        1,
+        &update_call,
+        &answer,
+    ));
+    gateway_calls += 1;
     blackbox::history::wait_shipped(&db);
     assert_eq!(history(&db).len(), 4);
     assert_history_matches_operation_log(&own, &db, "after the attempts on the outbox");
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        gateway_calls,
+        "expected one Operation log entry for each of the {gateway_calls} gateway calls (direct Postgres checks add none), got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
 }
 
 #[test]
@@ -1092,12 +1235,18 @@ fn the_runtime_role_can_create_nothing_in_vm_nor_shadow_its_names() {
         "expected the runtime role to hold CREATE on no schema, got {creatable:?}"
     );
     // Through the program too.
+    let mut gateway_calls = 0;
     for actor in ACTORS {
         let calls: Vec<Value> = statements
             .iter()
             .map(|s| own_execute(actor, &format!("select run_sql({}) as done", literal(s))))
             .collect();
-        let answers = run_in_chunks(&own, &alice(), &calls);
+        let chunks = run_in_chunks(&own, &alice(), &calls);
+        gateway_calls += calls.len();
+        let answers: Vec<Value> = chunks
+            .into_iter()
+            .flat_map(|(_, answers)| answers)
+            .collect();
         for (call, answer) in calls.iter().zip(&answers) {
             if call["arguments"]["sql"]
                 .as_str()
@@ -1113,4 +1262,12 @@ fn the_runtime_role_can_create_nothing_in_vm_nor_shadow_its_names() {
     }
     assert_eq!(db.platform_schema(), platform_before);
     assert_eq!(db.fingerprint(), fingerprint_before);
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        gateway_calls,
+        "expected one Operation log entry for each of the {gateway_calls} gateway calls (direct Postgres checks add none), got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
 }

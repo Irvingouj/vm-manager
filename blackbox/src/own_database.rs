@@ -25,7 +25,7 @@ use crate::api::{Api, SOME_GIT_COMMIT};
 use crate::http::{REQUEST_TIMEOUT, Response, User};
 use crate::people::{administrator, installer};
 use crate::postgres::{Platform, shared};
-use crate::scenario::{ADMINISTRATORS, entries_for, op, the_one_entry};
+use crate::scenario::{ADMINISTRATORS, RequestLog, entries_for, op, the_one_entry};
 use crate::sql::{DbError, Sql};
 use crate::vm::{Vm, VmOptions, fixture_bundle};
 
@@ -998,9 +998,15 @@ impl Own {
             .collect()
     }
 
-    /// Every entry of the Operation log.
+    /// Every entry of the Operation log, read by the administrator.
     pub fn log(&self) -> Vec<Value> {
         self.vm.api_as(&administrator()).operation_log_entries()
+    }
+
+    /// Every entry of the Operation log, read by the administrator, paged
+    /// by `before` until no older entry remains.
+    pub fn whole_log(&self) -> Vec<Value> {
+        crate::admin::every_entry(&self.vm, "", 1000).0
     }
 
     /// The entries of the Operation log for the request this answers.
@@ -1012,6 +1018,12 @@ impl Own {
     pub fn entry_of(&self, response: &Response) -> Value {
         let entries = self.entries_of(response);
         the_one_entry(&self.vm, response, &entries)
+    }
+
+    /// Fails unless the Operation log holds exactly the documented entries
+    /// for this request's gateway operations; returns how many matched.
+    pub fn assert_operation_log(&self, request: &RequestLog<'_>) -> usize {
+        crate::scenario::assert_entries_for_answers(&self.log(), request)
     }
 }
 

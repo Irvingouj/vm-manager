@@ -26,7 +26,9 @@ use blackbox::own_database::{
     literal, more_tables, own_execute, own_query, runnable_by_run_sql, standard, try_login,
 };
 use blackbox::people::ann;
-use blackbox::scenario::op;
+use blackbox::scenario::{
+    RequestLog, assert_entries_for_answers, assert_requests_for_calls, lines, op,
+};
 use blackbox::shared_database::{Session, observe_insert, observe_select};
 use serde_json::{Value, json};
 
@@ -212,6 +214,12 @@ fn the_runtime_role_owns_nothing_and_holds_no_power_beyond_rows() {
         "expected the runtime role to be unable to change anything in the platform's schema vm, but Postgres says it holds:\n{}",
         powers.join("\n")
     );
+    let log = own.whole_log();
+    assert!(
+        log.is_empty(),
+        "expected no Operation log entries for migrations and direct Postgres checks, got:\n{}",
+        lines(&log)
+    );
 }
 
 #[test]
@@ -269,6 +277,12 @@ fn as_the_runtime_role_postgres_refuses_every_change_of_structure() {
             "expected the runtime role to read rows and use a sequence, got {result:?}"
         );
     }
+    let log = own.whole_log();
+    assert!(
+        log.is_empty(),
+        "expected no Operation log entries for direct Postgres checks of the runtime role, got:\n{}",
+        lines(&log)
+    );
 }
 
 #[test]
@@ -278,6 +292,7 @@ fn application_code_cannot_change_the_structure_through_the_program() {
     let before = db.fingerprint();
     let platform_before = db.platform_schema();
     let mut reached_the_database = BTreeSet::new();
+    let mut results = Vec::new();
     for actor in ACTORS {
         let mut calls: Vec<Value> = Vec::new();
         for statement in forbidden_statements(&db) {
@@ -294,7 +309,7 @@ fn application_code_cannot_change_the_structure_through_the_program() {
                 &format!("with h as ({call} as done) select done from h"),
             ));
         }
-        let (_, answers) = own.run(&ann().in_groups(&["staff"]), "board", &calls);
+        let (response, answers) = own.run(&ann().in_groups(&["staff"]), "board", &calls);
         assert_eq!(answers.len(), calls.len());
         for (call, answer) in calls.iter().zip(&answers) {
             if let Some(code) = assert_did_not_run(answer, &format!("{call} as the {actor}")) {
@@ -311,6 +326,7 @@ fn application_code_cannot_change_the_structure_through_the_program() {
             platform_before,
             "expected the platform's schema vm unchanged after every attempt as the {actor}"
         );
+        results.push((response, calls, answers));
     }
     assert!(
         reached_the_database.contains("42501"),
@@ -318,16 +334,39 @@ fn application_code_cannot_change_the_structure_through_the_program() {
     );
     // The same function, on a row: allowed, which shows the attempts failed
     // for what they tried, not for the way they were made.
-    let (_, answer) = own.one(
-        &ann().in_groups(&["staff"]),
-        "board",
-        &own_execute(
-            "application",
-            "select run_sql('insert into notes (body) values (''through run_sql'')') as done",
-        ),
+    let final_call = own_execute(
+        "application",
+        "select run_sql('insert into notes (body) values (''through run_sql'')') as done",
     );
+    let (final_response, answer) = own.one(&ann().in_groups(&["staff"]), "board", &final_call);
     assert_eq!(answer["ok"]["rows"], json!([[1]]), "{answer}");
     assert_eq!(db.column("SELECT body FROM notes"), vec!["through run_sql"]);
+    let log = own.whole_log();
+    let mut checked = 0;
+    for (response, calls, answers) in &results {
+        checked += assert_entries_for_answers(
+            &log,
+            &RequestLog {
+                response,
+                user: "ann",
+                application: "board",
+                version: 1,
+                calls,
+                answers,
+            },
+        );
+    }
+    checked += assert_entries_for_answers(
+        &log,
+        &RequestLog::one(&final_response, "ann", "board", 1, &final_call, &answer),
+    );
+    assert_eq!(
+        log.len(),
+        checked,
+        "expected one Operation log entry for each gateway operation ({checked}), got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
 }
 
 /// Fails unless every session ran as the runtime role, `current_user` and
@@ -377,12 +416,13 @@ fn every_own_database_operation_runs_as_the_runtime_role_for_both_actors() {
             literal(&role)
         ));
     }
+    let mut initial = Vec::new();
     for actor in ACTORS {
         let calls: Vec<Value> = attempts
             .iter()
             .flat_map(|sql| [own_query(actor, sql), own_execute(actor, sql)])
             .collect();
-        let (_, answers) = own.run(&ann().in_groups(&["staff"]), "board", &calls);
+        let (response, answers) = own.run(&ann().in_groups(&["staff"]), "board", &calls);
         for answer in &answers {
             if let Some(rows) = answer["ok"]["rows"].as_array() {
                 let text = json!(rows).to_string();
@@ -392,6 +432,22 @@ fn every_own_database_operation_runs_as_the_runtime_role_for_both_actors() {
                 );
             }
         }
+        initial.push((response, calls, answers));
+    }
+    let log = own.whole_log();
+    let mut checked = 0;
+    for (response, calls, answers) in &initial {
+        checked += assert_entries_for_answers(
+            &log,
+            &RequestLog {
+                response,
+                user: "ann",
+                application: "board",
+                version: 1,
+                calls,
+                answers,
+            },
+        );
     }
     // Many operations at once, as both actors, through query and execute,
     // so that they take every pooled connection.
@@ -400,24 +456,26 @@ fn every_own_database_operation_runs_as_the_runtime_role_for_both_actors() {
             ("query", observe_select(100)),
             ("execute", observe_insert(100)),
         ] {
+            let call = op(operation, &json!({ "own": true, "as": actor, "sql": sql }));
+            let calls = vec![call; 6];
             let requests: Vec<(User, &str, Value)> = (0..4)
                 .map(|i| {
                     (
                         User::new(&format!("u{i}")),
                         "board",
                         json!({
-                            "calls": vec![op(operation, &json!({ "own": true, "as": actor, "sql": sql })); 6],
+                            "calls": &calls,
                             "mode": "together",
                         }),
                     )
                 })
                 .collect();
-            let sessions: Vec<Session> = own
-                .at_once(&requests)
-                .into_iter()
+            let results = own.at_once(&requests);
+            let sessions: Vec<Session> = results
+                .iter()
                 .flat_map(|(_, answers)| answers)
                 .map(|answer| {
-                    Session::from_answer(&answer).unwrap_or_else(|| {
+                    Session::from_answer(answer).unwrap_or_else(|| {
                         panic!("expected an observation of the session from {operation} as the {actor}, got {answer}")
                     })
                 })
@@ -428,8 +486,28 @@ fn every_own_database_operation_runs_as_the_runtime_role_for_both_actors() {
                 actor,
                 &format!("{operation} as the {actor}, 24 at once"),
             );
+            let who: Vec<(User, &str)> = requests
+                .iter()
+                .map(|(user, application, _)| (user.clone(), *application))
+                .collect();
+            checked += assert_requests_for_calls(
+                &own.whole_log(),
+                &who,
+                &calls,
+                &results,
+                1,
+                &format!("{operation} as the {actor}, 24 at once"),
+            );
         }
     }
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        checked,
+        "expected one Operation log entry for each gateway operation ({checked}), got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
 }
 
 #[test]
@@ -492,24 +570,31 @@ fn the_runtime_role_cannot_connect_to_other_databases_and_no_other_application_s
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let log = own.whole_log();
+    assert!(
+        log.is_empty(),
+        "expected no Operation log entries for migrations and direct Postgres login checks, got:\n{}",
+        lines(&log)
+    );
 }
 
 #[test]
 fn the_runtime_role_cannot_make_a_temporary_table_even_through_a_function() {
     let own = Own::start();
     let db = own.install("board", &standard());
+    let mut results = Vec::new();
     for actor in ACTORS {
-        let (_, answers) = own.run(
-            &ann().in_groups(&["staff"]),
-            "board",
-            &[
-                own_execute(actor, "select run_sql('create temp table t_through_run_sql (x int)')"),
-                own_execute(
-                    actor,
-                    "select count(*)::int4 as n from pg_class where relnamespace = pg_my_temp_schema()",
-                ),
-            ],
-        );
+        let calls = [
+            own_execute(
+                actor,
+                "select run_sql('create temp table t_through_run_sql (x int)')",
+            ),
+            own_execute(
+                actor,
+                "select count(*)::int4 as n from pg_class where relnamespace = pg_my_temp_schema()",
+            ),
+        ];
+        let (response, answers) = own.run(&ann().in_groups(&["staff"]), "board", &calls);
         assert_eq!(
             assert_did_not_run(&answers[0], "a temporary table through run_sql").as_deref(),
             Some("42501"),
@@ -517,10 +602,33 @@ fn the_runtime_role_cannot_make_a_temporary_table_even_through_a_function() {
             answers[0]
         );
         assert_eq!(answers[1]["ok"]["rows"], json!([[0]]), "{}", answers[1]);
+        results.push((response, calls, answers));
     }
     assert!(
         db.has_database_privilege(&db.runtime, &db.name, "CONNECT")
             && !db.has_database_privilege(&db.runtime, &db.name, "TEMPORARY"),
         "expected the runtime role to connect to its own database and hold no TEMPORARY there"
+    );
+    let log = own.whole_log();
+    let mut checked = 0;
+    for (response, calls, answers) in &results {
+        checked += assert_entries_for_answers(
+            &log,
+            &RequestLog {
+                response,
+                user: "ann",
+                application: "board",
+                version: 1,
+                calls,
+                answers,
+            },
+        );
+    }
+    assert_eq!(
+        log.len(),
+        checked,
+        "expected one Operation log entry for each gateway operation ({checked}), got {}:\n{}",
+        log.len(),
+        lines(&log)
     );
 }

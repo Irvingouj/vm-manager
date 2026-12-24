@@ -255,6 +255,7 @@ pub mod postgres;
 pub mod program;
 pub mod project;
 pub mod records;
+pub mod reference;
 pub mod refused_stream;
 pub mod release;
 pub mod resources;

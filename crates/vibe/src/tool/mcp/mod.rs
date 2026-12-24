@@ -3,7 +3,13 @@
 
 mod commands;
 mod process;
+mod supervisor;
 mod wire;
+
+pub use supervisor::{
+    SUPERVISED_CHILD_FLAG, SUPERVISED_PARENT_FLAG, SUPERVISOR_FLAG, SUPERVISOR_GRACE_FLAG,
+    install_supervised_child, run_process_supervisor,
+};
 
 use std::io;
 use std::process::ExitCode;
@@ -38,8 +44,12 @@ async fn session() -> ExitCode {
         result = input(sender) => result,
         _ = serve(receiver, &mut work) => ExitCode::FAILURE,
     };
-    work.shutdown().await;
-    result
+    let cleanup_confirmed = work.shutdown().await;
+    if cleanup_confirmed {
+        result
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 type Frame = Result<Vec<u8>, Fault>;

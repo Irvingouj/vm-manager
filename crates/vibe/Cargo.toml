@@ -50,7 +50,9 @@ tokio-postgres.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
 socket2.workspace = true
 uuid.workspace = true
-rustix.workspace = true
+# The Linux MCP supervisor validates that its private control input is a
+# connected Unix stream socket (net::sockopt and getpeername) before touching it.
+rustix = { workspace = true, features = ["net"] }
 rustls.workspace = true
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
