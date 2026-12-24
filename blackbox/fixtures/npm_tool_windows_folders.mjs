@@ -8,15 +8,14 @@
 // and checks that Windows-only variables are passed through unchanged.
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
-import { once } from "node:events";
 import {
-  chmodSync, createReadStream, existsSync, mkdirSync, mkdtempSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync,
   readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
-import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { assertRegistryRequests, startRegistry } from "./npm_tool_registry.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -99,12 +98,24 @@ function writeNativeInput(directory, program) {
   writeFileSync(join(directory, "THIRD-PARTY-LICENSES"), "fixture: THIRD-PARTY-LICENSES");
 }
 
-function pack(scratch, input, output, preload) {
+// Exercise long paths with spaces and Unicode through Node, the installed
+// launcher and the preload file without touching the host's npm files.
+function longSpacedDirectory(root, label) {
+  const directory = join(
+    root,
+    `${label} avec espaces ${"é".repeat(20)} ${"a".repeat(110)}`,
+    `sous dossier ${"b".repeat(90)}`,
+  );
+  mkdirSync(directory, { recursive: true });
+  return directory;
+}
+
+function pack(scratch, input, output, preload, node) {
   const args = preload
     ? ["--require", preload, packScript, input, output]
     : [packScript, input, output];
   const env = {
-    PATH: process.env.PATH,
+    PATH: `${dirname(node)}${delimiter}${process.env.PATH}`,
     HOME: scratch,
     TMPDIR: scratch,
     // Node's simulated Windows os.tmpdir() reads TEMP/TMP; the packer's
@@ -113,17 +124,17 @@ function pack(scratch, input, output, preload) {
     TMP: scratch,
     ...(preload ? { SystemRoot: "C:\\Windows" } : {}),
   };
-  const result = run(process.execPath, args, { cwd: scratch, env });
+  const result = run(node, args, { cwd: scratch, env });
   assert.equal(result.status, 0, `pack failed\n${result.stdout}\n${result.stderr}`);
 }
 
-function windowsPackPreload(scratch) {
-  const fakeDirectory = join(scratch, "packer win node");
+function windowsPackPreload(scratch, preloadDirectory) {
+  const fakeDirectory = longSpacedDirectory(scratch, "packer win node");
   const fakeNode = join(fakeDirectory, "node");
   mkdirSync(join(fakeDirectory, "node_modules"), { recursive: true });
   symlinkSync(process.execPath, fakeNode);
   symlinkSync(dirname(dirname(npmCli)), join(fakeDirectory, "node_modules/npm"));
-  const preload = join(scratch, "pack-win32.cjs");
+  const preload = join(preloadDirectory, "pack-win32.cjs");
   writeFileSync(preload, `Object.defineProperties(process, {
   platform: { value: "win32" },
   arch: { value: "x64" },
@@ -133,8 +144,8 @@ function windowsPackPreload(scratch) {
   return preload;
 }
 
-function launcherPreload(scratch) {
-  const preload = join(scratch, "launcher-win32.cjs");
+function launcherPreload(preloadDirectory) {
+  const preload = join(preloadDirectory, "launcher-win32.cjs");
   writeFileSync(preload, `Object.defineProperties(process, {
   platform: { value: "win32" },
   arch: { value: "x64" },
@@ -143,10 +154,11 @@ function launcherPreload(scratch) {
   return preload;
 }
 
-function npmEnvironment(home, registry) {
+function npmEnvironment(home) {
   return {
     PATH: process.env.PATH,
     HOME: home,
+    TMPDIR: home,
     TEMP: home,
     TMP: home,
     npm_config_userconfig: join(home, "user.npmrc"),
@@ -156,7 +168,6 @@ function npmEnvironment(home, registry) {
     npm_config_ignore_scripts: "true",
     npm_config_audit: "false",
     npm_config_fund: "false",
-    ...(registry ? { npm_config_registry: registry } : {}),
   };
 }
 
@@ -221,6 +232,13 @@ function assertDedicated(view, label) {
   view.absent("VIBE_PROBE_ABSENT");
 }
 
+function disposableNode(root) {
+  const directory = longSpacedDirectory(root, "node exec");
+  const node = join(directory, "node");
+  symlinkSync(process.execPath, node);
+  return node;
+}
+
 const scratch = mkdtempSync(join(tmpdir(), "vibe-npm-folders-"));
 try {
   if (mode === "windows") await runWindows();
@@ -230,18 +248,18 @@ try {
 }
 
 function runPosix() {
+  const node = disposableNode(scratch);
   const input = join(scratch, "posix input");
   const packed = join(scratch, "posix packed");
   writeNativeInput(input, "vibe");
-  pack(scratch, input, packed, undefined);
+  pack(scratch, input, packed, undefined, node);
 
-  const project = join(scratch, "projet équipe");
-  mkdirSync(project);
+  const project = longSpacedDirectory(scratch, "posix projet");
   writeFileSync(join(project, "package.json"), '{"private":true}');
   const home = join(scratch, "posix home");
   mkdirSync(home);
-  const env = npmEnvironment(home, undefined);
-  const install = run(process.execPath, [
+  const env = npmEnvironment(home);
+  const install = run(node, [
     npmCli, "install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
     join(packed, "tool.tgz"), join(packed, "native.tgz"),
   ], { cwd: project, env });
@@ -251,7 +269,7 @@ function runPosix() {
   const bin = join(project, "node_modules/.bin/vibe");
   assert.ok(existsSync(bin), "Linux install did not create .bin/vibe");
   const childEnv = {
-    PATH: dirname(process.execPath),
+    PATH: dirname(node),
     LOCALAPPDATA: "C:\\Users\\Zoë Ops\\AppData\\Local",
     USERPROFILE: "C:\\Users\\Zoë Ops",
     TEMP: "C:\\Temp Zoë",
@@ -278,70 +296,32 @@ function runPosix() {
 }
 
 async function runWindows() {
+  const node = disposableNode(scratch);
+  const preloadDirectory = longSpacedDirectory(scratch, "preloads");
   const input = join(scratch, "windows input");
   const packed = join(scratch, "windows packed");
   writeNativeInput(input, "vibe.exe");
-  const packPreload = windowsPackPreload(scratch);
-  pack(scratch, input, packed, packPreload);
+  const packPreload = windowsPackPreload(scratch, preloadDirectory);
+  pack(scratch, input, packed, packPreload, node);
 
-  const registry = createServer();
-  const requests = [];
-  const targets = new Map([
-    ["tool-linux-x64", { os: ["linux"], cpu: ["x64"], libc: ["glibc"] }],
-    ["tool-darwin-arm64", { os: ["darwin"], cpu: ["arm64"] }],
-    ["tool-win32-x64", { os: ["win32"], cpu: ["x64"] }],
-  ]);
-  registry.on("request", (request, response) => {
-    const path = decodeURIComponent(request.url);
-    requests.push(path);
-    if (request.headers.authorization || request.method !== "GET") {
-      response.writeHead(403).end();
-      return;
-    }
-    if (path === "/tool-win32-x64.tgz") {
-      const stream = createReadStream(join(packed, "native.tgz"));
-      response.on("close", () => stream.destroy());
-      stream.on("error", () => response.destroy()).pipe(response);
-      return;
-    }
-    const target = path.startsWith("/@vibe-local/")
-      ? path.slice("/@vibe-local/".length)
-      : "";
-    if (!targets.has(target)) {
-      response.writeHead(404).end("{}");
-      return;
-    }
-    const name = `@vibe-local/${target}`;
-    const port = registry.address().port;
-    response.setHeader("content-type", "application/json");
-    response.end(JSON.stringify({
-      name,
-      "dist-tags": { latest: version },
-      versions: {
-        [version]: {
-          name,
-          version,
-          ...targets.get(target),
-          dist: { tarball: `http://127.0.0.1:${port}/${target}.tgz` },
-        },
-      },
-    }));
+  // Offline installation of both local archives is rejected by npm on Linux
+  // with EBADPLATFORM for the explicitly installed non-host archive. Keep the
+  // wrapper-only path: npm resolves and selects the Windows optional package
+  // from the disposable loopback registry.
+  const registry = await startRegistry({
+    output: packed,
+    version,
+    host: "tool-win32-x64",
   });
-  registry.listen(0, "127.0.0.1");
-  await once(registry, "listening", { signal: AbortSignal.timeout(5000) });
-
   let project;
-  let preload;
   try {
-    project = join(scratch, "windows project équipe");
-    mkdirSync(project);
+    project = longSpacedDirectory(scratch, "windows projet équipe");
     writeFileSync(join(project, "package.json"), '{"private":true}');
     const home = join(scratch, "windows home");
     mkdirSync(home);
-    const port = registry.address().port;
-    const env = npmEnvironment(home, `http://127.0.0.1:${port}/`);
+    const env = { ...npmEnvironment(home), npm_config_registry: registry.url };
     try {
-      await execFileAsync(process.execPath, [
+      await execFileAsync(node, [
         npmCli, "install", "--no-package-lock", "--ignore-scripts", "--no-audit",
         "--no-fund", "--no-update-notifier", "--fetch-retries=0", "--fetch-timeout=5000",
         "--os=win32", "--cpu=x64", join(packed, "tool.tgz"),
@@ -350,10 +330,15 @@ async function runWindows() {
         maxBuffer: 1024 * 1024,
       });
     } catch (error) {
-      assert.fail(`Windows-target install failed\n${error.stdout ?? ""}\n${error.stderr ?? ""}`);
+      assert.fail(
+        `Windows-target registry install failed\n${error.stdout ?? ""}\n${error.stderr ?? ""}`);
     }
-    assert.ok(requests.includes("/tool-win32-x64.tgz"),
-      `npm did not fetch the selected Windows native archive: ${JSON.stringify(requests)}`);
+    assertRegistryRequests(registry, [
+      "/@vibe-local/tool-linux-x64",
+      "/@vibe-local/tool-darwin-arm64",
+      "/@vibe-local/tool-win32-x64",
+      "/tool-win32-x64.tgz",
+    ]);
     const scope = join(project, "node_modules/@vibe-local");
     assert.deepEqual(readdirSync(scope).sort(), ["tool", "tool-win32-x64"],
       "installed package set for win32 x64");
@@ -361,26 +346,30 @@ async function runWindows() {
     const manifest = JSON.parse(readFileSync(join(native, "package.json"), "utf8"));
     assert.equal(manifest.name, "@vibe-local/tool-win32-x64");
     assert.equal(manifest.version, version);
+    assert.equal(manifest.private, true);
     assert.deepEqual(manifest.os, ["win32"]);
     assert.deepEqual(manifest.cpu, ["x64"]);
     assert.ok(existsSync(join(native, "vibe.exe")));
+    const wrapper = JSON.parse(readFileSync(join(scope, "tool/package.json"), "utf8"));
+    assert.equal(wrapper.name, "@vibe-local/tool");
+    assert.equal(wrapper.version, version);
+    assert.equal(wrapper.private, true);
   } finally {
     registry.close();
-    registry.closeAllConnections();
   }
 
-  preload = launcherPreload(scratch);
+  const preload = launcherPreload(preloadDirectory);
   const bin = join(project, "node_modules/.bin/vibe");
   assert.ok(existsSync(bin), "Windows-target install did not create .bin/vibe");
   const emptyCwd = join(scratch, "launch cwd Zoë");
   mkdirSync(emptyCwd);
 
   function launch(env, label) {
-    const result = run(process.execPath, [
+    const result = run(node, [
       "--require", preload, bin, ...probeArgs,
     ], {
       cwd: emptyCwd,
-      env: { PATH: dirname(process.execPath), ...dedicated, ...env },
+      env: { PATH: dirname(node), ...dedicated, ...env },
     });
     const view = envView(parseObservation(result, label), label);
     assertDedicated(view, label);
@@ -424,6 +413,25 @@ async function runWindows() {
     view.equal("USERPROFILE", "C:\\Users\\Zoë Ops");
     view.canonical("TMPDIR");
     view.equal("TMPDIR", "C:\\Temp Zoë Ops");
+  }
+
+  // An existing non-absolute HOME is left untouched when both XDG roots are
+  // already usable.
+  {
+    const label = "both XDG roots usable keep non-absolute HOME";
+    const view = launch({
+      HOME: "relative home Zoë",
+      XDG_CONFIG_HOME: "D:\\Users\\Zoë Ops\\Configs\\vibe config",
+      XDG_DATA_HOME: "\\\\server\\partage\\Zoë Ops\\vibe data",
+      LOCALAPPDATA: "C:\\Users\\Zoë Ops\\AppData\\Local",
+      USERPROFILE: "C:\\Users\\Zoë Ops",
+      TEMP: "C:\\Temp Zoë Ops",
+    }, label);
+    view.equal("HOME", "relative home Zoë");
+    view.equal("XDG_CONFIG_HOME", "D:\\Users\\Zoë Ops\\Configs\\vibe config");
+    view.equal("XDG_DATA_HOME", "\\\\server\\partage\\Zoë Ops\\vibe data");
+    view.equal("LOCALAPPDATA", "C:\\Users\\Zoë Ops\\AppData\\Local");
+    view.equal("USERPROFILE", "C:\\Users\\Zoë Ops");
   }
 
   // An absolute HOME wins over LOCALAPPDATA defaults.
@@ -479,6 +487,36 @@ async function runWindows() {
       `${label}: TMPDIR`);
   }
 
+  // Every fully qualified Windows directory form is accepted, including UNC
+  // with forward or mixed separators and extended-length drive/UNC paths.
+  for (const [label, base] of [
+    ["standard UNC", "\\\\server\\partage\\Zoë Ops\\AppData"],
+    ["standard UNC share root", "\\\\server\\partage"],
+    ["forward-slash UNC", "//server/partage/Zoë Ops/AppData"],
+    ["mixed-separator UNC backslash", "\\\\server/partage\\Zoë Ops/AppData"],
+    ["mixed-separator UNC forward", "//server\\partage/Zoë Ops\\AppData"],
+    ["drive absolute backslashes", "D:\\Users\\Zoë Ops\\AppData"],
+    ["drive absolute forward slashes", "D:/Users/Zoë Ops/AppData"],
+    ["extended drive absolute", "\\\\?\\C:\\Users\\Zoë Ops\\AppData"],
+    ["extended drive absolute forward slashes", "\\\\?\\C:/Users/Zoë Ops/AppData"],
+    ["extended drive mixed separators", "\\\\?\\C:\\Users/Zoë Ops/AppData"],
+    ["extended UNC", "\\\\?\\UNC\\server\\partage\\Zoë Ops\\AppData"],
+    ["extended UNC forward slashes", "\\\\?\\UNC\\server/partage/Zoë Ops/AppData"],
+  ]) {
+    const view = launch({
+      LOCALAPPDATA: base,
+      USERPROFILE: "C:\\Profil de repli Zoë",
+      TEMP: "C:\\Temp Zoë",
+    }, `LOCALAPPDATA ${label}`);
+    view.canonical("XDG_CONFIG_HOME");
+    view.canonical("XDG_DATA_HOME");
+    assert.equal(normalizeSlashes(view.value("XDG_CONFIG_HOME")),
+      `${normalizeSlashes(base)}\\Config`, `${label}: XDG_CONFIG_HOME`);
+    assert.equal(normalizeSlashes(view.value("XDG_DATA_HOME")),
+      `${normalizeSlashes(base)}\\Data`, `${label}: XDG_DATA_HOME`);
+    view.absent("HOME");
+  }
+
   // Each XDG root is kept independently while the missing one comes from
   // LOCALAPPDATA.
   for (const [label, present, absent, value] of [
@@ -514,6 +552,16 @@ async function runWindows() {
     "/Users/Zoë/AppData",
     "\\\\server",
     "\\\\server\\",
+    "\\foo",
+    "/foo",
+    "//server",
+    "//server/",
+    "\\\\.\\pipe\\Zoë",
+    "//./pipe/Zoë",
+    "\\\\?\\UNC\\server",
+    "\\\\?\\UNC\\server\\",
+    "\\\\?\\C:relative",
+    "\\\\?\\C:",
   ];
   for (const bad of unusablePaths) {
     const label = `LOCALAPPDATA unusable ${JSON.stringify(bad)}`;
