@@ -62,6 +62,7 @@ mod pull;
 mod sdk;
 mod secrets;
 mod sharing;
+mod static_build;
 mod static_folder;
 mod template;
 mod test_users;

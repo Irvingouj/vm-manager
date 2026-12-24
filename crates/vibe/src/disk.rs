@@ -36,6 +36,9 @@ use rustix::fs::RawMode;
 /// file, the control file of a running `vibe dev`.
 pub const PRIVATE_FILE: u32 = 0o600;
 
+/// A committed build input only its owner may read, write or execute.
+pub const PRIVATE_EXECUTABLE: u32 = 0o700;
+
 /// A folder only its owner enters: the kept sign-in's folder, a scratch
 /// folder, the data folder of the local Postgres.
 pub const PRIVATE_FOLDER: u32 = 0o700;

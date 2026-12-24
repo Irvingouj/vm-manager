@@ -96,7 +96,7 @@ const TEST_READS: [(&str, usize); 2] = [
 ];
 
 /// The variables of `config::Variable`: the names are contract.
-const NAMES: [&str; 20] = [
+const NAMES: [&str; 21] = [
     "VIBE_CA_FILE",
     "VIBE_SECRET_KEY",
     "VIBE_TLS_CERT_FILE",
@@ -117,6 +117,7 @@ const NAMES: [&str; 20] = [
     "XDG_DATA_HOME",
     "HOME",
     "TMPDIR",
+    "PATH",
 ];
 
 /// Names that `blackbox/CONTRACT.md` does not mention, each with its reason.

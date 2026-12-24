@@ -12,8 +12,7 @@ use blackbox::people::dana;
 use blackbox::project::Report;
 use blackbox::sdk::TempProject;
 use blackbox::static_files::{
-    APP, File, STATIC_PUBLIC, assert_file_answer, get, is_handler_answer, manifest_with,
-    sha256_hex, static_project,
+    APP, File, STATIC_PUBLIC, assert_file_answer, get, manifest_with, sha256_hex, static_project,
 };
 use blackbox::tool::Run;
 use blackbox::vm::vm;
@@ -43,6 +42,78 @@ fn failed(run: &Run) -> String {
         );
     }
     run.json_error(1, "static-build-failed")
+}
+
+#[test]
+fn committed_executable_browser_script_runs_directly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let vm = vm();
+    let machine = signed_in(&vm);
+    let p = static_project("build-executable", APP, Some(STATIC_PUBLIC), &[]);
+    p.write(
+        "package.json",
+        r#"{"name":"frontend","version":"1.0.0","scripts":{"build":"./browser/build.sh"}}"#,
+    );
+    p.write("package-lock.json", LOCK);
+    let script = "browser/build.sh";
+    p.write(
+        script,
+        "#!/bin/sh\nmkdir public && printf built > public/index.html\n",
+    );
+    fs::set_permissions(p.path(script), fs::Permissions::from_mode(0o755)).unwrap();
+    commit_all(&p.dir, "executable browser script");
+    assert!(git_ok(&p.dir, &["ls-tree", "HEAD", "--", script]).starts_with("100755 "));
+
+    Deployed::of(&deploy(&machine, &p.dir, BUILD));
+    vm.api_as(&dana().in_groups(&[BUILDERS]))
+        .share_with_everyone(APP);
+    assert_eq!(get(&vm, "/index.html").text(), "built");
+}
+
+#[test]
+fn invalid_manifest_keeps_its_check_finding_before_the_build() {
+    let vm = vm();
+    let machine = signed_in(&vm);
+    let p = static_project(
+        "build-invalid-manifest",
+        APP,
+        Some("{ directory: 42 }"),
+        &[],
+    );
+    frontend(&p, "process.exit(19)");
+
+    Report::failed(&deploy(&machine, &p.dir, BUILD)).problem("manifest", "manifest-invalid");
+}
+
+#[test]
+fn replacement_commit_cannot_hide_staged_browser_changes() {
+    let vm = vm();
+    let machine = signed_in(&vm);
+    let p = static_project("build-replace", APP, Some(STATIC_PUBLIC), &[]);
+    let revision = "browser/revision";
+    p.write(revision, "old");
+    frontend(
+        &p,
+        "const fs=require('fs'); fs.mkdirSync('public'); fs.copyFileSync('browser/revision','public/index.html');",
+    );
+    let old = head(&p.dir);
+    p.write(revision, "new");
+    let new = commit_all(&p.dir, "new browser revision");
+    git_ok(&p.dir, &["reset", "--soft", &old]);
+    git_ok(&p.dir, &["replace", &old, &new]);
+    assert_eq!(head(&p.dir), old);
+    assert_eq!(status(&p.dir), "");
+    assert_eq!(
+        git_ok(
+            &p.dir,
+            &["--no-replace-objects", "diff", "--cached", "--name-only"]
+        )
+        .trim(),
+        revision
+    );
+
+    deploy(&machine, &p.dir, BUILD).json_error(1, "uncommitted-changes");
 }
 
 #[test]
@@ -98,6 +169,10 @@ fs.writeFileSync('public/.hidden','not carried');
     );
     git_ok(&p.dir, &["add", "-f", "."]);
     let first = commit_all(&p.dir, "first chunks");
+    // A clean status alone cannot prove the build read the committed bytes.
+    let revision = "browser/src/revision";
+    git_ok(&p.dir, &["update-index", "--assume-unchanged", revision]);
+    p.write(revision, "worktree-only");
     p.write("browser/ignored.txt", "ignored source");
     p.write("public/ignored.js", "ignored output");
     assert_eq!(status(&p.dir), "");
@@ -145,16 +220,24 @@ fs.writeFileSync('public/.hidden','not carried');
         sha256_hex(input.as_bytes())
     };
     assert_eq!(run.json()["static"]["sha256"], inventory(1, &first, "old"));
-    p.write("browser/src/revision", "new");
+    git_ok(&p.dir, &["update-index", "--no-assume-unchanged", revision]);
+    git_ok(&p.dir, &["restore", "--", revision]);
+    assert_eq!(status(&p.dir), "");
+    p.write(revision, "new");
     deploy(&machine, &p.dir, BUILD).json_error(1, "uncommitted-changes");
     let second = commit_all(&p.dir, "replace and delete chunks");
     let words = deploy_in_words(&machine, &p.dir, BUILD).ok_text();
     assert!(words.contains(&inventory(2, &second, "new")));
-    assert!(is_handler_answer(&get(&vm, "/assets/old.js")));
+    let deleted = |path: &str| {
+        let response = get(&vm, path);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.text(), format!("handler:GET:{path}:rita"));
+    };
+    deleted("/assets/old.js");
     drop(p);
     machine.run(&["go-back", APP, "--json"]).ok_json();
     inventory(1, &first, "old");
-    assert!(is_handler_answer(&get(&vm, "/assets/new.js")));
+    deleted("/assets/new.js");
 }
 
 #[test]

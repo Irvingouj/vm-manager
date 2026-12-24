@@ -140,6 +140,7 @@ pub(super) enum Stage {
     Migrations,
     Types,
     Load,
+    StaticBuild,
     Static,
     ReadingMigrations,
 }
@@ -161,6 +162,7 @@ impl Stage {
             }
             Self::Types => "the types check (tsc on the project)",
             Self::Load => "the load check (building the project and loading its bundle)",
+            Self::StaticBuild => "building static files from the selected commit",
             Self::Static => "the static check (reading the static folder)",
         }
     }
@@ -333,7 +335,7 @@ async fn checked(project: &Path, own: &Path, stage: &Cell<Stage>) -> Result<Done
     let cx = Cx::new(project, own, &WHO);
     let mut checks = Checks::begin(&cx, &WHO, stage, &signed.registry).await?;
     checks.note_sdk();
-    report(checks.finish().await?.found, "")
+    report(checks.finish(project).await?.found, "")
 }
 
 /// A project with its packages located and the Manifest check complete.
@@ -433,7 +435,7 @@ impl<'a> Checks<'a> {
         }
     }
 
-    pub(super) async fn finish(self) -> Result<Checked, Ending> {
+    pub(super) async fn finish(self, static_root: &Path) -> Result<Checked, Ending> {
         let Self {
             cx,
             who,
@@ -467,7 +469,7 @@ impl<'a> Checks<'a> {
         let built = super::load::check(cx, &packages, &manifest, &mut found, who).await?;
         // A build problem does not hide a separate static file problem.
         stage.set(Stage::Static);
-        let files = statics(cx.project, &manifest, &mut found);
+        let files = statics(static_root, &manifest, &mut found);
         let loaded = built
             .filter(|_| found.problems.is_empty())
             .map(|built| Loaded {

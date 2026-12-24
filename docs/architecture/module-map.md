@@ -248,4 +248,5 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | The tool's transport to the installation | `tool::client` |
 | The SDK bundled with the tool, and checking and updating the project's copy | `tool::template` (built by `build.rs`) and `tool::sdk` |
 | Running a child process with a time limit | `tool::child` |
+| Building static files from selected Git blobs on the Builder's machine | `tool::static_build`, called only by `tool::deploy` |
 | The pages' stylesheet and shell, the marks and the notice (`maud::html!`, which escapes), shared own-response headers and policy, `Retry-After` of a 503 (`theme::retry_after`; a wait in whole seconds, `vibe_protocol::wire::retry_after_in`) | `theme` |

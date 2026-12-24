@@ -232,10 +232,17 @@ pub async fn run<P: AsRef<OsStr>, O: Sink, E: Sink>(
     err: E,
 ) -> io::Result<Ran<O, E>> {
     let mut command = tokio::process::Command::new(program);
+    command.args(args).current_dir(cwd).env("TMPDIR", tmpdir);
+    run_command(command, out, err).await
+}
+
+/// The same lifetime and pipe bounds for commands with a private environment.
+pub(super) async fn run_command<O: Sink, E: Sink>(
+    mut command: tokio::process::Command,
+    out: O,
+    err: E,
+) -> io::Result<Ran<O, E>> {
     command
-        .args(args)
-        .current_dir(cwd)
-        .env("TMPDIR", tmpdir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

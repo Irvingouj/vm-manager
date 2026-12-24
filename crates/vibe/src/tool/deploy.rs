@@ -1,4 +1,4 @@
-//! `vibe deploy [--project <directory>] [--allow-data-loss] [--timeout
+//! `vibe deploy [--project <directory>] [--allow-data-loss] [--build-static] [--timeout
 //! <seconds>] [--json]` (blackbox/CONTRACT.md, "Deploying").
 //!
 //! Project preparation shares [`Checks`] with `vibe check`. After sign-in
@@ -52,6 +52,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use hyper::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::answer::RefusalReason;
 use crate::api::wire::{
@@ -75,6 +76,7 @@ use super::project_tools::{
 };
 use super::pull::{By, FileState, Pull};
 use super::sharing::{entry_words, visible_to_words};
+use super::static_build;
 use super::theirs::Theirs;
 use super::wire::{
     BuildFailed, DataLossMigrations, MigrationLoss, NoteReason, Notice, UncommittedChanges,
@@ -89,6 +91,12 @@ use crate::registry::ApplicationName;
 use crate::resources::{ResourceKind, ResourceName};
 use crate::structure::{Fingerprint, fingerprint_in};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StaticSource {
+    Project,
+    Build,
+}
+
 /// `vibe deploy`.
 #[derive(clap::Args)]
 pub struct DeployArgs {
@@ -100,6 +108,11 @@ pub struct DeployArgs {
     /// said that this data may be lost.
     #[arg(long)]
     pub allow_data_loss: bool,
+    /// Run the trusted commit's npm build locally and deploy its fresh public/ files.
+    /// Commit package.json, package-lock.json and browser/ sources. Ignore /public/
+    /// in .gitignore and untrack previous output with git rm -r --cached public.
+    #[arg(long, action = clap::ArgAction::SetTrue, value_parser = clap::builder::TypedValueParser::map(clap::builder::BoolishValueParser::new(), |build| if build { StaticSource::Build } else { StaticSource::Project }))]
+    build_static: StaticSource,
     /// The longest the deploy may take on this machine, in seconds (1 to
     /// 3600; 300 without it). Sending the Version has its own end.
     #[arg(long, value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(1..=3600), std::time::Duration::from_secs))]
@@ -297,6 +310,7 @@ struct Ready {
 pub(super) struct Statics {
     not_found: crate::static_site::NotFound,
     files: Vec<Carried>,
+    source: StaticSource,
 }
 
 /// A static file of a deploy: where it is, and its digest and size.
@@ -314,6 +328,8 @@ struct StaticOutput {
     files: usize,
     sent: usize,
     bytes_sent: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
 }
 
 /// A Resource of a deploy's pull and the files it changed.
@@ -380,7 +396,14 @@ async fn prepared(
     let check::SignedIn { kept, registry } = check::signed_in().await?;
     let cx = Cx::new(project, own, &WHO);
     stage.set(Stage::Git);
-    let git_commit = committed(&cx).await?;
+    let git_commit = committed(&cx, args.build_static).await?;
+    let inputs = match args.build_static {
+        StaticSource::Project => None,
+        StaticSource::Build => {
+            stage.set(Stage::StaticBuild);
+            Some(static_build::Inputs::read(&cx, &git_commit).await?)
+        }
+    };
 
     let checks = Checks::begin(&cx, &WHO, stage, &registry).await?;
     let existing = match checks.manifest() {
@@ -389,6 +412,13 @@ async fn prepared(
             application(&kept, manifest).await?
         }
         None => None,
+    };
+    let static_root = match inputs.zip(checks.manifest()) {
+        Some((inputs, manifest)) => {
+            stage.set(Stage::StaticBuild);
+            Cow::Owned(inputs.build(&cx, manifest).await?)
+        }
+        None => Cow::Borrowed(project),
     };
     stage.set(Stage::Pulling);
     let mut again = Vec::new();
@@ -400,7 +430,7 @@ async fn prepared(
             again.push((name.to_owned(), result));
         }
     }
-    let mut checked = checks.finish().await?;
+    let mut checked = checks.finish(&static_root).await?;
     let preface = if checked.found.problems.is_empty() {
         String::new()
     } else {
@@ -417,7 +447,10 @@ async fn prepared(
     let statics = match files {
         Some(files) => {
             stage.set(Stage::Static);
-            Some(hashed(files.not_found, files.folder)?)
+            if args.build_static == StaticSource::Build && files.folder.files.is_empty() {
+                return Err(static_build::missing_output());
+            }
+            Some(hashed(files.not_found, files.folder, args.build_static)?)
         }
         None => None,
     };
@@ -475,6 +508,7 @@ async fn prepared(
 fn hashed(
     not_found: crate::static_site::NotFound,
     folder: super::static_folder::Folder,
+    source: StaticSource,
 ) -> Result<Statics, Ending> {
     let mut files = Vec::with_capacity(folder.files.len());
     for entry in folder.files {
@@ -495,7 +529,26 @@ fn hashed(
             size: hashed.size,
         });
     }
-    Ok(Statics { not_found, files })
+    if source == StaticSource::Build {
+        // A depth-first walk is not path order (e.g. a.js precedes a/b).
+        files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    }
+    Ok(Statics {
+        not_found,
+        files,
+        source,
+    })
+}
+
+fn inventory(files: &[Carried]) -> String {
+    let mut hash = Sha256::new();
+    for file in files {
+        hash.update(file.path.as_bytes());
+        hash.update(b"\0");
+        hash.update(file.digest.as_str().as_bytes());
+        hash.update(b"\n");
+    }
+    crate::hex::encode(&hash.finalize())
 }
 
 struct Pulls {
@@ -862,9 +915,8 @@ impl Sink for Uncommitted {
 
 /// `git <args>` in the project: how it ended, its standard output, and its
 /// words; `git-missing` when there is no `git` on the `PATH`.
-async fn git(cx: &Cx<'_>, args: &[&str]) -> Result<GitRan, Ending> {
-    let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
-    let ran = run_git(cx, &args, KeptOutput::up_to(TEXT_BYTES)).await?;
+async fn git(cx: &Cx<'_>, source: StaticSource, args: &[&str]) -> Result<GitRan, Ending> {
+    let ran = run_git(cx, source, args, KeptOutput::up_to(TEXT_BYTES)).await?;
     let out = ran.out.text();
     let words = cx.words(&ran.err.text(), "");
     Ok(GitRan {
@@ -894,10 +946,17 @@ struct GitRan {
 
 async fn run_git<O: Sink>(
     cx: &Cx<'_>,
-    args: &[&OsStr],
+    source: StaticSource,
+    args: &[&str],
     out: O,
 ) -> Result<super::child::Ran<O, KeptOutput>, Ending> {
-    cx.git(args, out, KeptOutput::up_to(TEXT_BYTES))
+    let args: Vec<_> = (source == StaticSource::Build)
+        .then_some("--no-replace-objects")
+        .into_iter()
+        .chain(args.iter().copied())
+        .map(OsStr::new)
+        .collect();
+    cx.git(&args, out, KeptOutput::up_to(TEXT_BYTES))
         .await
         .map_err(|error| {
             let found = if error.kind() == ErrorKind::NotFound {
@@ -917,7 +976,7 @@ async fn run_git<O: Sink>(
 
 /// Step 2: the project is in a repository with a commit, and nothing of
 /// its folder is uncommitted; the commit `HEAD` names.
-async fn committed(cx: &Cx<'_>) -> Result<String, Ending> {
+async fn committed(cx: &Cx<'_>, source: StaticSource) -> Result<String, Ending> {
     let not_a_repository = |why: &str| {
         Ending::theirs(
             Exit::Failed,
@@ -927,7 +986,7 @@ async fn committed(cx: &Cx<'_>) -> Result<String, Ending> {
             ),
         )
     };
-    let found = git(cx, &["rev-parse", "--show-prefix"]).await?;
+    let found = git(cx, source, &["rev-parse", "--show-prefix"]).await?;
     if found.end == GitEnd::Failed {
         return Err(not_a_repository(&format!("git says: {}", found.words)));
     }
@@ -936,7 +995,12 @@ async fn committed(cx: &Cx<'_>) -> Result<String, Ending> {
         .strip_suffix('\n')
         .unwrap_or(&found.out)
         .to_owned();
-    let found = git(cx, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).await?;
+    let found = git(
+        cx,
+        source,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    )
+    .await?;
     if found.end == GitEnd::Failed {
         return Err(not_a_repository("the repository has no commit yet"));
     }
@@ -959,7 +1023,6 @@ async fn committed(cx: &Cx<'_>) -> Result<String, Ending> {
         "--",
         ".",
     ];
-    let args: Vec<&OsStr> = status.iter().map(OsStr::new).collect();
     let sink = Uncommitted {
         records: Lines::records_of_at_most(GIT_RECORD_BYTES),
         read: Named {
@@ -968,7 +1031,7 @@ async fn committed(cx: &Cx<'_>) -> Result<String, Ending> {
             count: 0,
         },
     };
-    let ran = run_git(cx, &args, sink).await?;
+    let ran = run_git(cx, source, &status, sink).await?;
     if !ran.status.success() {
         return Err(Ending::theirs(
             Exit::Failed,
@@ -1587,6 +1650,7 @@ async fn send_files(ready: &Ready, statics: &Statics) -> Result<StaticOutput, En
         files: statics.files.len(),
         sent,
         bytes_sent,
+        sha256: (statics.source == StaticSource::Build).then(|| inventory(&statics.files)),
     })
 }
 
@@ -1775,6 +1839,9 @@ fn deployed(
             "The Version has {} static file{s}; this deploy sent {} of them ({} bytes).\n",
             statics.files, statics.sent, statics.bytes_sent
         ));
+        if let Some(digest) = &statics.sha256 {
+            text.push_str(&format!("Static inventory SHA-256: {digest}\n"));
+        }
     }
     text.push_str(&visible_to_words(
         &ready.kept,

@@ -80,6 +80,7 @@ variables! {
     XdgDataHome = "XDG_DATA_HOME",
     Home = "HOME",
     TmpDir = "TMPDIR",
+    Path = "PATH",
 }
 
 /// The bytes of the installation's key.
@@ -237,6 +238,8 @@ pub struct Settings {
     /// The system's temporary folder: `TMPDIR` as it is set, else `/tmp`
     /// (the rule of `std::env::temp_dir` on Unix, which this replaces).
     pub temp_dir: PathBuf,
+    /// Absolute search directories only: npm runs from a fresh directory.
+    pub tool_path: Option<Box<OsStr>>,
 }
 
 type Reader<'a> = &'a dyn Fn(Variable) -> Option<OsString>;
@@ -386,6 +389,12 @@ impl Settings {
             data_home: absolute(read, Variable::XdgDataHome),
             home: absolute(read, Variable::Home),
             temp_dir: read(Variable::TmpDir).map_or_else(|| PathBuf::from("/tmp"), PathBuf::from),
+            tool_path: read(Variable::Path).and_then(|paths| {
+                std::env::join_paths(std::env::split_paths(&paths).filter(|p| p.is_absolute()))
+                    .ok()
+                    .filter(|path| !path.is_empty())
+                    .map(OsString::into_boxed_os_str)
+            }),
         }
     }
 
@@ -517,6 +526,22 @@ mod tests {
         assert!(s.browser.is_empty() && !s.display);
         assert_eq!(s.config_folder(), None);
         assert!(matches!(key_of(&[]), Ok(None)));
+    }
+
+    #[test]
+    fn tool_path_preserves_the_search_order_when_set() {
+        for (pairs, expected) in [
+            (&[][..], None),
+            (&[("PATH", ":.:relative")][..], None),
+            (&[("PATH", ".:/bin::other")][..], Some("/bin")),
+            (&[("PATH", "/bin")][..], Some("/bin")),
+            (&[("PATH", "/tools/bin:/bin")][..], Some("/tools/bin:/bin")),
+        ] {
+            assert_eq!(
+                settings_of(pairs).tool_path.as_deref(),
+                expected.map(OsStr::new)
+            );
+        }
     }
 
     #[test]

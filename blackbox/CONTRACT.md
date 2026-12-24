@@ -3503,8 +3503,11 @@ export default defineManifest({
 Only `vibe deploy --build-static` opts into executing a trusted Builder's
 frontend build, including the Vite starter as created. It requires
 `static.directory` to be `public`. The usual
-clean-project check and HEAD selection apply. Before sending anything, take
+clean-project check and HEAD selection apply, ignoring Git replacement
+objects for both checks and build. An unreadable Manifest keeps its usual
+`check-failed` findings without starting npm. Before sending anything, take
 only regular Git blobs from the selected commit in a fresh private directory:
+preserve owner execute permission on committed executable files. Include
 root `package.json` and `package-lock.json` (both required), SDK archives
 `.vibe/packages/vm-sdk-*.tgz` and `browser/` sources. Reject links and
 submodules in inputs. Exclude hidden browser entries, `node_modules`,
@@ -3514,7 +3517,9 @@ all working-tree files, even ignored ones. Run `npm ci
 the deploy deadline. The Builder trusts those sources, dependencies and
 local tools as local code. Pass no inherited credentials, user configuration,
 stdin, platform data or Resource bindings; use a clean environment, trusted
-tool PATH and fresh HOME/cache. This is not a sandbox against deliberate
+tool `PATH` (only absolute directories, in order; no usable directory
+fails the build) and fresh HOME/cache. The input limits are 4 MiB of Git
+listing, 10,000 selected files and 100 MiB of source bytes. This is not a sandbox against deliberate
 host access. Never run the build on the installation.
 
 Missing inputs, failed commands or absent/empty output stop deployment
