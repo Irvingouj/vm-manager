@@ -2,7 +2,10 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 
-use blackbox::{local::Local, postgres, program, release::package_version};
+use blackbox::dev::Dev;
+use blackbox::local::{Local, OUTSIDER, dev_json, write_dev_json};
+use blackbox::{postgres, program, project, release::package_version};
+use serde_json::json;
 use std::{process::Command, time::Duration};
 
 fn offline_postgres_bin() -> String {
@@ -17,7 +20,7 @@ fn offline_postgres_bin() -> String {
 
 #[test]
 fn offline_install_runs_only_the_matching_native_tool() {
-    let local = Local::new_with_bin(offline_postgres_bin());
+    let mut local = Local::new_with_bin(offline_postgres_bin());
     let machine = &local.machine;
     let tests = program::manifest_dir();
     let mut driver = Command::new("node");
@@ -53,4 +56,47 @@ fn offline_install_runs_only_the_matching_native_tool() {
         result.status.is_some_and(|status| status.success()),
         "{result:?}"
     );
+
+    let install = machine.cwd().join("équipe locale");
+    local
+        .machine
+        .use_installed_tool(install.join("node_modules/.bin/vibe"));
+    let name = "npm-cpu";
+    let project = project::new_project_in_repository(&local.machine, name);
+    project.write("src/index.ts", include_str!("../fixtures/npm_cpu.ts"));
+    let mut file = dev_json(&project.dir);
+    file["limits"] = json!({ "request-cpu": 100 });
+    write_dev_json(&project.dir, &file);
+
+    let dev = Dev::start(&local, &project.dir, name);
+    let executable = std::fs::canonicalize(format!("/proc/{}/exe", dev.pid())).unwrap();
+    let package = install
+        .join("node_modules/@vibe-local/tool-linux-x64")
+        .canonicalize()
+        .unwrap();
+    assert!(
+        executable.starts_with(&package),
+        "expected the installed tool under {package:?}, running {executable:?}"
+    );
+
+    let mut browser = dev.browser();
+    browser.choose(OUTSIDER);
+    let busy = browser.get("/busy");
+    assert_eq!(busy.status, 500, "{}", busy.describe());
+    assert_eq!(
+        busy.header("x-vm-limit"),
+        Some("cpu"),
+        "{}",
+        busy.describe()
+    );
+    for (path, body) in [("/wait", "waited"), ("/healthy", "healthy outsider")] {
+        let answer = browser.get(path);
+        assert_eq!(answer.status, 200, "{}", answer.describe());
+        assert_eq!(answer.header("x-vm-limit"), None, "{}", answer.describe());
+        assert_eq!(answer.text(), body, "{}", answer.describe());
+    }
+
+    dev.stop("INT").expect_code(0);
+    let survivors = local.processes_after(Duration::from_secs(1));
+    assert!(survivors.is_empty(), "surviving processes: {survivors:?}");
 }

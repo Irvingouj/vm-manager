@@ -1,9 +1,11 @@
 import { spawnSync } from "node:child_process";
 import {
-  accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync,
+  accessSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
+  symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 const windows = process.platform === "win32";
 
@@ -86,8 +88,12 @@ function trial(home, install, pgBin, modules) {
     return readFileSync(join(data, "global/pg_control")).subarray(0, 8);
   }
 
-  function request() {
-    const reply = vibe("request", "/", "--as", "outsider", "--project", "starter", "--json");
+  function request(path) {
+    return vibe("request", path, "--as", "outsider", "--project", "starter", "--json");
+  }
+
+  function greeting() {
+    const reply = request("/");
     check(reply.status === 200 && reply.body?.includes("Hello, outsider."), "expected starter greeting");
     check(typeof reply.request_id === "string" && reply.request_id.length, "missing request ID");
     return reply.request_id;
@@ -96,16 +102,37 @@ function trial(home, install, pgBin, modules) {
   try {
     vibe("new", "starter", "--json");
     dependencies(project, modules, options);
-    const first = request();
+    const first = greeting();
     const original = cluster();
-    check(request() !== first, "repeated request ID");
+    check(greeting() !== first, "repeated request ID");
     check(cluster().equals(original), "database changed on restart");
     const reset = vibe("local", "reset", "--project", "starter", "--json");
     check(reset.reset === true, "local reset failed");
     const fresh = cluster();
     check(!fresh.equals(original), "reset kept the old database");
-    request();
+    greeting();
     check(cluster().equals(fresh), "request replaced the reset database");
+
+    const settings = join(project, "vibe.dev.json");
+    const config = JSON.parse(readFileSync(settings, "utf8"));
+    config.limits = { ...config.limits, "request-cpu": 100 };
+    writeFileSync(settings, JSON.stringify(config));
+    copyFileSync(new URL("../../blackbox/fixtures/npm_cpu.ts", import.meta.url), join(project, "src/index.ts"));
+
+    const busy = request("/busy");
+    check(cluster().equals(fresh), "/busy replaced the reset database");
+    check(busy.status === 500 && isDeepStrictEqual(busy.headers?.["x-vm-limit"], ["cpu"]),
+      "/busy expected 500 with x-vm-limit: cpu");
+    check(isDeepStrictEqual(busy.limits, [{ limit: "cpu", operation: null, times: 1 }]),
+      "/busy expected one CPU limit record");
+
+    for (const [path, body] of [["/wait", "waited"], ["/healthy", "healthy outsider"]]) {
+      const reply = request(path);
+      check(cluster().equals(fresh), `${path} replaced the reset database`);
+      check(reply.status === 200 && reply.body === body, `${path} expected 200 with body "${body}"`);
+      check(reply.headers && !Object.hasOwn(reply.headers, "x-vm-limit") && isDeepStrictEqual(reply.limits, []),
+        `${path} expected no limit header or records`);
+    }
   } finally {
     if (existsSync(join(data, "postmaster.pid"))) {
       run(pg("pg_ctl"), ["stop", "-D", data, "-m", "fast", "-w", "-t", "10"], options);

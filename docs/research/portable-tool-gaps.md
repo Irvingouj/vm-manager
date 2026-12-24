@@ -140,8 +140,8 @@ directory. Moving durable state outside those locations changes that promise.
   reports 52.7–68.7 ms for a 50 ms Windows budget in a prototype
   ([patched run](https://github.com/Irvingouj/vm-manager/actions/runs/43143637239),
   [final run](https://github.com/Irvingouj/vm-manager/actions/runs/43144318280)).
-  **Not verified:** exercise a bounded busy handler, a waiting handler and
-  a subsequent healthy request through the current native engine on each OS.
+  **Not verified:** the current native engine on macOS and Windows.
+  The Linux follow-up below checks the reason for termination and recovery.
 
 **Verified — offline preflight.** Rust 1.99.1 reported only
 `x86_64-unknown-linux-gnu` installed. For each triple in the first table:
@@ -178,3 +178,45 @@ Postgres and missing project dependencies.
 **Not verified:** running the [same trial](../../scripts/npm-tool/README.md)
 on macOS or Windows. The Linux process check uses `/proc`; native checks
 for surviving processes are still needed on those systems.
+
+## CPU limit through the installed command
+
+**Verified on Linux x64 glibc only.** Starting from `8f8a75b3`, the
+[standalone trial](../../scripts/npm-tool/local-loop.mjs) ran with the
+debug tool (0.1.10), Node 26.15.1, cached Postgres 18.6 and local
+dependencies matching the lockfile. The Linux trace saw all eight calls
+through the npm entry point. After the original five calls, the trial
+kept the reset database and ran the [same Application](../../blackbox/fixtures/npm_cpu.ts)
+three times as `outsider` with `request-cpu` set to 100 ms:
+
+| Request | Observation |
+| --- | --- |
+| `/busy` | 500, `x-vm-limit: cpu`, `limits: [{"limit":"cpu","operation":null,"times":1}]`. |
+| `/wait` | 200 `waited`. The handler requested an 800 ms timer and checked that more than 100 ms elapsed inside the handler. |
+| `/healthy` | 200 `healthy outsider`. Both successful requests had no limit header and empty `limits`. |
+
+**Read from source.** The busy loop stops at a 600 ms wall-clock deadline
+or 30 million iterations, whichever comes first. Those bounds and the
+timer duration were chosen by the agent. Each `request` starts a separate
+local run. This trial measures neither the exact CPU time consumed nor
+watchdog overshoot. The [standalone instructions](../../scripts/npm-tool/README.md)
+require a working native tool and Postgres on the target host.
+
+**Verified on Linux x64 glibc only — one development server.** The
+[Linux test](../../blackbox/tests/npm_tool.rs) also used the offline
+two-archive installation to create a separate project and start `vibe dev`.
+`/proc/<pid>/exe` resolved inside the installed Linux package. After choosing
+`outsider` through the browser fixture, one listener returned 500 with
+`x-vm-limit: cpu`, then 200 `waited` and 200 `healthy outsider` without
+that header. SIGINT ended the service with exit code zero. The rig found
+no surviving processes by its environment and directory checks within
+one second. This verifies recovery on the same service. Engine process
+identity across those requests was not observed.
+
+The targeted run used a prebuilt debug `vibe` and the existing Postgres
+directory set in `VIBE_TEST_PG_BIN`:
+
+```sh
+CARGO_BUILD_JOBS=2 VIBE_TEST_THREADS=1 CARGO_NET_OFFLINE=true \
+  nice -n 19 scripts/test-capped.sh npm_tool structure_rig limits_local
+```

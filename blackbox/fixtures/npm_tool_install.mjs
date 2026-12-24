@@ -68,15 +68,20 @@ async function checkLocalLoop(install, env) {
   }
   await missing(join(env.HOME, "missing-postgres"), resolve(modules), /postgres|pg_bin|initdb|pg_ctl/i);
 
-  // Observe npm's Linux entry point without changing the installed program
-  // or recording arguments, environment values or request contents.
+  // Trace only known command names and fixed trial paths at npm's Linux entry
+  // point. Keep all other arguments, environment values and request data private.
   const trace = join(env.HOME, "calls");
   const shim = join(install, "node_modules/.bin/vibe");
   if (process.platform === "linux") {
     const preload = join(env.HOME, "observe.cjs");
     writeFileSync(preload, `
       if (process.argv[1] === ${JSON.stringify(shim)}) {
-        require("node:fs").appendFileSync(${JSON.stringify(trace)}, process.argv[2] + "\\n");
+        const [, , command, ...args] = process.argv;
+        const label = ["new", "request", "local"].includes(command) ? command : "unknown";
+        const paths = command === "request"
+          ? args.filter(arg => ["/busy", "/wait", "/healthy"].includes(arg))
+          : [];
+        require("node:fs").appendFileSync(${JSON.stringify(trace)}, [label, ...paths].join(" ") + "\\n");
       }
     `);
     trial.NODE_OPTIONS = `--require=${JSON.stringify(preload)}`;
@@ -86,12 +91,13 @@ async function checkLocalLoop(install, env) {
     assert.equal(readFileSync(trace, "utf8"), "new\n", "missing dependencies after project creation");
     writeFileSync(trace, "");
   }
-  // Allow a minute per installed command for the full five-call trial.
+  // Allow five minutes for all eight installed commands and cleanup.
   await invoke(resolve(pgBin), resolve(modules), 300000);
   assert.deepEqual(readdirSync(scratch), [], "scratch left after local loop");
   if (process.platform === "linux") {
     assert.deepEqual(readFileSync(trace, "utf8").trim().split("\n"),
-      ["new", "request", "request", "local", "request"]);
+      ["new", "request", "request", "local", "request",
+        "request /busy", "request /wait", "request /healthy"]);
   }
 }
 

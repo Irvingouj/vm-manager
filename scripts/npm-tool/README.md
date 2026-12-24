@@ -39,8 +39,31 @@ their versions with the generated manifest. No Application dependencies
 are fetched. The trial checks two greetings for `outsider`, runs
 `vibe local reset`, then checks another greeting. It compares the Postgres
 18 system identifier in `global/pg_control` across runs and checks
-`pg_ctl status` after each command with a data directory. The temporary
-Application and home are removed when the trial ends.
+`pg_ctl status` after each command with a data directory.
+
+The same trial then replaces the disposable starter's handler and sets
+`request-cpu` to 100 ms in `vibe.dev.json`. Three installed `request --json`
+commands check a CPU refusal (`500`, `x-vm-limit: cpu` and a `cpu` record),
+a timer wait longer than the CPU budget and a healthy response as `outsider`.
+Each command has a 30-second timeout. These commands start separate local
+runs. The temporary Application and home are removed when the trial ends.
+
+To repeat the eight calls with an existing installation, pass the project
+containing `node_modules/.bin/vibe` as `install`:
+
+```sh
+node scripts/npm-tool/local-loop.mjs "$install" "$pg_bin" "$PWD/node_modules"
+```
+
+## Repeat on one development server (Linux)
+
+The Rust `npm_tool` test also launches `vibe dev` through the two-archive
+installation. It checks `/proc/<pid>/exe` against the native package,
+selects `outsider` through the local test User page and requests the same
+three paths on one listener. It sends SIGINT and checks for exit zero and
+surviving processes. This checks the service across requests. The test
+does not track engine process identity. Run it with the capped command
+below; this part requires Linux.
 
 ## Check Postgres discovery with a cold cache
 
@@ -70,7 +93,7 @@ already available, run this from the repository root:
   override stops discovery. A cache miss ends the offline trial without
   creating a cache or downloading Postgres. The cold-cache check passed
   with a disposable Postgres 18.6 directory on `PATH` alone.
-  The test traces all five calls through the installed npm entry point,
+  The test traces all eight calls through the installed npm entry point,
   checks for surviving processes and tests missing Postgres and missing
   Application dependencies. It also installs both archives
   offline. The POSIX launcher replaces itself with the tool, preserving
