@@ -29,6 +29,16 @@
 CREATE SCHEMA IF NOT EXISTS vm;
 REVOKE ALL ON SCHEMA vm FROM PUBLIC;
 
+-- One checkpoint for an interrupted form upgrade. Only the host reads it,
+-- while the platform database still records the source form.
+CREATE TABLE IF NOT EXISTS vm.form_upgrade (
+    one boolean PRIMARY KEY DEFAULT true CHECK (one),
+    source_form integer NOT NULL,
+    target_form integer NOT NULL,
+    installed jsonb NOT NULL,
+    changed text[] NOT NULL
+);
+
 -- Which migrations have been applied (ticket "An Application's own
 -- database"). Written only by vm.record_migration().
 CREATE TABLE IF NOT EXISTS vm.migrations (
@@ -515,6 +525,8 @@ AS $f$
 DECLARE
     v_table record;
     v_made integer := 0;
+    v_name text;
+    v_suffix integer;
 BEGIN
     FOR v_table IN
         SELECT c.oid::pg_catalog.regclass AS relation, e.event, e.timing, e.referencing, e.fn
@@ -533,12 +545,25 @@ BEGIN
            AND (e.event <> 'update_pair' OR c.relkind = 'r')
            AND (p_tables IS NULL OR c.oid = ANY (p_tables))
            AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger t
-                            WHERE t.tgrelid = c.oid AND t.tgname = 'vm_capture_' || e.event)
+                            WHERE t.tgrelid = c.oid AND CASE WHEN e.event = 'update_pair'
+                                THEN t.tgfoid = 'vm.capture_pair()'::pg_catalog.regprocedure
+                                ELSE t.tgname = 'vm_capture_' || e.event END)
          ORDER BY c.oid, e.event
     LOOP
+        v_name := 'vm_capture_' || v_table.event;
+        IF v_table.event = 'update_pair' THEN
+            -- Form 4 allowed an Application trigger with this name. Each
+            -- occupied candidate consumes a distinct trigger on this table.
+            v_suffix := 0;
+            WHILE EXISTS (SELECT FROM pg_catalog.pg_trigger g
+                           WHERE g.tgrelid = v_table.relation AND g.tgname = v_name) LOOP
+                v_suffix := v_suffix + 1;
+                v_name := 'vm_capture_update_pair_' || v_suffix;
+            END LOOP;
+        END IF;
         EXECUTE pg_catalog.format(
             'CREATE TRIGGER %I %s %s ON %s %s FOR EACH %s EXECUTE FUNCTION %s',
-            'vm_capture_' || v_table.event, v_table.timing,
+            v_name, v_table.timing,
             CASE WHEN v_table.event = 'update_pair' THEN 'UPDATE' ELSE pg_catalog.upper(v_table.event) END,
             v_table.relation, v_table.referencing,
             CASE WHEN v_table.event = 'update_pair' THEN 'ROW' ELSE 'STATEMENT' END, v_table.fn);
@@ -600,18 +625,18 @@ SELECT NOT EXISTS (
      WHERE (w.tgtype <> 17 OR EXISTS (SELECT FROM pg_catalog.pg_class c WHERE c.oid = p_table AND c.relkind = 'r'))
        AND NOT EXISTS (
         SELECT FROM pg_catalog.pg_trigger g
-         WHERE g.tgrelid = p_table AND g.tgname = w.name
+         WHERE g.tgrelid = p_table
+           AND (g.tgname = w.name OR (w.tgtype = 17 AND g.tgname ~ '^vm_capture_update_pair_[1-9][0-9]*$'))
            AND g.tgtype = w.tgtype AND g.tgfoid = w.fn
            AND g.tgenabled IN ('O', 'A') AND g.tgqual IS NULL
            AND g.tgnargs = 0 AND coalesce(pg_catalog.array_length(g.tgattr::int2[], 1), 0) = 0
            AND NOT g.tgdeferrable AND g.tgconstraint = 0
            AND g.tgoldtable IS NOT DISTINCT FROM w.oldt
            AND g.tgnewtable IS NOT DISTINCT FROM w.newt))
-   AND NOT EXISTS (
-    SELECT FROM pg_catalog.pg_trigger g
+   AND (SELECT pg_catalog.count(*) FROM pg_catalog.pg_trigger g
       JOIN pg_catalog.pg_proc p ON p.oid = g.tgfoid
-     WHERE g.tgrelid = p_table AND p.pronamespace = 'vm'::pg_catalog.regnamespace
-       AND g.tgname NOT LIKE 'vm\_capture\_%')
+     WHERE g.tgrelid = p_table AND p.pronamespace = 'vm'::pg_catalog.regnamespace)
+       = (SELECT CASE WHEN c.relkind = 'r' THEN 5 ELSE 4 END FROM pg_catalog.pg_class c WHERE c.oid = p_table)
 $f$;
 
 -- Puts the capture back whole (blackbox/CONTRACT.md, "What something else
@@ -809,7 +834,8 @@ SELECT 'capture-missing',
   FROM tabs t CROSS JOIN want w
  WHERE (w.tgtype <> 17 OR t.relkind = 'r') AND NOT EXISTS (
     SELECT FROM pg_catalog.pg_trigger g
-     WHERE g.tgrelid = t.oid AND g.tgname = w.name
+     WHERE g.tgrelid = t.oid
+       AND (g.tgname = w.name OR (w.tgtype = 17 AND g.tgname ~ '^vm_capture_update_pair_[1-9][0-9]*$'))
        AND g.tgtype = w.tgtype AND g.tgfoid = w.fn
        AND g.tgenabled IN ('O', 'A') AND g.tgqual IS NULL
        AND g.tgnargs = 0 AND coalesce(pg_catalog.array_length(g.tgattr::int2[], 1), 0) = 0
@@ -822,7 +848,14 @@ SELECT 'capture-missing',
                          g.tgname, g.tgrelid::pg_catalog.regclass, g.tgfoid::pg_catalog.regprocedure)
   FROM pg_catalog.pg_trigger g
  WHERE g.tgfoid IN (SELECT oid FROM vm_functions)
-   AND (g.tgname NOT LIKE 'vm\_capture\_%' OR g.tgrelid NOT IN (SELECT oid FROM tabs))
+   AND NOT EXISTS (
+       SELECT FROM tabs t CROSS JOIN want w
+        WHERE t.oid = g.tgrelid AND w.fn = g.tgfoid AND w.tgtype = g.tgtype
+          AND (w.tgtype <> 17 OR t.relkind = 'r')
+          AND (g.tgname = w.name OR (w.tgtype = 17 AND g.tgname ~ '^vm_capture_update_pair_[1-9][0-9]*$'))
+          AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger other
+                           WHERE other.tgrelid = g.tgrelid AND other.tgfoid = g.tgfoid
+                             AND other.tgtype = g.tgtype AND other.oid <> g.oid))
 UNION ALL
 SELECT 'deferrable',
        pg_catalog.format('the constraint %s on %s is DEFERRABLE: its work would run at the commit, after the platform''s checks. Declare it NOT DEFERRABLE (the default)',
@@ -2050,7 +2083,8 @@ BEGIN
 END
 $f$;
 
-SELECT vm.capture_new_tables();
+-- The host compares vm.structure_state() with the last committed baseline
+-- before installing or repairing triggers, still in this transaction.
 
 -- New functions are executable by PUBLIC: none is by anyone but the
 -- platform's role, except as granted by name (crate::own_db).

@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use blackbox::history::{APP, NO_IDENTITY, history, platform_sql, send_later};
+use blackbox::history_earlier::{CURRENT_FORM, assert_form};
 use blackbox::limits;
 use blackbox::out_of_reach::{assert_answer, failed};
 use blackbox::own_database::{Migration, Own, assert_ok, own_query};
@@ -16,6 +17,7 @@ fn a_ready_database_without_vm_has_capture_as_soon_as_the_program_listens() {
     let own = Own::start();
     // No migration ledger to lose when recreating the pre-capture database.
     let db = own.install(APP, &[]);
+    assert_form(&db, CURRENT_FORM);
     let platform = own.vm.platform().clone();
     drop(own);
 
@@ -44,6 +46,7 @@ fn a_ready_database_without_vm_has_capture_as_soon_as_the_program_listens() {
         sql.value("SELECT count(*) FROM pg_namespace WHERE nspname = 'vm'"),
         Some("1".to_owned())
     );
+    assert_form(&db, CURRENT_FORM);
     let refused = sql
         .try_coded("UPDATE items SET id = 8 WHERE id = 7")
         .expect_err("capture must already refuse a write without identity");
