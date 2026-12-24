@@ -35,6 +35,31 @@ struct Cli {
     /// Print the version and the execution core, and exit.
     #[arg(short = 'V', long)]
     version: bool,
+    /// Internal: an MCP session owns the child process groups of this
+    /// command (`vibe mcp` passes it, never a person).
+    #[arg(
+        long = vibe::tool::GUARD_CHILDREN_FLAG,
+        global = true,
+        hide = true,
+        action = clap::ArgAction::Count
+    )]
+    guard_children: u8,
+    /// Internal: this command was started by its MCP command supervisor.
+    #[arg(
+        long = vibe::tool::mcp::SUPERVISED_CHILD_FLAG,
+        global = true,
+        hide = true,
+        action = clap::ArgAction::Count
+    )]
+    supervised_child: u8,
+    /// Internal: the supervisor process that started this command, checked
+    /// only as this process's parent and never signalled.
+    #[arg(
+        long = vibe::tool::mcp::SUPERVISED_PARENT_FLAG,
+        global = true,
+        hide = true
+    )]
+    supervised_parent: Option<u32>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -69,6 +94,30 @@ enum Command {
     /// the hidden flag `--vibe-engine` and never by a person (ADR 0024).
     #[command(long_flag = vibe::engine_processes::ENGINE_FLAG, hide = true)]
     Engine,
+    /// A private process-group guard started by the program itself with
+    /// the hidden flag `--vibe-process-guard` and never by a person.
+    #[command(long_flag = vibe::tool::PROCESS_GUARD_FLAG, hide = true)]
+    ProcessGuard,
+    /// A private per-command MCP supervisor started by the program itself
+    /// with the hidden flag `--vibe-process-supervisor` and never by a
+    /// person (ADR 0048).
+    #[command(long_flag = vibe::tool::mcp::SUPERVISOR_FLAG, hide = true)]
+    Supervisor(SupervisorArgs),
+}
+
+#[derive(clap::Args)]
+struct SupervisorArgs {
+    #[arg(
+        long = vibe::tool::mcp::SUPERVISOR_GRACE_FLAG,
+        hide = true,
+        value_parser = clap::builder::TypedValueParser::map(
+            clap::value_parser!(u64).range(1..=60),
+            Duration::from_secs
+        )
+    )]
+    grace: Duration,
+    #[arg(last = true, required = true, allow_hyphen_values = true)]
+    command: Vec<String>,
 }
 
 #[derive(clap::Args)]
@@ -255,6 +304,10 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some(Command::ProcessGuard) => vibe::tool::run_process_guard(),
+        Some(Command::Supervisor(supervisor)) => {
+            vibe::tool::mcp::run_process_supervisor(supervisor.grace, supervisor.command)
+        }
         _ if cli.version => match version() {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
@@ -272,6 +325,14 @@ fn main() -> ExitCode {
         },
         Some(Command::Mcp) => tool::mcp::run(),
         Some(Command::Tool(command)) => {
+            if cli.guard_children > 0 {
+                tool::guard_children_in_this_process();
+            }
+            if cli.supervised_child > 0
+                && !tool::mcp::install_supervised_child(cli.supervised_parent)
+            {
+                return ExitCode::FAILURE;
+            }
             // Additional argument conflicts must carry the root command's usage.
             if let tool::ToolCommand::Admin(args) = &command
                 && let Some(problem) = tool::admin_usage_problem(args)

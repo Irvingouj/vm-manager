@@ -1420,7 +1420,45 @@ shell string. The adapter supplies JSON output. Use `vibe_logs` for a
 snapshot (no `--follow`). `vibe_dev` returns its listening event and the
 session owns that local run until disconnect. Allow one local run and
 one foreground call per session. End owned work on EOF, including during
-a call. Give child commands closed input and private output, never the
+a call. Owned work is the command and every process group it starts; it is
+not another session's work or any process the session did not start. Give
+the command the existing grace to end its own work after TERM; if it cannot
+finish in time, the session ends every owned process group itself before
+the session exits. Retain ownership by a live process handle or verified
+process identity, never a bare process id that could be reused after the
+process exits: a reused id is never signalled, and cleanup of one session
+leaves other sessions' commands running. A group guard signals only a
+private process group it established for its own command, never a caller's
+existing group; invoking an internal guard entry when it does not lead such
+a new group refuses and signals nothing. The private process group and
+session of a local run's Postgres postmaster and its backends remain owned
+work of that session even if the database server changes them. Keep normal
+graceful shutdown, protocol stream privacy and local database cleanup as
+before.
+Every MCP-managed command except sign-in runs under one private
+per-command supervisor between the session and the CLI; sign-in keeps its
+direct session child, and its released browser belongs to the person. A
+session treats a command as complete only after the CLI and all owned
+descendants and process groups, including a private Postgres postmaster and
+its backends, are ended; supervisor exit alone, a closed control connection,
+a missing or invalid terminal record, a wait failure, a cleanup timeout or
+any cleanup that cannot be confirmed is never success. While the RPC is
+still connected, an unconfirmed cleanup or control-connection failure is an
+explicit failure result, never success or ordinary successful output; on
+EOF it makes the session exit nonzero. Private supervisor control data
+never appears in command output, protocol streams or error text. The CLI's
+original exit status and existing command error mappings are preserved and
+are never changed or replaced by supervisor or cleanup status. On a
+platform without an equivalent unprivileged completion primitive, a timeout
+or fixed delay is not reported as success.
+On Linux the supervisor's control connection is a connected Unix stream
+socket on standard input (chosen by the agent). If given a pipe, a regular
+file or a terminal instead, the internal supervisor entry exits nonzero
+before starting the command, even when the input remains open. It neither
+consumes nor writes any bytes on that input and leaves its file status
+flags unchanged. Sending a terminal record has a bounded wait; a failed
+send cannot confirm cleanup to the session.
+Give child commands closed input and private output, never the
 protocol streams. Limit captured command output to 64 MiB per result;
 stop an overflowing command and return a tool error without partial data.
 Apply option restrictions to parsed command arguments, including equivalent
