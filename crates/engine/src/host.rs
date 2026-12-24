@@ -1006,7 +1006,7 @@ impl OperationsHandler for EngineHostOps {
 }
 
 /// The time left until `ends`: none once it is past.
-fn remaining(ends: tokio::time::Instant) -> Duration {
+pub(super) fn remaining(ends: tokio::time::Instant) -> Duration {
     ends.saturating_duration_since(tokio::time::Instant::now())
 }
 

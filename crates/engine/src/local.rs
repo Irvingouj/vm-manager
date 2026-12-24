@@ -24,7 +24,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::call_bounds::{RequestCallBounds, Reservation};
-use crate::host::{EngineHostOps, event_deadline};
+use crate::host::{EngineHostOps, event_deadline, remaining};
 use vibe_protocol::boundary::send_engine_event;
 use vibe_protocol::boundary::{
     self, BodyMessage, Code, EndLimit, Engine as EngineInterface, EngineAnswer, EngineAnswerBody,
@@ -865,7 +865,7 @@ impl ThreadEngine {
         let late_success = matches!(
             finished,
             Some(EngineEnd::Answered(_) | EngineEnd::Loaded(LoadEnd::Loaded))
-        ) && tokio::time::Instant::now() >= ends;
+        ) && remaining(ends).is_zero();
         let outcome = match finished {
             _ if *stopped.borrow() == Run::Stopped => EngineEnd::Stopped { given: true },
             Some(ended) if !late_success => ended,
