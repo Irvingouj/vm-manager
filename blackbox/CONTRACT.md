@@ -6025,6 +6025,12 @@ change `HOME` when the two XDG roots are already usable. Never manufacture
 a path from the working directory or a drive-relative or root-relative
 value. Preserve spaces and Unicode. Handle Windows environment names
 case-insensitively without passing duplicate spellings to the child.
+Accept a drive letter followed by a colon and a separator, or a UNC
+path with both server and share. Ordinary Windows paths can use either
+separator, including mixed separators. Also accept verbatim drive and
+UNC paths such as `\\?\C:\work` and `\\?\UNC\server\share\work`.
+Reject device paths such as `\\.\pipe\name`, incomplete UNC roots and
+drive-relative paths even under a verbatim prefix.
 
 Keep `TMPDIR` when present, including an empty value. Otherwise use the
 first fully qualified path among `TEMP` and `TMP` for `TMPDIR`. Leave
