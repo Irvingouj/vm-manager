@@ -121,6 +121,14 @@ pub struct DeployArgs {
     pub output: Output,
 }
 
+crate::tool::docs::document!(
+    DeployArgs,
+    "deployment",
+    "Deployment and recovery",
+    "Verify a commit, deploy it and check who can see it.",
+    include_str!("deployment.md"),
+);
+
 /// How the deploy's messages name it.
 const WHO: Who = Who {
     command: "vibe deploy",

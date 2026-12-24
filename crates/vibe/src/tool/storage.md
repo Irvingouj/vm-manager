@@ -1,0 +1,34 @@
+## A private file per User
+
+Start with the starter's `defineApp` and installed dependencies. Replace
+its `fetch` handler with this example. The same key selects a different
+file for each signed-in User:
+
+```ts
+async fetch(request, ctx) {
+  const files = ctx.user().ownStorage();
+  const key = "docs/report";
+  if (request.method === "PUT" && request.body) {
+    await files.put(key, request.body);
+    return new Response(null, { status: 204 });
+  }
+  if (request.method === "GET" || request.method === "HEAD") {
+    return files.serve(request, key);
+  }
+  return new Response(null, { status: 405 });
+}
+```
+
+## Choosing a scope
+
+- Private files need no Manifest Resource, pull or Grant. Use `ctx.user().ownStorage()` for this User's files in this Application. The platform selects the User; never put a User id into a key to simulate isolation. Use `ctx.app().ownStorage()` for files shared across Users of this Application and check access in your handlers. Neither scope gives access to another Application. Both are writable.
+- Shared Storage: a Resource with `kind: "storage"` in `manifest.ts`, pulled with `vibe pull` like a database. Use `ctx.user().storage("<name>")` with the User's Grants. In local runs, put shared test files in `.vibe/local/storage/<name>/`.
+
+For example, declare `resources: { media: { kind: "storage", access: "read" } }`,
+run `vibe pull media` with a Grant, then read with `ctx.user().storage("media")`.
+Writes need both a write declaration and a write Grant. Test both outcomes
+with `vibe docs testing`.
+
+## Streams and ranges
+
+- On all three handles, `get` and `head` answer `null` when there is no file. A file is named by a key — `/` between folders, no `..`, no leading `/` — and a file's body is a stream: `file.body`, or `await file.text()` / `json()` / `arrayBuffer()` for a small one. A download is `new Response(file.body)`; an upload is `put(key, request.body)`. A browser's `<audio>` or `<video>` plays a file only from a server that answers its `Range` request with `206`: return `files.serve(request, key)` (a `GET` or `HEAD`, with `Range`, `If-None-Match`, `If-Modified-Since` and the like, the headers a player needs, `404` and `416`; `init.headers` adds headers such as `cache-control`), never `new Response(file.body)` for that. Part of a file is `get(key, { range: { offset, length } })` (or `{ suffix }`); every file has `etag` and `httpEtag`, and `get(key, { onlyIf: { etagMatches } })` may answer an `UnservedFile` (`"body" in file` is false) when the condition does not hold; a range past the end rejects with a `PlatformError` of `range-not-satisfiable`. A file is at most 5 GiB. Use `await files.delete(key)` to remove just that file. Deploying or going back keeps private files. `vibe local reset` clears both private scopes locally.

@@ -1,0 +1,40 @@
+Before deploying, install dependencies, run the browser build if needed
+(`vibe docs frontend`) and test allowed and denied Users (`vibe docs testing`).
+Check locally and review what will go live:
+
+```sh
+vibe check
+git status --short
+```
+
+The load check runs the top level of `src/index.ts` without a request. Keep
+Resource calls and fetches inside handlers. Resolve errors and explain warnings.
+If the SDK differs, confirm the tool version before running `vibe sdk update`.
+Recheck and commit the SDK archive in `.vibe/packages/` with `package.json`
+and `package-lock.json`.
+
+Commit the reviewed changes. Sign in and verify the installation with
+`vibe whoami`. For an existing Application you must be a Contributor.
+Get the Builder's approval: the first deploy creates the Application,
+and each deploy normally changes the serving Version immediately.
+For a project with committed assets (or no static build), run:
+
+```sh
+vibe deploy
+```
+
+`vibe deploy` sends the project as it is in its last commit, so a deploy needs everything committed: it refuses uncommitted changes and names the files; commit them (or add what is not part of the Application to `.gitignore`) and deploy again. It pulls every declared Resource again: when a shared structure changed, it updates `resources/<name>/` and builds against it (commit those files after), and it fails only if the code no longer type-checks against it. It then makes the checks of `vibe check`, and stops on any problem as the check does.
+
+A migration that destroys data is asked about again at deploy when the Application already has a Version, because the rows are there now, even if `vibe generate --allow-data-loss` wrote it; it also counts rows you delete in a migration written by hand. Such a migration removes rows with `DELETE`, never with `TRUNCATE`, which the platform refuses. `vibe deploy --allow-data-loss` has the same rule as for `vibe generate`: tell the Builder exactly what would be lost and ask, unless the Builder has already clearly said that this data may be lost. If a migration fails in the database, nothing is changed and the Version that was serving, if any, goes on serving: read the database's error in the output.
+
+## Debugging, and going back
+
+To debug, read `vibe logs <name>`: one entry for each request the code handled, with the User, the Version, what the code printed for it (also while the script was loading) and any error it did not catch, with its stack. Every response carries `x-vm-request-id`; `vibe logs <name> --request <id>` shows that request's entry alone. `vibe logs <name> --after <next>`, with the `next` of the last run, reads only what came since. `vibe logs <name> --follow` prints entries as they come and does not end by itself: run it only where it can be stopped, never as a step that must finish.
+
+`vibe go-back <name>` is the quick way out of a bad deploy: the Version before it serves again at once, and nothing is asked. It does not undo migrations: the own database keeps what they made, the older code runs against it, and `migrations/` keeps them, since the next deploy must still carry every deployed migration. `vibe versions <name>` shows which Version serves.
+
+## Telling the Builder who can see the Application
+
+A deployed Application is visible to its Contributors only until it is shared. Its Contributors (at first, whoever deployed it first) open it, deploy it and decide who else sees it. `vibe share <name>` shares it with people (`--user <id>`, or `--email <address>`, also for someone who has not signed in here yet: they open it from their first sign-in with that address, when the identity provider vouches for it), Groups (`--group <Group>` for the directory's, `--platform-group <Group>` for the platform's own) or everyone who can sign in; `vibe unshare <name>` takes that back; `vibe contributors add <name>` makes someone a Contributor; `vibe show <name>` shows both lists.
+
+After a deploy or a share, tell the Builder who can see the Application from the tool's own output (the deploy's or the share's, which names each person, Group or everyone who can see it now), never from your own guess; if the tool did not say, tell the Builder you do not know yet rather than assume their team can see it. Share only with whom the Builder asked for, by the ids, addresses or Groups they gave. Sharing with everyone lets every person who can sign in to the installation open it: ask the Builder before you run `vibe share <name> --everyone`, even when the data is not sensitive, and run it only once they say so.

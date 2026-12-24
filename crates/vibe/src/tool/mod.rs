@@ -47,6 +47,7 @@ mod client;
 mod credential_file;
 mod data_loss;
 mod deploy;
+mod docs;
 mod drizzle;
 mod generate;
 mod groups;
@@ -287,6 +288,8 @@ pub enum ToolCommand {
     /// Generate the next migration from src/db/schema.ts into migrations/,
     /// stopping before one that destroys data.
     Generate(GenerateArgs),
+    /// Browse or search the offline Builder reference bundled with this tool.
+    Docs(docs::DocsArgs),
     /// Deploy the project: build it on this machine from its last commit,
     /// check it, and send it as the Application's new Version, which goes
     /// live at its address.
@@ -624,6 +627,7 @@ pub fn run(command: ToolCommand) -> ExitCode {
             SdkCommand::Update(args) => args.output.run(sdk::update(&args)),
         },
         ToolCommand::Check(args) => args.output.run(check::check(&args)),
+        ToolCommand::Docs(args) => args.output.run(docs::docs(&args)),
         ToolCommand::Generate(args) => args.output.run(generate::generate(&args)),
         ToolCommand::Deploy(args) => args.output.run(deploy::deploy(&args)),
         ToolCommand::Versions(args) => args.output.run(versions::versions(&args)),

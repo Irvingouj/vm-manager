@@ -68,6 +68,22 @@ fn installed_version(dir: &Path) -> Option<String> {
     (sdk.package == "@vm/sdk").then_some(sdk.version)
 }
 
+/// Resolve workspace installs as for check, without requiring any tooling files.
+pub(super) fn project_version(project: &Path) -> Option<String> {
+    let project = project.canonicalize().ok()?;
+    let dir = super::project_tools::package_dir(&project, "@vm/sdk")?;
+    installed_version(&dir)
+}
+
+pub(super) fn version_warning(version: &str) -> Option<String> {
+    match version {
+        SDK | WORKSPACE_SDK => None,
+        _ => Some(format!(
+            "The project's @vm/sdk ({version}) differs from the SDK this vibe carries ({SDK}). {UPDATE}"
+        )),
+    }
+}
+
 /// Check the major before starting any code from the project's SDK. Hashes
 /// distinguish builds but have no ordering.
 pub(super) fn compatible_version(dir: &Path) -> Result<String, Ending> {

@@ -63,6 +63,14 @@ pub struct PullArgs {
     pub output: Output,
 }
 
+crate::tool::docs::document!(
+    PullArgs,
+    "storage",
+    "Storage and streaming",
+    "Choose private or shared files and serve range requests.",
+    include_str!("storage.md"),
+);
+
 /// The first line of the generated link.
 pub(super) const INDEX_FIRST_LINE: &str = "// Generated. Do not edit.";
 

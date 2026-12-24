@@ -17,6 +17,14 @@ pub struct JobsArgs {
     pub json: bool,
 }
 
+crate::tool::docs::document!(
+    JobsArgs,
+    "jobs",
+    "Background and scheduled Jobs",
+    "Queue work as the signed-in User and handle retries.",
+    include_str!("jobs.md"),
+);
+
 #[derive(clap::Subcommand)]
 enum JobsCommand {
     /// Queue one occurrence now.

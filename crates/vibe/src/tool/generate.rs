@@ -97,6 +97,14 @@ pub struct GenerateArgs {
     pub output: Output,
 }
 
+crate::tool::docs::document!(
+    GenerateArgs,
+    "database",
+    "Databases and migrations",
+    "Query shared tables and evolve the own database safely.",
+    include_str!("database.md"),
+);
+
 /// How the command's messages name it.
 const WHO: Who = Who {
     command: "vibe generate",

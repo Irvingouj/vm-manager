@@ -157,9 +157,11 @@ fn filled(text: &str, name: &str, starter: Option<Starter>) -> String {
         None => "",
         Some(Starter::Vite) => " — [Browser build instructions](README.md)",
     };
+    let index = text.contains("{{docs}}").then(super::docs::starter_index);
     [
         ("{{name}}", name),
         ("{{browser-build}}", browser_build),
+        ("{{docs}}", index.as_deref().unwrap_or_default()),
         ("{{sdk}}", SDK),
         ("{{sdk-integrity}}", env!("VIBE_SDK_INTEGRITY")),
         ("{{drizzle-orm}}", versions::DRIZZLE_ORM),

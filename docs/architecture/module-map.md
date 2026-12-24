@@ -247,6 +247,7 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | Taking a connection to the platform database, with its three timeouts | `platform_db::Pool::run` |
 | A fixed statement prepared once per connection, in a client or a transaction | `platform_db::Client`, `Transaction` and `Prepared` (`platform_db/prepared.rs`); built-at-run-time text through `Transaction::unprepared()` |
 | The tool's transport to the installation | `tool::client` |
+| Offline Builder reference and starter index (ADR 0047) | `tool::docs` collects `Documented` entries declared with `document!` on each owning command |
 | The SDK bundled with the tool, and checking and updating the project's copy | `tool::template` (built by `build.rs`) and `tool::sdk` |
 | Running a child process with a time limit | `tool::child` |
 | Building static files from selected Git blobs on the Builder's machine | `tool::static_build`, called only by `tool::deploy` |

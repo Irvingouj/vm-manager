@@ -27,6 +27,14 @@ pub struct OutboundArgs {
     pub output: Output,
 }
 
+crate::tool::docs::document!(
+    OutboundArgs,
+    "outbound",
+    "Outbound calls and Secrets",
+    "Check permitted hosts and use a bound credential.",
+    include_str!("outbound.md"),
+);
+
 /// `vibe admin outbound`.
 #[derive(clap::Args)]
 pub struct OutboundAdminArgs {

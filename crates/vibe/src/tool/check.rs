@@ -419,19 +419,10 @@ impl<'a> Checks<'a> {
     }
 
     fn note_sdk(&mut self) {
-        if !matches!(
-            self.packages.sdk_version.as_str(),
-            super::template::SDK | super::template::WORKSPACE_SDK
-        ) {
-            self.found.notes.push(Notice::note(
-                NoteReason::SdkVersion,
-                format!(
-                    "The project's @vm/sdk ({}) differs from the SDK this vibe carries ({}). {}",
-                    self.packages.sdk_version,
-                    super::template::SDK,
-                    super::sdk::UPDATE
-                ),
-            ));
+        if let Some(warning) = super::sdk::version_warning(&self.packages.sdk_version) {
+            self.found
+                .notes
+                .push(Notice::note(NoteReason::SdkVersion, warning));
         }
     }
 

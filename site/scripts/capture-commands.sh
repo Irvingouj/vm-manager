@@ -19,7 +19,7 @@ cmd() {
   sec "Signing in"
   for c in sign-in sign-out whoami; do cmd "$c"; done
   sec "Making an Application"
-  for c in new check generate; do cmd "$c"; done
+  for c in new docs check generate; do cmd "$c"; done
   cmd sdk; cmd sdk update
   sec "Resources"
   for c in resources pull outbound secrets limits; do cmd "$c"; done

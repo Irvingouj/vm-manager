@@ -160,6 +160,14 @@ pub struct RequestArgs {
     pub output: Output,
 }
 
+crate::tool::docs::document!(
+    RequestArgs,
+    "testing",
+    "Local access tests",
+    "Try allowed and denied requests with test Users and rows.",
+    include_str!("testing.md"),
+);
+
 /// `vibe dev`.
 #[derive(clap::Args)]
 pub struct DevArgs {
@@ -176,6 +184,14 @@ pub struct DevArgs {
     #[command(flatten)]
     pub output: Output,
 }
+
+crate::tool::docs::document!(
+    DevArgs,
+    "frontend",
+    "Browser development",
+    "Choose plain HTML or Vite and preview the production files.",
+    include_str!("frontend.md"),
+);
 
 /// `vibe local`.
 #[derive(clap::Args)]

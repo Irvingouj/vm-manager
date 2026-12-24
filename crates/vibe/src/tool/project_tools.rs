@@ -359,7 +359,7 @@ pub(super) async fn node_is_there(cx: &Cx<'_>, who: &Who) -> Result<(), Ending> 
 /// The folder of the package `name`, as Node resolves it from `project`:
 /// `node_modules/<name>` of the project or of the nearest folder above it
 /// that has it.
-fn package_dir(project: &Path, name: &str) -> Option<PathBuf> {
+pub(super) fn package_dir(project: &Path, name: &str) -> Option<PathBuf> {
     project
         .ancestors()
         .map(|dir| dir.join("node_modules").join(name))

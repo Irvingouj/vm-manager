@@ -2,6 +2,10 @@
 
 These are the notes of changes on `main` that no release has shipped yet. When the next release is made, they move into `docs/releases/v<version>.md` (which `scripts/release-check.sh` requires) and this file is left with this heading and paragraph only (`docs/releasing.md`, step 3).
 
+## Offline Builder reference
+
+Run `vibe docs` for the index, `vibe docs --search migration` to search the full text or `vibe docs storage` for a worked example. Add `--json` for a Coding agent. The reference ships with the tool and warns if the installed SDK differs. Use `--project <directory>` to check another project. Both starters now include a shorter `AGENTS.md` with the topic index. Existing projects can use the command without regenerating any files.
+
 ## Private files
 
 Use `const files = ctx.user().ownStorage()` for files private to the current User in this Application. For files shared across its Users, choose `ctx.app().ownStorage()` and check access in Application code. Neither needs a Manifest Resource, pull or Grant. Shared Storage still uses `ctx.user().storage(name)` and its Grants.

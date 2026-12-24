@@ -78,6 +78,23 @@ Options:
   -h, --help                   Print help
 ```
 
+### `vibe docs`
+
+```text
+Browse or search the offline Builder reference bundled with this tool
+
+Usage: vibe docs [OPTIONS] [TOPIC]
+
+Arguments:
+  [TOPIC]  Open an exact topic id. Omit it to list the topics
+
+Options:
+      --search <TEXT>        Find literal text in titles, ids, summaries and examples, ignoring ASCII case
+      --project <DIRECTORY>  Compare the installed SDK here instead of in the current directory [default: .]
+      --json                 Print exactly one JSON object on standard output
+  -h, --help                 Print help
+```
+
 ### `vibe check`
 
 ```text
@@ -1462,6 +1479,7 @@ Commands:
   sdk           Manage the project's SDK
   check         Check whether the project will deploy: its Manifest, its Resources, its migrations, its types and whether it loads, every problem with its fix
   generate      Generate the next migration from src/db/schema.ts into migrations/, stopping before one that destroys data
+  docs          Browse or search the offline Builder reference bundled with this tool
   deploy        Deploy the project: build it on this machine from its last commit, check it, and send it as the Application's new Version, which goes live at its address
   versions      The Application's Versions: each one's commit, when and by whom it was deployed, and which one serves
   go-back       Serve an earlier Version again, at once: the one before the serving Version, or --to <number>. Migrations are not undone
