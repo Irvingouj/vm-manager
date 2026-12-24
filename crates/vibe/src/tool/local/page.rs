@@ -277,6 +277,12 @@ pub(super) enum Said<'a> {
     NotInFile(&'a str),
 }
 
+pub(super) struct Choices {
+    pub version: u64,
+    pub file: TestUsersFile,
+    pub pulled: Vec<PulledName>,
+}
+
 /// The page that chooses the test User of `application`: every User of
 /// `file`, each with its id, its name and email when it has them, its
 /// Groups, its access on each pulled Resource of `pulled` (with the kind
@@ -285,12 +291,16 @@ pub(super) enum Said<'a> {
 pub(super) fn chooser(
     status: StatusCode,
     application: &ApplicationName,
-    file: &TestUsersFile,
-    pulled: &[PulledName],
+    choices: &Choices,
     chosen: Option<&str>,
     next: &str,
     said: &Said<'_>,
 ) -> Response<Full<Bytes>> {
+    let Choices {
+        version,
+        file,
+        pulled,
+    } = choices;
     let body = html! {
         @if let Said::NotInFile(id) = said {
             (theme::notice(
@@ -302,7 +312,11 @@ pub(super) fn chooser(
                 html! { code { (id) } " is not a test User of vibe.dev.json: choose one of those below." },
             ))
         }
-        p.lead { code { (application) } " is given each request as the User chosen here, from vibe.dev.json as it is now." }
+        p.lead {
+            code { (application) } " · local Version " (version)
+            br;
+            "Bookmark " a href=(CHOOSER) { (CHOOSER) } " to switch test Users later."
+        }
         "\n"
         ul.users {
             "\n"
