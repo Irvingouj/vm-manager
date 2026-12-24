@@ -2,6 +2,8 @@
 //! through a verified pidfd; a lost or unverified process is never signalled
 //! by number.
 
+use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 use std::process::{Child, ChildStdin, ExitStatus};
 use std::time::Duration;
@@ -76,18 +78,37 @@ impl Drop for KillGuard {
 pub(super) struct SpawnedGuard {
     child: Option<Child>,
     pub(super) input: Option<ChildStdin>,
+    /// The test's end of the wrapper's release gate. Kept open until the
+    /// wrapper has been released or the guard is dropped, so a waiting
+    /// shell never blocks opening the FIFO for reading.
+    gate: Option<File>,
     pub(super) leader: Option<ProcessHandle>,
     pub(super) companion: Option<ProcessHandle>,
 }
 
 impl SpawnedGuard {
-    pub(super) fn new(child: Child, input: ChildStdin) -> Self {
+    pub(super) fn new(mut child: Child, gate: File) -> Self {
+        let input = child.stdin.take();
         Self {
             child: Some(child),
-            input: Some(input),
+            input,
+            gate: Some(gate),
             leader: None,
             companion: None,
         }
+    }
+
+    /// Releases the wrapper to `exec` the hidden guard, with one line it
+    /// requires, and closes the test's gate end. Its stdin lifeline is a
+    /// separate pipe and stays as it is.
+    pub(super) fn release_gate(&mut self) -> Result<(), String> {
+        let mut gate = self
+            .gate
+            .take()
+            .ok_or_else(|| "the release gate was already used or closed".to_owned())?;
+        gate.write_all(b"go\n")
+            .map_err(|error| format!("cannot release the guard wrapper: {error}"))?;
+        Ok(())
     }
 
     pub(super) fn wait_exit(&mut self, limit: Duration) -> Result<ExitStatus, String> {
@@ -116,6 +137,15 @@ impl SpawnedGuard {
 impl Drop for SpawnedGuard {
     fn drop(&mut self) {
         drop(self.input.take());
+        // If the wrapper has not been released, give its gate read a line
+        // that is not the release word. The gate stays open while reaping,
+        // so a shell about to open its read end cannot block on the FIFO.
+        if self.leader.is_none()
+            && let Some(gate) = self.gate.as_mut()
+        {
+            let _written = gate.write_all(b"cancel\n");
+            let _flushed = gate.flush();
+        }
         if let Some(handle) = &self.leader {
             let _sent = pidfd_send_signal(&handle.pidfd, Signal::KILL);
         }
@@ -127,6 +157,7 @@ impl Drop for SpawnedGuard {
                 child.try_wait().ok().flatten().ok_or(())
             });
         }
+        drop(self.gate.take());
         if let Some(companion) = &self.companion {
             let _gone = wait::within(CLEANUP_WAIT, POLL, || {
                 (!companion.running()).then_some(()).ok_or(())
