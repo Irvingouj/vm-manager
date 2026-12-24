@@ -1177,6 +1177,10 @@ and `Vibe-Private-Storage` (`available` with a configured storage root,
 if absent, invalid or discovery failed);
 the body stays unchanged. Missing or invalid metadata (including older
 servers) means null for that fact; `matches_tool` is null without a version.
+Only single headers are accepted. Releases use numeric `major.minor.patch`.
+An entry missing `your_access` (as distinct from explicit null), with an
+invalid name, reflecting the credential in its name, or claiming structure
+access to Storage makes discovery `unknown`.
 Never infer remote limits from local ones. A mismatch is informational.
 The SDK is the bundled one. Local facts describe stand-ins and runtime
 ceilings, independent of any project's setup.

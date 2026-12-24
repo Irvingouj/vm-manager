@@ -184,6 +184,26 @@ pub async fn send_waiting(
     body: Option<Bytes>,
     answer_timeout: Duration,
 ) -> Result<Reply, Failure> {
+    Ok(
+        with_headers(installation, method, path, sign, body, answer_timeout)
+            .await?
+            .reply,
+    )
+}
+
+pub(super) struct WithHeaders {
+    pub reply: Reply,
+    pub headers: hyper::HeaderMap,
+}
+
+pub(super) async fn with_headers(
+    installation: &Installation<'_>,
+    method: Method,
+    path: &ApiTarget,
+    sign: Sign<'_>,
+    body: Option<Bytes>,
+    answer_timeout: Duration,
+) -> Result<WithHeaders, Failure> {
     let request = request(installation, method, path, sign, body)
         .map_err(|error| Failure::Unexpected(error.to_string()))?;
     match installation.route {
@@ -244,8 +264,8 @@ impl From<std::io::Error> for Failure {
 /// The exchange, waited for `answer_timeout` at most.
 async fn answered(
     answer_timeout: Duration,
-    exchanging: impl Future<Output = Result<Reply, Failure>>,
-) -> Result<Reply, Failure> {
+    exchanging: impl Future<Output = Result<WithHeaders, Failure>>,
+) -> Result<WithHeaders, Failure> {
     match tokio::time::timeout(answer_timeout, exchanging).await {
         Ok(answered) => answered,
         Err(_) => Err(Failure::Unreachable(format!(
@@ -329,7 +349,7 @@ fn request(
 
 /// The handshake, the request and its answer, on one connection that ends
 /// with this call.
-async fn exchange<S>(stream: S, request: Request<Full<Bytes>>) -> Result<Reply, Failure>
+async fn exchange<S>(stream: S, request: Request<Full<Bytes>>) -> Result<WithHeaders, Failure>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -363,9 +383,12 @@ where
         } else {
             None
         };
-        Ok(Reply {
-            status: parts.status,
-            json,
+        Ok(WithHeaders {
+            headers: parts.headers,
+            reply: Reply {
+                status: parts.status,
+                json,
+            },
         })
     };
     crate::http_drive::until_answered(connection, answer).await

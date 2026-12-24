@@ -148,7 +148,7 @@ fn private_storage_shared_resources_and_live_grants_are_independent() {
     assert_eq!(machine.run(JSON).ok_json(), want);
 }
 
-const KEY: &str = "vmtc_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
+const KEY: &str = "vmtc_abcdefghijklmnopqrstuvwxyz0123456789abcdefg";
 const PRIVATE: &str = "private-canary";
 
 struct Stub {
@@ -167,7 +167,7 @@ impl Stub {
         let user = alice();
         let issued = reply(
             201,
-            json!({
+            &json!({
                 "credential":KEY, "user":user.id, "groups":[], "platform_administrator":false,
                 "expires_at":"2099-01-01T00:00:00.000000Z"
             }),
@@ -175,7 +175,7 @@ impl Stub {
         origin.script(move |request| match request.path() {
             "/v1/installation" => reply(
                 200,
-                json!({"domain":blackbox::DOMAIN,"sign_in":"stand-in","sign_in_address":null}),
+                &json!({"domain":blackbox::DOMAIN,"sign_in":"stand-in","sign_in_address":null}),
             ),
             "/v1/tool-credentials" => issued.clone(),
             _ => Reply::new(404),
@@ -220,22 +220,96 @@ impl Stub {
     }
 }
 
-fn reply(status: u16, body: Value) -> Reply {
+fn reply(status: u16, body: &Value) -> Reply {
     Reply::new(status)
         .header("content-type", "application/json")
         .header("X-Internal", PRIVATE)
         .body(body.to_string().as_bytes())
 }
 
-#[test]
-fn different_release_and_limits_are_reported_without_echoing_other_server_data() {
-    let stub = Stub::new();
-    stub.origin.always(reply(200, json!({"resources":[{
+fn archive() -> Value {
+    json!({
         "name":"archive","kind":"storage","description":"\u{001b}[31m\u{202e}private-canary",
         "owner":PRIVATE,"contact":KEY,"your_access":"read",
         "created_by":PRIVATE,"created_at":"2026-12-01T00:00:00.000000Z"
-    }]})).header("Vibe-Version","9.8.7").header("Vibe-File-Bytes","123456")
-        .header("Vibe-Request-Body-Bytes","234567").header("Vibe-Private-Storage","unavailable"));
+    })
+}
+
+fn discovery(resource: &Value) -> Reply {
+    reply(200, &json!({"resources":[resource]}))
+        .header("Vibe-Version", "9.8.7")
+        .header("Vibe-File-Bytes", "123456")
+        .header("Vibe-Request-Body-Bytes", "234567")
+        .header("Vibe-Private-Storage", "unavailable")
+}
+
+fn unknown_resource(stub: &Stub, resource: &Value) {
+    stub.origin.always(discovery(resource));
+    assert_eq!(stub.run(JSON).ok_json(), expected(&stub.machine, "unknown"));
+    human(&stub.run(HUMAN), &["unknown"]);
+}
+
+#[test]
+fn only_explicit_null_reports_no_grant() {
+    let stub = Stub::new();
+    let mut resource = archive();
+    resource["your_access"] = Value::Null;
+    stub.origin.always(discovery(&resource));
+    let report = stub.run(JSON).ok_json();
+    assert_eq!(report["installation"]["status"], "available");
+    assert_eq!(
+        report["resources"],
+        json!([{
+            "name":"archive","kind":"storage","your_access":null,"status":"refused"
+        }])
+    );
+    resource.as_object_mut().unwrap().remove("your_access");
+    unknown_resource(&stub, &resource);
+}
+
+#[test]
+fn invalid_resource_name_invalidates_discovery() {
+    let mut resource = archive();
+    resource["name"] = json!("bad-name");
+    unknown_resource(&Stub::new(), &resource);
+}
+
+#[test]
+fn even_a_valid_resource_name_must_never_echo_the_credential() {
+    let mut resource = archive();
+    resource["name"] = json!(format!("files_{KEY}_old"));
+    unknown_resource(&Stub::new(), &resource);
+}
+
+#[test]
+fn storage_cannot_have_structure_access() {
+    let mut resource = archive();
+    resource["your_access"] = json!("structure");
+    unknown_resource(&Stub::new(), &resource);
+}
+
+#[test]
+fn repeated_metadata_is_unknown_even_when_the_values_agree() {
+    let stub = Stub::new();
+    stub.origin.always(
+        discovery(&archive())
+            .header("vibe-version", "9.8.7")
+            .header("vibe-file-bytes", "123456")
+            .header("vibe-request-body-bytes", "234567")
+            .header("vibe-private-storage", "unavailable"),
+    );
+    let mut want = expected(&stub.machine, "available");
+    want["installation"]["storage"] = json!("available");
+    want["installation"]["postgres"] = json!("unavailable");
+    want["resources"] =
+        json!([{"name":"archive","kind":"storage","your_access":"read","status":"available"}]);
+    assert_eq!(stub.run(JSON).ok_json(), want);
+}
+
+#[test]
+fn different_release_and_limits_are_reported_without_echoing_other_server_data() {
+    let stub = Stub::new();
+    stub.origin.always(discovery(&archive()));
     let mut want = expected(&stub.machine, "available");
     want["installation"] = json!({"status":"available","version":"9.8.7","matches_tool":false,
         "file_bytes":123456,"request_body_bytes":234567,"storage":"available",
@@ -264,7 +338,7 @@ fn different_release_and_limits_are_reported_without_echoing_other_server_data()
 #[test]
 fn legacy_and_invalid_headers_leave_only_the_missing_facts_unknown() {
     let stub = Stub::new();
-    let list = || reply(200, json!({"resources":[]}));
+    let list = || reply(200, &json!({"resources":[]}));
     stub.origin.always(list());
     let mut want = expected(&stub.machine, "available");
     want["installation"]["storage"] = json!("unavailable");
@@ -295,7 +369,7 @@ fn refusal_and_failed_discovery_keep_local_facts_and_discard_remote_metadata() {
         stub.origin.always(
             reply(
                 status,
-                json!({"error":{"reason":reason,"message":format!("{PRIVATE} {KEY}")}}),
+                &json!({"error":{"reason":reason,"message":format!("{PRIVATE} {KEY}")}}),
             )
             .header("Vibe-Version", "1.2.3")
             .header("Vibe-Private-Storage", "available")

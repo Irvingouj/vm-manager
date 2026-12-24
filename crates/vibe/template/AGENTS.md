@@ -11,7 +11,7 @@ Run `vibe docs` for versions and topics, or `vibe docs --search <text>` to searc
 
 | Stage | Commands |
 |---|---|
-| Prepare | `vibe resources`, `vibe pull <name>`, `vibe generate` |
+| Prepare | `vibe capabilities --json`, `vibe resources`, `vibe pull <name>`, `vibe generate` |
 | Verify | `vibe request <path> --as <user>`, `vibe dev`, `vibe check` |
 | Publish with approval | `vibe deploy`, `vibe versions <name>` |
 | Investigate | `vibe logs <name>`, `vibe go-back <name>` only with approval |
@@ -19,6 +19,8 @@ Run `vibe docs` for versions and topics, or `vibe docs --search <text>` to searc
 ## Access and refusals
 
 Check `vibe whoami`. Follow the tool's `vibe sign-in` instructions and let the Builder answer in the browser. On `sign-in-not-finished`, ask them to finish and try again. Never ask for passwords, tokens or keys.
+
+Before planning uploads, run `vibe capabilities --json`. Check `installation.status` even on exit 0. `private_storage` describes private file support on that installation; `storage` counts as available when a shared Storage Resource is registered. For shared uploads, look for `your_access: "write"` on the intended Resource. Local simulation and the bundled SDK cannot establish remote access. Treat unknown limits as unknown. See `vibe docs storage`.
 
 Find data with `vibe resources`. If `vibe pull <name>` is refused, stop and tell the Builder what Grant is needed, why and whom to ask. Never invent tables, mock data, copy restricted rows or silently drop the feature.
 

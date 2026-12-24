@@ -11,7 +11,9 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use axum::extract::State;
+use axum::response::{IntoResponse, Response};
 use hyper::StatusCode;
+use hyper::header::HeaderValue;
 
 use super::error::{
     ApiError, Full, Meanwhile, PullFailed, Sealing, Stopped, Taken, Unavailable, WrongKind,
@@ -70,8 +72,24 @@ impl From<Refused> for ApiError {
 pub(super) async fn list<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
-) -> Result<Answer, ApiError> {
-    host.api().resources_list(&signed.user).await
+) -> Result<Response, ApiError> {
+    use super::wire::{Availability, FILE_LIMIT, PRIVATE_STORAGE, RELEASE, REQUEST_LIMIT};
+
+    let api = host.api();
+    let mut response = api.resources_list(&signed.user).await?.into_response();
+    if response.status() == StatusCode::OK {
+        let private = if api.changes.has_storage_root() {
+            Availability::Available
+        } else {
+            Availability::Unavailable
+        };
+        let headers = response.headers_mut();
+        headers.insert(RELEASE, HeaderValue::from_static(env!("CARGO_PKG_VERSION")));
+        headers.insert(FILE_LIMIT, crate::storage::FILE_BYTES.into());
+        headers.insert(REQUEST_LIMIT, crate::body::MAX_REQUEST_BODY_BYTES.into());
+        headers.insert(PRIVATE_STORAGE, HeaderValue::from_static(private.word()));
+    }
+    Ok(response)
 }
 
 /// `POST /v1/resources`, by a Platform administrator.
