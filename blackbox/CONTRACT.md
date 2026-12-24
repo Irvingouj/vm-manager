@@ -6188,6 +6188,13 @@ Choices made by the agent for this ticket:
   Application lock in the Version recording transaction, including
   `FOR KEY SHARE` on the file rows. Preserve the final Contributor,
   migration continuity and Source receipt checks.
+- A deploy whose creation `201` was confirmed still reports `"created": true`
+  in its error when a later request fails because the same name now belongs
+  to another identity, because that creation happened. The tool must not
+  create another Application or submit files or a Version to the
+  replacement. Its message must not claim that the current same-name
+  Application has no Version, still exists, or that the next deploy will
+  submit its first Version.
 
 ### Native Git Smart HTTP (paths and ref policy chosen by the agent)
 

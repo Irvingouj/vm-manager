@@ -475,6 +475,7 @@ fn static_exchange(method: &str, path: &str, body: &[u8], answer: &Response) -> 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lifecycle {
     Create,
+    CreateReplace,
     Existing,
     Restore,
     Replace,
@@ -513,12 +514,22 @@ fn a_replacement_after_static_upload_refuses_the_old_version() {
     static_deployment(Lifecycle::Replace, Pause::Uploaded);
 }
 
+#[test]
+fn a_created_deploy_replaced_after_source_keeps_created_without_claiming_a_survivor() {
+    static_deployment(Lifecycle::CreateReplace, Pause::Source);
+}
+
+#[test]
+fn a_created_deploy_replaced_after_missing_keeps_created_without_writing_to_the_replacement() {
+    static_deployment(Lifecycle::CreateReplace, Pause::Missing);
+}
+
 fn static_deployment(lifecycle: Lifecycle, pause: Pause) {
     let vm = admin::start();
     let held = File::new("already.txt", "already here\n");
     let fresh = File::new("fresh.txt", "for the approved Application only\n");
     let mut files = vec![fresh.clone()];
-    let original = if lifecycle == Lifecycle::Create {
+    let original = if matches!(lifecycle, Lifecycle::Create | Lifecycle::CreateReplace) {
         None
     } else {
         let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
@@ -541,7 +552,7 @@ fn static_deployment(lifecycle: Lifecycle, pause: Pause) {
     };
     let (proxy, machine, captured) = relay(&vm, Relay::Static(trace));
     let consent = blackbox::deploy::source_target(&machine, &project.dir, None, &[]);
-    if lifecycle == Lifecycle::Create {
+    if matches!(lifecycle, Lifecycle::Create | Lifecycle::CreateReplace) {
         assert!(consent.starts_with("create-"));
     }
     let credential = machine.kept_credential(&vm);
@@ -560,7 +571,14 @@ fn static_deployment(lifecycle: Lifecycle, pause: Pause) {
             reached
                 .recv_timeout(DEPLOY_TIMEOUT)
                 .expect("no successful reply to hold");
-            let current = change_during_deploy(vm, lifecycle, original.unwrap(), &credential);
+            let original = match original {
+                Some(id) => id,
+                None => {
+                    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+                    owner.application(APP)["application_id"].as_i64().unwrap()
+                }
+            };
+            let current = change_during_deploy(vm, lifecycle, original, &credential);
             release.try_send(current.address()).unwrap();
             current
         };
@@ -571,9 +589,24 @@ fn static_deployment(lifecycle: Lifecycle, pause: Pause) {
     let events: Vec<_> = captured.try_iter().collect();
     let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
     let active = owner.application(APP)["application_id"].as_i64().unwrap();
-    let id = original.unwrap_or(active);
+    let id = original.unwrap_or_else(|| {
+        if lifecycle == Lifecycle::CreateReplace {
+            events
+                .iter()
+                .find(|event| {
+                    event["method"] == "POST"
+                        && event["path"] == APPLICATIONS
+                        && event["status"] == 201
+                })
+                .and_then(|event| event["confirmed"].as_i64())
+                .expect("the deploy did not record its successful creation")
+        } else {
+            active
+        }
+    });
     assert!(id > 0);
-    let replacing = lifecycle == Lifecycle::Replace;
+    let replacing = matches!(lifecycle, Lifecycle::Replace | Lifecycle::CreateReplace);
+    let created_then_replaced = lifecycle == Lifecycle::CreateReplace;
     assert_eq!(active != id, replacing);
     let pushes = owner.get(PUSHES).expect_status(200).json();
     let versions = owner.versions(APP);
@@ -582,7 +615,11 @@ fn static_deployment(lifecycle: Lifecycle, pause: Pause) {
         assert_eq!(absent, [fresh.sha256()], "{events:?}");
         assert_eq!(pushes["pushes"], json!([]), "{events:?}");
         assert!(versions.is_empty(), "{events:?}");
-        denied(&run);
+        let failure = denied(&run);
+        if created_then_replaced {
+            assert_eq!(failure["created"], json!(true), "{failure}");
+            assert_created_replacement_failure(&failure);
+        }
         // A server that just returns 404 on every identity route cannot pass.
         let current = missing_at(&owner, &active.to_string(), &absent);
         assert_eq!(current.expect_status(200).json(), json!({"missing":absent}));
@@ -613,7 +650,7 @@ fn static_deployment(lifecycle: Lifecycle, pause: Pause) {
         assert_eq!(event["path"], path, "{events:?}");
         event
     };
-    if lifecycle == Lifecycle::Create {
+    if matches!(lifecycle, Lifecycle::Create | Lifecycle::CreateReplace) {
         let created = next("POST", APPLICATIONS);
         assert_eq!(created["status"], 201);
         assert_eq!(created["confirmed"], id);
@@ -658,6 +695,30 @@ fn static_deployment(lifecycle: Lifecycle, pause: Pause) {
     assert!(writes.next().is_none(), "unexpected request: {events:?}");
 }
 
+// A deploy that created the original Application only knows that its own
+// creation happened. Once that identity is no longer the active one, its
+// failure must not promise that the current same-name Application has no
+// Version, survives, or receives the next deploy as its first Version.
+fn assert_created_replacement_failure(failure: &Value) {
+    let message = failure["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    for claim in [
+        "which stays",
+        "still exists",
+        "now exists",
+        "with no version",
+        "nothing is at its address",
+        "first version",
+    ] {
+        assert!(
+            !message.contains(claim),
+            "created deploy claimed `{claim}` after replacement: {message}"
+        );
+    }
+}
+
 fn change_during_deploy(vm: Vm, lifecycle: Lifecycle, id: i64, credential: &str) -> Vm {
     let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
     let published = owner.get(PUSHES).expect_status(200).json();
@@ -670,7 +731,7 @@ fn change_during_deploy(vm: Vm, lifecycle: Lifecycle, id: i64, credential: &str)
             admin::restore(&vm, APP);
             vm
         }
-        Lifecycle::Replace => {
+        Lifecycle::Replace | Lifecycle::CreateReplace => {
             let current = admin::restart_after_expiry(vm, APP);
             let owner = current.api_as(&dana().in_groups(&[BUILDERS]));
             admin::create_when_free(|| owner.create_application(APP));
