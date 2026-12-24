@@ -50,6 +50,8 @@ words! {
         VersionStatic => "/v1/applications/{name}/versions/{number}/static",
         StaticMissing => "/v1/applications/{name}/static/missing",
         StaticFile => "/v1/applications/{name}/static/files/{sha256}",
+        StaticMissingById => "/v1/applications/{name}/static/{application_id}/missing",
+        StaticFileById => "/v1/applications/{name}/static/{application_id}/files/{sha256}",
         GoBack => "/v1/applications/{name}/go-back",
         Logs => "/v1/applications/{name}/logs",
         Contributors => "/v1/applications/{name}/contributors",
@@ -133,10 +135,35 @@ pub(crate) enum ApiPath<'a> {
     )]
     VersionStatic(&'a str, u64),
     /// Which static files an Application's name lacks.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "legacy clients use the name-only static paths; the tool uses the identity paths"
+        )
+    )]
     StaticMissing(&'a str),
     /// A static file sent for an Application's name, by its SHA-256.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "legacy clients use the name-only static paths; the tool uses the identity paths"
+        )
+    )]
     StaticFile {
         application: &'a str,
+        sha256: &'a str,
+    },
+    /// Which static files an Application's identity lacks.
+    StaticMissingById {
+        application: &'a str,
+        id: i64,
+    },
+    /// A static file sent for an Application's identity, by its SHA-256.
+    StaticFileById {
+        application: &'a str,
+        id: i64,
         sha256: &'a str,
     },
     GoBack(&'a str),
@@ -209,6 +236,8 @@ impl ApiPath<'_> {
             Self::VersionStatic(..) => ApiPattern::VersionStatic,
             Self::StaticMissing(_) => ApiPattern::StaticMissing,
             Self::StaticFile { .. } => ApiPattern::StaticFile,
+            Self::StaticMissingById { .. } => ApiPattern::StaticMissingById,
+            Self::StaticFileById { .. } => ApiPattern::StaticFileById,
             Self::GoBack(_) => ApiPattern::GoBack,
             Self::Logs(_) => ApiPattern::Logs,
             Self::Contributors(_) => ApiPattern::Contributors,
@@ -288,7 +317,7 @@ impl fmt::Display for ApiPath<'_> {
     /// The pattern with each `{capture}` filled by its part, in order.
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let number;
-        let (first, second): (Option<&str>, Option<&str>) = match self {
+        let (first, second, third): (Option<&str>, Option<&str>, Option<&str>) = match self {
             Self::Application(a)
             | Self::Jobs(a)
             | Self::Secrets { application: a }
@@ -314,25 +343,39 @@ impl fmt::Display for ApiPath<'_> {
             | Self::OutboundHost(a)
             | Self::Group(a)
             | Self::GroupMembers(a)
-            | Self::Limit(a) => (Some(a), None),
-            Self::GitDiscovery(a, n) | Self::GitUpload(a, n) | Self::GitReceive(a, n) => {
+            | Self::Limit(a) => (Some(a), None, None),
+            Self::GitDiscovery(a, n)
+            | Self::GitUpload(a, n)
+            | Self::GitReceive(a, n)
+            | Self::StaticMissingById {
+                application: a,
+                id: n,
+            } => {
                 number = n.to_string();
-                (Some(a), Some(number.as_str()))
+                (Some(a), Some(number.as_str()), None)
             }
             Self::Version(a, n) | Self::VersionStatic(a, n) => {
                 number = n.to_string();
-                (Some(a), Some(number.as_str()))
+                (Some(a), Some(number.as_str()), None)
             }
-            Self::GroupAccess { resource, group } => (Some(resource), Some(group)),
-            Self::Job { application, id } => (Some(application), Some(id)),
+            Self::StaticFileById {
+                application,
+                id,
+                sha256,
+            } => {
+                number = id.to_string();
+                (Some(application), Some(number.as_str()), Some(sha256))
+            }
+            Self::GroupAccess { resource, group } => (Some(resource), Some(group), None),
+            Self::Job { application, id } => (Some(application), Some(id), None),
             Self::Secret {
                 application,
                 binding,
-            } => (Some(application), Some(binding)),
+            } => (Some(application), Some(binding), None),
             Self::StaticFile {
                 application,
                 sha256,
-            } => (Some(application), Some(sha256)),
+            } => (Some(application), Some(sha256), None),
             Self::Me
             | Self::Installation
             | Self::ToolSignIns
@@ -350,9 +393,9 @@ impl fmt::Display for ApiPath<'_> {
             | Self::Administrators
             | Self::Groups
             | Self::DirectoryGroups
-            | Self::Limits => (None, None),
+            | Self::Limits => (None, None, None),
         };
-        let mut parts = [first, second].into_iter().flatten();
+        let mut parts = [first, second, third].into_iter().flatten();
         let mut rest = self.pattern().word();
         // A capture with no part would be a variant that does not carry
         // what its pattern has: written as nothing (and found by the test
@@ -498,6 +541,15 @@ mod tests {
                 application: name,
                 sha256: group,
             },
+            ApiPath::StaticMissingById {
+                application: name,
+                id: 7,
+            },
+            ApiPath::StaticFileById {
+                application: name,
+                id: 7,
+                sha256: group,
+            },
             ApiPath::GoBack(name),
             ApiPath::Delete(name),
             ApiPath::Logs(name),
@@ -559,7 +611,14 @@ mod tests {
                     &get(
                         |matched: MatchedPath, parts: axum::http::request::Parts| async move {
                             let seen: Vec<String> = [
-                                "name", "number", "group", "entry", "sha256", "binding", "id",
+                                "name",
+                                "number",
+                                "application_id",
+                                "group",
+                                "entry",
+                                "sha256",
+                                "binding",
+                                "id",
                             ]
                             .iter()
                             .filter_map(|capture| {
@@ -640,6 +699,19 @@ mod tests {
                 let expected = match path {
                     ApiPath::Version(..) | ApiPath::VersionStatic(..) => {
                         format!("name={} number=7", encoded(name))
+                    }
+                    ApiPath::GitDiscovery(..)
+                    | ApiPath::GitUpload(..)
+                    | ApiPath::GitReceive(..)
+                    | ApiPath::StaticMissingById { .. } => {
+                        format!("name={} application_id=7", encoded(name))
+                    }
+                    ApiPath::StaticFileById { .. } => {
+                        format!(
+                            "name={} application_id=7 sha256={}",
+                            encoded(name),
+                            encoded(group)
+                        )
                     }
                     ApiPath::StaticFile { .. } => {
                         format!("name={} sha256={}", encoded(name), encoded(group))

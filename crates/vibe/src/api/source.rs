@@ -10,7 +10,7 @@ use super::ApiHost;
 use super::error::{ApiError, Contributing, Unavailable};
 use super::extract::{ApiJson, ReadBody, Sends, Signed};
 use super::forms::FormProblem;
-use super::inputs::{ApiQuery, AppName, Named};
+use super::inputs::{ApiQuery, AppName, GitId, Named};
 use super::wire::{Checkout, Published, Pushes, Upload};
 use crate::answer::Answer;
 use crate::api_path::shape::SourceQuery;
@@ -224,18 +224,6 @@ fn response(service: Service, kind: Media, body: Bytes) -> Response {
         body,
     )
         .into_response()
-}
-
-pub(super) struct GitId(i64);
-impl super::inputs::PathName for GitId {
-    const CAPTURE: &'static str = "application_id";
-    fn read(text: &str) -> Option<Self> {
-        let id = text.parse::<i64>().ok()?;
-        (id > 0 && id.to_string() == text).then_some(Self(id))
-    }
-    fn missing() -> ApiError {
-        ApiError::NoApplication
-    }
 }
 
 pub(super) async fn discovery<H: ApiHost>(

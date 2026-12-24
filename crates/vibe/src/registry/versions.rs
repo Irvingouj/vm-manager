@@ -206,7 +206,7 @@ impl Registry {
         // for this name; before the bundle is loaded and before anything
         // touches the own database (blackbox/CONTRACT.md, "Static files").
         if let Some(refused) = self
-            .static_refusal(name, version.static_files.as_ref())
+            .static_refusal(name, id, version.static_files.as_ref())
             .await?
         {
             return Ok(refused);
@@ -672,12 +672,14 @@ fn summary_of(files: &super::types::NewStatic) -> StaticSummary {
 
 impl Registry {
     /// The refusal of the files `files` lists, when there is one: a rule of
-    /// the list is broken (`static-refused`), or a file is not held for
-    /// `name` (`static-file-missing`, the first in the list's order). Both
-    /// make nothing.
+    /// the list is broken (`static-refused`), the Application `expected` is
+    /// gone (`404`), or a file is not held for `name`
+    /// (`static-file-missing`, the first in the list's order). Each makes
+    /// nothing.
     async fn static_refusal(
         &self,
         name: &ApplicationName,
+        expected: i64,
         files: Option<&super::types::NewStatic>,
     ) -> Result<Option<Sent>, DbError> {
         let Some(files) = files else {
@@ -688,7 +690,10 @@ impl Registry {
         let held = if files.files.len() > crate::static_site::MAX_FILES {
             std::collections::HashMap::new()
         } else {
-            self.static_held(name, &digests).await?
+            match self.static_held(name, expected, &digests).await? {
+                Some(held) => held,
+                None => return Ok(Some(Sent::Denied(Denied::Missing))),
+            }
         };
         if let Some(refused) = crate::static_site::refusal(&files.files, &held) {
             return Ok(Some(Sent::StaticRefused(refused)));
