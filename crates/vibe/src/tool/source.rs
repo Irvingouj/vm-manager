@@ -479,9 +479,7 @@ pub(super) async fn publish(
         Recovery::External(_) => {
             !response.reply.status.is_success() && update == Some(git::external::RefUpdate::NotSent)
         }
-        Recovery::HostedSource => {
-            response.reply.status.is_client_error() || super::refusal(&response.reply).is_some()
-        }
+        Recovery::HostedSource => response.reply.status.is_client_error(),
         _ => false,
     };
     if refused {
