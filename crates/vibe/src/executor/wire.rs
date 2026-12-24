@@ -127,12 +127,19 @@ pub(super) struct Operation<'a> {
     pub(super) params: &'a [Param],
     pub(super) values: Values,
     pub(super) label: Label<'a>,
-    pub(super) key: Option<&'a IdentityKey>,
+    pub(super) own: Option<Keyed<'a>>,
     /// What the result is counted against as its rows arrive: an
     /// Application's share and the program's bound of results held
     /// (blackbox/CONTRACT.md, "What the program holds of results at once");
     /// `None` for a statement of the program's own.
     pub(super) results: Option<&'a Holding>,
+}
+
+/// The key exchange and the Application statement share this deadline,
+/// including a retry before any reply on an idle connection.
+pub(super) struct Keyed<'a> {
+    pub(super) key: &'a IdentityKey,
+    pub(super) deadline: Instant,
 }
 
 /// The begin of a transaction that stays open for statements sent one at a
@@ -445,9 +452,10 @@ impl Connection {
         Ok(())
     }
 
-    /// Runs one operation as one transaction (ADR 0013), all in one write
-    /// ending in one Sync: `BEGIN READ ONLY` at [`Level::Read`] or `BEGIN
-    /// READ WRITE` at [`Level::Write`]; the host's own first statement,
+    /// Runs one operation as one transaction (ADR 0013), in one write
+    /// on a shared database, two on an own database: `BEGIN READ ONLY`
+    /// at [`Level::Read`] or `BEGIN READ WRITE` at [`Level::Write`];
+    /// the host's own first statement,
     /// which sets the identity label (its values as parameters); then the
     /// Application's statement over the extended protocol. If the host's
     /// part fails, the Application's statement is skipped. Then, when the
@@ -459,8 +467,9 @@ impl Connection {
     ///
     /// The limits of `limits` are kept here: rows and bytes are counted as
     /// the result arrives; the statement has `limits.statement` from when
-    /// it is sent. Past any of them the statement is cancelled, its
-    /// transaction rolled back, and the connection is never reused (a
+    /// it is sent (from the key exchange on an own database). Past any
+    /// limit the statement is cancelled, its transaction rolled back,
+    /// and the connection is never reused (a
     /// cancel may still be on its way). If it does not come back within
     /// [`GRACE`], it is reported stuck. Nothing is committed unless
     /// the host sends `COMMIT`, so a connection dropped at any point rolls
@@ -469,70 +478,48 @@ impl Connection {
     /// On an own database (a key, and a label with an actor) the host's
     /// part takes one more round trip, before the Application's statement:
     /// `BEGIN` and a first statement that sets the label and answers the
-    /// transaction's key (`vm.transaction_key()`) are sent and flushed; the
+    /// transaction's key (`vm.transaction_key()`) are sent with a Sync; the
     /// host then signs the identity over that key ([`IdentityKey::attach`])
     /// and sends it as `vm.ctx`, as a parameter, together with the
     /// Application's statement. Nothing of the keys is sent.
     pub(super) async fn operate(&mut self, operation: &Operation<'_>, limits: &RunLimits) -> Run {
         let mut out = BytesMut::new();
-        let host_left = match (operation.key, operation.label.actor) {
-            (Some(key), Some(actor)) => {
-                let transaction_key = match timeout(
-                    limits.statement,
-                    self.transaction_key(operation.level, None, operation.label),
-                )
-                .await
-                {
-                    Ok(Ok(transaction_key)) => transaction_key,
-                    Ok(Err(Exchange::Stale)) => {
-                        return Run {
-                            left: Left::Stale,
-                            ..self.ended(Err(Failure::Unavailable), None, Left::Closed)
-                        };
-                    }
-                    Ok(Err(_)) | Err(_) => {
-                        return self.ended(Err(Failure::Unavailable), None, Left::Closed);
-                    }
-                };
-                let label = operation.label;
-                let Ok(who) = identity(
-                    label.user,
-                    label.application,
-                    actor,
-                    Some(label.request),
-                    None,
-                ) else {
-                    return self.ended(Err(Failure::Unavailable), None, Left::Closed);
-                };
-                let ctx = key.attach(&transaction_key, &who);
-                if encode_attached(&ctx, operation, &mut out).is_err() {
-                    return self.ended(Err(Failure::Unavailable), None, Left::Closed);
+        let host_left = if let Some(own) = &operation.own {
+            let send = self.send_keyed(operation, own, &mut out);
+            match timeout_at(own.deadline, send).await {
+                Ok(Ok(())) => 1,
+                Ok(Err(Exchange::Stale)) => {
+                    return self.ended(Err(Failure::Unavailable), None, Left::Stale);
                 }
-                1
-            }
-            _ => {
-                if encode_operation(operation, &mut out).is_err() {
-                    // The text holds a NUL; checked before, so not expected
-                    // here.
-                    return self.ended(Err(Failure::Unavailable), None, Left::Closed);
+                Ok(Err(Exchange::TimedOut)) => {
+                    // Setup is idle in a transaction. Closing rolls it back.
+                    return self.ended(Err(Failure::Limit(Limit::Time)), None, Left::Closed);
                 }
-                2
+                Err(_) => {
+                    // No complete Application statement was sent. Cancel
+                    // the setup and keep duration null in the Operation log.
+                    let stuck = self.halt(Cancelled::Time).await;
+                    return Run {
+                        stuck,
+                        ..self.ended(Err(Failure::Limit(Limit::Time)), None, Left::Closed)
+                    };
+                }
+                Ok(Err(_)) => return self.ended(Err(Failure::Unavailable), None, Left::Closed),
             }
+        } else {
+            if encode_operation(operation, &mut out).is_err() {
+                return self.ended(Err(Failure::Unavailable), None, Left::Closed);
+            }
+            if self.send(&mut out).await.is_err() {
+                return self.ended(Err(Failure::Unavailable), None, Left::Stale);
+            }
+            2
         };
-        if self.send(&mut out).await.is_err() {
-            return Run {
-                // After the key's round trip the server has answered: the
-                // connection was not stale, it broke.
-                left: if host_left == 2 {
-                    Left::Stale
-                } else {
-                    Left::Closed
-                },
-                ..self.ended(Err(Failure::Unavailable), None, Left::Closed)
-            };
-        }
         let sent = Instant::now();
-        let deadline = sent + limits.statement;
+        let deadline = operation
+            .own
+            .as_ref()
+            .map_or(sent + limits.statement, |own| own.deadline);
         let mut result = Reading::new(limits, host_left, operation.values, operation.results);
         // After the key's round trip, the server has answered already.
         let heard = if host_left < 2 {
@@ -557,6 +544,15 @@ impl Connection {
             Answered::Over(run) => return run,
         };
         let statement_ended = Instant::now();
+        // A buffered answer can complete without yielding to the timer.
+        // Decide before sending COMMIT; its reply has its own grace.
+        if operation.own.is_some()
+            && deadline
+                .saturating_duration_since(statement_ended)
+                .is_zero()
+        {
+            return self.ended(Err(Failure::Limit(Limit::Time)), Some(sent), Left::Closed);
+        }
         let result = result.finish();
         // The statement ran, or Postgres refused it: the connection is as
         // good as before, once its transaction is ended and its session
@@ -573,7 +569,7 @@ impl Connection {
         };
         // A write on an own database is committed only after the check
         // (blackbox/CONTRACT.md, "What a migration leaves behind").
-        let checking = if operation.key.is_some() && operation.level == Level::Write {
+        let checking = if operation.own.is_some() && operation.level == Level::Write {
             Checking::Checked
         } else {
             Checking::Unchecked
@@ -870,9 +866,40 @@ impl Connection {
             .stuck
     }
 
-    /// Begins the operation's transaction, sets the label, and answers the
-    /// transaction's key: `BEGIN` and the host's first statement, flushed
-    /// without a Sync, so that the transaction stays open for the rest.
+    /// Only a failure before the first setup reply can mean a stale
+    /// connection. Once the key arrives, never retry a failed send.
+    async fn send_keyed(
+        &mut self,
+        operation: &Operation<'_>,
+        own: &Keyed<'_>,
+        out: &mut BytesMut,
+    ) -> Result<(), Exchange> {
+        let label = operation.label;
+        let actor = label.actor.ok_or(Exchange::Failed)?;
+        let transaction_key = self.transaction_key(operation.level, None, label).await?;
+        let who = identity(
+            label.user,
+            label.application,
+            actor,
+            Some(label.request),
+            None,
+        )
+        .map_err(|_| Exchange::Failed)?;
+        let ctx = own.key.attach(&transaction_key, &who);
+        encode_attached(&ctx, operation, out).map_err(|_| Exchange::Failed)?;
+        if own
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .is_zero()
+        {
+            return Err(Exchange::TimedOut);
+        }
+        self.send(out).await.map_err(|_| Exchange::Failed)
+    }
+
+    /// `BEGIN` and the label answer the transaction's key. Sync leaves
+    /// the explicit transaction open and gives cancellation a ReadyForQuery
+    /// to drain even when the key lookup is the statement cancelled.
     async fn transaction_key(
         &mut self,
         level: Level,
@@ -881,7 +908,7 @@ impl Connection {
     ) -> Result<String, Exchange> {
         let mut out = BytesMut::new();
         encode_keyed_begin(level, isolation, label, &mut out).map_err(|_| Exchange::Failed)?;
-        frontend::flush(&mut out);
+        frontend::sync(&mut out);
         self.send(&mut out).await.map_err(|_| Exchange::Stale)?;
         let mut heard = Heard::Nothing;
         let mut completed = 0_u8;
@@ -897,14 +924,15 @@ impl Connection {
                 Incoming::Message(Message::DataRow(body)) if completed == 1 && key.is_none() => {
                     key = Some(first_text(&body).ok_or(Exchange::Failed)?);
                 }
-                Incoming::Message(Message::CommandComplete(_)) => {
+                Incoming::Message(Message::CommandComplete(_)) if completed < 2 => {
                     completed += 1;
-                    if completed == 2 {
-                        return key.ok_or(Exchange::Failed);
-                    }
                 }
-                // An error (the server then skips everything up to a Sync,
-                // so the connection is not used again), or anything else.
+                Incoming::Message(Message::ReadyForQuery(body))
+                    if completed == 2 && body.status() == b'T' =>
+                {
+                    return key.ok_or(Exchange::Failed);
+                }
+                // An error or unexpected reply closes the connection.
                 Incoming::Message(_) | Incoming::Oversized { .. } => {
                     return Err(Exchange::Failed);
                 }
