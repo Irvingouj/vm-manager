@@ -433,6 +433,7 @@ pub struct VersionRecord {
     pub number: u64,
     pub declared_access: Open,
     pub git_commit: String,
+    pub hosted_receipt: Option<String>,
     pub bundle_sha256: String,
     /// `[ { name, sha256 } ]`, in order.
     pub migrations: Open,
@@ -468,6 +469,7 @@ pub struct NewVersion {
     pub bundle: String,
     pub declared_access: DeclaredAccess,
     pub git_commit: String,
+    pub hosted_receipt: Option<String>,
     /// The Application's whole history of migrations, in order.
     pub migrations: Vec<Migration>,
     /// The fingerprint of each shared structure it was built against, by
@@ -649,6 +651,7 @@ pub enum WentBack {
 /// What sending a Version came to.
 #[derive(Debug)]
 pub enum Sent {
+    SourceMissing,
     Sent(VersionRecord),
     Denied(Denied),
     /// Its migrations do not continue the previous Version's.

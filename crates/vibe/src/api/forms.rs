@@ -153,6 +153,7 @@ pub(crate) struct VersionIn {
     bundle: String,
     declared_access: ObjectOnly<DeclaredIn>,
     git_commit: String,
+    hosted_receipt: Option<String>,
     migrations: Option<AtMost<MAX_MIGRATIONS, ObjectOnly<MigrationIn>>>,
     structures: Option<UniqueMap<MAX_DECLARED_RESOURCES, String>>,
     #[serde(rename = "static", default)]
@@ -317,6 +318,7 @@ impl VersionIn {
                 jobs,
             },
             git_commit: self.git_commit,
+            hosted_receipt: self.hosted_receipt,
             migrations,
             structures,
             static_files,

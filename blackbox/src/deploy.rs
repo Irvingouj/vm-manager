@@ -661,7 +661,7 @@ impl Deployed {
 
 /// Runs `vibe deploy --json` on the project in `dir`, which must end with `0`.
 pub fn deploy_ok(machine: &Machine, dir: &Path) -> Deployed {
-    Deployed::of(&deploy(machine, dir, &[]))
+    Deployed::of(&deploy(machine, dir, &["--allow-source-upload"]))
 }
 
 /// One migration a `data-loss` of `vibe deploy` stops for: its name, what it

@@ -227,7 +227,7 @@ fn vm_deploy_to_a_disabled_application_is_made_and_warns_and_never_says_it_is_li
     let vm = admin::start();
     let machine = signed_in(&vm);
     let project = deploy_project("admin-deploy-disabled", "parked");
-    let first = Deployed::of(&deploy(&machine, &project.dir, &[]));
+    let first = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
     assert!(
         first.body["disabled"].is_null(),
         "`disabled` is null when it is not disabled\n{}",
@@ -242,7 +242,7 @@ fn vm_deploy_to_a_disabled_application_is_made_and_warns_and_never_says_it_is_li
             .replace("A project for the tests", "Another word for the tests"),
     );
     commit_all(&project.dir, "a second Version");
-    let run = deploy(&machine, &project.dir, &[]);
+    let run = deploy(&machine, &project.dir, &["--allow-source-upload"]);
     let second = Deployed::of(&run);
     assert_eq!(second.version, 2);
     assert_disabled_member(
@@ -272,7 +272,7 @@ fn vm_deploy_to_a_disabled_application_is_made_and_warns_and_never_says_it_is_li
             .replace("A project for the tests", "A third word for the tests"),
     );
     commit_all(&project.dir, "a third Version");
-    let words = deploy_in_words(&machine, &project.dir, &[]);
+    let words = deploy_in_words(&machine, &project.dir, &["--allow-source-upload"]);
     words.expect_code(0);
     let text = squashed(&words.stdout).to_lowercase();
     assert!(

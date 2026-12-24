@@ -646,7 +646,7 @@ fn a_deploy_pull_updates_other_applications_and_preserves_each_builds_baseline()
     commit_all(&project.dir, "initial structure");
     s.db.superuser()
         .batch("ALTER TABLE incidents ADD COLUMN region text");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &[]));
+    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
     let middle = &deployed.structures[RESOURCE];
     assert_ne!(*middle, built);
     let added = change("incidents", Some("region"), "added");

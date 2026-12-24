@@ -417,6 +417,69 @@ pub(crate) struct VersionsView<'a> {
     pub versions: Vec<VersionView<'a>>,
 }
 
+/// A receipt identifies the hosted Git history for this Version. No
+/// inference is made about the bundle produced on the Builder's machine.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub(crate) enum VersionSource<'a> {
+    Unverified,
+    Hosted { receipt: Cow<'a, str> },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct VersionWithSource<'a> {
+    #[serde(flatten)]
+    pub version: VersionView<'a>,
+    pub source: VersionSource<'a>,
+}
+
+impl<'a> VersionWithSource<'a> {
+    pub(super) fn of(version: &'a VersionRecord) -> Self {
+        let source = match &version.hosted_receipt {
+            Some(receipt) => VersionSource::Hosted {
+                receipt: Cow::Borrowed(receipt),
+            },
+            None => VersionSource::Unverified,
+        };
+        Self {
+            version: VersionView::of(version),
+            source,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct VersionHistory<'a> {
+    pub versions: Vec<VersionWithSource<'a>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Upload {
+    pub expected: Option<String>,
+    pub git_commit: String,
+    pub pack: String,
+    pub receipt: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Checkout {
+    pub git_commit: String,
+    pub pack: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Published {
+    pub application: ApplicationName,
+    pub git_commit: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Pushes {
+    pub application: ApplicationName,
+    pub pushes: Vec<crate::registry::Push>,
+}
+
 /// An Application in `GET /v1/applications`.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ListedApplicationView<'a> {

@@ -234,15 +234,17 @@ async fn exited(leader: Option<Pid>) -> bool {
     let Some(leader) = leader else {
         return false;
     };
-    crate::wait::forever(EXIT_POLL, async || {
-        match waitid(
-            WaitId::Pid(leader),
-            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
-        ) {
-            Ok(Some(_)) => Some(true),
-            Ok(None) => None,
-            Err(_) => Some(false),
-        }
+    crate::wait::forever(EXIT_POLL, move || {
+        std::future::ready(
+            match waitid(
+                WaitId::Pid(leader),
+                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
+            ) {
+                Ok(Some(_)) => Some(true),
+                Ok(None) => None,
+                Err(_) => Some(false),
+            },
+        )
     })
     .await
 }
@@ -271,8 +273,23 @@ pub(super) async fn run_command<O: Sink, E: Sink>(
     out: O,
     err: E,
 ) -> io::Result<Ran<O, E>> {
+    run_input(&mut command, None, out, err).await
+}
+
+/// A bounded caller-owned input, drained concurrently with both outputs.
+pub(crate) async fn run_input<O: Sink, E: Sink>(
+    command: &mut tokio::process::Command,
+    input: Option<bytes::Bytes>,
+    out: O,
+    err: E,
+) -> io::Result<Ran<O, E>> {
+    use tokio::io::AsyncWriteExt;
     command
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
@@ -283,8 +300,17 @@ pub(super) async fn run_command<O: Sink, E: Sink>(
     let mut group = Group::led_by(child.id());
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let stdin = child.stdin.take();
+    let write = async move {
+        if let (Some(mut pipe), Some(bytes)) = (stdin, input) {
+            pipe.write_all(&bytes).await?;
+        }
+        io::Result::Ok(())
+    };
     let waited = group.wait(&mut child);
-    let (status, out, err) = tokio::join!(waited, drain(stdout, out), drain(stderr, err));
+    let (status, out, err, written) =
+        tokio::join!(waited, drain(stdout, out), drain(stderr, err), write);
+    written?;
     Ok(Ran {
         status: status?,
         out,

@@ -132,6 +132,7 @@ words! {
         Dev => "vibe_dev",
         Generate => "vibe_generate",
         Deploy => "vibe_deploy",
+        Push => "vibe_push",
         SignIn => "vibe_sign_in",
     }
 }
@@ -153,7 +154,13 @@ fn collect(command: &mut Command, path: &mut Vec<String>, tools: &mut Vec<Tool>)
             Some(Guidance::Dev) => {
                 "Start one local run until disconnect. Returns the listening event."
             }
-            Some(Guidance::Generate | Guidance::Deploy) => {
+            Some(Guidance::Deploy) => {
+                "Show the Builder exactly what would be lost and get explicit consent for this operation before passing --allow-data-loss. Separately ask the Builder to approve uploading the whole reachable repository history, including deleted files and other projects, to this Application's Contributors on this installation before passing --allow-source-upload."
+            }
+            Some(Guidance::Push) => {
+                "Ask the Builder to approve uploading the whole reachable repository history, including deleted files and other projects, to this Application's Contributors on this installation before passing --allow-source-upload. Ask again for every push."
+            }
+            Some(Guidance::Generate) => {
                 "Show the Builder exactly what would be lost and get explicit consent for this operation before passing --allow-data-loss."
             }
             Some(Guidance::SignIn) => {

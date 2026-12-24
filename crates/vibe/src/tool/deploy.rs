@@ -76,6 +76,7 @@ use super::project_tools::{
 };
 use super::pull::{By, FileState, Pull};
 use super::sharing::{entry_words, visible_to_words};
+use super::source::{self, Repository};
 use super::static_build;
 use super::theirs::Theirs;
 use super::wire::{
@@ -86,6 +87,7 @@ use super::{
     Done, Ending, Exit, Output, call, get_signed_in, not_success, refusal, resource_folder, shaped,
     sign_in_expired,
 };
+use crate::api::wire::Upload;
 use crate::migration_text;
 use crate::registry::ApplicationName;
 use crate::resources::{ResourceKind, ResourceName};
@@ -100,6 +102,8 @@ enum StaticSource {
 /// `vibe deploy`.
 #[derive(clap::Args)]
 pub struct DeployArgs {
+    #[command(flatten)]
+    consent: source::Consent,
     /// The project to deploy; without it, the current directory.
     #[arg(long)]
     pub project: Option<PathBuf>,
@@ -193,6 +197,8 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
     // Its own ends are the requests'; this one is above them, so that only
     // a signal ends the sending here.
     let sending = SEND_TIMEOUT
+        .saturating_add(client::ANSWER_TIMEOUT)
+        .saturating_add(client::CONNECT_TIMEOUT)
         .saturating_add(client::ANSWER_TIMEOUT)
         .saturating_add(client::CONNECT_TIMEOUT.saturating_mul(2))
         .saturating_add(Duration::from_secs(5))
@@ -297,6 +303,7 @@ struct Ready {
     existing: Option<Existing>,
     /// The request's body, at most [`MAX_VERSION_BYTES`].
     body: Bytes,
+    upload: Upload,
     git_commit: String,
     added: Vec<String>,
     structures: BTreeMap<String, Fingerprint>,
@@ -404,12 +411,13 @@ async fn prepared(
     let check::SignedIn { kept, registry } = check::signed_in().await?;
     let cx = Cx::new(project, own, &WHO);
     stage.set(Stage::Git);
-    let git_commit = committed(&cx, args.build_static).await?;
+    let repo = Repository::open(project, own).await?;
+    let git_commit = committed(&cx, &repo).await?;
     let inputs = match args.build_static {
         StaticSource::Project => None,
         StaticSource::Build => {
             stage.set(Stage::StaticBuild);
-            Some(static_build::Inputs::read(&cx, &git_commit).await?)
+            Some(static_build::Inputs::read(&cx, &repo).await?)
         }
     };
 
@@ -424,7 +432,7 @@ async fn prepared(
     let static_root = match inputs.zip(checks.manifest()) {
         Some((inputs, manifest)) => {
             stage.set(Stage::StaticBuild);
-            Cow::Owned(inputs.build(&cx, manifest).await?)
+            Cow::Owned(inputs.build(&cx, &repo, manifest).await?)
         }
         None => Cow::Borrowed(project),
     };
@@ -475,10 +483,18 @@ async fn prepared(
         check_continuity(latest, &migrations)?;
     }
     let applied = latest.map_or(0, Vec::len);
+    let name = manifest_name(&manifest)?;
+    args.consent.require(&kept, &name)?;
+    stage.set(Stage::Git);
+    let expected = match existing {
+        Some(_) => source::expected(&kept, &name).await?,
+        None => None,
+    };
+    let upload = repo.upload(expected).await?;
     let body = body(
         &built.bundle,
         &manifest,
-        &git_commit,
+        Source::Hosted(&upload),
         &migrations,
         &structures,
         statics.as_ref(),
@@ -494,7 +510,8 @@ async fn prepared(
             .map(|m| m.name)
             .collect(),
         // Refused already by `application`, step 4, when it is no name.
-        name: manifest_name(&manifest)?,
+        name,
+        upload,
         description: manifest.description,
         existing,
         body,
@@ -923,7 +940,7 @@ impl Sink for Uncommitted {
 
 /// `git <args>` in the project: how it ended, its standard output, and its
 /// words; `git-missing` when there is no `git` on the `PATH`.
-async fn git(cx: &Cx<'_>, source: StaticSource, args: &[&str]) -> Result<GitRan, Ending> {
+async fn git(cx: &Cx<'_>, source: &Repository, args: &[&str]) -> Result<GitRan, Ending> {
     let ran = run_git(cx, source, args, KeptOutput::up_to(TEXT_BYTES)).await?;
     let out = ran.out.text();
     let words = cx.words(&ran.err.text(), "");
@@ -954,17 +971,12 @@ struct GitRan {
 
 async fn run_git<O: Sink>(
     cx: &Cx<'_>,
-    source: StaticSource,
+    source: &Repository,
     args: &[&str],
     out: O,
 ) -> Result<super::child::Ran<O, KeptOutput>, Ending> {
-    let args: Vec<_> = (source == StaticSource::Build)
-        .then_some("--no-replace-objects")
-        .into_iter()
-        .chain(args.iter().copied())
-        .map(OsStr::new)
-        .collect();
-    cx.git(&args, out, KeptOutput::up_to(TEXT_BYTES))
+    let args: Vec<_> = args.iter().copied().map(OsStr::new).collect();
+    cx.git(source, &args, out, KeptOutput::up_to(TEXT_BYTES))
         .await
         .map_err(|error| {
             let found = if error.kind() == ErrorKind::NotFound {
@@ -984,7 +996,7 @@ async fn run_git<O: Sink>(
 
 /// Step 2: the project is in a repository with a commit, and nothing of
 /// its folder is uncommitted; the commit `HEAD` names.
-async fn committed(cx: &Cx<'_>, source: StaticSource) -> Result<String, Ending> {
+async fn committed(cx: &Cx<'_>, source: &Repository) -> Result<String, Ending> {
     let not_a_repository = |why: &str| {
         Ending::theirs(
             Exit::Failed,
@@ -1027,6 +1039,7 @@ async fn committed(cx: &Cx<'_>, source: StaticSource) -> Result<String, Ending> 
         "--porcelain=v1",
         "-z",
         "--untracked-files=all",
+        "--ignore-submodules=dirty",
         "--no-renames",
         "--",
         ".",
@@ -1408,11 +1421,25 @@ struct BundleError {
     errors: Vec<Open>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Source<'a> {
+    Local(&'a str),
+    Hosted(&'a Upload),
+}
+
+#[derive(Serialize)]
+struct Submission<'a> {
+    #[serde(flatten)]
+    version: VersionBody<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hosted_receipt: Option<&'a str>,
+}
+
 /// The Version's body, at most [`MAX_VERSION_BYTES`].
 pub(super) fn body(
     bundle: &str,
     manifest: &Manifest,
-    git_commit: &str,
+    source: Source<'_>,
     migrations: &[ProjectMigration],
     structures: &BTreeMap<String, Fingerprint>,
     statics: Option<&Statics>,
@@ -1421,30 +1448,37 @@ pub(super) fn body(
     // The one copy of what is sent: the bundle and the migrations, written
     // once, as the request's body. The Declared access is copied from the
     // Manifest, as the tooling made it, once per deploy.
-    let body = serde_json::to_vec(&VersionBody {
-        bundle,
-        declared_access: manifest.declared_access.clone(),
-        git_commit,
-        migrations: migrations
-            .iter()
-            .map(|m| MigrationBody {
-                name: &m.name,
-                sql: &m.sql,
-            })
-            .collect(),
-        structures,
-        static_files: statics.map(|statics| StaticBody {
-            not_found: statics.not_found,
-            files: statics
-                .files
+    let (git_commit, hosted_receipt) = match source {
+        Source::Local(commit) => (commit, None),
+        Source::Hosted(upload) => (upload.git_commit.as_str(), Some(upload.receipt.as_str())),
+    };
+    let body = serde_json::to_vec(&Submission {
+        hosted_receipt,
+        version: VersionBody {
+            bundle,
+            declared_access: manifest.declared_access.clone(),
+            git_commit,
+            migrations: migrations
                 .iter()
-                .map(|file| StaticFileBody {
-                    path: &file.path,
-                    sha256: file.digest.as_str(),
-                    size: file.size,
+                .map(|m| MigrationBody {
+                    name: &m.name,
+                    sql: &m.sql,
                 })
                 .collect(),
-        }),
+            structures,
+            static_files: statics.map(|statics| StaticBody {
+                not_found: statics.not_found,
+                files: statics
+                    .files
+                    .iter()
+                    .map(|file| StaticFileBody {
+                        path: &file.path,
+                        sha256: file.digest.as_str(),
+                        size: file.size,
+                    })
+                    .collect(),
+            }),
+        },
     })
     .map_err(|_| tool_failed(who.command, "cannot write the Version as JSON", who))?;
     if body.len() > MAX_VERSION_BYTES {
@@ -1482,6 +1516,8 @@ fn refusal_is(reply: &client::Reply, reason: RefusalReason) -> bool {
 #[derive(Deserialize)]
 struct SentVersion {
     number: u64,
+    git_commit: String,
+    source: crate::api::wire::VersionSource<'static>,
 }
 
 /// The Application created when there is none, then the Version sent.
@@ -1492,6 +1528,7 @@ async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
         None => (Some(create(ready).await?), Origin::Created),
     };
     creating.set(created);
+    source::publish(kept, &ready.name, &ready.upload).await?;
     // The files before the Version: the installation is asked which it
     // lacks, and each of those is sent, one at a time.
     let sent_static = match &ready.statics {
@@ -1541,12 +1578,17 @@ async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
     let Some(sent) = reply
         .json
         .and_then(|body| body.to_object::<SentVersion>().ok())
+        .filter(|sent| {
+            sent.git_commit == ready.git_commit
+                && matches!(&sent.source, crate::api::wire::VersionSource::Hosted { receipt }
+                    if receipt == &ready.upload.receipt)
+        })
     else {
         return Err(Ending::new(
             Exit::Failed,
             "unexpected",
             format!(
-                "the Version was taken and went live, but the installation's answer could not be read for its number: look with vibe applications ({}), and tell the Builder",
+                "the Version was taken and went live, but the installation did not confirm its number and hosted source: look with vibe versions {}, and tell the Builder",
                 ready.name
             ),
         ));

@@ -410,7 +410,7 @@ fn installed_as_downloaded_a_person_signs_in_deploys_and_is_let_in_again_after_r
     let run = deploy_with_env(
         &machine,
         &project.dir,
-        &[],
+        &["--allow-source-upload"],
         &[("VIBE_CA_FILE", at.tool_ca_file())],
     );
     if run.code != Some(0) {

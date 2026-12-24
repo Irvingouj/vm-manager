@@ -5995,3 +5995,20 @@ Choices made by the agent for this ticket:
   response and history include `source` with `status: "hosted"` and the
   matching `receipt`, or `status: "unverified"` when submitted without
   one, even if the commit was previously pushed.
+
+### Hosted repository recovery (chosen by the agent)
+
+The installation owns `$XDG_DATA_HOME/vibe/git/<namespace>/<id>.git`
+(default data home `$HOME/.local/share`). Never reuse an Application's
+repository for another id. Under the repository lock, recover the latest
+committed journal before discarding abandoned work. Keep at most one
+unpublished incremental pack and index per repository between attempts.
+Repeated pre-commit failures must leave the old tip and audit intact and
+cannot accumulate files. A failed first initialization, even with HEAD
+already present, must be retryable. A missing committed object or index
+that cannot be recovered must stop discovery, transfer and publication
+for that repository. Never silently recreate or truncate its history.
+Recovery is repeatable after interruption between installing the two
+files or between ref updates. A lost commit reply never authorizes
+removing the only durable copy. All earlier pushed tips remain fetchable
+after multiple updates and restarts.

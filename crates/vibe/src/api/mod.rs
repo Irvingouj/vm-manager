@@ -73,6 +73,7 @@ mod resources;
 #[cfg(test)]
 mod routes_tests;
 mod secrets;
+mod source;
 mod static_files;
 pub(crate) mod wire;
 pub(crate) use admin::{
@@ -461,6 +462,29 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
             .small()
             .get(Administrators, drift::all::<H>)
             .finish(),
+    );
+    table.register(
+        ApiPattern::GitDiscovery,
+        &route().small().get(Users, source::discovery::<H>).finish(),
+    );
+    table.register(
+        ApiPattern::GitUpload,
+        &route().post(Users, source::upload_pack::<H>).finish(),
+    );
+    table.register(
+        ApiPattern::GitReceive,
+        &route().post(Users, source::receive_pack::<H>).finish(),
+    );
+    table.register(
+        ApiPattern::Source,
+        &route()
+            .get(Users, source::checkout::<H>)
+            .post(Users, source::publish::<H>)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::Pushes,
+        &route().small().get(Users, source::pushes::<H>).finish(),
     );
     table.register(
         ApiPattern::Versions,

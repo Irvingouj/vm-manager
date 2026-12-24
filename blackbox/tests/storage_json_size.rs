@@ -136,7 +136,7 @@ fn a_storage_json_just_under_64_kib_with_a_long_contact_is_the_tools_for_all_thr
     Report::clean(&check(&machine, &project.dir));
     init_repository(&project.dir);
     commit_all(&project.dir, "pulled");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &[]));
+    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
     assert_eq!(
         deployed.pulled,
         vec![json!({ "resource": MARKETING, "changed": false, "files": [] })],

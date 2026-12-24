@@ -251,6 +251,9 @@ fn discovery_matches_every_builder_command_and_only_those_commands() {
         "vibe_jobs_list",
         "vibe_contributors_add",
         "vibe_go_back",
+        "vibe_clone",
+        "vibe_push",
+        "vibe_pushes",
     ] {
         assert!(expected.contains(name));
     }
@@ -557,7 +560,14 @@ fn a_real_migration_timeout_preserves_the_serving_version_and_the_mcp_session() 
     commit_all(&project.dir, "Exceed the shared migration limit");
     let mut client = Client::ready(&machine);
     client.secret = Some(machine.kept_credential(&vm));
-    let result = client.refused("vibe_deploy", &["--project", project.dir.to_str().unwrap()]);
+    let result = client.refused(
+        "vibe_deploy",
+        &[
+            "--project",
+            project.dir.to_str().unwrap(),
+            "--allow-source-upload",
+        ],
+    );
     let error = &result["error"];
     assert_eq!(error["reason"], "migration-timed-out", "{result}");
     assert!(
@@ -593,10 +603,29 @@ fn deploy_publishes_a_version_and_generation_consent_does_not_carry_over() {
     let project = notes_project(&machine, "mcp-notes", name);
     let dir = project.dir.to_str().unwrap();
     let args = ["--project", dir];
-    let first = Deployed::of(&successful_output(&client.ok("vibe_deploy", &args)));
+    let upload = ["--project", dir, "--allow-source-upload"];
+    let consent = "source-upload-confirmation-required";
+    assert_eq!(
+        client.refused("vibe_deploy", &args)["error"]["reason"],
+        consent
+    );
+    assert_eq!(
+        vm.api_as(&blackbox::people::dana())
+            .get_application(name)
+            .status,
+        404
+    );
+    let first = Deployed::of(&successful_output(&client.ok("vibe_deploy", &upload)));
     assert_eq!(first.application, name);
     assert_eq!(first.version, 1);
     assert_eq!(first.git_commit, deploy::head(&project.dir));
+    let history = client.ok("vibe_pushes", &[name]);
+    assert_eq!(history["pushes"][0]["git_commit"], first.git_commit);
+    assert_eq!(
+        client.refused("vibe_push", &[name, "--project", dir])["error"]["reason"],
+        consent
+    );
+    assert_eq!(client.ok("vibe_pushes", &[name]), history);
     assert_eq!(versions_of(&vm, name), (1, json!(1)));
     assert_eq!(
         client.ok("vibe_logs", &[name]),
@@ -620,12 +649,24 @@ fn deploy_publishes_a_version_and_generation_consent_does_not_carry_over() {
     let stopped = deploy::deploy(&machine, &project.dir, &[]);
     stopped.json_error(3, "data-loss");
     assert_eq!(client.refused("vibe_deploy", &args), stopped.json());
+    assert_eq!(client.refused("vibe_deploy", &upload), stopped.json());
+    assert_eq!(
+        client.refused("vibe_deploy", &confirmed)["error"]["reason"],
+        consent
+    );
+    assert_eq!(client.ok("vibe_pushes", &[name]), history);
     assert_eq!(versions_of(&vm, name), (1, json!(1)));
     assert_eq!(
         deploy::own(&vm, name).column("SELECT title FROM notes WHERE id = 1"),
         ["kept title"]
     );
-    let second = Deployed::of(&successful_output(&client.ok("vibe_deploy", &confirmed)));
+    let both = [
+        "--project",
+        dir,
+        "--allow-data-loss",
+        "--allow-source-upload",
+    ];
+    let second = Deployed::of(&successful_output(&client.ok("vibe_deploy", &both)));
     assert_eq!(second.version, 2);
     assert_eq!(versions_of(&vm, name), (2, json!(2)));
     client.finish();

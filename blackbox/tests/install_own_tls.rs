@@ -224,7 +224,7 @@ fn with_compose_own_tls_vibe_serves_https_itself_a_person_signs_in_and_a_replace
     let run = deploy_with_env(
         &machine,
         &project.dir,
-        &[],
+        &["--allow-source-upload"],
         &[("VIBE_CA_FILE", at.tool_ca_file())],
     );
     if run.code != Some(0) {

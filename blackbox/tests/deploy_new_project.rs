@@ -48,7 +48,7 @@ fn a_new_project_deploys_as_it_stands_and_a_signed_in_user_gets_its_page() {
     let commit = commit_all(&project.dir, "A new project");
     let before = project_tree(&project.dir);
 
-    let run = deploy(&machine, &project.dir, &[]);
+    let run = deploy(&machine, &project.dir, &["--allow-source-upload"]);
     let deployed = Deployed::of(&run);
     // `visible_to` holds entries (CONTRACT.md, "Contributors and sharing:
     // The tool"), whose fields beside the one that names them are not this
@@ -127,7 +127,7 @@ fn a_new_project_deploys_as_it_stands_and_a_signed_in_user_gets_its_page() {
     let template = fs::read_to_string(&index).unwrap();
     fs::write(&index, changed_page(&template)).unwrap();
     let second_commit = commit_all(&project.dir, "Another greeting");
-    let second = Deployed::of(&deploy(&machine, &project.dir, &[]));
+    let second = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
     assert_eq!(second.version, 2);
     assert!(!second.created, "expected `created` false the second time");
     assert_eq!(second.git_commit, second_commit);
@@ -152,7 +152,7 @@ fn visible_to_is_the_contributors_as_the_installation_answers_them() {
     let project = new_project_in_repository(&machine, "seen-by");
     init_repository(&project.dir);
     commit_all(&project.dir, "first");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &[]));
+    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
     let application = vm
         .api_as(&dana().in_groups(&[BUILDERS]))
         .application("seen-by");
@@ -174,7 +174,7 @@ fn in_words_it_says_where_it_is_live_and_that_only_its_contributors_see_it() {
     let project = new_project_in_repository(&machine, name);
     init_repository(&project.dir);
     commit_all(&project.dir, "first");
-    let run = deploy_in_words(&machine, &project.dir, &[]);
+    let run = deploy_in_words(&machine, &project.dir, &["--allow-source-upload"]);
     let text = run.ok_text();
     let flat = squashed(&text);
     let lower = flat.to_lowercase();
@@ -209,7 +209,7 @@ fn in_words_it_says_where_it_is_live_and_that_only_its_contributors_see_it() {
     let template = fs::read_to_string(&index).unwrap();
     fs::write(&index, changed_page(&template)).unwrap();
     commit_all(&project.dir, "second");
-    let text = deploy_in_words(&machine, &project.dir, &[]).ok_text();
+    let text = deploy_in_words(&machine, &project.dir, &["--allow-source-upload"]).ok_text();
     assert!(
         squashed(&text).to_lowercase().contains("version 2"),
         "expected the words to say Version 2\n{text}"

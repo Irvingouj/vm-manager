@@ -112,7 +112,16 @@ pub(crate) enum Identity {
 
 /// The body the gate read, bounded and within its time.
 #[derive(Clone)]
-pub(crate) struct ReadBody(Bytes);
+pub(crate) struct ReadBody(pub(super) Bytes);
+
+// Smart HTTP passes the gate's already bounded bytes to Git unchanged.
+impl<S: Send + Sync> FromRequestParts<S> for ReadBody {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
+        parts.extensions.remove::<Self>().ok_or(ApiError::Internal)
+    }
+}
 
 /// The body of a route the gate does not read: taken once by the handler.
 #[derive(Clone)]

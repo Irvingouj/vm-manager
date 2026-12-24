@@ -39,6 +39,11 @@ words! {
         Job => "/v1/applications/{name}/jobs/{id}",
         Secret => "/v1/applications/{name}/secrets/{binding}",
         Versions => "/v1/applications/{name}/versions",
+        Source => "/v1/applications/{name}/source",
+        Pushes => "/v1/applications/{name}/pushes",
+        GitDiscovery => "/v1/applications/{name}/git/info/refs",
+        GitUpload => "/v1/applications/{name}/git/git-upload-pack",
+        GitReceive => "/v1/applications/{name}/git/git-receive-pack",
         Drift => "/v1/applications/{name}/drift",
         AdminDrift => "/v1/admin/drift",
         Version => "/v1/applications/{name}/versions/{number}",
@@ -100,6 +105,23 @@ pub(crate) enum ApiPath<'a> {
         binding: &'a str,
     },
     Versions(&'a str),
+    Source(&'a str),
+    Pushes(&'a str),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Native Git builds this service path")
+    )]
+    GitDiscovery(&'a str),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Native Git builds this service path")
+    )]
+    GitUpload(&'a str),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Native Git builds this service path")
+    )]
+    GitReceive(&'a str),
     Drift(&'a str),
     AdminDrift,
     Version(&'a str, u64),
@@ -176,6 +198,11 @@ impl ApiPath<'_> {
             Self::Job { .. } => ApiPattern::Job,
             Self::Secret { .. } => ApiPattern::Secret,
             Self::Versions(_) => ApiPattern::Versions,
+            Self::Source(_) => ApiPattern::Source,
+            Self::Pushes(_) => ApiPattern::Pushes,
+            Self::GitDiscovery(_) => ApiPattern::GitDiscovery,
+            Self::GitUpload(_) => ApiPattern::GitUpload,
+            Self::GitReceive(_) => ApiPattern::GitReceive,
             Self::Drift(_) => ApiPattern::Drift,
             Self::AdminDrift => ApiPattern::AdminDrift,
             Self::Version(..) => ApiPattern::Version,
@@ -264,6 +291,11 @@ impl fmt::Display for ApiPath<'_> {
             | Self::Jobs(a)
             | Self::Secrets { application: a }
             | Self::Versions(a)
+            | Self::Source(a)
+            | Self::Pushes(a)
+            | Self::GitDiscovery(a)
+            | Self::GitUpload(a)
+            | Self::GitReceive(a)
             | Self::Drift(a)
             | Self::StaticMissing(a)
             | Self::GoBack(a)
@@ -338,6 +370,11 @@ impl fmt::Display for ApiPath<'_> {
 /// Builder gave them, so that the API's refusal is what the Builder reads.
 pub(crate) mod shape {
     use serde::{Deserialize, Serialize};
+
+    #[derive(Deserialize, Serialize)]
+    pub(crate) struct SourceQuery<T> {
+        pub(crate) commit: Option<T>,
+    }
 
     #[derive(Deserialize, Serialize)]
     pub(crate) struct DriftQuery<A> {
@@ -434,6 +471,11 @@ mod tests {
             ApiPath::Oidc,
             ApiPath::Applications,
             ApiPath::Application(name),
+            ApiPath::GitDiscovery(name),
+            ApiPath::GitUpload(name),
+            ApiPath::GitReceive(name),
+            ApiPath::Source(name),
+            ApiPath::Pushes(name),
             ApiPath::Versions(name),
             ApiPath::Version(name, 7),
             ApiPath::VersionStatic(name, 7),

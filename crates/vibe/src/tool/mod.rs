@@ -43,7 +43,7 @@ mod argument;
 mod browser;
 mod capabilities;
 mod check;
-mod child;
+use crate::child;
 mod client;
 mod credential_file;
 mod data_loss;
@@ -66,6 +66,7 @@ mod pull;
 mod sdk;
 mod secrets;
 mod sharing;
+mod source;
 mod static_build;
 mod static_folder;
 mod template;
@@ -299,6 +300,12 @@ pub enum ToolCommand {
     /// check it, and send it as the Application's new Version, which goes
     /// live at its address.
     Deploy(DeployArgs),
+    /// Check out an Application's hosted Git history in a new directory.
+    Clone(source::CloneArgs),
+    /// Publish committed HEAD for Contributors without deploying.
+    Push(source::PushArgs),
+    /// List the latest 50 signed-in pushes, newest first.
+    Pushes(source::PushesArgs),
     /// The Application's Versions: each one's commit, when and by whom it
     /// was deployed, and which one serves.
     Versions(VersionsArgs),
@@ -641,6 +648,9 @@ pub fn run(command: ToolCommand) -> ExitCode {
         ToolCommand::Docs(args) => args.output.run(docs::docs(&args)),
         ToolCommand::Generate(args) => args.output.run(generate::generate(&args)),
         ToolCommand::Deploy(args) => args.output.run(deploy::deploy(&args)),
+        ToolCommand::Clone(args) => args.output.run(source::checkout(&args)),
+        ToolCommand::Push(args) => args.output.run(source::push(&args)),
+        ToolCommand::Pushes(args) => args.output.run(source::pushes(&args)),
         ToolCommand::Versions(args) => args.output.run(versions::versions(&args)),
         ToolCommand::Drift(args) => args.page.run(Some(&args.application)),
         ToolCommand::GoBack(args) => args.output.run_with_order(

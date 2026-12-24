@@ -17,15 +17,38 @@ Commit the reviewed changes. Sign in and verify the installation with
 `vibe whoami`. For an existing Application you must be a Contributor.
 Get the Builder's approval: the first deploy creates the Application,
 and each deploy normally changes the serving Version immediately.
-For a project with committed assets (or no static build), run:
+Each deploy also publishes the whole Git history reachable from the selected
+commit, including deleted files and files outside the project subdirectory.
+Identify the installation and Application and ask the Builder to approve
+sharing that history with all Contributors for this invocation. Only after
+approval, for a project with committed assets (or no static build), run:
 
 ```sh
-vibe deploy
+vibe deploy --allow-source-upload
 ```
 
 `vibe deploy` sends the project as it is in its last commit, so a deploy needs everything committed: it refuses uncommitted changes and names the files; commit them (or add what is not part of the Application to `.gitignore`) and deploy again. It pulls every declared Resource again: when a shared structure changed, it updates `resources/<name>/` and builds against it (commit those files after), and it fails only if the code no longer type-checks against it. It then makes the checks of `vibe check`, and stops on any problem as the check does.
 
 A migration that destroys data is asked about again at deploy when the Application already has a Version, because the rows are there now, even if `vibe generate --allow-data-loss` wrote it; it also counts rows you delete in a migration written by hand. Such a migration removes rows with `DELETE`, never with `TRUNCATE`, which the platform refuses. `vibe deploy --allow-data-loss` has the same rule as for `vibe generate`: tell the Builder exactly what would be lost and ask, unless the Builder has already clearly said that this data may be lost. If a migration fails in the database, nothing is changed and the Version that was serving, if any, goes on serving: read the database's error in the output.
+
+Source approval and data loss approval are separate. A successful source
+push stays available even when the subsequent deployment fails. Use
+`vibe pushes <name>` to see the last 50 pushes and their signed-in Users.
+`vibe clone <name> <directory>` checks out the latest push in a new
+directory. Add `--commit <full-sha>` to retrieve an earlier push. Install
+dependencies before building a clone. To publish committed HEAD without
+deploying, ask for the same approval again and run
+`vibe push <name> --allow-source-upload`.
+
+Standard Git clients can also clone, fetch and push to
+`https://api.<domain>/v1/applications/<name>/git` using the same API
+authorization on discovery and each request. Only `refs/heads/main` can
+be updated. Fetch an earlier pushed tip by its full SHA-1. Never put a
+credential in a Git URL, argument or configuration file. The `vibe`
+commands use your current sign-in and leave a clone without a remote.
+
+The platform verifies the pushed commit and keeps its history. This
+does not establish how the submitted bundle was built.
 
 ## Debugging, and going back
 

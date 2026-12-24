@@ -105,12 +105,35 @@ pub fn create_private_folder(path: &Path) -> io::Result<()> {
     DirBuilder::new().mode(PRIVATE_FOLDER).create(path)
 }
 
+pub(crate) async fn private_directory(path: &Path) -> io::Result<()> {
+    tokio::fs::DirBuilder::new()
+        .mode(PRIVATE_FOLDER)
+        .create(path)
+        .await
+}
+
+pub(crate) async fn private_tree(path: &Path) -> io::Result<()> {
+    tokio::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(PRIVATE_FOLDER)
+        .create(path)
+        .await
+}
+
 /// A folder moved to `to` in one step (`from` and `to` on the same file
 /// system): what a folder built beside its place becomes it by, whole or
 /// not there. Where `to` is a folder that is not empty the system refuses,
 /// and the caller says what that means.
 pub fn move_folder(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
+}
+
+/// Publish a completed checkout without replacing even an empty directory
+/// that appeared while Git was running.
+pub(crate) fn publish_folder(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
+    Ok(())
 }
 
 /// Writes `content` to `path` whole or not at all: to `how.temporary`, made

@@ -409,7 +409,7 @@ fn locked_packages_run_in_firefox_through_hot_edits_and_a_static_deploy() {
     let deployed = Deployed::of(&deploy_with_env(
         &local.machine,
         &dir,
-        &["--build-static"],
+        &["--build-static", "--allow-source-upload"],
         &env,
     ));
     assert_eq!(deployed.git_commit, commit);

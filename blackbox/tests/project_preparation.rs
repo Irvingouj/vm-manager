@@ -114,7 +114,12 @@ exec "$REAL_NODE" "$@""#;
     assert_eq!(fs::read_to_string(&calls).unwrap(), expected);
     fs::remove_file(&calls).unwrap();
     fs::remove_file(bin.join("bundle")).unwrap();
-    let sent = Deployed::of(&deploy_with_env(&machine, &project.dir, &[], &env));
+    let sent = Deployed::of(&deploy_with_env(
+        &machine,
+        &project.dir,
+        &["--allow-source-upload"],
+        &env,
+    ));
     assert_eq!(fs::read_to_string(&calls).unwrap(), expected);
     let version = vm
         .api_as(&dana().in_groups(&[BUILDERS]))

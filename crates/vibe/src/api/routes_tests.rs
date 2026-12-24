@@ -325,7 +325,7 @@ struct Policy {
     others: Who,
 }
 
-const POLICY: [Policy; 46] = {
+const POLICY: [Policy; 51] = {
     use Who::{Admin, Anyone, SetupOrAdmin, User};
     [
         Policy {
@@ -416,6 +416,36 @@ const POLICY: [Policy; 46] = {
             uri: "/v1/applications/a/go-back",
             pattern: "/v1/applications/{name}/go-back",
             taken: &[("POST", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/git/info/refs",
+            pattern: "/v1/applications/{name}/git/info/refs",
+            taken: &[("GET", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/git/git-upload-pack",
+            pattern: "/v1/applications/{name}/git/git-upload-pack",
+            taken: &[("POST", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/git/git-receive-pack",
+            pattern: "/v1/applications/{name}/git/git-receive-pack",
+            taken: &[("POST", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/source",
+            pattern: "/v1/applications/{name}/source",
+            taken: &[("GET", User), ("POST", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/pushes",
+            pattern: "/v1/applications/{name}/pushes",
+            taken: &[("GET", User)],
             others: User,
         },
         Policy {
@@ -984,7 +1014,7 @@ fn a_null_is_refused_where_it_always_was_a_member_that_is_there_is_never_null() 
 
 #[tokio::test]
 async fn a_body_past_its_bound_is_413_first_and_the_bound_is_16_mib_or_64_kib_by_the_path() {
-    // 64 KiB on the paths of "Resources and Grants in full", whoever sends.
+    // 64 KiB on these paths, whoever sends.
     let past_small = vec![b' '; 64 * 1024 + 1];
     for (method, path) in [
         (Method::POST, "/v1/resources"),
@@ -993,6 +1023,8 @@ async fn a_body_past_its_bound_is_413_first_and_the_bound_is_16_mib_or_64_kib_by
         (Method::PUT, "/v1/resources/orders/connection"),
         (Method::PUT, "/v1/resources/orders/location"),
         (Method::GET, "/v1/admin/resources"),
+        (Method::GET, "/v1/applications/a/git/info/refs"),
+        (Method::GET, "/v1/applications/a/pushes"),
     ] {
         for who in [ADA, ROOT] {
             let said = send(method.clone(), path, &[who], past_small.clone()).await;

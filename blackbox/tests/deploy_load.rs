@@ -77,7 +77,7 @@ fn the_installation_s_own_refusal_reaches_vm_deploy_with_the_project_s_position(
     let mut refused = None;
     for attempt in 0..TRIES {
         commit_all(&project.dir, &format!("try {attempt}"));
-        let run = deploy(&machine, &project.dir, &[]);
+        let run = deploy(&machine, &project.dir, &["--allow-source-upload"]);
         if run.code == Some(0) {
             deployed += 1;
             continue;

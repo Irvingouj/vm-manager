@@ -138,7 +138,7 @@ use types::Lists;
 
 pub use admin::{AdminApplication, SwitchChange, Switched};
 pub use applications::BoundLists;
-pub(crate) use commands::Editor;
+pub(crate) use commands::{Editor, Push};
 pub(crate) use contributor::Decision;
 pub use contributor::Denied;
 pub use memory::{ForRequest, Known};
@@ -153,6 +153,7 @@ pub use types::{
 pub(crate) use visibility::{Summary, Viewing};
 
 pub struct Registry {
+    git: crate::hosted_git::Repositories,
     issuer: crate::serving::Issuer,
     database: Arc<PlatformDatabase>,
     own: Arc<OwnDatabases>,
@@ -222,6 +223,10 @@ impl ProjectVersions<'_> {
 }
 
 impl Registry {
+    pub(crate) async fn stop_git(&self, limit: std::time::Duration) {
+        self.git.stop(limit).await;
+    }
+
     pub(crate) fn project_versions<'a>(
         self: &'a Arc<Self>,
         project: &'a crate::platform_db::project::Project,
@@ -352,6 +357,7 @@ impl Registry {
             stops: Mutex::new(HashMap::new()),
             groups,
             loader: std::sync::OnceLock::new(),
+            git: crate::hosted_git::Repositories::default(),
         })
     }
 

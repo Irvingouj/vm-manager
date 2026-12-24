@@ -85,7 +85,7 @@ fn a_project_with_the_older_sdk_deploys_and_is_answered_locally() {
     let project = old_project(&local);
     init_repository(&project.dir);
     commit_all(&project.dir, "an older SDK");
-    let deployed = deploy(&machine, &project.dir, &[]).ok_json();
+    let deployed = deploy(&machine, &project.dir, &["--allow-source-upload"]).ok_json();
     assert_eq!(deployed["version"], 1, "{deployed}");
     let run = local.request(&project.dir, "/", OUTSIDER, &["--timeout", "60"]);
     let answered = run.ok_json();

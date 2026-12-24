@@ -28,7 +28,7 @@ fn the_first_deploy_creates_the_application_with_the_manifests_description() {
     let vm = vm();
     let machine = signed_in(&vm);
     let project = deploy_project("deploy-creates", "created-board");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &[]));
+    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
     assert!(deployed.created);
     assert_eq!(deployed.version, 1);
     let application = vm
@@ -52,13 +52,13 @@ fn a_later_change_of_the_description_is_not_sent() {
     let vm = vm();
     let machine = signed_in(&vm);
     let project = deploy_project("deploy-description", "described-board");
-    Deployed::of(&deploy(&machine, &project.dir, &[]));
+    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
     project.write(
         "manifest.ts",
         &manifest_ts("described-board", "{}").replace(MANIFEST_DESCRIPTION, "Said otherwise."),
     );
     commit_all(&project.dir, "another description");
-    let second = Deployed::of(&deploy(&machine, &project.dir, &[]));
+    let second = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
     assert_eq!(second.version, 2);
     assert!(!second.created);
     assert_eq!(

@@ -624,6 +624,7 @@ impl Vm {
             .env_remove("VIBE_SETUP_CREDENTIAL")
             .envs(options.secret_key_value().map(|key| (SECRET_KEY_NAME, key)))
             .envs(options.env.iter().map(|e| (&e.name, &e.value)))
+            .env("XDG_DATA_HOME", platform.data_home())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());

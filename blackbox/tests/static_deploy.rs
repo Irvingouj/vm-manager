@@ -45,7 +45,7 @@ fn a_deploy_carries_the_files_sends_them_and_the_page_is_served() {
     let machine = signed_in(&vm);
     let files = site();
     let project = static_project("static-deploy", APP, Some(STATIC_PUBLIC), &files);
-    let run = deploy(&machine, &project.dir, &[]);
+    let run = deploy(&machine, &project.dir, &["--allow-source-upload"]);
     let deployed = Deployed::of(&run);
     assert_eq!(deployed.version, 1);
     let carried_files = carried(&files);
@@ -106,7 +106,7 @@ fn the_manifests_not_found_is_kept_with_the_version_and_a_navigation_is_answered
     let vm = vm();
     let machine = signed_in(&vm);
     let project = static_project("static-spa", APP, Some(STATIC_SPA), &site());
-    Deployed::of(&deploy(&machine, &project.dir, &[]));
+    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
     vm.api_as(&dana().in_groups(&[BUILDERS]))
         .share_with_everyone(APP);
     let list = vm
@@ -134,14 +134,14 @@ fn a_second_deploy_sends_only_the_files_the_installation_does_not_have() {
     let machine = signed_in(&vm);
     let files = site();
     let project = static_project("static-twice", APP, Some(STATIC_PUBLIC), &files);
-    let first = deploy(&machine, &project.dir, &[]);
+    let first = deploy(&machine, &project.dir, &["--allow-source-upload"]);
     Deployed::of(&first);
     let count = carried(&files).len();
     assert_eq!(first.json()["static"]["sent"], count);
     // Nothing changed: the files are there for this name; none is sent.
     fs::write(project.dir.join("README.md"), "a change outside public\n").unwrap();
     commit_all(&project.dir, "a file outside public");
-    let second = deploy(&machine, &project.dir, &[]);
+    let second = deploy(&machine, &project.dir, &["--allow-source-upload"]);
     Deployed::of(&second);
     assert_eq!(
         second.json()["static"],
@@ -153,7 +153,7 @@ fn a_second_deploy_sends_only_the_files_the_installation_does_not_have() {
     fs::write(project.dir.join("public/app.js"), "console.log(\"two\");\n").unwrap();
     fs::write(project.dir.join("public/new.txt"), "new\n").unwrap();
     commit_all(&project.dir, "two files");
-    let third = deploy_in_words(&machine, &project.dir, &[]);
+    let third = deploy_in_words(&machine, &project.dir, &["--allow-source-upload"]);
     let words = third.ok_text();
     assert!(
         blackbox::project::holds_number(&words, count + 1)
@@ -191,13 +191,13 @@ fn a_deploy_without_static_after_one_with_it_serves_no_file_and_going_back_serve
     let vm = vm();
     let machine = signed_in(&vm);
     let project = static_project("static-without", APP, Some(STATIC_PUBLIC), &site());
-    Deployed::of(&deploy(&machine, &project.dir, &[]));
+    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
     vm.api_as(&dana().in_groups(&[BUILDERS]))
         .share_with_everyone(APP);
     assert!(get(&vm, "/app.js").header("etag").is_some());
     project.write("manifest.ts", &manifest_with(APP, None));
     commit_all(&project.dir, "no static");
-    let second = deploy(&machine, &project.dir, &[]);
+    let second = deploy(&machine, &project.dir, &["--allow-source-upload"]);
     let printed = Deployed::of(&second);
     assert_eq!(printed.version, 2);
     assert!(

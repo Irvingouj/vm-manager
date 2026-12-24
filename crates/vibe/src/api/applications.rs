@@ -23,7 +23,7 @@ use super::inputs::{ApiQuery, AppName, Named, VersionPath};
 use super::queries::{LogsQuery, VersionsQuery};
 use super::wire::{
     ApplicationView, ChangedView, DisabledView, EntryView, GoneBackView, ListedApplicationView,
-    ListedApplicationsView, SwitchedView, VersionView, VersionsView,
+    ListedApplicationsView, SwitchedView, VersionHistory, VersionWithSource,
 };
 use super::{ADMIN_READ_TIME, Api, ApiHost};
 use crate::answer::Answer;
@@ -135,7 +135,10 @@ pub(super) async fn version<H: ApiHost>(
     let version = api
         .readable_version(&signed.user, &name, number.map(|number| number.0.0))
         .await?;
-    Ok(Answer::json(StatusCode::OK, &VersionView::of(&version)))
+    Ok(Answer::json(
+        StatusCode::OK,
+        &VersionWithSource::of(&version),
+    ))
 }
 
 /// A method a Version's path does not take. Who may read is decided before
@@ -332,7 +335,7 @@ impl Api {
         Ok(())
     }
 
-    async fn editor<'a>(
+    pub(super) async fn editor<'a>(
         &'a self,
         name: &'a ApplicationName,
         user: &'a User,
@@ -395,8 +398,8 @@ impl Api {
         let Some(versions) = self.registry.versions(name, limit).await? else {
             return Err(ApiError::NoApplication);
         };
-        let versions = VersionsView {
-            versions: versions.iter().map(VersionView::of).collect(),
+        let versions = VersionHistory {
+            versions: versions.iter().map(VersionWithSource::of).collect(),
         };
         Ok(Answer::json(StatusCode::OK, &versions))
     }
@@ -418,7 +421,7 @@ impl Api {
         match editor.send(version).await? {
             Sent::Sent(version) => Ok(Answer::json(
                 StatusCode::CREATED,
-                &VersionView::of(&version),
+                &VersionWithSource::of(&version),
             )),
             refused => Err(ApiError::of_unsent(refused)),
         }

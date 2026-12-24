@@ -10,6 +10,7 @@ use blackbox::deploy::{
     deploy_project, git, git_binary, git_ok, hand_written, head, init_repository, notes_project,
     signed_in, toplevel, versions_of,
 };
+use blackbox::own_database::{Migration, OwnDatabase, version_body_with_migrations};
 use blackbox::own_tls::is_rfc3339;
 use blackbox::people::{alice, dana};
 use blackbox::project::{manifest_ts, write_checked};
@@ -259,6 +260,7 @@ fn root_deploy_and_push_each_need_explicit_source_consent() {
     let project = deploy_project("hosted-consent", APP);
     asks_for_source(&deploy(&machine, &project.dir, &[]));
     asks_for_source(&deploy(&machine, &project.dir, &[LOSS]));
+    assert_eq!(vm.api_as(&dana()).get_application(APP).status, 404);
     let first = Deployed::of(&deploy(&machine, &project.dir, &[UPLOAD])).git_commit;
     project.write("private.txt", "Do not send yet");
     commit_all(&project.dir, "New work");
@@ -267,6 +269,137 @@ fn root_deploy_and_push_each_need_explicit_source_consent() {
     history(&machine, &[(&first, "dana")]);
     assert_eq!(versions_of(&vm, APP), (1, json!(1)));
     checkout(&machine, &machine.root().join("before-consent"), &first);
+}
+
+#[test]
+fn the_receipt_matches_the_application_commit_and_user_before_migrations() {
+    let vm = vm();
+    let machine = signed_in(&vm);
+    let project = deploy_project("hosted-receipt", APP);
+    let first = Deployed::of(&deploy(&machine, &project.dir, &[UPLOAD])).git_commit;
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let other = vm.api_as(&alice().in_groups(&[BUILDERS]));
+    let initial = owner.get_version(APP, 1).expect_status(200).json();
+    let source = &initial["source"];
+    assert_eq!(source["status"], "hosted");
+    let receipt = source["receipt"].as_str().unwrap();
+    assert!(!receipt.is_empty());
+    assert_eq!(owner.versions(APP)[0]["source"], *source);
+    contributors_ok(&owner, &vm, APP, &add(&[user("alice")]));
+    let sibling = "receipt-sibling";
+    owner.create_application(sibling).expect_status(201);
+    project.write("README.md", "another pushed commit");
+    let second = commit_all(&project.dir, "second");
+    published(&push(&machine, &project.dir, &[UPLOAD]), &second);
+    let migration = Migration::new(
+        "0000_receipt",
+        &["CREATE TABLE receipt_check (id integer PRIMARY KEY);"],
+    );
+    let mut body = version_body_with_migrations(
+        &blackbox::fixture_bundle(blackbox::sharing::TRACED),
+        &[],
+        &[migration],
+    );
+    let invented = "0".repeat(receipt.len());
+    assert_ne!(receipt, invented);
+    for (caller, app, commit, presented) in [
+        (&other, APP, &first, receipt),
+        (&owner, APP, &second, receipt),
+        (&owner, sibling, &first, receipt),
+        (&owner, APP, &first, invented.as_str()),
+    ] {
+        body["git_commit"] = json!(commit);
+        body["hosted_receipt"] = json!(presented);
+        let refused = caller.send_version(app, &body);
+        assert!(
+            (400..500).contains(&refused.status),
+            "{}",
+            refused.describe()
+        );
+        assert!(
+            OwnDatabase::find(vm.platform(), app).is_none_or(|db| !db.has_table("receipt_check"))
+        );
+    }
+    assert!(owner.versions(sibling).is_empty());
+    assert_eq!(versions_of(&vm, APP), (1, json!(1)));
+
+    // The very same migration and pushed SHA are valid without a claim.
+    body.as_object_mut().unwrap().remove("hosted_receipt");
+    let answer = owner.send_version(APP, &body).expect_status(201).json();
+    assert_eq!(answer["source"]["status"], "unverified");
+    assert!(
+        OwnDatabase::find(vm.platform(), APP)
+            .unwrap()
+            .has_table("receipt_check")
+    );
+    let versions = owner.versions(APP);
+    assert_eq!(versions[0]["source"], *source);
+    assert_eq!(versions[1]["git_commit"], first);
+    assert_eq!(versions[1]["source"], answer["source"]);
+    assert_eq!(
+        owner.get_version(APP, 2).expect_status(200).json()["source"],
+        answer["source"]
+    );
+}
+
+#[test]
+fn clone_by_commit_selects_the_requested_tree_and_local_git_settings_cannot_redirect_a_push() {
+    let vm = vm();
+    let machine = signed_in(&vm);
+    let project = deploy_project("hosted-settings", APP);
+    let first = Deployed::of(&deploy(&machine, &project.dir, &[UPLOAD])).git_commit;
+    // This listener only counts attempted connections. It has no Git server,
+    // credential helper, executable hook or connection to any other host.
+    let trap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    trap.set_nonblocking(true).unwrap();
+    let inert = format!("http://{}/unused", trap.local_addr().unwrap());
+    for (key, value) in [
+        ("remote.origin.url", inert.as_str()),
+        ("remote.origin.pushurl", inert.as_str()),
+        ("protocol.http.allow", "never"),
+        ("http.proxy", inert.as_str()),
+        ("core.hooksPath", "missing-inert-directory"),
+    ] {
+        git_ok(&project.dir, &["config", "--local", key, value]);
+    }
+    git_ok(
+        &project.dir,
+        &[
+            "config",
+            "--local",
+            &format!("url.{inert}.insteadOf"),
+            "http://",
+        ],
+    );
+    project.write("later.txt", "absent at the earlier tip");
+    let last = commit_all(&project.dir, "later");
+    published(&push(&machine, &project.dir, &[UPLOAD]), &last);
+    assert_eq!(
+        trap.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        git_ok(&project.dir, &["config", "--local", "remote.origin.url"]).trim(),
+        inert
+    );
+    let restarted = vm.restart();
+    let fresh = signed_in(&restarted);
+    let target = fresh.root().join("earlier");
+    let selected = run(
+        &fresh,
+        &[
+            "clone",
+            APP,
+            target.to_str().unwrap(),
+            "--commit",
+            &first,
+            "--json",
+        ],
+    );
+    published(&selected, &first);
+    assert_eq!(head(&target), first);
+    assert!(!target.join("later.txt").exists());
+    checkout(&fresh, &fresh.root().join("latest"), &last);
 }
 
 #[test]

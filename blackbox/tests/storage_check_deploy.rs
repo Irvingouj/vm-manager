@@ -266,7 +266,7 @@ fn a_deploy_pulls_each_declared_storage_resource_again_and_sends_no_structures_e
         &[(MARKETING, "storage", "write")],
     );
     let before = Tree::of(&project.dir);
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &[]));
+    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
     assert_eq!(
         deployed.pulled,
         vec![json!({ "resource": MARKETING, "changed": false, "files": [] })],
@@ -321,7 +321,7 @@ fn a_deploy_writes_storage_json_when_it_changed() {
     )
     .unwrap();
     commit_all(&project.dir, "a contact of the past");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &[]));
+    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
     assert_eq!(
         deployed.pulled,
         vec![json!({
@@ -360,7 +360,7 @@ fn a_deploy_writes_storage_json_when_it_changed() {
     )
     .unwrap();
     commit_all(&project.dir, "a contact of the past, again");
-    let text = deploy_in_words(&machine, &project.dir, &[]).ok_text();
+    let text = deploy_in_words(&machine, &project.dir, &["--allow-source-upload"]).ok_text();
     assert!(
         text.contains(&format!("resources/{MARKETING}/storage.json"))
             && text.to_lowercase().contains("commit"),
@@ -457,7 +457,7 @@ fn a_builder_without_a_grant_deploys_with_the_storage_json_of_the_project_and_a_
     let before = Tree::of(&project.dir);
     let other = Machine::new();
     other.sign_in(&s.vm, &dana().in_groups(&[NO_GRANT]));
-    let deployed = Deployed::of(&deploy(&other, &project.dir, &[]));
+    let deployed = Deployed::of(&deploy(&other, &project.dir, &["--allow-source-upload"]));
     assert_eq!(
         deployed.pulled,
         vec![json!({ "resource": MARKETING, "changed": false, "files": [] })],

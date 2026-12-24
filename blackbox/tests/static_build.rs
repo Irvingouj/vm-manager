@@ -65,7 +65,11 @@ fn committed_executable_browser_script_runs_directly() {
     commit_all(&p.dir, "executable browser script");
     assert!(git_ok(&p.dir, &["ls-tree", "HEAD", "--", script]).starts_with("100755 "));
 
-    Deployed::of(&deploy(&machine, &p.dir, BUILD));
+    Deployed::of(&deploy(
+        &machine,
+        &p.dir,
+        &["--build-static", "--allow-source-upload"],
+    ));
     vm.api_as(&dana().in_groups(&[BUILDERS]))
         .share_with_everyone(APP);
     assert_eq!(get(&vm, "/index.html").text(), "built");
@@ -184,7 +188,7 @@ fs.writeFileSync('public/.hidden','not carried');
     let run = deploy_with_env(
         &machine,
         &p.dir,
-        BUILD,
+        &["--build-static", "--allow-source-upload"],
         &[
             ("NPM_TOKEN", "dummy"),
             ("AWS_SECRET_ACCESS_KEY", "dummy"),
@@ -226,7 +230,12 @@ fs.writeFileSync('public/.hidden','not carried');
     p.write(revision, "new");
     deploy(&machine, &p.dir, BUILD).json_error(1, "uncommitted-changes");
     let second = commit_all(&p.dir, "replace and delete chunks");
-    let words = deploy_in_words(&machine, &p.dir, BUILD).ok_text();
+    let words = deploy_in_words(
+        &machine,
+        &p.dir,
+        &["--build-static", "--allow-source-upload"],
+    )
+    .ok_text();
     assert!(words.contains(&inventory(2, &second, "new")));
     let deleted = |path: &str| {
         let response = get(&vm, path);
@@ -255,7 +264,7 @@ console.error('private-child-output');
 process.exit(19);
 "#,
     );
-    Deployed::of(&deploy(&machine, &p.dir, &[]));
+    Deployed::of(&deploy(&machine, &p.dir, &["--allow-source-upload"]));
     vm.api_as(&dana().in_groups(&[BUILDERS]))
         .share_with_everyone(APP);
     assert_eq!(get(&vm, "/index.html").text(), "prebuilt");
@@ -272,7 +281,11 @@ process.exit(19);
         &p,
         "const fs=require('fs'); fs.mkdirSync('public'); fs.writeFileSync('public/index.html','built');",
     );
-    Deployed::of(&deploy(&machine, &p.dir, BUILD));
+    Deployed::of(&deploy(
+        &machine,
+        &p.dir,
+        &["--build-static", "--allow-source-upload"],
+    ));
     assert!(db.has_table("tags"));
     assert_eq!(get(&vm, "/index.html").text(), "built");
 }

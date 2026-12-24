@@ -175,6 +175,27 @@ impl Registry {
         if let Some(why) = contributor.edit_refusal() {
             return Ok(Sent::Denied(why));
         }
+        // Reject a false receipt before migrations. The composite foreign
+        // key enforces the same binding again at Version insertion.
+        if let Some(receipt) = &version.hosted_receipt {
+            let found = self
+                .database
+                .pool()
+                .run(async |client: &mut Client| {
+                    Ok(client
+                        .query_opt(
+                            "SELECT seq FROM hosted_git_pushes WHERE application_id = $1
+                     AND git_commit = $2 AND pushed_by = $3 AND receipt = $4",
+                            &[&id, &version.git_commit, &sender.id.as_str(), receipt],
+                        )
+                        .await?
+                        .is_some())
+                })
+                .await?;
+            if !found {
+                return Ok(Sent::SourceMissing);
+            }
+        }
         if !continues(&previous, &version.migrations) {
             return Ok(Sent::Diverged);
         }
@@ -299,12 +320,12 @@ impl Registry {
                         "WITH sent AS (
                                 INSERT INTO versions (application_id, number, bundle, bundle_sha256,
                                                       declared_access, git_commit, created_by,
-                                                      migrations, structures, not_found)
+                                                      migrations, structures, not_found, hosted_receipt)
                                 VALUES ($1,
                                         (SELECT coalesce(max(number), 0) + 1 FROM versions
                                          WHERE application_id = $1),
-                                        $2, $3, $4, $5, $6, $7, $8, $9)
-                                RETURNING number, declared_access, git_commit, bundle_sha256,
+                                        $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                                RETURNING number, declared_access, git_commit, hosted_receipt, bundle_sha256,
                                           created_by, created_at, migrations, structures,
                                           not_found
                             ), serving AS (
@@ -315,7 +336,7 @@ impl Registry {
                             )
                             SELECT (SELECT a.name FROM applications a WHERE a.id = $1)
                                      AS application,
-                                   number, declared_access, git_commit, bundle_sha256, migrations,
+                                   number, declared_access, git_commit, hosted_receipt, bundle_sha256, migrations,
                                    created_by, created_at, structures, not_found,
                                    0::bigint AS static_files, 0::bigint AS static_bytes,
                              (SELECT serving_generation FROM serving) AS serving_generation FROM sent",
@@ -329,6 +350,7 @@ impl Registry {
                             &migrations,
                             &structures,
                             &not_found,
+                            &version.hosted_receipt,
                         ],
                     )
                     .await?;
@@ -505,7 +527,7 @@ impl Registry {
             .run(async |client: &mut Client| {
                 client
                     .query(
-                        "SELECT a.name AS application, v.number, v.declared_access, v.git_commit,
+                        "SELECT a.name AS application, v.number, v.declared_access, v.git_commit, v.hosted_receipt,
                                     v.bundle_sha256, v.created_by, v.created_at, v.migrations, v.structures,
                                     v.not_found,
                                     (SELECT count(*) FROM version_static_files f
@@ -554,7 +576,7 @@ impl Registry {
             .run(async |client: &mut Client| {
                 client
                     .query_opt(
-                        "SELECT a.name AS application, v.number, v.declared_access, v.git_commit,
+                        "SELECT a.name AS application, v.number, v.declared_access, v.git_commit, v.hosted_receipt,
                                     v.bundle_sha256, v.created_by, v.created_at, v.migrations, v.structures,
                                     v.not_found,
                                     (SELECT count(*) FROM version_static_files f

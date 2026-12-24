@@ -195,7 +195,12 @@ fn a_deploy_of_the_template_project_goes_over_https_from_the_credential_file_alo
     commit_all(&project.dir, "A new project");
     let before = behind.front.settled().len();
     let (ca_name, ca_value) = behind.ca_env();
-    let run = deploy_with_env(&machine, &project.dir, &[], &[(ca_name, ca_value.as_str())]);
+    let run = deploy_with_env(
+        &machine,
+        &project.dir,
+        &["--allow-source-upload"],
+        &[(ca_name, ca_value.as_str())],
+    );
     let deployed = Deployed::of(&run);
     assert_eq!(deployed.body["application"], name);
     assert_eq!(deployed.body["address"], format!("{name}.{DOMAIN}"));
@@ -244,7 +249,12 @@ fn deploy_links_use_the_saved_https_port_even_when_disabled() {
     let deploy = || {
         machine
             .run_into_files(
-                &["deploy", "--project", project.dir.to_str().unwrap()],
+                &[
+                    "deploy",
+                    "--allow-source-upload",
+                    "--project",
+                    project.dir.to_str().unwrap(),
+                ],
                 &[("PATH", &path), (ca, &file)],
                 DEPLOY_TIMEOUT,
             )

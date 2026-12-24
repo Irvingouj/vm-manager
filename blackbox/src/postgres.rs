@@ -1266,6 +1266,14 @@ impl Platform {
         &self.name
     }
 
+    /// The guardian removes this with the private Postgres instance. A
+    /// restarted server sees the same files, including through a DB proxy.
+    pub fn data_home(&self) -> PathBuf {
+        self.log_path
+            .with_file_name("server-data")
+            .join(sha256_hex(self.name.as_bytes()))
+    }
+
     /// The role `VIBE_DATABASE_URL` names: the superuser, or the limited role
     /// of [`Platform::fresh_with_limited_role`].
     pub fn role(&self) -> &str {

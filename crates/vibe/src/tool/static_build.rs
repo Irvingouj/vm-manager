@@ -35,13 +35,18 @@ pub(super) fn missing_output() -> Ending {
     failed("npm run build must produce files in public/")
 }
 
-async fn git(cx: &Cx<'_>, args: &[&str], cap: usize) -> Result<Vec<u8>, Ending> {
+async fn git(
+    cx: &Cx<'_>,
+    repo: &super::source::Repository,
+    args: &[&str],
+    cap: usize,
+) -> Result<Vec<u8>, Ending> {
     let args: Vec<_> = std::iter::once("--no-replace-objects")
         .chain(args.iter().copied())
         .map(OsStr::new)
         .collect();
     let ran = cx
-        .git(&args, Kept::up_to(cap), Kept::up_to(0))
+        .git(repo, &args, Kept::up_to(cap), Kept::up_to(0))
         .await
         .map_err(|_| failed("cannot run git to read committed inputs"))?;
     if !ran.status.success() || ran.out.over {
@@ -78,15 +83,19 @@ pub(super) struct Inputs {
 
 impl Inputs {
     /// Before the SDK checks: a missing package is a build input failure.
-    pub(super) async fn read(cx: &Cx<'_>, commit: &str) -> Result<Self, Ending> {
+    pub(super) async fn read(
+        cx: &Cx<'_>,
+        repo: &super::source::Repository,
+    ) -> Result<Self, Ending> {
         // Without --full-tree, both pathspecs and results are relative to
         // the project, even when it is one directory of a larger repository.
         let tree = git(
             cx,
+            repo,
             &[
                 "ls-tree",
                 "-rz",
-                commit,
+                &repo.tip,
                 "--",
                 "package.json",
                 "package-lock.json",
@@ -142,7 +151,12 @@ impl Inputs {
         Ok(Self { blobs })
     }
 
-    pub(super) async fn build(self, cx: &Cx<'_>, manifest: &Manifest) -> Result<PathBuf, Ending> {
+    pub(super) async fn build(
+        self,
+        cx: &Cx<'_>,
+        repo: &super::source::Repository,
+        manifest: &Manifest,
+    ) -> Result<PathBuf, Ending> {
         let directory = manifest.static_files.as_ref().map(|s| s.directory.as_str());
         if directory != Some(PUBLIC) {
             return Err(failed("set static.directory to public in manifest.ts"));
@@ -160,7 +174,7 @@ impl Inputs {
         }
         let mut left = INPUT_BYTES;
         for (path, Blob { oid, mode }) in self.blobs {
-            let bytes = git(cx, &["cat-file", "blob", &oid], left).await?;
+            let bytes = git(cx, repo, &["cat-file", "blob", &oid], left).await?;
             left = left.saturating_sub(bytes.len());
             let file = project.join(path);
             fs::create_dir_all(file.parent().ok_or_else(scratch)?).map_err(|_| scratch())?;

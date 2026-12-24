@@ -251,7 +251,7 @@ fn the_walks_harness_signs_in_deploys_and_signs_out_through_a_tls_front_before_t
     let run = deploy_with_env(
         &machine,
         &project.dir,
-        &[],
+        &["--allow-source-upload"],
         &[("VIBE_CA_FILE", tool_ca.as_str())],
     );
     assert_eq!(Deployed::of(&run).application, "greeter");

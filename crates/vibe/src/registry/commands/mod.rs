@@ -3,6 +3,8 @@
 //! same identity and the registry checks again under the write lock.
 
 use std::sync::Arc;
+mod source;
+pub(crate) use source::Push;
 
 use serde::Serialize;
 

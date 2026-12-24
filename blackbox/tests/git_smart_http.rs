@@ -1,10 +1,11 @@
 //! Native Git Smart HTTP against a disposable installation. No Git identity
 //! or repository on the machine participates in these exchanges.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
@@ -15,6 +16,7 @@ use blackbox::http::{Acceptor, Request, User, read_head_lossy};
 use blackbox::people::{alice, dana};
 use blackbox::program::{Finished, run_to_exit};
 use blackbox::sharing::{add, contributors_ok, remove, share_ok, user};
+use blackbox::sql::Sql;
 use blackbox::tool::{Machine, windows_in};
 use blackbox::vm::vm;
 use serde_json::Value;
@@ -29,6 +31,335 @@ fn installation() -> Vm {
         .create_application(APP)
         .expect_status(201);
     vm
+}
+
+// ADR 0007: operate only on this test's installation, with exactly one
+// namespace and one Application. Never follow links out of its data home.
+fn repository(vm: &Vm) -> PathBuf {
+    let root = vm.platform().data_home().canonicalize().unwrap();
+    let mut path = root.join("vibe/git");
+    for _ in 0..2 {
+        assert!(path.canonicalize().unwrap().starts_with(&root));
+        let dirs: Vec<_> = fs::read_dir(&path)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_type().unwrap().is_dir())
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(dirs.len(), 1, "{dirs:?}");
+        path = dirs.into_iter().next().unwrap();
+    }
+    assert_eq!(path.extension().unwrap(), "git");
+    path
+}
+
+fn files(dir: &Path) -> BTreeSet<PathBuf> {
+    let mut found = BTreeSet::new();
+    for item in fs::read_dir(dir).unwrap() {
+        let item = item.unwrap();
+        let kind = item.file_type().unwrap();
+        if kind.is_dir() {
+            found.extend(files(&item.path()));
+        } else {
+            assert!(kind.is_file(), "unexpected link in {}", dir.display());
+            found.insert(item.path());
+        }
+    }
+    found
+}
+
+fn installed(repo: &Path) -> BTreeSet<PathBuf> {
+    files(&repo.join("objects/pack"))
+}
+
+fn fetch_from_scratch(vm: &Vm, sha: &str, contents: &str) {
+    let fresh = Client::new(vm, Some(&dana()));
+    fresh.init();
+    fresh.ok(&["fetch", &url(vm.address()), sha]);
+    assert_eq!(fresh.ok(&["rev-parse", "FETCH_HEAD"]), sha);
+    assert_eq!(fresh.ok(&["show", "FETCH_HEAD:file"]), contents);
+    fresh.ok(&["fsck", "--full", sha]);
+}
+
+#[test]
+fn deferred_push_failures_cannot_accumulate_journals_or_publish_objects() {
+    let vm = installation();
+    let (client, first) = seeded(&vm);
+    let db = Sql::connect(vm.platform().url()).unwrap();
+    // A deferred constraint fails at COMMIT, after staging and inserting
+    // the push record. Sequence advances survive rollback and prove the
+    // test reached that point on each attempt.
+    db.batch(
+        "CREATE SEQUENCE attempts;
+         CREATE FUNCTION refuse_push() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM nextval('attempts'); RAISE EXCEPTION 'disposable push failure'; END $$;
+         DO $$ DECLARE pushes regclass; BEGIN
+           SELECT c.oid::regclass INTO STRICT pushes FROM pg_class c
+           WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'r'
+             AND c.relname LIKE '%push%';
+           EXECUTE format('CREATE CONSTRAINT TRIGGER refuse_push AFTER INSERT ON %s
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_push()', pushes);
+         END $$;",
+    );
+    let repo = repository(&vm);
+    let before = files(&repo);
+    let durable = installed(&repo);
+    let old = audit(&vm, &[(&first, "dana")]);
+    let mut refused = Vec::new();
+    let mut snapshots = Vec::new();
+    for n in 1..=4 {
+        client.ok(&["reset", "--hard", &first]);
+        refused.push(client.commit(&format!("refused {n}")));
+        client.denied(&["push", &url(vm.address()), MAIN]);
+        assert_eq!(
+            db.value("SELECT last_value FROM attempts WHERE is_called"),
+            Some(n.to_string())
+        );
+        assert_eq!(installed(&repo), durable);
+        let now = files(&repo);
+        snapshots.push(now.difference(&before).cloned().collect::<Vec<_>>());
+        client.tip(&vm, &first);
+        assert_eq!(audit(&vm, &[(&first, "dana")]), old);
+    }
+    db.batch("DROP FUNCTION refuse_push() CASCADE");
+    let vm = vm.restart();
+    client.tip(&vm, &first);
+    assert_eq!(audit(&vm, &[(&first, "dana")]), old);
+    let fresh = Client::new(&vm, Some(&dana()));
+    fresh.init();
+    for sha in refused {
+        fresh.denied(&["fetch", &url(vm.address()), &sha]);
+    }
+    client.ok(&["reset", "--hard", &first]);
+    let next = client.commit("accepted");
+    client.ok(&["push", &url(vm.address()), MAIN]);
+    audit(&vm, &[(&next, "dana"), (&first, "dana")]);
+
+    // Git may write a reverse index (.rev) alongside the pack and index.
+    // All three must belong to at most one outstanding pack per attempt.
+    for (index, added) in snapshots.iter().enumerate() {
+        let mut packs = BTreeSet::new();
+        for path in added {
+            assert!(path.starts_with(repo.join("pending")), "{path:?}");
+            packs.insert(path.with_extension(""));
+        }
+        assert!(
+            packs.len() <= 1 && added.len() <= 3,
+            "unpublished files after attempt {}: {added:?}",
+            index + 1
+        );
+    }
+}
+
+#[test]
+fn a_first_initialization_interrupted_after_writing_head_can_be_retried() {
+    let vm = installation();
+    let client = Client::new(&vm, Some(&dana()));
+    client.init();
+    let first = client.commit("first");
+    assert!(client.ok(&["ls-remote", &url(vm.address())]).is_empty());
+    let repo = repository(&vm);
+    let options = vm.options().clone().platform(vm.platform());
+    drop(vm);
+    assert_eq!(
+        fs::read_to_string(repo.join("HEAD")).unwrap().trim(),
+        "ref: refs/heads/main"
+    );
+    for dir in ["objects", "refs"] {
+        fs::remove_dir_all(repo.join(dir)).unwrap();
+    }
+    let vm = Vm::start(&options);
+    client.ok(&["push", &url(vm.address()), MAIN]);
+    client.tip(&vm, &first);
+    audit(&vm, &[(&first, "dana")]);
+    fetch_from_scratch(&vm, &first, "first");
+}
+
+#[derive(Clone, Copy)]
+enum Missing {
+    First,
+    Latest,
+}
+
+fn fail_closed(which: Missing, extension: &str) {
+    let vm = installation();
+    let (client, first) = seeded(&vm);
+    let repo = repository(&vm);
+    let original = installed(&repo);
+    let middle = client.commit("middle");
+    client.ok(&["push", &url(vm.address()), MAIN]);
+    let previous = installed(&repo);
+    // A complete, independent new tree cannot excuse a lost older pack.
+    client.ok(&["switch", "--orphan", "replacement"]);
+    let latest = client.commit("latest");
+    client.ok(&["push", "--force", &url(vm.address()), MAIN]);
+    let all = installed(&repo);
+    let expected = [
+        (latest.as_str(), "dana"),
+        (middle.as_str(), "dana"),
+        (first.as_str(), "dana"),
+    ];
+    let before = audit(&vm, &expected);
+    let reader = Client::new(&vm, Some(&dana()));
+    reader.init();
+    let fetch = capture(&vm, &reader, "git-upload-pack");
+    client.commit("should fail");
+    let write = capture(&vm, &client, "git-receive-pack");
+    let options = vm.options().clone().platform(vm.platform());
+    drop(vm);
+    let missing = match which {
+        Missing::First => original,
+        Missing::Latest => all.difference(&previous).cloned().collect(),
+    };
+    let path = missing
+        .iter()
+        .find(|p| p.extension().unwrap() == extension)
+        .unwrap();
+    // Simulate irrecoverable loss, including any redundant pending link.
+    let name = path.file_name().unwrap();
+    for copy in files(&repo)
+        .into_iter()
+        .filter(|p| p.file_name() == Some(name))
+    {
+        fs::remove_file(copy).unwrap();
+    }
+    let vm = Vm::start(&options);
+    for service in ["git-upload-pack", "git-receive-pack"] {
+        let answer = vm
+            .api_as(&dana())
+            .get(&endpoint(&format!("info/refs?service={service}")));
+        assert!(
+            (400..600).contains(&answer.status),
+            "advertised {service} without {name:?}"
+        );
+    }
+    for (rpc, user) in [(fetch, &reader), (write, &client)] {
+        let answer = rpc.request(&vm, user).send();
+        assert!(
+            (400..600).contains(&answer.status),
+            "served {} without {name:?}",
+            rpc.service
+        );
+    }
+    assert_eq!(audit(&vm, &expected), before);
+    assert!(!path.exists());
+    for retained in all.iter().filter(|p| *p != path) {
+        assert!(retained.exists(), "lost {retained:?}");
+    }
+}
+
+#[test]
+fn lost_latest_pack_stops_discovery_transfer_and_publication() {
+    fail_closed(Missing::Latest, "pack");
+}
+
+#[test]
+fn lost_latest_index_stops_discovery_transfer_and_publication() {
+    fail_closed(Missing::Latest, "idx");
+}
+
+#[test]
+fn lost_older_pack_stops_discovery_transfer_and_publication() {
+    fail_closed(Missing::First, "pack");
+}
+
+#[test]
+fn lost_older_index_stops_discovery_transfer_and_publication() {
+    fail_closed(Missing::First, "idx");
+}
+
+#[test]
+fn a_lost_commit_reply_and_repeated_interruption_during_recovery_keep_all_tips() {
+    let vm = installation();
+    let (client, first) = seeded(&vm);
+    let repo = repository(&vm);
+    let middle = client.commit("middle");
+    client.ok(&["push", &url(vm.address()), MAIN]);
+    let vm = vm.restart();
+    client.tip(&vm, &middle);
+    let prior = installed(&repo);
+    let refs = files(&repo.join("refs"));
+    client.ok(&["switch", "--orphan", "independent"]);
+    let last = client.commit("last");
+    client.ok(&["push", "--force", &url(vm.address()), MAIN]);
+    let expected = [
+        (last.as_str(), "dana"),
+        (middle.as_str(), "dana"),
+        (first.as_str(), "dana"),
+    ];
+    let committed = audit(&vm, &expected);
+    let pair: Vec<_> = installed(&repo).difference(&prior).cloned().collect();
+    assert_eq!(pair.len(), 2);
+    let retention: Vec<_> = files(&repo.join("refs"))
+        .difference(&refs)
+        .cloned()
+        .collect();
+    assert_eq!(retention.len(), 1);
+    let main = repo.join("refs/heads/main");
+    let pending = repo.join("pending/pack");
+    let options = vm.options().clone().platform(vm.platform());
+    drop(vm);
+
+    // Reconstruct the durable states of the same committed transaction:
+    // no links yet, either link alone, both links, then only main still old.
+    // SQL stays untouched. Each restart gets exactly one copy of any file
+    // whose installed link is missing.
+    for (links, retained) in [
+        (&[][..], false),
+        (&["pack"][..], false),
+        (&["idx"][..], false),
+        (&["pack", "idx"][..], false),
+        (&["pack", "idx"][..], true),
+    ] {
+        fs::create_dir_all(&pending).unwrap();
+        for file in &pair {
+            let saved = pending.join(file.file_name().unwrap());
+            if !saved.exists() {
+                fs::hard_link(file, &saved).unwrap();
+            }
+            if !links.contains(&file.extension().unwrap().to_str().unwrap()) {
+                fs::remove_file(file).unwrap();
+            }
+        }
+        if !retained {
+            fs::remove_file(&retention[0]).unwrap();
+        }
+        fs::write(&main, format!("{middle}\n")).unwrap();
+        let vm = Vm::start(&options);
+        client.tip(&vm, &last);
+        assert_eq!(audit(&vm, &expected), committed);
+        assert_eq!(fs::read_to_string(&retention[0]).unwrap().trim(), last);
+        for file in &pair {
+            assert!(
+                file.is_file(),
+                "missing after recovering {links:?}: {file:?}"
+            );
+        }
+        fetch_from_scratch(&vm, &last, "last");
+        drop(vm);
+    }
+    let vm = Vm::start(&options);
+    let next = client.commit("after recovery");
+    client.ok(&["push", &url(vm.address()), MAIN]);
+    let vm = vm.restart();
+    client.tip(&vm, &next);
+    for (sha, text) in [
+        (&first, "first"),
+        (&middle, "middle"),
+        (&last, "last"),
+        (&next, "after recovery"),
+    ] {
+        fetch_from_scratch(&vm, sha, text);
+    }
+    audit(
+        &vm,
+        &[
+            (&next, "dana"),
+            (&last, "dana"),
+            (&middle, "dana"),
+            (&first, "dana"),
+        ],
+    );
 }
 
 fn endpoint(suffix: &str) -> String {
@@ -241,9 +572,9 @@ fn native_push_clone_fetch_force_and_fetch_a_previous_tip_from_a_fresh_repositor
     owner.denied(&["push", &remote, MAIN]);
     owner.ok(&["push", "--force", &remote, MAIN]);
     let expected = [
-        (&new[..], "dana"),
-        (&second[..], "alice"),
-        (&first[..], "dana"),
+        (new.as_str(), "dana"),
+        (second.as_str(), "alice"),
+        (first.as_str(), "dana"),
     ];
     let before = audit(&vm, &expected);
     drop(owner);
@@ -438,17 +769,46 @@ fn simultaneous_updates_from_one_old_tip_publish_exactly_one_new_tip_and_record(
     audit(&vm, &[winner, (&first, "dana")]);
 }
 
-#[test]
-fn a_lost_receive_pack_reply_then_retry_and_restart_keep_ref_and_audit_together() {
-    let vm = installation();
-    let (client, first) = seeded(&vm);
-    let next = client.commit("lost reply");
-    let rpc = capture(&vm, &client, "git-receive-pack");
+fn send_without_reading(vm: &Vm, client: &Client) -> std::net::TcpStream {
+    let rpc = capture(vm, client, "git-receive-pack");
     let mut socket = std::net::TcpStream::connect_timeout(&vm.address(), LIMIT).unwrap();
     socket.set_write_timeout(Some(LIMIT)).unwrap();
     write!(socket, "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/x-git-receive-pack-request\r\nAccept: application/x-git-receive-pack-result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         endpoint(rpc.service), vm.api_host(), client.credential.as_deref().unwrap(), rpc.body.len()).unwrap();
     socket.write_all(&rpc.body).unwrap();
+    socket
+}
+
+#[test]
+fn restart_during_receive_pack_recovers_one_consistent_tip_and_accepts_a_retry() {
+    let vm = installation();
+    let (client, first) = seeded(&vm);
+    let next = client.commit("interrupted publication");
+    // ProcessGuard kills the disposable server. Either side of the commit
+    // is valid; a split between the ref and its record is never valid.
+    let pending = send_without_reading(&vm, &client);
+    let vm = vm.restart();
+    drop(pending);
+    let remote = url(vm.address());
+    let expected = [(next.as_str(), "dana"), (first.as_str(), "dana")];
+    let observed = client.ok(&["ls-remote", &remote, "refs/heads/main"]);
+    if observed == format!("{first}\trefs/heads/main") {
+        audit(&vm, &expected[1..]);
+    } else {
+        client.tip(&vm, &next);
+        audit(&vm, &expected);
+    }
+    client.ok(&["push", &remote, MAIN]);
+    client.tip(&vm, &next);
+    audit(&vm, &expected);
+}
+
+#[test]
+fn a_lost_receive_pack_reply_then_retry_and_restart_keep_ref_and_audit_together() {
+    let vm = installation();
+    let (client, first) = seeded(&vm);
+    let next = client.commit("lost reply");
+    let socket = send_without_reading(&vm, &client);
     // Wait for the reply to be available without consuming it. Otherwise
     // publication could race the two independent observations below.
     socket.set_read_timeout(Some(LIMIT)).unwrap();

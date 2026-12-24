@@ -736,7 +736,7 @@ pub(super) async fn bring_up(
     let body = deploy::body(
         &bundle,
         &manifest,
-        NO_COMMIT,
+        deploy::Source::Local(NO_COMMIT),
         &migrations,
         &BTreeMap::new(),
         // The local run serves its folder from the disk: nothing is sent.
@@ -1110,6 +1110,7 @@ async fn local_version(
         )
         .await),
         Sent::LoadUnavailable
+        | Sent::SourceMissing
         | Sent::Busy
         | Sent::Denied(_)
         | Sent::OwnDatabaseNotServed

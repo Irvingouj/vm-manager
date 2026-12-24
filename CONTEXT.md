@@ -15,7 +15,7 @@ The TypeScript value in an Application's project that names the Application and 
 _Avoid_: Config, bindings file, wrangler file
 
 **Version**:
-One deploy of an Application, kept unchanged: its bundled code, its Declared access and the Git commit it was built from. An Application serves exactly one Version at a time, and going back means serving the previous one.
+One deploy of an Application, kept unchanged: its bundled code, its Declared access and the Git commit named by the deploy. A hosted source receipt verifies that the platform holds that commit for this Application. It does not attest how the bundle was built. An Application serves exactly one Version at a time, and going back means serving the previous one.
 _Avoid_: Release, build, revision, deployment (for the thing; deploy is the act)
 
 **Dashboard**:

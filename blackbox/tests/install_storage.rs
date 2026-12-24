@@ -697,7 +697,7 @@ fn storage_mounted_read_write_the_file_a_request_puts_is_on_the_host_and_answere
     let run = deploy_with_env(
         &machine,
         &project.dir,
-        &[],
+        &["--allow-source-upload"],
         &[("VIBE_CA_FILE", at.tool_ca_file())],
     );
     if run.code != Some(0) {
@@ -874,7 +874,7 @@ export default defineApp(manifest, {
     let run = deploy_with_env(
         &machine,
         &project.dir,
-        &[],
+        &["--allow-source-upload"],
         &[("VIBE_CA_FILE", at.tool_ca_file())],
     );
     assert_eq!(Deployed::of(&run).application, "recovery");

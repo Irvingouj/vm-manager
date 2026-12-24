@@ -214,7 +214,7 @@ fn a_project_whose_code_uses_no_relation_that_became_unreachable_deploys_with_th
         READS_INCIDENTS_TS,
     );
     assert!(schema_of(&project.dir).contains("pgTable(\"payroll\""));
-    let first = Deployed::of(&deploy(&machine, &project.dir, &[]));
+    let first = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
     assert_eq!(first.version, 1);
     let api = s.vm.api_as(&dana().in_groups(&[BUILDERS]));
     let recorded = api
@@ -228,7 +228,7 @@ fn a_project_whose_code_uses_no_relation_that_became_unreachable_deploys_with_th
     s.db.superuser()
         .batch(&format!("REVOKE SELECT ON payroll FROM {}", read.role));
     let now = fingerprint_now(&s);
-    let second = Deployed::of(&deploy(&machine, &project.dir, &[]));
+    let second = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
     let pulled = second.pulled_of(DEVOPS);
     assert_eq!(pulled["changed"], json!(true), "{pulled}");
     let note = second.notes_for("structure-updated");
@@ -258,7 +258,7 @@ fn a_project_whose_code_uses_a_relation_that_became_unreachable_fails_the_check_
         "uses-payroll-board",
         READS_PAYROLL_TS,
     );
-    Deployed::of(&deploy(&machine, &project.dir, &[]));
+    Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
     commit_all(&project.dir, "deployed");
     let api = s.vm.api_as(&dana().in_groups(&[BUILDERS]));
     let versions_before = api.versions("uses-payroll-board");
@@ -303,7 +303,7 @@ fn a_project_pulled_before_with_nothing_unreachable_pulls_the_same_bytes_again()
         READS_PAYROLL_TS,
     );
     let before = schema_of(&project.dir);
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &[]));
+    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--allow-source-upload"]));
     assert_eq!(
         deployed.pulled,
         vec![json!({ "resource": DEVOPS, "changed": false, "files": [] })],
