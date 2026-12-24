@@ -14,9 +14,19 @@ These are the notes of changes on `main` that no release has shipped yet. When t
 
 New projects made with the default `vibe new` template have a mobile layout, light and dark colours, and a reminder to edit `src/index.ts`. Existing projects and the Vite starter are unchanged.
 
+## Builders: own database migrations
+
+All pending migrations in a Version share 45 seconds, including time spent waiting for locks. If time runs out before commit, `vibe deploy` reports `migration-timed-out` (HTTP 422). The previous Version keeps serving. Check for lock waits and slow statements before trying again.
+
+If deployment stops after the database commits but before the platform records the Version, send the same Version again. The platform checks the migration record and skips migrations that already committed.
+
 ## Administrator guide
 
 The website's update instructions now link directly to the relevant backup, verification and Storage sections.
+
+When upgrading an installation that predates own databases, start with `VIBE_SECRET_KEY` configured. The platform creates an empty own database for each Application whose Versions all predate that feature and have no migrations. An interrupted setup resumes at the next start.
+
+If Postgres rejects an own database's runtime password, the platform restores the stored password and retries login once within the original connection deadline. This leaves shared database logins unchanged. Restrict network access to Postgres to the platform and trusted operators: a password the runtime role sets for itself can be used by anyone who knows it and can reach Postgres until it is replaced.
 
 ## Larger text on narrow screens
 

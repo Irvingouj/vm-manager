@@ -94,7 +94,10 @@ fn two_pending_migrations_share_one_45_second_limit() {
     let reply = request.send();
     let elapsed = started.elapsed();
     assert_api_error(&reply, 422, "migration-timed-out");
-    assert!(elapsed >= Duration::from_secs(45), "ended after {elapsed:?}");
+    assert!(
+        elapsed >= Duration::from_secs(45),
+        "ended after {elapsed:?}"
+    );
     let error = &reply.json()["error"];
     assert!(
         error["message"].as_str().is_some_and(|m| m.contains("45")),

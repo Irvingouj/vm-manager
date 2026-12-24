@@ -102,7 +102,11 @@ fn startup_provisions_only_applications_with_exclusively_pre_step_three_versions
         assert!(versions() == before, "startup changed a Version");
         assert_eq!(own.version_numbers("legacy"), [1, 2]);
         assert_eq!(own.serving(&alice(), "legacy"), 1);
-        let (_, answer) = own.one(&alice(), "legacy", &own_query("application", "SELECT 1 AS n"));
+        let (_, answer) = own.one(
+            &alice(),
+            "legacy",
+            &own_query("application", "SELECT 1 AS n"),
+        );
         assert_rows(&answer, &["n"], &json!([[1]]), "the legacy own database");
         let (_, answer) = own.one(
             &alice(),
@@ -126,4 +130,106 @@ fn startup_provisions_only_applications_with_exclusively_pre_step_three_versions
     let own = stop(own).start();
     assert_eq!(databases(), provisioned);
     check(&own);
+}
+
+#[test]
+fn startup_resumes_only_interrupted_legacy_provisioning() {
+    let postgres = PrivatePostgres::start().unwrap();
+    let platform = Platform::on(&postgres, "vm_resume");
+    let own = Own::start_with(&VmOptions::new().memory_cap_mib(768).platform(&platform));
+    let state = Sql::connect(platform.url()).unwrap();
+    for name in ["legacy", "later", "migrated"] {
+        own.create(name);
+        own.send_ok(name, &[]);
+    }
+    own.send_ok(
+        "migrated",
+        &[Migration::new(
+            "0000_marker",
+            &[
+                "CREATE TABLE marker (n integer);",
+                "INSERT INTO marker VALUES (42);",
+            ],
+        )],
+    );
+    let stopped = stop(own);
+    // Model a stop after database creation but before publishing readiness.
+    // Even the old Application with migrations must be left alone.
+    state.batch(
+        "UPDATE applications SET created_at = '2000-01-01' WHERE name <> 'later';
+         UPDATE versions SET created_at = '2000-01-02' WHERE application_id IN
+            (SELECT id FROM applications WHERE name <> 'later');
+         UPDATE own_databases SET ready = false",
+    );
+    let versions = || state.batch("SELECT v::text FROM versions v ORDER BY application_id, number");
+    let before = versions();
+    assert_eq!(before.len(), 4);
+    let databases = || {
+        state.batch(
+            "SELECT datname, oid FROM pg_database WHERE starts_with(datname, 'vm_resume_app_')
+         ORDER BY datname",
+        )
+    };
+    let original = databases();
+    assert_eq!(original.len(), 3);
+    let ready = || {
+        state.batch(
+            "SELECT a.name FROM applications a JOIN own_databases o ON o.application_id = a.id
+         WHERE o.ready ORDER BY a.name",
+        )
+    };
+    assert!(ready().is_empty());
+    let untouched = || {
+        state.batch(
+            "SELECT o::text, r.rolpassword FROM applications a
+         JOIN own_databases o ON o.application_id = a.id
+         JOIN pg_authid r ON r.rolname = 'vm_resume_app_' || a.id || '_runtime'
+         WHERE a.name <> 'legacy' ORDER BY a.name",
+        )
+    };
+    let others = untouched();
+    assert_eq!(others.len(), 2);
+    assert!(others.iter().all(|row| row[1].is_some()));
+    let migrated = state
+        .value("SELECT 'vm_resume_app_' || id FROM applications WHERE name = 'migrated'")
+        .unwrap();
+    let check = |own: &Own| {
+        assert!(
+            untouched() == others,
+            "startup changed unrelated records or runtime credentials"
+        );
+        assert_eq!(ready(), vec![vec![Some("legacy".to_owned())]]);
+        assert_eq!(databases(), original);
+        assert!(versions() == before, "startup changed a Version");
+        let app = Sql::connect(&postgres.url(&migrated)).unwrap();
+        assert_eq!(
+            app.batch("SELECT n FROM marker"),
+            vec![vec![Some("42".to_owned())]]
+        );
+        assert_eq!(own.serving(&alice(), "legacy"), 1);
+        let (_, answer) = own.one(
+            &alice(),
+            "legacy",
+            &own_query("application", "SELECT 1 AS n"),
+        );
+        assert_rows(&answer, &["n"], &json!([[1]]), "the resumed own database");
+    };
+    let own = stopped.start();
+    check(&own);
+    let legacy_verifier = || {
+        state
+            .value(
+                "SELECT r.rolpassword FROM applications a
+         JOIN pg_authid r ON r.rolname = 'vm_resume_app_' || a.id || '_runtime'
+         WHERE a.name = 'legacy'",
+            )
+            .expect("the resumed runtime role has a password")
+    };
+    let restored = legacy_verifier();
+    let own = stop(own).start();
+    check(&own);
+    assert!(
+        legacy_verifier() == restored,
+        "a ready role was reset again"
+    );
 }

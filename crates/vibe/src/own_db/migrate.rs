@@ -795,7 +795,7 @@ async fn within<T>(
     tokio::time::timeout(CANCEL_GRACE, cancel.cancel_query(NoTls))
         .await
         .ok();
-    let _ = tokio::time::timeout(CANCEL_GRACE, work).await;
+    drop(tokio::time::timeout(CANCEL_GRACE, work).await);
     None
 }
 

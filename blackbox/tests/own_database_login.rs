@@ -323,7 +323,11 @@ fn a_shared_database_password_is_never_restored() {
     ));
     let changed = verifier(&admin, role);
     let (response, answer) = s.query(&alice().in_groups(&[READERS]), APP, &ask("SELECT 1 AS n"));
-    check_private(&s.vm, &response, &[s.db.reader.password(), &drift, &changed]);
+    check_private(
+        &s.vm,
+        &response,
+        &[s.db.reader.password(), &drift, &changed],
+    );
     assert_error_kind(&answer, "unavailable", "shared login failed");
     assert!(changed == verifier(&admin, role));
 }

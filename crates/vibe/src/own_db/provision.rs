@@ -13,8 +13,8 @@ use crate::credentials::{
 use crate::executor::{Repair, RuntimeLogin};
 use crate::log;
 use crate::platform_db::{
-    Client, Connection, DbError, FromRow, Ident, Literal, PlatformDatabase, SearchPath, Verbatim, sql,
-    statement_timeout,
+    Client, Connection, DbError, FromRow, Ident, Literal, PlatformDatabase, SearchPath, Verbatim,
+    sql, statement_timeout,
 };
 
 use super::known::{FACTS, Facts, Known, Names, REPLACEMENT_EVERY, Secret};
