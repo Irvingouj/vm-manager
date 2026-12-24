@@ -150,26 +150,28 @@ impl Installation {
             listener,
             tls,
             mut watching,
-            writer,
-            usage_writer,
-            follower,
+            // Keep these tasks alive through worker shutdown. Locals drop in reverse order.
+            follower: _follower,
+            usage_writer: _usage_writer,
+            writer: _writer,
         } = serving;
-        let scheduler = crate::scheduler::start(Arc::clone(&installed));
-        server::serve_until(
-            vec![listener],
-            Arc::new(crate::hosts::Hosts::new(Arc::clone(&installed))),
-            server::Limits::default(),
-            tls,
-            stop,
-        )
-        .await;
-        drop(scheduler);
+
+        {
+            let _scheduler = crate::scheduler::start(Arc::clone(&installed));
+
+            server::serve_until(
+                vec![listener],
+                Arc::new(crate::hosts::Hosts::new(Arc::clone(&installed))),
+                server::Limits::default(),
+                tls,
+                stop,
+            )
+            .await;
+        }
+
         installed.ingress().stop(SERVER_STOP_WAIT).await;
         watching.shutdown().await;
         workers.stop().await;
-        drop(writer);
-        drop(usage_writer);
-        drop(follower);
         Ok(())
     }
 
