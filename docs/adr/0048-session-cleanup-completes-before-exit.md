@@ -67,10 +67,25 @@ the record and is never replaced by supervisor status.
 
 Within `tool::mcp::supervisor`, `record.rs` owns the shared fixed terminal
 codec, partial-record accumulator and expected-exit mapping,
+`linux/control.rs` owns validation and I/O of the private control input,
 `linux/child.rs` owns the child-side subreaper lifecycle, `linux/parent.rs`
 owns the MCP's reentry-safe supervisor handle, and `unsupported.rs` is the
 non-Linux refusal boundary; `CleanupFailure` and the shared deadline helper
 `within` live in `supervisor/mod.rs`.
+
+On Linux the supervisor validates standard input before any side effect: it
+must be a connected `AF_UNIX` `SOCK_STREAM` socket, checked with safe
+`rustix` socket queries. A pipe, regular file, terminal, or unconnected,
+listening, non-Unix or non-stream socket exits nonzero without reading or
+writing input, changing its flags, spawning the CLI or emitting a record.
+Only after validation does the supervisor duplicate the input with
+close-on-exec (`F_DUPFD_CLOEXEC`) and set nonblocking on that validated
+duplicate; the control socket stays out of the CLI, guard, tools and
+Postgres. Control bytes are read directly from a Tokio `UnixStream` read half
+(no blocking stdin thread), the fixed terminal record is written through its
+write half with an explicit bounded timeout, and the write half is closed
+after the send. A send timeout or error exits failure and never confirms
+cleanup.
 
 The supervisor enables `PR_SET_CHILD_SUBREAPER` for itself, reaps every
 child with `waitpid(-1, WNOHANG)` in bounded rounds on `SIGCHLD` (including

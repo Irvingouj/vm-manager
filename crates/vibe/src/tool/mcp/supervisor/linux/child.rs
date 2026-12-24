@@ -8,10 +8,11 @@ use std::process::ExitCode;
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
+use tokio::net::unix::OwnedWriteHalf;
 
-use super::super::record::{CleanupCompletion, CliCompletion, STOP_BYTE, TerminalRecord};
+use super::super::record::{CleanupCompletion, CliCompletion, TerminalRecord};
 use super::super::within;
+use super::control::{self, ControlRead};
 use super::{CLEANUP_WAIT, SUPERVISED_CHILD_ARGUMENT, SUPERVISED_PARENT_ARGUMENT};
 
 /// Installs the kernel parent-death signal for a CLI started by the hidden
@@ -44,20 +45,25 @@ pub fn install_supervised_child(expected_parent: Option<u32>) -> bool {
     getppid() == Some(expected)
 }
 
-/// Runs the hidden per-command supervisor entry.
+/// Runs the hidden per-command supervisor entry. Invalid control input is
+/// refused before the runtime starts, the CLI spawns, or any record is sent.
 pub fn run_process_supervisor(grace: Duration, command: Vec<String>) -> ExitCode {
+    let control = match control::validated_control_stdin() {
+        Ok(control) => control,
+        Err(_) => return ExitCode::FAILURE,
+    };
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     else {
-        return finish_supervisor(TerminalRecord {
-            cli: CliCompletion::StartFailed,
-            cleanup: CleanupCompletion::Confirmed,
-        });
+        return ExitCode::FAILURE;
     };
-    let result = runtime.block_on(supervise(grace, command));
-    runtime.shutdown_timeout(Duration::from_millis(0));
-    result
+    runtime.block_on(async move {
+        let Ok(control) = tokio::net::UnixStream::from_std(control) else {
+            return ExitCode::FAILURE;
+        };
+        supervise(grace, command, control).await
+    })
 }
 
 /// Most children reaped in one round before the supervisor checks deadlines
@@ -79,14 +85,6 @@ enum ReapRound {
     More,
     NoChildren,
     Failed,
-}
-
-/// What the one control read returned.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ControlRead {
-    Stop,
-    Closed,
-    Error,
 }
 
 /// The supervisor's control-connection lifecycle.
@@ -206,58 +204,67 @@ fn spawn_cli(command: &[String]) -> io::Result<rustix::process::Pid> {
         .ok_or_else(|| io::Error::other("the supervised command has no process id"))
 }
 
-async fn supervise(grace: Duration, command: Vec<String>) -> ExitCode {
+async fn supervise(
+    grace: Duration,
+    command: Vec<String>,
+    control: tokio::net::UnixStream,
+) -> ExitCode {
     use rustix::process::{Pid, Signal, kill_process, kill_process_group, set_child_subreaper};
     use tokio::signal::unix::{SignalKind, signal};
 
+    let (mut control_read, mut control_write) = control.into_split();
     if command.is_empty() {
-        return finish_supervisor(TerminalRecord {
-            cli: CliCompletion::StartFailed,
-            cleanup: CleanupCompletion::Confirmed,
-        });
+        return finish_supervisor(
+            &mut control_write,
+            TerminalRecord {
+                cli: CliCompletion::StartFailed,
+                cleanup: CleanupCompletion::Confirmed,
+            },
+        )
+        .await;
     }
     if set_child_subreaper(Some(Pid::INIT)).is_err()
         || rustix::process::child_subreaper().ok().flatten() != Some(Pid::INIT)
     {
-        return finish_supervisor(TerminalRecord {
-            cli: CliCompletion::StartFailed,
-            cleanup: CleanupCompletion::Confirmed,
-        });
+        return finish_supervisor(
+            &mut control_write,
+            TerminalRecord {
+                cli: CliCompletion::StartFailed,
+                cleanup: CleanupCompletion::Confirmed,
+            },
+        )
+        .await;
     }
     let mut child_events = match signal(SignalKind::child()) {
         Ok(events) => events,
         Err(_) => {
-            return finish_supervisor(TerminalRecord {
-                cli: CliCompletion::StartFailed,
-                cleanup: CleanupCompletion::Confirmed,
-            });
+            return finish_supervisor(
+                &mut control_write,
+                TerminalRecord {
+                    cli: CliCompletion::StartFailed,
+                    cleanup: CleanupCompletion::Confirmed,
+                },
+            )
+            .await;
         }
     };
     let cli_pid = match spawn_cli(&command) {
         Ok(pid) => pid,
         Err(_) => {
-            return finish_supervisor(TerminalRecord {
-                cli: CliCompletion::StartFailed,
-                cleanup: CleanupCompletion::Confirmed,
-            });
+            return finish_supervisor(
+                &mut control_write,
+                TerminalRecord {
+                    cli: CliCompletion::StartFailed,
+                    cleanup: CleanupCompletion::Confirmed,
+                },
+            )
+            .await;
         }
     };
     let mut tree = SupervisedTree::new(cli_pid);
     let mut reaping_more = matches!(tree.reap_round(), ReapRound::More);
 
-    let control = async {
-        let mut stdin = tokio::io::stdin();
-        let mut bytes = [0u8; 8];
-        loop {
-            match stdin.read(&mut bytes).await {
-                Ok(0) => return ControlRead::Closed,
-                Ok(1) if bytes.first() == Some(&STOP_BYTE) => return ControlRead::Stop,
-                Ok(_) => return ControlRead::Error,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => return ControlRead::Error,
-            }
-        }
-    };
+    let control = control::read_control(&mut control_read);
     tokio::pin!(control);
     let mut control_state = ControlState::Open;
     let mut phase = Phase::Running;
@@ -343,7 +350,9 @@ async fn supervise(grace: Duration, command: Vec<String>) -> ExitCode {
     } else {
         CleanupCompletion::Confirmed
     };
-    finish_supervisor(TerminalRecord { cli, cleanup })
+    let exit = finish_supervisor(&mut control_write, TerminalRecord { cli, cleanup }).await;
+    drop(control_write);
+    exit
 }
 
 async fn wait_until(deadline: Option<tokio::time::Instant>) {
@@ -353,30 +362,11 @@ async fn wait_until(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-/// Reads the hidden supervisor entry's one-byte control request and writes
-/// no terminal record until the CLI's whole tree is done.
-fn write_terminal(record: TerminalRecord) -> bool {
-    let bytes = record.encode();
-    let mut rest = bytes.get(..).unwrap_or_default();
-    let stdin = std::io::stdin();
-    while !rest.is_empty() {
-        match rustix::io::write(&stdin, rest) {
-            Ok(0) => return false,
-            Ok(n) => {
-                let Some(tail) = rest.get(n..) else {
-                    return false;
-                };
-                rest = tail;
-            }
-            Err(rustix::io::Errno::INTR) => {}
-            Err(_) => return false,
-        }
-    }
-    true
-}
-
-fn finish_supervisor(record: TerminalRecord) -> ExitCode {
-    if !write_terminal(record) {
+/// Writes the one bounded terminal record after the CLI's whole tree is done,
+/// then the caller drops the write half so MCP sees EOF. A failed or timed-out
+/// send is an explicit failure, never confirmation of success.
+async fn finish_supervisor(writer: &mut OwnedWriteHalf, record: TerminalRecord) -> ExitCode {
+    if !control::send_terminal(writer, record).await {
         return ExitCode::FAILURE;
     }
     ExitCode::from(record.expected_exit().code())

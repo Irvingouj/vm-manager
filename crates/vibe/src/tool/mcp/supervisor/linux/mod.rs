@@ -2,6 +2,7 @@
 //! MCP parent-side owner of one supervisor process.
 
 mod child;
+mod control;
 mod parent;
 
 use std::time::Duration;
