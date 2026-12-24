@@ -59,6 +59,17 @@ invocation. These data establish a consecutive-execution effect only.
 They cannot predict savings on an isolated write from changing a plan
 or function definition. No such change was tested.
 
+## Independent repeat
+
+**Verified on the same machine.** A [second run](history-capture-repeat-independent.log)
+used the same probe with a separate output path and a prebuilt debug `vibe`
+via `VIBE_BIN`. Each of the 42 measured UPDATEs called each monitored
+function once. The first verification was again the slowest in all 14
+rounds. Median verification times in execution order were 143.112, 41.347
+and 31.069 µs with no extra connections and 129.463, 37.518 and 28.611 µs
+with 24 extra connections. The runs agree on the cost of the first call
+relative to later calls. They do not isolate its cause.
+
 ## Design
 
 [Replay source](history-capture-repeat.rs) · [Raw observations](history-capture-repeat.log)
