@@ -477,7 +477,20 @@ env.VM.invoke("query",   { resource: "devops", sql, params })          // as bef
 - **Acting as the Application is only for the own database.** `as: "application"` with a `resource` is refused with `not-own-database` (`refusal.resource` names it), whatever is declared or granted: Grants are held by Users. It is checked right after `no-request`, before anything about the Resource.
 - Everything else is as on a shared database: `query` runs in a read-only transaction and `execute` in a read-write one, as the runtime role; one statement; the statement check; the limits; the answers and errors; a connection returned only clean.
 - The identity label has a fourth setting, `vm.actor`: `user` or `application`. `vm.user` is the User in flight for both actors. It stays a label here too; what cannot be forged is `vm.identity()` ("Identity and Change history in the own database").
-- Before an Application's first Version there is no own database; there is also no Version to serve, so no operation can reach that state.
+- Before the first deployment attempt there is no own database. A failed
+  first attempt may leave one under that Application id. Until a Version
+  is recorded there is no Application code to serve.
+- If Postgres creates the own database but the platform loses the reply,
+  or installation commits in the own database but publishing readiness
+  and the form fails, the failed attempt records no Version and runs no
+  Application migration. Release the setup locks. Retrying the deployment,
+  including after a restart, uses the same database and roles, finishes
+  setup, and applies the pending migration once. A restart alone must not
+  publish an unfinished first deployment.
+- On expiry, reclaim an unfinished own database even if the `vm` schema
+  was never installed. Close its logins, drain any existing outbox and
+  keep the name reserved until the database is gone. A replacement with
+  the same name can deploy with a fresh database and fresh roles.
 - At startup with the installation key, provision an empty own database for an Application whose Versions all predate platform structure step 3 (which introduced own databases), with empty migration lists and no existing own database record. Preserve its Versions and serving selection. Resume an interrupted provisioning at the next start. Never infer an empty database from a missing record for a later Version or one with migrations.
 - If `vibe serve` fails before listening in the test rig, include a bounded tail of the server log from the Postgres instance selected for that platform database, including a private fixture. Mask credentials and omit SQL statements and parameters from this diagnostic.
 
