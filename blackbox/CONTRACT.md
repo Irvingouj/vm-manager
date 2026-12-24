@@ -5935,6 +5935,7 @@ Choices made by the agent for this ticket:
   Application's Versions, including Group Contributors. Sharing alone gives
   no access. Both commands accept `--json` (the API answer) and otherwise
   describe the same findings in words, including breaking changes and gaps.
+- A named Application report binds its first authorization, findings, details and final permission recheck to one live Application id. A same-name replacement never contributes findings, even when the asker may read the replacement; the original request then gets `404 not-found`. Current permission loss on the same id refuses the response, and restoring permission lets a fresh request read it. Platform administrators keep the global and named reports, and paging and refusal order are unchanged.
 - A successful shared database pull by any User records the visible structure
   durably, including a deploy's pull. Compare the last successful observation
   with the fingerprint recorded for each declared Postgres Resource of the
