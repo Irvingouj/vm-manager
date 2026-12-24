@@ -1,7 +1,7 @@
 //! The walk's Operation log expectations and assertions: reading the log
 //! through the real tool as Ada with each raw page audited before parsing,
 //! and verifying the exact multiset of entries for every known gateway
-//! request, both structure pulls and the fixture's no-request entries.
+//! request, all three structure pulls and the fixture's no-request entries.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -226,12 +226,14 @@ pub fn verify(entries: &[Value], expectations: &Expectations<'_>) -> LogSummary 
         }
     }
 
-    // Pulls made by the tool: the explicit pull in step 3 and the deploy's
-    // pull in step 5. They have no Application or Version.
+    // Pulls made by the tool: the explicit pull in step 3, the unapproved
+    // deploy attempt's pull during its checks in step 5, and the approved
+    // deploy's pull in step 5. The source-target preview does not pull. They
+    // have no Application or Version.
     assert_eq!(
         pulls.len(),
-        2,
-        "expected exactly the two structure pulls' entries (step 3 and deploy step 5), got {pulls:?}"
+        3,
+        "expected exactly the three structure pulls' entries (explicit step 3 pull, unapproved step 5 deploy pull, approved step 5 deploy pull), got {pulls:?}"
     );
     let mut pull_request_ids: Vec<&str> = Vec::with_capacity(pulls.len());
     for pull in &pulls {

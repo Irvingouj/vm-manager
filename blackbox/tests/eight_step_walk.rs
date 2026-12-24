@@ -73,8 +73,8 @@ fn one_installation_from_setup_to_the_operation_log() {
         "expected the exact gateway Operation log entries to be checked"
     );
     assert_eq!(
-        completed.summary.pull_entries, 2,
-        "expected both structure pull entries to be checked"
+        completed.summary.pull_entries, 3,
+        "expected all three structure pull entries to be checked"
     );
     assert_eq!(
         completed.summary.no_request_entries, 4,
