@@ -662,6 +662,24 @@ fn deletion_restore_and_name_reuse_never_touch_the_external_repository() {
     // id. The new Application must be hosted until explicitly bound.
     let vm = expire_and_restart(vm, APP);
     let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let sql = platform_sql(&vm);
+    blackbox::wait::until(
+        "previously bound name is available for creation",
+        WAIT,
+        Duration::from_millis(100),
+        || {
+            sql.value("SELECT id FROM applications WHERE name='board'")
+                .is_none()
+                .then_some(())
+        },
+    );
+    let absent = Builder::new(&vm, &remote, &project);
+    refused(&absent.approved("deploy", &approval));
+    assert!(
+        sql.value("SELECT id FROM applications WHERE name='board'")
+            .is_none()
+    );
+    assert_eq!(remote.front.accepted(), before);
     create_when_free(|| api.create_application(APP));
     assert_ne!(id_of(&vm), id);
     let replacement = Builder::new(&vm, &remote, &project);

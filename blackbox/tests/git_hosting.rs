@@ -272,6 +272,51 @@ fn root_deploy_and_push_each_need_explicit_source_consent() {
 }
 
 #[test]
+fn recreated_project_has_a_distinct_upload_target_and_no_previous_receipts() {
+    use blackbox::admin;
+    let vm = admin::start();
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    owner.create_application(APP).expect_status(201);
+    let target = |vm: &Vm| {
+        vm.api_as(&dana().in_groups(&[BUILDERS]))
+            .get(&format!("/v1/applications/{APP}/pushes"))
+            .expect_status(200)
+            .json()
+    };
+    let empty = target(&vm);
+    let project = deploy_project("receipt-lifetime", APP);
+    deploy(&signed_in(&vm), &project.dir, &[UPLOAD]).ok_json();
+    let version = owner.get_version(APP, 1).expect_status(200).json();
+    let mut body = version_body_with_migrations(
+        &blackbox::fixture_bundle(blackbox::sharing::TRACED),
+        &[],
+        &[],
+    );
+    body["git_commit"] = version["git_commit"].clone();
+    body["hosted_receipt"] = version["source"]["receipt"].clone();
+    assert!(body["hosted_receipt"].is_string());
+    admin::delete(&owner, APP);
+    admin::restore(&vm, APP);
+    owner.send_version(APP, &body).expect_status(201);
+    admin::delete(&owner, APP);
+    let vm = admin::restart_after_expiry(vm, APP);
+    let current = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    admin::create_when_free(|| current.create_application(APP));
+    let new_empty = target(&vm);
+    let check = || {
+        assert!((400..500).contains(&current.send_version(APP, &body).status));
+        assert!(current.versions(APP).is_empty());
+    };
+    check();
+    push(&signed_in(&vm), &project.dir, &[UPLOAD]).ok_json();
+    check();
+    assert_ne!(
+        empty, new_empty,
+        "the CLI cannot distinguish the two empty targets"
+    );
+}
+
+#[test]
 fn the_receipt_matches_the_application_commit_and_user_before_migrations() {
     let vm = vm();
     let machine = signed_in(&vm);

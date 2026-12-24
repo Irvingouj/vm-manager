@@ -5953,6 +5953,15 @@ Choices made by the agent for this ticket:
 
 ### Hosted source, chosen by the agent
 
+- Source operations negotiated for one Application cannot write to a
+  replacement with the same name. This holds even for the same Contributor
+  and identical starting tips (including two empty repositories). Refuse
+  an old tool upload, a previously negotiated Smart HTTP receive-pack and
+  an old Version receipt, including after an attempted replay of the upload.
+  Leave the replacement's refs, push history and Versions unchanged. An
+  approval for an existing Application must never create a missing one.
+  Restoring the original Application preserves its identity: with current
+  standing and an unchanged starting tip, the operation can proceed.
 - `vibe deploy` and `vibe push` each require `--allow-source-upload` for
   this invocation. Otherwise exit 3, `source-upload-confirmation-required`,
   before creating an Application or publishing anything. Ask the Builder

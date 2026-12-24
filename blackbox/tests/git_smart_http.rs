@@ -810,6 +810,46 @@ fn assert_reclaimed(vm: &Vm, db: &Sql, repo: &Path) {
 }
 
 #[test]
+fn same_owner_restores_the_original_remote_but_recreation_needs_a_new_one() {
+    let vm = with_application(admin::start());
+    let db = admin::platform_sql(&vm);
+    let original = application_id(&db);
+    let owner = vm.api_as(&dana());
+    let (writer, first) = seeded(&vm);
+    admin::delete(&owner, APP);
+    admin::restore(&vm, APP);
+    assert_eq!(application_id(&db), original);
+    writer.tip(&vm, &first);
+    let shared = writer.commit("shared base");
+    writer.ok(&["push", &url(vm.address()), MAIN]);
+    let path = endpoint("");
+    admin::delete(&owner, APP);
+    let vm = admin::restart_after_expiry(vm, APP);
+    let current = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    admin::create_when_free(|| current.create_application(APP));
+    assert_ne!(application_id(&db), original);
+    // Same account and same starting commit, with a fresh negotiation for
+    // the replacement. Only the disposable test listener's port changed.
+    writer.ok(&["push", &url(vm.address()), MAIN]);
+    writer.tip(&vm, &shared);
+    writer.commit("work for the original project");
+    let saved = format!("http://{}{}", vm.address(), path);
+    assert!(vm.address().ip().is_loopback());
+    let result = writer.git(&["push", &saved, MAIN]);
+    let pushes = current
+        .get(&format!("/v1/applications/{APP}/pushes"))
+        .expect_status(200)
+        .json();
+    assert_eq!(
+        pushes["pushes"].as_array().unwrap().len(),
+        1,
+        "saved remote: {:?}",
+        result.status
+    );
+    assert!(!result.status.unwrap().success());
+}
+
+#[test]
 fn expiry_reclaims_only_the_deleted_id_and_reuse_cannot_fetch_its_objects() {
     let vm = with_application(admin::start());
     let (old, sha) = seeded(&vm);
