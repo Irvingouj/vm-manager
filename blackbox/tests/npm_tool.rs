@@ -20,6 +20,33 @@ fn offline_postgres_bin() -> String {
         .unwrap()
 }
 
+fn npm_tool_folders(mode: &str) {
+    let tests = program::manifest_dir();
+    let mut driver = Command::new("node");
+    driver
+        .current_dir(tests.parent().unwrap())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .arg(tests.join("fixtures/npm_tool_windows_folders.mjs"))
+        .arg(mode)
+        .arg(package_version());
+    let result = program::run_to_exit(driver, Duration::from_secs(180)).unwrap();
+    assert!(
+        result.status.is_some_and(|status| status.success()),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn npm_launcher_supplies_windows_user_folder_defaults() {
+    npm_tool_folders("windows");
+}
+
+#[test]
+fn npm_launcher_passes_windows_variables_unchanged_on_posix() {
+    npm_tool_folders("posix");
+}
+
 #[test]
 fn offline_install_runs_only_the_matching_native_tool() {
     let mut local = Local::new_with_bin(offline_postgres_bin());
