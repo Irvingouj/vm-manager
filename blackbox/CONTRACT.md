@@ -822,6 +822,12 @@ For an Application the platform numbers `n`, with `<p>` the platform database's 
 - The current own database form is 7. A new database starts in this form. Upgrades from forms 4, 5 and 6 compare against the previous committed baseline before installing capture. If an earlier program committed an upgrade in the own database but failed to publish it, use its checkpoint for that source form and retain any outstanding outside changes. Repair incomplete capture even if form 5 already saved its incomplete state as the baseline. The platform cannot infer an earlier change from a lost baseline or recover row changes for which no history was recorded. Preserve the entries that do exist.
 - An upgrade waiting for the migration lock observes the preceding holder's committed changes when it acquires the lock. This includes a new table that needs capture. Publication must not replace a newer baseline with an older one or report the same outside change twice.
 - For a single own database operation outside an explicit transaction, waiting for the transaction key uses the same statement budget as running the operation. A slow key lookup leaves only the remaining time for the statement. An explicit begin retains its single deadline.
+- For an explicit own database `tx.begin`, the statement budget includes
+  obtaining the transaction key and attaching the identity. Replacing a
+  stale pooled connection, including authentication, uses only the time
+  left from the same begin. Expiry returns `unavailable` and records one
+  failed begin without a transaction id. Release the failed connection
+  and its place. A subsequent request can begin on a fresh connection.
 - The transaction key identifies the backend, transaction and transaction start. In a read-write transaction, even one that writes no rows, it uses the top-level `xid8` allocated during setup. In a read-only transaction it still uses the virtual transaction id and allocates no permanent transaction id. The key remains stable across statements, nested calls and savepoint rollback, including in migrations. The check before commit still applies.
 
 ### What a migration cannot do
