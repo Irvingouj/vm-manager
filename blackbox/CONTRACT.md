@@ -6509,6 +6509,10 @@ interrupted before its first committed push, remain retryable.
   capabilities and `no-new-privileges`. The runtime image includes Git,
   its required local helpers and libraries, and `/usr/bin/prlimit`.
   No shell, remote helper or package manager is required at runtime.
+  Keep the Debian copyright file for each added package under
+  `/usr/share/doc/<package>/copyright`: `git`, `util-linux`,
+  `libpcre2-8-0`, `zlib1g` and `libsmartcols1`. Keep each package's path
+  even when two packages currently ship identical notices.
 - Superseding the previous mount counts and no-tmpfs rule, Compose adds
   the persistent named volume `git-data` at `/var/lib/vibe/git-data`,
   writable by 65532:65532 and set as `XDG_DATA_HOME`. Keep this volume
