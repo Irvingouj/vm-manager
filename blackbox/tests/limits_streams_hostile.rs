@@ -1,4 +1,4 @@
-//! Stream semantics. Worst case while red: three queued reads or a
+//! Stream semantics. Worst case while red: 65 queued reads or a
 //! 32 MiB stream error. One program at a time under the 768 MiB watchdog.
 use blackbox::engine_memory::{assert_all_refused, assert_served, read_twice, start_hostile};
 use blackbox::limits::APP;
@@ -7,6 +7,24 @@ use blackbox::people::alice;
 use serde_json::Value;
 
 const MIB: usize = 1024 * 1024;
+
+#[test]
+fn cancelled_reads_keep_their_callback_places_until_delivery() {
+    let _lock = locked();
+    let h = start_hostile(&[]);
+    let response = h.get("/cancelled-reads");
+    assert_served(&response, "cancelled reads");
+    let body = response.json();
+    assert_eq!(body["before"], 0, "64 callbacks still pending: {body}");
+    assert_eq!(body["refused"]["name"], "RangeError", "65th read: {body}");
+    assert_eq!(body["extra"], 0, "no callback for the refused read: {body}");
+    assert_eq!(
+        body["callbacks"], 64,
+        "accepted callbacks delivered: {body}"
+    );
+    assert_eq!(body["done"], true, "a new read after delivery: {body}");
+    h.assert_still_served();
+}
 
 #[test]
 fn every_chunk_end_or_error_after_the_first_end_or_error_is_refused() {

@@ -125,6 +125,8 @@
 //                                 the same turn; { stream: <type of its id>,
 //                                 first: { error, done, bytes } | { threw },
 //                                 threw, firstThrown, got }
+//   GET /cancelled-reads          fills 64 callback places, probes the
+//                                 next read, then reads after delivery
 //   GET /after-stream-end         tries all three operations after both
 //                                 terminal events; returns any accepted
 //   GET /stream-ends?streams=S&times=T&mib=M&what=W&chunk=C
@@ -538,6 +540,41 @@ const runtimeQueues = async (path, p, n, request) => {
       await Promise.race([firstSettled, waitMs(5000)]);
       await waitMs(300);
       return Response.json({ stream: typeof id, first, threw: out.threw, firstThrown: out.first, got });
+    }
+    case "/cancelled-reads": {
+      // Stay in one turn so that cancelling the stream frees its open
+      // stream slot while the read callback is still outstanding.
+      let callbacks = 0;
+      let done;
+      const delivered = new Promise((resolve) => (done = resolve));
+      const attempt = (callback) => {
+        const id = globalThis.__responseStreamCreate();
+        try {
+          globalThis.__nativeStreamRead(id, callback);
+          return null;
+        } catch (error) {
+          return errorOf(error);
+        } finally {
+          globalThis.__nativeStreamCancel(id);
+        }
+      };
+      for (let i = 0; i < 64; i++) {
+        const early = attempt(() => {
+          if (++callbacks === 64) done();
+        });
+        if (early) return Response.json({ early, at: i });
+      }
+      const before = callbacks;
+      let extra = 0;
+      const refused = attempt(() => extra++);
+      await Promise.race([delivered, waitMs(5000)]);
+      const next = globalThis.__responseStreamCreate();
+      globalThis.__responseStreamEnd(next);
+      const retry = await Promise.race([
+        new Promise((resolve) => globalThis.__nativeStreamRead(next, resolve)),
+        waitMs(5000),
+      ]);
+      return Response.json({ before, refused, callbacks, extra, done: !!retry?.done });
     }
     case "/after-stream-end": {
       const calls = {

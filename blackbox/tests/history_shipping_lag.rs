@@ -54,17 +54,115 @@ fn shipment_blocked(lock: &Sql) -> bool {
 
 // A single request leaves room for the probes even on a two-core machine.
 fn reads(count: usize) -> Value {
-    let calls: Vec<_> = (1..=count)
+    let calls: Vec<_> = (1..=PLACES)
+        .cycle()
+        .take(count)
         .map(|id| public("user", "things", &json!({"key":{"id":id}})))
         .collect();
     json!({"mode":"together", "calls":calls})
 }
 
 fn history_entries(own: &Own) -> Vec<Value> {
+    // Own::log requests 1,000 entries; the default page only holds 100.
     own.log()
         .into_iter()
-        .filter(|e| e["operation"] == "history")
+        .filter(|e| e["application"] == APP && e["operation"] == "history")
         .collect()
+}
+
+fn assert_admitted_reads(answers: &[Value], count: usize) {
+    assert_eq!(answers.len(), count);
+    for (index, answer) in answers.iter().enumerate() {
+        let changes = ok_changes(answer, "admitted read");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["key"], json!({"id":index % PLACES + 1}));
+    }
+}
+
+#[test]
+fn outstanding_history_is_bounded_per_application_and_recovers_after_shipment() {
+    let (own, db) = installed();
+    wait_shipped(&own.install(OTHER, &history_standard()));
+    thread::scope(|scope| {
+        let lock = block_shipment(&own, &db);
+        // Two groups of 64, each asking for the same 64 committed rows.
+        let held =
+            scope.spawn(|| own.run_body(&alice(), APP, &reads(128), Duration::from_secs(20)));
+        let started = waiting(&own, &lock, 128);
+        assert!(
+            !own.vm
+                .records()
+                .iter()
+                .any(|r| event(r) == "operations-busy")
+        );
+        let excess = scope.spawn(|| interruptible_read(&own));
+        wait::until(
+            "the 129th read refused before admission",
+            Duration::from_secs(8),
+            Duration::from_millis(20),
+            || {
+                let count = history_entries(&own).len();
+                assert_eq!(count, 128, "the 129th read must not start an entry");
+                excess.is_finished().then_some(())
+            },
+        );
+        let response = excess.join().unwrap();
+        response.expect_status(200);
+        assert_eq!(
+            response.json()["answers"],
+            json!([{"error":{"kind":"unavailable"}}])
+        );
+        assert!(own.entries_of(&response).is_empty());
+        own.vm
+            .wait_for_record("operations-busy for the excess read", |r| {
+                event(r) == "operations-busy"
+                    && r["application"] == APP
+                    && r["own_database"] == true
+                    && r.get("resource").is_some_and(Value::is_null)
+            });
+
+        write(
+            &own,
+            OTHER,
+            &alice(),
+            "user",
+            "insert into things (id, title) values (1, 'other')",
+        );
+        let other =
+            scope.spawn(|| own.run_body(&alice(), OTHER, &reads(1), Duration::from_secs(20)));
+        let admitted = wait::until(
+            "the other Application's history admitted",
+            Duration::from_secs(8),
+            Duration::from_millis(20),
+            || {
+                own.log()
+                    .into_iter()
+                    .find(|e| e["application"] == OTHER && e["operation"] == "history")
+            },
+        );
+        assert_eq!(admitted["outcome"], "unfinished");
+        assert_eq!(waiting(&own, &lock, 128), started);
+        lock.batch("ROLLBACK");
+
+        let (response, answers) = other.join().unwrap();
+        assert_eq!(ok_changes(&answers[0], OTHER).len(), 1);
+        let entry = own.entry_of(&response);
+        assert_eq!(entry["id"], admitted["id"]);
+        let expected = ReadEntry::allowed("user", "public", "things", 1);
+        assert_history_entry(
+            &entry,
+            &response.request_id(),
+            "alice",
+            OTHER,
+            &expected,
+            "other Application",
+        );
+
+        let (response, answers) = held.join().unwrap();
+        assert_admitted_reads(&answers, 128);
+        assert_completed(&own, &started, &response.request_id(), &expected);
+    });
+    assert_recovered(&own);
 }
 
 fn interruptible_read(own: &Own) -> blackbox::Response {
@@ -160,12 +258,7 @@ fn all_shipment_waits_leave_room_for_writes_and_plain_statements() {
         assert_eq!(waiting(&own, &lock, PLACES), started);
         lock.batch("ROLLBACK");
         let (response, answers) = read.join().unwrap();
-        assert_eq!(answers.len(), PLACES);
-        for (index, answer) in answers.iter().enumerate() {
-            let changes = ok_changes(answer, "after unlock");
-            assert_eq!(changes.len(), 1);
-            assert_eq!(changes[0]["key"], json!({"id":index+1}));
-        }
+        assert_admitted_reads(&answers, PLACES);
         assert_completed(
             &own,
             &started,

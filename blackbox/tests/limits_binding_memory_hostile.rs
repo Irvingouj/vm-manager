@@ -6,7 +6,6 @@ use blackbox::engine_memory::{
     start_hostile, warm,
 };
 use blackbox::memory_cap::{held_by, locked};
-use serde_json::Value;
 
 /// One call with a binding's name of 32 MiB, and one with a command
 /// of 32 MiB: each throws; the engine process within its bound, and the
