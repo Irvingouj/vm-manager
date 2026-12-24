@@ -581,10 +581,8 @@ impl RequestTask {
             }
         };
 
-        let backstop = tokio::time::Instant::now()
-            .checked_add(deadline)
-            .and_then(|deadline| deadline.checked_add(Duration::from_secs(1)))
-            .unwrap_or_else(tokio::time::Instant::now);
+        // Allow one second beyond the original limit for the engine to report the end.
+        let backstop = limit.checked_add(Duration::from_secs(1)).unwrap_or(limit);
         let mut stop_deadline = None;
         let mut given = false;
         let mut events = events;
