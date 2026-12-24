@@ -12,8 +12,8 @@ use super::Registry;
 use super::rows::{Key, disabled_of, number_of, record_of};
 use super::types::ApplicationName;
 use super::types::{
-    ApplicationRecord, DeclaredAccess, Disabled, Entry, EntryKind, Found, LostWrite,
-    MAX_CONTRIBUTORS, Named, StoredDeclaration, Switch,
+    ApplicationRecord, DeclaredAccess, Disabled, Entry, EntryKind, MAX_CONTRIBUTORS, Named,
+    StoredDeclaration, Switch,
 };
 
 /// An Application as a disable or an enable left it, and whether it
@@ -30,6 +30,22 @@ pub enum SwitchChange {
     Made,
     /// It was in this state already.
     AlreadyThere,
+}
+
+struct SwitchRow {
+    id: i64,
+    generation: i64,
+}
+
+impl FromRow for SwitchRow {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            id: column(row, "id")?,
+            generation: column(row, "disabled_generation")?,
+        })
+    }
 }
 
 impl Registry {
@@ -53,13 +69,10 @@ impl Registry {
         switch: Switch,
     ) -> Result<Option<Switched>, DbError> {
         let by = administrator.actor().as_str();
-        let mut pending = PendingWrite::new(name, |name| {
-            let lost = if matches!(self.find(name), Found::NoSuchApplication) {
-                LostWrite::OfCreation
-            } else {
-                LostWrite::OfExisting
-            };
-            self.after_lost(name, lost);
+        let mut pending = PendingWrite::new(None, |id| {
+            if let Some(id) = id {
+                self.after_lost(name, *id);
+            }
         });
         let write = self.database.pool().run(async |client: &mut Client| {
             let transaction = client.transaction().await?;
@@ -70,7 +83,7 @@ impl Registry {
                          SET disabled_at = now(), disabled_by = $2,
                              disabled_generation = disabled_generation + 1
                          WHERE expires_at IS NULL AND name = $1 AND disabled_at IS NULL
-                         RETURNING disabled_generation",
+                         RETURNING id, disabled_generation",
                         &[&name.as_str(), &by],
                     )
                     .await
@@ -81,20 +94,19 @@ impl Registry {
                          SET disabled_at = NULL, disabled_by = NULL,
                              disabled_generation = disabled_generation + 1
                          WHERE expires_at IS NULL AND name = $1 AND disabled_at IS NOT NULL
-                         RETURNING disabled_generation",
+                         RETURNING id, disabled_generation",
                         &[&name.as_str()],
                     )
                     .await
             }?;
-            let generation: Option<i64> = row
-                .as_ref()
-                .map(|row| column(row, "disabled_generation"))
-                .transpose()?;
             let record = record_of(&transaction, Key::Name(name)).await?;
-            let change = if let Some(generation) = generation {
+            let change = if let Some(row) = row {
+                let SwitchRow { id, generation } = SwitchRow::from_row(&row)?;
+                pending.affected = Some(id);
+                self.before_commit(name, id);
                 pending
-                    .commit(transaction, |name| {
-                        self.install_disabled(name, switch, generation);
+                    .commit(transaction, |_| {
+                        self.install_disabled(name, id, switch, generation);
                     })
                     .await?;
                 SwitchChange::Made

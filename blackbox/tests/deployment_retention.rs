@@ -1,4 +1,4 @@
-//! A deployment outliving the Application whose name it resolved.
+//! Writes outliving the Application whose name they resolved.
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
@@ -10,11 +10,12 @@ use blackbox::admin::{self, expire_board, platform_sql};
 use blackbox::api::{assert_served_by, marked_bundle};
 use blackbox::outbound_surface::DbProxy;
 use blackbox::own_database::{Migration, OwnDatabase, version_body_with_migrations};
-use blackbox::people::alice;
+use blackbox::people::{administrator, alice, bob, carol, wanda};
 use blackbox::postgres::{Platform, shared};
+use blackbox::sharing::{add, assert_cannot_open, remove, user};
 use blackbox::static_files::{File, put_file, static_member};
 use blackbox::{Vm, wait};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, oneshot};
@@ -25,12 +26,16 @@ fn target() -> SocketAddr {
 }
 
 fn start(address: SocketAddr) -> Vm {
-    let platform = Platform::on_address(shared(), Platform::fresh().name(), address);
-    let vm = Vm::start(&admin::options().platform(&platform));
+    let vm = empty(address);
     vm.api_as(&alice())
         .create_application("board")
         .expect_status(201);
     vm
+}
+
+fn empty(address: SocketAddr) -> Vm {
+    let platform = Platform::on_address(shared(), Platform::fresh().name(), address);
+    Vm::start(&admin::options().platform(&platform))
 }
 
 fn version(marker: &str, migrations: &[Migration]) -> Value {
@@ -283,6 +288,385 @@ fn late_commit(replacement: Replacement, reply: Reply) {
     served(&vm, "fresh", number);
 }
 
+#[derive(Clone, Copy)]
+enum Change {
+    Create,
+    Share,
+    Contributor,
+    Disable,
+    Enable,
+}
+
+#[test]
+fn late_sharing_cannot_change_replacement_access() {
+    registry_change(Change::Share, Reply::Deliver, Identity::Replacement);
+}
+
+#[test]
+fn late_contributors_cannot_change_replacement_access() {
+    registry_change(Change::Contributor, Reply::Deliver, Identity::Replacement);
+}
+
+#[test]
+fn late_disable_cannot_stop_replacement_requests() {
+    registry_change(Change::Disable, Reply::Deliver, Identity::Replacement);
+}
+
+#[test]
+fn late_enable_cannot_restart_a_disabled_replacement() {
+    registry_change(Change::Enable, Reply::Deliver, Identity::Replacement);
+}
+
+#[test]
+fn late_creation_cannot_replace_the_new_owner() {
+    registry_change(Change::Create, Reply::Deliver, Identity::Replacement);
+}
+
+#[test]
+fn late_creation_cannot_reclaim_the_released_name() {
+    registry_change(Change::Create, Reply::Deliver, Identity::Released);
+}
+
+#[test]
+fn lost_old_sharing_reply_keeps_replacement_access() {
+    registry_change(Change::Share, Reply::Lose, Identity::Replacement);
+}
+
+#[test]
+fn lost_old_contributor_reply_keeps_replacement_access() {
+    registry_change(Change::Contributor, Reply::Lose, Identity::Replacement);
+}
+
+#[test]
+fn lost_old_disable_reply_keeps_replacement_serving() {
+    registry_change(Change::Disable, Reply::Lose, Identity::Replacement);
+}
+
+#[test]
+fn lost_old_enable_reply_keeps_replacement_disabled() {
+    registry_change(Change::Enable, Reply::Lose, Identity::Replacement);
+}
+
+#[test]
+fn lost_creation_reply_keeps_the_new_owner() {
+    registry_change(Change::Create, Reply::Lose, Identity::Replacement);
+}
+
+#[test]
+fn lost_creation_can_be_read_and_deployed_on_the_same_id() {
+    registry_change(Change::Create, Reply::Lose, Identity::Same);
+}
+
+#[test]
+fn late_sharing_cannot_prevent_reading_back_an_unknown_replacement() {
+    registry_change(Change::Share, Reply::Deliver, Identity::Unknown);
+}
+
+#[test]
+fn late_contributors_cannot_prevent_reading_back_an_unknown_replacement() {
+    registry_change(Change::Contributor, Reply::Deliver, Identity::Unknown);
+}
+
+#[test]
+fn late_disable_cannot_prevent_reading_back_an_unknown_replacement() {
+    registry_change(Change::Disable, Reply::Deliver, Identity::Unknown);
+}
+
+#[test]
+fn delayed_and_lost_replies_on_the_same_id_apply_the_committed_change() {
+    registry_change(Change::Create, Reply::Deliver, Identity::Same);
+    for change in [
+        Change::Share,
+        Change::Contributor,
+        Change::Disable,
+        Change::Enable,
+    ] {
+        for reply in [Reply::Deliver, Reply::Lose] {
+            registry_change(change, reply, Identity::Same);
+        }
+    }
+}
+
+#[test]
+fn a_later_disable_on_the_same_id_wins_over_an_old_enable_reply() {
+    for reply in [Reply::Deliver, Reply::Lose] {
+        registry_change(Change::Enable, reply, Identity::NewerDisable);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Identity {
+    Same,
+    NewerDisable,
+    Replacement,
+    Unknown,
+    Released,
+}
+
+fn registry_change(change: Change, reply: Reply, identity: Identity) {
+    let proxy = Replies::start(reply);
+    let vm = empty(proxy.address);
+    let api = vm.api_as(&alice());
+    let sql = platform_sql(&vm);
+    if !matches!(change, Change::Create) {
+        api.create_application("board").expect_status(201);
+        api.send_bundle("board", &marked_bundle("original"))
+            .expect_status(201);
+        // The replacement also commits a list change before read-back.
+        // Advance the original list twice without leaving an extra member.
+        if matches!(change, Change::Share | Change::Contributor) {
+            let entry = [user("ada")];
+            for edit in [add(&entry), remove(&entry)] {
+                let answer = if matches!(change, Change::Share) {
+                    api.change_sharing("board", &edit)
+                } else {
+                    api.change_contributors("board", &edit)
+                };
+                answer.expect_status(200);
+            }
+        }
+        // Even after the replacement is deployed and disabled, the old
+        // change has the higher generation.
+        for _ in 0..2 {
+            admin::disable_ok(&vm, "board");
+            admin::enable_ok(&vm, "board");
+        }
+        if matches!(change, Change::Enable) {
+            admin::disable_ok(&vm, "board");
+        }
+    }
+    sql.batch(
+        "CREATE FUNCTION mark_registry() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           RAISE NOTICE 'fixture-registry';
+           RETURN NEW;
+         END $$;
+         CREATE CONSTRAINT TRIGGER fixture_registry AFTER INSERT OR UPDATE ON applications
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION mark_registry()",
+    );
+    let admin = vm.api_as(&administrator());
+    let request = match change {
+        Change::Create => api
+            .request("/v1/applications")
+            .json(&json!({"name":"board"})),
+        Change::Share => api
+            .request("/v1/applications/board/sharing")
+            .json(&add(&[user("bob")])),
+        Change::Contributor => api
+            .request("/v1/applications/board/contributors")
+            .json(&add(&[user("bob")])),
+        Change::Disable => admin
+            .request("/v1/applications/board/disable")
+            .json(&json!({})),
+        Change::Enable => admin
+            .request("/v1/applications/board/enable")
+            .json(&json!({})),
+    }
+    .method("POST")
+    .timeout(Duration::from_secs(40));
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| request.send());
+        proxy
+            .held
+            .recv_timeout(Duration::from_secs(8))
+            .expect("registry commit");
+        let id = || {
+            sql.value("SELECT id FROM applications WHERE name='board'")
+                .unwrap()
+        };
+        let old = id();
+        sql.batch("DROP TRIGGER fixture_registry ON applications");
+        assert!(!pending.is_finished());
+        if matches!(identity, Identity::NewerDisable) {
+            admin::disable_ok(&vm, "board");
+        }
+        if matches!(
+            identity,
+            Identity::Released | Identity::Replacement | Identity::Unknown
+        ) {
+            if matches!(change, Change::Create) {
+                // Discover a committed creation even before its caller hears back.
+                api.create_application("board").expect_status(409);
+            }
+            expire_board(&vm, &sql);
+        }
+        let fresh = vm.api_as(&carol());
+        let mut running = None;
+        if matches!(identity, Identity::Replacement | Identity::Unknown) {
+            fresh.create_application("board").expect_status(201);
+            assert_ne!(id(), old);
+            fresh
+                .send_bundle("board", &blackbox::fixture_bundle(admin::WAITS))
+                .expect_status(201);
+            if matches!(identity, Identity::Unknown) {
+                // Lose the replacement's own successful commit on another
+                // connection while the old successful answer remains held.
+                sql.batch(
+                    "CREATE FUNCTION lose_replacement() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN
+                       RAISE NOTICE 'fixture-lose-replacement';
+                       RETURN NEW;
+                     END $$;
+                     CREATE CONSTRAINT TRIGGER lose_replacement AFTER UPDATE ON applications
+                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION lose_replacement()",
+                );
+                let lost = fresh.change_sharing("board", &add(&[user("wanda")]));
+                blackbox::assert_api_error(&lost, 503, "unavailable");
+                sql.batch("DROP TRIGGER lose_replacement ON applications");
+                // A request here would trigger read-back before the old
+                // answer arrives. Observe the loss through the log instead.
+                assert!(
+                    vm.records_of(&lost)
+                        .of_event("application-unknown")
+                        .iter()
+                        .any(|r| r["application"] == "board")
+                );
+            } else if matches!(change, Change::Enable) {
+                admin::disable_ok(&vm, "board");
+            } else if matches!(change, Change::Disable) {
+                let r = vm.request("board", "/plain?ms=1500").as_user(&carol());
+                running = Some(scope.spawn(move || r.send()));
+                assert!(wait::eventually_every(
+                    Duration::from_secs(4),
+                    Duration::from_millis(10),
+                    || {
+                        vm.records().iter().any(|r| {
+                            r["event"] == "printed" && r["message"] == "waits: began /plain"
+                        })
+                    }
+                ));
+            }
+            if matches!(reply, Reply::Lose) {
+                // An unrelated lost reply must not make the replacement
+                // unknown. Keep a read-back from concealing that mistake.
+                sql.batch("BEGIN; SELECT id FROM applications WHERE name='board' FOR UPDATE");
+            }
+        }
+        let check_unknown = matches!(identity, Identity::Same)
+            && matches!(reply, Reply::Lose)
+            && !matches!(change, Change::Create);
+        if check_unknown {
+            sql.batch("BEGIN; SELECT id FROM applications WHERE name='board' FOR UPDATE");
+        }
+        assert!(!pending.is_finished());
+        proxy.release.notify_one();
+        let answer = pending.join().unwrap();
+        if check_unknown {
+            let uncertain = vm.get_as(&alice(), "board", "/");
+            uncertain.expect_status(503);
+            assert!(uncertain.header("retry-after").is_some());
+            sql.batch("ROLLBACK");
+        }
+        match identity {
+            Identity::Same => match change {
+                Change::Share | Change::Contributor => {
+                    let response = vm.get_as(&bob(), "board", "/");
+                    assert_served_by(&vm, &response, "board", "original", 1);
+                    assert_eq!(
+                        vm.api_as(&bob()).application("board")["contributor"],
+                        matches!(change, Change::Contributor)
+                    );
+                }
+                Change::Disable => admin::assert_disabled_plain(
+                    &vm.get_as(&alice(), "board", "/"),
+                    "board",
+                    "same id",
+                ),
+                Change::Enable => served(&vm, "original", 1),
+                Change::Create => {
+                    assert_eq!(api.application("board")["contributor"], true);
+                    assert_eq!(id(), old);
+                    api.send_bundle("board", &marked_bundle("fresh"))
+                        .expect_status(201);
+                    served(&vm, "fresh", 1);
+                }
+            },
+            Identity::NewerDisable => admin::assert_disabled_plain(
+                &vm.get_as(&alice(), "board", "/"),
+                "board",
+                "newer disable on same id",
+            ),
+            Identity::Released => {
+                api.get_application("board").expect_status(404);
+                inactive(&vm);
+                fresh.create_application("board").expect_status(201);
+                assert_ne!(id(), old);
+                fresh
+                    .send_bundle("board", &marked_bundle("carol"))
+                    .expect_status(201);
+                let response = vm.get_as(&carol(), "board", "/");
+                assert_served_by(&vm, &response, "board", "carol", 1);
+                assert_cannot_open(&vm, &alice(), "board", "released creation");
+            }
+            Identity::Replacement | Identity::Unknown => {
+                if matches!(identity, Identity::Unknown) {
+                    // Wanda's entry exists only in the replacement's
+                    // committed change, so success requires a fresh read.
+                    vm.get_as(&wanda(), "board", "/plain?ms=1")
+                        .expect_status(200);
+                    assert_eq!(
+                        vm.api_as(&wanda()).application("board")["contributor"],
+                        false
+                    );
+                }
+                let response = vm.get_as(&carol(), "board", "/plain?ms=1");
+                let bob_response = matches!(change, Change::Share | Change::Contributor)
+                    .then(|| vm.get_as(&bob(), "board", "/plain?ms=1"));
+                if matches!(reply, Reply::Lose) {
+                    sql.batch("ROLLBACK");
+                }
+                if let Some(running) = running {
+                    running.join().unwrap().expect_status(200);
+                }
+                if let Some(bob_response) = bob_response {
+                    assert_eq!(
+                        (response.status, bob_response.status),
+                        (200, 403),
+                        "replacement owner Carol and old recipient Bob"
+                    );
+                }
+                if matches!(change, Change::Enable) {
+                    admin::assert_disabled_plain(&response, "board", "replacement");
+                } else {
+                    response.expect_status(200);
+                }
+                assert_eq!(fresh.application("board")["contributor"], true);
+                if matches!(change, Change::Enable) {
+                    admin::enable_ok(&vm, "board");
+                }
+                for outsider in [alice(), bob()] {
+                    assert_cannot_open(&vm, &outsider, "board", "old access");
+                    blackbox::assert_api_error(
+                        &vm.api_as(&outsider).get_application("board"),
+                        403,
+                        "not-shared",
+                    );
+                }
+                fresh
+                    .change_sharing("board", &add(&[user("bob")]))
+                    .expect_status(200);
+                vm.get_as(&bob(), "board", "/plain?ms=1").expect_status(200);
+            }
+        }
+        match (reply, change) {
+            // A duplicate creation already discovered the original row.
+            // Either creator can be the one to publish it first.
+            (Reply::Deliver, Change::Create)
+                if !matches!(identity, Identity::Same) && answer.status == 409 =>
+            {
+                blackbox::assert_api_error(&answer, 409, "name-taken");
+            }
+            (Reply::Deliver, Change::Create) => {
+                answer.expect_status(201);
+            }
+            (Reply::Deliver, _) => {
+                answer.expect_status(200);
+            }
+            (Reply::Lose, _) => blackbox::assert_api_error(&answer, 503, "unavailable"),
+        }
+    });
+}
+
 struct Replies {
     address: SocketAddr,
     held: std::sync::mpsc::Receiver<()>,
@@ -355,6 +739,8 @@ async fn forward(
     // a NOTICE and a CommandComplete can each span several TCP reads.
     let downstream = async {
         let mut marked = false;
+        let mut creation_reads = None;
+        let mut lose_replacement = false;
         let mut body = Vec::new();
         loop {
             let tag = replies.read_u8().await?;
@@ -365,14 +751,38 @@ async fn forward(
             body.resize(usize::try_from(length - 4).unwrap(), 0);
             replies.read_exact(&mut body).await?;
             if tag == b'N'
-                && body
-                    .split(|b| *b == 0)
-                    .any(|field| field == b"Mfixture-old-version-insert")
+                && body.split(|b| *b == 0).any(|field| {
+                    matches!(field, b"Mfixture-old-version-insert" | b"Mfixture-registry")
+                })
             {
                 marked = true;
             }
-            if marked && tag == b'C' && body == b"COMMIT\0" {
+            if tag == b'N'
+                && body
+                    .split(|b| *b == 0)
+                    .any(|field| field == b"Mfixture-lose-replacement")
+            {
+                lose_replacement = true;
+            }
+            if lose_replacement && tag == b'C' && body == b"COMMIT\0" {
+                return Ok(());
+            }
+            // An implicit creation reaches idle before reading the new
+            // Application in two SELECTs. Hold the last CommandComplete,
+            // after both results are fixed. Explicit transactions instead
+            // stop directly at COMMIT, before ReadyForQuery.
+            if marked && tag == b'Z' && body == b"I" && creation_reads.is_none() {
+                creation_reads = Some(0);
+            }
+            if tag == b'C'
+                && body.starts_with(b"SELECT ")
+                && let Some(n) = &mut creation_reads
+            {
+                *n += 1;
+            }
+            if marked && tag == b'C' && (body == b"COMMIT\0" || creation_reads == Some(2)) {
                 marked = false;
+                creation_reads = None;
                 signal.try_send(()).unwrap();
                 tokio::time::timeout(Duration::from_secs(18), resume.notified()).await?;
                 if matches!(reply, Reply::Lose) {

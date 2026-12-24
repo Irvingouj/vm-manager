@@ -15,8 +15,7 @@ use super::rows::{Key, added_to, number_of, record_of, removed_from};
 use super::types::ApplicationName;
 use super::types::{
     ApplicationRecord, Change, Changed, Created, EntryKind, GroupsUnknown, List, ListedApplication,
-    Listing, Lists, ListsWrittenBy, LostWrite, Named, ShownApplication, ShownPerson, Standing,
-    StoredDeclaration,
+    Listing, Lists, Named, ShownApplication, ShownPerson, Standing, StoredDeclaration,
 };
 use crate::who::{Asked, Resolved, resolved_to_add, unknown_group};
 
@@ -118,11 +117,17 @@ impl Registry {
         description: Option<&str>,
         creator: &str,
     ) -> Result<Created, DbError> {
+        let mut pending = PendingWrite::new(None, |id| {
+            if let Some(id) = id {
+                self.finish_creation(name, *id, None);
+            }
+        });
         let created = self
             .database
             .pool()
             .run(async |client: &mut Client| {
-                let made = client
+                let transaction = client.transaction().await?;
+                let made = transaction
                     .query_opt(
                         "WITH created AS (
                             INSERT INTO applications (name, description, created_by)
@@ -137,28 +142,24 @@ impl Registry {
                         &[&name.as_str(), &description, &creator],
                     )
                     .await?;
-                let Some(made) = made else { return Ok(None) };
+                let Some(made) = made else {
+                    return Ok(Created::NameTaken);
+                };
                 let id = column(&made, "application_id")?;
-                Ok(record_of(client, Key::Id(id))
+                let application = record_of(&transaction, Key::Id(id))
                     .await?
-                    .map(|record| (id, record)))
+                    .ok_or_else(|| DbError::unexpected("an Application gone during creation"))?;
+                pending.affected = Some(id);
+                self.creating(name, id);
+                pending
+                    .commit(transaction, |_| {
+                        self.finish_creation(name, id, Some(Lists::of(&application)));
+                    })
+                    .await?;
+                Ok(Created::Created(Box::new(application)))
             })
             .await;
-        let created = match created {
-            Ok(created) => created,
-            Err(error) => {
-                // It may have been made without the answer arriving.
-                self.after_lost(name, LostWrite::OfCreation);
-                return Err(error);
-            }
-        };
-        Ok(match created {
-            Some((id, application)) => {
-                self.install_lists(name, Lists::of(&application), ListsWrittenBy::Creation(id));
-                Created::Created(Box::new(application))
-            }
-            None => Created::NameTaken,
-        })
+        pending.answer(created)
     }
 
     /// Forgets the Versions of `name` older than its newest `keep`, in one
@@ -366,8 +367,7 @@ impl Registry {
         let list = change.list;
         let bound = change.list.bound();
         let contributors = change.list == List::Contributors;
-        let mut pending =
-            PendingWrite::new(name, |name| self.after_lost(name, LostWrite::OfExisting));
+        let mut pending = PendingWrite::new(name, |name| self.after_lost(name, expected));
         let changed = self
             .database
             .pool()
@@ -461,9 +461,10 @@ impl Registry {
                 let application = record_of(transaction, Key::Id(id)).await?.ok_or_else(|| {
                     DbError::unexpected("an Application gone while it was locked")
                 })?;
+                self.before_commit(name, id);
                 pending
                     .commit(writer.into_transaction(), |name| {
-                        self.install_lists(name, Lists::of(&application), ListsWrittenBy::Change);
+                        self.install_lists(name, id, Lists::of(&application));
                     })
                     .await?;
                 Ok(Changed::Changed {
@@ -487,6 +488,7 @@ pub struct BoundLists(Vec<ListsOf>);
 /// One Application's lists, by its name.
 #[derive(Debug)]
 struct ListsOf {
+    id: i64,
     name: ApplicationName,
     lists: Lists,
 }
@@ -496,6 +498,7 @@ impl Registry {
     /// (the binding's transaction, to see what it changed): two queries
     /// each, for each Application a binding changed.
     pub async fn lists_bound<C: crate::platform_db::Prepared>(
+        &self,
         client: &C,
         ids: &[i64],
     ) -> Result<BoundLists, DbError> {
@@ -507,7 +510,9 @@ impl Registry {
             let Ok(name) = ApplicationName::shaped(&record.name) else {
                 continue;
             };
+            self.before_commit(&name, *id);
             read.push(ListsOf {
+                id: *id,
                 lists: Lists::of(&record),
                 name,
             });
@@ -518,8 +523,8 @@ impl Registry {
     /// Puts into memory what a committed binding left the lists, over a
     /// lower generation, as a change of them does.
     pub fn bound(&self, lists: BoundLists) {
-        for ListsOf { name, lists } in lists.0 {
-            self.install_lists(&name, lists, ListsWrittenBy::Change);
+        for ListsOf { id, name, lists } in lists.0 {
+            self.install_lists(&name, id, lists);
         }
     }
 
@@ -527,8 +532,8 @@ impl Registry {
     /// changed is forgotten at once and read back at its next request, as
     /// after any change whose answer is lost.
     pub fn binding_lost(&self, lists: &BoundLists) {
-        for ListsOf { name, .. } in &lists.0 {
-            self.after_lost(name, LostWrite::OfExisting);
+        for ListsOf { id, name, .. } in &lists.0 {
+            self.after_lost(name, *id);
         }
     }
 }

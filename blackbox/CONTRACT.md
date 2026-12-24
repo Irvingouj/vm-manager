@@ -6009,6 +6009,13 @@ address from service immediately (ADR 0016) leaves the name reserved.
   or serving code. A late commit reply for an earlier Application must
   not replace the new serving Version, even when the old Version number
   or generation was higher. A fresh deployment to the replacement works.
+  Creation, Contributor and sharing lists, disable and enable follow the
+  same identity rule. A delayed or lost answer for an earlier Application
+  cannot grant or revoke access, stop requests, enable a disabled Application,
+  reclaim a released name or prevent reading the replacement's current state
+  back from the database. Compare generations only within one Application
+  id. On that same id, the latest committed changes still take effect and
+  recovery after a lost answer still reads the current state.
   A previous Job's lease settlement or retry deadline cannot schedule
   work on the replacement. The original owner cannot manage that Job
   through the reused name. New Jobs with the same declaration can run.

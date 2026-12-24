@@ -348,7 +348,10 @@ impl Registry {
             if !loaded.locked {
                 unknown.push(Arc::clone(&name));
                 let epoch = forgotten.fetch_add(1, Ordering::Relaxed);
-                let seen = Seen::default();
+                let seen = Seen {
+                    id: loaded.id,
+                    ..Seen::default()
+                };
                 held.insert(name, Held::Unknown { seen, epoch });
                 continue;
             }

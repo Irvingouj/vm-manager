@@ -1124,7 +1124,7 @@ impl Groups {
                             &[&naming.application_ids],
                         )
                         .await?;
-                    Registry::lists_bound(&transaction, &naming.application_ids).await?
+                    self.registry.lists_bound(&transaction, &naming.application_ids).await?
                 };
                 transaction
                     .execute("DELETE FROM platform_groups WHERE id = $1", &[&row.id])

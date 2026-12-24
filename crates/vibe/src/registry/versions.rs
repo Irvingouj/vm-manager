@@ -15,7 +15,7 @@ use super::contributor::{Decision, Denied};
 use super::rows::{number_of, recorded_of};
 use super::static_files::Columns;
 use super::types::{
-    LostWrite, NewVersion, Sent, Serving, StaticSummary, StoredDeclaration, VersionRecord, WentBack,
+    NewVersion, Sent, Serving, StaticSummary, StoredDeclaration, VersionRecord, WentBack,
 };
 use crate::own_db::Recorded;
 use crate::static_site::{Listed, NotFound, Site};
@@ -281,9 +281,7 @@ impl Registry {
             .static_files
             .as_ref()
             .map(|files| Arc::new(Site::new(files.not_found, files.files.iter().cloned())));
-        let mut pending = PendingWrite::new(name, |name| {
-            self.after_lost(name, LostWrite::Serving(prepared_for))
-        });
+        let mut pending = PendingWrite::new(name, |name| self.after_lost(name, prepared_for));
         let sent = self
             .database
             .pool()
@@ -384,7 +382,7 @@ impl Registry {
                     declared: declared.bound(id, writer.private_files()),
                     site,
                 };
-                self.before_serving_commit(name, id);
+                self.before_commit(name, id);
                 pending.commit(writer.into_transaction(), |name| {
                     self.install_serving(name, serving, generation);
                 }).await?;
@@ -414,9 +412,7 @@ impl Registry {
         back: GoBack,
     ) -> Result<WentBack, DbError> {
         let from = back.from();
-        let mut pending = PendingWrite::new(name, |name| {
-            self.after_lost(name, LostWrite::Serving(expected))
-        });
+        let mut pending = PendingWrite::new(name, |name| self.after_lost(name, expected));
         let switched = self
             .database
             .pool()
@@ -486,7 +482,7 @@ impl Registry {
                     declared: declared.bound(id, writer.private_files()),
                     site: not_found.map(|not_found| Arc::new(Site::new(not_found, files))),
                 };
-                self.before_serving_commit(name, id);
+                self.before_commit(name, id);
                 pending
                     .commit(writer.into_transaction(), |name| {
                         self.install_serving(name, serving, generation);

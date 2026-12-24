@@ -10,9 +10,7 @@ use crate::platform_db::{DbError, FromRow, column};
 use super::Registry;
 use super::rows::ReadBack;
 use super::types::ApplicationName;
-use super::types::{
-    Began, Found, Held, Kept, Lists, ListsWrittenBy, LostWrite, Seen, Serving, Stop, Switch,
-};
+use super::types::{Found, Held, Kept, Lists, Seen, Serving, Stop, Switch};
 
 /// What [`Registry::find_for_request`] answers: the Application as memory
 /// knows it, and its [`Stop`] when memory knows it.
@@ -53,7 +51,7 @@ impl Registry {
     pub fn find_for_request(&self, name: &ApplicationName) -> ForRequest<'_> {
         let all = self.held.read();
         match all.get(name) {
-            None => ForRequest::NoSuchApplication,
+            None | Some(Held::Creating(_)) => ForRequest::NoSuchApplication,
             Some(Held::Unknown { .. }) => ForRequest::NotKnown,
             Some(Held::Known(kept)) => {
                 let stop = {
@@ -90,20 +88,75 @@ impl Registry {
         }
     }
 
-    /// End the old lifetime even if a concurrent restore has already
-    /// committed. A fresh epoch prevents an earlier read from reviving it.
-    pub(super) fn invalidate_lifetime(&self, name: &ApplicationName) {
+    /// The INSERT owns the name until COMMIT. Its marker lasts only until
+    /// the answer, cancellation, or a writer that has locked the new row.
+    pub(super) fn creating(&self, name: &ApplicationName, id: i64) {
         let mut all = self.held.write();
+        self.end_requests(name);
+        all.insert(Arc::new(name.clone()), Held::Creating(id));
+    }
+
+    pub(super) fn finish_creation(&self, name: &ApplicationName, id: i64, lists: Option<Lists>) {
+        let mut all = self.held.write();
+        if !matches!(all.get(name), Some(Held::Creating(at)) if *at == id) {
+            return;
+        }
+        let Some(lists) = lists else {
+            all.remove(name);
+            drop(all);
+            log::report(&super::ApplicationUnknown::of_one(name.as_str()));
+            return;
+        };
+        let kept = Kept {
+            id,
+            lists: Arc::new(lists),
+            serving: None,
+            serving_generation: 0,
+            disabled: false,
+            disabled_generation: 0,
+        };
+        all.insert(Arc::new(name.clone()), Held::Known(Arc::new(kept)));
+    }
+
+    /// Called under the registry write lock before replacing a lifetime.
+    fn end_requests(&self, name: &ApplicationName) {
         if let Some(stop) = self.stops.lock().remove(name) {
             stop.fire();
         }
+    }
+
+    pub(super) fn retire_snapshot(&self, name: &ApplicationName, id: i64) {
+        let mut all = self.held.write();
+        if all.get(name).is_some_and(|held| held.id() == id) {
+            self.end_requests(name);
+            all.remove(name);
+        }
+    }
+
+    /// A restore owns the deleted row. Invalidate even if the deletion's
+    /// reply has yet to arrive. Read-back locks deleted rows too, so it
+    /// cannot observe absence until the restore has settled.
+    pub(super) fn restoring(&self, name: &ApplicationName, id: i64) {
+        let mut all = self.held.write();
+        self.end_requests(name);
         all.insert(
             Arc::new(name.clone()),
-            Held::Unknown {
-                seen: Seen::default(),
-                epoch: self.forgotten.fetch_add(1, Ordering::Relaxed),
-            },
+            self.unknown(Seen {
+                id,
+                ..Seen::default()
+            }),
         );
+    }
+
+    pub(super) fn deleted(&self, name: &ApplicationName, id: i64) {
+        let mut all = self.held.write();
+        if let Some(held) = all.get_mut(name).filter(|held| held.id() == id) {
+            self.end_requests(name);
+            *held = self.unknown(Seen {
+                id,
+                ..Seen::default()
+            });
+        }
     }
 
     /// After memory's disabled state of `name` changed (`switch`), with
@@ -125,7 +178,7 @@ impl Registry {
     /// lock is held for the lookup alone.
     pub fn find(&self, name: &ApplicationName) -> Found {
         match self.held.read().get(name) {
-            None => Found::NoSuchApplication,
+            None | Some(Held::Creating(_)) => Found::NoSuchApplication,
             Some(Held::Unknown { .. }) => Found::NotKnown,
             Some(Held::Known(kept)) => Found::Known(Arc::clone(kept)),
         }
@@ -157,9 +210,9 @@ impl Registry {
             return Err(DbError::unexpected("too many read-backs at once"));
         };
         let began = match self.held.read().get(name) {
-            None => Began::Nothing(self.forgotten.load(Ordering::Relaxed)),
-            Some(Held::Known(_)) => Began::Known,
-            Some(Held::Unknown { epoch, .. }) => Began::Unknown(*epoch),
+            None | Some(Held::Creating(_)) => return Ok(false),
+            Some(Held::Known(_)) => return Ok(true),
+            Some(Held::Unknown { epoch, .. }) => *epoch,
         };
         let read = tokio::time::timeout_at(deadline, self.kept_of(name))
             .await
@@ -171,9 +224,10 @@ impl Registry {
             })?;
         let Some(kept) = read? else {
             let mut all = self.held.write();
-            if let (Some(Held::Unknown { epoch, .. }), Began::Unknown(at)) = (all.get(name), began)
-                && *epoch == at
+            if let Some(Held::Unknown { epoch, .. }) = all.get(name)
+                && *epoch == began
             {
+                self.end_requests(name);
                 all.remove(name);
             }
             return Ok(false);
@@ -203,7 +257,7 @@ impl Registry {
                     .await?;
                 let found = transaction
                     .query_opt(
-                        "SELECT id FROM applications WHERE expires_at IS NULL AND name = $1 FOR SHARE NOWAIT",
+                        "SELECT id FROM applications WHERE name = $1 FOR SHARE NOWAIT",
                         &[&name.as_str()],
                     )
                     .await?;
@@ -212,7 +266,7 @@ impl Registry {
                 };
                 let id: i64 = column(&found, "id")?;
                 let row = transaction
-                    .query_one(
+                    .query_opt(
                         "SELECT a.lists_generation, a.serving_generation,
                                 a.id AS serving_id, a.private_by_id, v.number AS serving_number, v.not_found AS serving_not_found,
                                 v.bundle AS serving_bundle,
@@ -226,10 +280,11 @@ impl Registry {
                          FROM applications a
                          LEFT JOIN versions v ON v.application_id = a.id
                                              AND v.number = a.serving_version
-                         WHERE a.id = $1",
+                         WHERE a.id = $1 AND a.expires_at IS NULL",
                         &[&id],
                     )
                     .await?;
+                let Some(row) = row else { return Ok(None) };
                 let mut files = super::static_files::serving_files(&transaction, &[id]).await?;
                 transaction.commit().await?;
                 Ok(Some((row, files.remove(&id).unwrap_or_default())))
@@ -241,66 +296,51 @@ impl Registry {
         Ok(Some(ReadBack::from_row(&row)?.into_kept(name, files)))
     }
 
-    /// Puts into memory the lists a creation (`created`) or a change
-    /// committed: over lists of a lower generation; over a forgotten
-    /// Application it only raises `seen`, since a lost write may have gone
-    /// further. An Application memory does not hold that was not just
-    /// created (its creation's answer was lost) is held as not known: its
-    /// serving Version is read back at a request.
-    pub(super) fn install_lists(&self, name: &ApplicationName, lists: Lists, by: ListsWrittenBy) {
-        let mut all = self.held.write();
-        match all.get_mut(name) {
-            None => {
-                let held = if let ListsWrittenBy::Creation(id) = by {
-                    Held::Known(Arc::new(Kept {
-                        id,
-                        lists: Arc::new(lists),
-                        serving: None,
-                        serving_generation: 0,
-                        disabled: false,
-                        disabled_generation: 0,
-                    }))
-                } else {
-                    Held::Unknown {
-                        seen: Seen {
-                            lists: lists.generation,
-                            ..Seen::default()
-                        },
-                        epoch: self.forgotten.fetch_add(1, Ordering::Relaxed),
-                    }
-                };
-                all.insert(Arc::new(name.clone()), held);
-            }
-            Some(Held::Known(kept)) => {
-                if kept.lists.generation < lists.generation {
-                    *kept = Arc::new(kept.with_lists(lists));
-                }
-            }
-            Some(Held::Unknown { seen, .. }) => {
-                seen.lists = seen.lists.max(lists.generation);
-            }
+    fn unknown(&self, seen: Seen) -> Held {
+        Held::Unknown {
+            seen,
+            epoch: self.forgotten.fetch_add(1, Ordering::Relaxed),
         }
     }
 
-    /// A lost creation can leave memory empty. Establish the read-back
-    /// obligation while the writer still holds the Application row lock:
-    /// a late COMMIT reply alone must never reclaim a released name.
-    pub(super) fn before_serving_commit(&self, name: &ApplicationName, id: i64) {
+    /// Only a writer holding the live row lock can establish an obligation
+    /// after a lost or delayed creation. Replies alone cannot add entries.
+    pub(super) fn before_commit(&self, name: &ApplicationName, id: i64) {
         let mut all = self.held.write();
-        let mut seen = match all.get(name) {
-            Some(Held::Known(_)) => return,
-            Some(Held::Unknown { seen, .. }) if seen.id.is_none_or(|at| at == id) => *seen,
-            _ => Seen::default(),
-        };
-        // A read that saw absence before creation must not remove this
-        // entry after the Version has committed.
-        seen.id = Some(id);
-        let epoch = self.forgotten.fetch_add(1, Ordering::Relaxed);
-        all.insert(Arc::new(name.clone()), Held::Unknown { seen, epoch });
+        match all.get(name) {
+            Some(Held::Known(kept)) if kept.id == id => return,
+            Some(Held::Unknown { seen, .. }) if seen.id == id => return,
+            _ => {}
+        }
+        self.end_requests(name);
+        all.insert(
+            Arc::new(name.clone()),
+            self.unknown(Seen {
+                id,
+                ..Seen::default()
+            }),
+        );
     }
 
-    /// Generations order writes only within one Application. A forgotten
-    /// entry can inherit a minimum generation only for the same id.
+    /// Generations are comparable only within one Application. A late
+    /// answer cannot install over a replacement or its read-back obligation.
+    fn publish(&self, name: &ApplicationName, id: i64, update: impl FnOnce(&mut Held)) {
+        let mut all = self.held.write();
+        if let Some(held) = all.get_mut(name).filter(|held| held.id() == id) {
+            update(held);
+        }
+    }
+
+    pub(super) fn install_lists(&self, name: &ApplicationName, id: i64, lists: Lists) {
+        self.publish(name, id, |held| match held {
+            Held::Known(kept) if kept.lists.generation < lists.generation => {
+                *kept = Arc::new(kept.with_lists(lists));
+            }
+            Held::Unknown { seen, .. } => seen.lists = seen.lists.max(lists.generation),
+            _ => {}
+        });
+    }
+
     pub(super) fn install_serving(
         &self,
         name: &ApplicationName,
@@ -310,148 +350,96 @@ impl Registry {
         let Some(id) = serving.declared.application_id else {
             return;
         };
-        let mut all = self.held.write();
-        match all.get_mut(name) {
-            Some(Held::Known(kept)) => {
-                if id == kept.id && kept.serving_generation < generation {
-                    *kept = Arc::new(Kept {
-                        id: kept.id,
-                        lists: Arc::clone(&kept.lists),
-                        serving: Some(Arc::new(serving)),
-                        serving_generation: generation,
-                        disabled: kept.disabled,
-                        disabled_generation: kept.disabled_generation,
-                    });
-                }
+        self.publish(name, id, |held| match held {
+            Held::Known(kept) if kept.serving_generation < generation => {
+                *kept = Arc::new(Kept {
+                    lists: Arc::clone(&kept.lists),
+                    serving: Some(Arc::new(serving)),
+                    serving_generation: generation,
+                    ..**kept
+                });
             }
-            Some(Held::Unknown { seen, .. }) if seen.id == Some(id) => {
-                seen.serving = seen.serving.max(generation);
-            }
-            Some(Held::Unknown { .. }) | None => {}
-        }
+            Held::Unknown { seen, .. } => seen.serving = seen.serving.max(generation),
+            _ => {}
+        });
     }
 
-    /// Puts into memory whether `name` is disabled, as a disable or an
-    /// enable committed it at `generation`: over a lower generation; over a
-    /// forgotten Application it raises `seen`. Whatever memory holds, a
-    /// disable of a higher generation fires the Application's [`Stop`] (the
-    /// requests in flight hold it) and an enable takes a fired one away. An
-    /// Application memory does not hold is held as not known.
-    pub(super) fn install_disabled(&self, name: &ApplicationName, switch: Switch, generation: i64) {
-        let mut all = self.held.write();
-        match all.get_mut(name) {
-            None => {
-                let seen = Seen {
-                    disabled: generation,
-                    ..Seen::default()
-                };
-                let epoch = self.forgotten.fetch_add(1, Ordering::Relaxed);
-                all.insert(Arc::new(name.clone()), Held::Unknown { seen, epoch });
-                // Requests begun while it was known hold its stop.
-                self.settle_stop(name, switch);
-            }
-            Some(Held::Known(kept)) => {
-                if kept.disabled_generation < generation {
+    pub(super) fn install_disabled(
+        &self,
+        name: &ApplicationName,
+        id: i64,
+        switch: Switch,
+        generation: i64,
+    ) {
+        self.publish(name, id, |held| {
+            match held {
+                Held::Known(kept) if kept.disabled_generation < generation => {
                     *kept = Arc::new(Kept {
-                        id: kept.id,
                         lists: Arc::clone(&kept.lists),
                         serving: kept.serving.as_ref().map(Arc::clone),
-                        serving_generation: kept.serving_generation,
                         disabled: switch == Switch::Disable,
                         disabled_generation: generation,
+                        ..**kept
                     });
-                    self.settle_stop(name, switch);
                 }
-            }
-            Some(Held::Unknown { seen, .. }) => {
-                // Not known now, but requests begun while it was known are
-                // in flight with its stop: a disable stops them at once. An
-                // enable takes a fired stop away, so that the requests after
-                // the read-back get a new one (as the read-back's own
-                // install does). An earlier generation, installed late,
-                // changes nothing.
-                if seen.disabled < generation {
-                    seen.disabled = generation;
-                    self.settle_stop(name, switch);
+                Held::Unknown { seen, .. } if seen.disabled < generation => {
+                    seen.disabled = generation
                 }
+                _ => return,
             }
-        }
+            // Requests begun before a lost write still hold this stop.
+            self.settle_stop(name, switch);
+        });
     }
 
-    /// Puts what a request's read-back read into memory: over a forgotten
-    /// Application only when it was forgotten before the read began, and
-    /// what was read is at least of the generations reported since; never
-    /// over one memory knows (its writes keep it).
-    fn install_read(&self, name: &ApplicationName, kept: Kept, began: Began) {
-        let mut all = self.held.write();
-        let switch = if kept.disabled {
-            Switch::Disable
-        } else {
-            Switch::Enable
-        };
-        match all.get_mut(name) {
-            None => {
-                // The same absence can follow a deletion while this read
-                // was in flight. Discard the snapshot across invalidation.
-                if let Began::Nothing(at) = began
-                    && self.forgotten.load(Ordering::Relaxed) == at
-                {
-                    all.insert(Arc::new(name.clone()), Held::Known(Arc::new(kept)));
-                    self.settle_stop(name, switch);
-                }
-            }
-            Some(Held::Known(_)) => {}
-            Some(held @ Held::Unknown { .. }) => {
-                if let (Held::Unknown { seen, epoch }, Began::Unknown(at)) = (&*held, began)
-                    && *epoch == at
-                    && seen.lists <= kept.lists.generation
-                    && (seen.id != Some(kept.id) || seen.serving <= kept.serving_generation)
-                    && seen.disabled <= kept.disabled_generation
-                {
-                    *held = Held::Known(Arc::new(kept));
-                    self.settle_stop(name, switch);
-                }
-            }
-        }
-    }
-
-    /// After a write whose answer was lost: it may still be made (its
-    /// commit on its way), so the Application is forgotten at once, with
-    /// nothing read first that could be earlier than it; requests read it
-    /// back once it is settled. A name memory does not hold is held as not
-    /// known only when the database has the Application ([`LostWrite::OfExisting`]: it was
-    /// found there before the write); a lost creation adds nothing.
-    pub(super) fn after_lost(&self, name: &ApplicationName, lost: LostWrite) {
-        let mut all = self.held.write();
-        if let LostWrite::Serving(id) = lost {
-            match all.get(name) {
-                None => return,
-                Some(Held::Known(kept)) if kept.id != id => return,
-                Some(Held::Unknown { seen, .. }) if seen.id != Some(id) => return,
-                _ => {}
-            }
-        }
-        let epoch = self.forgotten.fetch_add(1, Ordering::Relaxed);
-        match all.get_mut(name) {
-            Some(held) => {
-                let seen = match held {
-                    Held::Known(kept) => Seen {
-                        id: Some(kept.id),
-                        lists: kept.lists.generation,
-                        serving: kept.serving_generation,
-                        disabled: kept.disabled_generation,
+    fn install_read(&self, name: &ApplicationName, kept: Kept, began: u64) {
+        self.publish(name, kept.id, |held| {
+            if let Held::Unknown { seen, epoch } = held
+                && *epoch == began
+                && seen.lists <= kept.lists.generation
+                && seen.serving <= kept.serving_generation
+                && seen.disabled <= kept.disabled_generation
+            {
+                self.settle_stop(
+                    name,
+                    if kept.disabled {
+                        Switch::Disable
+                    } else {
+                        Switch::Enable
                     },
-                    Held::Unknown { seen, .. } => *seen,
-                };
-                *held = Held::Unknown { seen, epoch };
+                );
+                *held = Held::Known(Arc::new(kept));
             }
-            None if lost == LostWrite::OfExisting => {
-                let seen = Seen::default();
-                all.insert(Arc::new(name.clone()), Held::Unknown { seen, epoch });
-            }
-            None => {}
-        }
+        });
+    }
+
+    pub(super) fn after_lost(&self, name: &ApplicationName, id: i64) {
+        let mut all = self.held.write();
+        let Some(held) = all.get_mut(name).filter(|held| held.id() == id) else {
+            return;
+        };
+        let seen = match held {
+            Held::Known(kept) => Seen {
+                id,
+                lists: kept.lists.generation,
+                serving: kept.serving_generation,
+                disabled: kept.disabled_generation,
+            },
+            Held::Unknown { seen, .. } => *seen,
+            Held::Creating(_) => return,
+        };
+        *held = self.unknown(seen);
         drop(all);
         log::report(&super::ApplicationUnknown::of_one(name.as_str()));
+    }
+}
+
+impl Held {
+    fn id(&self) -> i64 {
+        match self {
+            Self::Creating(id) => *id,
+            Self::Known(kept) => kept.id,
+            Self::Unknown { seen, .. } => seen.id,
+        }
     }
 }
