@@ -44,7 +44,7 @@ use std::fs;
 use std::fs::File;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use blackbox::browser::{query_param, url};
@@ -60,6 +60,7 @@ use blackbox::storage::mkfifo;
 use blackbox::tool::Machine;
 use blackbox::tool_sign_ins::{BrowserCommand, Decision, OPEN_TIMEOUT};
 use blackbox::wait;
+use rustix::event::PollFlags;
 use rustix::fs::{Mode, OFlags};
 use rustix::process::{Signal, pidfd_send_signal};
 use serde_json::json;
@@ -336,6 +337,180 @@ fn a_stopped_checks_owned_processes_are_exit_ready_when_the_mcp_session_exits() 
         "expected only the initialized session's reply on stdout; {}",
         run.describe()
     );
+}
+
+/// A test-owned `/usr/bin/true` process whose pidfd is opened and verified
+/// before it is waited for. Reaping it gives a pidfd with `POLLIN | POLLHUP`
+/// (or `POLLIN`), which the readiness helper must treat as exit-ready rather
+/// than as an error. `Drop` kills and reaps an unreaped probe via its
+/// verified pidfd.
+struct ReapedTrueProbe {
+    child: Child,
+    handle: ProcessHandle,
+    reaped: bool,
+}
+
+impl ReapedTrueProbe {
+    fn spawn(true_bin: &Path) -> Self {
+        let test_pid = std::process::id();
+        let child = Command::new(true_bin)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|error| {
+                panic!("cannot start true probe {}: {error}", true_bin.display())
+            });
+        let pid = child.id();
+        let pidfd = open_pidfd(pid).unwrap_or_else(|error| {
+            panic!("cannot open the true probe {pid} pidfd before wait: {error}")
+        });
+        let stat = ProcStat::read_raw(pid).unwrap_or_else(|| {
+            panic!("cannot read /proc/{pid}/stat of the true probe before wait")
+        });
+        assert_eq!(
+            stat.parent, test_pid,
+            "expected true probe {pid} to be a direct child of the test process {test_pid}"
+        );
+        assert!(
+            matches!(stat.state, 'R' | 'S' | 'D' | 'T' | 't' | 'Z' | 'X' | 'x'),
+            "expected true probe {pid} running or an unreaped zombie before wait, got state {:?}",
+            stat.state
+        );
+        if !matches!(stat.state, 'Z' | 'X' | 'x') {
+            match fs::read_link(format!("/proc/{pid}/exe")) {
+                Ok(exe) => assert_eq!(
+                    exe.as_path(),
+                    true_bin,
+                    "expected true probe {pid} to execute {}",
+                    true_bin.display()
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("cannot read executable of true probe {pid}: {error}"),
+            }
+        }
+        Self {
+            child,
+            handle: ProcessHandle {
+                id: ProcessId {
+                    pid,
+                    started: stat.started,
+                },
+                pidfd,
+            },
+            reaped: false,
+        }
+    }
+
+    fn reap(&mut self, limit: Duration) -> ExitStatus {
+        let probe_pid = self.handle.id.pid;
+        let status = wait::within(limit, POLL, || {
+            self.child
+                .try_wait()
+                .map_err(|error| format!("cannot wait for true probe {probe_pid}: {error}"))?
+                .ok_or_else(|| format!("true probe {probe_pid} is still running"))
+        })
+        .unwrap_or_else(|error| {
+            panic!("expected true probe {probe_pid} to exit within {limit:?}: {error}")
+        });
+        self.reaped = true;
+        status
+    }
+
+    fn handle(&self) -> &ProcessHandle {
+        &self.handle
+    }
+}
+
+impl Drop for ReapedTrueProbe {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        let _sent = pidfd_send_signal(&self.handle.pidfd, Signal::KILL);
+        let _waited = self.child.wait();
+    }
+}
+
+/// Positive control for Linux pidfd semantics: after a successful wait/reap,
+/// a pidfd's `POLLIN | POLLHUP` is exit-ready for both the MCP wait path and
+/// the owned zero-timeout probe path.
+#[test]
+fn reaped_true_processes_are_exit_ready_for_the_mcp_and_owned_probe_paths() {
+    let true_bin = fs::canonicalize("/usr/bin/true")
+        .or_else(|_| fs::canonicalize("/bin/true"))
+        .unwrap_or_else(|error| panic!("cannot canonicalize true(1): {error}"));
+    let mut mcp_probe = ReapedTrueProbe::spawn(&true_bin);
+    let mut owned_probe = ReapedTrueProbe::spawn(&true_bin);
+    let mcp_status = mcp_probe.reap(GUARD_EXIT_WAIT);
+    let owned_status = owned_probe.reap(GUARD_EXIT_WAIT);
+    assert_eq!(
+        mcp_status.code(),
+        Some(0),
+        "expected the MCP-role true probe to exit 0"
+    );
+    assert_eq!(
+        owned_status.code(),
+        Some(0),
+        "expected the owned-role true probe to exit 0"
+    );
+
+    let not_ready = readiness::wait_for_mcp_exit_and_probe_owned(
+        mcp_probe.handle(),
+        &[("reaped owned true", owned_probe.handle())],
+        GUARD_EXIT_WAIT,
+    )
+    .unwrap_or_else(|error| {
+        panic!("expected reaped true processes with IN|HUP to be exit-ready, not an error: {error}")
+    });
+    assert!(
+        not_ready.is_empty(),
+        "expected both reaped true processes to be exit-ready, got not-ready {not_ready:?}"
+    );
+}
+
+/// Unit-like classification checks for the readiness helper: `POLLIN` and
+/// `POLLIN | POLLHUP` are exit-ready; no events is still-running; lone
+/// `POLLHUP`, `POLLERR` and `POLLNVAL` are rejected with label, pid and
+/// exact revents.
+#[test]
+fn pidfd_readiness_rejects_lone_hup_and_error_flags_with_diagnostics() {
+    assert!(
+        readiness::classify_readiness("owned", 1234, PollFlags::IN).unwrap(),
+        "POLLIN alone is exit-ready"
+    );
+    assert!(
+        readiness::classify_readiness("owned", 1234, PollFlags::IN | PollFlags::HUP).unwrap(),
+        "POLLIN | POLLHUP after a successful reap is exit-ready"
+    );
+    assert!(
+        !readiness::classify_readiness("owned", 1234, PollFlags::empty()).unwrap(),
+        "an empty event set is a still-running process, not an error"
+    );
+    let lone_hup = readiness::classify_readiness("owned", 1234, PollFlags::HUP)
+        .expect_err("a lone POLLHUP must be rejected");
+    assert!(
+        lone_hup.contains("owned")
+            && lone_hup.contains("1234")
+            && lone_hup.contains("POLLHUP without POLLIN")
+            && lone_hup.contains(&format!("{:?}", PollFlags::HUP)),
+        "expected lone HUP diagnostic with label, pid and revents, got {lone_hup:?}"
+    );
+    for flags in [
+        PollFlags::ERR,
+        PollFlags::NVAL,
+        PollFlags::IN | PollFlags::ERR,
+        PollFlags::IN | PollFlags::NVAL,
+    ] {
+        let error = readiness::classify_readiness("owned", 1234, flags)
+            .expect_err("an error event must be rejected");
+        assert!(
+            error.contains("owned")
+                && error.contains("1234")
+                && error.contains(&format!("{flags:?}")),
+            "expected error diagnostic with label, pid and revents {flags:?}, got {error:?}"
+        );
+    }
 }
 
 /// The new Linux managed path must not silently keep the old direct chain:
