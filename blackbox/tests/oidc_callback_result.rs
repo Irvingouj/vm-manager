@@ -1,9 +1,12 @@
 //! The browser leaves the provider callback before seeing any outcome.
 
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
 use blackbox::browser::{Browser, Step, query_param};
 use blackbox::sessions::{
     ADA, Installation, Link, SESSION_COOKIE, assert_failure_page, assert_link, the_set_cookie,
-    two_applications,
+    two_applications, wait_past,
 };
 use blackbox::tool_sign_ins::Challenge;
 
@@ -24,6 +27,96 @@ fn assert_closed(step: &Step) {
     assert_failure_page(&step.response, &[400], Link::Nowhere, &[], "unusable view");
     assert!(!step.response.text().contains("<form"));
     assert!(step.response.header("location").is_none());
+}
+
+fn assert_handoff_gone(at: &Installation, browser: &mut Browser, callback: &Step) {
+    let result = browser.follow(callback);
+    assert_closed(&result);
+    let text = result.response.text();
+    assert!(!text.contains("honest") && !text.contains("private-return-72"));
+    // The same browser still holds a live platform session.
+    at.me(browser).expect_status(200);
+}
+
+#[test]
+fn pending_application_results_are_bounded_and_do_not_survive_a_restart() {
+    let at = two_applications();
+    oldest_result_is_evicted(&at);
+
+    let mut browser = at.browser_as(ADA);
+    let pending = callback_for(&at, &mut browser, "honest");
+    let at = at.restarted();
+    browser.reach(at.vm.address());
+    assert_handoff_gone(&at, &mut browser, &pending);
+
+    results_expire_after_one_minute(&at);
+}
+
+fn oldest_result_is_evicted(at: &Installation) {
+    const CAPACITY: usize = 1024;
+    let mut browser = at.browser_as(ADA);
+    let began = Instant::now();
+    let oldest = callback_for(at, &mut browser, "honest");
+    let mut views = HashSet::from([oldest.location()]);
+
+    // Reuse a single browser-bound provider refusal. Each visit creates a
+    // distinct retry page without an exchange or another platform session.
+    at.provider.deny(true);
+    let mut denied = at.browser_as(ADA);
+    let steps = at.walk_to_callback(&mut denied, "ledger", "/");
+    let back = steps.last().unwrap();
+    assert!(query_param(&back.location(), "error").is_some());
+    let before = at.provider.token_requests_received();
+    let mut add = || {
+        let callback = denied.follow(back);
+        at.assert_callback_redirect(&callback);
+        let result = callback.location();
+        assert!(query_param(&result, "view").is_some());
+        assert!(
+            views.insert(result.clone()),
+            "each result needs its own view"
+        );
+        result
+    };
+    let second = add();
+    for _ in 2..CAPACITY {
+        add();
+    }
+    let newest = add();
+    assert_eq!(views.len(), CAPACITY + 1);
+    assert_eq!(at.provider.token_requests_received(), before);
+    at.provider.deny(false);
+    assert_handoff_gone(at, &mut browser, &oldest);
+    assert!(
+        began.elapsed() < Duration::from_secs(60),
+        "expiry could mask eviction"
+    );
+    for result in [second, newest] {
+        assert_failure_page(
+            &denied.open(&result).response,
+            &[400],
+            Link::To(&at.app_origin("ledger")),
+            &[],
+            "the oldest retained result and the newest both offer a retry",
+        );
+    }
+}
+
+fn results_expire_after_one_minute(at: &Installation) {
+    // Reading a view consumes it. Use two independent sign-ins so checking
+    // the live result cannot account for the later refusal.
+    let mut early = at.browser_as(ADA);
+    let live = callback_for(at, &mut early, "honest");
+    let issued = Instant::now();
+    let mut late = at.browser_as(ADA);
+    let expired = callback_for(at, &mut late, "honest");
+    let latest = Instant::now();
+    wait_past(issued, Duration::from_secs(56));
+    let handoff = early.follow(&live);
+    assert_eq!(handoff.response.status, 302);
+    assert_eq!(handoff.location().path(), "/_vm/session");
+    wait_past(latest, Duration::from_secs(60));
+    assert_handoff_gone(at, &mut late, &expired);
 }
 
 fn assert_private(at: &Installation, callback: &Step, extra: &[&str]) {
