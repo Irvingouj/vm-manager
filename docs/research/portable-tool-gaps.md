@@ -327,3 +327,66 @@ env PATH="${node_bin:?}:$PATH" VIBE_TEST_PG_BIN="${pg_bin:?}" \
   VIBE_TEST_SCOPE_CAP=6G nice -n 18 scripts/test-scope.sh \
   scripts/test-capped.sh npm_tool
 ```
+
+### Linux stand-in interpreter paths
+
+**Verified at `44f2c1df` with Node 22.15.0 and 23.11.0.** A small test
+ran the launcher with an ELF control and then with the fixture's script
+in place of the native executable. The control succeeded in every case.
+The script put `process.execPath` on its `#!` line. Direct execution
+succeeded with a 51-byte interpreter path, failed with `ENOENT` for a
+55-byte path containing a space, and failed with `ENOEXEC` for a 287-byte
+path without spaces. In both failures the launcher terminated with
+`SIGABRT` before the stand-in wrote its marker. This blocked the
+environment check and all later checks in the same run.
+
+**Read from source.** Linux [parses the interpreter name up to whitespace
+and rejects a truncated name](https://github.com/torvalds/linux/blob/v6.12/fs/binfmt_script.c).
+The [Linux execve manual](https://man7.org/linux/man-pages/man2/execve.2.html)
+describes the interpreter line limit. A short relative interpreter name
+resolves from the child process's working directory.
+
+**Verified after the fixture change.** The [stand-in](../../blackbox/fixtures/npm_tool.mjs)
+uses `#!./.probe-node`, a symlink to `process.execPath` in the disposable
+project. The full `npm_tool` test passed on each minimum Node version
+with both the 55-byte path containing a space and the 287-byte path
+without spaces (four runs). A fifth run passed with Node 26.15.1 and
+npm 11.21.3 at their usual location. Each run executed the stand-in
+directly with an empty environment and confirmed that it reported the
+missing variables and exited 37. The installed launcher separately
+preserved all three supplied values.
+
+The forwarding, signal and refusal checks all set the project as the
+child's working directory. Each signal check consumed its own marker.
+The missing API, unsupported architecture, version mismatch and missing
+package checks found neither a native call nor a global fallback call.
+The production launcher was unchanged.
+
+To reproduce, use the same prerequisites as above. Set `node_bin` to
+each extracted `bin` directory in turn. Use an executable temporary
+directory on the same filesystem as Node. A hard link keeps the test
+path visible in `process.execPath`; a symlink to the original Node binary
+can resolve back to its original short path. The npm CLI can be symlinked.
+
+```bash
+(
+  set -eu
+  ulimit -c 0
+  work=$(mktemp -d "$(dirname "${node_bin:?}")/node-path.XXXXXXXX")
+  trap 'rm -rf -- "$work"' EXIT
+  for name in "node here" "$(printf '%0140d/%0100d' 0 0)"; do
+    bin="$work/$name"
+    mkdir -p "$bin"
+    ln "$node_bin/node" "$bin/node"
+    ln -s "$node_bin/npm" "$bin/npm"
+    (
+      export PATH="$bin:$PATH"
+      test "$(node -p process.execPath)" = "$bin/node"
+      node -p 'process.version + " path bytes " + Buffer.byteLength(process.execPath)'
+      env VIBE_TEST_PG_BIN="${pg_bin:?}" CARGO_NET_OFFLINE=true \
+        CARGO_BUILD_JOBS=1 VIBE_TEST_THREADS=1 VIBE_TEST_SCOPE_CAP=6G \
+        nice -n 18 scripts/test-scope.sh scripts/test-capped.sh npm_tool
+    )
+  done
+)
+```
