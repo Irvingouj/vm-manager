@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Session cleanup completes before the MCP session exits
@@ -47,6 +47,53 @@ The strict tests must verify the complete parent chain when the supervisor exist
 Positive controls stay alongside the strict tests: normal graceful exit and unchanged output; a second MCP session keeping its processes alive while the stopped session cleans up; and the released-browser sign-in positive control remaining alive and unwaited. The MCP-level sign-in/browser positive control must be deterministic or the remaining gap stated explicitly.
 
 No platform shortcut weakens the contract. Linux provides unprivileged child-subreaper ownership for the single command. A platform without an equivalent unprivileged completion primitive cannot prove detached descendants ended; it must not report success from a timeout or fixed delay. Such a platform needs its own containment primitive or an explicit product decision, not a silent downgrade.
+
+## Implementation notes
+
+On Linux the supervisor is `tool::mcp::supervisor` under the hidden
+`--vibe-process-supervisor` entry. MCP starts it with a private
+`UnixStream` pair: the supervisor's standard input is the control
+connection, its standard output is the command's output pipe (inherited by
+the CLI), and neither the control connection nor its bytes reach the CLI or
+any descendant. MCP sends at most one stop byte; closing the connection
+means the same. The one terminal record is a fixed 11-byte typed binary
+record (magic, version, CLI outcome, cleanup outcome), not a general
+protocol; MCP retains partial bytes, the single stop-request state, its one
+finishing deadline and child reaping state across cancellation and reentry.
+A missing, truncated or invalid record, a wait failure, a timeout or a
+cleanup failure is an explicit failure result while the RPC is connected and
+makes an EOF session exit nonzero; the CLI's exact exit code/signal remains in
+the record and is never replaced by supervisor status.
+
+The supervisor enables `PR_SET_CHILD_SUBREAPER` for itself, reaps every
+child with `waitpid(-1, WNOHANG)` in bounded rounds on `SIGCHLD` (including
+while a long dev command is alive; deadlines take priority over further
+reaping or control/child events), sends `SIGTERM` to the CLI on stop, keeps
+the existing 10 s (Once) or 50 s (Dev/Local) grace, then sends `SIGKILL` to
+the CLI group and waits for the whole adopted tree to reach `ECHILD` within a
+10 s cleanup bound. The CLI is started with hidden supervised-child and
+expected-parent arguments; the expected parent pid is comparison-only (never
+a signal target) and the CLI checks its parent before and after installing
+`PR_SET_PDEATHSIG(SIGKILL)` through safe `rustix` (rejecting init,
+mismatched, or changed parents), so a supervisor that dies during startup
+does not leave the CLI unowned. The Linux check narrows, but cannot eliminate
+the tiny interval between the final `getppid` check and the parent's death.
+
+The terminal record's CLI status and the supervisor's own exit status are
+checked together: a confirmed record with a normal CLI outcome requires
+supervisor exit code 0, while StartFailed, StatusLost and failed-cleanup
+records require normal exit code 1; a signal death, wrong code, wait error or
+missing/invalid record is always an unconfirmed cleanup failure. On Linux,
+direct sign-in stop uses a persistent grace/force deadline, kills an armed
+owned group on grace expiry, bounds and confirms child reaping, and never
+signals a released browser group. On non-Linux the direct path preserves
+normal graceful behavior but a forced timeout is not reported as confirmed
+completion without the subreaper primitive.
+
+Platforms without the Linux child-subreaper primitive keep the direct MCP
+child path for non-sign-in commands and do not claim confirmed descendant
+completion from a timeout or fixed delay. The hidden supervisor entry refuses
+without the primitive.
 
 ## Rejected alternatives
 

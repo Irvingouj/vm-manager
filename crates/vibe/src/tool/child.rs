@@ -173,6 +173,13 @@ pub struct Ran<O, E> {
     pub err: E,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupState {
+    Armed,
+    Stopped,
+    Released,
+}
+
 /// A process group to stop: the one a tool leads, or the one a guard leads
 /// for a command started by an MCP session.
 pub(super) struct Group {
@@ -182,7 +189,7 @@ pub(super) struct Group {
     group: Option<Pid>,
     /// The guard leader, when this group has one.
     guard: Option<Guard>,
-    stopped: bool,
+    state: GroupState,
 }
 
 impl Group {
@@ -192,7 +199,7 @@ impl Group {
             leader,
             group: leader,
             guard: None,
-            stopped: false,
+            state: GroupState::Armed,
         }
     }
 
@@ -201,7 +208,7 @@ impl Group {
             leader: pid_of(id),
             group: Some(guard.group()),
             guard: Some(guard),
-            stopped: false,
+            state: GroupState::Armed,
         }
     }
 
@@ -221,9 +228,9 @@ impl Group {
     /// If `waitid` reports lost ownership, an unguarded group clears its id
     /// and is not signalled; a guarded group's leader is the guard, which
     /// [`Group::wait`] reaps only after `stop` has signalled the group.
-    fn stop(&mut self) {
-        if !self.stopped {
-            self.stopped = true;
+    pub(super) fn stop(&mut self) {
+        if self.state == GroupState::Armed {
+            self.state = GroupState::Stopped;
             if let Some(group) = self.group {
                 kill_process_group(group, Signal::KILL).ok();
             }
@@ -233,9 +240,15 @@ impl Group {
         }
     }
 
+    /// Whether sign-in released the browser's group: it must never be
+    /// signalled or killed by cleanup.
+    pub(super) fn released(&self) -> bool {
+        self.state == GroupState::Released
+    }
+
     /// Project commands catch TERM and clean up their own nested groups.
     pub(super) fn interrupt(&self) {
-        if !self.stopped
+        if self.state == GroupState::Armed
             && let Some(leader) = self.leader
         {
             rustix::process::kill_process(leader, Signal::TERM).ok();
@@ -245,7 +258,9 @@ impl Group {
     /// After sign-in the browser belongs to the person who opened it.
     /// Disarm only after waiting for the command itself.
     pub(super) fn release_browser(&mut self) {
-        self.stopped = true;
+        if self.state == GroupState::Armed {
+            self.state = GroupState::Released;
+        }
     }
 
     /// The child's ownership is no longer proven: for an unguarded group
