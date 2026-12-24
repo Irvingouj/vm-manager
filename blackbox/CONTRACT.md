@@ -3886,6 +3886,8 @@ A Version's files are sent before the Version, each once for an Application's na
   previous Application can supply files to the next one. Recheck the
   destination and Contributor standing before accepting a completed upload,
   including a duplicate. A fresh upload to a released name works.
+- Expiry removes the retired Application's completed unused files and all
+  staged pieces; they are not kept hidden for the ordinary one-hour sweep.
 
 **The Version.** `POST /v1/applications/<name>/versions` takes one more member, optional (absent or `null` is no static files):
 
@@ -6028,6 +6030,16 @@ address from service immediately (ADR 0016) leaves the name reserved.
 - The deadline survives a restart. Once reached, restore is forbidden
   even if cleanup is delayed. Retry interrupted cleanup in bounded work,
   releasing the name only after the own database and Versions are gone.
+  Before releasing the name of an expired Application, cleanup removes
+  its `static_file_pieces` and `static_files` rows in bounded batches.
+  This happens only after every Version of that retiring Application, and
+  the `version_static_files` rows referencing its files, are gone. It
+  includes completed files no Version lists and unfinished uploads still
+  staged; neither is left behind under the original name or moved to the
+  quarantined name. A failed or interrupted batch keeps the name reserved
+  and is retried. Cleanup removes only rows belonging to that retiring
+  Application and never touches another Application or rows already under
+  a quarantined `:<id>:<name>` name.
   A replacement starts empty, with no inherited access, data, private
   files in either scope, Secrets, Jobs or sessions. Keep Operation log
   entries readable by administrators across deletion, expiry and reuse.

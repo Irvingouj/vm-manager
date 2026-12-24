@@ -222,6 +222,9 @@ impl Registry {
                 if expired.remove_versions(&tx).await? == Batch::Full {
                     return tx.commit().await.map_err(DbError::from);
                 }
+                if expired.remove_static_rows(&tx).await? == Batch::Full {
+                    return tx.commit().await.map_err(DbError::from);
+                }
                 let retired = quarantined(expired.id, &expired.name);
                 if expired.move_linked_rows(&tx, &retired).await? == Batch::Full {
                     return tx.commit().await.map_err(DbError::from);
@@ -279,12 +282,26 @@ impl Expired {
                  (SELECT ctid FROM application_sessions WHERE application=$1 LIMIT 256)",
             "UPDATE session_codes SET application=$2 WHERE ctid IN
                  (SELECT ctid FROM session_codes WHERE application=$1 LIMIT 256)",
-            "UPDATE static_file_pieces SET application_name=$2 WHERE ctid IN
-                 (SELECT ctid FROM static_file_pieces WHERE application_name=$1 LIMIT 256)",
-            "UPDATE static_files SET application_name=$2 WHERE ctid IN
-                 (SELECT ctid FROM static_files WHERE application_name=$1 LIMIT 256)",
         ] {
             if tx.execute(statement, &[&name, &retired]).await? == 256 {
+                return Ok(Batch::Full);
+            }
+        }
+        Ok(Batch::Drained)
+    }
+
+    /// Remove the retiring Application's own static rows in bounded batches.
+    /// Only exact original-name rows go: quarantined `:%` rows and other
+    /// Applications are untouched.
+    async fn remove_static_rows(&self, tx: &Transaction<'_>) -> Result<Batch, DbError> {
+        let name = self.name.as_str();
+        for statement in [
+            "DELETE FROM static_file_pieces WHERE ctid IN
+                 (SELECT ctid FROM static_file_pieces WHERE application_name=$1 LIMIT 256)",
+            "DELETE FROM static_files WHERE ctid IN
+                 (SELECT ctid FROM static_files WHERE application_name=$1 LIMIT 256)",
+        ] {
+            if tx.execute(statement, &[&name]).await? == 256 {
                 return Ok(Batch::Full);
             }
         }
