@@ -6275,6 +6275,26 @@ files or between ref updates. A lost commit reply never authorizes
 removing the only durable copy. All earlier pushed tips remain fetchable
 after multiple updates and restarts.
 
+Once an Application's hosted repository has been registered and has a
+committed hosted push, an ordinary hosted Git operation -- smart
+discovery, upload or receive transfer, source checkout, or a new hosted
+publication -- fails closed for every request, including after a restart,
+when that repository is missing, its `HEAD` is missing, the installation's
+bound store is an empty volume, or its root or namespace marker is
+missing, invalid or belongs to another installation. A valid identity
+marker is the expected zero-byte regular file. A repeat of a hosted
+publication whose `request_id` already has a committed result is an
+idempotent lookup of that result, not a new publication: it still returns
+the committed result without reading or changing the store. The failure
+of a new operation creates no repository, `HEAD`, identity marker, ref,
+pack, push record or Version, and leaves the existing repository, its
+history and its push audit unchanged. Restoring the original root,
+namespace and repository makes discovery, transfer, source checkout and
+publication continue from the prior tips with its history unchanged.
+Binding the installation does not mean every Application has a repository:
+a new Application's first repository creation, and an initialization
+interrupted before its first committed push, remain retryable.
+
 ### Hosted Git upgrades and retention
 
 - A fresh installation applies steps 1 through 30. From step 28 apply
