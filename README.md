@@ -37,6 +37,8 @@ The project and SDK require Node.js 22 or later. On Linux x64 glibc,
 For that test, put Node.js `^22.15.0 || >=23.11.0` and npm first on
 `PATH`. Node 22.0–22.14 and 23.0–23.10 lack `process.execve`; the
 trial fails explicitly on those runtimes.
+The trial checks that the installed command preserves the caller's
+environment, including empty values, before starting a local Application.
 
 The install tests, which need Docker with Compose, are `scripts/install-gate.sh`. How a release is made is in [docs/releasing.md](docs/releasing.md).
 
