@@ -7,8 +7,8 @@
 // A handle names only its target and actor. On every operation the host
 // takes the User and Application from the request in flight.
 import { createTableRelationsHelpers, extractTablesRelationalConfig } from "drizzle-orm";
-import { PgDialect } from "drizzle-orm/pg-core";
 import { PgProxyTransaction, PgRemoteDatabase, PgRemoteSession } from "drizzle-orm/pg-proxy";
+import { HostDialect, resultField } from "./columns.js";
 import { PlatformError } from "./errors.js";
 import { NOT_SHARED, readHistory } from "./history.js";
 import { storageHandle } from "./storage.js";
@@ -93,6 +93,7 @@ class HostSession extends PgRemoteSession {
     }
     /** Every argument Drizzle gives goes on to Drizzle's own: only the methods of what it returns are wrapped. */
     prepareQuery(...args) {
+        args[1] = args[1]?.map(({ field, path }) => ({ field: resultField(field), path }));
         const prepared = super.prepareQuery(...args);
         for (const name of ["execute", "all", "values"]) {
             const method = Reflect.get(prepared, name);
@@ -175,7 +176,7 @@ class HostDatabase extends PgRemoteDatabase {
  * `schema`; `declared` is its Access level (`read` or `write`).
  */
 function database(target, declared, schema) {
-    const dialect = new PgDialect();
+    const dialect = new HostDialect();
     let relational;
     if (schema !== undefined && Object.keys(schema).length > 0) {
         const tables = extractTablesRelationalConfig(schema, createTableRelationsHelpers);

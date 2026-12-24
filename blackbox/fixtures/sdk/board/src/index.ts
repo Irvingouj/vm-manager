@@ -18,6 +18,9 @@
 //                           parameter, updated and deleted on the own database
 //   /values/shared          every value type read from `devops`, and used as
 //                           a parameter there
+//   /values/moments?label=  exceptional dates, each Date conversion isolated
+//   /values/costs           exact numbers nested under a team
+//   /values/samples         arrays with null elements, read and written
 //   /refuse/no-grant        a select on `devops` (the test sends a User with no Grant)
 //   /refuse/not-declared    `payroll`, from JavaScript (./hostile.js)
 //   /refuse/declared-lower  an insert through `devops`, from JavaScript
@@ -32,9 +35,9 @@
 import { defineApp } from "@vm/sdk";
 import { asc, eq, inArray, sql } from "drizzle-orm";
 import manifest from "../manifest.ts";
-import { incidents, services, teams, vals as sharedVals } from "../resources/devops/schema.ts";
+import { incidents, moments, services, teams, vals as sharedVals } from "../resources/devops/schema.ts";
 import { notes as sharedNotes } from "../resources/ops/schema.ts";
-import { counters, notes, tags, vals } from "./db/schema.ts";
+import { counters, notes, samples, tags, vals } from "./db/schema.ts";
 import { type Described, describe, describeError, describeRows, json } from "../../_helpers/index.ts";
 import * as hostile from "./hostile.js";
 
@@ -104,6 +107,49 @@ export default defineApp(manifest, {
     const rec = new Recorder();
 
     switch (url.pathname) {
+      case "/values/moments": {
+        const db = ctx.user().db("devops");
+        const match = eq(moments.label, url.searchParams.get("label") ?? "");
+        const [text] = await rec.run(db.select({
+          d: moments.dText, ts: moments.tsText, tz: moments.tzText,
+        }).from(moments).where(match));
+        const dates: Record<string, unknown> = {};
+        for (const key of ["d", "ts", "tz"] as const) {
+          try {
+            const [row] = await rec.run(db.select({ value: moments[key] }).from(moments).where(match));
+            dates[key] = describe(row?.value);
+          } catch (error) {
+            dates[key] = { caught: describeError(error) };
+          }
+        }
+        return json({ text, dates, statements: rec.statements });
+      }
+
+      case "/values/costs": {
+        const db = ctx.user().db("devops");
+        const rows = await rec.run(db.query.teams.findMany({
+          columns: { name: true },
+          with: { costs: { columns: { units: true, price: true, metadata: true } } },
+          orderBy: [asc(teams.id)],
+        }));
+        return json({ rows: describeRows(rows), statements: rec.statements });
+      }
+
+      case "/values/samples": {
+        const db = own();
+        const seeded = await rec.run(db.select().from(samples));
+        const values = {
+          counts: [9007199254740993n, null, -42n],
+          times: [new Date("2026-01-02T03:04:05.678Z"), null, new Date("2030-06-07T08:09:10.123Z")],
+        };
+        const inserted = await rec.run(db.insert(samples).values(values).returning());
+        const updated = await rec.run(db.update(samples).set(values).where(eq(samples.counts, values.counts)).returning());
+        return json({
+          seeded: describeRows(seeded), inserted: describeRows(inserted), updated: describeRows(updated),
+          statements: rec.statements,
+        });
+      }
+
       case "/shared/select": {
         const devops = ctx.user().db("devops");
         const rows = await rec.run(

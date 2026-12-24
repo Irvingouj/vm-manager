@@ -7,7 +7,7 @@ export const wordNotKnown = defineManifest({
   name: "site",
   description: "A site.",
   resources: {},
-  // @expect TS* "single-page-application"
+  // @expect TS2322 "single-page-application"
   static: { directory: "public", notFound: "index" },
 });
 
@@ -15,7 +15,7 @@ export const noDirectory = defineManifest({
   name: "site",
   description: "A site.",
   resources: {},
-  // @expect TS* directory
+  // @expect TS2741 directory
   static: { notFound: "handler" },
 });
 
@@ -23,7 +23,7 @@ export const directoryNotText = defineManifest({
   name: "site",
   description: "A site.",
   resources: {},
-  // @expect TS* number
+  // @expect TS2322 number
   static: { directory: 5 },
 });
 
@@ -31,7 +31,7 @@ export const memberUnknown = defineManifest({
   name: "site",
   description: "A site.",
   resources: {},
-  // @expect TS* headers
+  // @expect TS2322 headers
   static: { directory: "public", headers: {} },
 });
 
@@ -39,6 +39,6 @@ export const notAnObject = defineManifest({
   name: "site",
   description: "A site.",
   resources: {},
-  // @expect TS* string
+  // @expect TS2322 string
   static: "public",
 });

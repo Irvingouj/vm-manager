@@ -60,9 +60,6 @@ pub const OPS: &str = "ops";
 /// The Application name of `fixtures/sdk/board`, as its Manifest gives it.
 pub const BOARD: &str = "sdk-board";
 
-/// The Application name of `fixtures/sdk/leftover`.
-pub const LEFTOVER: &str = "sdk-leftover";
-
 /// The Application name of `fixtures/sdk/ledger`, the fixture of
 /// transactions.
 pub const LEDGER: &str = "sdk-ledger";
@@ -346,7 +343,17 @@ INSERT INTO vals (label, j, jb, texts, ints) VALUES
   ('json-bool', 'false', 'true', NULL, NULL),
   ('json-null', 'null', 'null', NULL, NULL),
   ('json-nested', '[null, "123", {}]', '{"k": null, "s": "123", "e": []}', NULL, NULL);
-GRANT SELECT ON teams, services, vals TO %READER%, %WRITER%;
+CREATE TABLE costs (team_id integer REFERENCES teams, units bigint, price numeric, metadata jsonb);
+INSERT INTO costs VALUES (1, 9007199254740993, 12345678901234567890.012345678900, '{"units":123,"price":"123"}');
+CREATE TABLE moments (label text PRIMARY KEY, d date, ts timestamp, tz timestamptz,
+                      d_text date, ts_text timestamp, tz_text timestamptz);
+INSERT INTO moments (label, d, ts, tz) VALUES
+  ('offset', NULL, NULL, '1900-01-02 00:00:00.123456+00'),
+  ('bc', '0002-01-02 BC', '0002-01-02 03:04:05.678 BC', '0002-01-02 00:00:00.123+00 BC'),
+  ('infinity', 'infinity', 'infinity', 'infinity'),
+  ('-infinity', '-infinity', '-infinity', '-infinity');
+UPDATE moments SET d_text = d, ts_text = ts, tz_text = tz;
+GRANT SELECT ON teams, services, vals, costs, moments TO %READER%, %WRITER%;
 "#;
 
 /// A program with a fixture project installed, and for `board` the shared

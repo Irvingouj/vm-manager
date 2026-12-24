@@ -290,7 +290,7 @@ env.VM.invoke("query", { resource: "devops", sql: "select id, title from inciden
 - A result of more than 10,000 rows or 8 MiB, or a statement running longer than 10 seconds, is ended: `{ error: { kind: "limit", limit: "rows" | "bytes" | "time" } }`. (The ticket on limits makes these settable.)
 - Malformed arguments (arguments that are not an object; `resource` or `sql` missing or not a string; `params` not an array; a param that is an object or an array): `{ error: { kind: "malformed", message } }`, and nothing reaches any database. An argument the operation does not take (a member not named here, for `query`, `execute` and `sql` alike) is `malformed` too, and nothing reaches any database: the host reads an operation's arguments strictly, as the section on reading says.
 - A shared database that cannot be reached or refuses the Resource's login: `{ error: { kind: "unavailable" } }`, with nothing about the connection in it.
-- The program does not change the session's `TimeZone` or `DateStyle`: values print as the shared database is set to print them.
+- The program preserves the database's `TimeZone` and requests ISO output for `DateStyle` at the start of each transaction, preserving the database's date input order (chosen by the agent). This also applies to raw operations.
 
 ### Who is allowed
 
@@ -676,7 +676,7 @@ export default defineApp(manifest, {
 - A handle is a Drizzle database (`drizzle-orm/pg-proxy`), typed with that database's structure, relational queries (`db.query.<table>`) included.
 - **Every statement Drizzle sends is exactly one host operation**, named `sql`, with `resource: <name>` or `own: true`, and `as: "user"` or `"application"` (the raw interface's `query` and `execute` stay as they are). The SDK does not read the statement: the host classifies it (see "The operation `sql`" below) as a read, which it decides and logs as a `query`, or a write, which it decides and logs as an `execute`. So each shows as one Operation log entry, `query` for a `select` (also one that begins with `with` and whose main statement is a `select`, and a set operation of selects such as `union`) and `execute` otherwise, with the statement Drizzle built, without values. The program's log has one `host-call` record for it, whose `operation` is `sql`, not `query` or `execute`.
 - The handles offer no raw SQL: there is no `execute` on them. (Drizzle's `sql` fragments inside a typed query remain, as ADR 0012 says; the database role is the boundary, not the types.) `transaction` comes with its own ticket.
-- A context holds no identity. Application code gets a context only in `fetch`, so it has no handle at the top level. A handle kept and used after its request is over is refused by the host with `no-request`, like any operation (or its code simply never runs, as "The raw host interface" says).
+- A context holds no identity. Application code gets a context only in `fetch`, so it has no handle at the top level. A handle kept and used after its request is over would be refused by the host with `no-request`. The fresh context is discarded at the end of the request. A timer there cannot report a result to a later request, so a black-box test cannot demonstrate that rejection.
 
 ### Values
 
@@ -688,17 +688,23 @@ Rows come back as Drizzle's column types promise, and values written through Dri
 | `bigint` | `bigint({ mode: "bigint" })` | `BigInt`, exact beyond 2^53 |
 | `bigint` | `bigint({ mode: "number" })` | number |
 | `numeric` | `numeric()` | string, every digit kept |
+| `numeric`, `bigint` nested under relational `with:` | `numeric()`, `bigint({ mode: "bigint" })` | exact string and `BigInt` respectively, including trailing fractional zeros for `numeric` |
 | `real`, `double precision` | `real()`, `doublePrecision()` | number |
 | `boolean` | `boolean()` | boolean |
 | `text`, `varchar`, `uuid` | `text()`, `varchar()`, `uuid()` | string |
 | `timestamp`, `timestamptz` | `timestamp()`, `timestamp({ withTimezone: true })` | `Date`, the same instant to the millisecond, whatever the database's `TimeZone` |
 | the same | `{ mode: "string" }` | the text Postgres prints |
 | `date` | `date()` | `"YYYY-MM-DD"` |
+| `date`, `timestamp`, `timestamptz` in BC or at `infinity` or `-infinity`; `timestamptz` with seconds in its offset | string modes | Postgres text, including the suffix or offset |
+| the same exceptional values | `Date` modes | correct instant to the millisecond or a rejected operation (`PlatformError`, `unreadable`); always reject infinities |
 | `json`, `jsonb` | `json()`, `jsonb()` | the value: object, array, string, number, boolean or null, each as itself (a JSON string `"123"` stays the string `"123"`) |
 | `text[]`, `integer[]` and other arrays | `.array()` | array; elements with commas, quotes, backslashes, braces, empty strings and nulls intact |
+| `timestamp[]`, `bigint[]` | `.array()` | each SQL NULL stays `null`, other elements as above |
 | any, null | | `null` |
 
 The same holds for parameters: in `values(...)`, `set(...)` and `where(...)`, and for what `returning()` gives.
+
+The SDK's peer dependency admits only the tested Drizzle release (`0.45.4`). The SDK checks in the gate identify any missing driver internals by name. Negative SDK type cases specify the TypeScript diagnostic code.
 
 For this the raw interface gained one optional argument; its answers without it are unchanged:
 

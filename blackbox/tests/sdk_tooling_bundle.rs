@@ -52,6 +52,28 @@ fn the_bundle_is_a_classic_script_with_no_import_or_export() {
 }
 
 #[test]
+fn the_sdk_peer_is_exactly_the_drizzle_release_exercised_here() {
+    let run = node(&["blackbox/tests/support/drizzle.mjs", "peer"]);
+    assert_eq!(run.code, Some(0), "{}", run.describe());
+}
+
+#[test]
+fn the_drizzle_proxy_internals_support_the_bundled_sdk() {
+    let run = node(&["blackbox/tests/support/drizzle.mjs", "driver"]);
+    assert_eq!(run.code, Some(0), "{}", run.describe());
+    // Exercise the same two mapping paths through the SDK's public interface.
+    let sdk = Sdk::board();
+    let reader = ann().in_groups(&[READERS]);
+    for path in ["/shared/select", "/shared/relational"] {
+        let (_, body) = sdk.get_ok(&reader, path);
+        assert!(
+            body["rows"].as_array().is_some_and(|rows| !rows.is_empty()),
+            "{path}: {body}"
+        );
+    }
+}
+
+#[test]
 fn the_bundle_runs_on_the_program() {
     let sdk = Sdk::only("leftover");
     let (_, body) = sdk.get_ok(&ann().in_groups(&[READERS, WRITERS]), "/now");

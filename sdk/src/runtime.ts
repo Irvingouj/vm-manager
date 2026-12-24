@@ -9,9 +9,10 @@
 
 import { createTableRelationsHelpers, extractTablesRelationalConfig } from "drizzle-orm";
 import type { RelationalSchemaConfig, TablesRelationalConfig } from "drizzle-orm";
-import { PgDialect } from "drizzle-orm/pg-core";
+import type { PgDialect } from "drizzle-orm/pg-core";
 import type { PgTransactionConfig, PreparedQueryConfig } from "drizzle-orm/pg-core";
 import { PgProxyTransaction, PgRemoteDatabase, PgRemoteSession, type PreparedQuery } from "drizzle-orm/pg-proxy";
+import { HostDialect, resultField } from "./columns.js";
 import { PlatformError } from "./errors.js";
 import { NOT_SHARED, type OwnTarget, readHistory } from "./history.js";
 import { type Run, storageHandle } from "./storage.js";
@@ -156,6 +157,7 @@ class HostSession extends PgRemoteSession<Full, Relations> {
 
   /** Every argument Drizzle gives goes on to Drizzle's own: only the methods of what it returns are wrapped. */
   override prepareQuery<T extends PreparedQueryConfig>(...args: PrepareArgs<T>): PreparedQuery<T> {
+    args[1] = args[1]?.map(({ field, path }) => ({ field: resultField(field), path }));
     const prepared = super.prepareQuery<T>(...args);
     for (const name of ["execute", "all", "values"]) {
       const method: unknown = Reflect.get(prepared, name);
@@ -241,7 +243,7 @@ class HostDatabase extends PgRemoteDatabase<Full> {
  * `schema`; `declared` is its Access level (`read` or `write`).
  */
 function database(target: Target, declared: DeclaredAccess, schema: Schema | undefined): HostDatabase {
-  const dialect = new PgDialect();
+  const dialect = new HostDialect();
   let relational: Relational | undefined;
   if (schema !== undefined && Object.keys(schema).length > 0) {
     const tables = extractTablesRelationalConfig<Relations>(schema, createTableRelationsHelpers);

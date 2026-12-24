@@ -10,20 +10,20 @@ import { notes } from "../src/db/schema.ts";
 
 export default defineApp(manifest, {
   async fetch(_request, ctx) {
-    // @expect TS*
+    // @expect TS2339
     await ctx.user().db("devops").history(incidents);
-    // @expect TS*
+    // @expect TS2339
     await ctx.user().db("hr").history(employees, { id: 1 });
     await ctx.user().ownDb().transaction(async (tx) => {
-      // @expect TS*
+      // @expect TS2339
       await tx.history(notes);
     });
     await ctx.app().ownDb().transaction(async (tx) => {
-      // @expect TS*
+      // @expect TS2339
       await tx.history(notes, { id: 1 });
     });
     await ctx.user().db("hr").transaction(async (tx) => {
-      // @expect TS*
+      // @expect TS2339
       await tx.history(employees);
     });
     return new Response("unreachable");

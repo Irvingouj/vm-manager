@@ -10,7 +10,7 @@
 //   // @expect TS2345 is not assignable to parameter of type '"devops" | "hr"'
 //   ctx.user().db("payroll");
 //
-// `TS<code>` is the error code, `TS*` any code; the rest of the line is a
+// `TS<code>` is the required error code; the rest of the line is a
 // substring the message must contain (the whole chain of the message,
 // flattened), empty for any message. A case passes when every expectation
 // is met by an error of that code, holding that text, at that line, and no
@@ -37,7 +37,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtures = path.resolve(here, "..", "fixtures", "sdk");
 const filters = process.argv.slice(2);
 
-const EXPECT = /^\s*\/\/\s*@expect\s+(TS\d+|TS\*)(?:\s+(.*))?$/;
+const EXPECT = /^\s*\/\/\s*@expect\s+TS(\d+)(?:\s+(.*))?$/;
 const SELFTEST = /^\s*\/\/\s*@selftest\s+(pass|fail)\s*$/;
 
 /** The expectations a case file states, each with the line it is about (1-based). */
@@ -48,7 +48,7 @@ export function expectationsOf(text, file) {
   lines.forEach((line, index) => {
     const found = EXPECT.exec(line);
     if (found) {
-      const code = found[1] === "TS*" ? "*" : Number(found[1].slice(2));
+      const code = Number(found[1]);
       pending.push({ code, text: (found[2] ?? "").trim(), written: index + 1 });
       return;
     }
@@ -105,9 +105,9 @@ export function compare(diagnostics, caseFile, expectations) {
     else problems.push(`unexpected error: ${show(d)}`);
   }
   for (const e of expectations) {
-    const wanted = `TS${e.code === "*" ? "*" : e.code}${e.text ? ` containing ${JSON.stringify(e.text)}` : ""}`;
+    const wanted = `TS${e.code}${e.text ? ` containing ${JSON.stringify(e.text)}` : ""}`;
     const met = inCase.find(
-      (d) => !d.used && d.line === e.line && (e.code === "*" || d.code === e.code) && d.message.includes(e.text),
+      (d) => !d.used && d.line === e.line && d.code === e.code && d.message.includes(e.text),
     );
     if (met) {
       met.used = true;
@@ -178,6 +178,9 @@ function runProject(dir, { selftest = false } = {}) {
     const { program, diagnostics } = compile(rootNames, project.options, old);
     old = program;
     const problems = compare(diagnostics, path.resolve(caseFile), expectations);
+    if (/^\s*\/\/\s*@expect\s+TS\*/m.test(text)) {
+      problems.push("Specify the exact TypeScript diagnostic code instead of TS*.");
+    }
     if (selftest) {
       const outcome = SELFTEST.exec(text.split(/\r?\n/)[0] ?? "");
       if (!outcome) {
