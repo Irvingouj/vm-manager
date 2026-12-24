@@ -265,7 +265,10 @@ fn only_the_runtime_stage_sets_the_glibc_threshold() {
             settings.push((stage, args.trim()));
         }
     }
-    assert!(stage >= 2, "Dockerfile: expected builder and runtime stages");
+    assert!(
+        stage >= 2,
+        "Dockerfile: expected builder and runtime stages"
+    );
     assert_eq!(
         settings,
         [(stage, GLIBC_SETTING)],

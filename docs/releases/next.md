@@ -13,3 +13,5 @@ New projects made with the default `vibe new` template have a mobile layout, lig
 ## Administrator guide
 
 The website's update instructions now link directly to the relevant backup, verification and Storage sections.
+
+The `vibe` image now sets glibc's memory mapping threshold to 32 KiB to help release memory after large Storage puts. See [manual launch and performance trade-offs](../../deploy/README.md#memory-after-large-storage-puts).
