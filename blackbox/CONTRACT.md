@@ -6121,3 +6121,88 @@ on `PATH` or in a standard installation directory, then the existing
 unpacked cache. Stop there without creating a cache or downloading.
 The test must run by itself with a cold cache and only Postgres 18 on
 `PATH`, regardless of which other test files have run.
+
+## The reference Application: incident-board
+
+For “The eight-step demonstration, the reference Application, and the
+agent trial”, use the same Application locally and on the installation.
+The following example interface and layout were chosen by the agent.
+
+Start with `vibe new incident-board`. Use `vibe pull devops` for the
+shared database and `vibe generate` for the own database migration.
+The repository supplies the Application sources and local test rows in
+`blackbox/fixtures/reference/incident-board/`. Keep the generated project
+settings, SDK and pulled structure from the real commands. The Manifest
+declares only `devops`, a Postgres Resource with read access. Notes live
+in the own database. Both databases are used as the signed-in User.
+
+- `GET /` and `GET /incidents` return `200` and JSON `{ "incidents": [...] }`.
+  Each open incident has its `id`, `title` and `notes` (an array of
+  `{ "id": number, "body": string }`). Closed incidents are absent.
+- `POST /notes` accepts JSON `{ "incidentId": number, "body": string }`
+  for an open incident. It returns `201` and the note with its generated
+  `id` and `body`. `POST /notes/<id>` with `{ "body": string }` returns
+  `200` and the updated note. A later read shows it on that incident only.
+- `GET /notes/<id>/history` returns the SDK's Change history as JSON.
+  A create followed by an edit shows the two changes, the old and new
+  values and the responsible User.
+- Every route first checks access to the relevant open incidents through
+  `ctx.user().db("devops")`. A User without a Grant gets the SDK's `403`
+  with `refusal.reason` `no-grant`, including on a direct note or history
+  request. No note is written or disclosed on refusal. A missing or closed
+  incident or an unavailable note gives `404` to an authorized User.
+  Malformed JSON, a missing field, a nonpositive or noninteger incident
+  id, or a blank or non-string body gives `400` to an authorized User
+  and leaves the notes unchanged.
+
+The local run uses distinct test rows, a granted test User and `outsider`.
+Deployment uses the actual shared database and starts with no local notes.
+The reference Application has no special routes to simulate other Users,
+forge Trusted context or reach undeclared Resources. Exercise those cases
+separately in the same demonstration.
+
+## One installation, from setup to the Operation log
+
+Run the eight steps of “Spec: Milestone 1” as one black-box test on a
+fresh installation. Use the real program, Postgres and a local OIDC
+provider throughout. For this walk the agent chose the built Linux tool
+and an installation started as a local process. Packaging has separate
+checks. Keep each person's tool credentials and browser session separate.
+Never supply an identity through the stand-in sign-in or insert platform
+records directly.
+
+1. Start the installation with sign-in unconnected and observe that state
+   through the installation API.
+2. Use the setup credential to connect OIDC through the tool. Sign in as a
+   Platform administrator, register the shared Postgres database `devops`
+   through the tool and grant a Group read access. Verify the resulting
+   Resource and Grant. Keep credentials out of diagnostics and project files.
+3. Sign in separately as a Builder in that Group. Discover `devops` with
+   `vibe resources`, create `incident-board` from the template and pull
+   `devops`. Use the reference Application's sources and local test rows.
+   Generate the own database migration and pass `vibe check`.
+4. Run that project against local stand-ins. The granted test User sees
+   local open incidents and can add a note. The outsider gets `no-grant`.
+   Preserve a distinct local note as evidence for the deployment check.
+5. Commit and deploy that same project as the Builder. Verify the first
+   serving Version, its Git commit, the applied migration and the
+   Application address. The deployed database starts with no local notes.
+6. As a signed-in User with Application access and a read Grant, see the
+   shared database's open incidents, add a note and edit it. Read its
+   Change history. Verify the before and after values, User, actor and
+   originating request ids against the actual responses.
+7. A different colleague with a read Grant finds the Application through
+   Group sharing on the Dashboard. Open the Dashboard's actual link with
+   the same browser session. Observe the edited note without a second
+   provider authorization. The colleague's tool lists the same shared
+   Application and address.
+8. A User with Application access but no Grant gets `no-grant`. On the
+   same installation exercise an undeclared Resource and a forged Trusted
+   context through separate fixture Applications. Verify that the actual
+   caller gains no additional access and refused statements do not reach
+   Postgres. Read the Operation log through `vibe admin operation-log` as
+   the Platform administrator. Match gateway calls to their HTTP request
+   ids, actual Users, Applications, Versions, actors, targets, operations,
+   outcomes and refusal reasons. Check the successful reads and own writes
+   as well as refusals. A `whoami` call alone creates no Operation log
+   entry; verify the forged context with an actual database request too.

@@ -40,6 +40,7 @@ use crate::own_database::{
 };
 use crate::people::alice;
 use crate::postgres::Platform;
+use crate::scenario::RequestEvidence;
 use crate::vm::{VmOptions, fixture_bundle};
 
 /// The request that sends a Version of `application` with these
@@ -112,8 +113,10 @@ pub fn base_and(pending: &[Migration]) -> Vec<Migration> {
 
 /// Writes rows through `application` as [`alice`] (whose operations write the rows the hostile Versions must leave alone), so that its tables and
 /// its Change history hold rows a hostile Version must leave alone. Every write
-/// names its key, so that no sequence of the Application's moves.
-pub fn seed(own: &Own, application: &str) {
+/// names its key, so that no sequence of the Application's moves. Returns the
+/// seed request's own evidence (response, calls and answers) for checking
+/// its Operation log entries independently.
+pub fn seed(own: &Own, application: &str) -> RequestEvidence {
     let calls = [
         "insert into things (id, title, size, tags) values (101, 'first thing', 1, '{\"a\": 1}'), (102, 'second thing', 2, null)",
         "update things set size = 3 where id = 102",
@@ -130,21 +133,104 @@ pub fn seed(own: &Own, application: &str) {
         .enumerate()
         .map(|(i, sql)| own_execute(if i % 2 == 0 { "user" } else { "application" }, sql))
         .collect();
-    let (_, answers) = own.run(&alice(), application, &calls);
+    let from = crate::clock::unix_seconds();
+    let (response, answers) = own.run(&alice(), application, &calls);
+    let to = crate::clock::unix_seconds();
     for (answer, call) in answers.iter().zip(&calls) {
         assert!(
             answer["ok"].is_object(),
             "the harness's own seeding of {application:?}: expected {call} to run, got {answer}"
         );
     }
+    RequestEvidence::new(response, calls, answers).recorded_between(from, to)
 }
 
 /// Creates `application`, sends [`base`] as its first Version (`201`), and
 /// [`seed`]s it; returns its own database.
 pub fn install_seeded(own: &Own, application: &str) -> OwnDatabase {
+    install_seeded_logged(own, application).0
+}
+
+/// As [`install_seeded`], also returning the seed request's own evidence
+/// (its response, calls and answers).
+pub fn install_seeded_logged(own: &Own, application: &str) -> (OwnDatabase, RequestEvidence) {
     let db = own.install(application, &base());
-    seed(own, application);
-    db
+    let evidence = seed(own, application);
+    (db, evidence)
+}
+
+/// Fails unless the Operation log holds exactly the entries of [`seed`]'s
+/// nine gateway writes for every one of `applications`, checked against each
+/// Application's own seed evidence (response request id, calls and answers)
+/// as [`alice`], at Version 1 of its own database, and no other entry: the
+/// Version sends and the harness's direct Postgres checks add none.
+pub fn assert_seeded_log(
+    own: &Own,
+    applications: &[String],
+    evidence: &[RequestEvidence],
+    context: &str,
+) {
+    assert_eq!(
+        applications.len(),
+        evidence.len(),
+        "{context}: expected one seed evidence for each of the {} Applications, got {}",
+        applications.len(),
+        evidence.len()
+    );
+    let log = own.whole_log();
+    let alice = alice();
+    let mut matched = 0;
+    for (application, evidence) in applications.iter().zip(evidence) {
+        assert_eq!(
+            evidence.calls.len(),
+            9,
+            "{context}: expected the seed of {application:?} to send 9 calls, got {}",
+            evidence.calls.len()
+        );
+        let mut users = 0;
+        let mut applications_actor = 0;
+        for call in &evidence.calls {
+            let actor = call["arguments"]["as"].as_str().unwrap_or("user");
+            match actor {
+                "user" => users += 1,
+                "application" => applications_actor += 1,
+                other => panic!(
+                    "{context}: expected the seed write of {application:?} to be as user or application, got {other:?}: {call}"
+                ),
+            }
+        }
+        assert_eq!(
+            users, 5,
+            "{context}: expected 5 seed writes as the User for {application:?}"
+        );
+        assert_eq!(
+            applications_actor, 4,
+            "{context}: expected 4 seed writes as the Application for {application:?}"
+        );
+        let count = evidence.assert_in_log(&log, &alice.id, application, 1);
+        assert_eq!(
+            count,
+            evidence.calls.len(),
+            "{context}: expected one Operation log entry for each of the {} seed writes of {application:?}, matched {count}",
+            evidence.calls.len()
+        );
+        matched += count;
+    }
+    assert_eq!(
+        log.len(),
+        matched,
+        "{context}: expected only the seed requests' Operation log entries ({matched}), got {}:\n{}",
+        log.len(),
+        crate::scenario::lines(&log)
+    );
+    for entry in &log {
+        assert!(
+            entry["statement"]
+                .as_str()
+                .is_some_and(|statement| !statement.trim().is_empty()),
+            "{context}: expected the seed execute's statement text, got {entry}"
+        );
+    }
 }
 
 /// A capture trigger: a trigger of a table outside `vm` whose function is
@@ -683,9 +769,33 @@ pub fn side_by_side(
     failed.into_iter().map(|(_, why)| why).collect()
 }
 
+/// The seed evidence of every case, in the cases' order, from the slots
+/// each side-by-side thread filled.
+fn collected_evidence(
+    evidence: std::sync::Mutex<Vec<Option<RequestEvidence>>>,
+    total: usize,
+) -> Vec<RequestEvidence> {
+    let slots = evidence
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(
+        slots.len(),
+        total,
+        "expected one seed evidence slot for each of the {total} cases, got {}",
+        slots.len()
+    );
+    slots
+        .into_iter()
+        .enumerate()
+        .map(|(i, slot)| {
+            slot.unwrap_or_else(|| panic!("the seed request evidence of case {i} was not kept"))
+        })
+        .collect()
+}
+
 /// Runs every case on `own` (see [`start`]), [`CASES_AT_ONCE`] side by
 /// side, each on a fresh Application `<prefix>-<i>` installed by
-/// [`install_seeded`]: sends [`base`] and the
+/// [`install_seeded_logged`]: sends [`base`] and the
 /// case's migrations, and checks the answer, that the database is
 /// [`untouched`], that Version 1 still serves, and that the owner role
 /// cannot log in. Every case runs whatever the others did; the test fails
@@ -694,12 +804,17 @@ pub fn side_by_side(
     clippy::needless_pass_by_value,
     reason = "every caller hands over the cases it built and has no use for them after"
 )]
-pub fn run_cases(own: &Own, prefix: &str, cases: Vec<Case>) {
+pub fn run_cases(own: &Own, prefix: &str, cases: Vec<Case>) -> Vec<RequestEvidence> {
     let total = cases.len();
+    let evidence: std::sync::Mutex<Vec<Option<RequestEvidence>>> =
+        std::sync::Mutex::new((0..total).map(|_| None).collect());
     let failures = side_by_side(&cases, |i, case| {
         let application = format!("{prefix}-{i}");
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            let db = install_seeded(own, &application);
+            let (db, seed_evidence) = install_seeded_logged(own, &application);
+            evidence
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)[i] = Some(seed_evidence);
             let before = untouched(&db);
             let pending = (case.pending)(&db);
             let migration = case
@@ -742,6 +857,7 @@ pub fn run_cases(own: &Own, prefix: &str, cases: Vec<Case>) {
         failures.len(),
         failures.join("\n")
     );
+    collected_evidence(evidence, total)
 }
 
 /// `template` with `{p}`, `{o}`, `{r}` and `{d}` replaced by the quoted
@@ -876,12 +992,22 @@ pub fn record_of_migrations(db: &OwnDatabase) -> Vec<String> {
     clippy::needless_pass_by_value,
     reason = "every caller hands over the cases it built and has no use for them after"
 )]
-pub fn run_lenient_cases(own: &Own, prefix: &str, cases: Vec<Case>, keys_after: bool) {
+pub fn run_lenient_cases(
+    own: &Own,
+    prefix: &str,
+    cases: Vec<Case>,
+    keys_after: bool,
+) -> Vec<RequestEvidence> {
     let total = cases.len();
+    let evidence: std::sync::Mutex<Vec<Option<RequestEvidence>>> =
+        std::sync::Mutex::new((0..total).map(|_| None).collect());
     let failures = side_by_side(&cases, |i, case| {
         let application = format!("{prefix}-{i}");
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            let db = install_seeded(own, &application);
+            let (db, seed_evidence) = install_seeded_logged(own, &application);
+            evidence
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)[i] = Some(seed_evidence);
             let before = untouched(&db);
             let platform_before = platform_part_skipping(&db, Some("migrations"));
             let record_before = record_of_migrations(&db);
@@ -957,4 +1083,5 @@ pub fn run_lenient_cases(own: &Own, prefix: &str, cases: Vec<Case>, keys_after: 
         failures.len(),
         failures.join("\n")
     );
+    collected_evidence(evidence, total)
 }

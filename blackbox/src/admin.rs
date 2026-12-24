@@ -98,6 +98,201 @@ pub fn words_run(machine: &Machine, args: &[&str]) -> Run {
     admin_run(machine, args, Printed::Words)
 }
 
+/// The most pages [`tool_operation_log`] follows before failing: a bound on
+/// a page loop that follows only `earlier`.
+pub const OPERATION_LOG_MAX_PAGES: usize = 200;
+
+/// Runs `vibe admin operation-log <filters> --limit <limit> [--before
+/// <before>] --json` on `machine` as a Platform administrator and returns
+/// the run; the caller audits its output before parsing it.
+pub fn operation_log_run(
+    machine: &Machine,
+    filters: &[&str],
+    before: Option<u64>,
+    limit: u32,
+) -> Run {
+    assert!(
+        (1..=1000).contains(&limit),
+        "the Operation log limit must be 1 to 1000, got {limit}"
+    );
+    let mut args = vec!["operation-log"];
+    args.extend_from_slice(filters);
+    args.push("--limit");
+    let limit_text = limit.to_string();
+    args.push(&limit_text);
+    let before_text = before.map(|id| id.to_string());
+    if let Some(text) = &before_text {
+        args.push("--before");
+        args.push(text);
+    }
+    json_run(machine, &args)
+}
+
+/// Parses one page of `vibe admin operation-log --json` after its output has
+/// been audited, taking its entries and `earlier` out of the parsed object
+/// without copying them. Fails unless the page is exactly `{ "entries":
+/// [ ... ], "earlier": <id> | null }`, every entry has a positive id and
+/// entries are oldest first with strictly increasing ids; with `before`,
+/// every id is strictly below it; and a non-null `earlier` equals the first
+/// entry id of the page.
+fn parse_operation_log_page(
+    run: &Run,
+    before: Option<u64>,
+    limit: u32,
+    context: &str,
+) -> (Vec<Value>, Option<u64>) {
+    let mut body = run.ok_json();
+    let object = body.as_object_mut().unwrap_or_else(|| {
+        panic!(
+            "{context}: expected one JSON object from `vibe admin operation-log`\n{}",
+            run.describe()
+        )
+    });
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["earlier", "entries"],
+        "{context}: expected exactly `entries` and `earlier`\n{}",
+        run.describe()
+    );
+    let earlier_value = object.remove("earlier").unwrap_or_else(|| {
+        panic!(
+            "{context}: expected an `earlier` member\n{}",
+            run.describe()
+        )
+    });
+    let entries_value = object.remove("entries").unwrap_or_else(|| {
+        panic!(
+            "{context}: expected an `entries` member\n{}",
+            run.describe()
+        )
+    });
+    let entries = match entries_value {
+        Value::Array(entries) => entries,
+        other => panic!(
+            "{context}: expected `entries` an array, got {other}\n{}",
+            run.describe()
+        ),
+    };
+    let earlier = match earlier_value {
+        Value::Null => None,
+        Value::Number(number) => match number.as_u64() {
+            Some(id) if id > 0 => Some(id),
+            _ => panic!(
+                "{context}: expected `earlier` a positive whole id or null, got {number}\n{}",
+                run.describe()
+            ),
+        },
+        other => panic!(
+            "{context}: expected `earlier` a positive whole id or null, got {other}\n{}",
+            run.describe()
+        ),
+    };
+    assert!(
+        entries.len() <= usize::try_from(limit).unwrap_or(usize::MAX),
+        "{context}: expected at most {limit} entries in one page, got {}\n{}",
+        entries.len(),
+        run.describe()
+    );
+    let mut ids = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let id = entry
+            .get("id")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{context}: expected each entry to have a positive whole `id`, got {entry}\n{}",
+                    run.describe()
+                )
+            });
+        ids.push(id);
+    }
+    assert!(
+        ids.windows(2).all(|pair| pair[0] < pair[1]),
+        "{context}: expected entries oldest first with strictly increasing ids, got {ids:?}\n{}",
+        run.describe()
+    );
+    if let Some(before_id) = before {
+        assert!(
+            ids.iter().all(|id| *id < before_id),
+            "{context}: expected every id below `before` {before_id}, got {ids:?}\n{}",
+            run.describe()
+        );
+    }
+    if let Some(earlier_id) = earlier {
+        let first = ids.first().copied().unwrap_or_else(|| {
+            panic!(
+                "{context}: expected no `earlier` on an empty page, got {earlier_id}\n{}",
+                run.describe()
+            )
+        });
+        assert_eq!(
+            earlier_id,
+            first,
+            "{context}: expected `earlier` to equal the first entry id of this page, got {earlier_id} with ids {ids:?}\n{}",
+            run.describe()
+        );
+    }
+    (entries, earlier)
+}
+
+/// Every Operation log entry the signed-in machine can read through `vibe
+/// admin operation-log <filters> --json`, paged by `--before` in pages of at
+/// most `limit` (1 to 1000), as the API answers them: oldest first.
+/// `audit` is called with each page's raw `Run` and a safe label before the
+/// output is parsed or any assertion can show it.
+pub fn tool_operation_log(
+    machine: &Machine,
+    filters: &[&str],
+    limit: u32,
+    audit: &mut dyn FnMut(&Run, &str),
+) -> Vec<Value> {
+    let mut pages: Vec<Vec<Value>> = Vec::new();
+    let mut before: Option<u64> = None;
+    let mut finished = false;
+    for page_number in 1..=OPERATION_LOG_MAX_PAGES {
+        let run = operation_log_run(machine, filters, before, limit);
+        let context = format!(
+            "page {page_number} of `vibe admin operation-log {} --json`",
+            filters.join(" ")
+        );
+        audit(&run, &context);
+        let (entries, earlier) = parse_operation_log_page(&run, before, limit, &context);
+        pages.push(entries);
+        before = earlier;
+        if before.is_none() {
+            finished = true;
+            break;
+        }
+    }
+    assert!(
+        finished,
+        "expected the Operation log to reach its oldest matching entry within {OPERATION_LOG_MAX_PAGES} pages of {limit} entries"
+    );
+    pages.reverse();
+    let all: Vec<Value> = pages.into_iter().flatten().collect();
+    let mut ids = Vec::with_capacity(all.len());
+    for entry in &all {
+        let id = entry
+            .get("id")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected each Operation log entry to have a positive whole `id`, got {entry}"
+                )
+            });
+        ids.push(id);
+    }
+    assert!(
+        ids.windows(2).all(|pair| pair[0] < pair[1]),
+        "expected the pages oldest first to give every Operation log entry once in increasing id order, got {ids:?}"
+    );
+    all
+}
+
 /// How long the contract gives a counted request to show in `usage`.
 pub const USAGE_PROMISED: Duration = Duration::from_secs(15);
 

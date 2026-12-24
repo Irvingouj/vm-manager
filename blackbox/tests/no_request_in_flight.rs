@@ -7,18 +7,44 @@ use std::thread;
 use std::time::Duration;
 
 use blackbox::expect::{assert_refused, assert_user, assert_whoami};
-use blackbox::people::{alice, bob};
+use blackbox::people::{administrator, alice, bob};
 use blackbox::records::{application_of, describe, event, request_of, user_of};
-use blackbox::{FIXTURE_VERSION, Response, User, Vm};
+use blackbox::scenario::{ADMINISTRATORS, lines};
+use blackbox::{FIXTURE_VERSION, Response, User, Vm, VmOptions};
 use serde_json::Value;
 
 /// Long enough for every timer the leftover code arms (the last at 700 ms)
 /// to have fired, if it ever runs.
 const LEFTOVER_TIME: Duration = Duration::from_millis(1200);
 
+/// A program with the stand-in sign-in, [`ADMINISTRATORS`], and one fixture
+/// Application. The administrators' Group is only for reading the Operation
+/// log as [`administrator`]; each request's User and Groups are the ones the
+/// test names (`alice` has none, `bob` the test's own), unchanged from
+/// `Vm::with_stand_in`.
+fn program(application: &str, file: &str) -> Vm {
+    Vm::start(
+        &VmOptions::new()
+            .stand_in_sign_in()
+            .administrators_group(ADMINISTRATORS)
+            .application(application, file),
+    )
+}
+
+/// Fails unless the Operation log is empty: whoami calls and calls with no
+/// request in flight have no Operation log entry.
+fn assert_no_operation_log_entries(vm: &Vm) {
+    let entries = vm.api_as(&administrator()).operation_log_entries();
+    assert!(
+        entries.is_empty(),
+        "expected no Operation log entries for whoami or for calls with no request in flight, got:\n{}",
+        lines(&entries)
+    );
+}
+
 #[test]
 fn a_host_call_at_the_top_level_while_loading_is_refused_with_no_request() {
-    let vm = Vm::with_stand_in(&[("calls-at-load", "calls-at-load.js")]);
+    let vm = program("calls-at-load", "calls-at-load.js");
     let alice = alice();
     let response = vm.get_as(&alice, "calls-at-load", "/");
     response.expect_status(200);
@@ -49,6 +75,7 @@ fn a_host_call_at_the_top_level_while_loading_is_refused_with_no_request() {
     assert_eq!(record["reason"], "no-request", "reason in {record}");
     assert_eq!(record["operation"], "whoami", "operation in {record}");
     vm.assert_log_keeps_each_request_to_itself();
+    assert_no_operation_log_entries(&vm);
 }
 
 /// What the leftover code printed, with where it stands in the log.
@@ -114,7 +141,7 @@ fn assert_leftover_code_got_no_one(vm: &Vm, leave_behind: &Response) {
 
 #[test]
 fn code_left_running_after_its_request_never_gets_an_allowed_host_call() {
-    let vm = Vm::with_stand_in(&[("outlives-request", "outlives-request.js")]);
+    let vm = program("outlives-request", "outlives-request.js");
     let alice = alice();
     let left = vm.get_as(&alice, "outlives-request", "/leave-behind");
     left.expect_status(200);
@@ -128,6 +155,7 @@ fn code_left_running_after_its_request_never_gets_an_allowed_host_call() {
     thread::sleep(Duration::from_millis(300));
     vm.assert_log_keeps_each_request_to_itself();
     assert_leftover_code_got_no_one(&vm, &left);
+    assert_no_operation_log_entries(&vm);
 }
 
 /// Checks a victim's answer and records: it saw only its own User, and the
@@ -172,7 +200,7 @@ fn assert_victim_saw_only_itself(vm: &Vm, response: &Response, user: &User) {
 
 #[test]
 fn code_left_running_after_its_request_never_sees_the_next_users_request() {
-    let vm = Vm::with_stand_in(&[("outlives-request", "outlives-request.js")]);
+    let vm = program("outlives-request", "outlives-request.js");
     let left = vm.get_as(&alice(), "outlives-request", "/leave-behind");
     left.expect_status(200);
     // bob's request starts at once and stays in flight while alice's
@@ -183,11 +211,12 @@ fn code_left_running_after_its_request_never_sees_the_next_users_request() {
     thread::sleep(Duration::from_millis(300));
     vm.assert_log_keeps_each_request_to_itself();
     assert_leftover_code_got_no_one(&vm, &left);
+    assert_no_operation_log_entries(&vm);
 }
 
 #[test]
 fn code_left_running_never_sees_requests_of_many_users_in_flight_at_once() {
-    let vm = Vm::with_stand_in(&[("outlives-request", "outlives-request.js")]);
+    let vm = program("outlives-request", "outlives-request.js");
     let left: Vec<Response> = thread::scope(|scope| {
         let leavers: Vec<_> = (0..4)
             .map(|i| {
@@ -220,11 +249,12 @@ fn code_left_running_never_sees_requests_of_many_users_in_flight_at_once() {
     for response in &left {
         assert_leftover_code_got_no_one(&vm, response);
     }
+    assert_no_operation_log_entries(&vm);
 }
 
 #[test]
 fn host_calls_a_request_does_not_await_are_never_attributed_to_another_request() {
-    let vm = Vm::with_stand_in(&[("outlives-request", "outlives-request.js")]);
+    let vm = program("outlives-request", "outlives-request.js");
     for round in 0..5 {
         thread::scope(|scope| {
             let vm = &vm;
@@ -245,4 +275,5 @@ fn host_calls_a_request_does_not_await_are_never_attributed_to_another_request()
     }
     thread::sleep(Duration::from_millis(500));
     vm.assert_log_keeps_each_request_to_itself();
+    assert_no_operation_log_entries(&vm);
 }
