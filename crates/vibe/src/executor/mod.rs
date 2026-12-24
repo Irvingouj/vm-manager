@@ -922,11 +922,16 @@ impl Held<'_> {
         };
         let was_reused = self.stage == Stage::Reused;
         self.stage = Stage::Begun;
-        let mut began = connection.begin_transaction(&begin, limit).await;
-        if matches!(began, Err(Exchange::Stale)) && was_reused {
+        // A stale checkout gets one replacement within the original begin
+        // deadline, including the time to connect and authenticate.
+        let deadline = started + limit;
+        let mut began = connection.begin_transaction(&begin, deadline).await;
+        if matches!(began, Err(Exchange::Stale | Exchange::Shutdown)) && was_reused {
             self.connection = None;
-            let mut fresh = self.pool.open_or_cause().await?;
-            began = fresh.begin_transaction(&begin, limit).await;
+            let mut fresh = tokio::time::timeout_at(deadline, self.pool.open_or_cause())
+                .await
+                .map_err(|_| Cause::TimedOut(limit))??;
+            began = fresh.begin_transaction(&begin, deadline).await;
             self.connection = Some(fresh);
         }
         match began {
@@ -937,7 +942,7 @@ impl Held<'_> {
                 Err(match exchange {
                     Exchange::TimedOut => Cause::TimedOut(limit),
                     Exchange::Refused => Cause::Server(None),
-                    Exchange::Stale | Exchange::Failed => Cause::Connection,
+                    Exchange::Stale | Exchange::Shutdown | Exchange::Failed => Cause::Connection,
                 })
             }
         }

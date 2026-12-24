@@ -29,8 +29,8 @@
 //! saying why. Once ended, the queue is closed before anything is answered,
 //! so a later use of the id is `no-transaction`.
 //!
-//! Bounds: [`PER_REQUEST`] open transactions per request (so at most that
-//! many tasks per request in flight); [`QUEUE`] commands waiting per
+//! Bounds: [`PER_REQUEST`] open transactions per request, with a program
+//! place held through settlement; [`QUEUE`] commands waiting per
 //! transaction, past which a statement is answered `unavailable`; each wait
 //! of the task has its limit (the log's writes, the pool's checkout, each
 //! statement, the cap, the grace period).
@@ -42,9 +42,10 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use authz::AccessLevel;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 use tokio::time::Instant;
 
+use super::accounting::Operations;
 use super::database::Work;
 use super::request::{InFlight, RequestEnd, ended_why};
 use super::vocabulary::{FailureKind, LimitWord};
@@ -126,6 +127,7 @@ pub(super) enum Reserved {
     Made(Made),
     /// [`PER_REQUEST`] are open.
     Full,
+    ProgramFull,
     /// The request is over.
     Ended,
     /// The operating system gave no randomness for the id: the transaction
@@ -136,6 +138,7 @@ pub(super) enum Reserved {
 
 /// A transaction just added to the request: what its task is given.
 pub(super) struct Made {
+    pub(super) place: OwnedSemaphorePermit,
     pub(super) id: Arc<str>,
     pub(super) commands: mpsc::Receiver<Command>,
 }
@@ -174,12 +177,13 @@ impl Transactions {
     /// bits), which cannot be guessed; with no randomness there is none.
     pub(super) fn reserve(
         &self,
+        operations: &Operations,
         resource: Option<&str>,
         actor: authz::Actor,
         access: AccessLevel,
     ) -> Reserved {
         // The record is written after the guard of `open` is let go.
-        let reserved = self.place(resource, actor, access);
+        let reserved = self.place(operations, resource, actor, access);
         if matches!(reserved, Reserved::NoRandomness) {
             log::report(&crate::random::RandomnessFailed {
                 wanted: crate::random::Wanted::TransactionId,
@@ -189,7 +193,13 @@ impl Transactions {
     }
 
     /// [`Self::reserve`] without the record, under the lock.
-    fn place(&self, resource: Option<&str>, actor: authz::Actor, access: AccessLevel) -> Reserved {
+    fn place(
+        &self,
+        operations: &Operations,
+        resource: Option<&str>,
+        actor: authz::Actor,
+        access: AccessLevel,
+    ) -> Reserved {
         let mut open = self.open.lock();
         if open.ended {
             return Reserved::Ended;
@@ -198,6 +208,9 @@ impl Transactions {
         if open.handles.len() >= PER_REQUEST {
             return Reserved::Full;
         }
+        let Some(place) = operations.try_transaction() else {
+            return Reserved::ProgramFull;
+        };
         let id: Arc<str> = match (crate::random::uuid(), crate::random::uuid()) {
             (Ok(first), Ok(second)) => Arc::from(format!("{}{}", first.simple(), second.simple())),
             (Err(_), _) | (_, Err(_)) => return Reserved::NoRandomness,
@@ -211,6 +224,7 @@ impl Transactions {
             commands,
         });
         Reserved::Made(Made {
+            place,
             id,
             commands: receiver,
         })
@@ -244,6 +258,8 @@ pub(super) enum After {
 
 /// A transaction about to begin: everything its task needs.
 pub(super) struct Opened {
+    /// Closing the command queue ends admission, but rollback can still be running.
+    pub(super) _place: OwnedSemaphorePermit,
     pub(super) id: Arc<str>,
     pub(super) in_flight: Arc<InFlight>,
     pub(super) actor: authz::Actor,
@@ -252,6 +268,19 @@ pub(super) struct Opened {
     pub(super) isolation: Option<Isolation>,
     pub(super) log: Arc<OperationLog>,
     pub(super) own: Arc<OwnDatabases>,
+}
+
+/// A caller may begin again immediately on receiving a failure. Return
+/// its request slot and the program place before waking it.
+fn failed(
+    opened: Opened,
+    mut commands: mpsc::Receiver<Command>,
+    began: oneshot::Sender<Said>,
+    answer: Said,
+) {
+    commands.close();
+    drop(opened);
+    began.send(answer).ok();
 }
 
 /// The task of one transaction, from its begin to its end. `began` gets the
@@ -271,7 +300,8 @@ pub(super) async fn run(
                 Some(pool) => pool,
                 // Allowed means registered as a database; not reached.
                 None => {
-                    began.send(opened.failed(Failed::unavailable()).await).ok();
+                    let answer = opened.failed(Failed::unavailable()).await;
+                    failed(opened, commands, began, answer);
                     return;
                 }
             },
@@ -282,14 +312,15 @@ pub(super) async fn run(
                     let answer = Failed::read_only_resource(
                         "the Resource was registered without a write login, so nothing can be written to it: ask a Platform administrator to register its write login, or begin with access \"read\"",
                     );
-                    began.send(opened.failed(answer).await).ok();
+                    let answer = opened.failed(answer).await;
+                    failed(opened, commands, began, answer);
                     return;
                 }
             }
         },
         // Allowed means registered; this is not reached.
         On::Resource { resource: None, .. } | On::Private(_) => {
-            began.send(Failed::unavailable().into()).ok();
+            failed(opened, commands, began, Failed::unavailable().into());
             return;
         }
         On::Own => {
@@ -300,7 +331,8 @@ pub(super) async fn run(
             if let Some(pool) = &own_pool {
                 Arc::clone(pool)
             } else {
-                began.send(opened.failed(Failed::unavailable()).await).ok();
+                let answer = opened.failed(Failed::unavailable()).await;
+                failed(opened, commands, began, answer);
                 return;
             }
         }
@@ -309,7 +341,7 @@ pub(super) async fn run(
     let mut held = match opened.begin(&pool, end).await {
         Ok(held) => held,
         Err(answer) => {
-            began.send(answer).ok();
+            failed(opened, commands, began, answer);
             return;
         }
     };
@@ -341,12 +373,15 @@ pub(super) async fn run(
                 if held.is_open() {
                     held.finish(Finish::Rollback).await.ok();
                 }
+                drop(opened);
                 reply.send(answer).ok();
                 return;
             }
             Command::End { finish, reply } => {
                 commands.close();
-                reply.send(opened.end(held, finish).await).ok();
+                let answer = opened.end(held, finish).await;
+                drop(opened);
+                reply.send(answer).ok();
                 return;
             }
         }

@@ -46,10 +46,12 @@
 import * as vmSdk from "@vm/sdk";
 import { defineApp } from "@vm/sdk";
 import { Table, and, eq, is } from "drizzle-orm";
+import { integer, pgTable, text } from "drizzle-orm/pg-core";
 import manifest from "../manifest.ts";
 import { incidents } from "../resources/devops/schema.ts";
 import { notes as sharedNotes } from "../resources/ops/schema.ts";
 import { archivedNotes, events, orderLines, recast, reshaped, tasks } from "./db/schema.ts";
+import { amounts, archivedLabels, documents, instants, labels, tokens, vectors } from "./db/schema.ts";
 import { describe, describeError, json } from "../../_helpers/index.ts";
 import * as hostile from "./hostile.js";
 import { forgedHistory, forgedVmTable } from "./forged.ts";
@@ -93,7 +95,11 @@ function variant(name: string | null): (typeof variants)[Variant] {
 }
 
 /** The tables `history` is asked about, by the name a test gives. */
-const tables = { tasks, lines: orderLines, events, archive: archivedNotes, reshaped, recast } as const;
+const lookalike = pgTable("labels", { id: integer().primaryKey(), label: text() });
+const tables = {
+  tasks, lines: orderLines, events, archive: archivedNotes, reshaped, recast,
+  amounts, documents, instants, tokens, vectors, labels, archivedLabels, incidents, lookalike,
+} as const;
 
 const tablesByName = new Map<string, unknown>(Object.entries(tables));
 
@@ -243,11 +249,16 @@ export default defineApp(manifest, {
         return json({ row: describe(row ?? null) });
       }
 
+      case "/first-label":
+        // Unqualified SELECT proves which schema the runtime actually sees first.
+        return json(await own().select().from(labels));
       case "/history": {
         const name = q("table") ?? "tasks";
         const table = tableNamed(name);
         if (table === undefined) return json({ error: `no table ${name}` }, 404);
-        const key = q("undefinedKey") === "1" ? undefined : parsed(q("key"));
+        const instant = q("instant");
+        const key = table === instants && instant !== null ? { id: new Date(instant) }
+          : q("undefinedKey") === "1" ? undefined : parsed(q("key"));
         // JSON has no `undefined`: a property given as "<undefined>" is
         // passed as present and `undefined`.
         const options = parsed(q("options"));
