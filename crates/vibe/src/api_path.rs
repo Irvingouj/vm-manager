@@ -41,9 +41,9 @@ words! {
         Versions => "/v1/applications/{name}/versions",
         Source => "/v1/applications/{name}/source",
         Pushes => "/v1/applications/{name}/pushes",
-        GitDiscovery => "/v1/applications/{name}/git/info/refs",
-        GitUpload => "/v1/applications/{name}/git/git-upload-pack",
-        GitReceive => "/v1/applications/{name}/git/git-receive-pack",
+        GitDiscovery => "/v1/applications/{name}/git/{application_id}/info/refs",
+        GitUpload => "/v1/applications/{name}/git/{application_id}/git-upload-pack",
+        GitReceive => "/v1/applications/{name}/git/{application_id}/git-receive-pack",
         Drift => "/v1/applications/{name}/drift",
         AdminDrift => "/v1/admin/drift",
         Version => "/v1/applications/{name}/versions/{number}",
@@ -109,21 +109,17 @@ pub(crate) enum ApiPath<'a> {
     Versions(&'a str),
     Source(&'a str),
     Pushes(&'a str),
+    GitDiscovery(&'a str, i64),
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "Native Git builds this service path")
     )]
-    GitDiscovery(&'a str),
+    GitUpload(&'a str, i64),
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "Native Git builds this service path")
     )]
-    GitUpload(&'a str),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Native Git builds this service path")
-    )]
-    GitReceive(&'a str),
+    GitReceive(&'a str, i64),
     Drift(&'a str),
     AdminDrift,
     Version(&'a str, u64),
@@ -204,9 +200,9 @@ impl ApiPath<'_> {
             Self::Versions(_) => ApiPattern::Versions,
             Self::Source(_) => ApiPattern::Source,
             Self::Pushes(_) => ApiPattern::Pushes,
-            Self::GitDiscovery(_) => ApiPattern::GitDiscovery,
-            Self::GitUpload(_) => ApiPattern::GitUpload,
-            Self::GitReceive(_) => ApiPattern::GitReceive,
+            Self::GitDiscovery(..) => ApiPattern::GitDiscovery,
+            Self::GitUpload(..) => ApiPattern::GitUpload,
+            Self::GitReceive(..) => ApiPattern::GitReceive,
             Self::Drift(_) => ApiPattern::Drift,
             Self::AdminDrift => ApiPattern::AdminDrift,
             Self::Version(..) => ApiPattern::Version,
@@ -299,9 +295,6 @@ impl fmt::Display for ApiPath<'_> {
             | Self::Versions(a)
             | Self::Source(a)
             | Self::Pushes(a)
-            | Self::GitDiscovery(a)
-            | Self::GitUpload(a)
-            | Self::GitReceive(a)
             | Self::Drift(a)
             | Self::StaticMissing(a)
             | Self::GoBack(a)
@@ -322,6 +315,10 @@ impl fmt::Display for ApiPath<'_> {
             | Self::Group(a)
             | Self::GroupMembers(a)
             | Self::Limit(a) => (Some(a), None),
+            Self::GitDiscovery(a, n) | Self::GitUpload(a, n) | Self::GitReceive(a, n) => {
+                number = n.to_string();
+                (Some(a), Some(number.as_str()))
+            }
             Self::Version(a, n) | Self::VersionStatic(a, n) => {
                 number = n.to_string();
                 (Some(a), Some(number.as_str()))
@@ -369,6 +366,15 @@ impl fmt::Display for ApiPath<'_> {
         }
         out.write_str(rest)
     }
+}
+
+/// Git builds each service path from this remote.
+pub(crate) fn git_remote(
+    application: &crate::application_name::ApplicationName,
+    id: i64,
+) -> String {
+    let discovery = ApiPath::GitDiscovery(application, id).to_string();
+    discovery.trim_end_matches("/info/refs").to_owned()
 }
 
 /// The queries the API's paths take, one type each, which the server reads
@@ -479,9 +485,9 @@ mod tests {
             ApiPath::Oidc,
             ApiPath::Applications,
             ApiPath::Application(name),
-            ApiPath::GitDiscovery(name),
-            ApiPath::GitUpload(name),
-            ApiPath::GitReceive(name),
+            ApiPath::GitDiscovery(name, 7),
+            ApiPath::GitUpload(name, 7),
+            ApiPath::GitReceive(name, 7),
             ApiPath::Source(name),
             ApiPath::Pushes(name),
             ApiPath::Versions(name),

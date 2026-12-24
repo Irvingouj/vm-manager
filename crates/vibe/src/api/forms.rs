@@ -131,7 +131,7 @@ impl Sends for CreateIn {
 }
 
 /// `POST /v1/applications/<name>/versions`
-pub(super) const VERSION_FORM: &str = r#"{ "bundle": "<the classic script>", "declared_access": { "resources": { "<name>": { "kind": "postgres" | "storage", "access": "structure|read|write" } }, "secrets": ["<up to 32 distinct Secret names>"] (optional), "jobs": ["<up to 32 distinct Job names>"] (optional) }, "git_commit": "<40 hex characters>", "migrations": [ { "name": "<1 to 200 letters, digits, _ and ->", "sql": "<the file drizzle-kit generated>" } ] (optional), "structures": { "<a declared Resource>": "sha256:<64 lower-case hex>" } (optional), "static": { "not_found": "handler" | "single-page-application", "files": [ { "path": "<beneath the folder>", "sha256": "<64 lower-case hex>", "size": <bytes> } ] } (optional) }"#;
+pub(super) const VERSION_FORM: &str = r#"{ "bundle": "<the classic script>", "declared_access": { "resources": { "<name>": { "kind": "postgres" | "storage", "access": "structure|read|write" } }, "secrets": ["<up to 32 distinct Secret names>"] (optional), "jobs": ["<up to 32 distinct Job names>"] (optional) }, "git_commit": "<40 hex characters>", "application_id": <positive integer>, "hosted_receipt": "<source receipt>" (omit both for legacy unverified source), "migrations": [ { "name": "<1 to 200 letters, digits, _ and ->", "sql": "<the file drizzle-kit generated>" } ] (optional), "structures": { "<a declared Resource>": "sha256:<64 lower-case hex>" } (optional), "static": { "not_found": "handler" | "single-page-application", "files": [ { "path": "<beneath the folder>", "sha256": "<64 lower-case hex>", "size": <bytes> } ] } (optional) }"#;
 
 /// The most migrations a Version holds: the whole history of an Application's
 /// migrations is sent each time. Chosen by the agent (ADR 0030): far above
@@ -153,6 +153,9 @@ pub(crate) struct VersionIn {
     bundle: String,
     declared_access: ObjectOnly<DeclaredIn>,
     git_commit: String,
+    #[serde(default, deserialize_with = "super::wire::present")]
+    pub(super) application_id: Option<i64>,
+    #[serde(default, deserialize_with = "super::wire::present")]
     hosted_receipt: Option<String>,
     migrations: Option<AtMost<MAX_MIGRATIONS, ObjectOnly<MigrationIn>>>,
     structures: Option<UniqueMap<MAX_DECLARED_RESOURCES, String>>,
@@ -224,6 +227,15 @@ impl VersionIn {
     /// declares, `migrations` named by 1 to 200 ASCII letters, digits, `_`
     /// and `-`, once each, none holding a NUL, which Postgres cannot take.
     pub(crate) fn into_new(self) -> Result<NewVersion, FormProblem> {
+        match (self.application_id, self.hosted_receipt.as_deref()) {
+            (None, None) => (),
+            (Some(id), Some(receipt)) if id > 0 && crate::hosted_git::publication_id(receipt) => (),
+            _ => {
+                return Err(FormProblem::Fixed(
+                    "Supply application_id and hosted_receipt together",
+                ));
+            }
+        }
         if self.git_commit.len() != 40 || !self.git_commit.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(FormProblem::Fixed("git_commit is not 40 hex characters"));
         }

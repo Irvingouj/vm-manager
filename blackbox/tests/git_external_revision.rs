@@ -1303,6 +1303,7 @@ fn external_warning(failure: &Value) {
     );
 }
 
+#[derive(Clone, Copy)]
 enum Refusal {
     LostReplyAndReadback,
     RemovedAfterUpdate,

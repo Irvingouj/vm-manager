@@ -137,6 +137,8 @@ words! {
     }
 }
 
+const SOURCE_APPROVAL: &str = "Use vibe_source_target to show the installation, User, Application, commit and destination. Ask the Builder before each upload of the whole reachable history, including deleted files and other projects. Contributors can read hosted source; the external Git host controls external access. Only after approval pass both --allow-source-upload and --confirm-source with the returned confirmation. A create- confirmation is for creation only.";
+
 fn collect(command: &mut Command, path: &mut Vec<String>, tools: &mut Vec<Tool>) {
     if command.is_hide_set() || command.get_name() == "help" {
         return;
@@ -148,17 +150,22 @@ fn collect(command: &mut Command, path: &mut Vec<String>, tools: &mut Vec<Tool>)
         }
     } else {
         let name = format!("vibe_{}", path.join("_").replace('-', "_"));
-        let guidance = match Guidance::of(&name) {
+        let operation = Guidance::of(&name);
+        let upload = match operation {
+            Some(Guidance::Deploy | Guidance::Push) => SOURCE_APPROVAL,
+            _ => "",
+        };
+        let guidance = match operation {
             Some(Guidance::Logs) => "Snapshot only. Omit --follow.",
             Some(Guidance::Request) => "Use inline --data. Files are unavailable.",
             Some(Guidance::Dev) => {
                 "Start one local run until disconnect. Returns the listening event."
             }
             Some(Guidance::Deploy) => {
-                "Show the Builder exactly what would be lost and get explicit consent for this operation before passing --allow-data-loss. Separately ask the Builder to approve uploading the whole reachable repository history, including deleted files and other projects, to the named destination before passing --allow-source-upload. For external Git, the host controls readership. Include --confirm-source with the returned confirmation only after approval for that repository and commit."
+                "Show the Builder exactly what would be lost and get separate explicit consent for this operation before passing --allow-data-loss."
             }
             Some(Guidance::Push) => {
-                "Ask the Builder to approve uploading the whole reachable repository history, including deleted files and other projects, to the named destination before passing --allow-source-upload. For external Git, the host controls readership. Include --confirm-source with the returned confirmation only after approval for that repository and commit. Ask again for every push."
+                "Use --application with vibe_source_target to preview a plain Git repository."
             }
             Some(Guidance::Generate) => {
                 "Show the Builder exactly what would be lost and get explicit consent for this operation before passing --allow-data-loss."
@@ -172,7 +179,7 @@ fn collect(command: &mut Command, path: &mut Vec<String>, tools: &mut Vec<Tool>)
         tools.push(Tool {
             path: path.clone(),
             name,
-            description: format!("{help}\nPass only the arguments after `vibe {}` in args, one string per argument. Omit --json. {guidance}", path.join(" ")),
+            description: format!("{help}\nPass only the arguments after `vibe {}` in args, one string per argument. Omit --json. {guidance} {upload}", path.join(" ")),
             input_schema: Schema {
                 shape: Shape::Object,
                 additional_properties: false,

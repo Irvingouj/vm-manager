@@ -1,5 +1,5 @@
 //! `vibe deploy [--project <directory>] [--allow-data-loss] [--build-static] [--timeout
-//! <seconds>] [--json]` (blackbox/CONTRACT.md, "Deploying").
+//! <seconds>] [--allow-source-upload --confirm-source <confirmation>] [--json]` (blackbox/CONTRACT.md, "Deploying").
 //!
 //! Project preparation shares [`Checks`] with `vibe check`. After sign-in
 //! and Resource discovery, require a clean Git commit before running Node.
@@ -10,8 +10,9 @@
 //! Finish the checks against the updated files. Hash any static files,
 //! check the added migrations for data loss, and compare the migration
 //! prefix with the latest Version, even after going back. Only now can
-//! the deploy create a missing Application and send the Version. It sends
-//! the same bundle that the load check built.
+//! the deploy request source approval, verify the pack and measure the
+//! Version. If creation was approved, only its own 201 can supply the id.
+//! Publish to that id, then send the receipt and the checked bundle.
 //!
 //! **Endings.** Everything up to the bundle is held to `--timeout` (300 s
 //! without it, `deploy-timed-out`) and ended by `SIGINT`, `SIGTERM` and
@@ -87,7 +88,7 @@ use super::{
     Done, Ending, Exit, Output, call, get_signed_in, not_success, refusal, resource_folder, shaped,
     sign_in_expired,
 };
-use crate::api::wire::Upload;
+use crate::api::wire::IdentifiedApplication;
 use crate::migration_text;
 use crate::registry::ApplicationName;
 use crate::resources::{ResourceKind, ResourceName};
@@ -193,7 +194,7 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
     // The own folder is kept until the sending ends: it holds the bundle's
     // source map, which places an installation's refusal of the load in the
     // project.
-    let ready = prepared?;
+    let (ready, packed) = prepared?;
     // Its own ends are the requests'; this one is above them, so that only
     // a signal ends the sending here.
     let sending = SEND_TIMEOUT
@@ -213,7 +214,11 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
     // Whether this deploy created the Application and it has no Version
     // that the tool knows of: set by `send`.
     let created = Cell::new(Origin::Existing);
-    let sent = match signals.within(sending, send(&ready, &created)).await {
+    let mut recovery = source::Recovery::None;
+    let sent = match signals
+        .within(sending, send(&ready, packed, &created, &mut recovery))
+        .await
+    {
         Bounded::Ended(sent) => sent,
         Bounded::TimedOut => Err(maybe_live(
             Unsure::Unreachable,
@@ -226,15 +231,7 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
     };
     drop(own);
     sent.map_err(|ending| {
-        let ending = if ready.target.destination.is_some() {
-            ending.amended(
-                "The external Git push may remain. A later deployment failure cannot undo it.",
-                "external_push_may_remain",
-                &true,
-            )
-        } else {
-            ending
-        };
+        let ending = recovery.warning(ending, &ready.name);
         if created.get() == Origin::Created {
             created_stays(ending, &ready.name)
         } else {
@@ -282,6 +279,7 @@ fn maybe_live(reason: Unsure, why: &str) -> Ending {
 
 /// The Application of the Manifest's name, when the installation has one.
 struct Existing {
+    id: i64,
     application: ApplicationView<'static>,
     /// The latest Version's migrations, when the Application has a
     /// Version: the ones applied to its own database.
@@ -308,11 +306,10 @@ impl ProposedMigration for ProjectMigration {
 struct Ready {
     kept: Kept,
     name: ApplicationName,
-    description: Option<String>,
+    manifest: Manifest,
+    bundle: String,
+    migrations: Vec<ProjectMigration>,
     existing: Option<Existing>,
-    /// The request's body, at most [`MAX_VERSION_BYTES`].
-    body: Bytes,
-    upload: Upload,
     target: source::Target,
     git_commit: String,
     added: Vec<String>,
@@ -417,12 +414,13 @@ async fn prepared(
     own: &Path,
     args: &DeployArgs,
     stage: &Cell<Stage>,
-) -> Result<Ready, Ending> {
+) -> Result<(Ready, source::Packed), Ending> {
     let check::SignedIn {
         kept,
         registry,
-        supports_source,
+        source_installation,
     } = check::signed_in().await?;
+    let installation = source_installation.ok_or_else(source::unavailable)?;
     let cx = Cx::new(project, own, &WHO);
     stage.set(Stage::Git);
     let repo = Repository::open(project, own).await?;
@@ -499,55 +497,56 @@ async fn prepared(
     let applied = latest.map_or(0, Vec::len);
     let name = manifest_name(&manifest)?;
 
-    if !supports_source {
-        return Err(Ending::new(
-            Exit::Failed,
-            "source-unavailable",
-            "Ask the installer to upgrade the installation to support Git source uploads before deploying.".to_owned(),
-        ));
-    }
     stage.set(Stage::Git);
-    let expected = match existing {
-        Some(_) => source::expected(&kept, &name).await?,
+    let expected = match &existing {
+        Some(found) => source::expected(&kept, &name, Some(found.id)).await?,
         None => source::Target::default(),
     };
-    let upload = repo.upload(&kept, &name, &expected, &args.consent).await?;
-    let body = body(
+    let packed = repo
+        .upload(&kept, &name, &installation, &expected, &args.consent)
+        .await?;
+    // A new id is not known until creation. Reserve the longest positive
+    // bigint and the exact wire size of the server's 32-digit receipt.
+    body(
         &built.bundle,
         &manifest,
-        Source::Hosted(&upload),
+        Source::Hosted {
+            commit: &git_commit,
+            id: expected.id.unwrap_or(i64::MAX),
+            receipt: "00000000000000000000000000000000",
+        },
         &migrations,
         &structures,
         statics.as_ref(),
         &WHO,
     )?;
-    Ok(Ready {
-        kept,
-        // Continuity makes the suffix exactly the additions. Move their
-        // names into the report now that the body owns the SQL.
-        added: migrations
-            .into_iter()
-            .skip(applied)
-            .map(|m| m.name)
-            .collect(),
-        // Refused already by `application`, step 4, when it is no name.
-        name,
-        upload,
-        target: expected,
-        description: manifest.description,
-        existing,
-        body,
-        git_commit,
-        structures,
-        pulled,
-        warnings: found.warnings,
-        notes: found.notes,
-        project: project.to_path_buf(),
-        own: own.to_path_buf(),
-        tooling,
-        map: built.map,
-        statics,
-    })
+    Ok((
+        Ready {
+            kept,
+            added: migrations
+                .iter()
+                .skip(applied)
+                .map(|m| m.name.clone())
+                .collect(),
+            name,
+            target: expected,
+            manifest,
+            migrations,
+            bundle: built.bundle,
+            existing,
+            git_commit,
+            structures,
+            pulled,
+            warnings: found.warnings,
+            notes: found.notes,
+            project: project.to_path_buf(),
+            own: own.to_path_buf(),
+            tooling,
+            map: built.map,
+            statics,
+        },
+        packed,
+    ))
 }
 
 /// The files of the folder, each read once to its digest and size as it is
@@ -838,7 +837,7 @@ fn definition_fingerprint(project: &Path, name: &str) -> Option<Fingerprint> {
 
 /// The Manifest's name as an Application's: the SDK's tooling checks it,
 /// and a name it gave that the platform does not take ends the deploy.
-fn manifest_name(manifest: &Manifest) -> Result<ApplicationName, Ending> {
+pub(super) fn manifest_name(manifest: &Manifest) -> Result<ApplicationName, Ending> {
     ApplicationName::new(&manifest.name).map_err(|_| {
         tool_failed(
             "the SDK's tooling (manifest)",
@@ -854,7 +853,38 @@ fn manifest_name(manifest: &Manifest) -> Result<ApplicationName, Ending> {
 /// another Version serves).
 async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing>, Ending> {
     let name = &manifest_name(manifest)?;
-    let application: ApplicationView<'static> = match call(
+    let Some(found) = lookup(kept, name).await? else {
+        return Ok(None);
+    };
+    let id = found.application_id.ok_or_else(source::unavailable)?;
+    let application = found.application;
+    // That one Version, read by itself: never the list of them.
+    let latest = match application.latest_version {
+        Some(number) => {
+            let version: VersionView<'static> = shaped(
+                kept.at(),
+                get_signed_in(kept, &ApiPath::Version(name, number).target()).await?,
+            )?;
+            let migrations: Vec<Recorded> = version.migrations.to().map_err(|_| {
+                super::unexpected(kept.at(), "its answer does not have the fields asked for")
+            })?;
+            Some(migrations)
+        }
+        None => None,
+    };
+
+    Ok(Some(Existing {
+        id,
+        application,
+        latest,
+    }))
+}
+
+pub(super) async fn lookup(
+    kept: &Kept,
+    name: &ApplicationName,
+) -> Result<Option<IdentifiedApplication<'static>>, Ending> {
+    let found: IdentifiedApplication<'static> = match call(
         kept,
         Method::GET,
         &ApiPath::Application(name).target(),
@@ -881,6 +911,7 @@ async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing
         }
         Err(reply) => return Err(not_success(kept.at(), &reply)),
     };
+    let application = &found.application;
     if !application.contributor {
         let names: Vec<String> = application
             .contributors
@@ -897,24 +928,11 @@ async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing
             ),
         ));
     }
-    // That one Version, read by itself: never the list of them.
-    let latest = match application.latest_version {
-        Some(number) => {
-            let version: VersionView<'static> = shaped(
-                kept.at(),
-                get_signed_in(kept, &ApiPath::Version(name, number).target()).await?,
-            )?;
-            let migrations: Vec<Recorded> = version.migrations.to().map_err(|_| {
-                super::unexpected(kept.at(), "its answer does not have the fields asked for")
-            })?;
-            Some(migrations)
-        }
-        None => None,
-    };
-    Ok(Some(Existing {
-        application,
-        latest,
-    }))
+    if application.name.as_ref() != name.as_str() || !found.application_id.is_some_and(|id| id > 0)
+    {
+        return Err(source::unavailable());
+    }
+    Ok(Some(found))
 }
 
 /// What `git status --porcelain=v1 -z` names, read as it comes: the first
@@ -1446,7 +1464,11 @@ struct BundleError {
 #[derive(Clone, Copy)]
 pub(super) enum Source<'a> {
     Local(&'a str),
-    Hosted(&'a Upload),
+    Hosted {
+        commit: &'a str,
+        id: i64,
+        receipt: &'a str,
+    },
 }
 
 #[derive(Serialize)]
@@ -1455,6 +1477,8 @@ struct Submission<'a> {
     version: VersionBody<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hosted_receipt: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    application_id: Option<i64>,
 }
 
 /// The Version's body, at most [`MAX_VERSION_BYTES`].
@@ -1467,14 +1491,17 @@ pub(super) fn body(
     statics: Option<&Statics>,
     who: &Who,
 ) -> Result<Bytes, Ending> {
-    // The one copy of what is sent: the bundle and the migrations, written
-    // once, as the request's body. The Declared access is copied from the
-    // Manifest, as the tooling made it, once per deploy.
-    let (git_commit, hosted_receipt) = match source {
-        Source::Local(commit) => (commit, None),
-        Source::Hosted(upload) => (upload.git_commit.as_str(), Some(upload.receipt.as_str())),
+    // Use the same serializer for the preflight bound and the final body.
+    let (git_commit, application_id, hosted_receipt) = match source {
+        Source::Local(commit) => (commit, None, None),
+        Source::Hosted {
+            commit,
+            id,
+            receipt,
+        } => (commit, Some(id), Some(receipt)),
     };
     let body = serde_json::to_vec(&Submission {
+        application_id,
         hosted_receipt,
         version: VersionBody {
             bundle,
@@ -1510,11 +1537,11 @@ pub(super) fn body(
 }
 
 /// The Application created: `POST /v1/applications`.
-async fn create(ready: &Ready) -> Result<ApplicationView<'static>, Ending> {
+async fn create(ready: &Ready) -> Result<IdentifiedApplication<'static>, Ending> {
     let kept = &ready.kept;
     let body = serde_json::to_vec(&CreateApplicationBody {
         name: &ready.name,
-        description: ready.description.as_deref(),
+        description: ready.manifest.description.as_deref(),
     })
     .map_err(|_| tool_failed("vibe deploy", "cannot write the Application as JSON", &WHO))?;
     let made = call(
@@ -1526,7 +1553,14 @@ async fn create(ready: &Ready) -> Result<ApplicationView<'static>, Ending> {
     )
     .await?
     .map_err(|reply| not_success(kept.at(), &reply))?;
-    shaped(kept.at(), made)
+    let made: IdentifiedApplication<'static> = shaped(kept.at(), made)?;
+    if made.application.name.as_ref() != ready.name.as_str()
+        || !made.application.contributor
+        || !made.application_id.is_some_and(|id| id > 0)
+    {
+        return Err(source::unavailable());
+    }
+    Ok(made)
 }
 
 /// Whether `reply` is the API's refusal with this `reason`.
@@ -1543,14 +1577,44 @@ struct SentVersion {
 }
 
 /// The Application created when there is none, then the Version sent.
-async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
+async fn send(
+    ready: &Ready,
+    packed: source::Packed,
+    creating: &Cell<Origin>,
+    recovery: &mut source::Recovery,
+) -> Result<Done, Ending> {
     let kept = &ready.kept;
     let (application, created) = match &ready.existing {
         Some(_) => (None, Origin::Existing),
         None => (Some(create(ready).await?), Origin::Created),
     };
     creating.set(created);
-    source::publish(kept, &ready.name, &ready.upload, || {}).await?;
+    let id = match &application {
+        Some(made) => {
+            let id = made.application_id.ok_or_else(source::unavailable)?;
+            let created = source::expected(kept, &ready.name, Some(id)).await?;
+            if created.destination.is_some() {
+                return Err(source::unavailable());
+            }
+            id
+        }
+        None => ready.target.id.ok_or_else(source::unavailable)?,
+    };
+    let upload = packed.bind(id, &ready.target);
+    let published = source::publish(kept, &ready.name, &upload, recovery).await?;
+    let submission = body(
+        &ready.bundle,
+        &ready.manifest,
+        Source::Hosted {
+            commit: &ready.git_commit,
+            id,
+            receipt: &published.receipt,
+        },
+        &ready.migrations,
+        &ready.structures,
+        ready.statics.as_ref(),
+        &WHO,
+    )?;
     // The files before the Version: the installation is asked which it
     // lacks, and each of those is sent, one at a time.
     let sent_static = match &ready.statics {
@@ -1558,21 +1622,26 @@ async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
         None => None,
     };
     let application = match (&application, &ready.existing) {
-        (Some(made), _) => made,
+        (Some(made), _) => &made.application,
         (None, Some(existing)) => &existing.application,
         (None, None) => return Err(tool_failed("vibe deploy", "has no Application", &WHO)),
     };
-    let reply = client::send_waiting(
+    let reply = client::observed(
         &kept.at(),
         Method::POST,
         &ApiPath::Versions(&ready.name).target(),
         Sign::Credential(&kept.credential),
-        // A cheap clone: `Bytes` shares the one body.
-        Some(Bytes::clone(&ready.body)),
+        Some(submission),
         SEND_TIMEOUT,
+        || {
+            if ready.target.destination.is_none() {
+                *recovery = source::Recovery::HostedVersion;
+            }
+        },
     )
     .await
     .map_err(|failure| match failure {
+        failure if matches!(recovery, source::Recovery::None) => super::failed(kept.at(), failure),
         Failure::Unreachable(why) | Failure::Unexpected(why) => {
             maybe_live(Unsure::Unreachable, &why)
         }
@@ -1581,7 +1650,13 @@ async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
         refused @ (Failure::Certificate(_) | Failure::CaFile(_)) => {
             super::failed(kept.at(), refused)
         }
-    })?;
+    })?
+    .reply;
+    if matches!(recovery, source::Recovery::HostedVersion)
+        && (reply.status.is_client_error() || refusal(&reply).is_some())
+    {
+        *recovery = source::Recovery::None;
+    }
     let serving = ready
         .existing
         .as_ref()
@@ -1603,18 +1678,24 @@ async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
         .filter(|sent| {
             sent.git_commit == ready.git_commit
                 && match (&sent.source, &ready.target.destination) {
-                    (crate::api::wire::VersionSource::Hosted { receipt }, None) => {
-                        receipt == &ready.upload.receipt
-                    }
+                    (
+                        crate::api::wire::VersionSource::Hosted {
+                            application_id,
+                            receipt,
+                        },
+                        None,
+                    ) => *application_id == id && receipt == &published.receipt,
                     (
                         crate::api::wire::VersionSource::External {
+                            application_id,
                             receipt,
                             repository,
                             r#ref,
                         },
                         Some(destination),
                     ) => {
-                        receipt == &ready.upload.receipt
+                        *application_id == id
+                            && receipt == &published.receipt
                             && repository == &destination.repository
                             && *r#ref == crate::hosted_git::external::reference(&ready.git_commit)
                     }
@@ -1631,6 +1712,7 @@ async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
             ),
         ));
     };
+    *recovery = source::Recovery::None;
     deployed(
         ready,
         application,

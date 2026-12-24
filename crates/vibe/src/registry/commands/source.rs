@@ -8,10 +8,52 @@ use tokio_postgres::Row;
 use super::{Decision, Editor};
 use crate::calendar::Timestamp;
 use crate::hosted_git::{
-    Access, Locked, Outcome, Problem, Request, Service, Snapshot, Tip, Work, external::Publication,
+    Access, Locked, Outcome, Problem, Request, Service, Snapshot, Tip, Work,
+    external::{Publication, RefUpdate},
 };
 use crate::platform_db::{Client, DbError, FromRow, column};
 use crate::registry::{contributor::Contributor, ensure_git_namespace, git_bindings::Target};
+
+/// The digest covers the exact decoded publication, including expected tip
+/// and external approval. User and Application are checked separately.
+pub(crate) struct Attempt {
+    pub request_id: String,
+    pub digest: String,
+    pub receipt: String,
+}
+
+impl Attempt {
+    async fn prior(
+        &self,
+        editor: &Contributor<'_, '_>,
+    ) -> Result<Option<Result<Outcome, Problem>>, DbError> {
+        let tx = editor.transaction();
+        // Different Applications can present the same request id concurrently.
+        // Serialize them before any external effect. A hash collision only waits;
+        // the lookup compares the full id and the full publication digest.
+        tx.query_one(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 52))",
+            &[&self.request_id],
+        )
+        .await?;
+        let found = tx
+            .query_opt(
+                "SELECT CASE WHEN application_id=$2 AND pushed_by=$3 AND request_digest=$4
+                         THEN receipt END AS prior
+             FROM hosted_git_pushes WHERE request_id=$1",
+                &[
+                    &self.request_id,
+                    &editor.id(),
+                    &editor.actor(),
+                    &self.digest,
+                ],
+            )
+            .await?;
+        let Some(row) = found else { return Ok(None) };
+        let prior: Option<String> = column(&row, "prior")?;
+        Ok(Some(prior.map(Outcome::Recovered).ok_or(Problem::Invalid)))
+    }
+}
 
 pub(crate) struct History {
     pub pushes: Vec<Push>,
@@ -64,7 +106,11 @@ impl Editor<'_> {
             .pool()
             .run(async |client: &mut Client| {
                 let tx = client.transaction().await?;
-                let editor = match self.registry.contributor(tx, self.name, self.user).await? {
+                let editor = match self
+                    .registry
+                    .contributor(tx, self.name, self.user, self.id)
+                    .await?
+                {
                     Decision::Refused(why) => return Ok(Decision::Refused(why)),
                     Decision::Allowed(editor) => editor,
                 };
@@ -73,7 +119,7 @@ impl Editor<'_> {
                 // platform Groups once more after a potentially slow RPC.
                 let editor = match self
                     .registry
-                    .contributor(editor.into_transaction(), self.name, self.user)
+                    .contributor(editor.into_transaction(), self.name, self.user, self.id)
                     .await?
                 {
                     Decision::Refused(why) => return Ok(Decision::Refused(why)),
@@ -89,8 +135,10 @@ impl Editor<'_> {
         &self,
         tip: String,
         pack: Bytes,
-        receipt: String,
+        attempt: &Attempt,
         confirmation: String,
+        domain: &str,
+        update: &mut RefUpdate,
     ) -> Result<Decision<Result<Outcome, Problem>>, DbError> {
         // Finish offline validation before acquiring the publication lock and
         // taking the current Group membership. A disconnect ends the worker.
@@ -106,8 +154,11 @@ impl Editor<'_> {
                 return Ok(Err(Problem::External));
             };
             let destination = active.destination(editor.id(), editor.actor());
-            if destination.confirmation(&git_commit) != confirmation {
+            if destination.confirmation(&self.registry.source_installation, domain, self.name, &git_commit) != confirmation {
                 return Ok(Err(Problem::External));
+            }
+            if let Some(prior) = attempt.prior(editor).await? {
+                return Ok(prior);
             }
             let remote = active.remote();
             match remote.advertised(&git_commit).await {
@@ -117,22 +168,22 @@ impl Editor<'_> {
                     if !self.registry.still_contributes(editor).await? {
                         return Ok(Err(Problem::External));
                     }
-                    if let Err(problem) = remote.create(&git_commit, pack).await {
+                    if let Err(problem) = remote.create(&git_commit, pack, update).await {
                         return Ok(Err(problem));
                     }
                 }
             }
             tx.execute(
                 "INSERT INTO hosted_git_pushes (application_id, git_commit, pushed_by, receipt,
-                                               external_repository, external_generation)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+                                               external_repository, external_generation, request_id, request_digest)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
                 &[
                     &editor.id(),
                     &git_commit,
                     &editor.actor(),
-                    &receipt,
+                    &attempt.receipt,
                     &destination.repository,
-                    &destination.generation,
+                    &destination.generation, &attempt.request_id, &attempt.digest,
                 ],
             )
             .await?;
@@ -150,7 +201,7 @@ impl Editor<'_> {
     pub(crate) async fn git(
         self,
         request: Request,
-        receipt: Option<String>,
+        attempt: Option<&Attempt>,
     ) -> Result<Decision<Result<Outcome, Problem>>, DbError> {
         // Autocommit the namespace before any filesystem effect. Retrying
         // even a rolled-back first push finds the same private directory.
@@ -167,7 +218,7 @@ impl Editor<'_> {
             Decision::Allowed(Err(problem)) => return Ok(Decision::Allowed(Err(problem))),
             Decision::Refused(why) => return Ok(Decision::Refused(why)),
         }
-        let result = self.operation(&namespace, request, receipt).await?;
+        let result = self.operation(&namespace, request, attempt).await?;
         if matches!(&result, Decision::Allowed(Ok(Outcome::Published { .. }))) {
             // The SQL commit is final. A failed eager installation (including
             // disconnect here) is retried before serving any subsequent RPC.
@@ -231,7 +282,7 @@ impl Editor<'_> {
         &self,
         namespace: &str,
         request: Request,
-        receipt: Option<String>,
+        attempt: Option<&Attempt>,
     ) -> Result<Decision<Result<Outcome, Problem>>, DbError> {
         let repositories = &self.registry.git;
         self.source(async move |editor| {
@@ -239,6 +290,9 @@ impl Editor<'_> {
                 && !matches!(self.registry.target(editor.transaction(), editor.id()).await?, Target::Hosted)
             {
                 return Ok(Err(Problem::External));
+            }
+            if let Some(attempt) = attempt && let Some(prior) = attempt.prior(editor).await? {
+                return Ok(prior);
             }
             // A lost SQL session may release its row lock while the worker
             // is queued. Read the authoritative state only *after* taking
@@ -256,13 +310,19 @@ impl Editor<'_> {
             };
             let result = repositories.perform(Work::Hosted { snapshot, request }).await;
             if let Ok(Outcome::Published { tip, .. }) = &result {
-                let Some(receipt) = receipt else {
-                    return Ok(Err(Problem::Invalid));
+                let native;
+                let receipt = if let Some(attempt) = attempt {
+                    &attempt.receipt
+                } else {
+                    native = crate::random::hex::<16>()
+                        .map_err(|_| DbError::unexpected("no randomness for native push"))?;
+                    &native
                 };
                 editor.transaction().execute(
-                    "INSERT INTO hosted_git_pushes (application_id, git_commit, pushed_by, receipt, new_pack)
-                     VALUES ($1, $2, $3, $4, $5)",
-                    &[&editor.id(), &tip.git_commit, &editor.actor(), &receipt, &tip.new_pack],
+                    "INSERT INTO hosted_git_pushes (application_id, git_commit, pushed_by, receipt, new_pack, request_id, request_digest)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                    &[&editor.id(), &tip.git_commit, &editor.actor(), &receipt, &tip.new_pack,
+                      &attempt.map(|a| &a.request_id), &attempt.map(|a| &a.digest)],
                 ).await?;
             }
             Ok(result)

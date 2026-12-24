@@ -20,6 +20,14 @@ use crate::application_name::ApplicationName;
 use crate::hidden::HiddenText;
 use crate::{client, trust};
 
+words! {
+    /// A transaction rollback cannot undo a receive-pack request.
+    RefUpdate {
+        NotSent => "not-sent",
+        MayRemain => "may-remain",
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
@@ -71,10 +79,16 @@ pub(crate) struct Destination {
 }
 
 impl Destination {
-    pub(crate) fn confirmation(&self, tip: &str) -> String {
+    pub(crate) fn confirmation(
+        &self,
+        installation: &str,
+        domain: &str,
+        application: &ApplicationName,
+        tip: &str,
+    ) -> String {
         crate::hex::sha256(
             format!(
-                "{}\0{}\0{}\0{}\0{tip}",
+                "external-v2\0{installation}\0{domain}\0{application}\0{}\0{}\0{}\0{}\0{tip}",
                 self.application_id, self.repository, self.generation, self.actor
             )
             .as_bytes(),
@@ -213,14 +227,21 @@ impl Remote {
         self.url.as_str()
     }
 
-    pub(crate) async fn create(&self, tip: &str, pack: Bytes) -> Result<(), Problem> {
+    pub(crate) async fn create(
+        &self,
+        tip: &str,
+        pack: Bytes,
+        update: &mut RefUpdate,
+    ) -> Result<(), Problem> {
         let target = reference(tip);
         // The null old id is Git's atomic create-only condition. Even a
         // concurrent writer between discovery and receive cannot be replaced.
         let command = format!("{:040} {tip} {target}\0report-status\n", 0);
         let mut body = format!("{:04x}{command}0000", command.len() + 4).into_bytes();
         body.extend_from_slice(&pack);
-        let reply = self.exchange(Some(Bytes::from(body))).await;
+        let reply = self
+            .exchange(Some(Bytes::from(body)), || *update = RefUpdate::MayRemain)
+            .await;
         let present = self.advertised(tip).await?;
         if !present {
             return Err(Problem::External);
@@ -243,7 +264,7 @@ impl Remote {
 
     pub(crate) async fn advertised(&self, tip: &str) -> Result<bool, Problem> {
         let target = reference(tip);
-        let bytes = self.exchange(None).await?;
+        let bytes = self.exchange(None, || {}).await?;
         let mut input = bytes.as_ref();
         if packet(&mut input)? != b"# service=git-receive-pack\n" {
             return Err(Problem::External);
@@ -282,13 +303,17 @@ impl Remote {
         Ok(found)
     }
 
-    async fn exchange(&self, body: Option<Bytes>) -> Result<Bytes, Problem> {
-        tokio::time::timeout(Duration::from_secs(3), self.send(body))
+    async fn exchange(
+        &self,
+        body: Option<Bytes>,
+        sending: impl FnOnce(),
+    ) -> Result<Bytes, Problem> {
+        tokio::time::timeout(Duration::from_secs(3), self.send(body, sending))
             .await
             .map_err(|_| Problem::Lost)?
     }
 
-    async fn send(&self, body: Option<Bytes>) -> Result<Bytes, Problem> {
+    async fn send(&self, body: Option<Bytes>, sending: impl FnOnce()) -> Result<Bytes, Problem> {
         let host = self
             .url
             .host_str()
@@ -319,6 +344,7 @@ impl Remote {
             "application/x-git-receive-pack-result"
         };
         crate::http_drive::until_answered(connection, async {
+            sending();
             let reply = sender
                 .send_request(request)
                 .await

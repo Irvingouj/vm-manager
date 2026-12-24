@@ -260,7 +260,7 @@ impl Registry {
 pub(super) struct SignedIn {
     pub kept: super::credential_file::Kept,
     pub registry: Registry,
-    pub supports_source: bool,
+    pub source_installation: Option<String>,
 }
 
 pub(super) async fn signed_in() -> Result<SignedIn, Ending> {
@@ -282,7 +282,18 @@ pub(super) async fn signed_in() -> Result<SignedIn, Ending> {
     Ok(SignedIn {
         kept,
         registry,
-        supports_source: super::capabilities::single(&headers, SOURCE) == Some(SOURCE_PROTOCOL),
+        source_installation: super::capabilities::single(
+            &headers,
+            crate::api::wire::SOURCE_INSTALLATION,
+        )
+        .filter(|id| {
+            super::capabilities::single(&headers, SOURCE) == Some(SOURCE_PROTOCOL)
+                && id.len() == 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+        .map(str::to_owned),
     })
 }
 

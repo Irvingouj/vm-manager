@@ -373,6 +373,20 @@ Options:
   -h, --help             Print help
 ```
 
+### `vibe source-target`
+
+```text
+Preview the Git destination and confirmation. Ask the Builder before each upload
+
+Usage: vibe source-target [OPTIONS]
+
+Options:
+      --project <PROJECT>
+      --application <APPLICATION>  Preview a push from a plain Git repository without reading a Manifest
+      --json                       Print exactly one JSON object on standard output
+  -h, --help                       Print help
+```
+
 ### `vibe push`
 
 ```text
@@ -389,7 +403,7 @@ Options:
       --allow-source-upload
           Only after asking the Builder to approve this upload of the whole repository history, including deleted files, to the named destination
       --confirm-source <CONFIRM_SOURCE>
-          External Git only: the confirmation returned for this repository and commit
+          Required with --allow-source-upload. Use the confirmation from vibe source-target only after Builder approval
       --json
           Print exactly one JSON object on standard output
   -h, --help
@@ -414,7 +428,7 @@ Options:
 
 ## Deploying
 
-Before each `vibe deploy` or `vibe push`, show the Builder the installation, Application and commit. Ask for approval to upload the entire reachable Git history, including deleted files and files outside the project directory. All Contributors can read hosted source. Only after approval add `--allow-source-upload`. For external Git, show the exact repository and explain that the external host controls access. A push can survive a failed deployment. After approval for that repository and commit, also pass `--confirm-source` with the returned confirmation. Approval for `--allow-data-loss` is separate.
+Before each `vibe deploy` or `vibe push`, run `vibe source-target --json` (add `--application <name>` for a plain Git repository). Show the Builder the installation, User, Application, commit and exact destination. Ask for approval to upload the entire reachable Git history, including deleted files and files outside the project directory. All Contributors can read hosted source. The external Git host controls access to an external repository. Only after approval pass both `--allow-source-upload --confirm-source <confirmation>` for this invocation. A `create-` confirmation authorizes creation only. Ask separately for `--allow-data-loss`. A push can survive a failed deployment. After a lost reply, check `vibe pushes <name>`, the Git ref and `vibe versions <name>` before asking again. A new command may record another push.
 
 ### `vibe deploy`
 
@@ -427,7 +441,7 @@ Options:
       --allow-source-upload
           Only after asking the Builder to approve this upload of the whole repository history, including deleted files, to the named destination
       --confirm-source <CONFIRM_SOURCE>
-          External Git only: the confirmation returned for this repository and commit
+          Required with --allow-source-upload. Use the confirmation from vibe source-target only after Builder approval
       --project <PROJECT>
           The project to deploy; without it, the current directory
       --allow-data-loss
@@ -1630,44 +1644,45 @@ Options:
 Usage: vibe [COMMAND]
 
 Commands:
-  serve         Serve Applications, each on <name>.<domain>, and the platform's API on api.<domain>. The platform database is named by VIBE_DATABASE_URL, the installation's key is VIBE_SECRET_KEY
-  setup         Print the setup credential, good for 24 hours for connecting OIDC once (vibe admin connect-oidc). The platform database is named by VIBE_DATABASE_URL
-  mcp           Serve the Builder's commands over MCP on standard input and output
-  admin         Commands for Platform administrators: connect OIDC, see and disable Applications, read the Operation log, and keep the outbound hosts, the Resources and their Grants
-  sign-in       Sign the tool in to an installation, and keep its credential in your own configuration folder
-  sign-out      End the tool's credential at the installation and remove it from this machine
-  whoami        Who the tool is signed in as: the User, their Groups, the installation
-  capabilities  Show bundled SDK support, local simulation, installation limits and your Resource access
-  resources     Every registered Resource: its description, your Access level, and whom to ask
-  groups        The Groups of the platform, by name, with their descriptions: the Groups Platform administrators keep here, which can be named where access is given
-  outbound      The hosts Applications may call, as the Platform administrators listed them, and who added each
-  secrets       List an Application's Secret names, destinations and schemes
-  jobs          Run, schedule and manage your own Jobs
-  limits        The limits of every request here (its time, CPU, memory, calls, response and statements), each with its unit and default, and who set it
-  applications  The Applications you contribute to and those shared with you: name, description, address, and which is which
-  show          An Application: its address, serving Version, Contributors and whom it is shared with
-  share         Share the Application: let people, Groups or everyone signed in open it (--user, --email, --group, --everyone; each as often as needed)
-  unshare       Stop sharing the Application with people, Groups or everyone
-  contributors  Change who maintains the Application: vibe contributors add|remove
-  pull          Pull a Resource's structure into the project, as a typed Drizzle definition (resources/<name>/schema.ts) and its link (resources/<name>/index.ts)
-  new           Make a new Application with a simple page or a Vite and TypeScript frontend
-  sdk           Manage the project's SDK
-  check         Check whether the project will deploy: its Manifest, its Resources, its migrations, its types and whether it loads, every problem with its fix
-  generate      Generate the next migration from src/db/schema.ts into migrations/, stopping before one that destroys data
-  docs          Browse or search the offline Builder reference bundled with this tool
-  deploy        Deploy the project: build it on this machine from its last commit, check it, and send it as the Application's new Version, which goes live at its address
-  clone         Check out an Application's hosted Git history in a new directory
-  push          Publish committed HEAD for Contributors without deploying
-  pushes        List the latest 50 signed-in pushes, newest first
-  versions      The Application's Versions: each one's commit, when and by whom it was deployed, and which one serves
-  drift         Compare the serving Version with the last pull of each shared database
-  delete        Delete an Application. Ask the Builder first. Only with their explicit agreement, confirm the exact name with --confirm. Serving stops immediately; after 30 days the Versions and own database are permanently lost
-  go-back       Serve an earlier Version again, at once: the one before the serving Version, or --to <number>. Migrations are not undone
-  logs          What the Application printed and the errors it did not catch, request by request; --follow prints new entries as they come
-  request       Run the project on this machine, beside a private Postgres with an empty stand-in of each pulled Resource, and send it one request as a test User of vibe.dev.json (--as builder, --as outsider, ...)
-  dev           Keep the project running on this machine and serve it to your browser at http://<name>.localhost:7480/, as the test User you choose there; rebuilt when the project changes, until interrupted
-  local         The project's local runs: what they recorded (operation-log, change-history), and reset, which starts the local databases over
-  help          Print this message or the help of the given subcommand(s)
+  serve          Serve Applications, each on <name>.<domain>, and the platform's API on api.<domain>. The platform database is named by VIBE_DATABASE_URL, the installation's key is VIBE_SECRET_KEY
+  setup          Print the setup credential, good for 24 hours for connecting OIDC once (vibe admin connect-oidc). The platform database is named by VIBE_DATABASE_URL
+  mcp            Serve the Builder's commands over MCP on standard input and output
+  admin          Commands for Platform administrators: connect OIDC, see and disable Applications, read the Operation log, and keep the outbound hosts, the Resources and their Grants
+  sign-in        Sign the tool in to an installation, and keep its credential in your own configuration folder
+  sign-out       End the tool's credential at the installation and remove it from this machine
+  whoami         Who the tool is signed in as: the User, their Groups, the installation
+  capabilities   Show bundled SDK support, local simulation, installation limits and your Resource access
+  resources      Every registered Resource: its description, your Access level, and whom to ask
+  groups         The Groups of the platform, by name, with their descriptions: the Groups Platform administrators keep here, which can be named where access is given
+  outbound       The hosts Applications may call, as the Platform administrators listed them, and who added each
+  secrets        List an Application's Secret names, destinations and schemes
+  jobs           Run, schedule and manage your own Jobs
+  limits         The limits of every request here (its time, CPU, memory, calls, response and statements), each with its unit and default, and who set it
+  applications   The Applications you contribute to and those shared with you: name, description, address, and which is which
+  show           An Application: its address, serving Version, Contributors and whom it is shared with
+  share          Share the Application: let people, Groups or everyone signed in open it (--user, --email, --group, --everyone; each as often as needed)
+  unshare        Stop sharing the Application with people, Groups or everyone
+  contributors   Change who maintains the Application: vibe contributors add|remove
+  pull           Pull a Resource's structure into the project, as a typed Drizzle definition (resources/<name>/schema.ts) and its link (resources/<name>/index.ts)
+  new            Make a new Application with a simple page or a Vite and TypeScript frontend
+  sdk            Manage the project's SDK
+  check          Check whether the project will deploy: its Manifest, its Resources, its migrations, its types and whether it loads, every problem with its fix
+  generate       Generate the next migration from src/db/schema.ts into migrations/, stopping before one that destroys data
+  docs           Browse or search the offline Builder reference bundled with this tool
+  deploy         Deploy the project: build it on this machine from its last commit, check it, and send it as the Application's new Version, which goes live at its address
+  clone          Check out an Application's hosted Git history in a new directory
+  source-target  Preview the Git destination and confirmation. Ask the Builder before each upload
+  push           Publish committed HEAD for Contributors without deploying
+  pushes         List the latest 50 signed-in pushes, newest first
+  versions       The Application's Versions: each one's commit, when and by whom it was deployed, and which one serves
+  drift          Compare the serving Version with the last pull of each shared database
+  delete         Delete an Application. Ask the Builder first. Only with their explicit agreement, confirm the exact name with --confirm. Serving stops immediately; after 30 days the Versions and own database are permanently lost
+  go-back        Serve an earlier Version again, at once: the one before the serving Version, or --to <number>. Migrations are not undone
+  logs           What the Application printed and the errors it did not catch, request by request; --follow prints new entries as they come
+  request        Run the project on this machine, beside a private Postgres with an empty stand-in of each pulled Resource, and send it one request as a test User of vibe.dev.json (--as builder, --as outsider, ...)
+  dev            Keep the project running on this machine and serve it to your browser at http://<name>.localhost:7480/, as the test User you choose there; rebuilt when the project changes, until interrupted
+  local          The project's local runs: what they recorded (operation-log, change-history), and reset, which starts the local databases over
+  help           Print this message or the help of the given subcommand(s)
 
 Options:
   -V, --version  Print the version and the execution core, and exit

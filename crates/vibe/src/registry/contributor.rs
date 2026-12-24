@@ -108,7 +108,7 @@ impl<'a, 'db> Checked<'a, 'db> {
 
 enum Purpose {
     Edit,
-    Record(i64),
+    Record,
 }
 
 impl Registry {
@@ -117,9 +117,10 @@ impl Registry {
         transaction: Transaction<'db>,
         name: &'a ApplicationName,
         user: &'a User,
+        expected: i64,
     ) -> Result<Decision<Contributor<'a, 'db>>, DbError> {
         let checked = self
-            .check_write(transaction, name, user, Purpose::Edit)
+            .check_write(transaction, name, user, expected, Purpose::Edit)
             .await?;
         Ok(match checked {
             Decision::Allowed(checked) => Decision::Allowed(checked.contributor),
@@ -134,7 +135,7 @@ impl Registry {
         user: &'a User,
         prepared_for: i64,
     ) -> Result<Decision<Checked<'a, 'db>>, DbError> {
-        self.check_write(transaction, name, user, Purpose::Record(prepared_for))
+        self.check_write(transaction, name, user, prepared_for, Purpose::Record)
             .await
     }
 
@@ -143,23 +144,19 @@ impl Registry {
         transaction: Transaction<'db>,
         name: &'a ApplicationName,
         user: &'a User,
+        expected: i64,
         purpose: Purpose,
     ) -> Result<Decision<Checked<'a, 'db>>, DbError> {
         let Some(found) = transaction
             .query_opt(
-                "SELECT id, serving_version, private_by_id FROM applications WHERE expires_at IS NULL AND name = $1 FOR UPDATE",
-                &[&name.as_str()],
+                "SELECT id, serving_version, private_by_id FROM applications WHERE expires_at IS NULL AND name = $1 AND id = $2 FOR UPDATE",
+                &[&name.as_str(),&expected],
             )
             .await?
         else {
             return Ok(Decision::Refused(Denied::Missing));
         };
         let locked = Locked::from_row(&found)?;
-        if let Purpose::Record(expected) = purpose
-            && locked.id != expected
-        {
-            return Ok(Decision::Refused(Denied::Missing));
-        }
         // The signed-in directory Groups stay with this User. Take their
         // platform Groups from memory only after the wait. An unknown
         // membership still lets a direct or directory entry decide.
@@ -204,7 +201,7 @@ impl Registry {
                     &user.id.as_str(),
                     &user.groups,
                     &platform,
-                    &matches!(purpose, Purpose::Record(_)),
+                    &matches!(purpose, Purpose::Record),
                 ],
             )
             .await?;

@@ -111,6 +111,7 @@ impl Registry {
     pub(super) async fn send_version(
         self: &Arc<Self>,
         name: &ApplicationName,
+        expected: i64,
         version: NewVersion,
         sender: &User,
     ) -> Result<Sent, DbError> {
@@ -119,7 +120,11 @@ impl Registry {
         let name = name.clone();
         let sender = sender.clone();
         self.own
-            .to_the_end(async move { registry.send_version_here(&name, version, &sender).await })
+            .to_the_end(async move {
+                registry
+                    .send_version_here(&name, expected, version, &sender)
+                    .await
+            })
             .await
             .unwrap_or_else(|why| match why {
                 NotToTheEnd::Busy => Ok(Sent::Busy),
@@ -131,6 +136,7 @@ impl Registry {
     async fn send_version_here(
         &self,
         name: &ApplicationName,
+        expected: i64,
         version: NewVersion,
         sender: &User,
     ) -> Result<Sent, DbError> {
@@ -148,13 +154,14 @@ impl Registry {
                                 WHERE v.application_id = a.id
                                 ORDER BY v.number DESC LIMIT 1) AS migrations,
                                a.serving_version
-                             FROM applications a WHERE a.expires_at IS NULL AND a.name = $1"
+                             FROM applications a WHERE a.expires_at IS NULL AND a.name = $1 AND a.id = $5"
                         ),
                         &[
                             &name.as_str(),
                             &sender.id.as_str(),
                             &sender.groups,
                             &platform,
+                            &expected,
                         ],
                     )
                     .await
@@ -341,7 +348,7 @@ impl Registry {
                                 RETURNING serving_generation
                             )
                             SELECT (SELECT a.name FROM applications a WHERE a.id = $1)
-                                     AS application,
+                                     AS application, $1 AS application_id,
                                    number, declared_access, git_commit, hosted_receipt, bundle_sha256, migrations,
                                    (SELECT h.external_repository FROM hosted_git_pushes h WHERE h.receipt=sent.hosted_receipt) AS external_repository,
                                    created_by, created_at, structures, not_found,
@@ -433,6 +440,7 @@ impl Registry {
         &self,
         name: &ApplicationName,
         user: &User,
+        expected: i64,
         back: GoBack,
     ) -> Result<WentBack, DbError> {
         let from = back.from();
@@ -443,7 +451,7 @@ impl Registry {
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
-                let writer = match self.contributor(transaction, name, user).await? {
+                let writer = match self.contributor(transaction, name, user, expected).await? {
                     Decision::Allowed(writer) => writer,
                     Decision::Refused(reason) => return Ok(WentBack::Denied(reason)),
                 };
@@ -535,7 +543,7 @@ impl Registry {
             .run(async |client: &mut Client| {
                 client
                     .query(
-                        "SELECT a.name AS application, v.number, v.declared_access, v.git_commit, v.hosted_receipt,
+                        "SELECT a.name AS application, v.application_id, v.number, v.declared_access, v.git_commit, v.hosted_receipt,
                                     (SELECT h.external_repository FROM hosted_git_pushes h WHERE h.receipt=v.hosted_receipt) AS external_repository,
                                     v.bundle_sha256, v.created_by, v.created_at, v.migrations, v.structures,
                                     v.not_found,
@@ -585,7 +593,7 @@ impl Registry {
             .run(async |client: &mut Client| {
                 client
                     .query_opt(
-                        "SELECT a.name AS application, v.number, v.declared_access, v.git_commit, v.hosted_receipt,
+                        "SELECT a.name AS application, v.application_id, v.number, v.declared_access, v.git_commit, v.hosted_receipt,
                                     (SELECT h.external_repository FROM hosted_git_pushes h WHERE h.receipt=v.hosted_receipt) AS external_repository,
                                     v.bundle_sha256, v.created_by, v.created_at, v.migrations, v.structures,
                                     v.not_found,

@@ -26,6 +26,11 @@ CREATE TABLE hosted_git_pushes (
     pushed_by text NOT NULL,
     pushed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     receipt text NOT NULL UNIQUE,
+    -- Native Git has no tool request id. A successful tool publication
+    -- keeps its retry identity for the lifetime of its audit row.
+    request_id text UNIQUE,
+    request_digest text,
+    CHECK ((request_id IS NULL) = (request_digest IS NULL)),
     -- Only the checksum of the incremental pack needed for recovery.
     -- A repeated tip or a reset to existing objects needs no new pack.
     new_pack text CHECK (new_pack ~ '^[0-9a-f]{40}$'),

@@ -53,7 +53,6 @@ pub(super) async fn record_of<C: Prepared>(
         }
     }?;
     let Some(row) = row else { return Ok(None) };
-    let id: i64 = column(&row, "id")?;
     let mut record = ApplicationRecord::from_row(&row)?;
     let rows = client
         .query(
@@ -62,7 +61,7 @@ pub(super) async fn record_of<C: Prepared>(
                   LEFT JOIN users u ON e.kind = 'user' AND u.id = e.name
                   LEFT JOIN directory_groups dg ON e.kind = 'group' AND dg.group_id = e.name
                   WHERE e.application_id = $1 ORDER BY e.id",
-            &[&id],
+            &[&record.id],
         )
         .await?;
     for row in &rows {
@@ -83,6 +82,7 @@ impl FromRow for ApplicationRecord {
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
         Ok(Self {
+            id: column(row, "id")?,
             generation: column(row, "lists_generation")?,
             name: column(row, "name")?,
             description: column(row, "description")?,
@@ -214,6 +214,7 @@ impl FromRow for VersionRecord {
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
         Ok(Self {
+            application_id: column(row, "application_id")?,
             application: column(row, "application")?,
             number: number_of(column(row, "number")?)?,
             declared_access: column::<Json<Open>>(row, "declared_access")?.0,

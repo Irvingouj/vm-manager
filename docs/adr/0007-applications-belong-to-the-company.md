@@ -40,7 +40,7 @@ other repositories.
 Both sides index the tool pack in a fresh repository with strict object
 checks and compare the reachable object count with the pack count.
 Standard Git clients use Smart HTTP at the API's Application address
-under `git`, with stateless upload-pack and receive-pack (protocol v0).
+under `git/<application_id>`, with stateless upload-pack and receive-pack (protocol v0).
 Discovery and each RPC require a separate signed-in Contributor check.
 Receive-pack runs in an isolated bare repository with read access to the
 Application's objects. Only a single non-deleting main update is accepted.
@@ -131,14 +131,13 @@ the authoritative state, so a normal Git retry with the same tip sends
 no update. An explicit tool publication may need a fresh receipt for the
 same commit. It records a new push and reuses all objects.
 
-The tool chooses a random 128-bit receipt identifier before measuring the
-Version body. The identifier only acquires meaning when the installation
-accepts the checked pack. Before migrations the platform matches it against
-the Application id, commit and signed-in User. A composite foreign key
-enforces that match again when the Version is recorded. A Version submitted
-without a receipt has unverified source. A hosted receipt locates the exact
-Git history; the bundle is still built on the Builder's machine and has no
-build attestation. A subsequent deployment failure leaves the push intact.
+The tool measures the Version body before creation with a 32-digit
+placeholder for the server receipt and space for a positive signed bigint
+when the id is unknown. It serializes the final Version with the id and
+receipt returned for that publication. A composite foreign key checks the
+receipt, Application, commit and signed-in User. The registry checks the
+current destination before load, before migration and under the write lock.
+A subsequent deployment failure leaves the push intact.
 
 Limits: 5 MiB per tool pack, 16 MiB per native RPC output, 50,000 objects
 and paths, 64 MiB each for expanded objects and the checkout. The installation
@@ -246,3 +245,54 @@ id and receipt together. Only a legacy submission omitting both can be
 unverified (#202). These checks establish the source location; the Builder
 still supplies the bundle. Keep the Loader and own database lifecycle
 checks independent of the Git protocol.
+
+
+### Source v2 protocol details (chosen by the agent)
+
+Startup ensures a durable random Git namespace without binding a volume.
+The signed-in Resource list carries one `Vibe-Source: 2` and one
+`Vibe-Source-Installation`, the SHA-256 digest of the domain string
+`vibe-source-installation-v2`, a zero byte and the namespace. This public
+identifier distinguishes independent databases even under the same domain.
+It survives a restart or change of listening port. The tool requires both
+headers before preparing uploads. `vibe source-target` reads the Manifest
+or uses `--application` for a plain Git checkout. It never packs, builds,
+refreshes Resources or contacts the external host.
+
+Both CLI and MCP require `--allow-source-upload` and `--confirm-source` for
+each operation. The confirmation covers the installation identifier and
+domain, User, Application name, commit and destination. Existing targets
+include the immutable id; external targets also include the repository and
+binding generation. Creation has its own `create-` prefix and requires a
+201 reply followed by a matching hosted preflight. A conflict stops the
+command. The canonical Git remote comes from `git_url` in `vibe pushes
+<name> --json`. Old paths and stale ids return 404 on all three endpoints.
+
+Each CLI publication generates a fresh random 128-bit `request_id` in
+lowercase hex. The CLI sends once and keeps no retry state across calls.
+Only a replay of the same HTTP publication uses the same id. Under the
+Application lock and a transaction advisory lock on the request id, compare
+the full id, Application, User and a SHA-256 digest covering expected tip,
+commit, external confirmation if present and pack digest. A match in the
+push history returns the original server-generated 128-bit receipt after
+checking current access and binding. A conflict fails. The unique request
+id and digest are nullable for native pushes. They expire with the push.
+If no transaction committed, reconcile any uncertain external ref before
+creating one. Never overwrite a conflicting ref.
+
+The publication handler reports `Vibe-External-Ref-Update` on refusals
+(chosen by the agent). It starts at `not-sent` and changes to `may-remain`
+when the installation hands the receive-pack POST to its HTTP client.
+Discovery and readback never change that observation. It survives a failed
+readback, a final Contributor refusal and a transaction rollback. The tool
+keeps the original refusal and warns about an uncertain external write
+even if a proxy drops this header. HTTP status alone cannot distinguish
+the two Contributor checks.
+
+After a lost reply, check `vibe pushes <name>`, hosted `refs/heads/main`
+or external `refs/heads/vibe/<commit>`, and `vibe versions <name>` before
+asking for approval again. A fresh invocation can record another push for
+the same tip and a deploy can create another Version. A matching external
+ref needs no second update. Only a hosted Version omitting both
+`application_id` and `hosted_receipt` can be unverified. Null, partial or
+mismatched claims are refused. This preserves legacy SHA-only submissions.

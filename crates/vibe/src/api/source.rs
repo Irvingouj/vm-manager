@@ -14,12 +14,13 @@ use super::inputs::{ApiQuery, AppName, Named};
 use super::wire::{Checkout, Published, Pushes, Upload};
 use crate::answer::Answer;
 use crate::api_path::shape::SourceQuery;
+use crate::hosted_git::external::RefUpdate;
 use crate::hosted_git::{self, Outcome, Problem, Request, Service};
-use crate::registry::{Decision, Editor};
+use crate::registry::{Attempt, Decision, Editor};
 use hyper::{HeaderMap, header};
 
 impl Sends for Upload {
-    const FORM: &'static str = r#"{ "expected": "previous commit or null", "git_commit": "commit", "pack": "base64 Git pack", "receipt": "32 hex digits", "confirmation": "external Git confirmation or null" }"#;
+    const FORM: &'static str = r#"{ "application_id": "positive integer", "expected": "previous commit or null", "git_commit": "commit", "pack": "base64 Git pack", "request_id": "32 lowercase hex digits", "confirmation": "external Git only; omit for hosted" }"#;
 }
 
 fn allowed<T>(decision: Decision<T>) -> Result<T, ApiError> {
@@ -41,15 +42,15 @@ fn invalid() -> ApiError {
 async fn perform(
     editor: Editor<'_>,
     request: Request,
-    receipt: Option<String>,
+    attempt: Option<&Attempt>,
 ) -> Result<Outcome, ApiError> {
-    outcome(allowed(editor.git(request, receipt).await?)?)
+    outcome(allowed(editor.git(request, attempt).await?)?)
 }
 
 fn outcome(result: Result<Outcome, Problem>) -> Result<Outcome, ApiError> {
     result.map_err(|why| match why {
         Problem::External | Problem::Lost => ApiError::BadQuery(
-            "External Git publication could not be verified. The remote may have changed. Check the binding and retry with fresh approval.".to_owned(),
+            "External Git publication could not be verified. Check the binding and retry with fresh approval.".to_owned(),
         ),
         Problem::Invalid => invalid(),
         Problem::Missing => ApiError::NoSource,
@@ -65,51 +66,112 @@ pub(super) async fn publish<H: ApiHost>(
     signed: Signed,
     Named(AppName(name)): Named<AppName>,
     body: ApiJson<Upload>,
+) -> Response {
+    // Keep the observation outside the transaction: even the last Contributor
+    // check can refuse after Git has already accepted the update.
+    let mut update = RefUpdate::NotSent;
+    match publication(&*host, signed, name, body, &mut update).await {
+        Ok(answer) => answer.into_response(),
+        Err(error) => {
+            let mut response = error.into_response();
+            response.headers_mut().insert(
+                super::wire::EXTERNAL_REF_UPDATE,
+                header::HeaderValue::from_static(update.word()),
+            );
+            response
+        }
+    }
+}
+
+async fn publication(
+    host: &impl ApiHost,
+    signed: Signed,
+    name: crate::application_name::ApplicationName,
+    body: ApiJson<Upload>,
+    update: &mut RefUpdate,
 ) -> Result<Answer, ApiError> {
     let editor = host
         .api()
         .editor(&name, &signed.user, Contributing::Source)
         .await?;
     let Upload {
+        application_id,
         expected,
         confirmation,
         git_commit,
         pack,
-        receipt,
+        request_id,
     } = body.read()?;
-    if receipt.len() != 32
-        || !receipt.bytes().all(|b| b.is_ascii_hexdigit())
+    if application_id != editor.id() {
+        return Err(ApiError::NoApplication);
+    }
+    if !hosted_git::publication_id(&request_id)
+        || !hosted_git::commit(&git_commit)
+        || expected
+            .as_deref()
+            .is_some_and(|tip| !hosted_git::commit(tip))
+        || confirmation.as_ref().is_some_and(|c| c.len() != 64)
         || pack.len() > hosted_git::PACK_BYTES.div_ceil(3) * 4
     {
         return Err(invalid());
     }
-    let bytes = STANDARD.decode(pack).map_err(|_| invalid())?;
-    let pack = Bytes::from(bytes);
+    let pack = Bytes::from(STANDARD.decode(pack).map_err(|_| invalid())?);
+    if pack.len() > hosted_git::PACK_BYTES {
+        return Err(invalid());
+    }
+    let digest = crate::hex::sha256(
+        format!(
+            "{}\0{git_commit}\0{}\0{}",
+            expected.as_deref().unwrap_or_default(),
+            confirmation.as_deref().unwrap_or_default(),
+            crate::hex::sha256(&pack)
+        )
+        .as_bytes(),
+    );
+    let attempt = Attempt {
+        request_id,
+        digest,
+        receipt: crate::random::hex::<16>().map_err(|_| ApiError::NoRandomness)?,
+    };
+    // The worker owns the tip; retain its 40 digits for a recovered reply.
     let result = match confirmation {
         Some(value) => outcome(allowed(
-            editor.external(git_commit, pack, receipt, value).await?,
+            editor
+                .external(
+                    git_commit.clone(),
+                    pack,
+                    &attempt,
+                    value,
+                    &host.api().domain,
+                    update,
+                )
+                .await?,
         )?)?,
         None => {
             perform(
                 editor,
                 Request::Publish {
                     expected,
-                    tip: git_commit,
+                    tip: git_commit.clone(),
                     pack,
                 },
-                Some(receipt),
+                Some(&attempt),
             )
             .await?
         }
     };
-    let Outcome::Published { tip, .. } = result else {
-        return Err(ApiError::Internal);
+    let receipt = match result {
+        Outcome::Published { tip, .. } if tip.git_commit == git_commit => attempt.receipt,
+        Outcome::Recovered(receipt) => receipt,
+        _ => return Err(ApiError::Internal),
     };
     Ok(Answer::json(
         StatusCode::CREATED,
         &Published {
             application: name,
-            git_commit: tip.git_commit,
+            application_id,
+            git_commit,
+            receipt,
         },
     ))
 }
@@ -164,16 +226,31 @@ fn response(service: Service, kind: Media, body: Bytes) -> Response {
         .into_response()
 }
 
+pub(super) struct GitId(i64);
+impl super::inputs::PathName for GitId {
+    const CAPTURE: &'static str = "application_id";
+    fn read(text: &str) -> Option<Self> {
+        let id = text.parse::<i64>().ok()?;
+        (id > 0 && id.to_string() == text).then_some(Self(id))
+    }
+    fn missing() -> ApiError {
+        ApiError::NoApplication
+    }
+}
+
 pub(super) async fn discovery<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
     Named(AppName(name)): Named<AppName>,
+    Named(GitId(id)): Named<GitId>,
     query: Result<ApiQuery<Discovery>, ApiError>,
 ) -> Result<Response, ApiError> {
-    let editor = host
-        .api()
-        .editor(&name, &signed.user, Contributing::Source)
-        .await?;
+    let editor = allowed(
+        host.api()
+            .registry
+            .edit_identity(&name, &signed.user, Some(id))
+            .await?,
+    )?;
     let service = Service::of(&query?.0.service)
         .ok_or_else(|| ApiError::BadQuery("Unknown Git service.".to_owned()))?;
     let Outcome::Reply(bytes) = perform(editor, Request::Discover(service), None).await? else {
@@ -186,13 +263,16 @@ pub(super) async fn upload_pack<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
     Named(AppName(name)): Named<AppName>,
+    Named(GitId(id)): Named<GitId>,
     headers: HeaderMap,
     ReadBody(body): ReadBody,
 ) -> Result<Response, ApiError> {
-    let editor = host
-        .api()
-        .editor(&name, &signed.user, Contributing::Source)
-        .await?;
+    let editor = allowed(
+        host.api()
+            .registry
+            .edit_identity(&name, &signed.user, Some(id))
+            .await?,
+    )?;
     rpc(editor, Service::Upload, &headers, body).await
 }
 
@@ -200,13 +280,16 @@ pub(super) async fn receive_pack<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
     Named(AppName(name)): Named<AppName>,
+    Named(GitId(id)): Named<GitId>,
     headers: HeaderMap,
     ReadBody(body): ReadBody,
 ) -> Result<Response, ApiError> {
-    let editor = host
-        .api()
-        .editor(&name, &signed.user, Contributing::Source)
-        .await?;
+    let editor = allowed(
+        host.api()
+            .registry
+            .edit_identity(&name, &signed.user, Some(id))
+            .await?,
+    )?;
     rpc(editor, Service::Receive, &headers, body).await
 }
 
@@ -228,16 +311,13 @@ async fn rpc(
         Some(value) if value == "gzip" && service == Service::Upload => negotiation(&body)?,
         Some(_) => return Err(invalid()),
     };
-    let (request, receipt) = match service {
-        Service::Upload => (Request::Upload(body), None),
-        Service::Receive => (
-            Request::Receive(body),
-            Some(crate::random::hex::<16>().map_err(|_| ApiError::NoRandomness)?),
-        ),
+    let request = match service {
+        Service::Upload => Request::Upload(body),
+        Service::Receive => Request::Receive(body),
     };
-    let reply = match perform(editor, request, receipt).await? {
+    let reply = match perform(editor, request, None).await? {
         Outcome::Reply(bytes) | Outcome::Published { reply: bytes, .. } => bytes,
-        Outcome::Checkout { .. } => return Err(ApiError::Internal),
+        Outcome::Recovered(_) | Outcome::Checkout { .. } => return Err(ApiError::Internal),
     };
     Ok(response(service, Media::Result, reply))
 }
@@ -270,10 +350,13 @@ pub(super) async fn pushes<H: ApiHost>(
         .api()
         .editor(&name, &signed.user, Contributing::Source)
         .await?;
+    let application_id = editor.id();
     let history = allowed(editor.pushes().await?)?;
     Ok(Answer::json(
         StatusCode::OK,
         &Pushes {
+            application_id,
+            git_url: crate::api::wire::git_url(&host.api().domain, &name, application_id),
             application: name,
             pushes: history.pushes,
             destination: history.destination,

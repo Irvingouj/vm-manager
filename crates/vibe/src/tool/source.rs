@@ -19,6 +19,7 @@ use crate::api::wire::{Checkout, Published, Pushes, Upload};
 use crate::api_path::{ApiPath, shape::SourceQuery};
 use crate::hosted_git::{self as git, Problem, command, run};
 use crate::registry::ApplicationName;
+use serde::Serialize;
 
 const WHO: Who = Who {
     command: "vibe push",
@@ -64,50 +65,169 @@ pub(super) struct Consent {
     /// repository history, including deleted files, to the named destination.
     #[arg(long)]
     allow_source_upload: bool,
-    /// External Git only: the confirmation returned for this repository and commit.
+    /// Required with --allow-source-upload. Use the confirmation from vibe source-target only after Builder approval.
     #[arg(long)]
     confirm_source: Option<String>,
 }
 
-impl Consent {
-    fn require(
+#[derive(clap::Args)]
+pub struct TargetArgs {
+    #[arg(long)]
+    project: Option<PathBuf>,
+    /// Preview a push from a plain Git repository without reading a Manifest.
+    #[arg(long,value_parser=super::admin::any_application_name)]
+    application: Option<ApplicationName>,
+    #[command(flatten)]
+    pub output: Output,
+}
+
+pub(super) fn unavailable() -> Ending {
+    Ending::new(
+        Exit::Failed,
+        "source-unavailable",
+        "Ask the installer to upgrade the installation to support Git source uploads before deploying or pushing.".to_owned(),
+    )
+}
+
+#[derive(Serialize)]
+struct Preview<'a> {
+    application: &'a ApplicationName,
+    application_id: Option<i64>,
+    git_commit: &'a str,
+    confirmation: String,
+    message: String,
+}
+
+impl Target {
+    fn preview<'a>(
         &self,
         kept: &Kept,
-        application: &ApplicationName,
-        tip: &str,
-        target: &Target,
-    ) -> Result<(), Ending> {
-        if let Some(destination) = &target.destination {
-            let confirmation = destination.confirmation(tip);
-            if self.allow_source_upload && self.confirm_source.as_ref() == Some(&confirmation) {
-                return Ok(());
+        installation: &str,
+        application: &'a ApplicationName,
+        git_commit: &'a str,
+    ) -> Preview<'a> {
+        const CREATE_ONLY: &str = "create-";
+        let domain = &kept.domain;
+        let actor = kept.user.for_json();
+        let hosted = |destination: &str| {
+            crate::hex::sha256(format!("hosted-v2\0{installation}\0{domain}\0{application}\0{actor}\0{git_commit}\0{destination}").as_bytes())
+        };
+        let (confirmation, scope) = match (&self.destination, self.id) {
+            (Some(destination), _) => (
+                destination.confirmation(installation, domain, application, git_commit),
+                format!(
+                    "Application id {}, external Git {} (generation {}). The external Git host controls who can read it.",
+                    destination.application_id,
+                    Theirs::from(destination.repository.as_str()),
+                    Theirs::from(destination.generation.as_str()),
+                ),
+            ),
+            (None, Some(id)) => {
+                let url = crate::api::wire::git_url(domain, application, id);
+                (hosted(&url), format!("Application id {id}, hosted Git {url}. All Contributors can read it."))
             }
-            let message = format!(
-                "Ask the Builder before uploading commit {tip} of {application} and its entire reachable history, including deleted files and other projects, to {}. The external Git host controls who can read it.",
-                Theirs::from(destination.repository.as_str())
-            );
-            let retry = format!(
-                "Only with explicit approval retry with --allow-source-upload --confirm-source {confirmation}."
-            );
-            return Err(Ending::new(
-                Exit::Refused,
-                "source-upload-confirmation-required",
-                message,
-            )
-            .amended(&retry, "confirmation", &confirmation));
+            (None, None) => (
+                format!("{CREATE_ONLY}{}", hosted(CREATE_ONLY)),
+                "creation only: create this Application and upload to its new hosted Git repository. All Contributors can read it.".to_owned(),
+            ),
+        };
+        let message = format!(
+            "Ask the Builder before uploading the whole repository history reachable from commit {git_commit}, including deleted files and other projects outside the project directory. Installation {domain} ({installation}), User {}, Application {application}, {scope}",
+            kept.user
+        );
+        Preview {
+            application,
+            application_id: self.id,
+            git_commit,
+            confirmation,
+            message,
         }
-        if self.allow_source_upload && self.confirm_source.is_none() {
+    }
+}
+
+impl Consent {
+    fn require(&self, preview: Preview<'_>) -> Result<(), Ending> {
+        let Preview {
+            confirmation,
+            message,
+            ..
+        } = preview;
+        if self.allow_source_upload && self.confirm_source.as_ref() == Some(&confirmation) {
             return Ok(());
         }
+        let retry = format!(
+            "Only with explicit approval for this invocation retry with --allow-source-upload --confirm-source {confirmation}."
+        );
         Err(Ending::new(
             Exit::Refused,
             "source-upload-confirmation-required",
-            format!(
-                "Ask the Builder before uploading the whole repository history reachable from the selected commit, including deleted files and files outside the project directory, to {application} on {}. All Contributors can read this source. Only with explicit approval for this upload, repeat the command with --allow-source-upload.",
-                Theirs::from(kept.at().options())
-            ),
-        ))
+            message,
+        )
+        .amended(&retry, "confirmation", &confirmation))
     }
+}
+
+/// A push only needs a working tree. Resolve it before walking up to
+/// `.git`, including when the caller supplied a relative subdirectory.
+fn working_tree(path: Option<&Path>) -> Result<PathBuf, Ending> {
+    path.unwrap_or_else(|| Path::new("."))
+        .canonicalize()
+        .ok()
+        .filter(|folder| folder.is_dir())
+        .ok_or_else(no_commit)
+}
+
+pub(super) async fn preview(args: &TargetArgs) -> Result<Done, Ending> {
+    let who = Who {
+        command: "vibe source-target",
+        the: "the preview",
+        folder: "vibe-source-target",
+    };
+    let signed = super::check::signed_in().await?;
+    let installation = signed.source_installation.ok_or_else(unavailable)?;
+    let kept = &signed.kept;
+    let project = match &args.application {
+        Some(_) => working_tree(args.project.as_deref())?,
+        None => super::check::project(args.project.as_deref(), &who)?,
+    };
+    let own = Scratch::make(&who).map_err(|e| own_folder_failed(&e, &who))?;
+    bounded(&who, async {
+        let repo = Repository::open(&project, &own.path).await?;
+        let name;
+        let application = if let Some(application) = &args.application {
+            application
+        } else {
+            use super::{check, project_tools::Cx};
+            let cx = Cx::new(&project, &own.path, &who);
+            let stage = std::cell::Cell::new(check::Stage::SignIn);
+            let checks = check::Checks::begin(&cx, &who, &stage, &signed.registry).await?;
+            let manifest = checks.manifest().ok_or_else(|| {
+                Ending::new(
+                    Exit::Failed,
+                    "invalid-manifest",
+                    "Check manifest.ts or specify --application for a plain Git repository."
+                        .to_owned(),
+                )
+            })?;
+            name = super::deploy::manifest_name(manifest)?;
+            &name
+        };
+        let target = if args.application.is_some() {
+            expected(kept, application, None).await?
+        } else {
+            match super::deploy::lookup(kept, application).await? {
+                None => Target::default(),
+                Some(found) => expected(kept, application, found.application_id).await?,
+            }
+        };
+        let preview = target.preview(kept, &installation, application, &repo.tip);
+        let text = format!(
+            "{}\nConfirmation: {}\n",
+            preview.message, preview.confirmation
+        );
+        Ok(Done::of(&preview, text)?)
+    })
+    .await
 }
 
 fn failed(_: Problem) -> Ending {
@@ -235,10 +355,11 @@ impl Repository {
         self,
         kept: &Kept,
         application: &ApplicationName,
+        installation: &str,
         target: &Target,
         consent: &Consent,
-    ) -> Result<Upload, Ending> {
-        consent.require(kept, application, &self.tip, target)?;
+    ) -> Result<Packed, Ending> {
+        consent.require(target.preview(kept, installation, application, &self.tip))?;
         let input = format!("{}\n", self.tip);
         let pack = run(
             self.command(&self.root).args([
@@ -262,12 +383,14 @@ impl Repository {
         git::import(&verify, &self.tip, Bytes::clone(&pack))
             .await
             .map_err(failed)?;
-        Ok(Upload {
-            expected: target.expected.clone(),
-            confirmation: consent.confirm_source.clone(),
+        Ok(Packed {
+            confirmation: target
+                .destination
+                .as_ref()
+                .and(consent.confirm_source.clone()),
             git_commit: self.tip,
             pack: STANDARD.encode(pack),
-            receipt: crate::random::hex::<16>().map_err(|_| failed(Problem::Busy))?,
+            request_id: crate::random::hex::<16>().map_err(|_| failed(Problem::Busy))?,
         })
     }
 }
@@ -276,11 +399,56 @@ fn no_commit() -> Ending {
     Ending::new(Exit::Failed,"not-a-repository","Use a Git repository with a committed HEAD (40 hex digits). Commit your work and try again.".to_owned())
 }
 
+pub(super) struct Packed {
+    git_commit: String,
+    pack: String,
+    confirmation: Option<String>,
+    request_id: String,
+}
+
+impl Packed {
+    pub(super) fn bind(self, application_id: i64, target: &Target) -> Upload {
+        Upload {
+            application_id,
+            expected: target.expected.clone(),
+            confirmation: self.confirmation,
+            git_commit: self.git_commit,
+            pack: self.pack,
+            request_id: self.request_id,
+        }
+    }
+}
+
+/// Kept outside the cancellable operation so interruption and timeout get
+/// the same guidance as a dropped connection. An external ref can remain
+/// even after the installation answers or a later deployment step fails.
+pub(super) enum Recovery {
+    None,
+    HostedSource,
+    HostedVersion,
+    External(String),
+}
+
+impl Recovery {
+    pub(super) fn warning(self, ending: Ending, application: &ApplicationName) -> Ending {
+        let missing = match self {
+            Self::None => return ending,
+            Self::External(commit) => return external_warning(ending, application, &commit),
+            Self::HostedSource => "The hosted Git push may have been recorded.",
+            Self::HostedVersion => "The hosted Git push was recorded.",
+        };
+        ending.with_sentence(
+            &format!("{missing} Check vibe pushes {application} and vibe versions {application} before asking the Builder to approve a retry. Another invocation may add a push audit entry."),
+            None,
+        )
+    }
+}
+
 pub(super) async fn publish(
     kept: &Kept,
     application: &ApplicationName,
     upload: &Upload,
-    sending: impl FnOnce(),
+    recovery: &mut Recovery,
 ) -> Result<Published, Ending> {
     let bytes = serde_json::to_vec(upload).map_err(unwritten)?;
     let response = client::observed(
@@ -290,38 +458,88 @@ pub(super) async fn publish(
         client::Sign::Credential(&kept.credential),
         Some(Bytes::from(bytes)),
         client::ANSWER_TIMEOUT,
-        sending,
+        || {
+            *recovery = match upload.confirmation {
+                Some(_) => Recovery::External(upload.git_commit.clone()),
+                None => Recovery::HostedSource,
+            };
+        },
     )
     .await
     .map_err(|error| super::failed(kept.at(), error))?;
+    // A 403 can come from either Contributor check. Only the installation
+    // knows whether receive-pack was sent between them. If the response
+    // lost this header, keep the warning for an uncertain external write.
+    let update = response
+        .headers
+        .get(crate::api::wire::EXTERNAL_REF_UPDATE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(git::external::RefUpdate::of);
+    let refused = match recovery {
+        Recovery::External(_) => {
+            !response.reply.status.is_success() && update == Some(git::external::RefUpdate::NotSent)
+        }
+        Recovery::HostedSource => {
+            response.reply.status.is_client_error() || super::refusal(&response.reply).is_some()
+        }
+        _ => false,
+    };
+    if refused {
+        *recovery = Recovery::None;
+    }
     let json = super::accepted_reply(kept, response.reply, &[StatusCode::CREATED])?
         .map_err(|reply| not_success(kept.at(), &reply))?;
     let published: Published = shaped(kept.at(), json)?;
-    if &published.application != application || published.git_commit != upload.git_commit {
+    if &published.application != application
+        || published.git_commit != upload.git_commit
+        || published.application_id != upload.application_id
+        || !git::publication_id(&published.receipt)
+        || published.receipt == upload.request_id
+    {
         return Err(failed(Problem::Invalid));
+    }
+    if matches!(recovery, Recovery::HostedSource) {
+        *recovery = Recovery::None;
     }
     Ok(published)
 }
 
 #[derive(Default)]
 pub(super) struct Target {
+    pub id: Option<i64>,
     expected: Option<String>,
     pub destination: Option<crate::hosted_git::external::Destination>,
 }
 
-pub(super) async fn expected(kept: &Kept, application: &ApplicationName) -> Result<Target, Ending> {
+pub(super) async fn expected(
+    kept: &Kept,
+    application: &ApplicationName,
+    first: Option<i64>,
+) -> Result<Target, Ending> {
     let history: Pushes = shaped(
         kept.at(),
         get_signed_in(kept, &ApiPath::Pushes(application).target()).await?,
     )?;
-    if &history.application != application {
+    if &history.application != application
+        || history.application_id <= 0
+        || first.is_some_and(|id| id != history.application_id)
+        || history.git_url
+            != crate::api::wire::git_url(&kept.domain, application, history.application_id)
+    {
         return Err(failed(Problem::Invalid));
     }
     use crate::hosted_git::external::Publication;
     let destination =
         match history.destination {
             None => None,
-            Some(Publication::External(destination)) => Some(destination),
+            Some(Publication::External(destination)) => {
+                if destination.application_id != history.application_id
+                    || destination.actor != kept.user.for_json()
+                {
+                    return Err(failed(Problem::Invalid));
+                }
+                Some(destination)
+            }
             Some(Publication::Disabled) => return Err(Ending::new(
                 Exit::Refused,
                 "source-unavailable",
@@ -330,45 +548,48 @@ pub(super) async fn expected(kept: &Kept, application: &ApplicationName) -> Resu
             )),
         };
     Ok(Target {
+        id: Some(history.application_id),
         destination,
         expected: history.pushes.into_iter().next().map(|row| row.git_commit),
     })
 }
 
 pub(super) async fn push(args: &PushArgs) -> Result<Done, Ending> {
-    let kept = versions::signed_in_for(&args.application)?;
+    let signed = super::check::signed_in().await?;
+    let installation = signed.source_installation.ok_or_else(unavailable)?;
+    let kept = signed.kept;
     let application = &args.application;
     // Check expiry and standing before reading local history. Publication
     // checks both again; this preflight never authorizes a later write.
-    let expected = expected(&kept, application).await?;
+    let expected = expected(&kept, application, None).await?;
+    let id = expected.id.ok_or_else(unavailable)?;
 
-    let project = super::check::project(args.project.as_deref(), &WHO)?;
+    let project = working_tree(args.project.as_deref())?;
     let own = Scratch::make(&WHO).map_err(|e| own_folder_failed(&e, &WHO))?;
-    let mut external_commit = None;
+    let mut recovery = Recovery::None;
     bounded(&WHO, async {
         let repo = Repository::open(&project, &own.path).await?;
         let upload = repo
-            .upload(&kept, application, &expected, &args.consent)
-            .await?;
-        let published = publish(&kept, application, &upload, || {
-            if expected.destination.is_some() {
-                external_commit = Some(upload.git_commit.clone());
-            }
-        }).await?;
+            .upload(&kept, application, &installation, &expected, &args.consent)
+            .await?
+            .bind(id, &expected);
+        let published = publish(&kept, application, &upload, &mut recovery).await?;
         Ok(Done::of(
             &published,
             format!("Pushed {} to {application}.\n", published.git_commit),
         )?)
     })
     .await
-    .map_err(|ending| match external_commit {
-        Some(commit) => ending.amended(
-            &format!("The external Git remote may have changed. Check {} before retrying with the Builder's approval.", git::external::reference(&commit)),
-            "external_push_may_remain",
-            &true,
-        ),
-        None => ending,
-    })
+    .map_err(|ending| recovery.warning(ending, application))
+}
+
+fn external_warning(ending: Ending, application: &ApplicationName, commit: &str) -> Ending {
+    let reference = git::external::reference(commit);
+    ending.amended(
+        &format!("The external Git remote may have changed. A failed deploy cannot undo the push. Check {reference}, vibe pushes {application} and vibe versions {application} before retrying with the Builder's approval. A new invocation may record another push."),
+        "external_push_may_remain",
+        &true,
+    )
 }
 
 async fn bounded(
@@ -387,6 +608,12 @@ async fn bounded(
         )),
         Bounded::TimedOut => Err(failed(Problem::Busy)),
     }
+}
+
+#[derive(Serialize)]
+struct Cloned {
+    application: ApplicationName,
+    git_commit: String,
 }
 
 pub(super) async fn checkout(args: &CloneArgs) -> Result<Done, Ending> {
@@ -440,7 +667,7 @@ pub(super) async fn checkout(args: &CloneArgs) -> Result<Done, Ending> {
         crate::disk::publish_folder(&dir, &args.directory).map_err(cannot_create)?;
         let text = format!("Cloned {application} at {}.\n", checkout.git_commit);
         Ok(Done::of(
-            &Published {
+            &Cloned {
                 application: application.clone(),
                 git_commit: checkout.git_commit,
             },
@@ -456,7 +683,11 @@ pub(super) async fn pushes(args: &PushesArgs) -> Result<Done, Ending> {
         kept.at(),
         get_signed_in(&kept, &ApiPath::Pushes(&args.application).target()).await?,
     )?;
-    let mut text = format!("Pushes to {} (newest first):\n", history.application);
+    let mut text = format!(
+        "Git: {}\nPushes to {} (newest first):\n",
+        Theirs::from(history.git_url.as_str()),
+        history.application
+    );
     for push in &history.pushes {
         writeln!(
             text,

@@ -302,6 +302,8 @@ pub enum ToolCommand {
     Deploy(DeployArgs),
     /// Check out an Application's hosted Git history in a new directory.
     Clone(source::CloneArgs),
+    /// Preview the Git destination and confirmation. Ask the Builder before each upload.
+    SourceTarget(source::TargetArgs),
     /// Publish committed HEAD for Contributors without deploying.
     Push(source::PushArgs),
     /// List the latest 50 signed-in pushes, newest first.
@@ -474,7 +476,14 @@ impl Ending {
     /// write) the original ending is returned as it was, with its own reason
     /// and exit code.
     fn amended(self, sentence: &str, field: &str, value: &impl Serialize) -> Self {
-        match self.amended_detail(sentence, field, value) {
+        let Ok(value) = Open::from_typed(value) else {
+            return self;
+        };
+        self.with_sentence(sentence, Some((field, value)))
+    }
+
+    fn with_sentence(self, sentence: &str, extra: Option<(&str, Open)>) -> Self {
+        match self.amended_detail(sentence, extra) {
             Ok(detail) => Self {
                 detail: Some(Box::new(detail)),
                 ..self
@@ -490,8 +499,7 @@ impl Ending {
     fn amended_detail(
         &self,
         sentence: &str,
-        field: &str,
-        value: &impl Serialize,
+        extra: Option<(&str, Open)>,
     ) -> Result<Done, OpenError> {
         let join = |message: &str| {
             let message = message.trim_end();
@@ -506,11 +514,12 @@ impl Ending {
             Some(detail) => (detail.json.clone(), join(&detail.text)),
             None => (self.body()?, join(&self.message.words())),
         };
-        let value = Open::from_typed(value)?;
         let json = match json.to_object::<Amendable>() {
             Ok(mut report) => {
                 report.error.message = report.error.message.map(|message| join(&message));
-                report.error.extras.insert(field.to_owned(), value);
+                if let Some((field, value)) = extra {
+                    report.error.extras.insert(field.to_owned(), value);
+                }
                 Open::from_typed(&report)?
             }
             Err(_) => json,
@@ -653,6 +662,7 @@ pub fn run(command: ToolCommand) -> ExitCode {
         ToolCommand::Generate(args) => args.output.run(generate::generate(&args)),
         ToolCommand::Deploy(args) => args.output.run(deploy::deploy(&args)),
         ToolCommand::Clone(args) => args.output.run(source::checkout(&args)),
+        ToolCommand::SourceTarget(args) => args.output.run(source::preview(&args)),
         ToolCommand::Push(args) => args.output.run(source::push(&args)),
         ToolCommand::Pushes(args) => args.output.run(source::pushes(&args)),
         ToolCommand::Versions(args) => args.output.run(versions::versions(&args)),

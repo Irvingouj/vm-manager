@@ -325,6 +325,14 @@ impl<'a> DisabledView<'a> {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct IdentifiedApplication<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application_id: Option<i64>,
+    #[serde(flatten)]
+    pub application: ApplicationView<'a>,
+}
+
 /// An Application as the API answers it (`GET /v1/applications/<name>`,
 /// and the base of what a change of a list and a disable answer).
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -444,9 +452,11 @@ pub(crate) struct VersionsView<'a> {
 pub(crate) enum VersionSource<'a> {
     Unverified,
     Hosted {
+        application_id: i64,
         receipt: Cow<'a, str>,
     },
     External {
+        application_id: i64,
         receipt: Cow<'a, str>,
         repository: Cow<'a, str>,
         r#ref: String,
@@ -464,11 +474,13 @@ impl<'a> VersionWithSource<'a> {
     pub(super) fn of(version: &'a VersionRecord) -> Self {
         let source = match (&version.hosted_receipt, &version.external_repository) {
             (Some(receipt), Some(repository)) => VersionSource::External {
+                application_id: version.application_id,
                 receipt: Cow::Borrowed(receipt),
                 repository: Cow::Borrowed(repository),
                 r#ref: crate::hosted_git::external::reference(&version.git_commit),
             },
             (Some(receipt), None) => VersionSource::Hosted {
+                application_id: version.application_id,
                 receipt: Cow::Borrowed(receipt),
             },
             (None, _) => VersionSource::Unverified,
@@ -485,15 +497,28 @@ pub(crate) struct VersionHistory<'a> {
     pub versions: Vec<VersionWithSource<'a>>,
 }
 
+/// A missing field defaults to None. An explicit null is invalid.
+pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Upload {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application_id: i64,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub confirmation: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub expected: Option<String>,
     pub git_commit: String,
     pub pack: String,
-    pub receipt: String,
+    pub request_id: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -504,12 +529,32 @@ pub(crate) struct Checkout {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Published {
+    pub application_id: i64,
+    pub receipt: String,
     pub application: ApplicationName,
     pub git_commit: String,
 }
 
+/// Native Git appends the discovery or RPC suffix to this remote.
+pub(crate) fn git_url(domain: &str, application: &ApplicationName, id: i64) -> String {
+    use crate::origin::{API_NAME, Address, Host, Scheme};
+    let path = crate::api_path::git_remote(application, id);
+    Address {
+        scheme: Scheme::Https,
+        host: Host::Under {
+            label: API_NAME,
+            domain,
+        },
+        port: None,
+        path: &path,
+    }
+    .text()
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Pushes {
+    pub application_id: i64,
+    pub git_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destination: Option<crate::hosted_git::external::Publication>,
     pub application: ApplicationName,
@@ -646,7 +691,9 @@ pub(crate) struct ResourceRead<'a> {
 /// Installation facts carried separately so older clients see the same list.
 pub(crate) const RELEASE: &str = "vibe-version";
 pub(crate) const SOURCE: &str = "vibe-source";
-pub(crate) const SOURCE_PROTOCOL: &str = "1";
+pub(crate) const SOURCE_PROTOCOL: &str = "2";
+pub(crate) const SOURCE_INSTALLATION: &str = "vibe-source-installation";
+pub(crate) const EXTERNAL_REF_UPDATE: &str = "vibe-external-ref-update";
 pub(crate) const FILE_LIMIT: &str = "vibe-file-bytes";
 pub(crate) const REQUEST_LIMIT: &str = "vibe-request-body-bytes";
 pub(crate) const PRIVATE_STORAGE: &str = "vibe-private-storage";

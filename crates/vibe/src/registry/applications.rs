@@ -78,6 +78,20 @@ impl FromRow for ShownRow {
     }
 }
 
+pub(super) struct Found {
+    pub(super) id: i64,
+    pub(super) standing: Standing,
+}
+impl FromRow for Found {
+    type Error = DbError;
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            id: column(row, "id")?,
+            standing: Standing::from_row(row)?,
+        })
+    }
+}
+
 impl FromRow for Standing {
     type Error = DbError;
 
@@ -301,6 +315,17 @@ impl Registry {
         name: &ApplicationName,
         user: &User,
     ) -> Result<Option<Standing>, DbError> {
+        Ok(self
+            .find_standing(name, user)
+            .await?
+            .map(|found| found.standing))
+    }
+
+    pub(super) async fn find_standing(
+        &self,
+        name: &ApplicationName,
+        user: &User,
+    ) -> Result<Option<Found>, DbError> {
         let platform = self.membership().groups_of(user.id.as_str());
         let row = self
             .database
@@ -309,7 +334,7 @@ impl Registry {
                 client
                     .query_opt(
                         concat!(
-                            "SELECT ",
+                            "SELECT a.id, ",
                             is_contributor!("a.id", "$2", "$3", "$4"),
                             " AS is_contributor FROM applications a WHERE a.expires_at IS NULL AND a.name = $1"
                         ),
@@ -319,7 +344,7 @@ impl Registry {
                     .map_err(DbError::from)
             })
             .await?;
-        row.as_ref().map(Standing::from_row).transpose()
+        row.as_ref().map(Found::from_row).transpose()
     }
 
     /// Lock any named platform Groups before the Application, then check
@@ -330,6 +355,7 @@ impl Registry {
         &self,
         name: &ApplicationName,
         by: &User,
+        expected: i64,
         change: Change,
     ) -> Result<Changed, DbError> {
         let list = change.list;
@@ -356,7 +382,7 @@ impl Registry {
                         }),
                 )
                 .await?;
-                let writer = match self.contributor(transaction, name, by).await? {
+                let writer = match self.contributor(transaction, name, by, expected).await? {
                     Decision::Allowed(writer) => writer,
                     Decision::Refused(reason) => return Ok(Changed::Denied(reason)),
                 };

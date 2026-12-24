@@ -88,6 +88,11 @@ pub(super) async fn list<H: ApiHost>(
         let headers = response.headers_mut();
         headers.insert(RELEASE, HeaderValue::from_static(env!("CARGO_PKG_VERSION")));
         headers.insert(SOURCE, HeaderValue::from_static(SOURCE_PROTOCOL));
+        headers.insert(
+            super::wire::SOURCE_INSTALLATION,
+            HeaderValue::try_from(&api.registry.source_installation)
+                .map_err(|_| ApiError::Internal)?,
+        );
         headers.insert(FILE_LIMIT, crate::storage::FILE_BYTES.into());
         headers.insert(REQUEST_LIMIT, crate::body::MAX_REQUEST_BODY_BYTES.into());
         headers.insert(PRIVATE_STORAGE, HeaderValue::from_static(private.word()));

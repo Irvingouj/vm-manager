@@ -21,6 +21,7 @@ impl Registry {
         &self,
         name: &ApplicationName,
         user: &User,
+        expected: i64,
     ) -> Result<Decision<Timestamp>, DbError> {
         let mut pending = PendingWrite::new(name, |name| self.invalidate_lifetime(name));
         let outcome = self
@@ -28,7 +29,7 @@ impl Registry {
             .pool()
             .run(async |client: &mut Client| {
                 let writer = match self
-                    .contributor(client.transaction().await?, name, user)
+                    .contributor(client.transaction().await?, name, user, expected)
                     .await?
                 {
                     Decision::Allowed(writer) => writer,

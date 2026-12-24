@@ -313,7 +313,10 @@ impl Api {
         match created {
             Created::Created(application) => Ok(Answer::json(
                 StatusCode::CREATED,
-                &self.after_change(&application, user)?,
+                &super::wire::IdentifiedApplication {
+                    application_id: Some(application.id),
+                    application: self.after_change(&application, user)?,
+                },
             )),
             Created::NameTaken => Err(ApiError::NameTaken(Taken::Application)),
         }
@@ -336,7 +339,18 @@ impl Api {
             self.administrator_standing(user),
         ) {
             Viewing::Visible { summary, .. } => {
-                Ok(Answer::json(StatusCode::OK, &self.view(&summary)))
+                let view = self.view(&summary);
+                if view.contributor {
+                    Ok(Answer::json(
+                        StatusCode::OK,
+                        &super::wire::IdentifiedApplication {
+                            application_id: Some(application.id),
+                            application: view,
+                        },
+                    ))
+                } else {
+                    Ok(Answer::json(StatusCode::OK, &view))
+                }
             }
             Viewing::GroupsUnknown => Err(ApiError::Unavailable(Unavailable::GroupsUnknown)),
             Viewing::AdministratorsUnknown => {
@@ -461,13 +475,14 @@ impl Api {
         body: ApiJson<VersionIn>,
     ) -> Result<Answer, ApiError> {
         let editor = self.editor(name, user, Contributing::SendVersion).await?;
-        let version = body
-            .read()?
-            .into_new()
-            .map_err(|problem| ApiError::Invalid {
-                problem,
-                form: super::forms::VERSION_FORM,
-            })?;
+        let input = body.read()?;
+        if input.application_id.is_some_and(|id| id != editor.id()) {
+            return Err(ApiError::NoApplication);
+        }
+        let version = input.into_new().map_err(|problem| ApiError::Invalid {
+            problem,
+            form: super::forms::VERSION_FORM,
+        })?;
         match editor.send(version).await? {
             Sent::Sent(version) => Ok(Answer::json(
                 StatusCode::CREATED,

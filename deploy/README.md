@@ -263,6 +263,18 @@ The image includes Debian 13 Git and `prlimit`. The build checks for Git
 no shell or network transport helper. Debian notices are under
 `/usr/share/doc/<package>/copyright` and `/usr/share/common-licenses/`.
 
+Preserve the signed-in Resource list’s `Vibe-Source: 2` and
+`Vibe-Source-Installation` headers through the reverse proxy. Also preserve
+`Vibe-External-Ref-Update` on publication errors so the tool can tell when
+the installation never sent a Git write. Ensure that
+all servers use the same platform database and Git volume. The installation
+identifier is stable across restarts. Contributors get the current HTTPS
+remote from `vibe pushes <name> --json` (`git_url`). Its last segment is
+the immutable Application id. Replace old name-only remotes; the server
+returns 404 for those URLs and for an id that no longer matches the name.
+Use `vibe source-target` before each upload. Require explicit Builder
+approval for both `--allow-source-upload` and `--confirm-source`.
+
 ### Optional external Git (development setting)
 
 The installer can bind an existing Application to one HTTPS repository.
@@ -315,8 +327,9 @@ alone. Authorized history reads still work in both cases. Protect
 `refs/heads/vibe/*` against rewrites and deletion at the Git host.
 The host controls readership and backups; verify its access policy before
 asking a Builder to approve the complete history. A remote push can
-survive a lost response or a failed deployment. Check the commit's ref
-before retrying with approval. Never clean up external refs as part of Application
+survive a lost response or a failed deployment. Before retrying with approval, check
+`vibe pushes <name>`, `refs/heads/vibe/<commit>` and `vibe versions <name>`.
+A new invocation can record another push while reusing the matching ref. Never clean up external refs as part of Application
 retention. See ADR 0007 for the transport limits and recovery rules.
 
 ## Storage

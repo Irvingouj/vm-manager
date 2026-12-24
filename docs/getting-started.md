@@ -229,7 +229,7 @@ After browser changes, repeat `npm test` and `npm run build` before plain `vibe 
 
 For the Vite starter, add `/public/` to `.gitignore`. If already tracked, run `git rm -r --cached public` to stop tracking the output while keeping your local copy. Commit that change with the sources, root `package.json`, `package-lock.json` and `.vibe/packages/` SDK archive. Check `git status --short` is empty.
 
-Run `vibe deploy --build-static --json` on every deployment of this layout. The tool copies only the root package and lock files, SDK archives and non-hidden `browser/` sources from the selected commit into a fresh folder. It runs `npm ci --ignore-scripts --no-audit --no-fund` and `npm run build`, then checks and sends the new `public/` alongside the normal server bundle. Your local `public/` is neither read nor replaced. Failed builds stop before migrations. Keep `git_commit` and `static.sha256` from the deploy result. Going back uses the Version's original files without a build.
+For this layout, add `--build-static --json` to the approved deployment command in [Deploy it](#8-deploy-it) every time. The tool copies only the root package and lock files, SDK archives and non-hidden `browser/` sources from the selected commit into a fresh folder. It runs `npm ci --ignore-scripts --no-audit --no-fund` and `npm run build`, then checks and sends the new `public/` alongside the normal server bundle. Your local `public/` is neither read nor replaced. Failed builds stop before migrations. Keep `git_commit` and `static.sha256` from the deploy result. Going back uses the Version's original files without a build.
 
 Only do this with trusted source, dependencies and tools. Use a Builder account or disposable runner without sensitive host access. The build gets a fresh home and cache, no inherited sign-in, npm credentials or Resource bindings, and no project `.npmrc`. It may need registry network access. Like other local commands it can deliberately read files accessible to that account or use its network. The installation never runs npm.
 
@@ -261,18 +261,19 @@ A deploy sends the project's last commit, so the project must be a Git repositor
 git init
 git add --all
 git commit -m "The first version"
-vibe deploy
+vibe source-target --json
 ```
 
-Show the Builder the installation, Application and commit. Ask for approval
-to upload all Git history reachable from that commit, including deleted
-files and files outside the project directory. On hosted Git, all
-Contributors can read it. Only after approval, repeat with
-`vibe deploy --allow-source-upload`. For an existing Application with
-[external Git](adr/0007-applications-belong-to-the-company.md#external-git-publication-2026-12-24-details-chosen-by-the-agent),
-the external host controls access. Show the repository and commit to the
-Builder and include `--confirm-source` with the returned confirmation
-after approval. A push can remain even if the deployment fails.
+Show the Builder the installation, User, Application, commit and destination.
+Ask for approval to upload all Git history reachable from that commit,
+including deleted files and files outside the project directory. All
+Contributors can read hosted Git. For [external Git](adr/0007-applications-belong-to-the-company.md#external-git-publication-2026-12-24-details-chosen-by-the-agent),
+the external host controls access. After approval, substitute the preview’s
+`confirmation` in `vibe deploy --allow-source-upload --confirm-source <confirmation>`.
+A `create-` confirmation applies only to creation. Preview again for the
+next upload. A push can remain even if deployment fails. After a lost reply,
+check `vibe pushes hello`, the Git ref and `vibe versions hello` before
+trying again. Another invocation can record another push.
 Ask separately before using `--allow-data-loss`: explain which data the
 migration would destroy. Neither approval covers the other.
 

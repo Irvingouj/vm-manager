@@ -51,6 +51,7 @@ pub(crate) struct Tip {
 }
 
 pub(crate) enum Outcome {
+    Recovered(String),
     Reply(Bytes),
     Checkout { git_commit: String, pack: Bytes },
     Published { tip: Tip, reply: Bytes },
@@ -76,6 +77,13 @@ pub(crate) enum Problem {
     Busy,
     #[error("could not run Git")]
     Io(#[from] std::io::Error),
+}
+
+pub(crate) fn publication_id(text: &str) -> bool {
+    text.len() == 32
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 pub(crate) fn commit(text: &str) -> bool {

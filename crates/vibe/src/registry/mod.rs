@@ -140,7 +140,7 @@ use types::Lists;
 
 pub use admin::{AdminApplication, SwitchChange, Switched};
 pub use applications::BoundLists;
-pub(crate) use commands::{Editor, Push};
+pub(crate) use commands::{Attempt, Editor, Push};
 pub(crate) use contributor::Decision;
 pub use contributor::Denied;
 pub use memory::{ForRequest, Known};
@@ -181,6 +181,7 @@ async fn ensure_git_namespace(
 }
 
 pub struct Registry {
+    pub(crate) source_installation: String,
     bindings: std::sync::OnceLock<std::collections::BTreeMap<i64, git_bindings::Active>>,
     git: crate::hosted_git::Repositories,
     issuer: crate::serving::Issuer,
@@ -243,7 +244,13 @@ impl ProjectVersions<'_> {
         builder: &crate::user::User,
         keep: u32,
     ) -> Result<Sent, DbError> {
-        let sent = self.0.send_version(name, version, builder).await?;
+        let Some(found) = self.0.find_standing(name, builder).await? else {
+            return Ok(Sent::Denied(Denied::Missing));
+        };
+        let sent = self
+            .0
+            .send_version(name, found.id, version, builder)
+            .await?;
         if matches!(sent, Sent::Sent(_)) {
             self.0.forget_versions(name, keep).await?;
         }
@@ -297,6 +304,12 @@ impl Registry {
         reading_back: Arc<Semaphore>,
         groups: Arc<crate::platform_groups::GroupsMemory>,
     ) -> Result<Self, DbError> {
+        let namespace = database
+            .pool()
+            .run(async |client: &mut Client| ensure_git_namespace(client).await)
+            .await?;
+        let source_installation =
+            crate::hex::sha256(format!("vibe-source-installation-v2\0{namespace}").as_bytes());
         let (applications, entries, mut files) = database
             .pool()
             .run(async |client: &mut Client| {
@@ -377,6 +390,7 @@ impl Registry {
             ));
         }
         Ok(Self {
+            source_installation,
             issuer: crate::serving::Issuer::default(),
             database,
             own,

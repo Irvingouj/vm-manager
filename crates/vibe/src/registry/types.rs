@@ -262,6 +262,7 @@ pub use crate::who::{Entry, EntryKind, Named};
 /// An Application as the registry reports it.
 #[derive(Debug)]
 pub struct ApplicationRecord {
+    pub(crate) id: i64,
     /// The generation of its lists (`lists_generation`).
     pub generation: i64,
     pub name: String,
@@ -429,6 +430,7 @@ pub enum Changed {
 /// A Version as the registry reports it; the bundle itself is not in it.
 #[derive(Debug)]
 pub struct VersionRecord {
+    pub(crate) application_id: i64,
     pub application: ApplicationName,
     pub number: u64,
     pub declared_access: Open,
