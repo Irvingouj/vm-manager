@@ -76,9 +76,17 @@ fn assert_installed(dir: &Path, expected: &Value, version: &str) {
     assert_eq!(&lock["packages"][""]["dependencies"]["@vm/sdk"], dependency);
     assert_eq!(&lock["packages"][SDK]["resolved"], dependency);
     assert_eq!(lock["packages"][SDK]["version"], version);
+    let installed = read_json(&dir.join(SDK), "package.json");
+    assert_eq!(installed["version"], version);
+    let pin = expected["dependencies"]["drizzle-orm"].as_str().unwrap();
+    assert_eq!(lock["packages"]["node_modules/drizzle-orm"]["version"], pin);
     assert_eq!(
-        read_json(&dir.join(SDK), "package.json")["version"],
-        version
+        lock["packages"][SDK]["peerDependencies"]["drizzle-orm"], pin,
+        "sdk update must lock the SDK peer to the project's exact Drizzle pin"
+    );
+    assert_eq!(
+        installed["peerDependencies"]["drizzle-orm"], pin,
+        "sdk update must install the SDK with the same Drizzle peer as the lock"
     );
     assert!(dir.join(SDK).join("globals.d.ts").is_file());
     assert!(!dir.join("lifecycle-ran").exists());

@@ -1404,8 +1404,10 @@ determinism and output rules above, but `next` starts with `npm ci`,
 - A clean checkout includes `package-lock.json`, the local SDK archive and
   all browser sources. `npm ci` installs the locked dependencies including
   Vite. Like the default starter, the direct registry dependencies have
-  exact versions; shared tools match the workspace lock. `AGENTS.md` stays
-  within 120 lines and points to the browser build instructions.
+  exact versions; shared tools match the workspace lock. The SDK entry in
+  the lock records the same exact Drizzle peer as the bundled SDK archive
+  and the project's direct dependency, including after `vibe sdk update`.
+  `AGENTS.md` stays within 120 lines and points to the browser build instructions.
   `npm test` checks both the browser TypeScript project (DOM) and
   the separate SDK project (`tsconfig.json`, no `window` or `document`).
 - `npm run build` produces the static site in `public/`. The project explains

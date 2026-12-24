@@ -2,15 +2,20 @@
 
 2026-12-24 · [Review findings: the SDK's values, cost and dependence on Drizzle](https://github.com/Irvingouj/vm-manager/issues/60)
 
-**Verified in one local run.** The median paired increase in elapsed time for a
-GET was **2.852 ms**. The [product decision](https://github.com/Irvingouj/vm-manager/issues/196)
+**Verified locally.** The median paired increase in elapsed time for a
+GET was **2.852 ms** in the first run and **3.781 ms** in an independent
+repeat. The [product decision](https://github.com/Irvingouj/vm-manager/issues/196)
 is open.
 
-| Measurement | Script bytes | Median (ms) | p95 (ms) |
-|---|---:|---:|---:|
-| Plain handler | 64 | 12.530 | 14.525 |
-| SDK handler | 259,559 | 14.537 | 22.006 |
-| SDK minus plain, within each pair | — | 2.852 | 9.624 |
+| Measurement | Script bytes | First median (ms) | First p95 (ms) | Repeat median (ms) | Repeat p95 (ms) |
+|---|---:|---:|---:|---:|---:|
+| Plain handler | 64 | 12.530 | 14.525 | 8.466 | 10.746 |
+| SDK handler | 259,559 | 14.537 | 22.006 | 11.942 | 13.780 |
+| SDK minus plain, within each pair | — | 2.852 | 9.624 | 3.781 | 5.335 |
+
+**Independent repeat (reported by the coordinator).** The coordinator ran
+the command below at `f5aecf4c` with the same build profile and script sizes.
+Each run has its own 21 measured pairs. The table keeps the two runs separate.
 
 **Verified setup.** Linux, Intel Core Ultra 9 285HX, Node 26.15.1, Drizzle
 0.45.4, Cargo test profile (unoptimized with debug information), `target/debug/vibe`.
