@@ -65,18 +65,17 @@ fn child_guards() -> ChildGuards {
 /// Runs the hidden process-guard entry.
 ///
 /// A process already leading a group cannot know whether that group is its
-/// own private group or a caller's, so it refuses: it creates no group,
-/// sends no readiness, and signals nothing, waiting only for its lifeline to
-/// close before exiting with failure. Otherwise it creates a new private
-/// group with `setpgid` and verifies it leads that group before sending the
-/// one ready byte on standard output (the private readiness socket). Only
-/// after that does it wait for its standard-input lifeline to close, and
-/// then kills only the group it created, after verifying again that it
-/// still leads it. No argument names a pid or a group.
+/// own private group or a caller's, so it refuses immediately with failure:
+/// it does not read its lifeline or wait on it, creates no group, sends no
+/// readiness, and signals nothing. Otherwise it creates a new private group
+/// with `setpgid` and verifies it leads that group before sending the one
+/// ready byte on standard output (the private readiness socket). Only after
+/// that does it wait for its standard-input lifeline to close, and then kills
+/// only the group it created, after verifying again that it still leads it.
+/// No argument names a pid or a group.
 pub fn run_process_guard() -> ExitCode {
     let me = rustix::process::getpid();
     if rustix::process::getpgrp() == me {
-        wait_for_lifeline();
         return ExitCode::FAILURE;
     }
     if setpgid(Some(me), Some(me)).is_err() {
