@@ -163,15 +163,18 @@ respectively. **Not verified:** foreign compilation, libclang and native
 linker setup, V8 archive availability and runtime loading. Resolving a
 dependency graph runs none of these steps.
 
-## Proposed next local implementation — not verified
+## Follow-up after the snapshot: installed command and local loop
 
-Extend the disposable [npm installation check](../../blackbox/fixtures/npm_tool_install.mjs)
-with a separate local-loop trial. Today the top-level-only install stops
-at `--version`. Use that installed command to create a project in a Unicode
-path, supply locked offline dependencies and a pre-existing Postgres 18,
-then request the starter page twice, reset and request again. Check the
-response as the test User, initialization count, cleanup and failure with
-an absent local dependency. Run the trial through the existing capped Linux
-test. Keep the driver independent of `/proc`, Bash and Unix signal APIs so
-it can later be run on a Mac. This connects the two Linux results without
-choosing a production npm scope, a Windows state location or a release job.
+**Verified on Linux x64.** The [extended installation check](../../blackbox/fixtures/npm_tool_install.mjs)
+traced the top-level-only install's npm entry point for `new`, two requests,
+`local reset` and a third request. The [trial](../../scripts/npm-tool/local-loop.mjs)
+used the generated SDK, locally prepared dependencies and cached Postgres
+18.6. All three requests returned 200 and greeted `outsider`. The Postgres
+system identifier stayed the same across restart, changed at reset and
+stayed at the new value on the last request. The test found no surviving
+processes or scratch directories. It also checked cleanup with missing
+Postgres and missing project dependencies.
+
+**Not verified:** running the [same trial](../../scripts/npm-tool/README.md)
+on macOS or Windows. The Linux process check uses `/proc`; native checks
+for surviving processes are still needed on those systems.
