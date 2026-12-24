@@ -12,7 +12,7 @@
 //!   whose hostile calls are JavaScript).
 //! - The exact versions of the tools the npm workspace pins, one each
 //!   wherever a `package.json` pins one exactly.
-//! - The image a release publishes.
+//! - The image a release publishes and the glibc setting for a manual launch.
 //! - The commands the site's page of commands is captured for
 //!   (`site/scripts/capture-commands.sh`) and the commands the tool's clap
 //!   derive declares.
@@ -231,6 +231,55 @@ fn the_released_image_has_one_name() {
         (script.as_str(), harness.as_str()),
         "the image's name differs between .github/workflows/release.yml ({workflow}), \
          scripts/release-check.sh ({script}) and blackbox/src/release.rs ({harness})"
+    );
+}
+
+const GLIBC_SETTING: &str = "MALLOC_MMAP_THRESHOLD_=32768";
+
+#[test]
+fn only_the_runtime_stage_sets_the_glibc_threshold() {
+    // Join continued instructions so a second assignment cannot hide on the next line.
+    let dockerfile = read("Dockerfile")
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("\\\n", "");
+    let mut stage = 0;
+    let mut settings = Vec::new();
+    for line in dockerfile.lines() {
+        let Some((instruction, args)) = line.trim().split_once(char::is_whitespace) else {
+            continue;
+        };
+        if instruction.eq_ignore_ascii_case("FROM") {
+            stage += 1;
+        } else if instruction.eq_ignore_ascii_case("ENV")
+            && args.split_whitespace().any(|word| {
+                let word = word.trim_start_matches(['"', '\'']);
+                word.starts_with("MALLOC_")
+                    || word.starts_with("GLIBC_TUNABLES")
+                    || word.starts_with("LD_PRELOAD")
+            })
+        {
+            settings.push((stage, args.trim()));
+        }
+    }
+    assert!(stage >= 2, "Dockerfile: expected builder and runtime stages");
+    assert_eq!(
+        settings,
+        [(stage, GLIBC_SETTING)],
+        "Dockerfile: set only ENV {GLIBC_SETTING} once in the final stage"
+    );
+}
+
+#[test]
+fn the_manual_glibc_launch_matches_the_runtime_image() {
+    let command = format!("{GLIBC_SETTING} vibe serve");
+    let guide = read("deploy/README.md");
+    assert!(
+        guide.lines().any(|line| line.trim() == command) || guide.contains(&format!("`{command}`")),
+        "deploy/README.md: show `{command}` for a manual glibc launch"
     );
 }
 
