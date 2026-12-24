@@ -340,10 +340,11 @@ impl Site {
         ("VIBE_CA_FILE", text_of(&self.ca_file))
     }
 
-    /// The requests the site's TLS front saw after its first `from`
-    /// connections; fails unless every new connection completed a TLS
-    /// handshake for `api.<domain>` and sent `Host: api.<domain>:<port>`.
-    pub fn api_requests_since(&self, from: usize, context: &str) -> Vec<crate::tls::SeenRequest> {
+    /// The request lines the site's TLS front saw after its first `from`
+    /// connections, masked for diagnostics; fails unless every new
+    /// connection completed a TLS handshake for `api.<domain>` and sent
+    /// `Host: api.<domain>:<port>`. No header or raw request is returned.
+    pub fn api_request_lines_since(&self, from: usize, context: &str) -> Vec<String> {
         let front = self
             .front
             .as_ref()
@@ -372,6 +373,7 @@ impl Site {
         let hosts: Vec<String> = requests
             .iter()
             .flat_map(|r| r.header_values("host"))
+            .map(|h| crate::connection::masked(&h, &[]))
             .collect();
         assert!(
             !hosts.is_empty() && hosts.iter().all(|h| h.as_str() == host.as_str()),
@@ -379,6 +381,9 @@ impl Site {
             front.describe()
         );
         requests
+            .iter()
+            .map(|r| crate::connection::masked(&r.line, &[]))
+            .collect()
     }
 
     /// `--domain <domain> --resolve 127.0.0.1 --port <the front's port>`:

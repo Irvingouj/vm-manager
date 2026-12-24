@@ -261,11 +261,11 @@ fn a_signed_in_builder_clones_and_pushes_her_application_over_https() {
     assert_eq!(rows[1]["git_commit"], first, "{listing}");
     assert_eq!(rows[1]["pushed_by"], ADA, "{listing}");
 
-    let requests = site.api_requests_since(before, "the signed-in tool over HTTPS");
+    let lines = site.api_request_lines_since(before, "the signed-in tool over HTTPS");
     assert!(
-        requests
+        lines
             .iter()
-            .any(|r| r.line.starts_with("POST /v1/applications/")),
+            .any(|line| line.starts_with("POST /v1/applications/")),
         "expected the signed-in tool's deploy through the TLS front"
     );
 }
