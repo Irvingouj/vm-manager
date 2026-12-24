@@ -1708,8 +1708,10 @@ Exit code `0`:
 - `migration-failed` (`422`): exit code `1`, the reason, and beside it `migration`, `code` and `database_message` as the API gave them; the message has the database's error and says that nothing was changed and that the Version that was serving, when there was one, goes on serving.
 - `migration-refused` (`422`): exit code `1`, with `rule` and `migration`.
 - `not-a-contributor` (`403`, when the User stopped being one meanwhile), `migrations-diverged` (`409`), `too-large` (`413`: the bundle and the migrations together are over 16 MiB): the API's reason and message, exit code `3` for the first and `1` for the others.
-- **An Application this deploy created stays** when its Version is then not taken, whichever way the deploy ends after creating it (a refusal above, no answer): it has no Version and nothing is at its address. The error then has `"created": true` beside its reason, and its message says that the Application now exists with no Version. The next deploy has `created` false.
-- Sending a Version waits up to 120 seconds for the answer (migrations run before it). Past that: exit code `1`, reason `unreachable`, and the message says the Version may or may not have gone live and to look with `vibe applications` before deploying again.
+- **A creation is confirmed only by its successful matching `201` answer** (`POST /v1/applications`: the requested name, `contributor: true`, and a positive `application_id`). That confirmation is the fact that this deploy created an Application; it is not a claim that the same-name Application exists now or has no Version if it was later deleted or replaced. A later failed identity check stops the deploy and never replaces or adopts that Application's identity or a same-name lookup's id; its error does not assert that the current same-name Application is that creation or has no Version. A definite refusal of the create request, including `409 name-taken`, proves this deploy did not create an Application: it keeps its normal refusal with neither `"created": true` nor a may-have-been-created warning.
+- **A create request whose outcome is unknown is not a confirmation.** If the request to create the Application may have reached the installation but no answer establishes whether it was created (lost or cut connection, timeout, interruption after sending, malformed or incomplete answer, or an ambiguous `5xx`), the error must not set `"created": true` and must not say that the Application exists or has no Version. It says the Application may have been created, tells the person to check `vibe applications`, and requires a fresh explicit confirmation before trying again. It never queries a same-name Application to adopt its id or to continue this deployment. A failure proved to happen before the request was sent keeps its existing pre-send error without that warning.
+- **An Application this deploy created stays** when its Version is then not taken, whichever way the deploy ends after creating it. `"created": true` records that confirmed creation even when the Application is later deleted or replaced; it does not by itself say that the same-name Application exists now or has no Version. Only while the same confirmed Application is still live under that name and its Version is definitely not sent or a refusal establishes that it was not taken may the message say that it now exists with no Version. When the Version request may have reached the installation but its outcome is unknown (lost answer, timeout, interruption after sending, a `5xx` whose commit result is unconfirmed, or a `2xx` answer that cannot be verified), the error still has `"created": true`, but it must not say or imply that the Application has no Version: it says the Version may or may not have gone live and tells the person to check `vibe applications` and `vibe versions` (and `vibe pushes` when a source push was recorded or may remain) before retrying. An unverified success answer or a `5xx` refusal is not proof that the Version was not taken. If that Application is later deleted or replaced, do not assert that it still exists or has no Version. The next deploy after a definite refusal has `created` false.
+- Sending a Version waits up to 120 seconds for the answer (migrations run before it). Past that: exit code `1`, reason `unreachable`, and the message says the Version may or may not have gone live and to look with `vibe applications` and `vibe versions` before deploying again.
 
 ### From a new project
 
@@ -6023,9 +6025,19 @@ Choices made by the agent for this ticket:
   these facts into the confirmation, including the id for an existing
   Application and the generation for external Git. For an absent Application
   `deploy` offers a distinct `create-` confirmation explicitly for creation
-  only. Only its successful create response supplies the id. If another
-  caller wins creation, stop; never adopt their Application. Neither type
-  of confirmation authorizes the other. Keep data loss independent.
+  only. Only a valid matching successful create response (the requested
+  name, `contributor: true` and a positive `application_id`) supplies the
+  id. If another caller wins creation, stop; never adopt their Application.
+  If the create request may have been sent and its result is unknown, do
+  not set `created: true`, do not claim the Application exists or has no
+  Version, and never adopt a same-name lookup's id: say it may have been
+  created, tell the person to check `vibe applications`, and require fresh
+  confirmation. A definite create refusal (`409 name-taken`, or another
+  refusal establishing that this deploy did not create an Application) is
+  not an unknown outcome and gets no may-have-been-created warning. A
+  failure proved before sending keeps its pre-send error.
+  Neither type of confirmation authorizes the other. Keep data loss
+  independent.
 - POST `source` requires `application_id`, `expected` (null for empty),
   `git_commit`, `pack` and a tool-generated `request_id` (32 lowercase hex
   digits) for retry. Only external publication carries the additional
@@ -6051,7 +6063,23 @@ Choices made by the agent for this ticket:
   explain that another invocation may add a push audit entry. For hosted
   Git never claim an external push or set `external_push_may_remain`.
   For external Git also identify the external ref to check. A local
-  failure before sending needs no publication warning.
+  failure before sending needs no publication warning. A `4xx` refusal
+  that establishes that no hosted write was made clears hosted recovery
+  guidance. A `5xx` answer to a hosted source publication or Version
+  submission does not prove that the write was not recorded: keep the
+  hosted recovery guidance, and if only a Version was attempted after a
+  recorded source push, say the push was recorded and the Version may or
+  may not have gone live. A missing answer or an unparseable success
+  answer keeps the same guidance. For external Git, any non-success
+  source-publication answer explicitly marked
+  `vibe-external-ref-update: not-sent` proves that publication sent
+  nothing (including a `503`) and clears that publication's recovery
+  warning. A lost answer, a missing header or `may-remain` keeps the
+  warning. If an external source publication was already recorded and a
+  later Version returns a `503` or another loss, keep that external push
+  warning: it remains an external write to check. Only a not-sent answer
+  to the external source publication itself clears that publication's
+  uncertainty.
 - A verified Version submission includes both `application_id` and
   `hosted_receipt`. Require the id, receipt, User, commit and destination
   to agree before load, before migrations and under the recording lock.

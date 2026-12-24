@@ -250,6 +250,28 @@ fn denied(run: &Run) -> Value {
     error
 }
 
+const CREATE: &str = "/v1/applications";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyntheticWhen {
+    Before,
+    AfterForward,
+}
+
+#[derive(Clone, Copy)]
+struct Synthetic {
+    route: &'static str,
+    when: SyntheticWhen,
+    external_ref_update: Option<&'static str>,
+}
+
+struct Recovery {
+    seen: Arc<Mutex<Vec<String>>>,
+    lose_reply: Option<&'static str>,
+    synthetic: Option<Synthetic>,
+    before: Vec<(&'static str, Box<Request>)>,
+}
+
 enum Relay {
     Static(StaticRelay),
     CaptureVersion,
@@ -257,6 +279,26 @@ enum Relay {
     ChangeId(&'static str, Arc<std::sync::atomic::AtomicBool>),
     LoseFirstReply(&'static str),
     ObserveSource { before: Option<Box<Request>> },
+    Recovery(Recovery),
+}
+
+fn write_synthetic(client: &mut impl Write, external_ref_update: Option<&str>) {
+    const BODY: &str = r#"{"error":{"reason":"unavailable","message":"The platform could not complete the request; try again shortly."}}"#;
+    write!(
+        client,
+        "HTTP/1.1 503 Unavailable\r\nContent-Type: application/json\r\n"
+    )
+    .unwrap();
+    if let Some(value) = external_ref_update {
+        write!(client, "vibe-external-ref-update: {value}\r\n").unwrap();
+    }
+    write!(
+        client,
+        "Connection: close\r\nContent-Length: {}\r\n\r\n",
+        BODY.len()
+    )
+    .unwrap();
+    client.write_all(BODY.as_bytes()).unwrap();
 }
 
 // Observe the exact Version submission, including whatever receipt field the
@@ -310,6 +352,32 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
             .chain(&mut client)
             .read_exact(&mut body)
             .unwrap();
+        if let Relay::Recovery(recovery) = &mode {
+            recovery
+                .seen
+                .lock()
+                .unwrap()
+                .push(format!("{method} {path}"));
+            for (route, change) in &recovery.before {
+                if method == "POST" && *route == path {
+                    let done = change.send();
+                    assert!(
+                        (200..300).contains(&done.status),
+                        "before {route}: {}",
+                        done.describe()
+                    );
+                }
+            }
+        }
+        if let Relay::Recovery(recovery) = &mode
+            && let Some(synthetic) = recovery.synthetic
+            && synthetic.when == SyntheticWhen::Before
+            && method == "POST"
+            && path == synthetic.route
+        {
+            write_synthetic(&mut client, synthetic.external_ref_update);
+            return;
+        }
         let source = method == "POST" && path == SOURCE;
         if source
             && let Relay::ObserveSource {
@@ -345,13 +413,15 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
             tx.try_send(serde_json::from_slice(&body).unwrap()).unwrap();
             tx.try_send(answer.json()).unwrap();
         }
-        if let Relay::LoseFirstReply(route) = mode
-            && method == "POST"
-            && path == route
-        {
+        let lose_reply = match &mode {
+            Relay::LoseFirstReply(route) => Some(*route),
+            Relay::Recovery(recovery) => recovery.lose_reply,
+            _ => None,
+        };
+        if method == "POST" && lose_reply.is_some_and(|route| route == path) {
             let upload: Value = serde_json::from_slice(&body).unwrap();
             tx.try_send(json!({
-                "request_id":upload["request_id"],
+                "request_id":upload.get("request_id").cloned().unwrap_or(Value::Null),
                 "status":answer.status,
                 "publication":answer.json()
             }))
@@ -363,9 +433,29 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
         }
         if method == "POST"
             && path == VERSIONS
-            && !matches!(mode, Relay::LoseFirstReply(_) | Relay::Static(_))
+            && !matches!(
+                &mode,
+                Relay::LoseFirstReply(_) | Relay::Recovery(_) | Relay::Static(_)
+            )
         {
             tx.try_send(serde_json::from_slice(&body).unwrap()).unwrap();
+        }
+        if let Relay::Recovery(recovery) = &mode
+            && let Some(synthetic) = recovery.synthetic
+            && synthetic.when == SyntheticWhen::AfterForward
+            && method == "POST"
+            && path == synthetic.route
+        {
+            tx.try_send(json!({"synthetic": synthetic.route, "status": answer.status}))
+                .unwrap();
+            assert!(
+                (200..300).contains(&answer.status),
+                "synthetic reply after upstream {} for {}",
+                answer.status,
+                synthetic.route
+            );
+            write_synthetic(&mut client, synthetic.external_ref_update);
+            return;
         }
         // Change only the id in one successful reply. Record that the
         // command reached this boundary so an earlier failure cannot pass.
@@ -932,7 +1022,6 @@ fn stale_static_requests_cannot_claim_a_free_name_or_use_a_replacements_held_fil
 
 #[test]
 fn deploy_never_adopts_a_different_id_during_publication() {
-    const CREATE: &str = "/v1/applications";
     for route in [CREATE, PUSHES, SOURCE, VERSIONS] {
         let vm = admin::start();
         let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
@@ -2088,3 +2177,6 @@ fn every_stored_object_and_only_those_reachable_through_both_merge_parents_arriv
     assert_eq!(stored(), expected);
     git_ok(&bare, &["fsck", "--strict"]);
 }
+
+#[path = "git_external_revision/recovery.rs"]
+mod recovery;
