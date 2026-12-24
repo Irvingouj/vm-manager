@@ -1657,7 +1657,7 @@ async fn applications() -> Result<Done, Ending> {
         if let Some(description) = &a.description {
             say!(text, "  {}", Theirs::from(&**description));
         }
-        say!(text, "  Address: {}", Theirs::from(&*a.address));
+        say!(text, "  Address: {}", kept.at().application_url(&a.address));
         if a.contributor {
             text.push_str("  You are a Contributor.\n");
         } else {

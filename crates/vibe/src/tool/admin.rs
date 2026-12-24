@@ -778,7 +778,7 @@ async fn applications(args: &ApplicationsArgs) -> Result<Done, Ending> {
         }
     }
     for application in &page.applications {
-        application_block(&mut words, application);
+        application_block(&mut words, application, kept.at());
         words.push('\n');
     }
     if let Some(next) = &page.next {
@@ -796,12 +796,16 @@ async fn applications(args: &ApplicationsArgs) -> Result<Done, Ending> {
 }
 
 /// One Application of the list, in words: a block of lines.
-fn application_block(words: &mut String, application: &AdminApplicationView<'_>) {
+fn application_block(
+    words: &mut String,
+    application: &AdminApplicationView<'_>,
+    at: Installation<'_>,
+) {
     say!(
         words,
         "{}  {}",
         Theirs::from(&*application.name),
-        Theirs::from(&*application.address)
+        at.application_url(&application.address)
     );
     if let Some(disabled) = &application.disabled {
         say!(
@@ -912,7 +916,7 @@ async fn switch(args: &SwitchArgs, switch: Switch) -> Result<Done, Ending> {
         changed,
     } = &answer;
     let serving = application.serving_version;
-    let address = Theirs::from(&*application.address);
+    let address = kept.at().application_url(&application.address);
     let mut words = String::new();
     if disable {
         let (since, by) = match &application.disabled {
@@ -2688,10 +2692,14 @@ mod application_view_tests {
         let [application] = page.applications.as_slice() else {
             unreachable!()
         };
-        application_block(&mut words, application);
+        let browser = Installation {
+            route: Route::Plain(SocketAddr::from(([127, 0, 0, 1], 80))),
+            ..at()
+        };
+        application_block(&mut words, application, browser);
         assert_eq!(
             words,
-            "shop  shop.example.test\n  disabled since 2026-01-01T00:00:00.000000Z by admin\n  serving Version 3\n  declares files (storage) write, orders (postgres) read, and 2 more\n  Contributors: Ada (u1), group devs (directory)\n  shared with 1 Group and 2 people\n  5 requests by 2 Users in the last 30 days\n"
+            "shop  http://shop.example.test/\n  disabled since 2026-01-01T00:00:00.000000Z by admin\n  serving Version 3\n  declares files (storage) write, orders (postgres) read, and 2 more\n  Contributors: Ada (u1), group devs (directory)\n  shared with 1 Group and 2 people\n  5 requests by 2 Users in the last 30 days\n"
         );
         assert_eq!(page.next.as_deref(), Some("shop"));
     }

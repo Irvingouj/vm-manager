@@ -179,8 +179,8 @@ fn in_words_it_says_where_it_is_live_and_that_only_its_contributors_see_it() {
     let flat = squashed(&text);
     let lower = flat.to_lowercase();
     assert!(
-        flat.contains(&format!("{name}.{DOMAIN}")),
-        "expected the words to give the address\n{text}"
+        flat.contains(&format!("http://{name}.{DOMAIN}:{}/", vm.address().port())),
+        "expected the Application URL with the saved loopback port\n{text}"
     );
     assert!(
         lower.contains("live") && lower.contains("version 1"),

@@ -55,6 +55,8 @@ Without the domain or the key, `docker compose` refuses to start and names the v
 echo "VIBE_BIND=0.0.0.0" >> .env
 ```
 
+The examples use HTTPS port 443. To use 8443, add `VIBE_HTTPS_PORT=8443` to `.env` and pass `--port 8443` to both `vibe admin connect-oidc` and `vibe sign-in`. Add `:8443` after the hostname in every installation URL below, including both `curl` checks (`https://api.vibe.example.com:8443/v1/installation`), the OIDC redirect (`https://auth.vibe.example.com:8443/callback`), the Application and the Dashboard.
+
 Put the certificate in `certs/`. The proxy runs as the user `65532`, so give the key to that user:
 
 ```sh
@@ -250,7 +252,7 @@ git commit -m "The first version"
 vibe deploy
 ```
 
-The Application now answers at `https://hello.vibe.example.com/`. Open it in your browser: you are its Contributor, so you can open it.
+Open the URL printed by `vibe deploy` in your browser (`https://hello.vibe.example.com/` in this example). You can open the Application because you are its Contributor.
 
 Pages, scripts, styles and images can be files instead of strings in code. Name their folder in `manifest.ts` (`static: { directory: "public" }`, and `notFound: "single-page-application"` for an application that draws its own pages in the browser), put the files in it, and `vibe deploy` sends the ones the installation does not have yet and says how many it sent. They are served at their paths (`/` is `index.html`) to the people the Application is shared with, and no code runs for them; a path with no file reaches the code as before. `vibe request` and `vibe dev` serve the same folder from your disk as it is at each request, with no rebuild. A file is at most 25 MiB, a Version at most 2,000 files and 100 MiB, and `vibe check` reports a link in the folder.
 

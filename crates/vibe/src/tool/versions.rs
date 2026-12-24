@@ -98,20 +98,15 @@ pub(super) async fn versions(args: &VersionsArgs) -> Result<Done, Ending> {
         .first()
         .map_or(0, |first| first.number.saturating_sub(1));
     let mut text = String::new();
+    let address = kept.at().application_url(&application.address);
     if list.versions.is_empty() {
         writeln!(
             text,
-            "{name} ({}) has no Version yet: vibe deploy sends the first.",
-            Theirs::from(&*application.address)
+            "{name} ({address}) has no Version yet: vibe deploy sends the first."
         )
         .ok();
     } else {
-        writeln!(
-            text,
-            "The Versions of {name} ({}), oldest first:",
-            Theirs::from(&*application.address)
-        )
-        .ok();
+        writeln!(text, "The Versions of {name} ({address}), oldest first:").ok();
     }
     for version in &list.versions {
         let mark = if Some(version.number) == serving {
@@ -227,7 +222,7 @@ pub(super) async fn go_back(args: &GoBackArgs) -> Result<Done, Ending> {
         text,
         "Version {} of {name} now serves at {}, in place of Version {}.",
         gone.serving_version,
-        Theirs::from(&*application.address),
+        kept.at().application_url(&application.address),
         gone.was
     )
     .ok();

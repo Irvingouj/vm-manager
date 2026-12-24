@@ -27,6 +27,12 @@ impl Theirs {
     }
 }
 
+impl From<String> for Theirs {
+    fn from(text: String) -> Self {
+        Self(text)
+    }
+}
+
 impl From<&str> for Theirs {
     fn from(text: &str) -> Self {
         Self(text.to_owned())

@@ -16,10 +16,14 @@
 use std::thread;
 use std::time::Duration;
 
+use blackbox::admin;
+use blackbox::api::marked_bundle;
 use blackbox::connection::{Connection, hide, setup_credential};
-use blackbox::deploy::{BUILDERS, Deployed, commit_all, deploy_with_env, init_repository};
+use blackbox::deploy::{
+    BUILDERS, DEPLOY_TIMEOUT, Deployed, commit_all, deploy_with_env, init_repository, tool_path,
+};
 use blackbox::oidc::Person;
-use blackbox::people::{bob, dana, installer};
+use blackbox::people::{administrator, alice, bob, dana, installer};
 use blackbox::project::new_project_in_repository;
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sessions::{ADA, Installation, ada, oidc_options};
@@ -194,6 +198,7 @@ fn a_deploy_of_the_template_project_goes_over_https_from_the_credential_file_alo
     let run = deploy_with_env(&machine, &project.dir, &[], &[(ca_name, ca_value.as_str())]);
     let deployed = Deployed::of(&run);
     assert_eq!(deployed.body["application"], name);
+    assert_eq!(deployed.body["address"], format!("{name}.{DOMAIN}"));
     assert_eq!(deployed.body["version"], 1);
     let seen = behind.front.settled();
     assert!(
@@ -210,6 +215,77 @@ fn a_deploy_of_the_template_project_goes_over_https_from_the_credential_file_alo
         json!(1),
         "expected the Version sent over HTTPS to serve"
     );
+}
+
+/// A correct link in the headline must not hide a bare hostname later on.
+fn assert_links(behind: &Behind, name: &str, outputs: &[String]) {
+    let host = format!("{name}.{DOMAIN}");
+    let url = format!("https://{host}:{}/", behind.port());
+    assert!(
+        outputs.iter().all(|words| words.contains(&url)
+            && words.matches(&url).count() == words.matches(&host).count()),
+        "expected every mention of {host} to be {url}:\n{}",
+        outputs.join("\n")
+    );
+}
+
+#[test]
+fn deploy_links_use_the_saved_https_port_even_when_disabled() {
+    let vm = admin::start();
+    let behind = Behind::before(vm.address());
+    let machine = Machine::new();
+    sign_in(&machine, &behind, &dana().in_groups(&[BUILDERS]));
+    let name = "deploy-links";
+    let project = new_project_in_repository(&machine, name);
+    init_repository(&project.dir);
+    commit_all(&project.dir, "first");
+    let (ca, file) = behind.ca_env();
+    let path = tool_path(&machine);
+    let deploy = || {
+        machine
+            .run_into_files(
+                &["deploy", "--project", project.dir.to_str().unwrap()],
+                &[("PATH", &path), (ca, &file)],
+                DEPLOY_TIMEOUT,
+            )
+            .ok_text()
+    };
+    let live = deploy();
+    admin::disable_ok(&vm, name);
+    let disabled = deploy();
+    assert!(disabled.contains("disabled"), "{disabled}");
+    assert_links(&behind, name, &[live, disabled]);
+}
+
+#[test]
+fn application_commands_link_to_the_application_and_keep_json_hostnames() {
+    let vm = admin::start_with_board();
+    let behind = Behind::before(vm.address());
+    let machine = Machine::new();
+    sign_in(&machine, &behind, &alice());
+    let host = format!("board.{DOMAIN}");
+    let api = vm.api_as(&alice());
+    assert_eq!(api.application("board")["address"], host);
+    api.send_bundle("board", &marked_bundle("two"))
+        .expect_status(201);
+    for command in ["show", "versions"] {
+        let json = through_the_front(&machine, &behind, &[command, "board", "--json"]);
+        assert_eq!(json["address"], host, "{json}");
+    }
+    let admin = Machine::new();
+    sign_in(&admin, &behind, &administrator());
+    let outputs = [
+        (&machine, &["applications"][..]),
+        (&machine, &["show", "board"]),
+        (&machine, &["versions", "board"]),
+        (&machine, &["share", "board", "--user", "bob"]),
+        (&machine, &["go-back", "board"]),
+        (&admin, &["admin", "applications"]),
+        (&admin, &["admin", "disable", "board"]),
+        (&admin, &["admin", "enable", "board"]),
+    ]
+    .map(|(who, args)| run(who, &behind, args).ok_text());
+    assert_links(&behind, "board", &outputs);
 }
 
 /// Waits until `running` has printed a complete line holding `needle`, at

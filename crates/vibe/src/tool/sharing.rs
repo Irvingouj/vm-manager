@@ -378,7 +378,7 @@ fn shown(kept: &Kept, application: &ApplicationView<'_>) -> String {
         text,
         "{} ({})",
         Theirs::from(&*application.name),
-        Theirs::from(&*application.address)
+        kept.at().application_url(&application.address)
     )
     .ok();
     if let Some(description) = application.description.as_deref().filter(|d| !d.is_empty()) {
@@ -481,7 +481,7 @@ async fn change(change: Change, args: &Changed) -> Result<Done, Ending> {
     text.push_str(&visible_to_words(
         &kept,
         name,
-        &Theirs::from(address),
+        &kept.at().application_url(address),
         contributors,
         shared_with,
     ));
@@ -680,12 +680,18 @@ mod tests {
     /// and told in these words.
     #[test]
     fn an_application_is_read_as_the_apis_type_and_told() {
-        let kept = kept();
+        let kept = Kept {
+            route: Route::Https {
+                port: 443,
+                resolve: None,
+            },
+            ..kept()
+        };
         let application: ApplicationView<'static> =
             shaped(kept.at(), application_wire()).unwrap_or_else(|_| unreachable!());
         assert_eq!(
             shown(&kept, &application),
-            "shop (shop.example.test)\n  Sells\n  Serving: Version 2\n  You are one of its Contributors.\n  Contributors:\n    Ada <a@b.test> (u1)\n  Shared with:\n    group g (directory)\n    everyone who can sign in to example.test\n"
+            "shop (https://shop.example.test/)\n  Sells\n  Serving: Version 2\n  You are one of its Contributors.\n  Contributors:\n    Ada <a@b.test> (u1)\n  Shared with:\n    group g (directory)\n    everyone who can sign in to example.test\n"
         );
         let mut disabled = application_wire();
         disabled["disabled"] = json!({"since": "2026-01-01T00:00:00.000000Z", "by": "admin"});
