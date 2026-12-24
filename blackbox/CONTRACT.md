@@ -6083,3 +6083,42 @@ on `PATH` or in a standard installation directory, then the existing
 unpacked cache. Stop there without creating a cache or downloading.
 The test must run by itself with a cold cache and only Postgres 18 on
 `PATH`, regardless of which other test files have run.
+
+## The reference Application: incident-board
+
+For “The eight-step demonstration, the reference Application, and the
+agent trial”, use the same Application locally and on the installation.
+The following example interface and layout were chosen by the agent.
+
+Start with `vibe new incident-board`. Use `vibe pull devops` for the
+shared database and `vibe generate` for the own database migration.
+The repository supplies the Application sources and local test rows in
+`blackbox/fixtures/reference/incident-board/`. Keep the generated project
+settings, SDK and pulled structure from the real commands. The Manifest
+declares only `devops`, a Postgres Resource with read access. Notes live
+in the own database. Both databases are used as the signed-in User.
+
+- `GET /` and `GET /incidents` return `200` and JSON `{ "incidents": [...] }`.
+  Each open incident has its `id`, `title` and `notes` (an array of
+  `{ "id": number, "body": string }`). Closed incidents are absent.
+- `POST /notes` accepts JSON `{ "incidentId": number, "body": string }`
+  for an open incident. It returns `201` and the note with its generated
+  `id` and `body`. `POST /notes/<id>` with `{ "body": string }` returns
+  `200` and the updated note. A later read shows it on that incident only.
+- `GET /notes/<id>/history` returns the SDK's Change history as JSON.
+  A create followed by an edit shows the two changes, the old and new
+  values and the responsible User.
+- Every route first checks access to the relevant open incidents through
+  `ctx.user().db("devops")`. A User without a Grant gets the SDK's `403`
+  with `refusal.reason` `no-grant`, including on a direct note or history
+  request. No note is written or disclosed on refusal. A missing or closed
+  incident or an unavailable note gives `404` to an authorized User.
+  Malformed JSON, a missing field, a nonpositive or noninteger incident
+  id, or a blank or non-string body gives `400` to an authorized User
+  and leaves the notes unchanged.
+
+The local run uses distinct test rows, a granted test User and `outsider`.
+Deployment uses the actual shared database and starts with no local notes.
+The reference Application has no special routes to simulate other Users,
+forge Trusted context or reach undeclared Resources. Exercise those cases
+separately in the same demonstration.
