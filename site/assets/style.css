@@ -224,7 +224,8 @@ img, video { max-width: 100%; height: auto; }
 .results .r-page { color: var(--ink-3); font-weight: 400; }
 .results .r-text { display: block; color: var(--ink-2); font-size: 0.82rem; line-height: 1.45; }
 .results mark { background: none; color: var(--accent); font-weight: 700; }
-.results p { margin: 0; padding: 0.75rem 0.85rem; color: var(--ink-3); font-size: 0.9rem; }
+.results[role="status"]:empty { border: 0; box-shadow: none; }
+.results[role="status"]:not(:empty) { padding: 0.75rem 0.85rem; color: var(--ink-2); overflow-wrap: anywhere; }
 
 .docs .toplinks { margin-left: 0; }
 .docs-grid {
