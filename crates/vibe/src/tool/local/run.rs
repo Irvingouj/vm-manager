@@ -74,6 +74,7 @@ use crate::user::{ProviderGroup, User};
 
 /// Where a local command works, and how it names itself.
 pub(super) struct Base<'a> {
+    pub frontend: super::frontend::Mode,
     pub project: &'a Path,
     /// The command's own folder in `TMPDIR`.
     pub own: &'a Path,
@@ -690,7 +691,7 @@ pub(super) async fn bring_up(
     progress.set(Stage::Standins);
     let (standins, storages) = standins_of(base, pg, live, file, kinds, start, &mut said).await?;
 
-    let manifest = match manifest {
+    let mut manifest = match manifest {
         Some(manifest) if found.problems.is_empty() => manifest,
         _ => {
             return Err(match check::report(found, "") {
@@ -704,6 +705,9 @@ pub(super) async fn bring_up(
     // The static folder is refused here as `vibe check` refuses it, and
     // read again at each request (blackbox/CONTRACT.md, "Static files: The
     // local run").
+    if matches!(base.frontend, super::frontend::Mode::Vite { .. }) {
+        manifest.static_files = None;
+    }
     if let Some(wanted) = &manifest.static_files {
         folder_now(base.project, wanted)
             .await

@@ -48,6 +48,7 @@ macro_rules! put {
 mod control;
 mod dev;
 mod download;
+mod frontend;
 mod page;
 mod path;
 mod postgres;
@@ -162,6 +163,9 @@ pub struct RequestArgs {
 /// `vibe dev`.
 #[derive(clap::Args)]
 pub struct DevArgs {
+    /// Run the project's trusted Vite installation against browser/ instead of static files.
+    #[arg(long)]
+    pub vite: bool,
     /// The port to listen on, on 127.0.0.1 and ::1 only (1 to 65535).
     #[arg(long, default_value_t = 7480, allow_negative_numbers = true,
           value_parser = clap::value_parser!(u16).range(1..=65535))]
@@ -439,6 +443,7 @@ impl Command<'_> {
 
     fn base<'a>(&'a self, project: &'a Path, own: &'a Path) -> Base<'a> {
         Base {
+            frontend: frontend::Mode::Static,
             project,
             own,
             who: self.who,

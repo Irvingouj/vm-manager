@@ -17,6 +17,11 @@ Use `--vite` only in a trusted project: the installed frontend tools run
 as your local account. Edit `browser/` and watch the page update at the
 same address. Vite can reload the page when a module does not accept a hot
 update. No build or `public/` is needed. Keep API routes under `/api/`.
+The live server uses the starter's browser files, not a custom Vite config,
+`.env` files or arbitrary filesystem imports. Use relative imports within
+`browser/` and simple file names (letters, digits, `_`, `-` and `.`).
+For a page that needs other Vite features or package resolution, preview
+the production build with plain `vibe dev`.
 
 Vite follows `import("./message")` and
 `new Worker(new URL("./worker.ts", import.meta.url), …)` to build separate

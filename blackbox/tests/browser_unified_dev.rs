@@ -366,7 +366,9 @@ fn frontend_requests_obey_local_gates_and_cannot_read_private_files_or_proxy_els
     let seen = Arc::clone(&contacted);
     let other = Acceptor::start(move |mut stream| {
         seen.store(true, Ordering::SeqCst);
-        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .ok();
     });
     for prefix in ["http://", "//"] {
         let _ = browser.get(&format!("{prefix}{}/visible.ts", other.address()));

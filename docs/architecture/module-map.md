@@ -136,7 +136,7 @@ The modules `open`, `application_name`, `boundary` and `task` are `vibe-protocol
 - `ingress`: `request` identifies an HTTP request, asks `runner::admission` for access, then checks the method, body bound and static files before preparing a handler. `response` frames HTTP answers and transfers stream ownership. `job` uses the same admission and maps typed outcomes to settlement. Both paths account for work given to code.
 - `dashboard`: the Dashboard at `dashboard.<domain>`.
 - `hosts`: the request service the server drives: a request's host names a surface, and that surface's axum router answers it. The API's, the Dashboard's, the sign-in address's and step 4's `/_vm/session` routers answer every path themselves (the API's an unknown path with its own `404`); what none of them has falls to `ingress` only for the Applications' addresses. `recorded` writes one request record around either an HTTP handler or a typed Job dispatch.
-- `server`: the listening socket and the connections.
+- `server`: the listening socket and the connections. Only the opted-in local front enables upgrades. A hot-update tunnel retains the same connection slot, lifetime and shutdown signal.
 - `scheduler`: the installation's bounded Job workers. Revalidate the original sign-in and pass a borrowed `jobs::Dispatch` to `hosts::job`. Settle the typed result while retaining ownership of the claim.
 - `platform`: load shared dependencies and assemble execution. `installation` owns the listener, administrator follower, Usage writer and Scheduler. `local` binds stand-ins, Grants and Version loading to the project's private database.
 - `tool`: the Builder's command-line tool. The root clap command flattens `ToolCommand`. Each leaf selects its operation and output together. `Output::run` owns the runtime and final printing. `check::Checks` reads the Manifest, then finishes the Resource, migration, type, load and static file checks for both commands. `deploy` supplies the Git check, Application lookup, Resource pulls and final checks for data loss and migration continuity. Only its private `Ready` can be sent.
@@ -181,6 +181,7 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | Waiting for a thing outside the program (a look, a pause, a look) | `wait` |
 | The tool's exit codes by name | `tool::Exit` |
 | The beginning `vibe request` and `vibe local reset` share | `tool::local::open_alone` |
+| The optional Vite process, private socket and browser request policy | `tool::local::frontend` and its embedded `frontend.mjs` |
 | Driving a hyper client connection beside its answer | `http_drive::until_answered` |
 | An HTTP/1.1 client call's handshake, TLS and bounded body | `client` |
 | Postgres's identifier limit, 63 bytes | `vibe_protocol::identifier::IDENTIFIER_BYTES`, re-exported as `platform_db::IDENTIFIER_BYTES` |

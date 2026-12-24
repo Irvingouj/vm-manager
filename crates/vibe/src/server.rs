@@ -101,6 +101,9 @@ pub struct Tls {
 /// body the program has in hand, streamed for a body the host itself feeds
 /// (blackbox/CONTRACT.md, "What an Application is handed").
 pub trait Handler: Send + Sync + 'static {
+    fn upgrades(&self) -> bool {
+        false
+    }
     /// The body of its answers: [`Sent`] for the handlers that hold one, the
     /// boxed body of axum's for [`Hosts`].
     type Body: hyper::body::Body<Data = Bytes, Error: Into<Box<dyn std::error::Error + Send + Sync>>>
@@ -349,6 +352,34 @@ impl<IO: AsyncWrite + Unpin + SocketOf> AsyncWrite for ResetOnCut<IO> {
     }
 }
 
+/// One handoff per HTTP/1 connection. The connection still owns both
+/// sockets, its admission place, shutdown signal and lifetime limit.
+#[derive(Clone, Default)]
+pub struct Tunnel(Arc<parking_lot::Mutex<Option<Bridge>>>);
+
+struct Bridge {
+    browser: hyper::upgrade::OnUpgrade,
+    upstream: hyper::upgrade::Upgraded,
+}
+
+impl Tunnel {
+    pub fn connect(&self, browser: hyper::upgrade::OnUpgrade, upstream: hyper::upgrade::Upgraded) {
+        *self.0.lock() = Some(Bridge { browser, upstream });
+    }
+
+    async fn relay(&self) {
+        let bridge = self.0.lock().take();
+        if let Some(Bridge { browser, upstream }) = bridge
+            && let Ok(browser) = browser.await
+        {
+            // Fixed-size buffers, backpressure in both directions.
+            tokio::io::copy_bidirectional(&mut TokioIo::new(browser), &mut TokioIo::new(upstream))
+                .await
+                .ok();
+        }
+    }
+}
+
 impl<H: Handler> Connection<H> {
     /// Serves HTTP/1.1 on `io` until the client is done, the connection's
     /// time is over, the server stops, or a body being sent is ended early.
@@ -358,16 +389,23 @@ impl<H: Handler> Connection<H> {
     /// no byte, a client gone) is closed with a **reset**
     /// ([`ResetOnCut`]), which reaches the client at once. Every other
     /// ending is as it was.
-    async fn serve<S>(mut self, io: S, cut: Arc<AtomicBool>)
+    async fn serve<S>(self, io: S, cut: Arc<AtomicBool>)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let handler = self.handler;
+        let tunnel = handler.upgrades().then(Tunnel::default);
+        let handoff = tunnel.clone();
         // The handler hears about the connection through this pair: a body
         // it sends as a stream marks itself here, and asks for the
         // connection to end (`cut`) when it must be ended early.
         let sent::SentPair { control, watch } = sent::pair();
         let service = service_fn(move |mut request: Request<Incoming>| {
+            if let Some(slot) = &handoff
+                && request.headers().contains_key(hyper::header::UPGRADE)
+            {
+                request.extensions_mut().insert(slot.clone());
+            }
             request.extensions_mut().insert(control.clone());
             let handler = Arc::clone(&handler);
             async move { Ok::<_, Infallible>(handler.handle(request).await) }
@@ -377,6 +415,37 @@ impl<H: Handler> Connection<H> {
             .timer(TokioTimer::new())
             .header_read_timeout(self.header_read);
         let connection = builder.serve_connection(TokioIo::new(io), service);
+        let life = Lifetime {
+            stopped: self.stopped,
+            connection_limit: self.connection_limit,
+            watch,
+            cut,
+            tunnel,
+        };
+        if life.tunnel.is_some() {
+            life.drive(connection.with_upgrades(), |c| c.graceful_shutdown())
+                .await;
+        } else {
+            life.drive(connection, |c| c.graceful_shutdown()).await;
+        }
+    }
+}
+
+struct Lifetime {
+    stopped: watch::Receiver<bool>,
+    connection_limit: Duration,
+    watch: sent::SentWatch,
+    cut: Arc<AtomicBool>,
+    tunnel: Option<Tunnel>,
+}
+
+impl Lifetime {
+    async fn drive<C: Future<Output = Result<(), hyper::Error>>>(
+        mut self,
+        connection: C,
+        shutdown: impl FnOnce(std::pin::Pin<&mut C>),
+    ) {
+        let watch = self.watch;
         tokio::pin!(connection);
         // One connection's life: `connection_limit` while nothing is being
         // sent. The time a body was being sent is not counted, and after the
@@ -401,7 +470,7 @@ impl<H: Handler> Connection<H> {
         loop {
             let mut stopping = false;
             tokio::select! {
-                _ = connection.as_mut() => return,
+                _ = connection.as_mut() => break,
                 // Fires when the server stops (or the signal's sender is
                 // gone, which only happens when the server is ending).
                 _ = self.stopped.wait_for(|stopped| *stopped) => {
@@ -415,7 +484,7 @@ impl<H: Handler> Connection<H> {
                     // window never took (blackbox/CONTRACT.md, "What an
                     // Application is handed"). A graceful close would leave
                     // its end behind those bytes.
-                    cut.store(true, Ordering::SeqCst);
+                    self.cut.store(true, Ordering::SeqCst);
                     return;
                 }
                 _ = stream_begins.wait_for(|streaming| *streaming), if !sending => {
@@ -437,9 +506,16 @@ impl<H: Handler> Connection<H> {
             if stopping {
                 // The server stops: the request it serves is finished, and
                 // no more are taken on this connection.
-                connection.as_mut().graceful_shutdown();
+                shutdown(connection.as_mut());
                 connection.as_mut().await.ok();
                 return;
+            }
+        }
+        if let Some(slot) = self.tunnel {
+            tokio::select! {
+                _ = self.stopped.wait_for(|stopped| *stopped) => {}
+                _ = &mut life => {}
+                () = slot.relay() => {}
             }
         }
     }

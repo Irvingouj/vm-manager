@@ -75,6 +75,7 @@ use super::super::wire::{Report, Rest};
 use super::super::{Done, Ending, Exit, json_line};
 use super::Start;
 use super::control::{self, ControlSecret};
+use super::frontend::{self, Mode};
 use super::page::{self, COOKIE as TEST_USER_COOKIE};
 use super::postgres::{self, Local, LocalProblem, Programs, StateFailed};
 use super::run::{self, Base, Brought, Held, Live, Pg, Size};
@@ -123,6 +124,8 @@ const SLOW_LOOK: Duration = Duration::from_millis(50);
 /// The largest form posted to the page.
 const FORM_BYTES: usize = 64 * 1024;
 
+pub(super) const HTML_MIME: &str = "text/html";
+
 /// The longest a body sent to the local run's own paths may take to come.
 const BODY_WAIT: Duration = Duration::from_secs(30);
 
@@ -157,6 +160,7 @@ struct State {
 /// Why `vibe dev` stops.
 #[derive(Clone, Copy)]
 enum Why {
+    Frontend,
     Signal,
     OutputClosed,
 }
@@ -199,6 +203,7 @@ struct Ctx<'a> {
 
 /// What answers every request. See the module's text.
 struct Front {
+    frontend: Option<frontend::Endpoint>,
     project: Arc<Path>,
     port: u16,
     json: bool,
@@ -252,7 +257,10 @@ pub(in super::super) async fn dev(args: &DevArgs) -> Result<Done, Ending> {
         limit: DEFAULT_TIMEOUT,
     };
     let progress = Progress::new(Stage::Node);
-    let base = command.base(&project, &own.path);
+    let mut base = command.base(&project, &own.path);
+    if args.vite {
+        base.frontend = Mode::Vite { port: args.port };
+    }
     let started = match signals
         .within(DEFAULT_TIMEOUT, start(&base, &progress, &held))
         .await
@@ -270,6 +278,7 @@ pub(in super::super) async fn dev(args: &DevArgs) -> Result<Done, Ending> {
         }
     };
     let Started {
+        frontend,
         programs,
         pg,
         live,
@@ -290,6 +299,7 @@ pub(in super::super) async fn dev(args: &DevArgs) -> Result<Done, Ending> {
     let (lines_tx, lines_rx) = mpsc::channel(LINES);
     let looking = seen != Look::TooMany;
     let front = Arc::new(Front {
+        frontend: frontend.as_ref().map(frontend::Process::endpoint),
         project: Arc::from(project.as_path()),
         port: args.port,
         json,
@@ -304,7 +314,7 @@ pub(in super::super) async fn dev(args: &DevArgs) -> Result<Done, Ending> {
         jobs: jobs_tx,
         lines: lines_tx,
         looking: AtomicBool::new(looking),
-        served: parking_lot::RwLock::new(served_of(&brought)),
+        served: parking_lot::RwLock::new(served_of(&brought, base.frontend)),
     });
     let (stop, _) = watch::channel(None::<Why>);
     let mut listening = front.line(
@@ -343,6 +353,7 @@ pub(in super::super) async fn dev(args: &DevArgs) -> Result<Done, Ending> {
         };
         let mut stopped = stop.subscribe();
         tokio::join!(
+            supervise(frontend, &stop),
             stopper(&mut signals, &stop),
             server::serve_until(listeners, Arc::clone(&front), limits, None, async move {
                 drop(stopped.wait_for(Option::is_some).await);
@@ -366,12 +377,22 @@ pub(in super::super) async fn dev(args: &DevArgs) -> Result<Done, Ending> {
     drop(front);
     drop(own);
     match *stop.borrow() {
+        Some(Why::Frontend) => Err(frontend::failed()),
         Some(Why::OutputClosed) => Err(Ending::new(
             Exit::Failed,
             "output-closed",
             "vibe dev could not write its output, so it stopped, with everything it started".into(),
         )),
         _ => Ok(Done::printed()),
+    }
+}
+
+async fn supervise(process: Option<frontend::Process>, stop: &watch::Sender<Option<Why>>) {
+    let Some(process) = process else { return };
+    let mut stopped = stop.subscribe();
+    tokio::select! {
+        _ = stopped.wait_for(Option::is_some) => {}
+        () = process.ended() => { stop.send_replace(Some(Why::Frontend)); }
     }
 }
 
@@ -419,6 +440,7 @@ fn already_running(address: &str) -> Ending {
 
 /// What starting did.
 struct Started {
+    frontend: Option<frontend::Process>,
     programs: Programs,
     pg: Pg,
     live: Live,
@@ -466,15 +488,17 @@ async fn start(base: &Base<'_>, progress: &Progress, held: &Held) -> Result<Star
             run::bring_up(base, &pg, &live, &file, &packages, progress, Start::Resume).await?;
         // The look leaves out the static folder, which the Manifest names:
         // known only now.
-        let seen = match served_of(&brought) {
+        let seen = match served_of(&brought, base.frontend) {
             Some(served) => look_at(base.project, Some(served)).await.look,
             None => seen,
         };
-        Ok::<_, Ending>((brought, seen))
+        let frontend = frontend::start(base).await?;
+        Ok::<_, Ending>((brought, seen, frontend))
     }
     .await;
     match brought {
-        Ok((brought, seen)) => Ok(Started {
+        Ok((brought, seen, frontend)) => Ok(Started {
+            frontend,
             programs,
             pg,
             live,
@@ -722,7 +746,10 @@ enum DevEvent<'a> {
 
 /// The static folder `brought` serves from the disk, by its path beneath the
 /// project.
-fn served_of(brought: &Brought) -> Option<std::path::PathBuf> {
+fn served_of(brought: &Brought, mode: Mode) -> Option<std::path::PathBuf> {
+    if matches!(mode, Mode::Vite { .. }) {
+        return Some("browser".into());
+    }
     brought
         .static_files
         .as_ref()
@@ -877,8 +904,17 @@ impl Front {
         Ok(Session { pg, live })
     }
 
+    fn mode(&self) -> Mode {
+        if self.frontend.is_some() {
+            Mode::Vite { port: self.port }
+        } else {
+            Mode::Static
+        }
+    }
+
     fn base<'a>(&'a self, ctx: &Ctx<'a>, who: &'a Who) -> Base<'a> {
         Base {
+            frontend: self.mode(),
             project: &self.project,
             own: ctx.own,
             who,
@@ -940,7 +976,7 @@ impl Front {
             .last
             .as_ref()
             .filter(|_| state.failed.is_none())
-            .and_then(served_of);
+            .and_then(|b| served_of(b, self.mode()));
         if *self.served.read() == wanted {
             return;
         }
@@ -1519,8 +1555,8 @@ impl Front {
                 && request.headers().get_all(ACCEPT).iter().any(|a| {
                     a.as_bytes()
                         .to_ascii_lowercase()
-                        .windows(9)
-                        .any(|w| w == b"text/html")
+                        .windows(HTML_MIME.len())
+                        .any(|w| w == HTML_MIME.as_bytes())
                 });
             if page_wanted {
                 let target = request.uri().path_and_query().map_or("/", |p| p.as_str());
@@ -1536,6 +1572,13 @@ impl Front {
             }
             return page::no_user(address).map(Sent::from);
         };
+        if let Some(endpoint) = &self.frontend
+            && request.uri().path() != "/api"
+            && !request.uri().path().starts_with("/api/")
+        {
+            drop(state);
+            return endpoint.answer(request, address).await.map(Sent::from);
+        }
         let (mut parts, body) = request.into_parts();
         // The static folder as it is now, refused or not, for every request
         // (blackbox/CONTRACT.md, "Static files: The local run").
@@ -1589,6 +1632,10 @@ impl Front {
 }
 
 impl Handler for Front {
+    fn upgrades(&self) -> bool {
+        self.frontend.is_some()
+    }
+
     type Body = Sent;
 
     fn handle(&self, request: Request<Incoming>) -> impl Future<Output = Response<Sent>> + Send {

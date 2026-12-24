@@ -219,6 +219,7 @@ Keep the project running on this machine and serve it to your browser at http://
 Usage: vibe dev [OPTIONS]
 
 Options:
+      --vite               Run the project's trusted Vite installation against browser/ instead of static files
       --port <PORT>        The port to listen on, on 127.0.0.1 and ::1 only (1 to 65535) [default: 7480]
       --project <PROJECT>  The project; without it, the current directory
       --json               Print exactly one JSON object on standard output
