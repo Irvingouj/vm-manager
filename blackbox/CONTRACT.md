@@ -5968,3 +5968,16 @@ address from service immediately (ADR 0016) leaves the name reserved.
   files in either scope, Secrets, Jobs or sessions. Keep Operation log
   entries readable by administrators across deletion, expiry and reuse.
   Shared Resources and external repositories are outside the cleanup.
+- The MCP tool `vibe_delete` requires the same explicit confirmation on
+  each call. Missing or different names are refused. A successful call
+  cannot confirm a later one, and repeating it while deleted cannot
+  extend retention. `vibe_admin_restore` is unavailable through MCP.
+- An upgrade from own database form 4 to form 5 preserves a retained
+  Application's deadline, data and Change history. After restoration,
+  new writes continue to produce Change history.
+- When claiming an expired Application for cleanup, disable login and clear the passwords of
+  the expired own database's runtime, platform and migration roles if
+  present. A busy database must not keep accepting fresh logins while
+  cleanup retries. Repeat this check before name release, even after an
+  interrupted cleanup dropped the database. Leave unrelated roles and
+  active Applications alone.

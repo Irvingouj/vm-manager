@@ -10,8 +10,9 @@ use blackbox::dashboard::Dashboard;
 use blackbox::history::{self, APP};
 use blackbox::history_op::{changes_of, history_call};
 use blackbox::logs::{from_to, go_back};
+use blackbox::out_of_reach::{self, platform_role};
 use blackbox::own_database::{
-    Own, OwnDatabase, assert_ok, literal, own_execute, version_body_with_migrations,
+    Own, OwnDatabase, assert_ok, ident, literal, own_execute, version_body_with_migrations,
 };
 use blackbox::people::{administrator, alice, bob, carol, installer};
 use blackbox::project::checked_project;
@@ -377,6 +378,21 @@ fn a_busy_own_database_keeps_the_name_reserved_until_cleanup_can_retry() {
     holder.batch("BEGIN");
     delete(&own.api(), APP);
     let vm = restart_after_expiry(own.vm, APP);
+    let instance = db.instance();
+    let dropping = format!(
+        "SELECT 1 FROM pg_stat_activity WHERE state='active'
+         AND query ILIKE 'DROP DATABASE%' AND strpos(query, {}) > 0",
+        literal(&db.name)
+    );
+    wait::until(
+        "cleanup attempting to drop the busy own database",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || instance.value(&dropping),
+    );
+    let remaining = remaining_logins(&db);
+    assert_eq!(holder.value("SELECT 1").as_deref(), Some("1"));
+    assert!(remaining.is_empty(), "while DROP is blocked: {remaining:?}");
     // Span a Postgres DROP DATABASE wait (normally five seconds). The
     // fixture's session owns no locks on the platform database.
     wait::rounds(6, Duration::from_secs(1), |_| {
@@ -396,6 +412,96 @@ fn a_busy_own_database_keeps_the_name_reserved_until_cleanup_can_retry() {
     drop(holder);
     replace(&vm, APP);
     assert!(OwnDatabase::find(vm.platform(), APP).is_none());
+}
+
+fn database_roles(db: &OwnDatabase) -> [String; 3] {
+    [db.runtime.clone(), platform_role(db), db.owner.clone()]
+}
+
+// Report only the two flags, never the stored credential.
+fn remaining_logins(db: &OwnDatabase) -> Vec<String> {
+    let instance = db.instance();
+    database_roles(db)
+        .into_iter()
+        .filter_map(|role| {
+            instance.value(&format!(
+                "SELECT rolname || ': login=' || rolcanlogin::text ||
+                    ', password present=' || (rolpassword IS NOT NULL)::text
+             FROM pg_authid WHERE rolname={} AND (rolcanlogin OR rolpassword IS NOT NULL)",
+                literal(&role)
+            ))
+        })
+        .collect()
+}
+
+fn assert_live_roles(db: &OwnDatabase) {
+    let instance = db.instance();
+    for role in database_roles(db) {
+        let ready = instance.value(&format!(
+            "SELECT rolcanlogin::text || ',' || (rolpassword IS NOT NULL)::text
+             FROM pg_authid WHERE rolname={}",
+            literal(&role)
+        ));
+        assert_eq!(
+            ready.as_deref(),
+            Some(if role == db.owner {
+                "false,false"
+            } else {
+                "true,true"
+            }),
+            "{role}"
+        );
+    }
+}
+
+#[test]
+fn expiry_closes_only_the_retired_applications_roles_with_limited_platform_privileges() {
+    let own = out_of_reach::start();
+    let expired = own.install(APP, &history::history_standard());
+    let live = own.install("neighbour", &history::history_standard());
+    assert_live_roles(&expired);
+    assert_live_roles(&live);
+    let insert = own_execute("user", "INSERT INTO things(title) VALUES ('live')");
+    assert_ok(&own.one(&bob(), "neighbour", &insert).1, "before expiry");
+    assert_eq!(history::history(&live).len(), 1);
+    delete(&own.api(), APP);
+    let own = Own {
+        vm: restart_after_expiry(own.vm, APP),
+    };
+    replace(&own.vm, APP);
+    let remaining = remaining_logins(&expired);
+    assert_live_roles(&live);
+    assert_eq!(own.serving(&bob(), "neighbour"), 1);
+    assert_ok(&own.one(&bob(), "neighbour", &insert).1, "after expiry");
+    assert_eq!(live.column("SELECT count(*) FROM things"), ["2"]);
+    assert_eq!(history::history(&live).len(), 2);
+    assert!(remaining.is_empty(), "at name reuse: {remaining:?}");
+}
+
+// Model an interrupted cleanup that dropped this fixture's own database
+// while its roles still had credentials. Only touch roles that still exist.
+fn restart_with_stale_logins(vm: Vm, db: &OwnDatabase) -> Vm {
+    let stopped = kill(vm);
+    let instance = db.instance();
+    assert!(
+        instance
+            .value(&format!(
+                "SELECT 1 FROM pg_database WHERE datname={}",
+                literal(&db.name)
+            ))
+            .is_none()
+    );
+    for role in database_roles(db) {
+        if db.role_exists(&role) {
+            db.set_known_password(&role);
+            instance.batch(&format!("ALTER ROLE {} LOGIN", ident(&role)));
+            assert_eq!(instance.value(&format!(
+                "SELECT rolcanlogin AND rolpassword IS NOT NULL FROM pg_authid WHERE rolname={}",
+                literal(&role)
+            )).as_deref(), Some("t"));
+        }
+    }
+    stopped.start()
 }
 
 #[test]
@@ -474,7 +580,7 @@ fn interrupted_batches_preserve_the_reservation_and_leave_the_replacement_alone(
         Duration::from_millis(100),
         || sql.value("SELECT removed FROM fixture_batches"),
     );
-    let vm = vm.restart();
+    let vm = restart_with_stale_logins(vm, &db);
     assert_eq!(
         sql.value("SELECT removed FROM fixture_batches").as_deref(),
         Some("32")
@@ -521,6 +627,11 @@ fn interrupted_batches_preserve_the_reservation_and_leave_the_replacement_alone(
     );
     sql.batch("DROP TRIGGER fixture_pause ON versions");
     replace(&vm, APP);
+    let remaining = remaining_logins(&db);
+    assert!(
+        remaining.is_empty(),
+        "after interrupted cleanup: {remaining:?}"
+    );
     assert!(sql.value("SELECT 1 FROM versions").is_none());
     assert_eq!(sql.value(&quarantined).as_deref(), Some("300"));
     assert!(

@@ -515,6 +515,7 @@ pub struct SwitchArgs {
 
 #[derive(clap::Args)]
 pub struct DeleteArgs {
+    /// The Application whose name the Builder must confirm.
     #[arg(value_parser = any_application_name)]
     pub application: ApplicationName,
     /// Repeat the exact Application name after asking the Builder.

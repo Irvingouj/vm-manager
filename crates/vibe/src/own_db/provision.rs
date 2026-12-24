@@ -13,8 +13,8 @@ use crate::credentials::{
 use crate::executor::{Repair, RuntimeLogin};
 use crate::log;
 use crate::platform_db::{
-    Client, Connection, DbError, FromRow, Ident, Literal, PlatformDatabase, SearchPath, Verbatim,
-    sql, statement_timeout,
+    Client, Connection, DbError, FromRow, Ident, Literal, PlatformDatabase, SearchPath,
+    Transaction, Verbatim, sql, statement_timeout,
 };
 
 use super::known::{FACTS, Facts, Known, Names, REPLACEMENT_EVERY, Secret};
@@ -76,6 +76,24 @@ impl RuntimeLogin for RestoreLogin {
     }
 }
 
+/// Serialize every write that can enable a login or install a password
+/// with the worker marking this immutable Application id as retiring.
+/// A repair already in progress finishes first; a late one cannot reopen it.
+async fn lock_for_login(tx: &Transaction<'_>, number: i64) -> Result<(), DbError> {
+    let found = tx
+        .query_opt(
+            "SELECT id FROM applications WHERE id = $1 AND NOT retiring FOR SHARE",
+            &[&number],
+        )
+        .await?;
+    if found.is_none() {
+        return Err(DbError::unexpected(
+            "own database no longer accepts login changes",
+        ));
+    }
+    Ok(())
+}
+
 impl RestoreLogin {
     async fn restore(&self, deadline: Instant) -> Result<(), Problem> {
         let [verifier] =
@@ -94,6 +112,7 @@ impl RestoreLogin {
                 transaction
                     .batch_execute(statement_timeout(remaining).sql())
                     .await?;
+                lock_for_login(&transaction, self.known.number).await?;
                 transaction
                     .batch_execute(
                         sql!(
@@ -295,6 +314,7 @@ impl OwnDatabases {
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
+                lock_for_login(&transaction, names.number).await?;
                 for (role, verifier) in [
                     (&names.platform, &platform_verifier),
                     (&names.runtime, &runtime_verifier),
@@ -319,6 +339,7 @@ impl OwnDatabases {
     pub(super) fn names(&self, number: i64) -> Result<Names, Problem> {
         let database = format!("{}_app_{number}", self.prefix);
         let names = Names {
+            number,
             platform: format!("{database}_platform"),
             owner: format!("{database}_owner"),
             runtime: format!("{database}_runtime"),
@@ -515,6 +536,7 @@ impl OwnDatabases {
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
+                lock_for_login(&transaction, number).await?;
                 // Two at once take turns here.
                 transaction
                     .execute(
@@ -890,6 +912,7 @@ impl OwnDatabases {
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
+                lock_for_login(&transaction, names.number).await?;
                 let until: Timestamp = transaction
                     .query_one(
                         "SELECT pg_catalog.clock_timestamp() + $1::pg_catalog.interval AS until",
@@ -985,6 +1008,83 @@ log::record_type! {
 }
 
 impl OwnDatabases {
+    /// Close logins in the first claim, before a busy database can delay
+    /// DROP. The claim and all role changes roll back together on failure.
+    pub(crate) async fn close_claimed_roles(
+        &self,
+        tx: &Transaction<'_>,
+        number: i64,
+    ) -> Result<(), DbError> {
+        let names = self
+            .names(number)
+            .map_err(|_| DbError::unexpected("invalid own database identity"))?;
+        let database = tx
+            .query_opt(
+                "SELECT pg_catalog.pg_get_userbyid(datdba)::text AS owner
+                   FROM pg_catalog.pg_database WHERE datname = $1",
+                &[&names.database],
+            )
+            .await?;
+        if let Some(row) = database
+            && row.try_get::<_, &str>("owner")? != names.platform
+        {
+            return Err(DbError::unexpected(
+                "unexpected owner of expired own database",
+            ));
+        }
+        Self::close_roles(tx, &names).await
+    }
+
+    /// Called only in the final name-release transaction. A previous turn
+    /// may already have dropped the database. Its reserved role names
+    /// still belong to the provisioned id, including a partial setup.
+    pub(crate) async fn close_retired_roles(
+        &self,
+        tx: &Transaction<'_>,
+        number: i64,
+    ) -> Result<(), DbError> {
+        let names = self
+            .names(number)
+            .map_err(|_| DbError::unexpected("invalid own database identity"))?;
+        let absent = tx
+            .query_opt(
+                "SELECT o.application_id FROM own_databases o
+                  JOIN applications a ON a.id = o.application_id
+                  WHERE o.application_id = $1 AND a.retiring
+                    AND NOT EXISTS (SELECT FROM pg_catalog.pg_database WHERE datname = $2)",
+                &[&number, &names.database],
+            )
+            .await?;
+        if absent.is_none() {
+            return Err(DbError::unexpected(
+                "expired own database removal not confirmed",
+            ));
+        }
+        Self::close_roles(tx, &names).await
+    }
+
+    async fn close_roles(tx: &Transaction<'_>, names: &Names) -> Result<(), DbError> {
+        for role in [&names.runtime, &names.platform, &names.owner] {
+            let present = tx
+                .query_opt(
+                    "SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1",
+                    &[role],
+                )
+                .await?;
+            if present.is_some() {
+                tx.batch_execute(
+                    sql!(
+                        "ALTER ROLE {role} NOLOGIN PASSWORD NULL",
+                        role = Ident::quote(role)
+                    )
+                    .sql(),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Only a previously provisioned, expired id reaches this point.
     /// Use its exact owner on a disposable connection. DROP cannot run in
     /// a transaction, so a lost reply is reconciled by checking pg_database

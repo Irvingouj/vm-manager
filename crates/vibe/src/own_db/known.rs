@@ -194,6 +194,7 @@ pub(super) const REPLACEMENT_EVERY: Duration = Duration::from_secs(10);
 
 /// The names of `n`'s database and roles.
 pub(super) struct Names {
+    pub(super) number: i64,
     pub(super) database: String,
     pub(super) platform: String,
     pub(super) owner: String,

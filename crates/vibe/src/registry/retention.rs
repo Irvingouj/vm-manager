@@ -162,25 +162,43 @@ impl Registry {
             .database
             .pool()
             .run(async |client: &mut Client| {
-                let row = client
+                let tx = client.transaction().await?;
+                let row = tx
                     .query_opt(
-                        "UPDATE applications a SET retiring=true, serving_version=NULL
-                          WHERE a.id=(SELECT c.id FROM applications c WHERE c.expires_at IS NOT NULL
-                              AND (c.retiring OR c.expires_at <= now()) AND c.name NOT LIKE ':%'
-                              AND c.id > $1 ORDER BY c.id LIMIT 1 FOR UPDATE SKIP LOCKED)
-                          RETURNING a.id, a.name, EXISTS(SELECT 1 FROM own_databases o
-                              WHERE o.application_id=a.id) AS provisioned",
+                        "SELECT a.id, a.name, EXISTS(
+                             SELECT FROM own_databases o WHERE o.application_id = a.id
+                         ) AS provisioned
+                         FROM applications a
+                         WHERE a.expires_at IS NOT NULL AND a.name NOT LIKE ':%'
+                           AND (a.retiring OR a.expires_at <= now()) AND a.id > $1
+                         ORDER BY a.id LIMIT 1 FOR UPDATE OF a SKIP LOCKED",
                         &[&cursor.last_id],
                     )
                     .await?;
-                row.as_ref().map(Expired::from_row).transpose()
+                let Some(row) = row else {
+                    return Ok(None);
+                };
+                let expired = Expired::from_row(&row)?;
+                // Advance even if the claim rolls back on an owner or role error.
+                cursor.last_id = expired.id;
+                let claimed = tx
+                    .execute(
+                        "UPDATE applications SET retiring = true, serving_version = NULL
+                          WHERE id = $1 AND NOT retiring",
+                        &[&expired.id],
+                    )
+                    .await?;
+                if claimed == 1 && expired.provisioned {
+                    self.own.close_claimed_roles(&tx, expired.id).await?;
+                }
+                tx.commit().await?;
+                Ok(Some(expired))
             })
             .await?;
         let Some(expired) = next else {
             *cursor = Cursor::default();
             return Ok(());
         };
-        cursor.last_id = expired.id;
         if expired.provisioned {
             self.own.retire(&expired.name, expired.id).await?;
         }
@@ -205,11 +223,18 @@ impl Registry {
                 if locked.is_none() {
                     return Ok(());
                 }
-                if expired.remove_versions(&tx).await? == Batch::Drained {
-                    let retired = quarantined(expired.id, &expired.name);
-                    if expired.move_linked_rows(&tx, &retired).await? == Batch::Drained {
-                        expired.release_if_empty(&tx, &retired).await?;
-                    }
+                if expired.remove_versions(&tx).await? == Batch::Full {
+                    return tx.commit().await.map_err(DbError::from);
+                }
+                let retired = quarantined(expired.id, &expired.name);
+                if expired.move_linked_rows(&tx, &retired).await? == Batch::Full {
+                    return tx.commit().await.map_err(DbError::from);
+                }
+                let released = expired.release_if_empty(&tx, &retired).await?;
+                if released && expired.provisioned {
+                    // The rename becomes visible only when every remaining
+                    // role is closed. A failed ALTER rolls it all back.
+                    self.own.close_retired_roles(&tx, expired.id).await?;
                 }
                 tx.commit().await.map_err(DbError::from)
             })
@@ -270,12 +295,13 @@ impl Expired {
         Ok(Batch::Drained)
     }
 
-    async fn release_if_empty(&self, tx: &Transaction<'_>, retired: &str) -> Result<(), DbError> {
+    async fn release_if_empty(&self, tx: &Transaction<'_>, retired: &str) -> Result<bool, DbError> {
         // A concurrent lease settlement can replace a selected tuple.
         // Check the post-write snapshot before allowing reuse, even
         // when every batch reported fewer rows than its limit.
-        tx.execute(
-            "UPDATE applications a SET name=$2 WHERE a.id=$1
+        let released = tx
+            .execute(
+                "UPDATE applications a SET name=$2 WHERE a.id=$1
                    AND NOT EXISTS (SELECT FROM versions v WHERE v.application_id=a.id)
                    AND NOT EXISTS (SELECT FROM jobs j WHERE j.application=a.name)
                    AND NOT EXISTS (SELECT FROM change_history h WHERE h.application=a.name)
@@ -284,10 +310,10 @@ impl Expired {
                    AND NOT EXISTS (SELECT FROM session_codes c WHERE c.application=a.name)
                    AND NOT EXISTS (SELECT FROM static_file_pieces p WHERE p.application_name=a.name)
                    AND NOT EXISTS (SELECT FROM static_files f WHERE f.application_name=a.name)",
-            &[&self.id, &retired],
-        )
-        .await?;
-        Ok(())
+                &[&self.id, &retired],
+            )
+            .await?;
+        Ok(released == 1)
     }
 }
 

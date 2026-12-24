@@ -13,7 +13,7 @@ use blackbox::deploy::{self, DEPLOY_TIMEOUT, Deployed, commit_all, notes_project
 use blackbox::dev::{STOP_WAIT, assert_nothing_left, free_port};
 use blackbox::generate::{Generated, generate};
 use blackbox::local::{Local, OUTSIDER, Requested, local_project, port_open, postmaster_of};
-use blackbox::people::{bea, nora, rita};
+use blackbox::people::{administrator, bea, nora, rita};
 use blackbox::project::{
     KillOnDrop, NOTES_SCHEMA_TS, check, help_commands, pids_in, sql_files, stand_ins,
     still_running_after,
@@ -255,8 +255,62 @@ fn discovery_matches_every_builder_command_and_only_those_commands() {
         assert!(expected.contains(name));
     }
     assert!(names.contains("vibe_drift"));
+    assert!(names.contains("vibe_delete"));
+    assert!(!names.contains("vibe_admin_restore"));
     assert!(!names.contains("vibe_admin_drift"));
     assert_eq!(names, expected);
+    client.finish();
+}
+
+#[test]
+fn deletion_needs_fresh_confirmation_and_restore_is_unavailable_even_to_an_administrator() {
+    let vm = blackbox::admin::start();
+    // The same person is both Contributor and Platform administrator.
+    let admin = administrator();
+    let owner = vm.api_as(&admin);
+    let name = "agent-board";
+    owner.create_with_bundle(name, &blackbox::api::marked_bundle("original"));
+    let machine = signed_in_as(&vm, &admin);
+    let mut client = Client::ready(&machine);
+    client.secret = Some(machine.kept_credential(&vm));
+    let assert_live = || {
+        blackbox::api::assert_served_by(&vm, &vm.get_as(&bea(), name, "/"), name, "original", 1);
+    };
+    for args in [&[name][..], &[name, "--confirm", "another-board"]] {
+        let refused = client.refused("vibe_delete", args);
+        assert_eq!(refused["error"]["reason"], "confirmation-required");
+        assert_live();
+    }
+    let confirmed = [name, "--confirm", name];
+    let deleted = client.ok("vibe_delete", &confirmed);
+    assert_eq!(deleted["application"], name);
+    let deadline = deleted["expires_at"].as_str().unwrap();
+    assert!(blackbox::api::parse_rfc3339(deadline).is_some());
+    vm.get_as(&bea(), name, "/").expect_status(404);
+    let repeated = client.refused("vibe_delete", &confirmed);
+    assert_eq!(repeated["error"]["reason"], "not-found");
+    let restore = client.rpc(
+        "tools/call",
+        &json!({"name":"vibe_admin_restore","arguments":{"args":[name]}}),
+    );
+    assert_eq!(restore["error"]["code"], -32602, "{restore}");
+    vm.get_as(&bea(), name, "/").expect_status(404);
+    let sql = blackbox::admin::platform_sql(&vm);
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT expires_at = {}::timestamptz FROM applications WHERE name='agent-board'",
+            blackbox::own_database::literal(deadline)
+        ))
+        .as_deref(),
+        Some("t")
+    );
+    owner
+        .post("/v1/admin/applications/agent-board/restore", &json!({}))
+        .expect_status(200);
+    assert_live();
+    let unconfirmed = client.refused("vibe_delete", &[name]);
+    assert_eq!(unconfirmed["error"]["reason"], "confirmation-required");
+    assert_live();
     client.finish();
 }
 
