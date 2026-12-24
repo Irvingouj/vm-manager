@@ -1,15 +1,17 @@
-//! Helpers for the hosted Git backup/restore tests: a disposable Application,
-//! a native Git Smart HTTP client, database clones, and snapshots of the
-//! whole Git store (`$XDG_DATA_HOME/vibe/git`) rather than only its refs.
+//! Shared hosted Git test helpers: the native Git Smart HTTP client, the
+//! repository layout of an installation's Git store, and the backup/restore
+//! fixtures and byte-level store snapshots used by both test files.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde_json::Value;
 
 use crate::api::assert_api_error;
@@ -26,7 +28,6 @@ use crate::tool::{Machine, windows_in};
 use crate::vm::{Vm, VmOptions};
 use crate::wait;
 
-pub const APP: &str = "backup-board";
 pub const MAIN: &str = "HEAD:refs/heads/main";
 const LIMIT: Duration = Duration::from_secs(15);
 const COPY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -196,6 +197,32 @@ pub fn restore_store(backup: &Path, platform: &Platform) {
     copy_tree(backup, &volume_root(platform));
 }
 
+pub fn url(address: SocketAddr, path: &str) -> String {
+    assert!(address.ip().is_loopback());
+    format!("http://{address}{path}")
+}
+
+/// Every regular file under `dir`, recursively.
+pub fn files(dir: &Path) -> BTreeSet<PathBuf> {
+    let mut found = BTreeSet::new();
+    for item in fs::read_dir(dir).unwrap() {
+        let item = item.unwrap();
+        let kind = item.file_type().unwrap();
+        if kind.is_dir() {
+            found.extend(files(&item.path()));
+        } else {
+            assert!(kind.is_file(), "unexpected link in {}", dir.display());
+            found.insert(item.path());
+        }
+    }
+    found
+}
+
+/// The installed pack/index files of a repository.
+pub fn installed(repo: &Path) -> BTreeSet<PathBuf> {
+    files(&repo.join("objects/pack"))
+}
+
 /// The one Application repository under the installation's Git store.
 pub fn repository(platform: &Platform) -> PathBuf {
     let root = volume_root(platform)
@@ -222,24 +249,21 @@ pub fn repository(platform: &Platform) -> PathBuf {
 }
 
 /// Application id as the canonical positive decimal text.
-pub fn application_id(platform: &Platform) -> String {
-    let db = Sql::connect(platform.url()).unwrap();
-    db.value(&format!("SELECT id FROM applications WHERE name='{APP}'"))
-        .unwrap_or_else(|| panic!("no Application {APP:?} in the platform database"))
+pub fn application_id(db: &Sql, app: &str) -> String {
+    db.value(&format!("SELECT id FROM applications WHERE name='{app}'"))
+        .unwrap_or_else(|| panic!("no Application {app:?} in the platform database"))
 }
 
-pub fn git_path(vm: &Vm) -> String {
-    format!(
-        "/v1/applications/{APP}/git/{}",
-        application_id(vm.platform())
-    )
+pub fn git_path(vm: &Vm, app: &str) -> String {
+    let db = Sql::connect(vm.platform().url()).unwrap();
+    format!("/v1/applications/{app}/git/{}", application_id(&db, app))
 }
 
 /// A fresh installation with one Application created by dana in builders.
-pub fn installation() -> Vm {
+pub fn installation(app: &str) -> Vm {
     let vm = crate::vm::vm();
     vm.api_as(&dana().in_groups(&[BUILDERS]))
-        .create_application(APP)
+        .create_application(app)
         .expect_status(201);
     vm
 }
@@ -281,25 +305,10 @@ pub fn clone_platform(source: &Platform) -> Platform {
     target
 }
 
-/// The files under `objects/pack`.
-pub fn installed_packs(repo: &Path) -> BTreeSet<PathBuf> {
-    let mut found = BTreeSet::new();
-    let root = repo.join("objects/pack");
-    for entry in
-        fs::read_dir(&root).unwrap_or_else(|e| panic!("cannot list {}: {e}", root.display()))
-    {
-        let entry = entry.unwrap();
-        if entry.file_type().unwrap().is_file() {
-            found.insert(entry.path());
-        }
-    }
-    found
-}
-
 /// Places one valid pack/index pair in `pending/pack` (abandoned work that a
 /// mismatch refusal must neither install nor delete).
 pub fn add_abandoned_pending_pair(repo: &Path) {
-    let packs = installed_packs(repo);
+    let packs = installed(repo);
     let pack = packs
         .iter()
         .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("pack"))
@@ -334,26 +343,27 @@ pub fn strip_publishable_refs(repo: &Path) {
 pub fn assert_start_refused_and_unchanged(
     options: &VmOptions,
     platform: &Platform,
+    app: &str,
     forbidden_sha: &str,
 ) {
     let store = volume_root(platform);
     let before = snapshot(&store);
     let vm = Vm::start(options);
-    assert_hosted_refused(&vm, forbidden_sha);
+    assert_hosted_refused(&vm, app, forbidden_sha);
     drop(vm);
     assert_tree_unchanged(&before, &snapshot(&store), "a refused hosted Git request");
 }
 
 /// Asserts the raw `503 unavailable` refusal on Git discovery, both RPCs and
 /// the source checkout endpoint, without any ref or commit leaking.
-pub fn assert_hosted_refused(vm: &Vm, forbidden_sha: &str) {
+pub fn assert_hosted_refused(vm: &Vm, app: &str, forbidden_sha: &str) {
     let builder = dana().in_groups(&[BUILDERS]);
-    let base = git_path(vm);
+    let base = git_path(vm, app);
     for target in [
         format!("{base}/info/refs?service=git-upload-pack"),
         format!("{base}/info/refs?service=git-receive-pack"),
-        format!("/v1/applications/{APP}/source"),
-        format!("/v1/applications/{APP}/source?commit={forbidden_sha}"),
+        format!("/v1/applications/{app}/source"),
+        format!("/v1/applications/{app}/source?commit={forbidden_sha}"),
     ] {
         let response = vm.api_request(&target).as_user(&builder).send();
         assert_api_error(&response, 503, "unavailable");
@@ -383,9 +393,9 @@ pub fn assert_hosted_refused(vm: &Vm, forbidden_sha: &str) {
 
 /// Asserts every hosted path refuses: raw discovery/RPCs/checkout, native Git
 /// ls-remote/fetch/force-push, the tool's clone and the tool's publication.
-pub fn assert_every_hosted_path_refused(vm: &Vm, forbidden_sha: &str) {
-    assert_hosted_refused(vm, forbidden_sha);
-    let client = GitClient::new(vm, Some(&dana().in_groups(&[BUILDERS])));
+pub fn assert_every_hosted_path_refused(vm: &Vm, app: &str, forbidden_sha: &str) {
+    assert_hosted_refused(vm, app, forbidden_sha);
+    let client = GitClient::new(vm, app, Some(&dana().in_groups(&[BUILDERS])));
     client.init();
     let _ = client.commit("refused local commit");
     let remote = client.remote(vm);
@@ -412,7 +422,7 @@ pub fn assert_every_hosted_path_refused(vm: &Vm, forbidden_sha: &str) {
     let path = tool_path(&machine);
     let destination = machine.cwd().join("blocked-clone");
     let cloned = machine.run_into_files(
-        &["clone", APP, destination.to_str().unwrap(), "--json"],
+        &["clone", app, destination.to_str().unwrap(), "--json"],
         &[("PATH", &path)],
         DEPLOY_TIMEOUT,
     );
@@ -428,10 +438,10 @@ pub fn assert_every_hosted_path_refused(vm: &Vm, forbidden_sha: &str) {
     init_repository(&publish);
     fs::write(publish.join("file"), "refused publication").unwrap();
     commit_all(&publish, "refused publication");
-    let confirmation = source_target(&machine, &publish, Some(APP), &[]);
+    let confirmation = source_target(&machine, &publish, Some(app), &[]);
     let mut args = vec![
         "push",
-        APP,
+        app,
         "--project",
         publish.to_str().unwrap(),
         "--json",
@@ -452,13 +462,13 @@ pub fn assert_every_hosted_path_refused(vm: &Vm, forbidden_sha: &str) {
 /// A native Git client on a pristine machine of its own.
 pub struct GitClient {
     machine: Machine,
-    credential: Option<String>,
+    pub credential: Option<String>,
     host: String,
-    path: String,
+    pub path: String,
 }
 
 impl GitClient {
-    pub fn new(vm: &Vm, who: Option<&User>) -> Self {
+    pub fn new(vm: &Vm, app: &str, who: Option<&User>) -> Self {
         let machine = Machine::new();
         fs::create_dir(machine.root().join("empty")).unwrap();
         let credential = who.map(|user| vm.api_as(user).tool_credential().0);
@@ -466,14 +476,12 @@ impl GitClient {
             machine,
             credential,
             host: vm.api_host(),
-            path: git_path(vm),
+            path: git_path(vm, app),
         }
     }
 
     pub fn remote(&self, vm: &Vm) -> String {
-        let address = vm.address();
-        assert!(address.ip().is_loopback());
-        format!("http://{address}{}", self.path)
+        url(vm.address(), &self.path)
     }
 
     pub fn repo(&self) -> PathBuf {
@@ -575,6 +583,25 @@ impl GitClient {
         self.ok(&["rev-parse", "HEAD"])
     }
 
+    pub fn source_pack(&self, tip: &str) -> String {
+        let name = format!("source-pack-{tip}");
+        let prefix = self.machine.root().join(&name);
+        let hash = self.ok(&[
+            "pack-objects",
+            "--all",
+            "--window=0",
+            "--no-reuse-object",
+            "--no-reuse-delta",
+            prefix.to_str().unwrap(),
+        ]);
+        assert_eq!(hash.len(), 40, "pack hash: {hash:?}");
+        let path = self.machine.root().join(format!("{name}-{hash}.pack"));
+        let bytes = fs::read(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+        assert!(bytes.starts_with(b"PACK"), "{}", path.display());
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
     pub fn tip(&self, vm: &Vm, expected: &str) {
         let refs = self.ok(&[
             "ls-remote",
@@ -595,36 +622,45 @@ impl GitClient {
                 "{refs}"
             );
         }
-    }
-
-    pub fn fetch_from_scratch(vm: &Vm, who: &User, sha: &str, contents: &str) {
-        let fresh = Self::new(vm, Some(who));
-        fresh.init();
-        fresh.ok(&["fetch", &fresh.remote(vm), sha]);
-        assert_eq!(fresh.ok(&["rev-parse", "FETCH_HEAD"]), sha);
-        assert_eq!(fresh.ok(&["show", "FETCH_HEAD:file"]), contents);
-        fresh.ok(&["fsck", "--full", sha]);
+        if let Some(secret) = &self.credential {
+            assert!(
+                windows_in(
+                    &[("platform log".into(), format!("{:?}", vm.lines()))],
+                    secret
+                )
+                .is_empty(),
+                "the platform log exposed a Git credential"
+            );
+        }
     }
 }
 
+/// Fetches one registered tip by full SHA-1 into a fresh repository.
+pub fn fetch_from_scratch(vm: &Vm, app: &str, who: &User, sha: &str, contents: &str) {
+    let fresh = GitClient::new(vm, app, Some(who));
+    fresh.init();
+    fresh.ok(&["fetch", &fresh.remote(vm), sha]);
+    assert_eq!(fresh.ok(&["rev-parse", "FETCH_HEAD"]), sha);
+    assert_eq!(fresh.ok(&["show", "FETCH_HEAD:file"]), contents);
+    fresh.ok(&["fsck", "--full", sha]);
+}
+
 /// The push history of the test's Application, pinned to exact rows.
-pub fn audit(vm: &Vm, expected: &[(&str, &str)]) -> Value {
+pub fn audit(vm: &Vm, app: &str, expected: &[(&str, &str)]) -> Value {
     let body = vm
         .api_as(&dana())
-        .get(&format!("/v1/applications/{APP}/pushes"))
+        .get(&format!("/v1/applications/{app}/pushes"))
         .expect_status(200)
         .json();
-    assert_eq!(body["application"], APP);
+    assert_eq!(body["application"], app);
     let rows = body["pushes"].as_array().unwrap();
     assert_eq!(rows.len(), expected.len(), "{body}");
     for (row, (sha, person)) in rows.iter().zip(expected) {
         assert_eq!(row["git_commit"], *sha);
         assert_eq!(row["pushed_by"], *person);
-        assert!(
-            row["pushed_at"]
-                .as_str()
-                .is_some_and(|time| time.ends_with('Z'))
-        );
+        assert!(crate::own_tls::is_rfc3339(
+            row["pushed_at"].as_str().unwrap()
+        ));
     }
     body
 }

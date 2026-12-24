@@ -10,16 +10,18 @@ use blackbox::deploy::BUILDERS;
 use blackbox::git_backup::{
     GitClient, MAIN, add_abandoned_pending_pair, assert_every_hosted_path_refused,
     assert_hidden_markers, assert_hosted_refused, assert_start_refused_and_unchanged,
-    assert_tree_unchanged, audit, clone_platform, installation, installed_packs, repository,
-    restore_store, save_store, snapshot, strip_publishable_refs, volume_root,
+    assert_tree_unchanged, audit, clone_platform, fetch_from_scratch, installation, installed,
+    repository, restore_store, save_store, snapshot, strip_publishable_refs, volume_root,
 };
 use blackbox::people::dana;
 use blackbox::tool::Machine;
 
+const APP: &str = "backup-board";
+
 #[test]
 fn first_push_database_snapshot_with_later_git_volume_is_refused_and_preserved() {
-    let vm = installation();
-    let client = GitClient::new(&vm, Some(&dana().in_groups(&[BUILDERS])));
+    let vm = installation(APP);
+    let client = GitClient::new(&vm, APP, Some(&dana().in_groups(&[BUILDERS])));
     client.init();
     let first = client.commit("first");
     let remote = client.remote(&vm);
@@ -76,7 +78,7 @@ fn first_push_database_snapshot_with_later_git_volume_is_refused_and_preserved()
     );
 
     let vm = Vm::start(&earlier_options);
-    assert_every_hosted_path_refused(&vm, &first);
+    assert_every_hosted_path_refused(&vm, APP, &first);
     drop(vm);
     assert_tree_unchanged(
         &before,
@@ -88,9 +90,9 @@ fn first_push_database_snapshot_with_later_git_volume_is_refused_and_preserved()
     restore_store(&store, &platform);
     let vm = Vm::start(&options);
     let builder = dana().in_groups(&[BUILDERS]);
-    GitClient::fetch_from_scratch(&vm, &builder, &first, "first");
+    fetch_from_scratch(&vm, APP, &builder, &first, "first");
     client.tip(&vm, &first);
-    let history = audit(&vm, &[(&first, "dana")]);
+    let history = audit(&vm, APP, &[(&first, "dana")]);
     assert_eq!(history["pushes"][0]["git_commit"], first);
     drop(vm);
 
@@ -99,7 +101,7 @@ fn first_push_database_snapshot_with_later_git_volume_is_refused_and_preserved()
     let earlier_repo = repository(&earlier);
     strip_publishable_refs(&earlier_repo);
     fs::write(earlier_repo.join("refs/heads/other"), format!("{first}\n")).unwrap();
-    assert_start_refused_and_unchanged(&earlier_options, &earlier, &first);
+    assert_start_refused_and_unchanged(&earlier_options, &earlier, APP, &first);
 
     // With no hosted push, non-empty packed-refs is refused.
     restore_store(&after_first, &earlier);
@@ -110,13 +112,13 @@ fn first_push_database_snapshot_with_later_git_volume_is_refused_and_preserved()
         format!("# pack-refs with: peeled fully-peeled sorted\n{first} refs/heads/packed\n"),
     )
     .unwrap();
-    assert_start_refused_and_unchanged(&earlier_options, &earlier, &first);
+    assert_start_refused_and_unchanged(&earlier_options, &earlier, APP, &first);
 }
 
 #[test]
 fn head_must_name_main_and_mismatches_refuse_without_changing_the_store() {
-    let vm = installation();
-    let client = GitClient::new(&vm, Some(&dana().in_groups(&[BUILDERS])));
+    let vm = installation(APP);
+    let client = GitClient::new(&vm, APP, Some(&dana().in_groups(&[BUILDERS])));
     client.init();
     let first = client.commit("first");
     client.ok(&["push", &client.remote(&vm), MAIN]);
@@ -133,7 +135,7 @@ fn head_must_name_main_and_mismatches_refuse_without_changing_the_store() {
     let second = client.commit("second");
     client.ok(&["push", &client.remote(&vm), MAIN]);
     client.tip(&vm, &second);
-    let expected_audit = audit(&vm, &[(&second, "dana"), (&first, "dana")]);
+    let expected_audit = audit(&vm, APP, &[(&second, "dana"), (&first, "dana")]);
     drop(vm);
 
     let scratch = Machine::new();
@@ -160,7 +162,7 @@ fn head_must_name_main_and_mismatches_refuse_without_changing_the_store() {
     );
 
     let vm = Vm::start(&earlier_options);
-    assert_every_hosted_path_refused(&vm, &second);
+    assert_every_hosted_path_refused(&vm, APP, &second);
     drop(vm);
     assert_tree_unchanged(
         &before,
@@ -180,7 +182,7 @@ fn head_must_name_main_and_mismatches_refuse_without_changing_the_store() {
     let matched_repo = repository(&platform);
     let matched_before = snapshot(&volume_root(&platform));
     let vm = Vm::start(&options);
-    assert_hosted_refused(&vm, &second);
+    assert_hosted_refused(&vm, APP, &second);
     drop(vm);
     assert_tree_unchanged(
         &matched_before,
@@ -206,10 +208,10 @@ fn head_must_name_main_and_mismatches_refuse_without_changing_the_store() {
         second
     );
     let builder = dana().in_groups(&[BUILDERS]);
-    GitClient::fetch_from_scratch(&vm, &builder, &first, "first");
-    GitClient::fetch_from_scratch(&vm, &builder, &second, "second");
+    fetch_from_scratch(&vm, APP, &builder, &first, "first");
+    fetch_from_scratch(&vm, APP, &builder, &second, "second");
     assert_eq!(
-        audit(&vm, &[(&second, "dana"), (&first, "dana")]),
+        audit(&vm, APP, &[(&second, "dana"), (&first, "dana")]),
         expected_audit
     );
     drop(vm);
@@ -220,14 +222,14 @@ fn head_must_name_main_and_mismatches_refuse_without_changing_the_store() {
     fs::remove_file(earlier_repo.join("refs/vibe/tips").join(&second)).unwrap();
     fs::write(earlier_repo.join("refs/heads/main"), format!("{first}\n")).unwrap();
     fs::write(earlier_repo.join("HEAD"), "ref: refs/heads/other\n").unwrap();
-    assert_start_refused_and_unchanged(&earlier_options, &earlier, &second);
+    assert_start_refused_and_unchanged(&earlier_options, &earlier, APP, &second);
 }
 
 #[test]
 fn earlier_push_database_with_later_second_tip_is_refused_and_matching_database_restores_both_tips()
 {
-    let vm = installation();
-    let client = GitClient::new(&vm, Some(&dana().in_groups(&[BUILDERS])));
+    let vm = installation(APP);
+    let client = GitClient::new(&vm, APP, Some(&dana().in_groups(&[BUILDERS])));
     client.init();
     let first = client.commit("first");
     client.ok(&["push", &client.remote(&vm), MAIN]);
@@ -247,7 +249,7 @@ fn earlier_push_database_with_later_second_tip_is_refused_and_matching_database_
     let second = client.commit("second");
     client.ok(&["push", &client.remote(&vm), MAIN]);
     client.tip(&vm, &second);
-    let expected_audit = audit(&vm, &[(&second, "dana"), (&first, "dana")]);
+    let expected_audit = audit(&vm, APP, &[(&second, "dana"), (&first, "dana")]);
     drop(vm);
 
     // Pair the one-push database with the two-tip Git volume.
@@ -271,7 +273,7 @@ fn earlier_push_database_with_later_second_tip_is_refused_and_matching_database_
     );
 
     let vm = Vm::start(&earlier_options);
-    assert_every_hosted_path_refused(&vm, &second);
+    assert_every_hosted_path_refused(&vm, APP, &second);
     drop(vm);
     assert_tree_unchanged(
         &before,
@@ -296,11 +298,11 @@ fn earlier_push_database_with_later_second_tip_is_refused_and_matching_database_
     restore_store(&store, &platform);
     let vm = Vm::start(&options);
     let builder = dana().in_groups(&[BUILDERS]);
-    GitClient::fetch_from_scratch(&vm, &builder, &first, "first");
-    GitClient::fetch_from_scratch(&vm, &builder, &second, "second");
+    fetch_from_scratch(&vm, APP, &builder, &first, "first");
+    fetch_from_scratch(&vm, APP, &builder, &second, "second");
     client.tip(&vm, &second);
     assert_eq!(
-        audit(&vm, &[(&second, "dana"), (&first, "dana")]),
+        audit(&vm, APP, &[(&second, "dana"), (&first, "dana")]),
         expected_audit
     );
     drop(vm);
@@ -309,7 +311,7 @@ fn earlier_push_database_with_later_second_tip_is_refused_and_matching_database_
     restore_store(&after_first, &earlier);
     let repo = repository(&earlier);
     fs::write(repo.join("refs/heads/other"), format!("{first}\n")).unwrap();
-    assert_start_refused_and_unchanged(&earlier_options, &earlier, &first);
+    assert_start_refused_and_unchanged(&earlier_options, &earlier, APP, &first);
 
     // With pushes, non-empty packed-refs is refused even when loose refs are
     // all registered.
@@ -320,7 +322,7 @@ fn earlier_push_database_with_later_second_tip_is_refused_and_matching_database_
         format!("# pack-refs with: peeled fully-peeled sorted\n{first} refs/heads/packed\n"),
     )
     .unwrap();
-    assert_start_refused_and_unchanged(&earlier_options, &earlier, &first);
+    assert_start_refused_and_unchanged(&earlier_options, &earlier, APP, &first);
 
     // A hidden tip whose file content is not its commit is refused.
     restore_store(&after_first, &earlier);
@@ -330,13 +332,13 @@ fn earlier_push_database_with_later_second_tip_is_refused_and_matching_database_
         format!("{}\n", "0".repeat(40)),
     )
     .unwrap();
-    assert_start_refused_and_unchanged(&earlier_options, &earlier, &first);
+    assert_start_refused_and_unchanged(&earlier_options, &earlier, APP, &first);
 }
 
 #[test]
 fn matching_database_recovers_committed_latest_pack_from_pending_despite_stale_ref_locks() {
-    let vm = installation();
-    let client = GitClient::new(&vm, Some(&dana().in_groups(&[BUILDERS])));
+    let vm = installation(APP);
+    let client = GitClient::new(&vm, APP, Some(&dana().in_groups(&[BUILDERS])));
     client.init();
     let first = client.commit("first");
     client.ok(&["push", &client.remote(&vm), MAIN]);
@@ -345,12 +347,12 @@ fn matching_database_recovers_committed_latest_pack_from_pending_despite_stale_r
     let platform = vm.platform().clone();
     let options = vm.options().clone().platform(&platform);
     let repo = repository(&platform);
-    let prior = installed_packs(&repo);
+    let prior = installed(&repo);
     let second = client.commit("second");
     client.ok(&["push", &client.remote(&vm), MAIN]);
     client.tip(&vm, &second);
-    let expected_audit = audit(&vm, &[(&second, "dana"), (&first, "dana")]);
-    let installed_after_second = installed_packs(&repo);
+    let expected_audit = audit(&vm, APP, &[(&second, "dana"), (&first, "dana")]);
+    let installed_after_second = installed(&repo);
     let latest_pack: Vec<_> = installed_after_second.difference(&prior).cloned().collect();
     assert_eq!(
         latest_pack.len(),
@@ -409,10 +411,10 @@ fn matching_database_recovers_committed_latest_pack_from_pending_despite_stale_r
         "the recovered pending work was not discarded"
     );
     let builder = dana().in_groups(&[BUILDERS]);
-    GitClient::fetch_from_scratch(&vm, &builder, &first, "first");
-    GitClient::fetch_from_scratch(&vm, &builder, &second, "second");
+    fetch_from_scratch(&vm, APP, &builder, &first, "first");
+    fetch_from_scratch(&vm, APP, &builder, &second, "second");
     assert_eq!(
-        audit(&vm, &[(&second, "dana"), (&first, "dana")]),
+        audit(&vm, APP, &[(&second, "dana"), (&first, "dana")]),
         expected_audit
     );
 }
