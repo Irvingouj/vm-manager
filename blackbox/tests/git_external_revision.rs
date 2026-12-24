@@ -268,6 +268,7 @@ struct Recovery {
     lose_reply: Option<&'static str>,
     synthetic: Option<Synthetic>,
     before: Vec<(&'static str, Box<Request>)>,
+    reply: Option<recovery::RecoveryReply>,
 }
 
 enum Relay {
@@ -429,6 +430,12 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
                 synthetic.route
             );
             write_synthetic(&mut client, synthetic.external_ref_update);
+            return;
+        }
+        if let Relay::Recovery(recovery) = &mode
+            && let Some(reply) = &recovery.reply
+            && recovery::handle_reply(reply, method, path, &answer, &body, &mut client, &tx)
+        {
             return;
         }
         // Change only the id in one successful reply. Record that the
