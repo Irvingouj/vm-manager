@@ -21,7 +21,8 @@ function launch() {
     if (typeof process.execve !== "function") {
       throw new Error(`Node.js ${engines.node} with process.execve is required on POSIX`);
     }
-    process.execve(path, [path, ...args]);
+    // Node 22.15.0 and 23.11.0 pass an empty environment if omitted.
+    process.execve(path, [path, ...args], process.env);
   } else {
     const result = spawnSync(path, args, { stdio: "inherit" });
     if (result.error) throw result.error;

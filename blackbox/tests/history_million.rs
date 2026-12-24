@@ -1,12 +1,12 @@
 //! Measure one real host read. Only the fixture loader bypasses the host.
 use std::time::{Duration, Instant};
 
+use blackbox::changed_outside::stop_and_drain;
 use blackbox::history::{APP, platform_sql};
 use blackbox::history_reading::{public, read_ok};
 use blackbox::own_database::{Migration, Own};
 use blackbox::people::alice;
 use blackbox::sql::Sql;
-use blackbox::wait;
 use serde_json::json;
 
 fn load(sql: &Sql) {
@@ -82,6 +82,8 @@ fn host_finds_one_change_among_a_million_by_key() {
     );
     let sql = platform_sql(&db);
     load(&sql);
+    let stopped = stop_and_drain(own, &sql);
+    let own = stopped.start();
     // No other requests or writes in this database during the measurement.
     let call = public("user", "items", &json!({"key":{"id":413017}}));
     let before = reads(&sql);
@@ -95,11 +97,7 @@ fn host_finds_one_change_among_a_million_by_key() {
     assert_eq!(changes[0]["id"], "413017");
     assert_eq!(changes[0]["new"], json!([413017]));
 
-    // Postgres publishes backend statistics asynchronously.
-    wait::eventually(Duration::from_secs(5), || {
-        let now = reads(&sql);
-        now.entries > before.entries || now.sequential > before.sequential
-    });
+    stop_and_drain(own, &sql);
     let after = reads(&sql);
     eprintln!(
         "Before {before:?}, after {after:?}; index, scans, entries read: {:?}",

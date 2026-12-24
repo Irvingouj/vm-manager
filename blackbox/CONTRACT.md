@@ -6137,6 +6137,14 @@ In an empty disposable project (including spaces and non-ASCII characters),
 one offline npm install of both local archives with scripts disabled gives
 a working `node_modules/.bin/vibe`. Forward arguments literally, inherit
 standard streams and working directory and preserve the exit status.
+On POSIX the native program also inherits the launcher's environment.
+Preserve Unicode text, empty values (distinct from absent variables) and
+embedded `=` characters. Check only dedicated test variables, including
+on Node 22.15.0 and 23.11.0, without printing the caller's environment.
+The Linux test must reach the same checks when the Node executable's
+path contains spaces or exceeds the kernel's script interpreter line
+limit. Its native stand-in must report missing variables even without
+`PATH`. Run it from the disposable project, including refusal checks.
 Select only the host package at the wrapper's version. A missing or
 mismatched package or unsupported host fails clearly without trying a
 global `vibe` or downloading anything.
