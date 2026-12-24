@@ -52,6 +52,7 @@ words! {
     LoadNoHandler => "load-no-handler",
     AmbiguousEmail => "ambiguous-email",
     /// `write` to everyone, asked without the person's confirmation.
+    ConfirmationRequired => "confirmation-required",
     ConfirmationNeeded => "confirmation-needed",
     LastContributor => "last-contributor",
     LastAdministrator => "last-administrator",

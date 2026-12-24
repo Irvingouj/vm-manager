@@ -229,7 +229,7 @@ pub enum Found {
 /// What memory held when a read-back began.
 #[derive(Clone, Copy)]
 pub(super) enum Began {
-    Nothing,
+    Nothing(u64),
     Known,
     Unknown(u64),
 }
@@ -581,6 +581,31 @@ impl From<DeclarationRead> for StoredDeclaration {
     }
 }
 
+impl Declared {
+    pub(super) fn bound(mut self, id: i64, private: PrivateFiles) -> Arc<Self> {
+        self.application_id = Some(id);
+        self.private_by_id = matches!(private, PrivateFiles::ById);
+        Arc::new(self)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PrivateFiles {
+    Legacy,
+    ById,
+}
+
+impl crate::platform_db::FromRow for PrivateFiles {
+    type Error = crate::platform_db::DbError;
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, Self::Error> {
+        Ok(if crate::platform_db::column(row, "private_by_id")? {
+            Self::ById
+        } else {
+            Self::Legacy
+        })
+    }
+}
+
 impl StoredDeclaration {
     /// The Access level of each Resource it declares.
     pub(crate) fn levels(&self) -> Declared {
@@ -611,6 +636,8 @@ impl DeclaredAccess {
             .collect();
         // Copied once per serving Version, never per request.
         Declared {
+            application_id: None,
+            private_by_id: false,
             resources,
             secrets: self.secrets.clone(),
             jobs: self.jobs.clone(),

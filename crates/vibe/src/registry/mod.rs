@@ -127,6 +127,7 @@ mod commands;
 mod contributor;
 pub(crate) mod drift;
 mod memory;
+mod retention;
 mod rows;
 mod static_files;
 mod types;
@@ -278,7 +279,7 @@ impl Registry {
                     .batch_execute("SET LOCAL synchronous_commit = off")
                     .await?;
                 let locked = transaction
-                    .query("SELECT id FROM applications FOR SHARE SKIP LOCKED", &[])
+                    .query("SELECT id FROM applications WHERE expires_at IS NULL FOR SHARE SKIP LOCKED", &[])
                     .await?;
                 let locked: Vec<i64> = locked
                     .iter()
@@ -288,7 +289,7 @@ impl Registry {
                 let applications = transaction
                     .query(
                         "SELECT a.id, a.name, a.lists_generation, a.serving_generation,
-                                a.id = ANY ($1) AS locked, v.number AS serving_number,
+                                a.id = ANY ($1) AS locked, a.id AS serving_id, a.private_by_id, v.number AS serving_number,
                                 v.not_found AS serving_not_found,
                                 v.bundle AS serving_bundle,
                                 v.declared_access AS serving_declared_access,
@@ -296,7 +297,7 @@ impl Registry {
                          FROM applications a
                          LEFT JOIN versions v ON v.application_id = a.id
                                              AND v.number = a.serving_version
-                                             AND a.id = ANY ($1)",
+                                             AND a.id = ANY ($1) WHERE a.expires_at IS NULL",
                         &[&locked],
                     )
                     .await?;

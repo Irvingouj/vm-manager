@@ -356,12 +356,52 @@ in place. If the commit reply is lost, the caller can receive `503`
 even though the operation committed. Check the Operation log for the
 request and repeat the pull once the database is available.
 
+## Application retention
+
+Platform database step 29 adds deletion deadlines and binds Jobs and
+sign-in codes to Application ids. Allow time for startup to update existing
+rows and build indexes. Existing Applications keep their private Storage
+directories. New Applications use their own id for Application files and
+that id together with the signed-in User's id for User files. Reusing a
+name gives access to neither set of old files, even for the same User.
+
+Ask the Contributor for the exact name and the `expires_at` value from
+`vibe delete --json`. Deleted Applications disappear from all lists.
+Before the deadline, a Platform administrator can run
+`vibe admin restore <application>` from the signed-in tool. Check access
+and the serving Version afterwards. A previously disabled Application
+remains disabled. Review cancelled Jobs with their owners before scheduling
+new work. An upgrade from own database form 4 to form 5 also covers
+Applications still within retention; the original deadline stays fixed.
+
+The development default is 30 days. **Downtime and restoring a backup
+do not reset the deadline.** On startup, cleanup can resume immediately.
+At expiry restoration closes. When cleanup claims the Application it
+disables login and clears passwords for its own database roles. An open
+database connection can delay removal. The worker retries after failures
+and releases the name only after removing the own database and Versions
+and isolating linked records. If the name stays reserved, check the
+platform logs and ask the DBA to investigate open sessions, database
+ownership and role permissions. Leave the reserved names and roles intact.
+
+Budget for retained databases and Versions, plus ongoing space for
+isolated records and private files after expiry. This includes historical
+rows and sealed Secrets in the platform database. The Operation log follows
+its own policy. Shared Resources and external Git repositories are unchanged.
+Keep isolated files in backups, including hidden Storage directories and
+their extended attributes. Backup copies can still contain data removed
+from the running installation. Protect and expire those copies under your
+backup policy.
+
 ## Backing up and restoring
 
 Keep one stopped installation as a set:
 
 - The entire Postgres 18 cluster: roles, the platform database (Applications, Versions, static files, Grants, sessions and sealed credentials) and every Application's own database.
 - The installation directory, including `compose.yaml`, overrides, `.env` (the original `VIBE_SECRET_KEY` opens the sealed values), `certs/`, `ca/` and `storage/`. Back up independently managed database Resources separately.
+
+Review [Application retention](#application-retention) before starting a
+restored copy. Keep the original backup untouched during verification.
 
 **Tried on Linux:** a cold copy of the bundled volume and site restored into a fresh Compose project on the same host. A fresh OIDC sign-in opened the deployed Application and returned its saved own database row, Storage file and static file. A different host and external Postgres were not tested.
 
@@ -460,6 +500,9 @@ Check the restored server's paths, network access and archive settings point onl
 Start the bundled installation with `docker compose up -d`. For either installation, check `docker compose ps`, `docker compose logs --tail 100 vibe` and `curl -fsS https://api.vibe.example.com/v1/installation` through private DNS pointing at the target. Expect the original domain and sign-in method. Sign in from a fresh browser, check Applications and Grants, and compare known own database rows, Storage contents and static files with the originals. On failure stop the target and investigate. Route traffic only after these checks, with the old installation stopped.
 
 ## Upgrading
+
+For platform step 29, review [Application retention](#application-retention)
+and account for retained own databases in the form 5 upgrade window.
 
 1. Read the release notes for every version crossed, especially Compose changes beyond the image tag. Download all assets into a new directory outside the installation (replace `<version>`):
 

@@ -61,18 +61,7 @@ impl Event {
     }
 }
 
-words! {
-    State {
-        Queued => "queued",
-        Running => "running",
-        Paused => "paused",
-        Blocked => "blocked",
-        Succeeded => "succeeded",
-        Failed => "failed",
-        Cancelled => "cancelled",
-    }
-}
-sql_words!(State, "an unknown Job state");
+pub(crate) use crate::job_id::State;
 
 words! {
     Reason {

@@ -447,6 +447,22 @@ Options:
   -h, --help               Print help
 ```
 
+### `vibe delete`
+
+```text
+Delete an Application. Ask the Builder first. Only with their explicit agreement, confirm the exact name with --confirm. Serving stops immediately; after 30 days the Versions and own database are permanently lost
+
+Usage: vibe delete [OPTIONS] <APPLICATION>
+
+Arguments:
+  <APPLICATION>  The Application whose name the Builder must confirm
+
+Options:
+      --confirm <APPLICATION>  Repeat the exact Application name after asking the Builder
+      --json                   Print exactly one JSON object on standard output
+  -h, --help                   Print help
+```
+
 
 ## Scheduled and background work
 
@@ -814,6 +830,7 @@ Commands:
   drift             Report shared database drift for all serving Versions, including disabled Applications
   disable           Disable an Application: its address answers that it is disabled, requests in flight included, and none of its code runs, until it is enabled
   enable            Enable a disabled Application: it is served again by the Version that serves now
+  restore           Restore a deleted Application before its 30-day retention period ends
   operation-log     Read the Operation log, newest page first, filtered
   outbound          Allow Applications to call a host, or stop allowing it: add, remove
   secret            Set or remove an Application Secret for one HTTPS destination
@@ -1005,6 +1022,21 @@ Options:
 Enable a disabled Application: it is served again by the Version that serves now
 
 Usage: vibe admin enable [OPTIONS] <APPLICATION>
+
+Arguments:
+  <APPLICATION>  The Application
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+### `vibe admin restore`
+
+```text
+Restore a deleted Application before its 30-day retention period ends
+
+Usage: vibe admin restore [OPTIONS] <APPLICATION>
 
 Arguments:
   <APPLICATION>  The Application
@@ -1556,6 +1588,7 @@ Commands:
   deploy        Deploy the project: build it on this machine from its last commit, check it, and send it as the Application's new Version, which goes live at its address
   versions      The Application's Versions: each one's commit, when and by whom it was deployed, and which one serves
   drift         Compare the serving Version with the last pull of each shared database
+  delete        Delete an Application. Ask the Builder first. Only with their explicit agreement, confirm the exact name with --confirm. Serving stops immediately; after 30 days the Versions and own database are permanently lost
   go-back       Serve an earlier Version again, at once: the one before the serving Version, or --to <number>. Migrations are not undone
   logs          What the Application printed and the errors it did not catch, request by request; --follow prints new entries as they come
   request       Run the project on this machine, beside a private Postgres with an empty stand-in of each pulled Resource, and send it one request as a test User of vibe.dev.json (--as builder, --as outsider, ...)

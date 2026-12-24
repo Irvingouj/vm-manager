@@ -314,6 +314,10 @@ pub enum ToolCommand {
     /// Contributors need a current Grant for details. Removed or retyped
     /// tables and columns are breaking. The report never stops serving.
     Drift(drift::ApplicationArgs),
+    /// Delete an Application. Ask the Builder first. Only with their explicit agreement,
+    /// confirm the exact name with --confirm. Serving stops immediately; after 30 days
+    /// the Versions and own database are permanently lost.
+    Delete(admin::DeleteArgs),
     /// Serve an earlier Version again, at once: the one before the serving
     /// Version, or --to <number>. Migrations are not undone.
     GoBack(GoBackArgs),
@@ -652,6 +656,9 @@ pub fn run(command: ToolCommand) -> ExitCode {
         ToolCommand::Push(args) => args.output.run(source::push(&args)),
         ToolCommand::Pushes(args) => args.output.run(source::pushes(&args)),
         ToolCommand::Versions(args) => args.output.run(versions::versions(&args)),
+        ToolCommand::Delete(args) => args
+            .output
+            .run(admin::delete(&args.application, args.confirm)),
         ToolCommand::Drift(args) => args.page.run(Some(&args.application)),
         ToolCommand::GoBack(args) => args.output.run_with_order(
             versions::go_back(&args),

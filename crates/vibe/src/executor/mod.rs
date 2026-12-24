@@ -563,19 +563,22 @@ impl Pool {
                 Err(_) => return Ok(unavailable()),
             },
         };
+        // The own database's first exchange starts the statement clock.
+        // Replacing a stale connection cannot restart it.
+        let limits = self.run_limits();
         let operation = wire::Operation {
             level,
             sql,
             params,
             values,
             label,
-            key: self.key.as_deref(),
+            own: self.key.as_deref().map(|key| wire::Keyed {
+                key,
+                deadline: Instant::now() + limits.statement,
+            }),
             results,
         };
         let whose = Some(label.application);
-        // The statement's limits, as they are now: once, for it and for its
-        // one try again on a new connection.
-        let limits = self.run_limits();
         let ran = tokio::select! {
             biased;
             reason = stop.given_up() => Err(reason),
@@ -593,7 +596,21 @@ impl Pool {
             // not reach it (and nothing is committed without the host's own
             // COMMIT), so it goes once more on a new one.
             drop(connection);
-            connection = match self.open_until(stop).await? {
+            let opened = match &operation.own {
+                Some(own) => {
+                    match tokio::time::timeout_at(own.deadline, self.open_until(stop)).await {
+                        Ok(opened) => opened?,
+                        Err(_) => {
+                            return Ok(Outcome {
+                                result: Err(Failure::Limit(Limit::Time)),
+                                duration: None,
+                            });
+                        }
+                    }
+                }
+                None => self.open_until(stop).await?,
+            };
+            connection = match opened {
                 Ok(connection) => connection,
                 Err(_) => return Ok(unavailable()),
             };

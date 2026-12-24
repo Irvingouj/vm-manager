@@ -441,10 +441,16 @@ impl Directory {
 pub(crate) struct Namespace(Arc<str>);
 
 impl Namespace {
-    pub(crate) fn new(application: &ApplicationName, user: Option<&crate::user::UserId>) -> Self {
-        let identity = match user {
-            None => format!("application\0{}", application.as_str()),
-            Some(id) => format!("user\0{}\0{}", application.as_str(), id.as_str()),
+    pub(crate) fn new(
+        application: &ApplicationName,
+        owner: Option<i64>,
+        user: Option<&crate::user::UserId>,
+    ) -> Self {
+        let identity = match (owner, user) {
+            (Some(number), None) => format!("application-v2\0{number}"),
+            (Some(number), Some(id)) => format!("user-v2\0{number}\0{}", id.as_str()),
+            (None, None) => format!("application\0{}", application.as_str()),
+            (None, Some(id)) => format!("user\0{}\0{}", application.as_str(), id.as_str()),
         };
         Self(crate::hex::sha256(identity.as_bytes()).into())
     }

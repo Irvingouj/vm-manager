@@ -468,12 +468,19 @@ impl Statements<'_> {
         let transaction = self.session.transaction;
         let migration = self.migration;
         let remembered = rewrites.learnt.get(&at);
+        // A block can create a partition and write through the parent.
+        // Its triggers already saw those rows. Only a standalone ATTACH
+        // identifies incoming rows independently of a rewrite.
+        let attach = matches!(
+            statement.kind,
+            migration_text::StatementKind::AttachPartition
+        );
         let rewritten = self
             .session
             .budget
             .migration(
                 migration,
-                transaction.query(REWRITE_AFTER, &[&self.token.as_parameter()]),
+                transaction.query(REWRITE_AFTER, &[&self.token.as_parameter(), &attach]),
             )
             .await?;
         let mut read = Vec::with_capacity(rewritten.len());
@@ -578,7 +585,7 @@ enum Ran {
 // texts is the statement running: change them together.
 const REWRITE_BEGIN: &str = "SELECT vm.rewrite_begin($1)";
 const REWRITE_BEFORE: &str = "SELECT vm.rewrite_before($1, $2::pg_catalog.text[])";
-const REWRITE_AFTER: &str = "SELECT r.relid, r.s, r.n, r.read FROM vm.rewrite_after($1) r";
+const REWRITE_AFTER: &str = "SELECT r.relid, r.s, r.n, coalesce(r.read, true) AS read FROM vm.rewrite_after($1) r WHERE r.read IS NOT NULL OR $2";
 const REWRITE_RECORD_AFTER: &str = "SELECT vm.rewrite_record_after($1, $2::pg_catalog.oid[])";
 const REWRITE_DONE: &str = "SELECT vm.rewrite_done($1, false)";
 const REWRITE_END: &str = "SELECT vm.rewrite_done($1, true)";
@@ -678,8 +685,8 @@ impl FromRow for CaptureRow {
     }
 }
 
-/// A row of `vm.rewrite_after()`: a table (`relid`, `s`, `n`) and whether
-/// the statement read it (`read`).
+/// A table (`relid`, `s`, `n`) ready for the after reading (`read`):
+/// either the before image exists or a standalone attachment needs none.
 struct Rewritten {
     relid: u32,
     table: TableName,

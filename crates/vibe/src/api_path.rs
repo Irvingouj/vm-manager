@@ -54,6 +54,8 @@ words! {
         Logs => "/v1/applications/{name}/logs",
         Contributors => "/v1/applications/{name}/contributors",
         Sharing => "/v1/applications/{name}/sharing",
+        Delete => "/v1/applications/{name}/delete",
+        Restore => "/v1/admin/applications/{name}/restore",
         Disable => "/v1/applications/{name}/disable",
         Enable => "/v1/applications/{name}/enable",
         AdminApplications => "/v1/admin/applications",
@@ -145,6 +147,8 @@ pub(crate) enum ApiPath<'a> {
     Logs(&'a str),
     Contributors(&'a str),
     Sharing(&'a str),
+    Delete(&'a str),
+    Restore(&'a str),
     Disable(&'a str),
     Enable(&'a str),
     AdminApplications,
@@ -213,6 +217,8 @@ impl ApiPath<'_> {
             Self::Logs(_) => ApiPattern::Logs,
             Self::Contributors(_) => ApiPattern::Contributors,
             Self::Sharing(_) => ApiPattern::Sharing,
+            Self::Delete(_) => ApiPattern::Delete,
+            Self::Restore(_) => ApiPattern::Restore,
             Self::Disable(_) => ApiPattern::Disable,
             Self::Enable(_) => ApiPattern::Enable,
             Self::AdminApplications => ApiPattern::AdminApplications,
@@ -302,6 +308,8 @@ impl fmt::Display for ApiPath<'_> {
             | Self::Logs(a)
             | Self::Contributors(a)
             | Self::Sharing(a)
+            | Self::Delete(a)
+            | Self::Restore(a)
             | Self::Disable(a)
             | Self::Enable(a)
             | Self::AdminResource(a)
@@ -485,6 +493,7 @@ mod tests {
                 sha256: group,
             },
             ApiPath::GoBack(name),
+            ApiPath::Delete(name),
             ApiPath::Logs(name),
             ApiPath::Drift(name),
             ApiPath::Contributors(name),
@@ -501,6 +510,7 @@ mod tests {
             },
             ApiPath::Disable(name),
             ApiPath::Enable(name),
+            ApiPath::Restore(name),
             ApiPath::AdminApplications,
             ApiPath::AdminDrift,
             ApiPath::AdminResources,

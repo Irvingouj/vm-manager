@@ -548,6 +548,20 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
             .finish(),
     );
     table.register(
+        ApiPattern::Delete,
+        &route()
+            .post(Users, applications::delete::<H>)
+            .refusing(Then::Application)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::Restore,
+        &route()
+            .post(Administrators, applications::restore::<H>)
+            .administrators()
+            .finish(),
+    );
+    table.register(
         ApiPattern::Disable,
         &route()
             .post(Administrators, applications::disable::<H>)

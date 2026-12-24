@@ -46,6 +46,10 @@ impl Registry {
 }
 
 impl Editor<'_> {
+    pub(crate) async fn delete(self) -> Result<Decision<Timestamp>, DbError> {
+        self.registry.delete(self.name, self.user).await
+    }
+
     pub(crate) async fn change(self, change: Change) -> Result<Changed, DbError> {
         let list = change.list;
         let made = self.registry.change(self.name, self.user, change).await?;

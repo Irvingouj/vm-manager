@@ -47,6 +47,20 @@ use crate::random::{self, NoRandomness};
 pub(crate) use vibe_protocol::job::AttemptNumber;
 pub use vibe_protocol::job::RunId;
 
+// Shared by the Job queue and the Application deletion transaction.
+words! {
+    State {
+        Queued => "queued",
+        Running => "running",
+        Paused => "paused",
+        Blocked => "blocked",
+        Succeeded => "succeeded",
+        Failed => "failed",
+        Cancelled => "cancelled",
+    }
+}
+sql_words!(State, "an unknown Job state");
+
 #[derive(Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct JobId(String);

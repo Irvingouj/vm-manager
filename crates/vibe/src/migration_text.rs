@@ -3,8 +3,8 @@
 //! migrations are sent, and what is refused before anything is sent";
 //! ADR 0017).
 //!
-//! Interface: [`statements`], a migration's text in, where its single
-//! statements are in it (byte ranges), in order, or the rule it breaks
+//! Interface: [`checked_statements`], a migration's text in, its statement
+//! ranges and kinds in order, or the rule it breaks
 //! ([`Refusal`]); and [`parsed`], the same statements with what the parser
 //! made of each (for `vibe generate`, which decides on them what a migration
 //! destroys), or where it could not read the text ([`Unparseable`]).
@@ -37,7 +37,7 @@
 use std::ops::Range;
 
 use pg_query::NodeEnum;
-use pg_query::protobuf::{Token, TransactionStmtKind};
+use pg_query::protobuf::{AlterTableType, ObjectType, Token, TransactionStmtKind};
 
 /// The line `drizzle-kit` puts between the statements of a migration.
 pub const BREAKPOINT: &str = "--> statement-breakpoint";
@@ -127,9 +127,45 @@ pub fn parsed(sql: &str) -> Result<Vec<Parsed>, Unparseable> {
     Ok(found)
 }
 
-/// Where the single statements of the migration `sql` are in it, in order,
-/// as byte ranges (each a valid `str` boundary pair).
-pub fn statements(sql: &str) -> Result<Vec<Range<usize>>, Refusal> {
+/// Keep the classification with the exact text that produced it.
+#[derive(Debug)]
+pub struct CheckedStatement {
+    pub range: Range<usize>,
+    pub kind: StatementKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum StatementKind {
+    AttachPartition,
+    Other,
+}
+
+impl StatementKind {
+    fn of_node(node: Option<&NodeEnum>) -> Self {
+        if let Some(NodeEnum::AlterTableStmt(alter)) = node
+            && alter.objtype() == ObjectType::ObjectTable
+            && let [command] = alter.cmds.as_slice()
+            && let Some(NodeEnum::AlterTableCmd(command)) = &command.node
+            && command.subtype() == AlterTableType::AtAttachPartition
+        {
+            Self::AttachPartition
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Project just the byte ranges for the statement splitting checks.
+#[cfg(test)]
+fn statements(sql: &str) -> Result<Vec<Range<usize>>, Refusal> {
+    Ok(checked_statements(sql)?
+        .into_iter()
+        .map(|s| s.range)
+        .collect())
+}
+
+/// Check each statement and keep only what the migration plan needs.
+pub fn checked_statements(sql: &str) -> Result<Vec<CheckedStatement>, Refusal> {
     let mut found = Vec::new();
     walk(sql, |statement, text| {
         let here = statement.range.start.saturating_add(leading(text));
@@ -172,7 +208,10 @@ pub fn statements(sql: &str) -> Result<Vec<Range<usize>>, Refusal> {
                 ),
             });
         }
-        found.push(statement.range);
+        found.push(CheckedStatement {
+            range: statement.range,
+            kind: StatementKind::of_node(statement.node.as_ref()),
+        });
         Ok(())
     })?;
     Ok(found)

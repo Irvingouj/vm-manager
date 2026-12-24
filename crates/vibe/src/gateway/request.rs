@@ -112,11 +112,21 @@ impl Facts {
             authz::Actor::Application => None,
             authz::Actor::User => Some(&self.user().id),
         };
-        crate::storage::directory::Namespace::new(self.application(), user)
+        crate::storage::directory::Namespace::new(
+            self.application(),
+            self.declared()
+                .application_id
+                .filter(|_| self.declared().private_by_id),
+            user,
+        )
     }
 
     pub(crate) fn version(&self) -> u64 {
         self.subject().version()
+    }
+
+    pub(crate) fn application_id(&self) -> Option<i64> {
+        self.declared().application_id
     }
 
     pub(super) fn declared(&self) -> &Declared {

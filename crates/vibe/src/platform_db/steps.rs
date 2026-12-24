@@ -975,6 +975,30 @@ pub const STEPS: &[Step] = &[
     },
     Step {
         number: 29,
+        name: "Application retention and private file identity",
+        sql: "
+        ALTER TABLE applications ADD COLUMN expires_at timestamptz,
+            ADD COLUMN retiring boolean NOT NULL DEFAULT false,
+            ADD COLUMN private_by_id boolean NOT NULL DEFAULT false;
+        -- Existing Applications keep the original private namespaces.
+        ALTER TABLE applications ALTER COLUMN private_by_id SET DEFAULT true;
+        CREATE INDEX applications_expiring ON applications (id)
+            WHERE expires_at IS NOT NULL AND name NOT LIKE ':%';
+        -- Keep the immutable parent through the retirement batches. A
+        -- name foreign key would cascade an unbounded number of old Jobs.
+        ALTER TABLE jobs DROP CONSTRAINT jobs_application_fkey,
+            ADD COLUMN application_id bigint REFERENCES applications(id);
+        UPDATE jobs j SET application_id=a.id FROM applications a
+            WHERE j.application=a.name;
+        ALTER TABLE session_codes ADD COLUMN application_id bigint;
+        UPDATE session_codes c SET application_id=a.id FROM applications a
+            WHERE c.application=a.name;
+        CREATE INDEX application_sessions_by_name ON application_sessions(application);
+        CREATE INDEX session_codes_by_name ON session_codes(application);
+        ",
+    },
+    Step {
+        number: 30,
         name: "hosted bare Git repository namespace, push history and Version source receipts",
         sql: include_str!("hosted_git.sql"),
     },

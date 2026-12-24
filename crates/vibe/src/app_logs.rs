@@ -182,6 +182,7 @@ pub enum Phase {
 /// The Logs writer borrows only attribution and bounded observations.
 /// Ingress keeps these until the response head has been decided.
 pub(crate) struct Observation {
+    pub application_id: Option<i64>,
     pub request: Arc<str>,
     pub application: ApplicationName,
     pub version: u64,
@@ -356,6 +357,7 @@ fn cut(text: &mut String, bytes: usize) -> bool {
 /// One log entry, waiting to be written.
 #[derive(Debug)]
 pub struct Entry {
+    application_id: Option<i64>,
     application: ApplicationName,
     version: u64,
     /// When the request ended; the epoch when the clock cannot be read.
@@ -497,6 +499,7 @@ impl Logs {
     ) {
         let kept = observation.collected.take();
         self.keep(Entry {
+            application_id: observation.application_id,
             application: observation.application.clone(),
             version: observation.version,
             made_at: Timestamp::now().unwrap_or(Timestamp::from_unix_seconds(0)),
@@ -580,7 +583,7 @@ pub async fn read(
                                        e.dropped_before
                                      FROM log_entries e
                                      JOIN applications a ON a.id = e.application_id
-                                     WHERE a.name = $1 AND e.id > $2
+                                     WHERE a.expires_at IS NULL AND a.name = $1 AND e.id > $2
                                        AND ($3::text IS NULL OR e.request = $3)
                                      ORDER BY e.id LIMIT $4",
                             &[&application.as_str(), after, &request, &limit],
@@ -595,7 +598,7 @@ pub async fn read(
                                        e.dropped_before
                                      FROM log_entries e
                                      JOIN applications a ON a.id = e.application_id
-                                     WHERE a.name = $1
+                                     WHERE a.expires_at IS NULL AND a.name = $1
                                        AND ($2::text IS NULL OR e.request = $2)
                                      ORDER BY e.id DESC LIMIT $3) newest
                                      ORDER BY id",
@@ -722,6 +725,7 @@ fn as_text<S: serde::Serializer>(id: &i64, serializer: S) -> Result<S::Ok, S::Er
 /// An entry as the writer sends it to the database, in one JSON array.
 #[derive(Debug, Serialize)]
 struct Row<'a> {
+    application_id: Option<i64>,
     application: &'a ApplicationName,
     version: u64,
     made_at: Timestamp,
@@ -757,6 +761,7 @@ fn storable(text: &str) -> Cow<'_, str> {
 impl<'a> Row<'a> {
     fn of(entry: &'a Entry) -> Self {
         Self {
+            application_id: entry.application_id,
             application: &entry.application,
             version: entry.version,
             made_at: entry.made_at,
@@ -871,14 +876,14 @@ async fn write(database: &PlatformDatabase, batch: &[Entry], due: &[&str]) -> Re
                             r.request, r.user_id, r.method, r.path, r.status, r.printed,
                             r.uncaught, r.limits, r.truncated, r.dropped_before
                      FROM ROWS FROM (jsonb_to_recordset($1::jsonb) AS (
-                              application text, version integer, made_at timestamptz,
+                              application_id bigint, application text, version integer, made_at timestamptz,
                               request text, user_id text, method text, path text,
                               status integer, printed jsonb, uncaught jsonb, limits jsonb,
                               truncated boolean, dropped_before bigint))
-                          WITH ORDINALITY AS r(application, version, made_at, request,
+                          WITH ORDINALITY AS r(application_id, application, version, made_at, request,
                               user_id, method, path, status, printed, uncaught, limits,
                               truncated, dropped_before, ord)
-                     JOIN applications a ON a.name = r.application
+                     JOIN applications a ON a.id = r.application_id AND a.name = r.application
                      ORDER BY r.ord",
                     &[&Json(&rows)],
                 )
@@ -898,7 +903,7 @@ async fn write(database: &PlatformDatabase, batch: &[Entry], due: &[&str]) -> Re
                                     (SELECT l.id FROM log_entries l
                                      WHERE l.application_id = a.id
                                      ORDER BY l.id DESC OFFSET $2::bigint LIMIT 1) AS oldest_kept
-                             FROM applications a WHERE a.name = ANY($1::text[]))
+                             FROM applications a WHERE a.expires_at IS NULL AND a.name = ANY($1::text[]))
                          DELETE FROM log_entries e
                          USING k
                          WHERE e.application_id = k.id AND e.id < k.oldest_kept",

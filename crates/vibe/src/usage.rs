@@ -27,7 +27,6 @@ use crate::platform_db::Client;
 use crate::task::OwnedTask;
 use parking_lot::Mutex;
 
-use crate::application_name::ApplicationName;
 use crate::calendar::Timestamp;
 use crate::log;
 use crate::platform_db::{DbError, PlatformDatabase};
@@ -52,7 +51,7 @@ const DELETE_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// The counts of one Application on one UTC day (days since 1970-01-01),
 /// by User id.
-type Counts = HashMap<(ApplicationName, i32), HashMap<String, i64>>;
+type Counts = HashMap<(i64, i32), HashMap<String, i64>>;
 
 /// What was counted and not yet written.
 #[derive(Default)]
@@ -75,7 +74,7 @@ pub struct Usage {
 impl Usage {
     /// Counts one request of `user` to `application`, today (UTC). Never
     /// waits: when [`MAX_WAITING`] other keys wait, it is not counted.
-    pub fn count(&self, application: &ApplicationName, user: &str) {
+    pub fn count(&self, application: i64, user: &str) {
         let Some(day) = today() else {
             return;
         };
@@ -85,7 +84,7 @@ impl Usage {
             keys,
             dropped,
         } = &mut *waiting;
-        let key = (application.clone(), day);
+        let key = (application, day);
         if let Some(count) = counts.get_mut(&key).and_then(|of_day| of_day.get_mut(user)) {
             *count = count.saturating_add(1);
         } else if *keys >= MAX_WAITING {
@@ -191,13 +190,13 @@ fn failed(requests: i64, error: &str) {
 /// Adds `counts` to `application_usage` in one transaction, and when
 /// [`Sweep::Old`], deletes the rows older than the 30 days.
 async fn write(database: &PlatformDatabase, counts: &Counts, sweep: Sweep) -> Result<(), DbError> {
-    let mut applications: Vec<&str> = Vec::new();
+    let mut applications: Vec<i64> = Vec::new();
     let mut days: Vec<i32> = Vec::new();
     let mut users: Vec<&str> = Vec::new();
     let mut requests: Vec<i64> = Vec::new();
     for ((application, day), of_day) in counts {
         for (user, count) in of_day {
-            applications.push(application);
+            applications.push(*application);
             days.push(*day);
             users.push(user);
             requests.push(*count);
@@ -211,8 +210,9 @@ async fn write(database: &PlatformDatabase, counts: &Counts, sweep: Sweep) -> Re
                 transaction
                     .execute(
                         "INSERT INTO application_usage AS u (application, day, user_id, requests)
-                         SELECT a, DATE '1970-01-01' + d, w, r
-                         FROM unnest($1::text[], $2::int4[], $3::text[], $4::int8[]) AS t (a, d, w, r)
+                         SELECT a.name, DATE '1970-01-01' + d, w, r
+                         FROM unnest($1::bigint[], $2::int4[], $3::text[], $4::int8[]) AS t (number, d, w, r)
+                         JOIN applications a ON a.id=t.number AND NOT a.retiring FOR SHARE OF a
                          ON CONFLICT (application, day, user_id)
                          DO UPDATE SET requests = u.requests + EXCLUDED.requests",
                         &[&applications, &days, &users, &requests],

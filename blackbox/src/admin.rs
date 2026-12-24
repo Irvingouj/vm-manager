@@ -323,6 +323,29 @@ pub fn platform_sql(vm: &Vm) -> Sql {
     })
 }
 
+/// Return a stopped, disposable installation with no deleted Applications
+/// to the schema before retention. Both upgrade fixtures start from here.
+pub fn revert_retention_step(sql: &Sql) {
+    sql.batch(
+        "BEGIN;
+         DROP INDEX application_sessions_by_name;
+         DROP INDEX session_codes_by_name;
+         ALTER TABLE session_codes DROP COLUMN application_id;
+         ALTER TABLE jobs DROP COLUMN application_id,
+            ADD CONSTRAINT jobs_application_fkey FOREIGN KEY (application)
+                REFERENCES applications(name);
+         ALTER TABLE applications DROP COLUMN IF EXISTS deleted_at,
+            DROP COLUMN expires_at, DROP COLUMN retiring, DROP COLUMN private_by_id;
+         DELETE FROM structure_steps WHERE number=29;
+         COMMIT",
+    );
+    assert_eq!(
+        sql.value("SELECT max(number) FROM structure_steps")
+            .as_deref(),
+        Some("28")
+    );
+}
+
 /// Puts `new` in every text cell of the platform database's own tables
 /// (schema `public`) that holds exactly `current`, as the harness's
 /// superuser: a stored name made to break today's rule, which no write of

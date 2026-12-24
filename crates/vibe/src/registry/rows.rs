@@ -35,7 +35,7 @@ pub(super) async fn record_of<C: Prepared>(
             concat!(
                 "SELECT a.id, a.name, a.description, a.serving_version, a.created_by, a.created_at, (SELECT max(v.number) FROM versions v WHERE v.application_id = a.id)
                    AS latest_version, a.lists_generation, a.disabled_at, a.disabled_by
-                  FROM applications a WHERE ",
+                  FROM applications a WHERE a.expires_at IS NULL AND ",
                 $condition
             )
         };
@@ -322,11 +322,13 @@ impl FromRow for Option<StoredServing> {
         Ok(Some(StoredServing {
             version: number_of(number)?,
             bundle: Arc::from(bundle),
-            declared: Arc::new(
-                column::<Json<StoredDeclaration>>(row, "serving_declared_access")?
-                    .0
-                    .levels(),
-            ),
+            declared: column::<Json<StoredDeclaration>>(row, "serving_declared_access")?
+                .0
+                .levels()
+                .bound(
+                    column(row, "serving_id")?,
+                    super::types::PrivateFiles::from_row(row)?,
+                ),
             not_found: column(row, "serving_not_found")?,
         }))
     }

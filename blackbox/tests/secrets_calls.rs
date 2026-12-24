@@ -160,6 +160,30 @@ fn omit_speech(vm: &Vm) {
 }
 
 #[test]
+fn a_restored_application_can_use_its_original_secret_again() {
+    let (o, origin) = listed();
+    let key = Dummy::fresh();
+    key.set(&o.vm, APP, NAME, &origin.host(), "bearer");
+    o.vm.api_as(&installer())
+        .post(
+            &format!("/v1/applications/{APP}/delete"),
+            &json!({"confirm":APP}),
+        )
+        .expect_status(200);
+    call(&o.vm, &origin).expect_status(404);
+    assert_eq!(origin.accepted(), 0);
+    o.vm.api_as(&administrator())
+        .post(&format!("/v1/admin/applications/{APP}/restore"), &json!({}))
+        .expect_status(200);
+    let answer = call(&o.vm, &origin);
+    answer.expect_status(200);
+    bearer(&origin.the_request(), &key);
+    check_fetch(&o.vm, &answer, &origin.host(), None);
+    key.absent("restored call", &answer.text());
+    key.absent_from_log(&o.vm);
+}
+
+#[test]
 fn a_running_request_keeps_its_declaration_but_reads_the_rotated_binding() {
     let (o, origin) = listed();
     let first = Dummy::fresh();

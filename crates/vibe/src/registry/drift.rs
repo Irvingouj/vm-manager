@@ -69,7 +69,7 @@ impl Registry {
                    CROSS JOIN LATERAL jsonb_each_text(v.structures) s
                    JOIN resources r ON r.name = s.key AND r.kind = 'postgres'
                    JOIN latest_pulls p ON p.resource_id = r.id
-                  WHERE ($1::text IS NULL OR a.name = $1)
+                  WHERE a.expires_at IS NULL AND ($1::text IS NULL OR a.name = $1)
                     AND (a.name COLLATE \"C\", r.name COLLATE \"C\") > ($2, $3)
                     AND v.declared_access->'resources'->r.name->>'access' IN ('structure', 'read', 'write')
                     AND coalesce(v.declared_access->'resources'->r.name->>'kind', 'postgres') = 'postgres'

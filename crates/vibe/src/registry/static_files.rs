@@ -63,6 +63,23 @@ pub enum ReceiveError {
     Database(#[from] DbError),
 }
 
+/// A stream can outlive the Application that accepted it. Bind its final
+/// publication to the same immutable id.
+struct Upload {
+    id: i64,
+    upload: i64,
+}
+
+impl FromRow for Upload {
+    type Error = DbError;
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            id: column(row, "id")?,
+            upload: column(row, "upload")?,
+        })
+    }
+}
+
 /// A file held for a name: its digest and size.
 struct HeldRow {
     sha256: String,
@@ -181,7 +198,8 @@ pub struct VersionStatic {
 const SWEEP: &str = "
     WITH old AS (
         SELECT f.application_name, f.sha256 FROM static_files f
-         WHERE f.sent_at < now() - $1::interval
+         WHERE f.sent_at < now() - $1::interval AND f.application_name NOT LIKE ':%'
+           AND NOT EXISTS (SELECT FROM applications a WHERE a.name=f.application_name AND a.expires_at IS NOT NULL)
            AND NOT EXISTS (SELECT 1 FROM version_static_files v
                             WHERE v.application_name = f.application_name AND v.sha256 = f.sha256)
            FOR UPDATE SKIP LOCKED
@@ -196,7 +214,7 @@ const SWEEP: &str = "
         RETURNING 1
     ), unfinished AS (
         DELETE FROM static_file_pieces p
-         WHERE p.upload <> 0 AND p.staged_at < now() - $1::interval
+         WHERE p.upload <> 0 AND p.application_name NOT LIKE ':%' AND p.staged_at < now() - $1::interval
         RETURNING 1
     )
     SELECT (SELECT count(*) FROM gone) AS files, (SELECT count(*) FROM unfinished) AS staged";
@@ -302,11 +320,8 @@ impl Registry {
             .await?
             .get(claimed)
             .copied();
-        let upload = if already.is_none() {
-            self.next_upload().await?
-        } else {
-            0
-        };
+        let owner = self.upload_owner(name).await?;
+        let upload = owner.upload;
         let mut hasher = Sha256::new();
         let mut size: u64 = 0;
         let mut piece: i32 = 0;
@@ -335,7 +350,7 @@ impl Registry {
                 rest = later;
                 if buffer.len() == PIECE_BYTES {
                     if let Err(error) = self
-                        .stage_piece(name, claimed, upload, piece, &buffer)
+                        .stage_piece(name, claimed, &owner, piece, &buffer)
                         .await
                     {
                         self.unstage(name, claimed, upload).await;
@@ -364,13 +379,13 @@ impl Registry {
         }
         if !buffer.is_empty()
             && let Err(error) = self
-                .stage_piece(name, claimed, upload, piece, &buffer)
+                .stage_piece(name, claimed, &owner, piece, &buffer)
                 .await
         {
             self.unstage(name, claimed, upload).await;
             return Err(error.into());
         }
-        match self.make_file(name, claimed, upload, size, by).await {
+        match self.make_file(name, claimed, owner, size, by).await {
             Ok(made) => Ok(made),
             Err(error) => {
                 self.unstage(name, claimed, upload).await;
@@ -380,18 +395,22 @@ impl Registry {
     }
 
     /// The number of a new upload.
-    async fn next_upload(&self) -> Result<i64, DbError> {
+    async fn upload_owner(&self, name: &ApplicationName) -> Result<Upload, DbError> {
         let row = self
             .database
             .pool()
             .run(async |client: &mut Client| {
                 client
-                    .query_one("SELECT nextval('static_uploads') AS upload", &[])
+                    .query_one(
+                        "SELECT id, nextval('static_uploads') AS upload FROM applications
+                          WHERE name=$1 AND expires_at IS NULL",
+                        &[&name.as_str()],
+                    )
                     .await
                     .map_err(DbError::from)
             })
             .await?;
-        column(&row, "upload")
+        Upload::from_row(&row)
     }
 
     /// Stores one piece of an upload.
@@ -399,24 +418,27 @@ impl Registry {
         &self,
         name: &ApplicationName,
         digest: &Digest,
-        upload: i64,
+        owner: &Upload,
         piece: i32,
         bytes: &[u8],
     ) -> Result<(), DbError> {
         self.database
             .pool()
             .run(async |client: &mut Client| {
-                client
+                let staged = client
                     .execute(
                         "INSERT INTO static_file_pieces (application_name, sha256, upload, piece, bytes)
-                         VALUES ($1, $2, $3, $4, $5)",
-                        &[&name.as_str(), &digest.as_str(), &upload, &piece, &bytes],
+                         SELECT a.name, $2, $3, $4, $5 FROM applications a
+                          WHERE a.name=$1 AND a.id=$6 AND a.expires_at IS NULL FOR SHARE",
+                        &[&name.as_str(), &digest.as_str(), &owner.upload, &piece, &bytes, &owner.id],
                     )
-                    .await
-                    .map_err(DbError::from)
+                    .await?;
+                if staged == 0 {
+                    return Err(DbError::unexpected("the Application of this upload is gone"));
+                }
+                Ok(())
             })
             .await
-            .map(|_| ())
     }
 
     /// Removes what an upload that did not finish stored; a failure leaves
@@ -445,7 +467,7 @@ impl Registry {
         &self,
         name: &ApplicationName,
         digest: &Digest,
-        upload: i64,
+        owner: Upload,
         size: u64,
         by: &str,
     ) -> Result<Received, DbError> {
@@ -454,6 +476,14 @@ impl Registry {
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
+                let upload = owner.upload;
+                let found = transaction.query_opt(
+                    "SELECT id FROM applications WHERE id=$1 AND name=$2 AND expires_at IS NULL FOR SHARE",
+                    &[&owner.id, &name.as_str()],
+                ).await?;
+                if found.is_none() {
+                    return Err(DbError::unexpected("the Application of this upload is gone"));
+                }
                 let made = transaction
                     .execute(
                         "INSERT INTO static_files (application_name, sha256, size, sent_by)
@@ -502,7 +532,8 @@ impl Registry {
                 client
                     .query_opt(
                         "SELECT bytes FROM static_file_pieces
-                          WHERE application_name = $1 AND sha256 = $2 AND upload = 0 AND piece = $3",
+                          WHERE application_name = $1 AND sha256 = $2 AND upload = 0 AND piece = $3
+                            AND EXISTS (SELECT FROM applications WHERE name=$1 AND expires_at IS NULL)",
                         &[&name.as_str(), &digest.as_str(), &piece],
                     )
                     .await
@@ -530,7 +561,7 @@ impl Registry {
                     .query_opt(
                         "SELECT a.id, v.not_found FROM applications a
                            JOIN versions v ON v.application_id = a.id
-                          WHERE a.name = $1 AND v.number = $2",
+                          WHERE a.expires_at IS NULL AND a.name = $1 AND v.number = $2",
                         &[&name.as_str(), &number],
                     )
                     .await?;

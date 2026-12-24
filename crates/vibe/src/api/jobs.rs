@@ -78,6 +78,7 @@ pub(super) async fn list<H: ApiHost>(
     signed: Signed,
     Named(AppName(app)): Named<AppName>,
 ) -> Result<Answer, ApiError> {
+    host.api().existing(&app).await?;
     let list = host.api().jobs().list(&app, &signed.user.id).await?;
     Ok(Answer::json(StatusCode::OK, &list))
 }
@@ -89,6 +90,7 @@ pub(super) async fn submit<H: ApiHost>(
     body: ApiJson<Submit>,
 ) -> Result<Answer, ApiError> {
     let api = host.api();
+    api.existing(&app).await?;
     let input = body.read().map_err(|_| invalid(Submit::FORM))?;
     let result = api
         .jobs()
@@ -105,6 +107,7 @@ pub(super) async fn change<H: ApiHost>(
     body: ApiJson<Change>,
 ) -> Result<Answer, ApiError> {
     let api = host.api();
+    api.existing(&app).await?;
     let change = body.read().map_err(|_| invalid(Change::FORM))?;
     let result = api
         .jobs()

@@ -222,6 +222,7 @@ pub(crate) enum Contributing {
     SendVersion,
     /// Changing which Version serves.
     GoBack,
+    Delete,
     /// Reading the logs.
     ReadLogs,
     ReadSecrets,
@@ -429,6 +430,8 @@ pub(crate) enum ApiError {
     /// `409`: the name is taken.
     #[error("the name is taken")]
     NameTaken(Taken),
+    #[error("deletion requires confirmation")]
+    ConfirmationRequired(ApplicationName),
     /// `409`: the Version's migrations do not continue the previous one's.
     #[error("the migrations diverge")]
     Diverged,
@@ -672,6 +675,7 @@ impl ApiError {
             Self::StandInSignIn
             | Self::NoSecretKey(_)
             | Self::SignInNotConfirmed
+            | Self::ConfirmationRequired(_)
             | Self::NameTaken(_)
             | Self::Diverged
             | Self::AmbiguousEmail(_)
@@ -756,6 +760,7 @@ impl ApiError {
             | Self::BadSegment(_) => RefusalReason::Malformed,
             Self::InvalidName | Self::InvalidResourceName => RefusalReason::InvalidName,
             Self::ReservedName => RefusalReason::ReservedName,
+            Self::ConfirmationRequired(_) => RefusalReason::ConfirmationRequired,
             Self::NameTaken(_) => RefusalReason::NameTaken,
             Self::Diverged => RefusalReason::MigrationsDiverged,
             Self::MigrationFailed { .. } => RefusalReason::MigrationFailed,
@@ -819,7 +824,7 @@ impl ApiError {
             ),
             Self::NoToolCredential => "this request was not signed in with a tool credential, so there is none to end: send it with the credential in `Authorization: Bearer`".to_owned(),
             Self::OidcNotConnected => "OIDC is not connected: a Platform administrator connects it with `vibe admin connect-oidc`".to_owned(),
-            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/secrets, /v1/applications/<name>/secrets/<binding>, /v1/applications/<name>/jobs, /v1/applications/<name>/jobs/<id>, /v1/applications/<name>/drift, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/versions/<number>/static, /v1/applications/<name>/static/missing, /v1/applications/<name>/static/files/<sha256>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/drift, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/resources/<name>/location, /v1/outbound-hosts, /v1/outbound-hosts/<entry>, /v1/operation-log, /v1/administrators, /v1/groups, /v1/groups/<name>, /v1/groups/<name>/members, /v1/directory-groups, /v1/limits and /v1/limits/<name>".to_owned(),
+            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/secrets, /v1/applications/<name>/secrets/<binding>, /v1/applications/<name>/jobs, /v1/applications/<name>/jobs/<id>, /v1/applications/<name>/drift, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/versions/<number>/static, /v1/applications/<name>/static/missing, /v1/applications/<name>/static/files/<sha256>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/delete, /v1/admin/applications/<name>/restore, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/drift, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/resources/<name>/location, /v1/outbound-hosts, /v1/outbound-hosts/<entry>, /v1/operation-log, /v1/administrators, /v1/groups, /v1/groups/<name>, /v1/groups/<name>/members, /v1/directory-groups, /v1/limits and /v1/limits/<name>".to_owned(),
             Self::NoVersion => "no such Version: list the Application's Versions at /v1/applications/<name>/versions".to_owned(),
             Self::NoSource => "No hosted source matches this request. Check the Application and commit with vibe pushes.".to_owned(),
             Self::StandInSignIn => "this installation was started with --stand-in-sign-in, which cannot be on together with OIDC: start it without the stand-in to connect OIDC".to_owned(),
@@ -850,6 +855,7 @@ impl ApiError {
                 "this name is one of the platform's own ({}): choose another",
                 crate::origin::reserved_names_text()
             ),
+            Self::ConfirmationRequired(name) => format!("Ask the Builder first. Deleting {name} stops it immediately. Its Versions and own database are permanently lost after 30 days. Only with the Builder's explicit agreement, confirm with --confirm {name}."),
             Self::NameTaken(Taken::Application) => {
                 "an Application with this name exists: choose another name".to_owned()
             }
@@ -1130,6 +1136,7 @@ impl Contributing {
             Self::SendVersion => {
                 "you are not a Contributor of this Application: ask one of its Contributors to send the Version, or to add you"
             }
+            Self::Delete => "only a Contributor of this Application may delete it",
             Self::GoBack => {
                 "you are not a Contributor of this Application, and only its Contributors may change which Version serves: ask one of them"
             }

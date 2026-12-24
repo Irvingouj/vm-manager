@@ -283,7 +283,7 @@ pub struct Courier {
 /// A connection in the cache, and the Application whose own database it is
 /// to.
 struct Kept {
-    application: Arc<ApplicationName>,
+    number: i64,
     line: Line,
 }
 
@@ -307,18 +307,21 @@ impl Courier {
 
     /// The connection to `application`'s own database put back in the
     /// cache, if it is still there.
-    fn take(&self, application: &ApplicationName) -> Option<Line> {
+    fn take(&self, number: i64) -> Option<Line> {
         let mut cache = self.cache();
-        let at = cache.iter().position(|k| &*k.application == application)?;
+        let at = cache.iter().position(|k| k.number == number)?;
         cache.remove(at).map(|k| k.line)
     }
 
+    pub(super) async fn release(&self, number: i64) {
+        if let Some(line) = self.take(number) {
+            line.close().await;
+        }
+    }
+
     /// Puts a connection back, as the one used last.
-    fn put_back(&self, application: &Arc<ApplicationName>, line: Line) {
-        self.cache().push_back(Kept {
-            application: Arc::clone(application),
-            line,
-        });
+    fn put_back(&self, number: i64, line: Line) {
+        self.cache().push_back(Kept { number, line });
     }
 }
 
@@ -419,7 +422,7 @@ pub async fn run(courier: Arc<Courier>, route: Route) {
         if asked {
             continue;
         }
-        if let Some(open) = courier.take(&route.application) {
+        if let Some(open) = courier.take(route.known.number) {
             open.close().await;
         }
         shipping.running.store(false, Ordering::SeqCst);
@@ -481,7 +484,7 @@ impl Courier {
         let done = self.batch(route, &line, marks).await;
         drop(turn);
         if done.is_ok() {
-            self.put_back(&route.application, line);
+            self.put_back(route.known.number, line);
         } else {
             line.close().await;
         }
@@ -498,7 +501,7 @@ impl Courier {
     async fn line(&self, route: &Route) -> Result<Line, Stopped> {
         let open = "connecting to the own database as its platform role";
         let mut permit = None;
-        if let Some(line) = self.take(&route.application) {
+        if let Some(line) = self.take(route.known.number) {
             if line.client().is_some() {
                 return Ok(line);
             }
@@ -556,11 +559,7 @@ impl Courier {
             serve_all(shipping, marks, asked, reads);
             return Ok(true);
         };
-        within(
-            "writing change_history",
-            self.write_batch(&route.application, &rows),
-        )
-        .await?;
+        within("writing change_history", self.write_batch(route, &rows)).await?;
         within(
             "deleting what was shipped from the outbox",
             delete_batch(client, &ids),
@@ -616,15 +615,26 @@ impl Courier {
 
     /// One batch in one transaction of the platform database, with no
     /// savepoint: its rows share one `xmin`.
-    async fn write_batch(&self, application: &ApplicationName, rows: &str) -> Result<(), DbError> {
+    async fn write_batch(&self, route: &Route, rows: &str) -> Result<(), DbError> {
         let settings = crate::platform_db::statement_timeout(STEP_TIMEOUT);
         self.platform
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
                 transaction.batch_execute(settings.sql()).await?;
+                let destination = transaction
+                    .query_opt(
+                        "SELECT id FROM applications
+                          WHERE id = $1 AND name = $2 AND NOT retiring
+                          FOR SHARE",
+                        &[&route.known.number, &route.application.as_str()],
+                    )
+                    .await?;
+                if destination.is_none() {
+                    return Err(DbError::unexpected("retired Change history destination"));
+                }
                 transaction
-                    .execute(WRITE_BATCH, &[&application.as_str(), &rows])
+                    .execute(WRITE_BATCH, &[&route.application.as_str(), &rows])
                     .await?;
                 transaction.commit().await.map_err(DbError::from)
             })

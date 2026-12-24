@@ -63,13 +63,13 @@ fn assert_startup(vm: &Vm, applied: &[u64]) {
         .collect();
     assert_eq!(starts.len(), 1, "{starts:?}");
     assert_eq!(starts[0]["steps_applied"], json!(applied));
-    assert_eq!(starts[0]["structure_step"], 28);
+    assert_eq!(starts[0]["structure_step"], 29);
 }
 
 #[test]
 fn upgrading_step_27_preserves_versions_until_new_pulls_supply_evidence() {
     let mut s = Scenario::ready();
-    assert_startup(&s.vm, &(1..=28).collect::<Vec<_>>());
+    assert_startup(&s.vm, &(1..=29).collect::<Vec<_>>());
     let built = observe(&s, RESOURCE);
     publish(&s, "shop", &built, 1);
     // board's Version was sent without structures. Keep both Versions, their
@@ -80,6 +80,7 @@ fn upgrading_step_27_preserves_versions_until_new_pulls_supply_evidence() {
     let db = Sql::connect(s.vm.platform().url()).unwrap();
     let options = s.vm.options().clone().platform(s.vm.platform());
     drop(s.vm);
+    blackbox::admin::revert_retention_step(&db);
     db.batch(
         "BEGIN;
          DROP TABLE latest_pulls;
@@ -96,7 +97,7 @@ fn upgrading_step_27_preserves_versions_until_new_pulls_supply_evidence() {
         .batch("ALTER TABLE incidents ADD COLUMN area text");
     let before = s.db.statements();
     s.vm = Vm::start(&options);
-    assert_startup(&s.vm, &[28]);
+    assert_startup(&s.vm, &[28, 29]);
     assert_eq!(
         db.value(
             "SELECT (SELECT count(*) FROM latest_pulls) + (SELECT count(*) FROM pulled_structures)"
@@ -371,6 +372,27 @@ fn silently_skipping_allowed_is_a_failed_completion() {
 #[test]
 fn silently_skipping_both_completions_reports_an_unwritten_entry() {
     check_failed_publication(&Fault::SkipBoth);
+}
+
+#[test]
+fn a_deleted_application_leaves_the_drift_report_until_restored() {
+    let s = Scenario::ready();
+    publish(&s, "shop", &observe(&s, RESOURCE), 1);
+    s.db.superuser()
+        .batch("ALTER TABLE incidents ADD COLUMN area text");
+    observe(&s, RESOURCE);
+    let before = report(&s.admin(), ADMIN);
+    assert_eq!(before["entries"][0]["application"], "shop");
+    let owner = s.vm.api_as(&alice());
+    owner
+        .post("/v1/applications/shop/delete", &json!({"confirm":"shop"}))
+        .expect_status(200);
+    assert_api_error(&owner.get(SHOP), 404, "not-found");
+    assert_eq!(report(&s.admin(), ADMIN), page(json!([])));
+    s.admin()
+        .post("/v1/admin/applications/shop/restore", &json!({}))
+        .expect_status(200);
+    assert_eq!(report(&s.admin(), ADMIN), before);
 }
 
 #[test]

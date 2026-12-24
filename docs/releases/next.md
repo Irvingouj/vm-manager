@@ -2,6 +2,45 @@
 
 These are the notes of changes on `main` that no release has shipped yet. When the next release is made, they move into `docs/releases/v<version>.md` (which `scripts/release-check.sh` requires) and this file is left with this heading and paragraph only (`docs/releasing.md`, step 3).
 
+## Application deletion and restoration (platform database step 29)
+
+A Contributor can run `vibe delete <application>` to read the warning.
+Ask the Builder first. Only with explicit approval, repeat the name with
+`--confirm <application>`. The MCP tool `vibe_delete` requires the same
+confirmation on each call. Deletion immediately stops service, cancels
+unfinished Jobs and hides the Application from lists. Save the name and
+the deadline returned by the command.
+
+Before that deadline a Platform administrator can run
+`vibe admin restore <application>` outside MCP. Restoration preserves
+the previous disabled state and does not replay cancelled Jobs.
+The development default is 30 days from deletion. After expiry the
+platform removes the own database and Versions before releasing the name.
+The Operation log keeps its own retention policy. Isolated records and
+private files still take space in the installation and backups.
+
+Read the [upgrade and backup guidance](../../deploy/README.md#application-retention)
+before upgrading. The retention period and long-term handling of associated
+data are pending decisions in #199 and #198.
+
+## Change history and own database upgrades
+
+At startup the platform upgrades own databases to form 5. Take a
+[cold backup](../../deploy/README.md#backing-up-and-restoring) before
+upgrading. Ordinary tables now pair each update's old and new values
+directly, even when every key changes. Bulk updates need temporary disk
+space proportional to the rows changed. Existing history is preserved.
+
+For partitioned tables, split partition creation, attachment and writes
+into separate migration statements. Direct writes to a new partition
+inside the same `DO` block can go unrecorded. Multi-row partition updates
+still lack a reliable guarantee that old and new values are paired correctly.
+
+Identity setup now shares the statement deadline for a single own database
+operation. Read-write transactions allocate a transaction ID even when
+they change no rows. Use read-only transactions for reads and monitor
+[transaction ID age and autovacuum](../adr/0017-the-change-history-is-kept-out-of-a-contributors-reach.md#addendum-the-transaction-key-in-form-5).
+
 ## Builder commands through MCP
 
 Coding agents can now start `vibe mcp` over standard input and output.
