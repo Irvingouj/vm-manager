@@ -5,12 +5,13 @@
 //! socket.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use blackbox::program::vm_binary;
 use blackbox::tool::Machine;
@@ -18,12 +19,14 @@ use blackbox::wait;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags, fcntl_getfl, tell};
 use rustix::io::ioctl_fionread;
+use rustix::net::sockopt::set_socket_send_buffer_size;
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 
 use super::process::ProcessHandle;
 use super::{
-    GUARD_EXIT_WAIT, KillGuard, MCP_EXIT_WAIT, NESTED_CLEANUP_WAIT, POLL, StoppedDevFixture,
-    local_project, send_check, session_dir, signed_in, start_client, verified_supervisor,
+    CLEANUP_WAIT, GUARD_EXIT_WAIT, KillGuard, MCP_EXIT_WAIT, NESTED_CLEANUP_WAIT, POLL,
+    StoppedDevFixture, local_project, send_check, session_dir, signed_in, start_client,
+    verified_supervisor,
 };
 
 /// A bounded fallback for the hidden supervisor entry child, owning only that
@@ -145,7 +148,9 @@ impl Drop for SupervisorEntry {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _killed = child.kill();
-            let _reaped = child.wait();
+            let _reaped = wait::within(CLEANUP_WAIT, POLL, || {
+                child.try_wait().ok().flatten().ok_or(())
+            });
         }
     }
 }
@@ -324,22 +329,232 @@ fn hidden_supervisor_accepts_a_connected_unix_socket_and_reports_a_terminal_reco
         "expected the supported socket path to run the CLI and print version output, got {stdout:?}"
     );
     entry.assert_no_side_effects("connected Unix socket");
-    parent_socket
-        .set_read_timeout(Some(GUARD_EXIT_WAIT))
-        .expect("set bounded read timeout on parent control socket");
-    let mut record = Vec::new();
-    parent_socket
-        .read_to_end(&mut record)
-        .unwrap_or_else(|error| {
-            panic!(
-                "cannot read bounded terminal record from parent control socket within {GUARD_EXIT_WAIT:?}: {error}"
-            )
-        });
+    let record = read_bounded_control_record(&mut parent_socket, GUARD_EXIT_WAIT);
     let expected = [b'V', b'M', b'S', b'P', 1, 0, 0, 0, 0, 0, 0];
     assert_eq!(
         record, expected,
         "expected one fixed 11-byte terminal record for CLI exit 0/confirmed cleanup, got {record:?}"
     );
+}
+
+const TERMINAL_RECORD_LEN: usize = 11;
+const PROBE_RECORD_LIMIT: usize = TERMINAL_RECORD_LEN + 1;
+
+/// Reads at most 12 bytes (the exact 11-byte record plus one) from the parent
+/// control socket under one total deadline, so extra bytes are detected as a
+/// length mismatch rather than hidden by an unbounded read or hanging.
+fn read_bounded_control_record(socket: &mut UnixStream, limit: Duration) -> Vec<u8> {
+    let deadline = Instant::now()
+        .checked_add(limit)
+        .unwrap_or_else(|| panic!("terminal-record read deadline {limit:?} overflows"));
+    let mut record = Vec::with_capacity(PROBE_RECORD_LIMIT);
+    let mut buffer = [0_u8; PROBE_RECORD_LIMIT];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            panic!(
+                "expected bounded terminal record from parent control socket within {limit:?}, timed out after {} bytes {record:?}",
+                record.len()
+            );
+        }
+        socket
+            .set_read_timeout(Some(remaining))
+            .unwrap_or_else(|error| {
+                panic!("cannot set bounded terminal-record read timeout: {error}")
+            });
+        let want = PROBE_RECORD_LIMIT.saturating_sub(record.len());
+        let target = buffer
+            .get_mut(..want)
+            .unwrap_or_else(|| panic!("terminal-record probe window {want} exceeds buffer"));
+        match socket.read(target) {
+            Ok(0) => break,
+            Ok(read) => {
+                let bytes = buffer
+                    .get(..read)
+                    .unwrap_or_else(|| panic!("terminal-record read returned {read} bytes"));
+                record.extend_from_slice(bytes);
+                if record.len() >= PROBE_RECORD_LIMIT {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                panic!(
+                    "expected bounded terminal record from parent control socket within {limit:?}, timed out after {} bytes {record:?}: {error}",
+                    record.len()
+                );
+            }
+            Err(error) => {
+                panic!("cannot read bounded terminal record from parent control socket: {error}");
+            }
+        }
+    }
+    record
+}
+
+#[test]
+fn hidden_supervisor_refuses_connected_unix_datagram_input_without_starting_cli() {
+    let machine = Machine::new();
+    let (datagram, peer) = UnixDatagram::pair().expect("test connected Unix datagram pair");
+    let sentinel = b"datagram-supervisor-control-sentinel\n";
+    peer.send(sentinel)
+        .expect("queue datagram control sentinel");
+    let before = ioctl_fionread(&datagram).expect("FIONREAD on test datagram");
+    assert_eq!(
+        before,
+        u64::try_from(sentinel.len()).expect("sentinel length fits u64"),
+        "test setup: datagram endpoint must hold sentinel bytes"
+    );
+    let flags_before = fcntl_getfl(&datagram).expect("F_GETFL on test datagram");
+    let child_input = datagram.try_clone().expect("clone test datagram endpoint");
+    let mut entry = SupervisorEntry::spawn(
+        &machine,
+        "invalid-unix-datagram",
+        Stdio::from(OwnedFd::from(child_input)),
+    );
+    assert_invalid_input_rejected(&mut entry, "connected Unix datagram");
+    assert_eq!(
+        fcntl_getfl(&datagram).expect("F_GETFL on test datagram after exit"),
+        flags_before,
+        "expected the invalid Unix datagram input's shared file status flags unchanged"
+    );
+    assert_eq!(
+        ioctl_fionread(&datagram).expect("FIONREAD on test datagram after exit"),
+        before,
+        "expected the invalid Unix datagram input not to consume its sentinel bytes"
+    );
+    assert_eq!(
+        ioctl_fionread(&peer).expect("FIONREAD on peer datagram endpoint"),
+        0,
+        "expected no bytes written back to the datagram peer"
+    );
+}
+
+#[test]
+fn hidden_supervisor_refuses_unconnected_unix_listener_input_without_starting_cli() {
+    let machine = Machine::new();
+    let listener_path = machine.root().join("unconnected-control.sock");
+    let listener = UnixListener::bind(&listener_path).unwrap_or_else(|error| {
+        panic!(
+            "cannot bind test-owned UnixListener {}: {error}",
+            listener_path.display()
+        )
+    });
+    let flags_before = fcntl_getfl(&listener).expect("F_GETFL on test UnixListener");
+    let child_input = listener.try_clone().expect("clone test UnixListener");
+    let mut entry = SupervisorEntry::spawn(
+        &machine,
+        "invalid-unix-listener",
+        Stdio::from(OwnedFd::from(child_input)),
+    );
+    assert_invalid_input_rejected(&mut entry, "unconnected Unix stream listener");
+    assert_eq!(
+        fcntl_getfl(&listener).expect("F_GETFL on test UnixListener after exit"),
+        flags_before,
+        "expected the unconnected Unix stream input's shared file status flags unchanged"
+    );
+}
+
+#[test]
+fn hidden_supervisor_refuses_loopback_tcp_input_without_starting_cli_or_consuming_bytes() {
+    let machine = Machine::new();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback TCP listener");
+    let address = listener
+        .local_addr()
+        .expect("loopback TCP listener address");
+    let mut sender = TcpStream::connect(address).expect("connect loopback TCP stream");
+    let (receiver, _) = listener.accept().expect("accept loopback TCP stream");
+    let sentinel = b"tcp-supervisor-control-sentinel\n";
+    sender
+        .write_all(sentinel)
+        .expect("send loopback TCP sentinel");
+    let sentinel_len = u64::try_from(sentinel.len()).expect("sentinel length fits u64");
+    let before = wait::within(GUARD_EXIT_WAIT, POLL, || {
+        let ready = ioctl_fionread(&receiver)
+            .map_err(|error| format!("cannot check FIONREAD on loopback TCP receiver: {error}"))?;
+        (ready == sentinel_len)
+            .then_some(ready)
+            .ok_or_else(|| format!("loopback TCP receiver holds {ready} sentinel bytes"))
+    })
+    .unwrap_or_else(|error| panic!("test setup: {error}"));
+    let flags_before = fcntl_getfl(&receiver).expect("F_GETFL on loopback TCP receiver");
+    let child_input = receiver.try_clone().expect("clone loopback TCP receiver");
+    let mut entry = SupervisorEntry::spawn(
+        &machine,
+        "invalid-tcp",
+        Stdio::from(OwnedFd::from(child_input)),
+    );
+    assert_invalid_input_rejected(&mut entry, "loopback TCP stream");
+    assert_eq!(
+        fcntl_getfl(&receiver).expect("F_GETFL on loopback TCP receiver after exit"),
+        flags_before,
+        "expected the loopback TCP input's shared file status flags unchanged"
+    );
+    assert_eq!(
+        ioctl_fionread(&receiver).expect("FIONREAD on loopback TCP receiver after exit"),
+        before,
+        "expected the invalid loopback TCP input not to consume its sentinel bytes"
+    );
+    assert_eq!(
+        ioctl_fionread(&sender).expect("FIONREAD on loopback TCP sender"),
+        0,
+        "expected no bytes written back to the loopback TCP sender"
+    );
+}
+
+const STALLED_SEND_CAP: usize = 8 * 1024 * 1024;
+const STALLED_SEND_WAIT: Duration = Duration::from_secs(15);
+
+#[test]
+fn hidden_supervisor_bounds_a_stalled_terminal_record_send_and_exits_nonzero() {
+    let machine = Machine::new();
+    let (parent_socket, child_socket) =
+        UnixStream::pair().expect("test stalled-send Unix stream pair");
+    set_socket_send_buffer_size(&child_socket, 4096)
+        .unwrap_or_else(|error| panic!("cannot shrink test socket send buffer: {error}"));
+    child_socket
+        .set_nonblocking(true)
+        .expect("make test socket endpoint nonblocking");
+    let chunk = [0_u8; 4096];
+    let mut filled = 0_usize;
+    loop {
+        match (&child_socket).write(&chunk) {
+            Ok(0) => panic!("test socket wrote zero bytes while filling its send buffer"),
+            Ok(written) => {
+                filled = filled
+                    .checked_add(written)
+                    .unwrap_or_else(|| panic!("test socket filled byte count overflowed"));
+                assert!(
+                    filled < STALLED_SEND_CAP,
+                    "test setup: socket send buffer did not reach WouldBlock before {STALLED_SEND_CAP} bytes (filled {filled})"
+                );
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+            Err(error) => panic!("cannot fill test socket send buffer: {error}"),
+        }
+    }
+    let mut entry = SupervisorEntry::spawn(
+        &machine,
+        "stalled-terminal-record",
+        Stdio::from(OwnedFd::from(child_socket)),
+    );
+    let status = entry.wait_exit(STALLED_SEND_WAIT);
+    assert!(
+        matches!(status.code(), Some(code) if code != 0),
+        "expected hidden supervisor with a full parent-unread control socket to exit nonzero within {STALLED_SEND_WAIT:?} on bounded terminal-record send timeout, got {status:?}; stdout={:?}; stderr={:?}",
+        String::from_utf8_lossy(&entry.stdout()),
+        entry.stderr_lossy()
+    );
+    let stdout = String::from_utf8_lossy(&entry.stdout()).into_owned();
+    assert!(
+        stdout.contains("vibe ") && stdout.contains("execution core:"),
+        "expected the CLI `--version` output to be produced normally before the stalled terminal-record send failed, got {stdout:?}"
+    );
+    entry.assert_no_side_effects("stalled terminal-record send");
+    // Parent end stayed open and was never read; only test-owned sockets/chid
+    // exist and the child is already reaped. Drop the parent after assertions.
+    drop(parent_socket);
 }
 
 const MAX_FD_ENTRIES: usize = 4096;
