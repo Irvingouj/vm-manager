@@ -29,8 +29,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use blackbox::admin;
-use blackbox::people::{alice, wanda};
+use blackbox::people::{administrator, alice, wanda};
 use blackbox::records::{event, request_of};
+use blackbox::scenario::lines;
 use blackbox::storage::{FILE_READERS, FILE_WRITERS, MARKETING, Storage, place};
 use blackbox::wait::eventually;
 use blackbox::{Vm, VmOptions};
@@ -244,6 +245,26 @@ fn not_awaited(vm: &Vm, requests: usize, calls: usize) {
         problems
     });
     fail_with(vm, ids.len(), "lost a call", &problems);
+    let entries = vm.api_as(&administrator()).operation_log_entries();
+    let for_requests: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| {
+            entry["request"]
+                .as_str()
+                .is_some_and(|id| ids.iter().any(|mine| mine == id))
+        })
+        .collect();
+    assert!(
+        for_requests.is_empty(),
+        "expected no Operation log entries for the {} requests that only called whoami, got:\n{}",
+        ids.len(),
+        blackbox::records::describe(&for_requests)
+    );
+    assert!(
+        entries.is_empty(),
+        "expected no Operation log entries at all in this program of whoami calls, got:\n{}",
+        lines(&entries)
+    );
 }
 
 /// Red now: expected to fail only when the program loses a call on the way

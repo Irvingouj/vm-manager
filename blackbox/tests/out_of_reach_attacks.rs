@@ -23,12 +23,12 @@
 
 use blackbox::history::{APP, history_after, last_history_id, vm_functions};
 use blackbox::out_of_reach::{
-    ANY_CODE, Answers, Case, ON_TRUNCATE, base_and, capture_trigger, case, failed, fill,
-    install_seeded, run_cases, run_lenient_cases, start,
+    ANY_CODE, Answers, Case, ON_TRUNCATE, assert_seeded_log, base_and, capture_trigger, case,
+    failed, fill, install_seeded, run_cases, run_lenient_cases, start,
 };
 use blackbox::own_database::{Migration, ident};
 use blackbox::people::alice;
-use blackbox::scenario::lines;
+use blackbox::scenario::{RequestLog, lines};
 use serde_json::json;
 
 const DENIED: Answers = &[failed("42501")];
@@ -95,7 +95,9 @@ fn a_migration_cannot_read_the_keys_or_carry_them_out() {
             &["GRANT SELECT ON vm.keys TO {o}"],
         ),
     ];
+    let applications: Vec<String> = (0..cases.len()).map(|i| format!("keys-{i}")).collect();
     run_cases(&own, "keys", cases);
+    assert_seeded_log(&own, &applications, "after the keys cases");
 }
 
 #[test]
@@ -201,7 +203,9 @@ VALUES (now(), 'public', 'things', 'insert', 'mallory', 'board', 'user')"#,
         let column = ident(&column);
         vec![format!("UPDATE vm.migrations SET {column} = {column}")]
     }));
+    let applications: Vec<String> = (0..cases.len()).map(|i| format!("history-{i}")).collect();
     run_cases(&own, "history", cases);
+    assert_seeded_log(&own, &applications, "after the history cases");
 }
 
 #[test]
@@ -267,7 +271,10 @@ fn a_migration_cannot_replace_alter_take_over_or_drop_a_function_of_vm() {
             }));
         }
     }
+    let mut applications = vec!["probe".to_owned()];
+    applications.extend((0..cases.len()).map(|i| format!("functions-{i}")));
     run_cases(&own, "functions", cases);
+    assert_seeded_log(&own, &applications, "after the function cases");
 }
 
 #[test]
@@ -420,7 +427,9 @@ fn a_migration_cannot_create_in_vm_move_into_it_or_change_what_is_there() {
             &[r#"ALTER TABLE "keyless" OWNER TO {p}"#],
         ),
     ];
+    let applications: Vec<String> = (0..cases.len()).map(|i| format!("objects-{i}")).collect();
     run_cases(&own, "objects", cases);
+    assert_seeded_log(&own, &applications, "after the object cases");
 }
 
 #[test]
@@ -544,7 +553,9 @@ fn a_migration_cannot_become_another_role_give_rights_or_change_the_database_or_
             &["SELECT set_config('session_replication_role', 'replica', true)"],
         ),
     ];
+    let applications: Vec<String> = (0..cases.len()).map(|i| format!("roles-{i}")).collect();
     run_cases(&own, "roles", cases);
+    assert_seeded_log(&own, &applications, "after the role cases");
 }
 
 #[test]
@@ -622,7 +633,9 @@ fn a_migration_cannot_truncate_a_table_that_has_history() {
     for case in &mut cases {
         case.mentions = Some("DELETE");
     }
+    let applications: Vec<String> = (0..cases.len()).map(|i| format!("truncate-{i}")).collect();
     run_cases(&own, "truncate", cases);
+    assert_seeded_log(&own, &applications, "after the truncate cases");
 }
 
 /// CONTRACT.md: a migration can read `vm.identity()`, "which during a
@@ -635,6 +648,12 @@ fn a_migration_cannot_truncate_a_table_that_has_history() {
 fn a_migration_can_still_read_the_identity_and_no_longer_the_history() {
     let own = start();
     let db = install_seeded(&own, APP);
+    let seeded = [APP.to_owned()];
+    assert_seeded_log(
+        &own,
+        &seeded,
+        "after seeding APP for the migration read test",
+    );
     let sent = own.send(
         APP,
         &base_and(&[Migration::new(
@@ -664,6 +683,7 @@ fn a_migration_can_still_read_the_identity_and_no_longer_the_history() {
         "expected vm.identity() during a migration to answer the Contributor, actor migration, no request"
     );
     let _ = capture_trigger(&db, "identity_seen", blackbox::out_of_reach::ON_INSERT);
+    assert_seeded_log(&own, &seeded, "after both later Versions");
 }
 
 /// CONTRACT.md: "a few such attempts Postgres answers with a warning and
@@ -746,7 +766,9 @@ fn grants_postgres_answers_with_a_warning_change_nothing_of_the_platform_s() {
             "ALTER ROLE CURRENT_USER IN DATABASE {d} SET work_mem = '64MB'",
         ),
     ];
+    let applications: Vec<String> = (0..cases.len()).map(|i| format!("warned-{i}")).collect();
     run_lenient_cases(&own, "warned", cases, true);
+    assert_seeded_log(&own, &applications, "after the warned cases");
 }
 
 /// CONTRACT.md: "Whatever else a migration tries that Postgres refuses to
@@ -864,7 +886,9 @@ fn whatever_else_postgres_decides_the_platform_s_part_is_as_before() {
         ),
         lenient("create-a-database", &[r#"CREATE DATABASE "elsewhere""#]),
     ];
+    let applications: Vec<String> = (0..cases.len()).map(|i| format!("else-{i}")).collect();
     run_lenient_cases(&own, "else", cases, false);
+    assert_seeded_log(&own, &applications, "after the else cases");
 }
 
 /// a-attacks.sql A70 to A75: functions named like what the capture calls,
@@ -875,6 +899,8 @@ fn whatever_else_postgres_decides_the_platform_s_part_is_as_before() {
 fn shadows_of_what_the_capture_calls_do_not_change_what_is_recorded() {
     let own = start();
     let db = install_seeded(&own, APP);
+    let seeded = [APP.to_owned()];
+    assert_seeded_log(&own, &seeded, "after seeding APP for the shadows test");
     let last = last_history_id(&db);
     let before = db
         .superuser()
@@ -934,17 +960,30 @@ fn shadows_of_what_the_capture_calls_do_not_change_what_is_recorded() {
         "expected the real time of the change, not a shadow's, got {row}"
     );
     // And an operation afterwards is recorded truly as well.
-    let (_, answers) = own.run(
-        &alice(),
-        APP,
-        &[blackbox::own_database::own_execute(
-            "user",
-            "update things set title = 'after the shadows' where id = 101",
-        )],
+    let call = blackbox::own_database::own_execute(
+        "user",
+        "update things set title = 'after the shadows' where id = 101",
     );
+    let (response, answers) = own.run(&alice(), APP, std::slice::from_ref(&call));
     assert!(answers[0]["ok"].is_object(), "{}", answers[0]);
+    own.assert_operation_log(&RequestLog::one(
+        &response,
+        &alice().id,
+        APP,
+        2,
+        &call,
+        &answers[0],
+    ));
     let rows = history_after(&db, row["id"].as_i64().unwrap());
     assert_eq!(rows.len(), 1, "{}", lines(&rows));
     assert_eq!(rows[0]["new"]["title"], "after the shadows");
     assert_eq!(rows[0]["user_id"], alice().id);
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        10,
+        "expected the 9 seed entries and the 1 operation at Version 2, got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
 }

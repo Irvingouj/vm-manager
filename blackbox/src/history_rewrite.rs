@@ -21,7 +21,7 @@ use crate::history_op::history_call;
 use crate::http::Response;
 use crate::own_database::{Migration, Own, OwnDatabase, assert_ok, own_execute};
 use crate::people::alice;
-use crate::scenario::lines;
+use crate::scenario::{Expected, assert_entry, lines};
 
 /// The name of the migration of the first Version that makes the tables of
 /// these tests.
@@ -164,6 +164,45 @@ pub fn seed(own: &Own) {
     let (_, answers) = own.run(&alice(), APP, &calls);
     for (sql, answer) in writes.iter().zip(&answers) {
         assert_ok(answer, &format!("the harness's own check: seeding {sql:?}"));
+    }
+}
+
+/// Fails unless the Operation log holds exactly the entries of [`seed`]'s
+/// writes ([`SEED`] and [`turn_writes`]): 24 `execute`s by [`alice`] as the
+/// User, at Version 1 of [`APP`]'s own database, all in one request, and
+/// nothing else (a later Version's migration is not an operation).
+pub fn assert_seed_log(own: &Own, context: &str) {
+    let log = own.whole_log();
+    let expected = SEED.len() + TURNS;
+    assert_eq!(
+        log.len(),
+        expected,
+        "{context}: expected one Operation log entry for each of the {expected} seed writes, got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
+    let alice = alice();
+    let mut request: Option<&str> = None;
+    for entry in &log {
+        let id = entry["request"].as_str().unwrap_or_else(|| {
+            panic!("{context}: expected the seed writes' request id, got {entry}")
+        });
+        match request {
+            None => request = Some(id),
+            Some(first) => assert_eq!(
+                first, id,
+                "{context}: expected the seed writes in one request, got {entry}"
+            ),
+        }
+        let want = Expected {
+            version: 1,
+            ..Expected::own(id, &alice.id, APP, "user", "execute")
+        };
+        assert_entry(entry, &want, context);
+        assert!(
+            entry["rows"].is_u64(),
+            "{context}: expected a numeric rows count on a seed execute, got {entry}"
+        );
     }
 }
 

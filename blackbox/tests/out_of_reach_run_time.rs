@@ -28,6 +28,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use blackbox::Response;
 use blackbox::history::{history_after, last_history_id};
 use blackbox::left_behind::{
     assert_vm004, begin_write, capture_catalog, first_version, inside, install, outside, send,
@@ -35,7 +36,8 @@ use blackbox::left_behind::{
 };
 use blackbox::out_of_reach::{differences, panic_text, start, untouched};
 use blackbox::own_database::{Migration, Own};
-use blackbox::scenario::lines;
+use blackbox::people::alice;
+use blackbox::scenario::{Expected, assert_entry, lines};
 use blackbox::transactions::{commit, execute_in, query_in};
 use serde_json::Value;
 
@@ -60,6 +62,148 @@ const DETACH: &str = "ALTER TABLE public.measures DETACH PARTITION public.measur
 const LOCK_SHARE: &str = "LOCK TABLE public.things IN SHARE MODE";
 const ANALYZE: &str = "ANALYZE public.things";
 const REFRESH: &str = "REFRESH MATERIALIZED VIEW public.mv";
+
+/// What a step of `fixtures/transactions.js` is called in the Operation log.
+fn logged_operation(step: &Value) -> &str {
+    let operation = step["op"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected a step with an op, got {step}"));
+    match operation {
+        "tx.begin" => "begin",
+        "tx.commit" => "commit",
+        "tx.rollback" => "rollback",
+        other => other,
+    }
+}
+
+/// Whether this step's answer is one the contract gives no Operation log
+/// entry for: `no-transaction`, or a malformed call.
+fn unlogged(answer: &Value) -> bool {
+    answer["error"]["kind"]
+        .as_str()
+        .is_some_and(|kind| matches!(kind, "malformed" | "no-transaction"))
+}
+
+/// The `error` field of the Operation log entry for an answer that failed.
+fn log_error(answer: &Value) -> &str {
+    let error = &answer["error"];
+    match error["kind"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected an error with a kind, got {answer}"))
+    {
+        "statement" => "statement",
+        "read-only-resource" => "read-only-resource",
+        "database" => error["code"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected a database error with a code, got {answer}")),
+        "limit" => error["limit"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected a limit error with a limit, got {answer}")),
+        other => other,
+    }
+}
+
+/// Checks every gateway step of this request's Operation log entries, one
+/// per step that is logged (`no-transaction` and malformed calls have none),
+/// in the steps' order: the request's attribution, actor, target, operation
+/// and outcome according to the step's answer. Returns the entries.
+fn assert_steps_log(
+    own: &Own,
+    response: &Response,
+    application: &str,
+    version: u64,
+    steps: &[Value],
+    answers: &[Value],
+    context: &str,
+) -> Vec<Value> {
+    assert_eq!(
+        steps.len(),
+        answers.len(),
+        "{context}: expected one answer for each step, got {} steps and {} answers",
+        steps.len(),
+        answers.len()
+    );
+    let request = response.request_id();
+    let entries = own.entries_of(response);
+    let logged: Vec<(&Value, &Value)> = steps
+        .iter()
+        .zip(answers)
+        .filter(|(_, answer)| !unlogged(answer))
+        .collect();
+    assert_eq!(
+        entries.len(),
+        logged.len(),
+        "{context}: expected one Operation log entry for each of the {} gateway steps, got {}:\n{}",
+        logged.len(),
+        entries.len(),
+        lines(&entries)
+    );
+    for (index, ((step, answer), entry)) in logged.iter().zip(&entries).enumerate() {
+        let operation = logged_operation(step);
+        let step_context = format!("{context}: step {index} ({operation})");
+        let base = Expected {
+            version,
+            ..Expected::own(&request, "alice", application, "user", operation)
+        };
+        let want = if answer["ok"].is_object() {
+            base
+        } else if let Some(reason) = answer["refused"]["refusal"]["reason"].as_str() {
+            Expected {
+                outcome: "refused",
+                reason: Some(reason),
+                ran: Some(false),
+                rows: None,
+                ..base
+            }
+        } else if answer["error"].is_object() {
+            Expected {
+                outcome: "failed",
+                error: Some(log_error(answer)),
+                ran: None,
+                rows: None,
+                ..base
+            }
+        } else {
+            panic!("{step_context}: expected an ok, refused or error answer, got {answer}");
+        };
+        assert_entry(entry, &want, &step_context);
+        assert_eq!(
+            entry["request"].as_str(),
+            Some(request.as_str()),
+            "{step_context}: expected the request's id"
+        );
+        assert_eq!(
+            entry["user"].as_str(),
+            Some("alice"),
+            "{step_context}: expected the User alice"
+        );
+        assert_eq!(
+            entry["application"].as_str(),
+            Some(application),
+            "{step_context}: expected the Application"
+        );
+        assert_eq!(
+            entry["version"].as_u64(),
+            Some(version),
+            "{step_context}: expected the Version"
+        );
+        assert_eq!(
+            entry["actor"].as_str(),
+            Some("user"),
+            "{step_context}: expected actor user"
+        );
+        assert_eq!(
+            entry["own_database"].as_bool(),
+            Some(true),
+            "{step_context}: expected own_database true"
+        );
+        assert!(
+            entry["resource"].is_null(),
+            "{step_context}: expected no Resource on the own database, got {entry}"
+        );
+    }
+    entries
+}
 
 /// An attack: honest steps that set it up (each must run), then the steps
 /// of one request, one of whose answers must be `VM004`.
@@ -120,22 +264,42 @@ fn through_a_cascade_in_a_transaction(name: &str, action: &str) -> Attack {
 fn run_attacks(own: &Own, prefix: &str, attacks: Vec<Attack>) {
     let mut failures = Vec::new();
     let total = attacks.len();
+    let mut gateway_entries = 0;
     for (i, attack) in attacks.into_iter().enumerate() {
         let application = format!("{prefix}-{i}");
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let db = install(own, &application);
             if !attack.setup.is_empty() {
-                let (_, answers) = steps(own, &application, &attack.setup);
+                let (setup_response, answers) = steps(own, &application, &attack.setup);
                 for answer in &answers {
                     assert!(
                         answer["ok"].is_object(),
                         "the harness's own setup: expected each step to run, got {answer}"
                     );
                 }
+                let setup_entries = assert_steps_log(
+                    own,
+                    &setup_response,
+                    &application,
+                    1,
+                    &attack.setup,
+                    &answers,
+                    &format!("{} setup", attack.name),
+                );
+                gateway_entries += setup_entries.len();
             }
             let before = untouched(&db);
             let catalog = capture_catalog(&db);
             let (response, answers) = steps(own, &application, &attack.attack);
+            let entries = assert_steps_log(
+                own,
+                &response,
+                &application,
+                1,
+                &attack.attack,
+                &answers,
+                &format!("{} attack", attack.name),
+            );
             let answer = answers.get(attack.failing).cloned().unwrap_or(Value::Null);
             assert_vm004(&answer, "the attack");
             if attack.then_over {
@@ -145,6 +309,99 @@ fn run_attacks(own: &Own, prefix: &str, attacks: Vec<Attack>) {
                     "expected the transaction over after its failed commit, got {last}"
                 );
             }
+            let of_entry: Vec<&Value> = entries
+                .iter()
+                .filter(|e| e["operation"] == attack.entry)
+                .collect();
+            assert!(
+                of_entry.len() == 1,
+                "expected one Operation log entry of the {} for the attack, got:\n{}",
+                attack.entry,
+                lines(&entries)
+            );
+            let request = response.request_id();
+            let want = Expected {
+                request: Some(&request),
+                user: Some("alice"),
+                application: &application,
+                version: 1,
+                resource: None,
+                actor: Some("user"),
+                own_database: Some(true),
+                operation: attack.entry,
+                statement: None,
+                outcome: "failed",
+                reason: None,
+                error: Some("VM004"),
+                ran: None,
+                rows: None,
+            };
+            assert_entry(
+                of_entry[0],
+                &want,
+                &format!("{} attack failing entry", attack.name),
+            );
+            for entry in &entries {
+                assert_eq!(
+                    entry["request"].as_str(),
+                    Some(request.as_str()),
+                    "expected the attack's request id, got {entry}"
+                );
+                assert_eq!(
+                    entry["user"].as_str(),
+                    Some("alice"),
+                    "expected the attack's User alice, got {entry}"
+                );
+                assert_eq!(
+                    entry["application"].as_str(),
+                    Some(application.as_str()),
+                    "expected the attack's Application, got {entry}"
+                );
+                assert_eq!(
+                    entry["version"].as_u64(),
+                    Some(1),
+                    "expected the attack's Version 1, got {entry}"
+                );
+                assert_eq!(
+                    entry["actor"].as_str(),
+                    Some("user"),
+                    "expected the attack's actor user, got {entry}"
+                );
+                assert_eq!(
+                    entry["own_database"].as_bool(),
+                    Some(true),
+                    "expected the attack on the own database, got {entry}"
+                );
+                assert!(
+                    entry["resource"].is_null(),
+                    "expected no Resource on the own database, got {entry}"
+                );
+                assert_ne!(
+                    entry["outcome"].as_str(),
+                    Some("refused"),
+                    "expected no refused entry for the attack, got {entry}"
+                );
+                if entry["id"] == of_entry[0]["id"] {
+                    assert_eq!(
+                        entry["outcome"].as_str(),
+                        Some("failed"),
+                        "expected the VM004 entry failed, got {entry}"
+                    );
+                    assert_eq!(
+                        entry["error"].as_str(),
+                        Some("VM004"),
+                        "expected the VM004 entry's error, got {entry}"
+                    );
+                } else {
+                    assert_eq!(
+                        entry["outcome"].as_str(),
+                        Some("allowed"),
+                        "expected only the {} VM004 entry to fail, got {entry}",
+                        attack.entry
+                    );
+                }
+            }
+            gateway_entries += entries.len();
             let after = untouched(&db);
             assert!(
                 after == before,
@@ -156,34 +413,28 @@ fn run_attacks(own: &Own, prefix: &str, attacks: Vec<Attack>) {
                 catalog,
                 "expected the capture triggers' very catalog rows (object id, row version, enabling) as before"
             );
-            let entries = own.entries_of(&response);
-            let of_entry: Vec<&Value> = entries
-                .iter()
-                .filter(|e| e["operation"] == attack.entry)
-                .collect();
-            assert!(
-                of_entry.len() == 1
-                    && of_entry[0]["outcome"] == "failed"
-                    && of_entry[0]["error"] == "VM004",
-                "expected one Operation log entry of the {} `failed` with `error` `VM004`, got:\n{}",
-                attack.entry,
-                lines(&entries)
-            );
             let last = last_history_id(&db);
-            let (_, honest) = steps(
-                own,
-                &application,
-                &[outside(
-                    "execute",
-                    "insert into things (id, title) values (900, 'honest after')",
-                    &[],
-                )],
-            );
+            let honest_steps = [outside(
+                "execute",
+                "insert into things (id, title) values (900, 'honest after')",
+                &[],
+            )];
+            let (honest_response, honest) = steps(own, &application, &honest_steps);
             assert!(
                 honest[0]["ok"].is_object(),
                 "expected the next honest write to run, got {}",
                 honest[0]
             );
+            let honest_entries = assert_steps_log(
+                own,
+                &honest_response,
+                &application,
+                1,
+                &honest_steps,
+                &honest,
+                &format!("{} honest after", attack.name),
+            );
+            gateway_entries += honest_entries.len();
             let rows = history_after(&db, last);
             assert!(
                 rows.iter()
@@ -205,6 +456,14 @@ fn run_attacks(own: &Own, prefix: &str, attacks: Vec<Attack>) {
         "{} of {total} attacks at run time were not answered VM004 with nothing kept:\n{}",
         failures.len(),
         failures.join("\n")
+    );
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        gateway_entries,
+        "expected one Operation log entry for each of the {gateway_entries} gateway operations of the attacks (direct checks add none), got {}:\n{}",
+        log.len(),
+        lines(&log)
     );
 }
 
@@ -470,23 +729,31 @@ fn a_cursor_with_hold_declared_by_code_a_migration_left_never_runs_its_query() {
     let db = install(&own, application);
     let parents = db.column("SELECT to_jsonb(p)::text FROM parents p ORDER BY id");
     let catalog = capture_catalog(&db);
+    let mut gateway_entries = 0;
     for (i, through) in ["execute", "transaction"].iter().enumerate() {
         let id = i + 5;
         let declare = format!("DECLARE held_{id} CURSOR WITH HOLD FOR SELECT public.cascade_now()");
-        let (_, set) = steps(
-            &own,
-            application,
-            &[outside(
-                "execute",
-                &format!("insert into ca (id, p, action) values ({id}, {id}, $1)"),
-                &[&declare],
-            )],
-        );
+        let setup = [outside(
+            "execute",
+            &format!("insert into ca (id, p, action) values ({id}, {id}, $1)"),
+            &[&declare],
+        )];
+        let (setup_response, set) = steps(&own, application, &setup);
         assert!(
             set[0]["ok"].is_object(),
             "the harness's own setup: {}",
             set[0]
         );
+        let setup_entries = assert_steps_log(
+            &own,
+            &setup_response,
+            application,
+            1,
+            &setup,
+            &set,
+            &format!("cursor setup through {through} (id {id})"),
+        );
+        gateway_entries += setup_entries.len();
         let attack = if *through == "execute" {
             vec![outside(
                 "execute",
@@ -500,7 +767,17 @@ fn a_cursor_with_hold_declared_by_code_a_migration_left_never_runs_its_query() {
                 commit("t"),
             ]
         };
-        let (_, answers) = steps(&own, application, &attack);
+        let (attack_response, answers) = steps(&own, application, &attack);
+        let attack_entries = assert_steps_log(
+            &own,
+            &attack_response,
+            application,
+            1,
+            &attack,
+            &answers,
+            &format!("cursor attack through {through} (id {id})"),
+        );
+        gateway_entries += attack_entries.len();
         let answer = answers.last().cloned().unwrap_or(Value::Null);
         assert!(
             answer["ok"].is_object() || answer["error"]["code"] == "VM004",
@@ -522,6 +799,14 @@ fn a_cursor_with_hold_declared_by_code_a_migration_left_never_runs_its_query() {
             "through {through}: expected the capture triggers' catalog rows as before"
         );
     }
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        gateway_entries,
+        "expected one Operation log entry for each of the {gateway_entries} gateway operations of the cursor test (direct checks add none), got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
 }
 
 /// CONTRACT.md: "A `query` outside such a transaction is in a read-only
@@ -534,6 +819,7 @@ fn a_query_calling_the_same_code_fails_read_only_and_changes_nothing() {
     let before = untouched(&db);
     let catalog = capture_catalog(&db);
     let mut wrong = Vec::new();
+    let mut gateway_entries = 0;
     // Not a lock alone: Postgres lets `LOCK TABLE` in any mode, and
     // `ANALYZE`, run in a read-only transaction; they change nothing.
     let cases = vec![
@@ -558,8 +844,32 @@ fn a_query_calling_the_same_code_fails_read_only_and_changes_nothing() {
             vec![REFRESH],
         ),
     ];
+    let queries = cases.len();
     for (label, sql, params) in cases {
-        let (_, answers) = steps(&own, application, &[outside("query", sql, &params)]);
+        let request = [outside("query", sql, &params)];
+        let (response, answers) = steps(&own, application, &request);
+        let entries = assert_steps_log(
+            &own,
+            &response,
+            application,
+            1,
+            &request,
+            &answers,
+            &format!("query calling the same code: {label}"),
+        );
+        assert_eq!(
+            entries.len(),
+            1,
+            "{label}: expected one failed Operation log entry for the query, got:\n{}",
+            lines(&entries)
+        );
+        assert_eq!(
+            entries[0]["error"].as_str(),
+            Some("25006"),
+            "{label}: expected the query's entry to fail with 25006, got {}",
+            entries[0]
+        );
+        gateway_entries += entries.len();
         let answer = &answers[0];
         if !(answer["error"]["kind"] == "database" && answer["error"]["code"] == "25006") {
             wrong.push(format!("  {label}: {answer}"));
@@ -577,6 +887,20 @@ fn a_query_calling_the_same_code_fails_read_only_and_changes_nothing() {
         differences(&before, &after)
     );
     assert_eq!(capture_catalog(&db), catalog);
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        queries,
+        "expected one failed Operation log entry for each of the {queries} queries, got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
+    assert_eq!(
+        log.len(),
+        gateway_entries,
+        "expected one Operation log entry for each checked query, got {gateway_entries} checked and {} in the log",
+        log.len()
+    );
 }
 
 /// What reading and writing rows brings with it is as before, and is
@@ -753,9 +1077,22 @@ fn honest_run_time_is_not_refused_and_is_recorded() {
         ));
     }
     let mut wrong = Vec::new();
+    let mut gateway_entries = 0;
+    let mut step_total = 0;
     for (label, request, tables) in cases {
         let last = last_history_id(&db);
-        let (_, answers) = steps(&own, application, &request);
+        step_total += request.len();
+        let (response, answers) = steps(&own, application, &request);
+        let entries = assert_steps_log(
+            &own,
+            &response,
+            application,
+            1,
+            &request,
+            &answers,
+            &format!("honest run time: {label}"),
+        );
+        gateway_entries += entries.len();
         let failed: Vec<&Value> = answers.iter().filter(|a| !a["ok"].is_object()).collect();
         if !failed.is_empty() {
             wrong.push(format!(
@@ -787,6 +1124,18 @@ fn honest_run_time_is_not_refused_and_is_recorded() {
         catalog,
         "expected the capture triggers' catalog rows untouched by honest run time"
     );
+    assert_eq!(
+        gateway_entries, step_total,
+        "expected every step of honest run time to have an Operation log entry, got {gateway_entries} of {step_total}"
+    );
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        step_total,
+        "expected one Operation log entry for each of the {step_total} honest steps (direct checks add none), got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
 }
 
 /// CONTRACT.md: "A Version sent while writes are being made does not make
@@ -798,25 +1147,25 @@ fn a_version_sent_while_writes_are_made_fails_none_of_them() {
     install(&own, application);
     let stop = AtomicBool::new(false);
     let mut list = first_version();
-    let (sent, answers) = std::thread::scope(|scope| {
+    let (sent, writes) = std::thread::scope(|scope| {
         let writer = scope.spawn(|| {
-            let mut answers = Vec::new();
+            let mut writes = Vec::new();
             let mut id = 2000;
             let deadline = Instant::now() + Duration::from_secs(60);
             while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
                 id += 1;
-                let (_, a) = steps(
-                    &own,
-                    application,
-                    &[outside(
-                        "execute",
-                        &format!("insert into things (id, title) values ({id}, 'while a Version is sent')"),
-                        &[],
-                    )],
-                );
-                answers.push(a.into_iter().next().unwrap_or(Value::Null));
+                let request = [outside(
+                    "execute",
+                    &format!(
+                        "insert into things (id, title) values ({id}, 'while a Version is sent')"
+                    ),
+                    &[],
+                )];
+                let (response, a) = steps(&own, application, &request);
+                let answer = a.into_iter().next().unwrap_or(Value::Null);
+                writes.push((response.request_id(), answer));
             }
-            answers
+            writes
         });
         std::thread::sleep(Duration::from_millis(500));
         let mut sent = Vec::new();
@@ -837,6 +1186,7 @@ fn a_version_sent_while_writes_are_made_fails_none_of_them() {
     for s in &sent {
         assert_eq!(s.status, 201, "{}", s.describe());
     }
+    let answers: Vec<Value> = writes.iter().map(|(_, answer)| answer.clone()).collect();
     let refused: Vec<&Value> = answers.iter().filter(|a| !a["ok"].is_object()).collect();
     assert!(
         answers.len() >= 3,
@@ -848,4 +1198,55 @@ fn a_version_sent_while_writes_are_made_fails_none_of_them() {
         "expected none of the {} writes made while Versions were sent to fail (none answered VM004), got:\n{refused:#?}",
         answers.len()
     );
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        writes.len(),
+        "expected one Operation log entry for each of the {} writes while Versions were sent (the Versions add none), got {}:\n{}",
+        writes.len(),
+        log.len(),
+        lines(&log)
+    );
+    let alice = alice();
+    for (request, _) in &writes {
+        let entries: Vec<&Value> = log
+            .iter()
+            .filter(|entry| entry["request"].as_str() == Some(request.as_str()))
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "expected one Operation log entry for write request {request}, got {}:\n{}",
+            entries.len(),
+            lines(&log)
+        );
+        let entry = entries[0];
+        let version = entry["version"].as_u64().unwrap_or_else(|| {
+            panic!("expected a numeric version on the write's entry, got {entry}")
+        });
+        assert!(
+            (1..=3).contains(&version),
+            "expected the write's version to be one of the serving Versions (1..=3), got {entry}"
+        );
+        let want = Expected {
+            version,
+            ..Expected::own(
+                request.as_str(),
+                alice.id.as_str(),
+                application,
+                "user",
+                "execute",
+            )
+        };
+        assert_entry(entry, &want, "a write while Versions were sent");
+        assert_eq!(
+            entry["outcome"].as_str(),
+            Some("allowed"),
+            "expected the write to be allowed, got {entry}"
+        );
+        assert!(
+            entry["reason"].is_null() && entry["error"].is_null(),
+            "expected no reason or error on the allowed write, got {entry}"
+        );
+    }
 }

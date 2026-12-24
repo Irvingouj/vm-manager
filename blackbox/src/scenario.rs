@@ -7,6 +7,11 @@
 //! Grants", "Operations on a shared database", "The Operation log",
 //! "Writing to a shared database, and the role as the boundary").
 
+mod operation_log;
+pub use operation_log::{
+    RequestLog, assert_entries_for_answers, assert_requests_for_calls, assert_spread_entries,
+};
+
 use std::sync::Barrier;
 use std::thread;
 use std::time::Duration;
@@ -240,6 +245,20 @@ impl Scenario {
         call: &Value,
         per_request: usize,
     ) -> Vec<Value> {
+        self.spread_with_responses(requests, call, per_request)
+            .into_iter()
+            .flat_map(|(_, answers)| answers)
+            .collect()
+    }
+
+    /// As [`Scenario::spread`], keeping each request's answer and the
+    /// answers of its calls, in the order the requests were given.
+    pub fn spread_with_responses(
+        &self,
+        requests: &[(User, &str)],
+        call: &Value,
+        per_request: usize,
+    ) -> Vec<(Response, Vec<Value>)> {
         let bodies: Vec<(User, &str, Value)> = requests
             .iter()
             .map(|(user, application)| {
@@ -251,9 +270,6 @@ impl Scenario {
             })
             .collect();
         self.at_once(&bodies)
-            .into_iter()
-            .flat_map(|(_, answers)| answers)
-            .collect()
     }
 
     /// As [`Scenario::spread`] with a call that observes its session
@@ -266,8 +282,18 @@ impl Scenario {
         call: &Value,
         per_request: usize,
     ) -> Vec<Session> {
-        self.spread(requests, call, per_request)
-            .iter()
+        let answers = self.spread(requests, call, per_request);
+        self.observed_sessions(&answers)
+    }
+
+    /// What each answer of a spread with a call that observes its session
+    /// said, failing the test unless every answer is one.
+    pub fn observed_sessions<'a>(
+        &self,
+        answers: impl IntoIterator<Item = &'a Value>,
+    ) -> Vec<Session> {
+        answers
+            .into_iter()
             .map(|answer| {
                 Session::from_answer(answer).unwrap_or_else(|| {
                     self.vm.fail(&format!(
@@ -418,6 +444,12 @@ impl Scenario {
         self.admin().operation_log_entries()
     }
 
+    /// Every entry of the Operation log, read by the administrator, paged
+    /// by `before` until no older entry remains.
+    pub fn whole_log(&self) -> Vec<Value> {
+        crate::admin::every_entry(&self.vm, "", 1000).0
+    }
+
     /// The entries of the Operation log for the request this answers.
     pub fn entries_of(&self, response: &Response) -> Vec<Value> {
         entries_for(self.log(), response)
@@ -428,6 +460,13 @@ impl Scenario {
     pub fn entry_of(&self, response: &Response) -> Value {
         let entries = self.entries_of(response);
         the_one_entry(&self.vm, response, &entries)
+    }
+
+    /// Fails unless the Operation log holds exactly the documented entries
+    /// for this request's gateway operations. For several requests, read
+    /// [`Scenario::whole_log`] once and call [`assert_entries_for_answers`].
+    pub fn assert_operation_log(&self, request: &RequestLog<'_>) {
+        assert_entries_for_answers(&self.log(), request);
     }
 }
 

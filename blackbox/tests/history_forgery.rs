@@ -50,7 +50,7 @@ use blackbox::history::{
 };
 use blackbox::own_database::{Migration, Own, OwnDatabase, literal, own_execute, sql_array};
 use blackbox::people::{alice, bob};
-use blackbox::scenario::op;
+use blackbox::scenario::{RequestLog, lines, op};
 use blackbox::vm::INSTALLER;
 use blackbox::{Response, User};
 
@@ -276,7 +276,15 @@ fn expected(
 fn send_calls(own: &Own, user: &User, calls: &[Value]) -> usize {
     let mut answered = 0;
     for chunk in calls.chunks(40) {
-        let (_, answers) = own.run(user, APP, chunk);
+        let (response, answers) = own.run(user, APP, chunk);
+        own.assert_operation_log(&RequestLog {
+            response: &response,
+            user: &user.id,
+            application: APP,
+            version: 1,
+            calls: chunk,
+            answers: &answers,
+        });
         answered += answers.len();
     }
     answered
@@ -284,11 +292,15 @@ fn send_calls(own: &Own, user: &User, calls: &[Value]) -> usize {
 
 /// One write through the program; returns its request's id.
 fn write(own: &Own, user: &User, actor: &str, sql: &str) -> String {
-    let (response, answer): (Response, Value) = own.one(user, APP, &own_execute(actor, sql));
+    let call = own_execute(actor, sql);
+    let (response, answer): (Response, Value) = own.one(user, APP, &call);
     assert!(
         answer["ok"].is_object(),
         "the harness's own check: `{sql}` as the {actor}, got {answer}"
     );
+    own.assert_operation_log(&RequestLog::one(
+        &response, &user.id, APP, 1, &call, &answer,
+    ));
     response.request_id()
 }
 
@@ -310,6 +322,7 @@ fn neither_role_can_make_an_entry_of_the_history_other_than_by_changing_a_row() 
     let alice = alice();
     let bob = bob();
     let mut want = Vec::new();
+    let mut gateway_calls = 0;
 
     // The changes the test makes, as the User and as the Application.
     let inserted = write(
@@ -318,6 +331,7 @@ fn neither_role_can_make_an_entry_of_the_history_other_than_by_changing_a_row() 
         "user",
         "insert into things (id, title) values (900, 'written by alice')",
     );
+    gateway_calls += 1;
     want.push(expected(
         "things",
         "insert",
@@ -334,6 +348,7 @@ fn neither_role_can_make_an_entry_of_the_history_other_than_by_changing_a_row() 
         "application",
         "update things set title = 'changed by the application' where id = 900",
     );
+    gateway_calls += 1;
     want.push(expected(
         "things",
         "update",
@@ -370,6 +385,7 @@ fn neither_role_can_make_an_entry_of_the_history_other_than_by_changing_a_row() 
             through.len(),
             "the harness's own check: one answer per call as the {actor}"
         );
+        gateway_calls += through.len();
     }
 
     // The runtime role in a session of its own, each statement committed.
@@ -459,5 +475,13 @@ fn neither_role_can_make_an_entry_of_the_history_other_than_by_changing_a_row() 
             .map(|v| format!("  {v}"))
             .collect::<Vec<_>>()
             .join("\n")
+    );
+    let log = own.whole_log();
+    assert_eq!(
+        log.len(),
+        gateway_calls,
+        "expected one Operation log entry for each of the {gateway_calls} gateway calls (direct SQL sessions and Version sends add none), got {}:\n{}",
+        log.len(),
+        lines(&log)
     );
 }

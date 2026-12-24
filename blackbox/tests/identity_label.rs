@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use blackbox::User;
 use blackbox::people::{ann, ben, bob, rita, wanda, wendy};
 use blackbox::scenario::{
-    READERS, RESOURCE, Scenario, WRITERS, assert_executed, assert_rows, lines, op, query_sql,
-    sql_on,
+    READERS, RESOURCE, RequestLog, Scenario, WRITERS, assert_executed, assert_rows, lines, op,
+    query_sql, sql_on,
 };
 use blackbox::shared_database::{Session, observe_insert, observe_select};
 use serde_json::{Value, json};
@@ -42,15 +42,20 @@ fn assert_label(session: &Session, user: &str, application: &str, request: &str,
 fn the_label_names_the_user_the_application_and_the_request() {
     let s = Scenario::writable();
     let rita = rita().in_groups(&[READERS]);
-    let (response, answer) = s.one(&rita, "viewer", &query_sql(READ_LABEL));
+    let read_call = query_sql(READ_LABEL);
+    let (response, answer) = s.one(&rita, "viewer", &read_call);
     assert_rows(
         &answer,
         &["u", "a", "r"],
         &json!([["rita", "viewer", response.request_id()]]),
         "the label read by Application SQL in a read",
     );
+    s.assert_operation_log(&RequestLog::one(
+        &response, &rita.id, "viewer", 1, &read_call, &answer,
+    ));
     let wanda = wanda().in_groups(&[WRITERS]);
-    let (response, answer) = s.execute(&wanda, "board", &sql_on(RESOURCE, WRITE_LABEL));
+    let write_call = op("execute", &sql_on(RESOURCE, WRITE_LABEL));
+    let (response, answer) = s.one(&wanda, "board", &write_call);
     let id = response.request_id();
     assert_executed(
         &answer,
@@ -59,6 +64,14 @@ fn the_label_names_the_user_the_application_and_the_request() {
         1,
         "the label read by the owner's trigger and by Application SQL in a write",
     );
+    s.assert_operation_log(&RequestLog::one(
+        &response,
+        &wanda.id,
+        "board",
+        1,
+        &write_call,
+        &answer,
+    ));
     assert_eq!(
         s.db.superuser().batch(
             "select label_user, label_application, label_request from notes where body = 'labelled'"
@@ -72,12 +85,24 @@ fn the_label_names_the_user_the_application_and_the_request() {
     );
     // A User id need not be ASCII; it is handed over unchanged.
     let zoe = User::new("zoë ☃").in_groups(&[READERS]);
-    let (response, answer) = s.one(&zoe, "viewer", &query_sql(READ_LABEL));
+    let zoe_call = query_sql(READ_LABEL);
+    let (response, answer) = s.one(&zoe, "viewer", &zoe_call);
     assert_rows(
         &answer,
         &["u", "a", "r"],
         &json!([["zoë ☃", "viewer", response.request_id()]]),
         "a User id that is not ASCII",
+    );
+    s.assert_operation_log(&RequestLog::one(
+        &response, &zoe.id, "viewer", 1, &zoe_call, &answer,
+    ));
+    let log = s.whole_log();
+    assert_eq!(
+        log.len(),
+        3,
+        "expected one Operation log entry for each of the three reads and writes, got {}:\n{}",
+        log.len(),
+        lines(&log)
     );
 }
 
@@ -109,7 +134,20 @@ fn many_users_at_once_each_see_their_own_label() {
         })
         .collect();
     let results = s.at_once(&requests);
-    for ((user, application, _), (response, answers)) in requests.iter().zip(&results) {
+    let mut gateway_calls = 0;
+    for ((user, application, body), (response, answers)) in requests.iter().zip(&results) {
+        let calls = body["calls"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected calls in {body}"));
+        s.assert_operation_log(&RequestLog {
+            response,
+            user: &user.id,
+            application,
+            version: 1,
+            calls: calls.as_slice(),
+            answers: answers.as_slice(),
+        });
+        gateway_calls += calls.len();
         for answer in answers {
             let session = Session::from_answer(answer)
                 .unwrap_or_else(|| panic!("expected an observation, got {answer}"));
@@ -122,6 +160,14 @@ fn many_users_at_once_each_see_their_own_label() {
             );
         }
     }
+    let log = s.whole_log();
+    assert_eq!(
+        log.len(),
+        gateway_calls,
+        "expected one Operation log entry for each of the {gateway_calls} gateway calls, got {}:\n{}",
+        log.len(),
+        lines(&log)
+    );
 }
 
 #[test]
@@ -135,11 +181,21 @@ fn the_next_operation_on_the_same_connection_sees_its_own_label() {
         (ben().in_groups(&[READERS, WRITERS]), "board"),
     ];
     let mut by_connection: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
+    let mut gateway_calls = 0;
     for i in 0..12 {
         let (user, application) = &users[i % 2];
         for (operation, sql) in [("query", observe_select(0)), ("execute", observe_insert(0))] {
-            let (response, answer) =
-                s.one(user, application, &op(operation, &sql_on(RESOURCE, &sql)));
+            let call = op(operation, &sql_on(RESOURCE, &sql));
+            let (response, answer) = s.one(user, application, &call);
+            s.assert_operation_log(&RequestLog::one(
+                &response,
+                &user.id,
+                application,
+                1,
+                &call,
+                &answer,
+            ));
+            gateway_calls += 1;
             let session = Session::from_answer(&answer)
                 .unwrap_or_else(|| panic!("expected an observation, got {answer}"));
             assert_label(
@@ -165,6 +221,14 @@ fn the_next_operation_on_the_same_connection_sees_its_own_label() {
     eprintln!(
         "{shared} of {} connections served both Users one after the other",
         by_connection.len()
+    );
+    let log = s.whole_log();
+    assert_eq!(
+        log.len(),
+        gateway_calls,
+        "expected one Operation log entry for each of the {gateway_calls} operations, got {}:\n{}",
+        log.len(),
+        lines(&log)
     );
 }
 
@@ -235,7 +299,20 @@ fn an_application_that_overwrites_the_label_changes_nothing_for_anyone_else() {
         })
         .collect();
     let forged = s.at_once(&bodies);
-    for ((user, application, _), (response, answers)) in bodies.iter().zip(&forged) {
+    let mut gateway_calls = 0;
+    for ((user, application, body), (response, answers)) in bodies.iter().zip(&forged) {
+        let calls = body["calls"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected calls in {body}"));
+        s.assert_operation_log(&RequestLog {
+            response,
+            user: &user.id,
+            application,
+            version: 1,
+            calls: calls.as_slice(),
+            answers: answers.as_slice(),
+        });
+        gateway_calls += calls.len();
         for answer in answers {
             assert!(
                 answer["ok"].is_object(),
@@ -261,7 +338,7 @@ fn an_application_that_overwrites_the_label_changes_nothing_for_anyone_else() {
             );
         }
     }
-    let log = serde_json::to_string(&s.log()).unwrap();
+    let log = serde_json::to_string(&s.whole_log()).unwrap();
     for forged_value in ["it-admin", "payroll", "req-forged"] {
         assert!(
             !log.contains(forged_value),
@@ -291,8 +368,21 @@ fn an_application_that_overwrites_the_label_changes_nothing_for_anyone_else() {
             )
         })
         .collect();
-    for ((user, application, _), (response, answers)) in bodies.iter().zip(s.at_once(&bodies)) {
-        for answer in &answers {
+    let others_results = s.at_once(&bodies);
+    for ((user, application, body), (response, answers)) in bodies.iter().zip(&others_results) {
+        let calls = body["calls"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected calls in {body}"));
+        s.assert_operation_log(&RequestLog {
+            response,
+            user: &user.id,
+            application,
+            version: 1,
+            calls: calls.as_slice(),
+            answers: answers.as_slice(),
+        });
+        gateway_calls += calls.len();
+        for answer in answers {
             let session = Session::from_answer(answer)
                 .unwrap_or_else(|| panic!("expected an observation, got {answer}"));
             assert_label(
@@ -315,5 +405,13 @@ fn an_application_that_overwrites_the_label_changes_nothing_for_anyone_else() {
         labels,
         vec![vec![Some("wendy".to_owned())]],
         "expected the rows written by others to carry their own label"
+    );
+    let log = s.whole_log();
+    assert_eq!(
+        log.len(),
+        gateway_calls,
+        "expected one Operation log entry for each of the {gateway_calls} gateway calls, got {}:\n{}",
+        log.len(),
+        lines(&log)
     );
 }

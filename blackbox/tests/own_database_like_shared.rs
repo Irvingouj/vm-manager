@@ -15,8 +15,8 @@ use blackbox::own_database::{
 };
 use blackbox::people::ann;
 use blackbox::scenario::{
-    Expected, assert_database_error, assert_entry, assert_limit, assert_malformed, assert_rows,
-    assert_statement_refused, op,
+    Expected, RequestLog, assert_database_error, assert_entries_for_answers, assert_entry,
+    assert_limit, assert_malformed, assert_rows, assert_statement_refused, lines, op,
 };
 use blackbox::shared_database::{Session, observe_insert, observe_select};
 use serde_json::{Value, json};
@@ -353,7 +353,7 @@ fn nothing_one_operation_leaves_in_its_session_reaches_a_later_one() {
     own.install("board", &standard());
     // Leave state from many sessions at once, as both actors, through query
     // and execute.
-    let leave: Vec<(User, &str, Value)> = (0..4)
+    let leave_calls: Vec<Vec<Value>> = (0..4)
         .map(|i| {
             let actor = ACTORS[i % 2];
             let call = if i < 2 {
@@ -361,19 +361,27 @@ fn nothing_one_operation_leaves_in_its_session_reaches_a_later_one() {
             } else {
                 own_query(actor, "select leave_session_state(), pg_sleep(0.1)")
             };
+            vec![call; 6]
+        })
+        .collect();
+    let leave: Vec<(User, &str, Value)> = leave_calls
+        .iter()
+        .enumerate()
+        .map(|(i, calls)| {
             (
                 User::new(&format!("leaver-{i}")),
                 "board",
-                json!({ "calls": vec![call; 6], "mode": "together" }),
+                json!({ "calls": calls, "mode": "together" }),
             )
         })
         .collect();
-    for (_, answers) in own.at_once(&leave) {
+    let leave_results = own.at_once(&leave);
+    for (_, (_, answers)) in leave.iter().zip(&leave_results) {
         for answer in answers {
             assert!(answer["ok"].is_object(), "leaving session state: {answer}");
         }
     }
-    let observe: Vec<(User, &str, Value)> = (0..4)
+    let observe_calls: Vec<Vec<Value>> = (0..4)
         .map(|i| {
             let actor = ACTORS[i % 2];
             let call = if i < 2 {
@@ -381,17 +389,25 @@ fn nothing_one_operation_leaves_in_its_session_reaches_a_later_one() {
             } else {
                 op("execute", &own_args(actor, &observe_insert(100)))
             };
+            vec![call; 6]
+        })
+        .collect();
+    let observe: Vec<(User, &str, Value)> = observe_calls
+        .iter()
+        .enumerate()
+        .map(|(i, calls)| {
             (
                 User::new(&format!("observer-{i}")),
                 "board",
-                json!({ "calls": vec![call; 6], "mode": "together" }),
+                json!({ "calls": calls, "mode": "together" }),
             )
         })
         .collect();
     let mut leftovers = Vec::new();
-    for (_, answers) in own.at_once(&observe) {
+    let observe_results = own.at_once(&observe);
+    for (_, (_, answers)) in observe.iter().zip(&observe_results) {
         for answer in answers {
-            let session = Session::from_answer(&answer)
+            let session = Session::from_answer(answer)
                 .unwrap_or_else(|| panic!("expected an observation of the session, got {answer}"));
             let left = session.leftovers();
             if !left.is_empty() {
@@ -399,9 +415,48 @@ fn nothing_one_operation_leaves_in_its_session_reaches_a_later_one() {
             }
         }
     }
+    let log = own.whole_log();
+    for (((user, application, _), (response, answers)), calls) in
+        leave.iter().zip(&leave_results).zip(&leave_calls)
+    {
+        assert_entries_for_answers(
+            &log,
+            &RequestLog {
+                response,
+                user: &user.id,
+                application,
+                version: 1,
+                calls,
+                answers,
+            },
+        );
+    }
+    for (((user, application, _), (response, answers)), calls) in
+        observe.iter().zip(&observe_results).zip(&observe_calls)
+    {
+        assert_entries_for_answers(
+            &log,
+            &RequestLog {
+                response,
+                user: &user.id,
+                application,
+                version: 1,
+                calls,
+                answers,
+            },
+        );
+    }
     assert!(
         leftovers.is_empty(),
         "expected no session state to survive from one own-database operation to the next, but:\n{}",
         leftovers.join("\n")
+    );
+    let expected: usize = leave_calls.iter().chain(&observe_calls).map(Vec::len).sum();
+    assert_eq!(
+        log.len(),
+        expected,
+        "expected one Operation log entry for each gateway operation ({expected}), got {}:\n{}",
+        log.len(),
+        lines(&log)
     );
 }

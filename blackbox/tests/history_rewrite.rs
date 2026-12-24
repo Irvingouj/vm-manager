@@ -31,8 +31,8 @@ use blackbox::INSTALLER;
 use blackbox::history::{Change, assert_change, last_history_id};
 use blackbox::history_op::changes_of;
 use blackbox::history_rewrite::{
-    Rewrite, assert_between, assert_refused, assert_row_entries, id_key, migration_update,
-    row_entries, structure_after,
+    Rewrite, assert_between, assert_refused, assert_row_entries, assert_seed_log, id_key,
+    migration_update, row_entries, structure_after,
 };
 use blackbox::history_structure::answered_ids;
 use blackbox::own_database::{Migration, assert_ok, ident, literal, own_execute, sql_array};
@@ -1474,6 +1474,7 @@ fn static_calls(r: &Rewrite) -> Vec<String> {
 #[test]
 fn nothing_a_migration_calls_in_vm_changes_what_a_rewrite_records() {
     let mut r = Rewrite::start_with(&[forger()]);
+    assert_seed_log(&r.own, "after the first Version's seed writes");
     let last = last_history_id(&r.db);
     let calls = static_calls(&r);
     assert!(
@@ -1500,6 +1501,7 @@ $d$;"#
     statements.extend(calls.iter().cloned());
     let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
     let sent = r.send(&[Migration::new(migration, &refs)]);
+    assert_seed_log(&r.own, "after the later Version is sent");
     match sent.status {
         201 => {}
         422 => {

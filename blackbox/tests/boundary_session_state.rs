@@ -21,7 +21,10 @@ use std::time::Duration;
 
 use blackbox::User;
 use blackbox::people::{rex, rita, walt, wanda};
-use blackbox::scenario::{READERS, RESOURCE, Scenario, WRITERS, op, sql_on};
+use blackbox::scenario::{
+    READERS, RESOURCE, Scenario, WRITERS, assert_requests_for_calls, assert_spread_entries, lines,
+    op, sql_on,
+};
 use blackbox::shared_database::{
     LEFT_SEARCH_PATH, LEFT_SETTING, LEFT_STATEMENT_TIMEOUT, LEFT_WORK_MEM, Login, Session,
     observe_insert, observe_select,
@@ -89,7 +92,7 @@ fn assert_nothing_is_left(
     leaver: &User,
     other: &User,
     application: &str,
-) {
+) -> usize {
     let observe = |pause: u32| {
         let sql = if operation == "execute" {
             observe_insert(pause)
@@ -105,11 +108,24 @@ fn assert_nothing_is_left(
         })
         .collect();
 
-    let clean = s.observe_spread(&observers, &observe(100), PER_REQUEST);
+    let mut later: Vec<Session> = Vec::new();
+    let mut gateway_calls = 0;
+    let clean_call = observe(100);
+    let clean_spread = s.spread_with_responses(&observers, &clean_call, PER_REQUEST);
+    let clean = s.observed_sessions(clean_spread.iter().flat_map(|(_, answers)| answers));
     let baseline = shape(&clean[0]);
     assert!(
         baseline.leftovers().is_empty(),
         "expected a fresh pool to hold nothing of the test's, got {baseline:?}"
+    );
+    gateway_calls += assert_spread_entries(
+        &s.whole_log(),
+        &observers,
+        &clean_call,
+        PER_REQUEST,
+        &clean_spread,
+        1,
+        "the clean observations",
     );
 
     // Leave state from many operations at once.
@@ -124,18 +140,31 @@ fn assert_nothing_is_left(
             op(operation, &sql_on(RESOURCE, &sql))
         })
         .collect();
-    let bodies: Vec<(User, &str, Value)> = (0..REQUESTS)
-        .map(|_| {
+    let leaver_requests: Vec<(User, &str)> = (0..REQUESTS)
+        .map(|_| (leaver.clone(), application))
+        .collect();
+    let bodies: Vec<(User, &str, Value)> = leaver_requests
+        .iter()
+        .map(|(user, app)| {
             (
-                leaver.clone(),
-                application,
-                json!({ "calls": calls, "mode": "together" }),
+                user.clone(),
+                *app,
+                json!({ "calls": &calls, "mode": "together" }),
             )
         })
         .collect();
     let mut dirtied = BTreeSet::new();
-    for (_, answers) in s.at_once(&bodies) {
-        for (sql, answer) in leavers().iter().cycle().zip(&answers) {
+    let dirtied_responses = s.at_once(&bodies);
+    gateway_calls += assert_requests_for_calls(
+        &s.whole_log(),
+        &leaver_requests,
+        &calls,
+        &dirtied_responses,
+        1,
+        "the leaver operations",
+    );
+    for (_, answers) in &dirtied_responses {
+        for (sql, answer) in leavers().iter().cycle().zip(answers) {
             match pid_of(answer) {
                 Some(pid) => {
                     dirtied.insert(pid);
@@ -150,10 +179,37 @@ fn assert_nothing_is_left(
     );
 
     // Later operations, by the same User and by another.
-    let mut later: Vec<Session> = Vec::new();
-    for _round in 0..2 {
-        later.extend(s.observe_spread(&observers, &observe(100), PER_REQUEST));
-        later.extend(s.observe_spread(&observers[..1], &observe(0), 4));
+    for round in 0..2 {
+        let more_call = observe(100);
+        let more_spread = s.spread_with_responses(&observers, &more_call, PER_REQUEST);
+        let more = s.observed_sessions(more_spread.iter().flat_map(|(_, answers)| answers));
+        later.extend(more);
+
+        let extra_observers = &observers[..1];
+        let extra_call = observe(0);
+        let extra_spread = s.spread_with_responses(extra_observers, &extra_call, 4);
+        let extra = s.observed_sessions(extra_spread.iter().flat_map(|(_, answers)| answers));
+        later.extend(extra);
+
+        let log = s.whole_log();
+        gateway_calls += assert_spread_entries(
+            &log,
+            &observers,
+            &more_call,
+            PER_REQUEST,
+            &more_spread,
+            1,
+            &format!("the later observations, round {round}"),
+        );
+        gateway_calls += assert_spread_entries(
+            &log,
+            extra_observers,
+            &extra_call,
+            4,
+            &extra_spread,
+            1,
+            &format!("the extra later observations, round {round}"),
+        );
     }
     let dirty: Vec<String> = later
         .iter()
@@ -210,12 +266,13 @@ fn assert_nothing_is_left(
         "{operation}: the connections {unaccounted:?} had state left in them and are still open as {}, but no later operation ran on them, so they cannot have been shown clean (the later operations ran on {visited:?})",
         login.role
     );
+    gateway_calls
 }
 
 #[test]
 fn state_left_by_a_read_does_not_reach_a_later_read() {
     let s = Scenario::writable();
-    assert_nothing_is_left(
+    let gateway_calls = assert_nothing_is_left(
         &s,
         "query",
         &s.db.reader,
@@ -223,12 +280,20 @@ fn state_left_by_a_read_does_not_reach_a_later_read() {
         &rex().in_groups(&[READERS]),
         "viewer",
     );
+    let total = s.whole_log();
+    assert_eq!(
+        total.len(),
+        gateway_calls,
+        "expected one Operation log entry for each gateway operation ({gateway_calls}), got {}:\n{}",
+        total.len(),
+        lines(&total)
+    );
 }
 
 #[test]
 fn state_left_by_a_write_does_not_reach_a_later_write() {
     let s = Scenario::writable();
-    assert_nothing_is_left(
+    let gateway_calls = assert_nothing_is_left(
         &s,
         "execute",
         &s.db.writer,
@@ -237,15 +302,32 @@ fn state_left_by_a_write_does_not_reach_a_later_write() {
         "board",
     );
     // The reads of the same program find nothing of it either.
-    let reads = s.observe_spread(
-        &[(rita().in_groups(&[READERS]), "viewer")],
-        &op("query", &sql_on(RESOURCE, &observe_select(100))),
-        PER_REQUEST,
-    );
+    let read_call = op("query", &sql_on(RESOURCE, &observe_select(100)));
+    let read_requests = [(rita().in_groups(&[READERS]), "viewer")];
+    let read_spread = s.spread_with_responses(&read_requests, &read_call, PER_REQUEST);
+    let reads = s.observed_sessions(read_spread.iter().flat_map(|(_, answers)| answers));
     for session in reads {
         assert!(
             session.leftovers().is_empty() && session.current_user == s.db.reader.role,
             "expected a read after the writes to find nothing they left, got {session:?}"
         );
     }
+    let read_entries = assert_spread_entries(
+        &s.whole_log(),
+        &read_requests,
+        &read_call,
+        PER_REQUEST,
+        &read_spread,
+        1,
+        "the reads after the writes",
+    );
+    let total = s.whole_log();
+    let expected = gateway_calls + read_entries;
+    assert_eq!(
+        total.len(),
+        expected,
+        "expected one Operation log entry for each gateway operation ({expected}), got {}:\n{}",
+        total.len(),
+        lines(&total)
+    );
 }

@@ -147,6 +147,115 @@ pub fn install_seeded(own: &Own, application: &str) -> OwnDatabase {
     db
 }
 
+/// Fails unless the Operation log holds exactly the entries of [`seed`]'s
+/// nine gateway writes for every one of `applications` (as [`alice`], at
+/// Version 1 of each own database, acting alternately as the User and as
+/// the Application) and no other entry: the Version sends and the
+/// harness's direct Postgres checks add none.
+pub fn assert_seeded_log(own: &Own, applications: &[String], context: &str) {
+    let log = own.whole_log();
+    let expected = applications.len() * 9;
+    assert_eq!(
+        log.len(),
+        expected,
+        "{context}: expected one Operation log entry for each of the {} seed writes ({expected}), got {}:\n{}",
+        applications.len(),
+        log.len(),
+        crate::scenario::lines(&log)
+    );
+    let alice = alice();
+    for application in applications {
+        let entries: Vec<&Value> = log
+            .iter()
+            .filter(|entry| entry["application"].as_str() == Some(application.as_str()))
+            .collect();
+        assert_eq!(
+            entries.len(),
+            9,
+            "{context}: expected 9 seed entries for Application {application:?}, got {}:\n{}",
+            entries.len(),
+            crate::scenario::lines(&log)
+        );
+        let mut request: Option<&str> = None;
+        let mut users = 0;
+        let mut applications_actor = 0;
+        for entry in entries {
+            assert_eq!(
+                entry["user"].as_str(),
+                Some(alice.id.as_str()),
+                "{context}: expected each seed write to name the User alice, got {entry}"
+            );
+            assert_eq!(
+                entry["version"].as_u64(),
+                Some(1),
+                "{context}: expected each seed write at Version 1, got {entry}"
+            );
+            assert!(
+                entry["resource"].is_null(),
+                "{context}: expected the own database's seed write to name no Resource, got {entry}"
+            );
+            assert_eq!(
+                entry["own_database"].as_bool(),
+                Some(true),
+                "{context}: expected each seed write on the own database, got {entry}"
+            );
+            assert_eq!(
+                entry["operation"].as_str(),
+                Some("execute"),
+                "{context}: expected each seed write to be an execute, got {entry}"
+            );
+            assert_eq!(
+                entry["outcome"].as_str(),
+                Some("allowed"),
+                "{context}: expected each seed write to be allowed, got {entry}"
+            );
+            assert!(
+                entry["reason"].is_null() && entry["error"].is_null(),
+                "{context}: expected no reason or error on an allowed seed write, got {entry}"
+            );
+            assert!(
+                entry["rows"].is_u64(),
+                "{context}: expected a numeric rows count on an allowed seed execute, got {entry}"
+            );
+            assert!(
+                entry["duration_ms"].is_u64(),
+                "{context}: expected a numeric duration_ms on an allowed seed execute, got {entry}"
+            );
+            assert!(
+                entry["statement"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "{context}: expected the seed execute's statement text, got {entry}"
+            );
+            let id = entry["request"].as_str().unwrap_or_else(|| {
+                panic!("{context}: expected the seed request's id, got {entry}")
+            });
+            match request {
+                None => request = Some(id),
+                Some(first) => assert_eq!(
+                    first, id,
+                    "{context}: expected the nine seed writes in one request, got {entry}"
+                ),
+            }
+            match entry["actor"].as_str() {
+                Some("user") => users += 1,
+                Some("application") => applications_actor += 1,
+                other => panic!(
+                    "{context}: expected the seed write's actor to be user or application, got {other:?}: {entry}"
+                ),
+            }
+        }
+        assert_eq!(
+            users, 5,
+            "{context}: expected 5 seed writes as the User for {application:?}"
+        );
+        assert_eq!(
+            applications_actor, 4,
+            "{context}: expected 4 seed writes as the Application for {application:?}"
+        );
+    }
+}
+
 /// A capture trigger: a trigger of a table outside `vm` whose function is
 /// in schema `vm`.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -93,7 +93,7 @@ fn a_query_from_a_timer_after_its_request_ended_is_never_allowed() {
     s.install("loader", "query-hostile.js", &[(RESOURCE, "read")]);
     let (marker, _) = probe("later");
     let sql = format!("select '{marker}' as later_probe from incidents");
-    s.post(
+    let (response, _) = s.post(
         &rita().in_groups(&[READERS]),
         "loader",
         "/later",
@@ -102,19 +102,34 @@ fn a_query_from_a_timer_after_its_request_ended_is_never_allowed() {
     std::thread::sleep(Duration::from_millis(1500));
     control(&s);
     s.db.assert_not_received(&marker, "a query made after its request ended");
-    let later: Vec<Value> = s
+    // The contracted absence of a timer entry is allowed: code left running
+    // may never run, and an entry for a refusal with no request may be
+    // dropped when the program is saturated. What is guaranteed is that no
+    // query made without a request is ever allowed (and the fixture's query
+    // made while loading, which may already have an entry from installing
+    // the fixture, is refused for the same reason).
+    let own_entries = s.entries_of(&response);
+    assert!(
+        own_entries.is_empty(),
+        "expected the /later request itself to have no Operation log entry (its timer query has no request), got:\n{}",
+        lines(&own_entries)
+    );
+    let loader: Vec<Value> = s
         .log()
         .into_iter()
-        .filter(|e| {
-            e["statement"]
-                .as_str()
-                .is_some_and(|t| t.contains("later_probe"))
-        })
+        .filter(|e| e["application"] == "loader")
         .collect();
-    for entry in &later {
-        assert!(
-            entry["outcome"] == "refused" && entry["reason"] == "no-request",
-            "expected a query made after its request ended to be refused with no-request (or never to run), got the entry {entry}"
+    for entry in &loader {
+        assert_entry(
+            entry,
+            &Expected {
+                request: None,
+                user: None,
+                actor: Some("user"),
+                own_database: Some(false),
+                ..Expected::refused("", "", "loader", "no-request")
+            },
+            "a query made with no request in flight from loader",
         );
     }
 }
