@@ -5955,8 +5955,9 @@ Choices made by the agent for this ticket:
 
 #### Source v2 (chosen by the agent, ADR 0007)
 
-- Signed-in `GET /v1/resources` advertises exactly one `Vibe-Source: 2`.
-  Both `deploy` and `push` require it before preparing a write. An absent,
+- Signed-in `GET /v1/resources` advertises exactly one `Vibe-Source: 2`
+  and one `Vibe-Source-Installation` (64 lowercase hexadecimal digits).
+  `source-target`, `deploy` and `push` require both. An absent,
   ambiguous or different value refuses with exit 1 `source-unavailable`,
   without creating an Application or uploading anything.
 - `GET /v1/applications/<name>` for a Contributor, creation's `201` and
@@ -5995,6 +5996,20 @@ Choices made by the agent for this ticket:
   conflicting reuse. A retry of an uncertain external write must still
   reconcile the remote. The identity check precedes repository creation
   and is repeated under the lock for publication.
+- A CLI publication sends one request and does not persist its request
+  id. If the installation's success response is lost, check the ref,
+  `vibe pushes` and `vibe versions` before asking for approval again.
+  Each new `vibe push` invocation, including a deliberate push of the
+  same commit, uses a fresh request id and receives its own receipt
+  and audit entry on success. It creates no Version. A matching external
+  ref needs no second remote update. Only an identical API retry with
+  the original request id recovers the original receipt.
+- If `push` or `deploy` loses the publication or Version response, include
+  `vibe pushes <name>` and `vibe versions <name>` in the diagnostic and
+  explain that another invocation may add a push audit entry. For hosted
+  Git never claim an external push or set `external_push_may_remain`.
+  For external Git also identify the external ref to check. A local
+  failure before sending needs no publication warning.
 - A verified Version submission includes both `application_id` and
   `hosted_receipt`. Require the id, receipt, User, commit and destination
   to agree before load, before migrations and under the recording lock.
@@ -6012,8 +6027,9 @@ Choices made by the agent for this ticket:
   approval for an existing Application must never create a missing one.
   Restoring the original Application preserves its identity: with current
   standing and an unchanged starting tip, the operation can proceed.
-- `vibe deploy` and `vibe push` each require `--allow-source-upload` for
-  this invocation. Otherwise exit 3, `source-upload-confirmation-required`,
+- `vibe deploy` and `vibe push` each require `--allow-source-upload` and
+  `--confirm-source <confirmation>` for this invocation. Otherwise exit 3,
+  `source-upload-confirmation-required`,
   before creating an Application or publishing anything. Ask the Builder
   to approve sending the whole repository history reachable from the
   selected commit, including deleted files and files outside a project
@@ -6029,7 +6045,7 @@ Choices made by the agent for this ticket:
   retrievable after subsequent pushes and a restart.
 - `vibe clone <name> <directory> [--json]` checks out the latest hosted
   source in a new directory. Never overwrite an existing directory.
-  `vibe push <name> [--project <directory>] [--allow-source-upload] [--json]` publishes the
+  `vibe push <name> [--project <directory>] --allow-source-upload --confirm-source <confirmation> [--json]` publishes the
   committed HEAD without deploying. Both use the tool's existing sign-in
   and installation connection settings. On success exit 0; JSON includes
   `application` and `git_commit`. A Contributor on another machine can
@@ -6167,6 +6183,14 @@ after multiple updates and restarts.
   ref. Re-read the advertised ref before accepting a push, including after
   a lost reply. A retry can reuse that exact remote ref. A mismatch,
   refusal or unverifiable outcome stops deployment without a new Version.
+  A platform 4xx can follow an external ref update, including when the
+  remote reply or readback fails or the final Contributor check refuses.
+  For both `push` and `deploy`, preserve the refusal and report
+  `external_push_may_remain: true` when an external write may have
+  occurred. Include the external ref, `vibe pushes <name>`, `vibe versions
+  <name>` and the possibility of another audit entry on a new invocation.
+  Do not infer that nothing was sent from HTTP status alone. Never issue
+  this warning for hosted Git or a known failure before sending.
   Explain that the remote may have changed when a reply is lost and that
   a successful external push cannot be rolled back by a later deployment
   failure. Never pass the platform credential or expose the external token

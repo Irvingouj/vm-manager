@@ -15,12 +15,13 @@ use blackbox::deploy::{
     BUILDERS, DEPLOY_TIMEOUT, commit_all, deploy, deploy_project, git_binary, git_ok, head,
     signed_in, tool_path,
 };
+use blackbox::groups::{add_users, create_ok, members_path};
 use blackbox::http::{Acceptor, Request, read_head_lossy};
 use blackbox::outbound::{Origin, Reply, Seen, Wire};
 use blackbox::own_database::{Migration, OwnDatabase};
-use blackbox::people::{alice, dana};
+use blackbox::people::{administrator, alice, dana};
 use blackbox::program::run_with_input;
-use blackbox::sharing::{add, contributors_ok, remove, user};
+use blackbox::sharing::{add, contributors_ok, platform_group, remove, user};
 use blackbox::tls::{Authority, Files, Front, requests};
 use blackbox::tool::{Machine, Run, refs, set_mode, sign_in_args, signed_in_as};
 use blackbox::{Vm, VmOptions};
@@ -251,12 +252,13 @@ enum Relay {
     CaptureVersion,
     Hosted,
     ChangeId(&'static str, Arc<std::sync::atomic::AtomicBool>),
-    LosePush(Arc<AtomicUsize>),
+    LoseFirstReply(&'static str),
+    ObserveSource { before: Option<Box<Request>> },
 }
 
 // Observe the exact Version submission, including whatever receipt field the
-// CLI uses. For direct push, withhold the platform's successful HTTP answer
-// only on the call that actually caused receive-pack, after Git has replied.
+// CLI uses. For direct push, observe every source exchange and withhold
+// the first successful answer after the installation has finished the write.
 fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
     let address = vm.address();
     let host = vm.api_host();
@@ -289,22 +291,40 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
             .chain(&mut client)
             .read_exact(&mut body)
             .unwrap();
-        let count = || match &mode {
-            Relay::LosePush(receives) => receives.load(Ordering::SeqCst),
-            Relay::CaptureVersion | Relay::Hosted | Relay::ChangeId(..) => 0,
-        };
-        let before = count();
+        let source = method == "POST" && path == SOURCE;
+        if source
+            && let Relay::ObserveSource {
+                before: Some(change),
+            } = &mode
+        {
+            change.send().expect_status(200);
+        }
         let answer = upstream.body(&body).send();
+        if source && matches!(mode, Relay::ObserveSource { .. }) {
+            tx.try_send(json!({"status":answer.status,"body":answer.json()}))
+                .unwrap();
+        }
         if matches!(mode, Relay::Hosted) && method == "POST" && path == SOURCE {
             tx.try_send(serde_json::from_slice(&body).unwrap()).unwrap();
             tx.try_send(answer.json()).unwrap();
         }
-        if !lost && count() > before {
-            lost = true;
-            tx.try_send(json!({"status":answer.status})).unwrap();
-            return;
+        if let Relay::LoseFirstReply(route) = mode
+            && method == "POST"
+            && path == route
+        {
+            let upload: Value = serde_json::from_slice(&body).unwrap();
+            tx.try_send(json!({
+                "request_id":upload["request_id"],
+                "status":answer.status,
+                "publication":answer.json()
+            }))
+            .unwrap();
+            if !lost && (200..300).contains(&answer.status) {
+                lost = true;
+                return;
+            }
         }
-        if method == "POST" && path == VERSIONS {
+        if method == "POST" && path == VERSIONS && !matches!(mode, Relay::LoseFirstReply(_)) {
             tx.try_send(serde_json::from_slice(&body).unwrap()).unwrap();
         }
         // Change only the id in one successful reply. Record that the
@@ -1102,18 +1122,171 @@ fn two_current_contributors_cannot_trade_confirmations() {
 fn direct_push_loses_the_installations_answer_and_retries_without_another_update() {
     let site = Installation::new();
     let vm = site.bound(1);
-    let (_proxy, machine, lost) = relay(&vm, Relay::LosePush(Arc::clone(&site.receives)));
+    repeat_push_after_loss(&vm, Some(&site));
+}
+
+#[test]
+fn hosted_cli_retry_and_deliberate_same_tip_push_each_record_a_new_publication() {
+    let vm = admin::start();
+    vm.api_as(&dana().in_groups(&[BUILDERS]))
+        .create_application(APP)
+        .expect_status(201);
+    repeat_push_after_loss(&vm, None);
+}
+
+fn repeat_push_after_loss(vm: &Vm, external: Option<&Installation>) {
+    let (_proxy, machine, captured) = relay(vm, Relay::LoseFirstReply(SOURCE));
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let id = owner.application(APP)["application_id"].as_i64().unwrap();
     let project = deploy_project("lost-cli-reply", APP);
     let dir = &project.dir;
+    let sha = head(dir);
     let preflight = denied(&push(&machine, &dir.join("absent"), &[UPLOAD]));
     assert_ne!(preflight["external_push_may_remain"], true);
     let local = preflight["message"].as_str().unwrap().to_lowercase();
     assert!(!local.contains("may have changed") && !local.contains("might have changed"));
-    let consent = approval(&push(&machine, dir, &[]));
-    assert_eq!(site.contacts(), (0, 0));
-    let failure = denied(&push(&machine, dir, &approved(&consent)));
-    let status = lost.recv_timeout(WAIT).unwrap()["status"].as_u64().unwrap();
-    assert!((200..300).contains(&status));
+    let mut requests = BTreeSet::new();
+    let mut receipts = BTreeSet::new();
+    let mut previous = Vec::new();
+    let mut lost = None;
+    // Each command gets approval again. No captured body is replayed here.
+    for count in 1..=3 {
+        let consent = approval(&push(&machine, dir, &[]));
+        if count == 1
+            && let Some(site) = external
+        {
+            assert_eq!(site.contacts(), (0, 0));
+        }
+        assert!(captured.try_recv().is_err());
+        let run = push(&machine, dir, &approved(&consent));
+        let exchange = captured.recv_timeout(WAIT).unwrap();
+        assert!(captured.try_recv().is_err(), "CLI repeated the source POST");
+        assert!((200..300).contains(&exchange["status"].as_u64().unwrap()));
+        let request = exchange["request_id"].as_str().unwrap();
+        assert_eq!(request.len(), 32);
+        assert!(
+            request
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        assert!(requests.insert(request.to_owned()));
+        let publication = &exchange["publication"];
+        private(&publication.to_string());
+        assert_eq!(publication["application"], APP);
+        assert_eq!(publication["application_id"], id);
+        assert_eq!(publication["git_commit"], sha);
+        let receipt = publication["receipt"].as_str().unwrap();
+        assert!(!receipt.is_empty() && receipt != request);
+        assert!(receipts.insert(receipt.to_owned()));
+        if count == 1 {
+            lost = Some(denied(&run));
+        } else {
+            assert_eq!(run.ok_json()["git_commit"], sha);
+        }
+
+        let history = machine.run(&["pushes", APP, "--json"]).ok_json();
+        let rows = history["pushes"].as_array().unwrap();
+        assert_eq!(rows.len(), count);
+        assert_eq!(rows[0]["git_commit"], sha);
+        assert_eq!(rows[1..], previous);
+        previous = rows.clone();
+        assert!(owner.versions(APP).is_empty());
+        if let Some(site) = external {
+            let bare = site.files.dir().join("board.git");
+            assert_eq!(
+                git_ok(&bare, &["rev-parse", &format!("refs/heads/vibe/{sha}")]).trim(),
+                sha
+            );
+            assert_eq!(site.updates(), 1);
+        } else {
+            let path = format!("/v1/applications/{APP}/git/{id}/info/refs?service=git-upload-pack");
+            let refs = owner.get(&path);
+            assert!(
+                refs.expect_status(200)
+                    .text()
+                    .contains(&format!("{sha} refs/heads/main"))
+            );
+        }
+    }
+    recovery_guidance(&lost.unwrap(), external);
+}
+
+#[test]
+fn hosted_deploy_loses_source_reply() {
+    hosted_deploy_loss(SOURCE);
+}
+
+#[test]
+fn hosted_deploy_loses_version_reply() {
+    hosted_deploy_loss(VERSIONS);
+}
+
+fn hosted_deploy_loss(route: &'static str) {
+    let vm = admin::start();
+    vm.api_as(&dana().in_groups(&[BUILDERS]))
+        .create_application(APP)
+        .expect_status(201);
+    deploy_loss(&vm, None, route);
+}
+
+#[test]
+fn external_deploy_loses_source_reply() {
+    let site = Installation::new();
+    deploy_loss(&site.bound(1), Some(&site), SOURCE);
+}
+
+#[test]
+fn external_deploy_loses_version_reply() {
+    let site = Installation::new();
+    deploy_loss(&site.bound(1), Some(&site), VERSIONS);
+}
+
+fn deploy_loss(vm: &Vm, external: Option<&Installation>, route: &'static str) {
+    let (_proxy, machine, captured) = relay(vm, Relay::LoseFirstReply(route));
+    let project = deploy_project("lost-deploy-reply", APP);
+    let consent = approval(&deploy(&machine, &project.dir, &[]));
+    let failure = denied(&deploy(&machine, &project.dir, &approved(&consent)));
+    let exchange = captured.recv_timeout(WAIT).unwrap();
+    assert!((200..300).contains(&exchange["status"].as_u64().unwrap()));
+    assert!(captured.try_recv().is_err());
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let history = owner.get(PUSHES).expect_status(200).json();
+    assert_eq!(history["pushes"].as_array().unwrap().len(), 1);
+    assert_eq!(history["pushes"][0]["git_commit"], head(&project.dir));
+    assert_eq!(owner.versions(APP).len(), usize::from(route == VERSIONS));
+    if let Some(site) = external {
+        assert_eq!(site.updates(), 1);
+    }
+    recovery_guidance(&failure, external);
+}
+
+fn recovery_guidance(failure: &Value, external: Option<&Installation>) {
+    let words = failure["message"].as_str().unwrap().to_lowercase();
+    if external.is_some() {
+        external_warning(failure);
+    } else {
+        assert_ne!(failure["external_push_may_remain"], true, "{words}");
+        assert!(
+            !words.contains("external") && !words.contains("remote may"),
+            "{words}"
+        );
+    }
+    assert!(
+        words.contains("vibe pushes") && words.contains("vibe versions"),
+        "{words}"
+    );
+    assert!(
+        ["another", "additional", "new", "duplicate", "again"]
+            .iter()
+            .any(|s| words.contains(s))
+            && ["audit", "record", "entry", "history"]
+                .iter()
+                .any(|s| words.contains(s)),
+        "{words}"
+    );
+}
+
+fn external_warning(failure: &Value) {
     assert_eq!(failure["external_push_may_remain"], true);
     let words = failure["message"].as_str().unwrap().to_lowercase();
     assert!(
@@ -1128,18 +1301,179 @@ fn direct_push_loses_the_installations_answer_and_retries_without_another_update
             && (words.contains("approv") || words.contains("confirm")),
         "{words}"
     );
-    let sha = head(dir);
-    let bare = site.files.dir().join("board.git");
-    assert_eq!(
-        git_ok(&bare, &["rev-parse", &format!("refs/heads/vibe/{sha}")]).trim(),
-        sha
+}
+
+enum Refusal {
+    LostReplyAndReadback,
+    RemovedAfterUpdate,
+    RemovedBeforeUpload,
+}
+
+#[test]
+fn push_warns_on_platform_4xx_after_lost_git_reply_and_failed_readback() {
+    external_refusal(push, Refusal::LostReplyAndReadback);
+}
+
+#[test]
+fn deploy_warns_on_platform_4xx_after_lost_git_reply_and_failed_readback() {
+    external_refusal(deploy, Refusal::LostReplyAndReadback);
+}
+
+#[test]
+fn push_warns_when_the_final_contributor_check_refuses_after_remote_update() {
+    external_refusal(push, Refusal::RemovedAfterUpdate);
+}
+
+#[test]
+fn deploy_warns_when_the_final_contributor_check_refuses_after_remote_update() {
+    external_refusal(deploy, Refusal::RemovedAfterUpdate);
+}
+
+#[test]
+fn refusal_before_contacting_external_git_has_no_remote_warning() {
+    for command in [push, deploy] {
+        external_refusal(command, Refusal::RemovedBeforeUpload);
+    }
+}
+
+#[test]
+fn hosted_source_refusal_has_no_remote_warning() {
+    for command in [push, deploy] {
+        let vm = admin::start();
+        vm.api_as(&dana().in_groups(&[BUILDERS]))
+            .create_application(APP)
+            .expect_status(201);
+        source_refusal(&vm, None, command, Refusal::RemovedBeforeUpload);
+    }
+}
+
+type Publish = fn(&Machine, &Path, &[&str]) -> Run;
+
+fn external_refusal(command: Publish, refusal: Refusal) {
+    let site = Installation::new();
+    let vm = site.bound(1);
+    source_refusal(&vm, Some(&site), command, refusal);
+}
+
+// Git commits the ref before either failure. Lose the reply and every
+// subsequent advertisement, or let verification succeed with Dana removed.
+fn interrupt_after_update(site: &Installation, removal: Option<Request>) {
+    let root = Mutex::new(site.files.dir().to_owned());
+    let receives = Arc::clone(&site.receives);
+    site.origin.script(move |request| {
+        if request.header_all("authorization") != [format!("Bearer {FIRST}")] {
+            return Reply::new(401);
+        }
+        let root = root.lock().unwrap();
+        if removal.is_none() && receives.load(Ordering::SeqCst) > 0 {
+            return Reply::new(503);
+        }
+        let reply = rpc(&root, request, &receives);
+        if request.method == "POST" {
+            let Some(change) = &removal else {
+                return Reply::closes();
+            };
+            change.send().expect_status(200);
+        }
+        reply
+    });
+}
+
+fn source_refusal(vm: &Vm, external: Option<&Installation>, command: Publish, refusal: Refusal) {
+    // Editing the Contributor list waits for publication's Application lock.
+    // Group membership can change independently while Git is answering.
+    const CREW: &str = "publishers";
+    create_ok(vm, CREW, None);
+    add_users(vm, CREW, &["dana"]);
+    let builder = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let contributors = add(&[user("alice"), platform_group(CREW)]);
+    contributors_ok(&builder, vm, APP, &contributors);
+    let observer = vm.api_as(&alice());
+    contributors_ok(&observer, vm, APP, &remove(&[user("dana")]));
+    let remove_dana = || {
+        vm.api_as(&administrator())
+            .request(&members_path(CREW))
+            .method("POST")
+            .json(&json!({"remove":[{"user":"dana"}]}))
+    };
+    let before = match refusal {
+        Refusal::RemovedBeforeUpload => Some(Box::new(remove_dana())),
+        Refusal::RemovedAfterUpdate => {
+            interrupt_after_update(external.unwrap(), Some(remove_dana()));
+            None
+        }
+        Refusal::LostReplyAndReadback => {
+            interrupt_after_update(external.unwrap(), None);
+            None
+        }
+    };
+    let (_proxy, machine, captured) = relay(vm, Relay::ObserveSource { before });
+    let project = deploy_project("source-refused", APP);
+    let sha = head(&project.dir);
+    let consent = approval(&command(&machine, &project.dir, &[]));
+    let run = command(&machine, &project.dir, &approved(&consent));
+    private(&run.stdout);
+    private(&run.stderr);
+    let exchange = captured.recv_timeout(WAIT).unwrap();
+    assert!(captured.try_recv().is_err());
+    private(&exchange.to_string());
+    assert!(
+        (400..500).contains(&exchange["status"].as_u64().unwrap()),
+        "{exchange}"
     );
+    let api = &exchange["body"]["error"];
+    run.json_error(3, api["reason"].as_str().unwrap());
+    let failure = denied(&run);
+    let message = failure["message"].as_str().unwrap();
+    assert!(
+        message.contains(api["message"].as_str().unwrap()),
+        "{message}"
+    );
+    if !matches!(refusal, Refusal::LostReplyAndReadback) {
+        assert_eq!(api["reason"], "not-a-contributor");
+        builder.get(PUSHES).expect_status(403);
+    }
+    assert_eq!(
+        observer.get(PUSHES).expect_status(200).json()["pushes"],
+        json!([])
+    );
+    assert!(observer.versions(APP).is_empty());
+    private(&format!("{:?}", vm.lines()));
+    if matches!(refusal, Refusal::RemovedBeforeUpload) {
+        if let Some(site) = external {
+            assert_eq!(site.contacts(), (0, 0));
+        }
+        assert_ne!(failure["external_push_may_remain"], true, "{message}");
+        let words = message.to_lowercase();
+        assert!(
+            !words.contains("remote") && !words.contains("external"),
+            "{message}"
+        );
+        return;
+    }
+    let site = external.unwrap();
+    let target = format!("refs/heads/vibe/{sha}");
     assert_eq!(site.updates(), 1);
     assert_eq!(
-        push(&machine, dir, &approved(&consent)).ok_json()["git_commit"],
-        sha
+        git_ok(
+            &site.files.dir().join("board.git"),
+            &["for-each-ref", "--format=%(objectname) %(refname)"]
+        )
+        .trim(),
+        format!("{sha} {target}")
     );
-    assert_eq!(site.updates(), 1);
+    let requests = site.origin.requests();
+    let received = requests.iter().position(|r| r.method == "POST").unwrap();
+    assert!(
+        requests[received + 1..]
+            .iter()
+            .any(|r| r.method == "GET" && r.path() == "/board.git/info/refs")
+    );
+    assert_eq!(failure["external_push_may_remain"], true, "{message}");
+    for detail in [&target, "vibe pushes board", "vibe versions board"] {
+        assert!(message.contains(detail), "missing {detail}: {message}");
+    }
+    recovery_guidance(&failure, external);
 }
 
 #[test]
