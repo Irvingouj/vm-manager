@@ -145,7 +145,7 @@ impl OwnDatabases {
                             "SELECT a.id, a.name
                              FROM applications a
                              JOIN structure_steps s ON s.number = 3
-                             WHERE a.id > $1
+                             WHERE a.expires_at IS NULL AND a.id > $1
                                AND NOT EXISTS (SELECT 1 FROM own_databases o
                                                WHERE o.application_id = a.id AND o.ready)
                                AND EXISTS (SELECT 1 FROM versions v WHERE v.application_id = a.id)
@@ -981,5 +981,54 @@ log::record_type! {
         application: &'a str,
         database: &'a str,
         form: i32,
+    }
+}
+
+impl OwnDatabases {
+    /// Only a previously provisioned, expired id reaches this point.
+    /// Use its exact owner on a disposable connection. DROP cannot run in
+    /// a transaction, so a lost reply is reconciled by checking pg_database
+    /// on the next turn. A foreign owner always blocks name release.
+    pub(crate) async fn retire(
+        &self,
+        application: &ApplicationName,
+        number: i64,
+    ) -> Result<(), DbError> {
+        self.let_go(application);
+        self.courier.release(number).await;
+        let names = self
+            .names(number)
+            .map_err(|_| DbError::unexpected("invalid own database identity"))?;
+        let connection = self.platform.pool().maintenance().await?;
+        let client = connection.client();
+        let operation = async {
+            let found = client.query_opt(
+                "SELECT pg_get_userbyid(datdba)::text AS owner FROM pg_database WHERE datname=$1",
+                &[&names.database],
+            ).await?;
+            let Some(row) = found else { return Ok(()) };
+            let owner: String = row.try_get("owner")?;
+            if owner != names.platform {
+                return Err(DbError::unexpected(
+                    "unexpected owner of expired own database",
+                ));
+            }
+            client
+                .batch_execute(sql!("SET ROLE {role}", role = Ident::quote(&names.platform)).sql())
+                .await?;
+            client
+                .batch_execute(
+                    sql!(
+                        "DROP DATABASE {database}",
+                        database = Ident::quote(&names.database)
+                    )
+                    .sql(),
+                )
+                .await?;
+            Ok(())
+        };
+        tokio::time::timeout(SETUP_TIMEOUT, operation)
+            .await
+            .map_err(|_| DbError::timed_out("dropping an expired own database", SETUP_TIMEOUT))?
     }
 }

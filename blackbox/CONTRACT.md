@@ -5857,3 +5857,47 @@ Choices made by the agent for this ticket:
   can give the caller `503` despite a durable `allowed` and its snapshot.
   A disconnect after the read or a later failure writing local project
   files cannot undo a commit. Never label a committed observation `failed`.
+
+## Delete an Application, and restore it within the retention period (#51)
+
+The interface below was chosen by the agent. As in #51, removing the
+address from service immediately (ADR 0016) leaves the name reserved.
+
+- `vibe delete [--json] <application> [--confirm <application>]` is a
+  Builder command. Its help and its refusal tell the Coding agent to ask
+  the Builder first and supply the matching name only with their explicit
+  agreement. Missing or different confirmation leaves everything intact
+  (exit 3, `confirmation-required`, naming the Application, immediate
+  stop and permanent loss after retention). Never infer consent.
+- `POST /v1/applications/<name>/delete` takes `{"confirm":"<name>"}`.
+  Check Contributor standing, including current Group membership, before
+  revealing confirmation errors and again under the write lock. Administrator
+  standing alone does not suffice (`403 not-a-contributor`). Missing or
+  mismatched confirmation in an object gives `409 confirmation-required`.
+  Success: `200 {"application":"<name>","expires_at":"<RFC 3339>"}`.
+- `vibe admin restore [--json] <application>` calls
+  `POST /v1/admin/applications/<name>/restore` with `{}`. Only a Platform
+  administrator may restore (`403 not-an-administrator`). Success:
+  `200 {"application":"<name>"}`. Both commands follow “Every command”
+  and print the API result with `--json`. Unknown names, repeated deletion,
+  and restore of a live or expired Application give `404 not-found`.
+- On commit stop serving, including work already in flight within the
+  disable bound. Hide the Application like a missing name on the API,
+  Dashboard, lists (including administration and drift), and its address.
+  No deployment, enable, access change, Secret use or Job execution can
+  revive it. Creation still gives `409 name-taken`. Restore before the
+  stored deadline preserves the previous disabled state, serving and older
+  Versions including Git commits and static files, own database and Change
+  history, Contributors, sharing and private files. Current permissions
+  still apply. Hosted repositories belong to Git hosting (#52).
+- The development default is 30 days fixed at deletion. Preserve Secrets
+  during retention. Cancel unfinished Jobs without replay on restore.
+  Private Storage stays on disk, isolated from replacement Applications
+  even for the same User and for files written before this upgrade.
+- The deadline survives a restart. Once reached, restore is forbidden
+  even if cleanup is delayed. Retry interrupted cleanup in bounded work,
+  releasing the name only after the own database and Versions are gone.
+  A replacement starts empty, with no inherited access, data, private
+  files in either scope, Secrets, Jobs or sessions. Keep Operation log
+  entries readable by administrators across deletion, expiry and reuse.
+  Shared Resources and external repositories are outside the cleanup.

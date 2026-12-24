@@ -76,7 +76,7 @@ struct Switched {
     to_list: Vec<Recorded>,
     latest: Vec<Recorded>,
     bundle: Arc<str>,
-    declared: Arc<super::types::Declared>,
+    declared: super::types::Declared,
     not_found: Option<NotFound>,
 }
 
@@ -89,11 +89,9 @@ impl FromRow for Switched {
             to_list: recorded_of(column(row, "migrations")?),
             latest: recorded_of(column(row, "latest_migrations")?),
             bundle: Arc::from(column::<&str>(row, "bundle")?),
-            declared: Arc::new(
-                column::<Json<StoredDeclaration>>(row, "declared_access")?
-                    .0
-                    .levels(),
-            ),
+            declared: column::<Json<StoredDeclaration>>(row, "declared_access")?
+                .0
+                .levels(),
             not_found: column(row, "not_found")?,
         })
     }
@@ -150,7 +148,7 @@ impl Registry {
                                 WHERE v.application_id = a.id
                                 ORDER BY v.number DESC LIMIT 1) AS migrations,
                                a.serving_version
-                             FROM applications a WHERE a.name = $1"
+                             FROM applications a WHERE a.expires_at IS NULL AND a.name = $1"
                         ),
                         &[
                             &name.as_str(),
@@ -252,7 +250,7 @@ impl Registry {
         sender: &User,
     ) -> Result<Sent, DbError> {
         let digest = crate::hex::sha256(version.bundle.as_bytes());
-        let declared = Arc::new(version.declared_access.levels());
+        let declared = version.declared_access.levels();
         let declared_access = Json(&version.declared_access);
         let list = version.migrations;
         let migrations = Json(
@@ -375,7 +373,7 @@ impl Registry {
                     application: name.clone(),
                     version: record.number,
                     bundle,
-                    declared,
+                    declared: declared.bound(id, writer.private_files()),
                     site,
                 };
                 pending.commit(writer.into_transaction(), |name| {
@@ -474,7 +472,7 @@ impl Registry {
                     application: writer.name().clone(),
                     version: to.get(),
                     bundle,
-                    declared,
+                    declared: declared.bound(id, writer.private_files()),
                     site: not_found.map(|not_found| Arc::new(Site::new(not_found, files))),
                 };
                 pending
@@ -519,7 +517,7 @@ impl Registry {
                               LEFT JOIN LATERAL (
                                   SELECT * FROM versions n WHERE n.application_id = a.id
                                   ORDER BY n.number DESC LIMIT $2) v ON true
-                              WHERE a.name = $1
+                              WHERE a.expires_at IS NULL AND a.name = $1
                               ORDER BY v.number",
                         &[&name.as_str(), &limit],
                     )
@@ -566,7 +564,7 @@ impl Registry {
                                         AND f.number = v.number) AS static_bytes
                               FROM applications a
                               JOIN versions v ON v.application_id = a.id
-                              WHERE a.name = $1 AND v.number = $2",
+                              WHERE a.expires_at IS NULL AND a.name = $1 AND v.number = $2",
                         &[&name.as_str(), &number],
                     )
                     .await

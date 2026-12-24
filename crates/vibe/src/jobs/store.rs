@@ -253,6 +253,20 @@ async fn writing(client: &mut Client) -> Result<Transaction<'_>, DbError> {
     Ok(tx)
 }
 
+/// Hold the Application through insertion so deletion sees every committed Job.
+async fn lock_application(
+    tx: &Transaction<'_>,
+    app: &ApplicationName,
+) -> Result<Option<i64>, DbError> {
+    let row = tx
+        .query_opt(
+            "SELECT id FROM applications WHERE name = $1 AND expires_at IS NULL FOR SHARE",
+            &[&app.as_str()],
+        )
+        .await?;
+    row.as_ref().map(|row| column(row, "id")).transpose()
+}
+
 async fn trim(tx: &Transaction<'_>, app: &ApplicationName, user: &UserId) -> Result<(), DbError> {
     // A cancellation may still own one of the four worker places.
     // Count it inside the history bound and trim unoccupied results first.
@@ -396,6 +410,9 @@ impl Queue<'_> {
             let Some(locked) = authority.lock(&tx, user).await? else {
                 return Ok(Decision::NotAllowed);
             };
+            let Some(application_id) = lock_application(&tx, app).await? else {
+                return Ok(Decision::NotAllowed);
+            };
             let clock = tx.query_one("SELECT clock_timestamp() AS observed", &[]).await?;
             let now = column(&clock, "observed")?;
             if locked.expires_at.is_some_and(|expiry| expiry <= now) || !applicant.admits(self.registry, &locked.current(user), &input.name) {
@@ -405,8 +422,8 @@ impl Queue<'_> {
                 .map_err(|_| DbError::unexpected("a Job's first deadline"))?;
             let inserted = tx.query_opt(
                 "INSERT INTO jobs (id, application, user_id, name, payload_json, tool_digest,
-                                   session_id, stand_in_groups, every_seconds, state, next_at)
-                 SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11
+                                   session_id, stand_in_groups, every_seconds, state, next_at, application_id)
+                 SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
                  WHERE (SELECT count(*) < 10000
                         AND count(*) FILTER (WHERE application=$2) < 1000
                         AND count(*) FILTER (WHERE application=$2 AND user_id=$3) < 100
@@ -415,7 +432,7 @@ impl Queue<'_> {
                            request, outcome, lease, revision",
                 &[&id.as_str(), &app.as_str(), &user.id.as_str(), &input.name.as_str(),
                   &input.payload_json, &binding.digest, &binding.session, &binding.groups,
-                  &stored, &workflow.state(), &workflow.next_at()],
+                  &stored, &workflow.state(), &workflow.next_at(), &application_id],
             ).await?;
             let Some(row) = inserted else { return Ok(Decision::Full) };
             let job = Job::from_row(&row)?;

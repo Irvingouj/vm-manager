@@ -101,6 +101,7 @@ fn queued(
 
 #[derive(Clone, Copy)]
 enum Change {
+    Delete,
     Contributors,
     Sharing,
     GoBack,
@@ -111,6 +112,10 @@ impl Change {
     fn attempt(self, vm: &Vm) -> Response {
         let api = vm.api_as(&bob().in_groups(&["staff"]));
         match self {
+            Self::Delete => api.post(
+                "/v1/applications/board/delete",
+                &serde_json::json!({"confirm": BOARD}),
+            ),
             Self::Contributors => api.change_contributors(BOARD, &add(&[user(&carol().id)])),
             Self::Sharing => api.change_sharing(BOARD, &add(&[user(&carol().id)])),
             Self::GoBack => go_back(&api, BOARD, &from_to(2, None)),
@@ -238,6 +243,12 @@ fn group_removal(change: Change) {
     let vm = vm.restart();
     assert_eq!(state_of(&vm.api_as(&alice()), BOARD), before);
     still_second(&vm);
+}
+
+#[test]
+fn deletion_rechecks_contributor_standing_after_waiting() {
+    direct_removal(Change::Delete);
+    group_removal(Change::Delete);
 }
 
 #[test]

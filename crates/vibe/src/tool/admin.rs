@@ -112,6 +112,8 @@ pub enum AdminCommand {
     /// Enable a disabled Application: it is served again by the Version
     /// that serves now.
     Enable(SwitchArgs),
+    /// Restore a deleted Application before its 30-day retention period ends.
+    Restore(SwitchArgs),
     /// Read the Operation log, newest page first, filtered.
     OperationLog(OperationLogArgs),
     /// Allow Applications to call a host, or stop allowing it: add,
@@ -511,6 +513,49 @@ pub struct SwitchArgs {
     pub output: Output,
 }
 
+#[derive(clap::Args)]
+pub struct DeleteArgs {
+    #[arg(value_parser = any_application_name)]
+    pub application: ApplicationName,
+    /// Repeat the exact Application name after asking the Builder.
+    #[arg(long, value_name = "APPLICATION")]
+    pub confirm: Option<String>,
+    #[command(flatten)]
+    pub output: Output,
+}
+
+pub(super) async fn delete(
+    application: &ApplicationName,
+    confirm: Option<String>,
+) -> Result<Done, Ending> {
+    let kept = signed_in()?;
+    let name = application.as_str();
+    let answer: crate::api::wire::Deleted = send_signed_in(
+        &kept,
+        Method::POST,
+        &ApiPath::Delete(name).target(),
+        &crate::api::wire::DeleteBody { confirm },
+    )
+    .await?;
+    let words = format!(
+        "Deleted {name}. A Platform administrator can restore it before {}.\n",
+        answer.expires_at.text()
+    );
+    Ok(Done::of(&answer, words)?)
+}
+
+async fn restore(application: &ApplicationName) -> Result<Done, Ending> {
+    let kept = signed_in()?;
+    let answer: crate::api::wire::Restored = send_signed_in(
+        &kept,
+        Method::POST,
+        &ApiPath::Restore(application.as_str()).target(),
+        &crate::api::wire::NoMembers {},
+    )
+    .await?;
+    Ok(Done::of(&answer, format!("Restored {application}.\n"))?)
+}
+
 /// `vibe admin operation-log`.
 #[derive(clap::Args)]
 pub struct OperationLogArgs {
@@ -674,6 +719,7 @@ impl AdminArgs {
             AdminCommand::Applications(args) => args.output.run(applications(&args)),
             AdminCommand::Drift(page) => page.run(None),
             AdminCommand::Disable(args) => args.output.run(switch(&args, Switch::Disable)),
+            AdminCommand::Restore(args) => args.output.run(restore(&args.application)),
             AdminCommand::Enable(args) => args.output.run(switch(&args, Switch::Enable)),
             AdminCommand::OperationLog(args) => args.output.run(operation_log(&args)),
             AdminCommand::Outbound(args) => args.dispatch(),

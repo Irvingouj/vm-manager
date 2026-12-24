@@ -11,6 +11,7 @@ use crate::platform_db::{DbError, FromRow, Transaction, column};
 use crate::user::User;
 
 struct Locked {
+    private: super::types::PrivateFiles,
     id: i64,
     serving: Option<u64>,
 }
@@ -21,6 +22,7 @@ impl FromRow for Locked {
     fn from_row(row: &Row) -> Result<Self, DbError> {
         Ok(Self {
             id: column(row, "id")?,
+            private: super::types::PrivateFiles::from_row(row)?,
             serving: column::<Option<i32>>(row, "serving_version")?
                 .map(number_of)
                 .transpose()?,
@@ -38,6 +40,10 @@ pub(super) struct Contributor<'a, 'db> {
 }
 
 impl<'a, 'db> Contributor<'a, 'db> {
+    pub(super) fn private_files(&self) -> super::types::PrivateFiles {
+        self.locked.private
+    }
+
     pub(super) fn id(&self) -> i64 {
         self.locked.id
     }
@@ -141,7 +147,7 @@ impl Registry {
     ) -> Result<Decision<Checked<'a, 'db>>, DbError> {
         let Some(found) = transaction
             .query_opt(
-                "SELECT id, serving_version FROM applications WHERE name = $1 FOR UPDATE",
+                "SELECT id, serving_version, private_by_id FROM applications WHERE expires_at IS NULL AND name = $1 FOR UPDATE",
                 &[&name.as_str()],
             )
             .await?

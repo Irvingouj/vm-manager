@@ -40,6 +40,26 @@ use crate::user::UserId;
 use crate::who::HolderView;
 use authz::AccessLevel;
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeleteBody {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
+}
+
+pub(crate) use super::extract::NoMembers;
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Deleted {
+    pub application: ApplicationName,
+    pub expires_at: Timestamp,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Restored {
+    pub application: ApplicationName,
+}
+
 /// Opt in to the signed-in person's details for this reply only.
 pub(crate) const SHOW_IDENTITY: &str = "vibe-show-identity";
 pub(crate) const SHOW_IDENTITY_VALUE: &str = "1";

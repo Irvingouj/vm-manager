@@ -157,6 +157,7 @@ impl Installation {
         };
 
         {
+            let _retention = installed.ingress().registry().start_retention();
             let _scheduler = crate::scheduler::start(Arc::clone(&installed));
 
             server::serve_until(

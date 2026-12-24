@@ -580,7 +580,7 @@ impl<S: Send + Sync, T: DeserializeOwned + Sends> FromRequestParts<S> for ApiJso
 
 /// An object with no member: the body of a request that takes none (an
 /// empty body is as good).
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NoMembers {}
 

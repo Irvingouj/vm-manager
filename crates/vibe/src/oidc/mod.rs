@@ -827,7 +827,12 @@ impl Oidc {
         };
         match self
             .sessions
-            .begin_application(taken.session, application, &value.digest())
+            .begin_application(
+                taken.application_id,
+                taken.session,
+                application,
+                &value.digest(),
+            )
             .await
         {
             Ok(true) => {}

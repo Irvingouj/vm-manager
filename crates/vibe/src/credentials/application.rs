@@ -124,7 +124,7 @@ impl Secrets {
                 .query(
                     "SELECT s.name, s.host, s.kind FROM application_secrets s
                      JOIN applications a ON a.id = s.application_id
-                     WHERE a.name = $1 ORDER BY s.name COLLATE \"C\" LIMIT $2",
+                     WHERE a.expires_at IS NULL AND a.name = $1 ORDER BY s.name COLLATE \"C\" LIMIT $2",
                     &[&app.as_str(), &row_limit()],
                 )
                 .await?;
@@ -147,7 +147,7 @@ impl Secrets {
             // the last free place. The count sees the preceding commit.
             let Some(row) = tx
                 .query_opt(
-                    "SELECT id FROM applications WHERE name = $1 FOR UPDATE",
+                    "SELECT id FROM applications WHERE expires_at IS NULL AND name = $1 FOR UPDATE",
                     &[&app.as_str()],
                 )
                 .await?
@@ -221,7 +221,7 @@ impl Secrets {
                     .query_opt(
                         "SELECT s.application_id, s.name, s.host, s.kind, s.sealed
                          FROM application_secrets s JOIN applications a ON a.id = s.application_id
-                         WHERE a.name = $1 AND s.name = $2 AND s.host = $3",
+                         WHERE a.expires_at IS NULL AND a.name = $1 AND s.name = $2 AND s.host = $3",
                         &[&app.as_str(), &name.as_str(), &host],
                     )
                     .await?;
@@ -230,7 +230,10 @@ impl Secrets {
             })
             .await
             .ok()??;
-        if stored.binding.host != host || stored.binding.name != *name {
+        if Some(stored.application_id) != message.subject.declared().application_id
+            || stored.binding.host != host
+            || stored.binding.name != *name
+        {
             return None;
         }
         let value = vault

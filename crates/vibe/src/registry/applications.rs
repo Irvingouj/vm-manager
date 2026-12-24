@@ -169,10 +169,10 @@ impl Registry {
                     .execute(
                         "DELETE FROM versions v
                           USING applications a
-                          WHERE a.name = $1 AND v.application_id = a.id
+                          WHERE a.expires_at IS NULL AND a.name = $1 AND v.application_id = a.id
                             AND v.number IS DISTINCT FROM a.serving_version
                             AND v.number <= (SELECT max(number) FROM versions
-                                              WHERE application_id = a.id) - $2",
+                                              WHERE application_id = a.id) - $2::integer",
                         &[&name.as_str(), &keep],
                     )
                     .await
@@ -222,7 +222,7 @@ impl Registry {
                                SELECT a.name, a.description, a.serving_version, a.disabled_at AS disabled_since, ",
                             is_contributor!("a.id", "$1", "$2", "$6"),
                             " AS contributor FROM applications a
-                              WHERE a.id IN (SELECT e.application_id FROM application_entries e
+                              WHERE a.expires_at IS NULL AND a.id IN (SELECT e.application_id FROM application_entries e
                                              WHERE ",
                             names_person!("$1", "$2", "$6"),
                             ")) l ORDER BY $5 AND contributor DESC, name COLLATE \"C\" LIMIT $3 OFFSET $4"
@@ -278,7 +278,7 @@ impl Registry {
                                   ORDER BY e.id LIMIT $2) f
                             LEFT JOIN users u ON f.kind = 'user' AND u.id = f.name
                          ) c
-                         WHERE a.name = ANY ($1)",
+                         WHERE a.expires_at IS NULL AND a.name = ANY ($1)",
                         &[&names, &first],
                     )
                     .await
@@ -311,7 +311,7 @@ impl Registry {
                         concat!(
                             "SELECT ",
                             is_contributor!("a.id", "$2", "$3", "$4"),
-                            " AS is_contributor FROM applications a WHERE a.name = $1"
+                            " AS is_contributor FROM applications a WHERE a.expires_at IS NULL AND a.name = $1"
                         ),
                         &[&name.as_str(), &user.id.as_str(), &user.groups, &platform],
                     )

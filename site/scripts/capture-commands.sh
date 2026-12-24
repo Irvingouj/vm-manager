@@ -27,7 +27,7 @@ cmd() {
   cmd dev; cmd request; cmd local
   for c in operation-log change-history reset; do cmd local "$c"; done
   sec "Deploying"
-  for c in deploy versions drift go-back logs; do cmd "$c"; done
+  for c in deploy versions drift go-back logs delete; do cmd "$c"; done
   sec "Scheduled and background work"
   cmd jobs
   for c in run schedule list pause resume cancel; do cmd jobs "$c"; done
@@ -38,7 +38,7 @@ cmd() {
   sec "For Platform administrators" '`vibe serve` is the program the image runs; `vibe setup` is run inside the installation'"'"'s container: `docker compose exec vibe vibe setup`.'
   cmd serve; cmd setup; cmd setup administrator; cmd admin; cmd admin connect-oidc
   cmd admin administrators; cmd admin administrators add; cmd admin administrators remove
-  for c in applications drift disable enable operation-log; do cmd admin "$c"; done
+  for c in applications drift disable enable restore operation-log; do cmd admin "$c"; done
   cmd admin outbound; cmd admin outbound add; cmd admin outbound remove
   cmd admin secret; cmd admin secret set; cmd admin secret remove
   cmd admin limits; cmd admin limits set; cmd admin limits reset

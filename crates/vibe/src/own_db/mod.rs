@@ -443,7 +443,7 @@ impl OwnDatabases {
                     .query(
                         "SELECT a.name, o.application_id, o.platform_password, o.runtime_password
                          FROM own_databases o JOIN applications a ON a.id = o.application_id
-                         WHERE o.ready",
+                         WHERE NOT a.retiring AND (a.expires_at IS NULL OR a.expires_at > now()) AND o.ready",
                         &[],
                     )
                     .await

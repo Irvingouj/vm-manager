@@ -1,0 +1,795 @@
+//! Deletion and restoration through the public interfaces. Only the disposable
+//! fixture's clock for this one Application is moved, while its program is down.
+
+use std::thread;
+use std::time::{Duration, Instant};
+
+use blackbox::admin::{self, platform_sql};
+use blackbox::api::{assert_served_by, marked_bundle, parse_rfc3339, state_of};
+use blackbox::dashboard::Dashboard;
+use blackbox::history::{self, APP};
+use blackbox::history_op::{changes_of, history_call};
+use blackbox::logs::{from_to, go_back};
+use blackbox::own_database::{
+    Own, OwnDatabase, assert_ok, literal, own_execute, version_body_with_migrations,
+};
+use blackbox::people::{administrator, alice, bob, carol, installer};
+use blackbox::project::checked_project;
+use blackbox::secrets::{self, Dummy};
+use blackbox::sessions::{ADA, administered, application_of_tool, post_as_tool};
+use blackbox::sharing::{add, group, user};
+use blackbox::static_files::{File, send_site};
+use blackbox::storage::{Storage, kill, tree, version_body_with_kinds};
+use blackbox::tool::signed_in_as;
+use blackbox::{Api, Response, Vm, assert_api_error, fixture_bundle, sdk, wait};
+use serde_json::{Value, json};
+
+fn deletion(name: &str) -> String {
+    format!("/v1/applications/{name}/delete")
+}
+
+fn restoration(name: &str) -> String {
+    format!("/v1/admin/applications/{name}/restore")
+}
+
+fn thirty_days_from_now() -> i64 {
+    blackbox::clock::unix_seconds() + 30 * 86_400
+}
+
+fn check_deadline(answer: &Value, name: &str, earliest: i64) {
+    let expires = answer["expires_at"].as_str().unwrap();
+    assert_eq!(answer, &json!({"application":name,"expires_at":expires}));
+    let seconds = parse_rfc3339(expires).unwrap();
+    assert!(
+        (earliest..=thirty_days_from_now()).contains(&seconds),
+        "{answer}"
+    );
+}
+
+fn delete(api: &Api<'_>, name: &str) -> Value {
+    let earliest = thirty_days_from_now();
+    let answer = api
+        .post(&deletion(name), &json!({"confirm":name}))
+        .expect_status(200)
+        .json();
+    check_deadline(&answer, name, earliest);
+    answer
+}
+
+fn restore(vm: &Vm, name: &str) {
+    let response = vm
+        .api_as(&administrator())
+        .post(&restoration(name), &json!({}));
+    assert_eq!(
+        response.expect_status(200).json(),
+        json!({"application":name})
+    );
+}
+
+#[test]
+fn only_a_current_contributor_can_confirm_and_only_an_administrator_can_restore() {
+    let vm = admin::start();
+    let owner = vm.api_as(&alice());
+    let admin = vm.api_as(&administrator());
+    let path = deletion(APP);
+    let undo = restoration(APP);
+    let confirmed = json!({"confirm":APP});
+    assert_api_error(&owner.post(&path, &confirmed), 404, "not-found");
+    assert_api_error(&admin.post(&undo, &json!({})), 404, "not-found");
+    owner.create_with_bundle(APP, &marked_bundle("alive"));
+    owner
+        .change_contributors(APP, &add(&[group("staff")]))
+        .expect_status(200);
+    let before = state_of(&owner, APP);
+    assert_api_error(&admin.post(&undo, &json!({})), 404, "not-found");
+    for body in [
+        json!({}),
+        json!({"confirm":"Board"}),
+        json!({"confirm":"other"}),
+        confirmed,
+    ] {
+        for outsider in [&admin, &vm.api_as(&bob())] {
+            assert_api_error(&outsider.post(&path, &body), 403, "not-a-contributor");
+        }
+        if body["confirm"] != APP {
+            assert_api_error(&owner.post(&path, &body), 409, "confirmation-required");
+        }
+    }
+    assert_eq!(state_of(&owner, APP), before);
+    assert_served_by(&vm, &vm.get_as(&bob(), APP, "/"), APP, "alive", 1);
+    delete(&vm.api_as(&bob().in_groups(&["staff"])), APP);
+    assert_api_error(&owner.post(&undo, &json!({})), 403, "not-an-administrator");
+    assert_api_error(
+        &owner.post(&path, &json!({"confirm":APP})),
+        404,
+        "not-found",
+    );
+    restore(&vm, APP);
+    assert_eq!(state_of(&owner, APP), before);
+    assert_api_error(&admin.post(&undo, &json!({})), 404, "not-found");
+}
+
+fn asks_the_builder(message: &str) {
+    let words = message.to_lowercase();
+    for required in ["ask", "builder", "confirm"] {
+        assert!(words.contains(required), "{message}");
+    }
+}
+
+#[test]
+fn the_tool_requires_the_exact_name_and_warns_the_coding_agent_before_deleting() {
+    let vm = admin::start();
+    let owner = vm.api_as(&alice());
+    owner.create_with_bundle(APP, &marked_bundle("live"));
+    let builder = signed_in_as(&vm, &alice());
+    let admin = signed_in_as(&vm, &administrator());
+    asks_the_builder(&builder.run(&["delete", "--help"]).ok_text());
+    let missing = builder.run(&["delete", APP]).text_error(3);
+    let wrong = builder
+        .run(&["delete", "--json", APP, "--confirm", "other"])
+        .json_error(3, "confirmation-required");
+    for message in [missing, wrong] {
+        asks_the_builder(&message);
+        let words = message.to_lowercase();
+        assert!(
+            words.contains(APP) && words.contains("stop") && words.contains("permanent"),
+            "{message}"
+        );
+    }
+    assert_served_by(&vm, &vm.get_as(&bob(), APP, "/"), APP, "live", 1);
+    let earliest = thirty_days_from_now();
+    let deleted = builder
+        .run(&["delete", "--json", APP, "--confirm", APP])
+        .ok_json();
+    check_deadline(&deleted, APP, earliest);
+    vm.get_as(&bob(), APP, "/").expect_status(404);
+    builder
+        .run(&["admin", "restore", "--json", APP])
+        .json_error(3, "not-an-administrator");
+    assert_eq!(
+        admin.run(&["admin", "restore", "--json", APP]).ok_json(),
+        json!({"application":APP})
+    );
+    assert_served_by(&vm, &vm.get_as(&bob(), APP, "/"), APP, "live", 1);
+}
+
+fn hidden(vm: &Vm) {
+    let owner = vm.api_as(&alice());
+    let admin = vm.api_as(&administrator());
+    for api in [&owner, &admin] {
+        for answer in [
+            api.get_application(APP),
+            api.list_versions(APP),
+            api.get_version(APP, 1),
+            api.get(&secrets::collection(APP)),
+            api.get("/v1/applications/board/jobs"),
+        ] {
+            assert_api_error(&answer, 404, "not-found");
+        }
+    }
+    assert_eq!(
+        owner.list_applications().expect_status(200).json()["applications"],
+        json!([])
+    );
+    assert!(admin::every_application(vm, 10).0.is_empty());
+    for user in [alice(), bob(), administrator()] {
+        let dashboard = Dashboard::new(vm, &user);
+        assert!(dashboard.every_listed().is_empty());
+        dashboard.get("/applications/board").expect_status(404);
+        vm.get_as(&user, APP, "/").expect_status(404);
+        vm.get_as(&user, APP, "/old.txt").expect_status(404);
+    }
+    let dashboard = Dashboard::new(vm, &administrator());
+    let page = dashboard.page("/admin/applications", 200, "deleted Application");
+    assert_eq!(page.count("data-vm-application"), 0);
+    dashboard
+        .get(&blackbox::admin_pages::disable_target(APP))
+        .expect_status(404);
+    for answer in [
+        admin::enable(vm, &administrator(), APP),
+        owner.send_bundle(APP, &marked_bundle("replacement")),
+        owner.change_sharing(APP, &add(&[user("carol")])),
+        owner.change_contributors(APP, &add(&[user("carol")])),
+        go_back(&owner, APP, &from_to(2, Some(1))),
+    ] {
+        assert_api_error(&answer, 404, "not-found");
+    }
+    assert_api_error(
+        &vm.api_as(&carol()).create_application(APP),
+        409,
+        "name-taken",
+    );
+}
+
+#[test]
+fn restart_keeps_the_reservation_deadline_versions_files_and_access_lists() {
+    let vm = admin::start();
+    let owner = vm.api_as(&alice());
+    owner.create_application(APP).expect_status(201);
+    owner
+        .change_contributors(APP, &add(&[group("staff")]))
+        .expect_status(200);
+    owner
+        .change_sharing(APP, &add(&[user("bob")]))
+        .expect_status(200);
+    send_site(
+        &owner,
+        APP,
+        "first",
+        "handler",
+        &[File::new("old.txt", "first file")],
+    )
+    .expect_status(201);
+    owner
+        .send_bundle(APP, &marked_bundle("second"))
+        .expect_status(201);
+    let before = state_of(&owner, APP);
+    let deleted = delete(&owner, APP);
+    hidden(&vm);
+    let vm = vm.restart();
+    hidden(&vm);
+    let sql = platform_sql(&vm);
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT expires_at = {}::timestamptz FROM applications WHERE name='board'",
+            literal(deleted["expires_at"].as_str().unwrap())
+        ))
+        .as_deref(),
+        Some("t")
+    );
+    restore(&vm, APP);
+    assert_eq!(state_of(&vm.api_as(&alice()), APP), before);
+    assert_served_by(&vm, &vm.get_as(&bob(), APP, "/"), APP, "second", 2);
+    vm.get_as(&carol(), APP, "/").expect_status(403);
+    let staff = vm.api_as(&carol().in_groups(&["staff"]));
+    go_back(&staff, APP, &from_to(2, Some(1))).expect_status(200);
+    assert_served_by(&vm, &vm.get_as(&bob(), APP, "/"), APP, "first", 1);
+    assert_eq!(
+        vm.get_as(&bob(), APP, "/old.txt").expect_status(200).body(),
+        b"first file"
+    );
+}
+
+#[test]
+fn restore_preserves_an_existing_disable() {
+    let vm = admin::start();
+    let api = vm.api_as(&alice());
+    api.create_with_bundle(APP, &marked_bundle("disabled"));
+    admin::disable_ok(&vm, APP);
+    let disabled = api.application(APP);
+    delete(&api, APP);
+    restore(&vm, APP);
+    assert_eq!(api.application(APP), disabled);
+    vm.get_as(&bob(), APP, "/").expect_status(503);
+    admin::enable_ok(&vm, APP);
+    assert_served_by(&vm, &vm.get_as(&bob(), APP, "/"), APP, "disabled", 1);
+}
+
+#[test]
+fn deletion_interrupts_a_request_already_running_application_code() {
+    let vm = admin::start();
+    let api = vm.api_as(&alice());
+    api.create_with_bundle(APP, &fixture_bundle(admin::WAITS));
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| {
+            let answer = vm.get_as(&bob(), APP, "/held?ms=8000");
+            (answer, Instant::now())
+        });
+        vm.wait_for_record("held request entered Application code", |r| {
+            r["event"] == "printed" && r["message"] == "waits: began /held"
+        });
+        delete(&api, APP);
+        let deleted = Instant::now();
+        let (answer, ended) = pending.join().unwrap();
+        assert!(ended.saturating_duration_since(deleted) <= admin::IN_FLIGHT_ALLOWED);
+        assert!(matches!(answer.status, 404 | 503), "{}", answer.describe());
+    });
+    vm.get_as(&bob(), APP, "/").expect_status(404);
+}
+
+fn expire_and_restart(vm: Vm, name: &str) -> Vm {
+    let sql = platform_sql(&vm);
+    let stopped = kill(vm);
+    // A schema keeping both instants may enforce their order or distance.
+    let deletion_time = if sql
+        .value(
+            "SELECT 1 FROM information_schema.columns
+        WHERE table_name='applications' AND column_name='deleted_at'",
+        )
+        .is_some()
+    {
+        "deleted_at = now() - interval '31 days',"
+    } else {
+        ""
+    };
+    let changed = sql.batch(&format!(
+        "UPDATE applications SET {deletion_time}
+         expires_at = now() - interval '1 day'
+         WHERE name={} AND expires_at > now() RETURNING 1",
+        literal(name)
+    ));
+    assert_eq!(changed.len(), 1);
+    stopped.start()
+}
+
+fn restart_after_expiry(vm: Vm, name: &str) -> Vm {
+    let vm = expire_and_restart(vm, name);
+    let admin = vm.api_as(&administrator());
+    assert_api_error(
+        &admin.post(&restoration(name), &json!({})),
+        404,
+        "not-found",
+    );
+    vm
+}
+
+fn create_when_free(create: impl Fn() -> Response) {
+    wait::until(
+        "expired Application name released",
+        Duration::from_secs(30),
+        Duration::from_millis(150),
+        || {
+            let created = create();
+            if created.status == 201 {
+                return Some(());
+            }
+            assert_api_error(&created, 409, "name-taken");
+            None
+        },
+    );
+}
+
+fn replace(vm: &Vm, name: &str) {
+    let api = vm.api_as(&carol());
+    create_when_free(|| api.create_application(name));
+    assert!(api.versions(name).is_empty());
+}
+
+#[test]
+fn an_old_application_cookie_cannot_sign_the_same_contributor_into_a_replacement() {
+    let mut at = administered(&[]);
+    let tool = at.tool_credential_for(ADA);
+    application_of_tool(&at, &tool, APP);
+    let mut browser = at.browser_as(ADA);
+    at.sign_in(&mut browser, APP, "/");
+    let user = at.user_seen(&mut browser, APP);
+    post_as_tool(&at, &tool, &deletion(APP), &json!({"confirm":APP})).expect_status(200);
+    at.vm = expire_and_restart(at.vm, APP);
+    browser.reach(at.vm.address());
+    create_when_free(|| post_as_tool(&at, &tool, "/v1/applications", &json!({"name":APP})));
+    post_as_tool(
+        &at,
+        &tool,
+        "/v1/applications/board/versions",
+        &blackbox::api::version_body(&fixture_bundle("honest.js")),
+    )
+    .expect_status(201);
+    at.me(&mut browser).expect_status(200);
+    at.assert_no_session(&mut browser, APP, "old cookie on a reused address");
+    at.sign_in(&mut browser, APP, "/");
+    assert_eq!(at.user_seen(&mut browser, APP), user);
+}
+
+#[test]
+fn a_busy_own_database_keeps_the_name_reserved_until_cleanup_can_retry() {
+    let (own, db) = history::installed();
+    let holder = db.superuser();
+    holder.batch("BEGIN");
+    delete(&own.api(), APP);
+    let vm = restart_after_expiry(own.vm, APP);
+    // Span a Postgres DROP DATABASE wait (normally five seconds). The
+    // fixture's session owns no locks on the platform database.
+    wait::rounds(6, Duration::from_secs(1), |_| {
+        assert_api_error(
+            &vm.api_as(&carol()).create_application(APP),
+            409,
+            "name-taken",
+        );
+        assert_eq!(holder.value("SELECT 1").as_deref(), Some("1"));
+    });
+    let vm = vm.restart();
+    assert_api_error(
+        &vm.api_as(&carol()).create_application(APP),
+        409,
+        "name-taken",
+    );
+    drop(holder);
+    replace(&vm, APP);
+    assert!(OwnDatabase::find(vm.platform(), APP).is_none());
+}
+
+#[test]
+fn interrupted_batches_preserve_the_reservation_and_leave_the_replacement_alone() {
+    let (own, db) = history::installed();
+    // Exactly 300 small changes and 35 Versions, just beyond cleanup's
+    // 256-row and 32-Version bounds.
+    let (_, written) = own.one(
+        &bob(),
+        APP,
+        &own_execute(
+            "user",
+            "INSERT INTO things(title) SELECT 'old-' || n FROM generate_series(1,300) n",
+        ),
+    );
+    assert_ok(&written, "old data");
+    assert_eq!(history::history(&db).len(), 300);
+    let mut version = version_body_with_migrations(
+        &fixture_bundle("operations.js"),
+        &[],
+        &history::history_standard(),
+    );
+    version["declared_access"]["jobs"] = json!(["digest"]);
+    for number in 2..=35 {
+        let sent = own.api().send_version(APP, &version);
+        assert_eq!(sent.expect_status(201).json()["number"], number);
+    }
+    own.vm
+        .api_as(&bob())
+        .post(
+            "/v1/applications/board/jobs",
+            &json!({"name":"digest","every_seconds":3600}),
+        )
+        .expect_status(201);
+    let sql = platform_sql(&own.vm);
+    let original_id = sql
+        .value("SELECT id FROM applications WHERE name='board'")
+        .unwrap();
+    let quarantined = format!(
+        "SELECT count(*) FROM change_history WHERE application={}",
+        literal(&format!(":{original_id}:{APP}"))
+    );
+    delete(&own.api(), APP);
+    let stopped = kill(own.vm);
+    // Fail the second nonempty batch until the fixture releases it. A
+    // single unbounded DELETE cannot pass this checkpoint either.
+    sql.batch(
+        "CREATE TABLE fixture_batches (removed integer NOT NULL);
+         CREATE FUNCTION fixture_stop() RETURNS trigger LANGUAGE plpgsql AS $$
+         DECLARE amount integer := (SELECT count(*) FROM removed_versions);
+         BEGIN
+           IF amount > 32 OR (amount > 0 AND EXISTS (SELECT FROM fixture_batches)) THEN
+             RAISE EXCEPTION 'fixture: interrupted cleanup';
+           END IF;
+           IF amount > 0 THEN INSERT INTO fixture_batches VALUES (amount); END IF;
+           RETURN NULL;
+         END $$;
+         CREATE TRIGGER fixture_pause AFTER DELETE ON versions
+           REFERENCING OLD TABLE AS removed_versions FOR EACH STATEMENT EXECUTE FUNCTION fixture_stop();
+         CREATE FUNCTION fixture_limit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF (SELECT count(*) FROM removed_changes) > 256 THEN
+             RAISE EXCEPTION 'fixture: oversized Change history batch';
+           END IF;
+           RETURN NULL;
+         END $$;
+         CREATE TRIGGER fixture_bound AFTER DELETE ON change_history
+           REFERENCING OLD TABLE AS removed_changes FOR EACH STATEMENT EXECUTE FUNCTION fixture_limit();
+         CREATE TRIGGER fixture_quarantine_bound AFTER UPDATE ON change_history
+           REFERENCING OLD TABLE AS removed_changes FOR EACH STATEMENT EXECUTE FUNCTION fixture_limit()"
+    );
+    let vm = restart_after_expiry(stopped.start(), APP);
+    wait::until(
+        "one committed Version batch",
+        Duration::from_secs(30),
+        Duration::from_millis(100),
+        || sql.value("SELECT removed FROM fixture_batches"),
+    );
+    let vm = vm.restart();
+    assert_eq!(
+        sql.value("SELECT removed FROM fixture_batches").as_deref(),
+        Some("32")
+    );
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT count(*) FROM versions WHERE application_id={}",
+            literal(&original_id)
+        ))
+        .as_deref(),
+        Some("3")
+    );
+    assert!(
+        sql.value(&format!(
+            "SELECT 1 FROM pg_database WHERE datname={}",
+            literal(&db.name)
+        ))
+        .is_none(),
+        "cleanup recreated or retained the expired own database"
+    );
+    assert_api_error(
+        &vm.api_as(&carol()).create_application(APP),
+        409,
+        "name-taken",
+    );
+    assert_api_error(
+        &vm.api_as(&administrator())
+            .post(&restoration(APP), &json!({})),
+        404,
+        "not-found",
+    );
+    assert!(admin::every_application(&vm, 10).0.is_empty());
+    assert_eq!(
+        vm.api_as(&installer())
+            .list_applications()
+            .expect_status(200)
+            .json()["applications"],
+        json!([])
+    );
+    assert_api_error(
+        &vm.api_as(&bob()).get("/v1/applications/board/jobs"),
+        404,
+        "not-found",
+    );
+    sql.batch("DROP TRIGGER fixture_pause ON versions");
+    replace(&vm, APP);
+    assert!(sql.value("SELECT 1 FROM versions").is_none());
+    assert_eq!(sql.value(&quarantined).as_deref(), Some("300"));
+    assert!(
+        sql.value("SELECT 1 FROM change_history WHERE application='board'")
+            .is_none()
+    );
+    assert!(OwnDatabase::find(vm.platform(), APP).is_none());
+    let owner = vm.api_as(&carol());
+    let version = version_body_with_migrations(
+        &fixture_bundle("operations.js"),
+        &[],
+        &history::history_standard(),
+    );
+    owner.send_version(APP, &version).expect_status(201);
+    let own = Own { vm };
+    let fresh = own.own_database(APP);
+    let oid = fresh
+        .superuser()
+        .value("SELECT oid FROM pg_database WHERE datname=current_database()")
+        .unwrap();
+    let history = history_call("user", "public", "things", &json!({}));
+    assert!(changes_of(&own.one(&carol(), APP, &history).1).is_empty());
+    let (_, written) = own.one(
+        &carol(),
+        APP,
+        &own_execute("user", "INSERT INTO things(title) VALUES ('new')"),
+    );
+    assert_ok(&written, "new data");
+    history::wait_shipped(&fresh);
+    let own = Own {
+        vm: own.vm.restart(),
+    };
+    let restarted = own.own_database(APP);
+    assert_eq!(
+        restarted
+            .superuser()
+            .value("SELECT oid FROM pg_database WHERE datname=current_database()"),
+        Some(oid)
+    );
+    assert_eq!(restarted.column("SELECT title FROM things"), ["new"]);
+    assert_eq!(changes_of(&own.one(&carol(), APP, &history).1).len(), 1);
+    let api = own.vm.api_as(&carol());
+    api.share_with_everyone(APP);
+    assert_eq!(
+        own.vm
+            .api_as(&bob())
+            .get("/v1/applications/board/jobs")
+            .expect_status(200)
+            .json()["jobs"],
+        json!([])
+    );
+    assert_eq!(sql.value(&quarantined).as_deref(), Some("300"));
+    let listed = admin::every_application(&own.vm, 10).0;
+    assert_eq!(admin::names(&listed), [APP]);
+    assert_eq!(listed[0]["serving_version"], 1);
+    assert_eq!(listed[0]["disabled"], Value::Null);
+    let mine = api.list_applications().expect_status(200).json();
+    assert_eq!(mine["applications"][0]["serving_version"], 1);
+    assert_eq!(mine["applications"][0]["disabled"], false);
+    assert_eq!(
+        admin::names(mine["applications"].as_array().unwrap()),
+        [APP]
+    );
+}
+
+#[test]
+fn data_and_history_restore_then_expire_while_the_operation_log_survives_reuse() {
+    let (own, db) = history::installed();
+    let (response, answer) = own.one(
+        &bob(),
+        APP,
+        &own_execute("user", "INSERT INTO things(title) VALUES ('retained')"),
+    );
+    assert_ok(&answer, "write before deletion");
+    let entry = own.entry_of(&response);
+    let changes = history::history(&db);
+    assert!(!changes.is_empty());
+    Dummy::fresh().set(&own.vm, APP, secrets::NAME, "api.example.com", "bearer");
+    let sql = platform_sql(&own.vm);
+    let id = sql
+        .value("SELECT id FROM applications WHERE name='board'")
+        .unwrap();
+    delete(&own.api(), APP);
+    assert!(own.log().contains(&entry));
+    let own = Own {
+        vm: own.vm.restart(),
+    };
+    restore(&own.vm, APP);
+    assert_eq!(
+        own.own_database(APP).column("SELECT title FROM things"),
+        ["retained"]
+    );
+    assert_eq!(history::history(&db), changes);
+    delete(&own.api(), APP);
+    let vm = restart_after_expiry(own.vm, APP);
+    let admin = vm.api_as(&administrator());
+    assert!(admin.operation_log_entries().contains(&entry));
+    replace(&vm, APP);
+    assert!(
+        sql.value(&format!(
+            "SELECT 1 FROM pg_database WHERE datname={}",
+            literal(&db.name)
+        ))
+        .is_none()
+    );
+    assert!(
+        sql.value(&format!(
+            "SELECT 1 FROM versions WHERE application_id={}",
+            literal(&id)
+        ))
+        .is_none()
+    );
+    let new = vm.api_as(&carol());
+    assert_eq!(
+        new.get(&secrets::collection(APP)).expect_status(200).json(),
+        json!({"secrets":[]})
+    );
+    let version =
+        version_body_with_migrations(&marked_bundle("fresh"), &[], &history::history_standard());
+    new.send_version(APP, &version).expect_status(201);
+    let fresh = OwnDatabase::find(vm.platform(), APP).unwrap();
+    assert!(fresh.column("SELECT title FROM things").is_empty());
+    assert_served_by(&vm, &vm.get_as(&carol(), APP, "/"), APP, "fresh", 1);
+    for previous in [installer(), bob()] {
+        vm.get_as(&previous, APP, "/").expect_status(403);
+    }
+    assert!(admin.operation_log_entries().contains(&entry));
+}
+
+#[test]
+fn both_private_scopes_restore_and_remain_isolated_on_name_reuse() {
+    check_private_namespaces(Namespace::Current);
+}
+
+#[test]
+fn upgrading_keeps_legacy_files_only_for_the_original_application() {
+    check_private_namespaces(Namespace::Legacy);
+}
+
+#[derive(Clone, Copy)]
+enum Namespace {
+    Current,
+    Legacy,
+}
+
+fn check_private_namespaces(namespace: Namespace) {
+    let mut storage = Storage::start();
+    let version = version_body_with_kinds(&sdk::built("private-files").bundle, &[]);
+    let owner = storage.vm.api_as(&alice());
+    owner.create_application(APP).expect_status(201);
+    owner.share_with_everyone(APP);
+    owner.send_version(APP, &version).expect_status(201);
+    let sql = platform_sql(&storage.vm);
+    if matches!(namespace, Namespace::Legacy) {
+        let stopped = kill(storage.vm);
+        sql.batch("UPDATE applications SET private_by_id=false WHERE name='board'");
+        storage.vm = stopped.start();
+    }
+    let files = [
+        ("application", "private to board"),
+        ("user", "private to bob"),
+    ];
+    for (scope, text) in files {
+        storage
+            .vm
+            .request(APP, &format!("/{scope}/put"))
+            .as_user(&bob())
+            .method("POST")
+            .header("content-type", "application/octet-stream")
+            .body(text.as_bytes())
+            .send()
+            .expect_status(200);
+    }
+    if matches!(namespace, Namespace::Legacy) {
+        let stopped = kill(storage.vm);
+        admin::revert_retention_step(&sql);
+        storage.vm = stopped.start();
+        assert_eq!(
+            sql.value("SELECT private_by_id FROM applications WHERE name='board'")
+                .as_deref(),
+            Some("f")
+        );
+    }
+    let owner = storage.vm.api_as(&alice());
+    delete(&owner, APP);
+    restore(&storage.vm, APP);
+    for (scope, text) in files {
+        assert_eq!(
+            storage
+                .vm
+                .get_as(&bob(), APP, &format!("/{scope}/serve"))
+                .expect_status(200)
+                .body(),
+            text.as_bytes()
+        );
+    }
+    let stored = tree(&storage.root());
+    assert!(!stored.is_empty());
+    delete(&owner, APP);
+    storage.vm = restart_after_expiry(storage.vm, APP);
+    replace(&storage.vm, APP);
+    let new = storage.vm.api_as(&carol());
+    new.share_with_everyone(APP);
+    new.send_version(APP, &version).expect_status(201);
+    for (scope, _) in files {
+        storage
+            .vm
+            .get_as(&bob(), APP, &format!("/{scope}/serve"))
+            .expect_status(404);
+    }
+    let after = tree(&storage.root());
+    for path in stored {
+        assert!(after.contains(&path), "removed private Storage path {path}");
+    }
+}
+
+#[test]
+fn recurring_work_stops_and_cannot_replay_on_restore_or_follow_the_name() {
+    const NAME: &str = "dispatch";
+    const JOBS: &str = "/v1/applications/dispatch/jobs";
+    let project = checked_project(NAME);
+    project
+        .write("manifest.ts", include_str!("../fixtures/jobs/manifest.ts"))
+        .write("src/index.ts", include_str!("../fixtures/jobs/index.ts"))
+        .write(
+            "migrations/0000_attempts.sql",
+            include_str!("../fixtures/jobs/attempts.sql"),
+        );
+    let built = sdk::build(&project.dir).unwrap();
+    let vm = admin::start();
+    let db = sdk::install(&vm, &built);
+    let api = vm.api_as(&bob());
+    let schedule = api
+        .post(JOBS, &json!({"name":"digest","every_seconds":1}))
+        .expect_status(201)
+        .json();
+    let observed = || db.column("SELECT seq FROM attempts ORDER BY seq");
+    wait::until(
+        "first scheduled write",
+        Duration::from_secs(20),
+        Duration::from_millis(80),
+        || (!observed().is_empty()).then_some(()),
+    );
+    let owner = vm.api_as(&installer());
+    delete(&owner, NAME);
+    let before = observed();
+    assert_api_error(&api.get(JOBS), 404, "not-found");
+    wait::rounds(6, Duration::from_millis(250), |_| {
+        assert_eq!(observed(), before)
+    });
+    restore(&vm, NAME);
+    let jobs = api.get(JOBS).expect_status(200).json();
+    for job in jobs["jobs"].as_array().unwrap() {
+        if job["id"] == schedule["id"] {
+            assert_eq!(job["state"], "cancelled");
+        }
+    }
+    wait::rounds(7, Duration::from_millis(250), |_| {
+        assert_eq!(observed(), before)
+    });
+    delete(&owner, NAME);
+    let vm = restart_after_expiry(vm, NAME);
+    replace(&vm, NAME);
+    let new = vm.api_as(&carol());
+    new.share_with_everyone(NAME);
+    new.send_version(NAME, &sdk::version_body_of(&built))
+        .expect_status(201);
+    assert_eq!(
+        vm.api_as(&bob()).get(JOBS).expect_status(200).json()["jobs"],
+        json!([])
+    );
+}

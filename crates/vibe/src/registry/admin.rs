@@ -69,7 +69,7 @@ impl Registry {
                         "UPDATE applications
                          SET disabled_at = now(), disabled_by = $2,
                              disabled_generation = disabled_generation + 1
-                         WHERE name = $1 AND disabled_at IS NULL
+                         WHERE expires_at IS NULL AND name = $1 AND disabled_at IS NULL
                          RETURNING disabled_generation",
                         &[&name.as_str(), &by],
                     )
@@ -80,7 +80,7 @@ impl Registry {
                         "UPDATE applications
                          SET disabled_at = NULL, disabled_by = NULL,
                              disabled_generation = disabled_generation + 1
-                         WHERE name = $1 AND disabled_at IS NOT NULL
+                         WHERE expires_at IS NULL AND name = $1 AND disabled_at IS NOT NULL
                          RETURNING disabled_generation",
                         &[&name.as_str()],
                     )
@@ -189,7 +189,7 @@ impl Registry {
                             FROM application_usage g
                             WHERE g.application = a.name AND g.day >= p.from_day
                          ) u
-                         WHERE ($1::text IS NULL OR a.name COLLATE \"C\" > $1::text COLLATE \"C\")
+                         WHERE a.expires_at IS NULL AND ($1::text IS NULL OR a.name COLLATE \"C\" > $1::text COLLATE \"C\")
                            AND ($4::text IS NULL OR a.name = $4::text)
                          ORDER BY a.name COLLATE \"C\"
                          LIMIT $2",

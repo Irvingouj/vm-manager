@@ -160,6 +160,7 @@ pub enum Current {
 
 /// A one-time code shown, used up.
 pub struct TakenCode {
+    pub application_id: Option<i64>,
     pub session: i64,
     pub application: ApplicationName,
     pub state_digest: Vec<u8>,
@@ -286,6 +287,7 @@ impl FromRow for TakenCode {
         Ok(Self {
             session: column(row, "session_id")?,
             application: column(row, "application")?,
+            application_id: column(row, "application_id")?,
             state_digest: column(row, "state_digest")?,
             fresh: column(row, "fresh")?,
         })
@@ -713,8 +715,8 @@ impl Sessions {
                     .await?;
                 client
                     .execute(
-                        "INSERT INTO session_codes (digest, session_id, application, state_digest)
-                         VALUES ($1, $2, $3, $4)",
+                        "INSERT INTO session_codes (digest, session_id, application, state_digest, application_id)
+                         VALUES ($1, $2, $3, $4, (SELECT id FROM applications WHERE name=$3 AND expires_at IS NULL FOR SHARE))",
                         &[
                             &code.as_slice(),
                             &session,
@@ -737,8 +739,8 @@ impl Sessions {
             .run(async |client: &mut Client| {
                 client
                     .query_opt(
-                        "DELETE FROM session_codes WHERE digest = $1
-                         RETURNING session_id, application, state_digest,
+                        "DELETE FROM session_codes WHERE digest = $1 AND application NOT LIKE ':%'
+                         RETURNING session_id, application, application_id, state_digest,
                                    made_at > now() - $2::interval AS fresh",
                         &[&code.as_slice(), &Interval(CODE_LIFETIME)],
                     )
@@ -755,6 +757,7 @@ impl Sessions {
     /// platform session has ended.
     pub async fn begin_application(
         &self,
+        application_id: Option<i64>,
         session: i64,
         application: &ApplicationName,
         digest: &[u8; 32],
@@ -763,6 +766,15 @@ impl Sessions {
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
+                // A code consumed just before retirement must not begin a
+                // session on the replacement. The Dashboard has no registry row.
+                if application.as_str() != crate::origin::DASHBOARD_NAME {
+                    let found = transaction.query_opt(
+                        "SELECT id FROM applications WHERE id=$1 AND name=$2 AND expires_at IS NULL FOR SHARE",
+                        &[&application_id, &application.as_str()],
+                    ).await?;
+                    if found.is_none() { return Ok(false); }
+                }
                 transaction
                     .execute(
                         "DELETE FROM application_sessions WHERE session_id = $1 AND application = $2",

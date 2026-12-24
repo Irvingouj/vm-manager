@@ -148,6 +148,12 @@ pub struct Pool {
 }
 
 impl Pool {
+    /// The sole retention worker changes role outside a transaction for
+    /// DROP DATABASE. Never return this connection to the idle pool.
+    pub(crate) async fn maintenance(&self) -> Result<Connection, DbError> {
+        Connection::open(&self.config, self.limits.connect).await
+    }
+
     pub(crate) fn new(config: Config, limits: PoolLimits, first: Option<Connection>) -> Self {
         let size = limits.size.max(1);
         let mut idle = Vec::with_capacity(size);

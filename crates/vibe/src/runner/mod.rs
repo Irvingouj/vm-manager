@@ -74,6 +74,7 @@ impl Presentation {
     fn new(facts: &Facts, stop: &Arc<Stop>) -> Self {
         Self {
             observation: Observation {
+                application_id: facts.application_id(),
                 request: Arc::clone(&facts.request),
                 // The request record owns this bounded copy after code
                 // exits. The Application's name shares its Arc.

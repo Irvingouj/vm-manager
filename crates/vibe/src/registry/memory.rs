@@ -73,6 +73,22 @@ impl Registry {
         }
     }
 
+    /// End the old lifetime even if a concurrent restore has already
+    /// committed. A fresh epoch prevents an earlier read from reviving it.
+    pub(super) fn invalidate_lifetime(&self, name: &ApplicationName) {
+        let mut all = self.held.write();
+        if let Some(stop) = self.stops.lock().remove(name) {
+            stop.fire();
+        }
+        all.insert(
+            Arc::new(name.clone()),
+            Held::Unknown {
+                seen: Seen::default(),
+                epoch: self.forgotten.fetch_add(1, Ordering::Relaxed),
+            },
+        );
+    }
+
     /// After memory's disabled state of `name` changed (`switch`), with
     /// [`Registry::held`] written: a disable fires the Application's
     /// [`Stop`]; an enable leaves a fired one behind, so that the next
@@ -124,7 +140,7 @@ impl Registry {
             return Err(DbError::unexpected("too many read-backs at once"));
         };
         let began = match self.held.read().get(name) {
-            None => Began::Nothing,
+            None => Began::Nothing(self.forgotten.load(Ordering::Relaxed)),
             Some(Held::Known(_)) => Began::Known,
             Some(Held::Unknown { epoch, .. }) => Began::Unknown(*epoch),
         };
@@ -137,6 +153,12 @@ impl Registry {
                 )
             })?;
         let Some(kept) = read? else {
+            let mut all = self.held.write();
+            if let (Some(Held::Unknown { epoch, .. }), Began::Unknown(at)) = (all.get(name), began)
+                && *epoch == at
+            {
+                all.remove(name);
+            }
             return Ok(false);
         };
         self.install_read(name, kept, began);
@@ -164,7 +186,7 @@ impl Registry {
                     .await?;
                 let found = transaction
                     .query_opt(
-                        "SELECT id FROM applications WHERE name = $1 FOR SHARE NOWAIT",
+                        "SELECT id FROM applications WHERE expires_at IS NULL AND name = $1 FOR SHARE NOWAIT",
                         &[&name.as_str()],
                     )
                     .await?;
@@ -175,7 +197,7 @@ impl Registry {
                 let row = transaction
                     .query_one(
                         "SELECT a.lists_generation, a.serving_generation,
-                                v.number AS serving_number, v.not_found AS serving_not_found,
+                                a.id AS serving_id, a.private_by_id, v.number AS serving_number, v.not_found AS serving_not_found,
                                 v.bundle AS serving_bundle,
                                 v.declared_access AS serving_declared_access,
                                 (SELECT coalesce(jsonb_agg(jsonb_build_object(
@@ -339,7 +361,11 @@ impl Registry {
         };
         match all.get_mut(name) {
             None => {
-                if matches!(began, Began::Nothing) {
+                // The same absence can follow a deletion while this read
+                // was in flight. Discard the snapshot across invalidation.
+                if let Began::Nothing(at) = began
+                    && self.forgotten.load(Ordering::Relaxed) == at
+                {
                     all.insert(Arc::new(name.clone()), Held::Known(Arc::new(kept)));
                     self.settle_stop(name, switch);
                 }

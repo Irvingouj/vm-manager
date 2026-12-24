@@ -38,5 +38,13 @@ Provision namespaces on demand. Retain files through Version changes,
 disable and resume, sign-out and changes of membership. Only an explicit
 delete in that namespace removes a key. Local reset clears project-local
 files. The installation must preserve the entire storage root with its
-metadata and the matching databases. A future Application removal and
-name reuse must never let a replacement inherit a former owner's files.
+metadata and the matching databases. Name reuse must never let a
+replacement inherit a former owner's files.
+
+Platform step 29 keeps the original name-based namespaces for existing
+Applications. New Applications use their immutable id in a separate
+namespace format. In both formats the User scope also includes the
+authenticated User id. Restoration keeps the original namespaces.
+Expiry leaves the files on disk; even the same User in a replacement
+Application gets a fresh namespace. This migration was chosen by the agent
+to avoid moving files during an upgrade.

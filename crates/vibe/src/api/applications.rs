@@ -35,6 +35,56 @@ use crate::registry::{
 use crate::user::User;
 use crate::version_number::VersionNumber;
 
+impl Sends for super::wire::DeleteBody {
+    const FORM: &'static str = r#"{ "confirm": "<application>" }"#;
+}
+
+pub(super) async fn delete<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    Named(AppName(name)): Named<AppName>,
+    body: ApiJson<super::wire::DeleteBody>,
+) -> Result<Answer, ApiError> {
+    let editor = host
+        .api()
+        .editor(&name, &signed.user, Contributing::Delete)
+        .await?;
+    if body.read()?.confirm.as_deref() != Some(name.as_str()) {
+        return Err(ApiError::ConfirmationRequired(name));
+    }
+    match editor.delete().await? {
+        Decision::Allowed(expires_at) => Ok(Answer::json(
+            StatusCode::OK,
+            &super::wire::Deleted {
+                application: name,
+                expires_at,
+            },
+        )),
+        Decision::Refused(why) => Err(ApiError::denied_edit(why, Contributing::Delete)),
+    }
+}
+
+pub(super) async fn restore<H: ApiHost>(
+    administrator: Administrator,
+    State(host): State<Arc<H>>,
+    Named(AppName(name)): Named<AppName>,
+    body: ApiJson<NoMembers>,
+) -> Result<Answer, ApiError> {
+    body.read()?;
+    if !host
+        .api()
+        .registry
+        .restore(administrator.authority()?, &name)
+        .await?
+    {
+        return Err(ApiError::NoApplication);
+    }
+    Ok(Answer::json(
+        StatusCode::OK,
+        &super::wire::Restored { application: name },
+    ))
+}
+
 /// `GET /v1/applications`.
 pub(super) async fn list<H: ApiHost>(
     State(host): State<Arc<H>>,
