@@ -955,7 +955,7 @@ fn every_struct_the_gateway_reads_refuses_a_member_it_does_not_take() {
 /// `ObjectOnly` (the one `read`, and a history's `key`). Counted so that a
 /// struct read on its own, without `ObjectOnly`, is a new line here.
 const GATEWAY_DESERIALIZE: [(&str, usize); 2] = [
-    ("crates/vibe/src/gateway/args.rs", 16),
+    ("crates/vibe/src/gateway/args.rs", 15),
     ("crates/vibe/src/outbound/request.rs", REQUEST_DESERIALIZE),
 ];
 
