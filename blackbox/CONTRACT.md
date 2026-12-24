@@ -1451,6 +1451,13 @@ original exit status and existing command error mappings are preserved and
 are never changed or replaced by supervisor or cleanup status. On a
 platform without an equivalent unprivileged completion primitive, a timeout
 or fixed delay is not reported as success.
+On Linux the supervisor's control connection is a connected Unix stream
+socket on standard input (chosen by the agent). If given a pipe, a regular
+file or a terminal instead, the internal supervisor entry exits nonzero
+before starting the command, even when the input remains open. It neither
+consumes nor writes any bytes on that input and leaves its file status
+flags unchanged. Sending a terminal record has a bounded wait; a failed
+send cannot confirm cleanup to the session.
 Give child commands closed input and private output, never the
 protocol streams. Limit captured command output to 64 MiB per result;
 stop an overflowing command and return a tool error without partial data.
