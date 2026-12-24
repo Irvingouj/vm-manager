@@ -2187,3 +2187,6 @@ fn every_stored_object_and_only_those_reachable_through_both_merge_parents_arriv
 
 #[path = "git_external_revision/recovery.rs"]
 mod recovery;
+
+#[path = "git_external_revision/static_reads.rs"]
+mod static_reads;
