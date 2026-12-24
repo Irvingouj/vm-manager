@@ -13,6 +13,7 @@ use blackbox::own_database::{Migration, OwnDatabase, version_body_with_migration
 use blackbox::people::{administrator, alice, bob, carol, wanda};
 use blackbox::postgres::{Platform, shared};
 use blackbox::sharing::{add, assert_cannot_open, remove, user};
+use blackbox::sql::Sql;
 use blackbox::static_files::{File, put_file, static_member};
 use blackbox::{Vm, wait};
 use serde_json::{Value, json};
@@ -435,15 +436,7 @@ fn registry_change(change: Change, reply: Reply, identity: Identity) {
             admin::disable_ok(&vm, "board");
         }
     }
-    sql.batch(
-        "CREATE FUNCTION mark_registry() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN
-           RAISE NOTICE 'fixture-registry';
-           RETURN NEW;
-         END $$;
-         CREATE CONSTRAINT TRIGGER fixture_registry AFTER INSERT OR UPDATE ON applications
-         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION mark_registry()",
-    );
+    mark_registry(&sql);
     let admin = vm.api_as(&administrator());
     let request = match change {
         Change::Create => api
@@ -663,6 +656,228 @@ fn registry_change(change: Change, reply: Reply, identity: Identity) {
                 answer.expect_status(200);
             }
             (Reply::Lose, _) => blackbox::assert_api_error(&answer, 503, "unavailable"),
+        }
+    });
+}
+
+fn mark_registry(sql: &Sql) {
+    sql.batch(
+        "CREATE FUNCTION mark_registry() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           RAISE NOTICE 'fixture-registry';
+           RETURN NEW;
+         END $$;
+         CREATE CONSTRAINT TRIGGER fixture_registry AFTER INSERT OR UPDATE ON applications
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION mark_registry()",
+    );
+}
+
+#[test]
+fn a_late_deletion_reply_cannot_stop_requests_started_after_restore() {
+    deletion_reply(Reply::Deliver, AfterDeletion::Restored);
+}
+
+#[test]
+fn losing_a_deletion_reply_cannot_stop_or_forget_the_restored_application() {
+    deletion_reply(Reply::Lose, AfterDeletion::Restored);
+}
+
+#[test]
+fn restore_keeps_an_earlier_disable_when_the_deletion_reply_is_late_or_lost() {
+    for reply in [Reply::Deliver, Reply::Lose] {
+        deletion_reply(reply, AfterDeletion::RestoredDisabled);
+    }
+}
+
+#[test]
+fn without_restore_a_late_or_lost_deletion_reply_stops_the_original_request() {
+    for reply in [Reply::Deliver, Reply::Lose] {
+        deletion_reply(reply, AfterDeletion::StillDeleted);
+    }
+}
+
+#[test]
+fn the_first_deletion_reply_arrives_after_two_restores() {
+    deletion_reply(Reply::Deliver, AfterDeletion::RestoredTwice);
+}
+
+#[test]
+fn the_first_deletion_reply_is_lost_after_two_restores() {
+    deletion_reply(Reply::Lose, AfterDeletion::RestoredTwice);
+}
+
+#[derive(Clone, Copy)]
+enum AfterDeletion {
+    StillDeleted,
+    Restored,
+    RestoredDisabled,
+    RestoredTwice,
+}
+
+fn waiting_request<'s>(
+    scope: &'s thread::Scope<'s, '_>,
+    vm: &Vm,
+    path: &str,
+    ms: u64,
+) -> thread::ScopedJoinHandle<'s, blackbox::Response> {
+    let request = vm
+        .request("board", &format!("{path}?ms={ms}"))
+        .as_user(&alice())
+        .timeout(Duration::from_secs(15));
+    let running = scope.spawn(move || request.send());
+    let began = format!("waits: began {path}");
+    vm.wait_for_record(&began, |r| r["event"] == "printed" && r["message"] == began);
+    assert!(!running.is_finished(), "{path} already answered");
+    running
+}
+
+fn assert_interrupted(running: thread::ScopedJoinHandle<'_, blackbox::Response>) {
+    assert!(
+        wait::eventually_every(admin::IN_FLIGHT_ALLOWED, Duration::from_millis(10), || {
+            running.is_finished()
+        }),
+        "request still running after {:?}",
+        admin::IN_FLIGHT_ALLOWED
+    );
+    let answer = running.join().unwrap();
+    // A stop already signalled to running code may answer as a disable.
+    // A fresh request to a deleted Application must separately give 404.
+    if answer.status == 503 {
+        admin::assert_disabled_plain(&answer, "board", "interrupted by deletion");
+    } else {
+        answer.expect_status(404);
+    }
+}
+
+// Also release on assertion failure, before the scope joins the waiting client.
+struct HeldDeletion<'a>(&'a Notify);
+
+impl Drop for HeldDeletion<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+fn deletion_reply(reply: Reply, state: AfterDeletion) {
+    let proxy = Replies::start(reply);
+    let vm = start(proxy.address);
+    let api = vm.api_as(&alice());
+    api.send_bundle("board", &blackbox::fixture_bundle(admin::WAITS))
+        .expect_status(201);
+    if matches!(state, AfterDeletion::RestoredDisabled) {
+        admin::disable_ok(&vm, "board");
+    }
+    let sql = platform_sql(&vm);
+    let id = sql
+        .value("SELECT id FROM applications WHERE name='board'")
+        .unwrap();
+    let restore = || {
+        vm.api_as(&administrator())
+            .post("/v1/admin/applications/board/restore", &json!({}))
+            .expect_status(200);
+        assert_eq!(
+            sql.value("SELECT id FROM applications WHERE name='board' AND expires_at IS NULL")
+                .as_ref(),
+            Some(&id)
+        );
+    };
+    let delete = api
+        .request("/v1/applications/board/delete")
+        .method("POST")
+        .json(&json!({"confirm":"board"}))
+        .timeout(Duration::from_secs(40));
+    thread::scope(|scope| {
+        let old = (!matches!(state, AfterDeletion::RestoredDisabled))
+            .then(|| waiting_request(scope, &vm, "/before", 8000));
+        mark_registry(&sql);
+        let pending = scope.spawn(|| delete.send());
+        proxy
+            .held
+            .recv_timeout(Duration::from_secs(8))
+            .expect("deletion COMMIT reply");
+        let held = HeldDeletion(&proxy.release);
+        assert_eq!(
+            sql.value("SELECT id FROM applications WHERE name='board' AND expires_at > now()")
+                .as_ref(),
+            Some(&id)
+        );
+        sql.batch("DROP TRIGGER fixture_registry ON applications");
+        let settle = || {
+            assert!(!pending.is_finished());
+            drop(held);
+            let answer = pending.join().unwrap();
+            match reply {
+                Reply::Deliver => {
+                    answer.expect_status(200);
+                }
+                Reply::Lose => blackbox::assert_api_error(&answer, 503, "unavailable"),
+            }
+        };
+        if matches!(state, AfterDeletion::StillDeleted) {
+            settle();
+            assert_interrupted(old.unwrap());
+            inactive(&vm);
+            blackbox::assert_api_error(&api.get_application("board"), 404, "not-found");
+            return;
+        }
+
+        restore();
+        if let Some(old) = old {
+            assert_interrupted(old);
+        }
+        let delete_again = || {
+            let middle = waiting_request(scope, &vm, "/next-deletion", 8000);
+            delete.send().expect_status(200);
+            assert_interrupted(middle);
+            inactive(&vm);
+        };
+        if matches!(state, AfterDeletion::RestoredTwice) {
+            api.change_sharing("board", &add(&[user("carol")]))
+                .expect_status(200);
+            api.change_contributors("board", &add(&[user("wanda")]))
+                .expect_status(200);
+        }
+        let before = api.application("board");
+        if matches!(state, AfterDeletion::RestoredTwice) {
+            delete_again();
+            restore();
+        }
+        let restored = (!matches!(state, AfterDeletion::RestoredDisabled))
+            .then(|| waiting_request(scope, &vm, "/restored", 2500));
+        // Block fallback read-back before the first writer learns its outcome.
+        sql.batch("BEGIN; SELECT id FROM applications WHERE name='board' FOR UPDATE");
+        if let Some(request) = &restored {
+            assert!(!request.is_finished(), "/restored ended before release");
+        }
+        settle();
+        let probe = vm.get_as(&alice(), "board", "/now");
+        if let Some(request) = restored {
+            probe.expect_status(200);
+            if matches!(state, AfterDeletion::RestoredTwice) {
+                vm.get_as(&carol(), "board", "/shared").expect_status(200);
+                vm.get_as(&bob(), "board", "/denied").expect_status(403);
+                vm.get_as(&wanda(), "board", "/contributor")
+                    .expect_status(200);
+            }
+            let response = request.join().unwrap();
+            assert_eq!(response.expect_status(200).json()["waited"], 2500);
+        } else {
+            admin::assert_disabled_plain(&probe, "board", "restored while disabled");
+        }
+        sql.batch("ROLLBACK");
+        assert_eq!(api.application("board"), before);
+        if matches!(state, AfterDeletion::RestoredTwice) {
+            assert_eq!(
+                vm.api_as(&wanda()).application("board")["contributor"],
+                true
+            );
+            assert_eq!(
+                vm.api_as(&carol()).application("board")["contributor"],
+                false
+            );
+        }
+        if matches!(state, AfterDeletion::Restored) {
+            delete_again();
         }
     });
 }

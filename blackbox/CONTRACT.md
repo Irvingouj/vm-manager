@@ -6036,6 +6036,14 @@ address from service immediately (ADR 0016) leaves the name reserved.
   back from the database. Compare generations only within one Application
   id. On that same id, the latest committed changes still take effect and
   recovery after a lost answer still reads the current state.
+  Restore keeps the Application id. Once restore succeeds, a delayed
+  or lost reply to the preceding deletion cannot interrupt requests begun
+  after restore or make the restored state unavailable. A previously
+  disabled Application stays disabled. Requests from before deletion
+  remain stopped, and a subsequent deletion stops the new requests too.
+  This holds across repeated delete and restore cycles even when the
+  first deletion's reply arrives last. Preserve the current Contributors
+  and sharing lists throughout recovery.
   A previous Job's lease settlement or retry deadline cannot schedule
   work on the replacement. The original owner cannot manage that Job
   through the reused name. New Jobs with the same declaration can run.

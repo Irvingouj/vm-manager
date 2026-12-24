@@ -12,6 +12,18 @@ use super::rows::ReadBack;
 use super::types::ApplicationName;
 use super::types::{Found, Held, Kept, Lists, Seen, Serving, Stop, Switch};
 
+#[derive(Default)]
+pub(super) struct Requests {
+    stop: Arc<Stop>,
+    // An enable can replace the stop while COMMIT's reply is in flight.
+    deletion: Option<Arc<Deletion>>,
+}
+
+/// Restore preserves the id. Each deletion has its own Arc identity.
+pub(super) struct Deletion {
+    pub(super) id: i64,
+}
+
 /// What [`Registry::find_for_request`] answers: the Application as memory
 /// knows it, and its [`Stop`] when memory knows it.
 pub enum ForRequest<'a> {
@@ -55,12 +67,13 @@ impl Registry {
             Some(Held::Unknown { .. }) => ForRequest::NotKnown,
             Some(Held::Known(kept)) => {
                 let stop = {
-                    let mut stops = self.stops.lock();
-                    match stops.get(name) {
-                        Some(stop) => Arc::clone(stop),
+                    let mut requests = self.requests.lock();
+                    match requests.get(name) {
+                        Some(current) => Arc::clone(&current.stop),
                         None => {
-                            let stop = Arc::new(Stop::default());
-                            stops.insert(Arc::new(name.clone()), Arc::clone(&stop));
+                            let current = Requests::default();
+                            let stop = Arc::clone(&current.stop);
+                            requests.insert(Arc::new(name.clone()), current);
                             stop
                         }
                     }
@@ -120,8 +133,8 @@ impl Registry {
 
     /// Called under the registry write lock before replacing a lifetime.
     fn end_requests(&self, name: &ApplicationName) {
-        if let Some(stop) = self.stops.lock().remove(name) {
-            stop.fire();
+        if let Some(current) = self.requests.lock().remove(name) {
+            current.stop.fire();
         }
     }
 
@@ -148,29 +161,61 @@ impl Registry {
         );
     }
 
-    pub(super) fn deleted(&self, name: &ApplicationName, id: i64) {
+    /// Register under the live row lock, without interrupting requests.
+    /// Restore takes the same row lock and ends this lifetime before COMMIT.
+    pub(super) fn deleting(&self, name: &ApplicationName, deletion: &Arc<Deletion>) {
         let mut all = self.held.write();
-        if let Some(held) = all.get_mut(name).filter(|held| held.id() == id) {
-            self.end_requests(name);
-            *held = self.unknown(Seen {
-                id,
-                ..Seen::default()
-            });
+        self.ensure_snapshot(&mut all, name, deletion.id);
+        let mut requests = self.requests.lock();
+        let current = requests.entry(Arc::new(name.clone())).or_default();
+        current.deletion = Some(Arc::clone(deletion));
+    }
+
+    pub(super) fn deleted(
+        &self,
+        name: &ApplicationName,
+        deletion: &Arc<Deletion>,
+        outcome: DeleteOutcome,
+    ) {
+        let mut all = self.held.write();
+        let Some(held) = all.get_mut(name).filter(|held| held.id() == deletion.id) else {
+            return;
+        };
+        let current = self
+            .requests
+            .lock()
+            .get(name)
+            .and_then(|requests| requests.deletion.as_ref())
+            .is_some_and(|pending| Arc::ptr_eq(pending, deletion));
+        if !current {
+            return;
+        }
+        self.end_requests(name);
+        match outcome {
+            DeleteOutcome::Committed => {
+                all.remove(name);
+            }
+            DeleteOutcome::Unconfirmed => {
+                *held = self.unknown(Seen {
+                    id: deletion.id,
+                    ..Seen::default()
+                });
+            }
         }
     }
 
     /// After memory's disabled state of `name` changed (`switch`), with
     /// [`Registry::held`] written: a disable fires the Application's
-    /// [`Stop`]; an enable leaves a fired one behind, so that the next
-    /// request gets a new one.
+    /// [`Stop`]; an enable replaces a fired one for the next request.
     fn settle_stop(&self, name: &ApplicationName, switch: Switch) {
-        let mut stops = self.stops.lock();
+        let mut requests = self.requests.lock();
+        let Some(current) = requests.get_mut(name) else {
+            return;
+        };
         if switch == Switch::Disable {
-            if let Some(stop) = stops.get(name) {
-                stop.fire();
-            }
-        } else if stops.get(name).is_some_and(|stop| stop.is_stopped()) {
-            stops.remove(name);
+            current.stop.fire();
+        } else if current.stop.is_stopped() {
+            current.stop = Arc::default();
         }
     }
 
@@ -306,7 +351,15 @@ impl Registry {
     /// Only a writer holding the live row lock can establish an obligation
     /// after a lost or delayed creation. Replies alone cannot add entries.
     pub(super) fn before_commit(&self, name: &ApplicationName, id: i64) {
-        let mut all = self.held.write();
+        self.ensure_snapshot(&mut self.held.write(), name, id);
+    }
+
+    fn ensure_snapshot(
+        &self,
+        all: &mut std::collections::HashMap<Arc<ApplicationName>, Held>,
+        name: &ApplicationName,
+        id: i64,
+    ) {
         match all.get(name) {
             Some(Held::Known(kept)) if kept.id == id => return,
             Some(Held::Unknown { seen, .. }) if seen.id == id => return,
@@ -432,6 +485,12 @@ impl Registry {
         drop(all);
         log::report(&super::ApplicationUnknown::of_one(name.as_str()));
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DeleteOutcome {
+    Committed,
+    Unconfirmed,
 }
 
 impl Held {

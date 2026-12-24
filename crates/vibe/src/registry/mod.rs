@@ -182,11 +182,10 @@ pub struct Registry {
     /// crate::resources: at most [`crate::resources::READ_BACKS`] in the
     /// program. A request that finds them all taken is `503` at once.
     reading_back: Arc<Semaphore>,
-    /// Each Application's [`Stop`], by name: one per Application a request
-    /// was given (so at most one per Application). Taken only while
+    /// One per Application with requests or a pending deletion. Taken only while
     /// [`Registry::held`] is held (read or written), after it, and never
     /// across an await.
-    stops: Mutex<HashMap<Arc<ApplicationName>, Arc<Stop>>>,
+    requests: Mutex<HashMap<Arc<ApplicationName>, memory::Requests>>,
     /// At most one per live or restorable Application. Insert only during
     /// lookup under `held`, before deletion can invalidate the snapshot.
     log_counts: Mutex<HashMap<i64, Arc<LogCounts>>>,
@@ -374,7 +373,7 @@ impl Registry {
             held: RwLock::new(held),
             forgotten,
             reading_back,
-            stops: Mutex::new(HashMap::new()),
+            requests: Mutex::new(HashMap::new()),
             log_counts: Mutex::default(),
             groups,
             loader: std::sync::OnceLock::new(),
