@@ -174,11 +174,17 @@ impl Installation {
     }
 
     async fn open(site: Site<'_>, workers: &Workers) -> Result<Self, StartError> {
-        site.load(workers)
+        site.init_vault()?
+            .connect_database()
             .await?
-            .bind()
+            .load_platform(workers)
             .await?
-            .authenticate()?
+            .load_credentials()
+            .await?
+            .configure_tls()?
+            .bind_listener()
+            .await?
+            .configure_oidc()?
             .activate()
     }
 }

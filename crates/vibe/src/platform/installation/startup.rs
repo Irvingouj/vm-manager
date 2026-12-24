@@ -65,16 +65,38 @@ enum SignInKind {
     None,
 }
 
+pub(super) struct VaultConfigured<'a> {
+    site: Site<'a>,
+    vault: Option<Arc<Vault>>,
+}
+
+pub(super) struct DatabaseConnected<'a> {
+    site: Site<'a>,
+    inputs: Inputs<'a>,
+}
+
+pub(super) struct LoadedSite<'a> {
+    site: Site<'a>,
+    workers: &'a Workers,
+    loaded: Loaded<crate::administrators::Follower>,
+}
+
 struct Services<'a> {
     workers: &'a Workers,
     loaded: Loaded<crate::administrators::Follower>,
     credentials: Arc<ToolCredentials>,
 }
 
-pub(super) struct LoadedSite<'a> {
+pub(super) struct CredentialsReady<'a> {
     site: Site<'a>,
     services: Services<'a>,
     stored: Option<connection::Stored>,
+}
+
+pub(super) struct TlsConfigured<'a> {
+    credentials: CredentialsReady<'a>,
+    tls: Option<server::Tls>,
+    watching: tokio::task::JoinSet<()>,
 }
 
 struct Endpoint {
@@ -86,7 +108,7 @@ struct Endpoint {
 }
 
 pub(super) struct Bound<'a> {
-    site: LoadedSite<'a>,
+    credentials: CredentialsReady<'a>,
     endpoint: Endpoint,
 }
 
@@ -100,34 +122,63 @@ pub(super) struct Ready<'a> {
 }
 
 impl<'a> Site<'a> {
-    pub(super) async fn load(mut self, workers: &'a Workers) -> Result<LoadedSite<'a>, StartError> {
+    pub(super) fn init_vault(self) -> Result<VaultConfigured<'a>, StartError> {
         let vault = self
             .key
             .as_ref()
             .map(|key| Vault::new(key).map(Arc::new))
             .transpose()?;
+        Ok(VaultConfigured { site: self, vault })
+    }
+}
+
+impl<'a> VaultConfigured<'a> {
+    pub(super) async fn connect_database(self) -> Result<DatabaseConnected<'a>, StartError> {
+        let Self { mut site, vault } = self;
         let database = Arc::new(
             tokio::time::timeout(
                 DATABASE_START_TIMEOUT,
-                PlatformDatabase::open(self.address, &PoolLimits::default()),
+                PlatformDatabase::open(site.address, &PoolLimits::default()),
             )
             .await
-            .map_err(|_| not_ready(self.address, DATABASE_START_TIMEOUT))??,
+            .map_err(|_| not_ready(site.address, DATABASE_START_TIMEOUT))??,
         );
+        let inputs = Inputs {
+            address: site.address,
+            database,
+            vault,
+            root: site.storage_root.take(),
+            executor: crate::executor::Limits::default(),
+            start: DATABASE_START_TIMEOUT,
+        };
+        Ok(DatabaseConnected { site, inputs })
+    }
+}
+
+impl<'a> DatabaseConnected<'a> {
+    pub(super) async fn load_platform(
+        self,
+        workers: &'a Workers,
+    ) -> Result<LoadedSite<'a>, StartError> {
         let loaded = workers
-            .load(
-                Inputs {
-                    address: self.address,
-                    database,
-                    vault,
-                    root: self.storage_root.take(),
-                    executor: crate::executor::Limits::default(),
-                    start: DATABASE_START_TIMEOUT,
-                },
-                crate::administrators::Administrators::follow,
-            )
+            .load(self.inputs, crate::administrators::Administrators::follow)
             .await?;
-        let stand_in = matches!(self.login.method, Method::StandIn(_));
+        Ok(LoadedSite {
+            site: self.site,
+            workers,
+            loaded,
+        })
+    }
+}
+
+impl<'a> LoadedSite<'a> {
+    pub(super) async fn load_credentials(self) -> Result<CredentialsReady<'a>, StartError> {
+        let Self {
+            site,
+            workers,
+            loaded,
+        } = self;
+        let stand_in = matches!(site.login.method, Method::StandIn(_));
         let stored =
             tokio::time::timeout(DATABASE_START_TIMEOUT, connection::read(&loaded.database))
                 .await
@@ -138,16 +189,16 @@ impl<'a> Site<'a> {
         }
         let credentials = Arc::new(ToolCredentials::new(
             Arc::clone(&loaded.database),
-            self.tool_credential_lifetime,
-            self.session_renewal,
+            site.tool_credential_lifetime,
+            site.session_renewal,
             if stand_in {
                 Unchecked::Taken
             } else {
                 Unchecked::Refused
             },
         ));
-        Ok(LoadedSite {
-            site: self,
+        Ok(CredentialsReady {
+            site,
             services: Services {
                 workers,
                 loaded,
@@ -158,8 +209,8 @@ impl<'a> Site<'a> {
     }
 }
 
-impl<'a> LoadedSite<'a> {
-    pub(super) async fn bind(mut self) -> Result<Bound<'a>, StartError> {
+impl<'a> CredentialsReady<'a> {
+    pub(super) fn configure_tls(mut self) -> Result<TlsConfigured<'a>, StartError> {
         let site = &mut self.site;
         // The pair in use, the configuration built on it once, and the task
         // that looks at the files, owned here.
@@ -181,6 +232,22 @@ impl<'a> LoadedSite<'a> {
                 })
             }
         };
+        Ok(TlsConfigured {
+            credentials: self,
+            tls,
+            watching,
+        })
+    }
+}
+
+impl<'a> TlsConfigured<'a> {
+    pub(super) async fn bind_listener(self) -> Result<Bound<'a>, StartError> {
+        let Self {
+            credentials,
+            tls,
+            watching,
+        } = self;
+        let site = &credentials.site;
         let listener = TcpListener::bind(site.login.listen)
             .await
             .map_err(|error| StartError::Listen {
@@ -198,7 +265,7 @@ impl<'a> LoadedSite<'a> {
             }),
         );
         Ok(Bound {
-            site: self,
+            credentials,
             endpoint: Endpoint {
                 listener,
                 address,
@@ -211,12 +278,12 @@ impl<'a> LoadedSite<'a> {
 }
 
 impl<'a> Bound<'a> {
-    pub(super) fn authenticate(self) -> Result<Ready<'a>, StartError> {
-        let LoadedSite {
+    pub(super) fn configure_oidc(self) -> Result<Ready<'a>, StartError> {
+        let CredentialsReady {
             site,
             services,
             stored,
-        } = self.site;
+        } = self.credentials;
         let endpoint = self.endpoint;
         let loaded = &services.loaded;
         let oidc = match site
