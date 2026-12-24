@@ -3,27 +3,12 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 
 use blackbox::{local::Local, postgres, program, release::package_version};
-use std::{path::PathBuf, process::Command, time::Duration};
+use std::{process::Command, time::Duration};
 
 fn offline_postgres_bin() -> String {
-    let bin = std::env::var_os("VIBE_TEST_PG_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let archive = postgres::archive_of(postgres::MAJOR).expect("set VIBE_TEST_PG_BIN");
-            postgres::cache_dir()
-                .unwrap()
-                .join(format!("postgres-{}-{}", archive.version, archive.platform))
-                .join("bin")
-        });
-    for name in ["postgres", "initdb", "pg_ctl"] {
-        assert!(
-            bin.join(name).is_file(),
-            "missing {name} in {}; set VIBE_TEST_PG_BIN to a local Postgres {} bin directory",
-            bin.display(),
-            postgres::MAJOR
-        );
-    }
-    bin.canonicalize()
+    postgres::offline_binaries()
+        .bin
+        .canonicalize()
         .unwrap()
         .into_os_string()
         .into_string()

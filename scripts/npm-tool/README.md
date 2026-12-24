@@ -42,11 +42,34 @@ are fetched. The trial checks two greetings for `outsider`, runs
 `pg_ctl status` after each command with a data directory. The temporary
 Application and home are removed when the trial ends.
 
+## Check Postgres discovery with a cold cache
+
+On Linux, set `pg_bin` to the absolute path of an existing Postgres 18
+`bin` directory. With the dependencies above and Cargo dependencies
+already available, run this from the repository root:
+
+```sh
+(
+  set -eu
+  cold=$(mktemp -d)
+  trap 'rm -rf -- "$cold"' EXIT
+  unset VIBE_TEST_PG_BIN
+  export PATH="${pg_bin:?set pg_bin to the Postgres 18 bin directory}:$PATH"
+  export XDG_CACHE_HOME="$cold" CARGO_NET_OFFLINE=true
+  nice -n 19 env CARGO_BUILD_JOBS=2 VIBE_TEST_THREADS=1 scripts/test-capped.sh npm_tool
+  test ! -e "$cold/vm-blackbox"
+)
+```
+
 ## Evidence and limits
 
 - **Verified locally on Linux x64 glibc:** `scripts/test-capped.sh npm_tool`
-  runs the longer trial with a debug build and fixture notices. Supply
-  `VIBE_TEST_PG_BIN` or the rig's already unpacked Postgres 18 cache.
+  runs the longer trial with a debug build and fixture notices. The rig
+  checks `VIBE_TEST_PG_BIN`, then `PATH` and standard installation
+  directories, then the already unpacked Postgres 18 cache. An invalid
+  override stops discovery. A cache miss ends the offline trial without
+  creating a cache or downloading Postgres. The cold-cache check passed
+  with a disposable Postgres 18.6 directory on `PATH` alone.
   The test traces all five calls through the installed npm entry point,
   checks for surviving processes and tests missing Postgres and missing
   Application dependencies. It also installs both archives

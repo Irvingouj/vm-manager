@@ -6019,3 +6019,10 @@ Check for a stopped Postgres after each run. Remove the trial's scratch
 and project directories on success and failure. The Linux rig also checks
 for surviving processes. Leave the original version-only trial available
 without local-loop prerequisites.
+
+The npm tool test uses the rig's Postgres discovery order: an explicit
+`VIBE_TEST_PG_BIN` (an invalid override is an error), a matching Postgres
+on `PATH` or in a standard installation directory, then the existing
+unpacked cache. Stop there without creating a cache or downloading.
+The test must run by itself with a cold cache and only Postgres 18 on
+`PATH`, regardless of which other test files have run.
