@@ -9,6 +9,7 @@ use blackbox::admin::{expire_board, platform_sql, start};
 use blackbox::api::marked_bundle;
 use blackbox::people::{administrator, alice, bob};
 use blackbox::sharing::{add, remove, user};
+use blackbox::sql::Sql;
 use blackbox::static_files::{
     File, assert_file_answer, missing, missing_of, pattern, put_file, static_member, version_with,
 };
@@ -202,15 +203,12 @@ impl Transfer {
         // Synchronize on committed data, independent of the choice of table
         // for free names. Each rig starts without any static files.
         let sql = platform_sql(vm);
-        let query = sql
-            .value(
-                "SELECT string_agg(format('SELECT octet_length(%I)::bigint AS n FROM %I.%I WHERE octet_length(%I) > 0',
-                    column_name, table_schema, table_name, column_name), ' UNION ALL ')
-             FROM information_schema.columns
-             WHERE table_name LIKE '%static%' AND data_type = 'bytea'",
-            )
-            .expect("static file byte columns");
-        let probe = format!("SELECT COALESCE(sum(n),0)::bigint FROM ({query}) all_rows");
+        let probe = format!(
+            "SELECT COALESCE(sum(octet_length(bytes)),0)::bigint
+               FROM static_file_pieces
+              WHERE application_name = '{APP}' AND sha256 = '{}' AND upload <> 0",
+            file.sha256()
+        );
         let expected = i64::try_from(file.bytes.len() - 1).unwrap();
         assert_eq!(sql.value(&probe), Some("0".to_owned()));
         let pending = Self::begin(vm, who, file);
@@ -351,8 +349,19 @@ fn a_still_authorized_contributor_can_finish_after_restore_of_the_same_applicati
     use_files(&vm, &alice(), &[file]);
 }
 
+fn staged_pieces(sql: &Sql, file: &File) -> usize {
+    sql.value(&format!(
+        "SELECT count(*) FROM static_file_pieces
+          WHERE application_name = '{APP}' AND sha256 = '{}' AND upload <> 0",
+        file.sha256()
+    ))
+    .expect("staged piece count")
+    .parse()
+    .unwrap()
+}
+
 #[test]
-fn revocation_stops_a_pending_upload() {
+fn revocation_stops_a_pending_upload_and_removes_only_its_staged_pieces() {
     let vm = start();
     let owner = vm.api_as(&alice());
     owner.create_application(APP).expect_status(201);
@@ -361,15 +370,28 @@ fn revocation_stops_a_pending_upload() {
         .change_contributors(APP, &add(&entry))
         .expect_status(200);
     let file = large();
+    let other = File::new("other.bin", pattern(4 * 1024 * 1024 + 1));
     let pending = Transfer::staged(&vm, &bob(), &file);
+    let keeping = Transfer::staged(&vm, &alice(), &other);
+    let sql = platform_sql(&vm);
+    assert!(staged_pieces(&sql, &file) > 0);
+    assert!(staged_pieces(&sql, &other) > 0);
     owner
         .change_contributors(APP, &remove(&entry))
         .expect_status(200);
     assert_api_error(&pending.finish(), 403, "not-a-contributor");
+    assert_eq!(staged_pieces(&sql, &file), 0, "revoked upload still staged");
+    assert!(
+        staged_pieces(&sql, &other) > 0,
+        "another upload lost its pieces"
+    );
     assert_eq!(
         missing_of(&owner, APP, std::slice::from_ref(&file)),
         [file.sha256()]
     );
+    keeping.finish().expect_status(201);
+    assert_eq!(staged_pieces(&sql, &other), 0);
+    use_files(&vm, &alice(), &[other]);
 }
 
 #[test]
@@ -404,5 +426,6 @@ fn revocation_stops_a_pending_duplicate() {
         .change_contributors(APP, &remove(&entry))
         .expect_status(200);
     assert_api_error(&pending.finish(), 403, "not-a-contributor");
+    assert_eq!(staged_pieces(&platform_sql(&vm), &file), 0);
     use_files(&vm, &alice(), &[file]);
 }

@@ -671,6 +671,7 @@ impl Registry {
     /// none, or there is no such Version), sorted by path bytewise.
     pub async fn version_static(
         &self,
+        id: i64,
         name: &ApplicationName,
         number: i32,
     ) -> Result<Option<VersionStatic>, DbError> {
@@ -683,8 +684,9 @@ impl Registry {
                     .query_opt(
                         "SELECT a.id, v.not_found FROM applications a
                            JOIN versions v ON v.application_id = a.id
-                          WHERE a.expires_at IS NULL AND a.name = $1 AND v.number = $2",
-                        &[&name.as_str(), &number],
+                          WHERE a.id = $1 AND a.expires_at IS NULL AND a.name = $2 AND v.number = $3
+                            FOR SHARE OF a",
+                        &[&id, &name.as_str(), &number],
                     )
                     .await?;
                 let Some(row) = row else {

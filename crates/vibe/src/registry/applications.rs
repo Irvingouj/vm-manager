@@ -19,9 +19,9 @@ use super::types::{
 };
 use crate::who::{Asked, Resolved, resolved_to_add, unknown_group};
 
-pub(super) struct Admission {
-    pub(super) id: i64,
-    pub(super) standing: Standing,
+pub(crate) struct Admission {
+    pub(crate) id: i64,
+    pub(crate) standing: Standing,
 }
 
 impl FromRow for Admission {
@@ -343,7 +343,7 @@ impl Registry {
             .map(|found| found.standing))
     }
 
-    pub(super) async fn admission(
+    pub(crate) async fn admission(
         &self,
         name: &ApplicationName,
         user: &User,

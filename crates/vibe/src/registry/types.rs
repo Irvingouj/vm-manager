@@ -407,6 +407,7 @@ pub enum Changed {
 /// A Version as the registry reports it; the bundle itself is not in it.
 #[derive(Debug)]
 pub struct VersionRecord {
+    pub(crate) application_id: i64,
     pub application: ApplicationName,
     pub number: u64,
     pub declared_access: Open,

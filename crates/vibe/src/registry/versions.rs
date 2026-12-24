@@ -317,7 +317,8 @@ impl Registry {
                                 WHERE id = $1
                                 RETURNING serving_generation
                             )
-                            SELECT (SELECT a.name FROM applications a WHERE a.id = $1)
+                            SELECT $1 AS application_id,
+                                   (SELECT a.name FROM applications a WHERE a.id = $1)
                                      AS application,
                                    number, declared_access, git_commit, bundle_sha256, migrations,
                                    created_by, created_at, structures, not_found,
@@ -501,6 +502,7 @@ impl Registry {
     /// there is no such Application.
     pub async fn versions(
         &self,
+        id: i64,
         name: &ApplicationName,
         limit: u16,
     ) -> Result<Option<Vec<VersionRecord>>, DbError> {
@@ -511,7 +513,7 @@ impl Registry {
             .run(async |client: &mut Client| {
                 client
                     .query(
-                        "SELECT a.name AS application, v.number, v.declared_access, v.git_commit,
+                        "SELECT a.name AS application, v.application_id, v.number, v.declared_access, v.git_commit,
                                     v.bundle_sha256, v.created_by, v.created_at, v.migrations, v.structures,
                                     v.not_found,
                                     (SELECT count(*) FROM version_static_files f
@@ -525,9 +527,9 @@ impl Registry {
                               LEFT JOIN LATERAL (
                                   SELECT * FROM versions n WHERE n.application_id = a.id
                                   ORDER BY n.number DESC LIMIT $2) v ON true
-                              WHERE a.expires_at IS NULL AND a.name = $1
+                              WHERE a.expires_at IS NULL AND a.name = $1 AND a.id = $3
                               ORDER BY v.number",
-                        &[&name.as_str(), &limit],
+                        &[&name.as_str(), &limit, &id],
                     )
                     .await
                     .map_err(DbError::from)
@@ -545,11 +547,30 @@ impl Registry {
         Ok(Some(versions))
     }
 
-    /// The Version `number` of `name`, if there is one.
+    /// The Version `number` of `name`, if there is one (local run).
     pub async fn version(
         &self,
         name: &ApplicationName,
         number: VersionNumber,
+    ) -> Result<Option<VersionRecord>, DbError> {
+        self.reading_version(name, number, None).await
+    }
+
+    /// The Version `number` read for the live Application `id` named `name`.
+    pub async fn version_for(
+        &self,
+        id: i64,
+        name: &ApplicationName,
+        number: VersionNumber,
+    ) -> Result<Option<VersionRecord>, DbError> {
+        self.reading_version(name, number, Some(id)).await
+    }
+
+    async fn reading_version(
+        &self,
+        name: &ApplicationName,
+        number: VersionNumber,
+        expected: Option<i64>,
     ) -> Result<Option<VersionRecord>, DbError> {
         let Ok(number) = i32::try_from(number.get()) else {
             return Ok(None);
@@ -560,7 +581,7 @@ impl Registry {
             .run(async |client: &mut Client| {
                 client
                     .query_opt(
-                        "SELECT a.name AS application, v.number, v.declared_access, v.git_commit,
+                        "SELECT a.name AS application, v.application_id, v.number, v.declared_access, v.git_commit,
                                     v.bundle_sha256, v.created_by, v.created_at, v.migrations, v.structures,
                                     v.not_found,
                                     (SELECT count(*) FROM version_static_files f
@@ -572,8 +593,9 @@ impl Registry {
                                         AND f.number = v.number) AS static_bytes
                               FROM applications a
                               JOIN versions v ON v.application_id = a.id
-                              WHERE a.expires_at IS NULL AND a.name = $1 AND v.number = $2",
-                        &[&name.as_str(), &number],
+                              WHERE a.expires_at IS NULL AND a.name = $1 AND v.number = $2
+                                AND ($3::bigint IS NULL OR a.id = $3)",
+                        &[&name.as_str(), &number, &expected],
                     )
                     .await
                     .map_err(DbError::from)

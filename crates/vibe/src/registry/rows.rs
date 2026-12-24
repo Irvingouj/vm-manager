@@ -214,6 +214,7 @@ impl FromRow for VersionRecord {
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
         Ok(Self {
+            application_id: column(row, "application_id")?,
             application: column(row, "application")?,
             number: number_of(column(row, "number")?)?,
             declared_access: column::<Json<Open>>(row, "declared_access")?.0,

@@ -159,7 +159,7 @@ impl Api {
         let number = i32::try_from(version.number).map_err(|_| ApiError::NoVersion)?;
         let listed = self
             .registry
-            .version_static(name, number)
+            .version_static(version.application_id, name, number)
             .await?
             .ok_or(ApiError::NoStaticFiles)?;
         Ok(Answer::json(
