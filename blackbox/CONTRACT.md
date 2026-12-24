@@ -6076,7 +6076,7 @@ after multiple updates and restarts.
 
 - At startup the installer may set `VIBE_GIT_BINDINGS` to the absolute
   path of a private JSON file containing
-  `{"bindings":[{"application":"board","application_id":42,
+  `{"revision":1,"bindings":[{"application":"board","application_id":42,
   "repository":"https://git.example.org/team/board.git",
   "credential_file":"/run/secrets/board-git"}]}`. Use the immutable id
   of an existing Application. The separate file holds a single external
@@ -6112,6 +6112,56 @@ after multiple updates and restarts.
   `source` has `status: "external"`, `repository` and `ref` identifying
   the verified commit. Preserve the historical destination on reconfiguration.
   Deletion, restoration and expiry never contact or modify the remote.
+
+### External Git configuration revisions (chosen by the agent)
+
+- `revision` is an installer-supplied positive signed 64-bit integer for
+  the whole installation. A file is a complete snapshot. Reject a missing
+  or invalid revision, a revision below the highest accepted one, or the
+  same revision with different contents at startup. Leave the accepted
+  snapshot and its revision intact on failure. Serialize comparison and
+  publication in one database transaction, including simultaneous starts
+  and a delayed start holding an older snapshot.
+- Compare entries by immutable Application id, name, canonical repository,
+  credential file path and effective Bearer value. JSON formatting, entry
+  order and the optional final newline of a token have no effect. Restarting
+  with the same snapshot preserves confirmations and receipts. Advancing the
+  revision alone preserves them for every unchanged binding.
+- Changing the target or rotating its credential, even at the same URL and
+  path, requires a higher revision. Replace the affected binding's random
+  generation. Once committed, a stale instance cannot start a publication
+  for that binding, and an old confirmation or receipt cannot authorize a
+  new write. Recheck before migrations and under the Version write lock.
+  Keep historical Version sources readable with their original repository,
+  ref and receipt. Two current Contributors cannot exchange confirmations.
+- Remove entries only with a higher revision, including an explicit
+  `{"revision":2,"bindings":[]}` to remove all. Keep the revision even
+  after the last removal. Re-enabling requires a higher revision and a new
+  generation, including at the original URL with the original credential.
+  With `VIBE_GIT_BINDINGS` unset, leave durable state untouched. That
+  instance must refuse source publication and new Version writes for
+  previously bound Applications, while continuing to serve authorized
+  history reads. An unreadable configured file fails startup without
+  changing any binding. Never disable another instance's current binding
+  by starting with missing configuration. Never-bound Applications keep
+  their hosted behavior.
+- Use the Vault's internal interfaces and established library primitives.
+  Never persist plaintext Bearer values or a publicly testable credential
+  digest. Keep private comparison material out of responses, confirmations,
+  errors and logs. Restarts, unrelated Secret rotations and resealing the
+  same comparison material preserve binding identity. If the Vault cannot
+  open required material, fail closed without resetting the revision or
+  silently accepting replacement material.
+- For direct `vibe push`, once an external publication request may have
+  reached the installation, a lost response, interruption or timeout must
+  warn that the remote may have changed and advise checking the ref before
+  retrying with approval. Include `error.external_push_may_remain: true`
+  in JSON. Do not give that warning on a local preflight refusal. A retry
+  reuses a matching ref without a second remote update.
+- On an empty external repository the complete set of transferred Git
+  objects must equal the objects reachable from the approved commit,
+  including all merge parents, trees and deleted files. Check stored
+  objects independently of advertised refs, including unreachable objects.
 
 ### Installing hosted Git (chosen by the agent)
 
