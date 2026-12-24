@@ -836,6 +836,12 @@ impl OperationsHandler for EngineHostOps {
         name: &str,
         args: Value,
     ) -> OpFuture<'_, InvokeResult> {
+        // A synchronous turn can still be running when its budget expires.
+        // Start no new work then. The request's timer ends the worker and
+        // cancels its pending callbacks; there is no JS answer to deliver.
+        if self.remaining().is_zero() {
+            return Box::pin(std::future::pending());
+        }
         let mut args = Open::from(args);
         let activity = self.activity();
         let (decision, hold) = call_decision(call_args::take(), &self.call_bounds);
@@ -910,8 +916,6 @@ impl OperationsHandler for EngineHostOps {
         };
         let binding = binding.to_owned();
         let operation = name.to_owned();
-        let host = self;
-        let program = Arc::clone(&self.program);
         // The bodies the code's own streams are pumped into, by their index
         // among the call's: what became of each is the program's to say, in
         // its answer.
@@ -923,9 +927,18 @@ impl OperationsHandler for EngineHostOps {
             .collect();
         // Settled after the code's turn, every time, though its work starts
         // inside the call ([`SettledLater`]).
-        Box::pin(SettledLater::First(Box::pin(async move {
-            // Nothing is held on the engine's side of the boundary.
-            let said = program.invoke_said(call, binding_bodies).await.answer;
+        Box::pin(async move {
+            if self.remaining().is_zero() {
+                return std::future::pending().await;
+            }
+            let exchange = self.program.invoke_said(call, binding_bodies);
+            let said = SettledLater::First(exchange).await.answer;
+            // A timed-out exchange can return unavailable, and even a
+            // first-poll answer can be held until after expiry. Neither
+            // may resume the handler or start a stream at that point.
+            if self.remaining().is_zero() {
+                return std::future::pending().await;
+            }
             let handed_back = pumped
                 .iter()
                 .any(|index| said.fate(*index) == BodyFate::HandedBack);
@@ -940,8 +953,8 @@ impl OperationsHandler for EngineHostOps {
             // the former Gateway guard held that request share through work
             // completion. Here the request-side call ends at its answer.
             drop(hold);
-            to_runtime(host.rewrite_stream_answer(&binding, &operation, answer))
-        })))
+            to_runtime(self.rewrite_stream_answer(&binding, &operation, answer))
+        })
     }
 
     fn handle_fetch(&self, _request: HttpRequest) -> OpFuture<'_, Result<HttpResponse, String>> {
@@ -993,7 +1006,7 @@ impl OperationsHandler for EngineHostOps {
 }
 
 /// The time left until `ends`: none once it is past.
-fn remaining(ends: tokio::time::Instant) -> Duration {
+pub(super) fn remaining(ends: tokio::time::Instant) -> Duration {
     ends.saturating_duration_since(tokio::time::Instant::now())
 }
 

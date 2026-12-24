@@ -77,6 +77,9 @@
 //!   resident memory, a search of its memory), a signal sent to one, a
 //!   request that waits out a `503`'s `retry-after`, and a sampler of the
 //!   memory of the program and its engine processes together;
+//! - [`engine_memory`] reads one Application's engine process around a
+//!   request ("Limits per request: What the engine process holds for a
+//!   request beside its memory is bounded"): before, its peak, and after;
 //! - [`oidc`] is the harness's own identity provider, [`browser`] a small
 //!   browser with a cookie jar that follows redirects a step at a time, and
 //!   [`sessions`] what the tests of sign-in and sessions share;
@@ -206,6 +209,7 @@ pub mod dashboard;
 pub mod deploy;
 pub mod dev;
 pub mod directory;
+pub mod engine_memory;
 pub mod engine_process;
 pub mod expect;
 pub mod firefox;

@@ -6,12 +6,14 @@ use std::time::{Duration, Instant};
 
 use blackbox::admin::{
     self, check_deadline, create_when_free, delete, deletion, expire_and_restart, platform_sql,
-    restart_after_expiry, restoration, restore, thirty_days_from_now,
+    restart_after_expiry, restoration, restore, set_expiry_in_past, stop_and_expire,
+    thirty_days_from_now,
 };
 use blackbox::api::{assert_served_by, marked_bundle, state_of};
 use blackbox::dashboard::Dashboard;
 use blackbox::history::{self, APP};
 use blackbox::history_op::{changes_of, history_call};
+use blackbox::history_shipping::{BATCH_ROWS, count_with, inserted_title};
 use blackbox::logs::{from_to, go_back};
 use blackbox::out_of_reach::{self, platform_role};
 use blackbox::own_database::{
@@ -22,8 +24,9 @@ use blackbox::project::checked_project;
 use blackbox::secrets::{self, Dummy};
 use blackbox::sessions::{ADA, administered, application_of_tool, post_as_tool};
 use blackbox::sharing::{add, group, user};
+use blackbox::sql::Sql;
 use blackbox::static_files::{File, send_site};
-use blackbox::storage::{Storage, kill, tree, version_body_with_kinds};
+use blackbox::storage::{Stopped, Storage, kill, tree, version_body_with_kinds};
 use blackbox::tool::signed_in_as;
 use blackbox::{Vm, assert_api_error, fixture_bundle, sdk, wait};
 use serde_json::{Value, json};
@@ -285,46 +288,114 @@ fn a_busy_own_database_keeps_the_name_reserved_until_cleanup_can_retry() {
     let (own, db) = history::installed();
     let holder = db.superuser();
     holder.batch("BEGIN");
-    delete(&own.api(), APP);
-    let vm = restart_after_expiry(own.vm, APP);
-    let instance = db.instance();
-    let dropping = format!(
-        "SELECT 1 FROM pg_stat_activity WHERE state='active'
-         AND query ILIKE 'DROP DATABASE%' AND strpos(query, {}) > 0",
+    let sql = platform_sql(&own.vm);
+    let database = format!(
+        "SELECT oid FROM pg_database WHERE datname={}",
         literal(&db.name)
     );
-    wait::until(
-        "cleanup attempting to drop the busy own database",
-        Duration::from_secs(30),
-        Duration::from_millis(50),
-        || instance.value(&dropping),
-    );
-    let remaining = remaining_logins(&db);
-    assert_eq!(holder.value("SELECT 1").as_deref(), Some("1"));
-    assert!(remaining.is_empty(), "while DROP is blocked: {remaining:?}");
-    // Span a Postgres DROP DATABASE wait (normally five seconds). The
-    // fixture's session owns no locks on the platform database.
-    wait::rounds(6, Duration::from_secs(1), |_| {
-        assert_api_error(
-            &vm.api_as(&carol()).create_application(APP),
-            409,
-            "name-taken",
-        );
+    let oid = sql.value(&database).unwrap();
+    delete(&own.api(), APP);
+    let vm = restart_after_expiry(own.vm, APP);
+    wait_for_retirement(&sql, &db);
+    // Cleanup can defer DROP until the last writer exits. The original
+    // database and its open transaction must survive the restart.
+    let still_busy = |vm: &Vm| {
+        assert_closed_during_cleanup(vm, &db);
         assert_eq!(holder.value("SELECT 1").as_deref(), Some("1"));
-    });
+        assert_eq!(sql.value(&database).as_ref(), Some(&oid));
+    };
+    still_busy(&vm);
     let vm = vm.restart();
-    assert_api_error(
-        &vm.api_as(&carol()).create_application(APP),
-        409,
-        "name-taken",
-    );
+    still_busy(&vm);
     drop(holder);
     replace(&vm, APP);
+    assert!(sql.value(&database).is_none());
     assert!(OwnDatabase::find(vm.platform(), APP).is_none());
 }
 
 fn database_roles(db: &OwnDatabase) -> [String; 3] {
     [db.runtime.clone(), platform_role(db), db.owner.clone()]
+}
+
+fn role_names(db: &OwnDatabase) -> String {
+    let [runtime, platform, owner] = database_roles(db);
+    blackbox::own_database::sql_array(&[&runtime, &platform, &owner])
+}
+
+// Prepare this before startup. One snapshot from a separate, already open
+// session must see both committed claims and no usable expired credentials.
+fn retirement_snapshot(first: &OwnDatabase, later: &OwnDatabase) -> String {
+    format!(
+        "WITH expected(app, roles) AS (VALUES ({}, {}), ({}, {}))
+         SELECT e.app, a.retiring, r.rolname
+         FROM expected e LEFT JOIN applications a ON a.name=e.app
+         LEFT JOIN pg_authid r ON r.rolname::text=ANY(e.roles)
+             AND (r.rolcanlogin OR r.rolpassword IS NOT NULL)
+         WHERE a.retiring IS DISTINCT FROM true OR r.rolname IS NOT NULL",
+        literal(&first.application),
+        role_names(first),
+        literal(&later.application),
+        role_names(later)
+    )
+}
+
+#[test]
+fn readiness_claims_both_offline_expirations_even_when_the_first_database_is_busy() {
+    let own = out_of_reach::start();
+    let first = own.install("ahead", &[]);
+    let later = own.install(APP, &[]);
+    let retained = own.install("retained", &[]);
+    let live = own.install("live", &[]);
+    let holders = [first.superuser(), later.superuser()];
+    for holder in &holders {
+        holder.batch("BEGIN");
+    }
+    let sql = history::platform_sql(&first);
+    delete(&own.api(), "ahead");
+    delete(&own.api(), APP);
+    let kept = delete(&own.api(), "retained");
+    let stopped = kill(own.vm);
+    set_expiry_in_past(&sql, "ahead", 2);
+    set_expiry_in_past(&sql, APP, 1);
+    assert_eq!(
+        sql.value("SELECT count(*) FROM applications WHERE retiring")
+            .as_deref(),
+        Some("0")
+    );
+    assert_live_roles(&first);
+    assert_live_roles(&later);
+    let snapshot = retirement_snapshot(&first, &later);
+    let vm = stopped.start();
+    let unfinished = sql.batch(&snapshot);
+    assert!(
+        unfinished.is_empty(),
+        "unclaimed or still open at readiness: {unfinished:?}"
+    );
+    for holder in &holders {
+        assert_eq!(holder.value("SELECT 1").as_deref(), Some("1"));
+    }
+    assert_closed_during_cleanup(&vm, &later);
+    assert_eq!(
+        sql.value("SELECT count(*) FROM applications WHERE retiring")
+            .as_deref(),
+        Some("2")
+    );
+    assert_live_roles(&retained);
+    assert_live_roles(&live);
+    let own = Own { vm };
+    assert_eq!(own.serving(&bob(), "live"), 1);
+    own.vm.get_as(&bob(), "retained", "/").expect_status(404);
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT expires_at = {}::timestamptz FROM applications WHERE name='retained'",
+            literal(kept["expires_at"].as_str().unwrap())
+        ))
+        .as_deref(),
+        Some("t")
+    );
+    restore(&own.vm, "retained");
+    assert_eq!(own.serving(&bob(), "retained"), 1);
+    drop(holders);
 }
 
 // Report only the two flags, never the stored credential.
@@ -341,6 +412,415 @@ fn remaining_logins(db: &OwnDatabase) -> Vec<String> {
             ))
         })
         .collect()
+}
+
+fn wait_for_retirement(sql: &Sql, db: &OwnDatabase) {
+    wait::until(
+        "committed retirement with the old logins closed",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            sql.value("SELECT 1 FROM applications WHERE name='board' AND retiring")?;
+            remaining_logins(db).is_empty().then_some(())
+        },
+    );
+}
+
+fn assert_closed_during_cleanup(vm: &Vm, db: &OwnDatabase) {
+    assert_api_error(
+        &vm.api_as(&carol()).create_application(APP),
+        409,
+        "name-taken",
+    );
+    assert_api_error(
+        &vm.api_as(&administrator())
+            .post(&restoration(APP), &json!({})),
+        404,
+        "not-found",
+    );
+    let remaining = remaining_logins(db);
+    assert!(remaining.is_empty(), "during cleanup: {remaining:?}");
+}
+
+// A sequence records an attempted insert even when the fixture rejects
+// the transaction. Reset it with the program stopped so ordinary shipping
+// cannot be mistaken for an attempt during retirement.
+fn pending_changes(db: &OwnDatabase, own: Own, rows: i64) -> (Stopped, Sql) {
+    let sql = platform_sql(&own.vm);
+    sql.batch(
+        "CREATE SEQUENCE fixture_attempt;
+         CREATE FUNCTION fixture_refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM nextval('fixture_attempt');
+           RAISE EXCEPTION 'fixture: shipment unavailable';
+         END $$;
+         CREATE TRIGGER fixture_hold BEFORE INSERT ON change_history
+           FOR EACH ROW EXECUTE FUNCTION fixture_refuse()",
+    );
+    let (_, answer) = own.one(
+        &bob(),
+        APP,
+        &own_execute(
+            "user",
+            &format!(
+                "INSERT INTO things(title) SELECT 'pending-' || n FROM generate_series(1,{rows}) n"
+            ),
+        ),
+    );
+    assert_ok(&answer, "write while shipment is unavailable");
+    delete(&own.api(), APP);
+    let stopped = stop_and_expire(own.vm, APP);
+    assert_eq!(history::outbox_count(db), rows);
+    assert_eq!(count_with(&sql, APP, "true"), 0);
+    sql.batch("ALTER SEQUENCE fixture_attempt RESTART");
+    (stopped, sql)
+}
+
+fn quarantine(sql: &Sql) -> String {
+    let id = sql
+        .value("SELECT id FROM applications WHERE name='board'")
+        .unwrap();
+    format!(":{id}:{APP}")
+}
+
+fn wait_for_shipment(vm: &Vm, db: &OwnDatabase, sql: &Sql, signal: &str) {
+    let exists = format!(
+        "SELECT 1 FROM pg_database WHERE datname={}",
+        literal(&db.name)
+    );
+    wait::until(
+        "retirement shipment",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            assert!(
+                sql.value(&exists).is_some(),
+                "own database dropped with unacknowledged changes"
+            );
+            sql.value(signal)
+        },
+    );
+    assert_closed_during_cleanup(vm, db);
+}
+
+#[test]
+fn only_the_worker_holding_the_own_database_lock_can_ship_and_drop_it() {
+    let own = out_of_reach::start();
+    let db = own.install(APP, &history::history_standard());
+    let (stopped, sql) = pending_changes(&db, own, 1);
+    let retired = quarantine(&sql);
+    // This platform session stands in for another worker. No connection
+    // to the own database stays open to prevent DROP independently.
+    let key = sql
+        .value(
+            "SELECT hashtextextended('vm own database ' || id::bigint::text, 0)
+         FROM applications WHERE name='board'",
+        )
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    sql.batch(&format!("SELECT pg_advisory_lock({key}::bigint)"));
+    // Permit every insert, recording even an attempted shipment that rolls back.
+    sql.batch(
+        "CREATE OR REPLACE FUNCTION fixture_refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM nextval('fixture_attempt');
+           RETURN NEW;
+         END $$",
+    );
+    let vm = stopped.start();
+    wait_for_retirement(&sql, &db);
+    assert_closed_during_cleanup(&vm, &db);
+    let exists = format!(
+        "SELECT 1 FROM pg_database WHERE datname={}",
+        literal(&db.name)
+    );
+    wait::rounds(8, Duration::from_millis(250), |_| {
+        assert!(
+            sql.value(&exists).is_some(),
+            "dropped under another worker's lock"
+        );
+        assert_eq!(
+            sql.value("SELECT is_called FROM fixture_attempt")
+                .as_deref(),
+            Some("f")
+        );
+    });
+    assert_eq!(history::outbox_count(&db), 1);
+    assert_eq!(
+        sql.value("SELECT count(*) FROM change_history").as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        sql.value(&format!("SELECT pg_advisory_unlock({key}::bigint)"))
+            .as_deref(),
+        Some("t")
+    );
+    replace(&vm, APP);
+    assert!(sql.value(&exists).is_none());
+    assert_eq!(count_with(&sql, &retired, &inserted_title("pending-1")), 1);
+}
+
+#[test]
+fn a_silently_skipped_change_keeps_the_batch_pending_until_restart() {
+    let own = out_of_reach::start();
+    let db = own.install(APP, &history::history_standard());
+    let (stopped, sql) = pending_changes(&db, own, 3);
+    let retired = quarantine(&sql);
+    // Keep the original ids outside the transaction even if the whole
+    // shipment rolls back. Only the middle row is silently skipped.
+    sql.batch(
+        "CREATE SEQUENCE fixture_first;
+         CREATE SEQUENCE fixture_middle;
+         CREATE SEQUENCE fixture_last;
+         CREATE OR REPLACE FUNCTION fixture_refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           CASE NEW.new->>'title'
+             WHEN 'pending-1' THEN PERFORM setval('fixture_first', NEW.id);
+             WHEN 'pending-2' THEN
+               PERFORM setval('fixture_middle', NEW.id);
+               PERFORM nextval('fixture_attempt');
+               RETURN NULL;
+             WHEN 'pending-3' THEN PERFORM setval('fixture_last', NEW.id);
+           END CASE;
+           RETURN NEW;
+         END $$",
+    );
+    let vm = stopped.start();
+    // A second attempt proves the first has settled before checking the outbox.
+    wait_for_shipment(
+        &vm,
+        &db,
+        &sql,
+        "SELECT 1 FROM fixture_attempt WHERE last_value >= 2",
+    );
+    assert_eq!(
+        history::outbox_count(&db),
+        3,
+        "acknowledged an incomplete batch"
+    );
+    let stopped = kill(vm);
+    sql.batch("DROP TRIGGER fixture_hold ON change_history");
+    let vm = stopped.start();
+    replace(&vm, APP);
+    assert_eq!(
+        sql.value("SELECT count(*) FROM change_history").as_deref(),
+        Some("3")
+    );
+    for (title, sequence) in [
+        ("pending-1", "fixture_first"),
+        ("pending-2", "fixture_middle"),
+        ("pending-3", "fixture_last"),
+    ] {
+        let condition = format!(
+            "{} AND h.id=(SELECT last_value FROM {sequence} WHERE is_called)",
+            inserted_title(title)
+        );
+        assert_eq!(count_with(&sql, &retired, &condition), 1, "{title}");
+    }
+}
+
+#[test]
+fn failed_retirement_shipment_preserves_the_outbox_and_retries_in_bounded_batches() {
+    const ROWS: i64 = BATCH_ROWS + 1;
+    let own = out_of_reach::start();
+    let db = own.install(APP, &history::history_standard());
+    let (stopped, sql) = pending_changes(&db, own, ROWS);
+    let retired = quarantine(&sql);
+    let vm = stopped.start();
+    wait_for_shipment(
+        &vm,
+        &db,
+        &sql,
+        "SELECT 1 FROM fixture_attempt WHERE is_called",
+    );
+    assert_eq!(history::outbox_count(&db), ROWS);
+    assert_eq!(
+        sql.value("SELECT count(*) FROM change_history").as_deref(),
+        Some("0")
+    );
+    // Record the inserting transactions, since later quarantine updates
+    // can replace the original xmin on change_history.
+    let roles = role_names(&db);
+    let installer = literal(vm.platform().role());
+    let observer = sql
+        .value("SELECT pg_backend_pid()")
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    sql.batch(&format!(
+        "BEGIN;
+         CREATE TABLE fixture_shipments (batch xid8, amount bigint, reopened boolean, limited_writer boolean);
+         CREATE FUNCTION fixture_record() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           INSERT INTO fixture_shipments SELECT pg_current_xact_id(), count(*),
+             EXISTS (SELECT FROM pg_roles WHERE rolcanlogin AND rolname::text=ANY({roles})),
+             pg_backend_pid() <> {observer} AND SESSION_USER = {installer}
+               AND EXISTS (SELECT FROM pg_roles WHERE rolname=SESSION_USER
+                           AND rolcanlogin AND rolcreatedb AND rolcreaterole AND NOT rolsuper)
+             FROM shipped;
+           RETURN NULL;
+         END $$;
+         CREATE TRIGGER fixture_batches AFTER INSERT ON change_history
+           REFERENCING NEW TABLE AS shipped FOR EACH STATEMENT EXECUTE FUNCTION fixture_record();
+         DROP TRIGGER fixture_hold ON change_history;
+         COMMIT",
+    ));
+    replace(&vm, APP);
+    assert_eq!(
+        sql.value("SELECT coalesce(sum(amount),0) FROM fixture_shipments WHERE limited_writer")
+            .unwrap()
+            .parse::<i64>()
+            .unwrap(),
+        ROWS,
+        "all changes must be shipped by the limited installation login"
+    );
+    assert!(
+        sql.value("SELECT 1 FROM fixture_shipments WHERE reopened")
+            .is_none()
+    );
+    let largest = sql
+        .value(
+            "SELECT max(n) FROM (SELECT sum(amount) AS n FROM fixture_shipments GROUP BY batch) b",
+        )
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    assert!(
+        (1..=BATCH_ROWS).contains(&largest),
+        "largest batch: {largest}"
+    );
+    assert_eq!(count_with(&sql, &retired, "true"), ROWS);
+    // Compare the multiset so one duplicated change cannot hide a lost one.
+    assert!(
+        sql.value(&format!(
+            "SELECT 'pending-' || n FROM generate_series(1,{ROWS}) n
+         EXCEPT ALL SELECT h.new->>'title' FROM change_history h
+         WHERE h.application={} AND h.table_name='things' AND h.kind='insert'",
+            literal(&retired)
+        ))
+        .is_none()
+    );
+    assert_eq!(count_with(&sql, APP, "true"), 0);
+    let own = Own { vm };
+    let version = version_body_with_migrations(
+        &fixture_bundle("operations.js"),
+        &[],
+        &history::history_standard(),
+    );
+    own.vm
+        .api_as(&carol())
+        .send_version(APP, &version)
+        .expect_status(201);
+    let history = history_call("user", "public", "things", &json!({}));
+    assert!(changes_of(&own.one(&carol(), APP, &history).1).is_empty());
+}
+
+#[test]
+fn retirement_resumes_final_shipment_after_connections_were_disabled() {
+    let own = out_of_reach::start();
+    let db = own.install(APP, &history::history_standard());
+    let (stopped, sql) = pending_changes(&db, own, 1);
+    let retired = quarantine(&sql);
+    let vm = stopped.start();
+    wait_for_shipment(
+        &vm,
+        &db,
+        &sql,
+        "SELECT 1 FROM fixture_attempt WHERE is_called",
+    );
+    let stopped = kill(vm);
+    // Simulate a crash after barring new connections but before transferring
+    // the last change. Only the stopped fixture's own database is affected.
+    let instance = db.instance();
+    instance.batch(&format!(
+        "ALTER DATABASE {} ALLOW_CONNECTIONS false",
+        ident(&db.name)
+    ));
+    assert_eq!(
+        instance
+            .value(&format!(
+                "SELECT datallowconn FROM pg_database WHERE datname={}",
+                literal(&db.name)
+            ))
+            .as_deref(),
+        Some("f")
+    );
+    sql.batch("DROP TRIGGER fixture_hold ON change_history");
+    let vm = stopped.start();
+    replace(&vm, APP);
+    assert_eq!(count_with(&sql, &retired, "true"), 1);
+    assert_eq!(count_with(&sql, &retired, &inserted_title("pending-1")), 1);
+    assert_eq!(count_with(&sql, APP, "true"), 0);
+    assert!(OwnDatabase::find(vm.platform(), APP).is_none());
+    assert!(remaining_logins(&db).is_empty());
+}
+
+#[test]
+fn interrupted_outbox_acknowledgment_does_not_duplicate_the_committed_change() {
+    let own = out_of_reach::start();
+    let db = own.install(APP, &history::history_standard());
+    let (stopped, sql) = pending_changes(&db, own, 1);
+    let retired = quarantine(&sql);
+    db.rows(
+        "CREATE FUNCTION fixture_no_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'fixture: interrupted acknowledgment'; END $$;
+         CREATE TRIGGER fixture_ack BEFORE DELETE ON vm.outbox
+           FOR EACH ROW EXECUTE FUNCTION fixture_no_ack()",
+    );
+    sql.batch("DROP TRIGGER fixture_hold ON change_history");
+    let vm = stopped.start();
+    wait_for_shipment(&vm, &db, &sql, "SELECT 1 FROM change_history");
+    let stopped = kill(vm);
+    let id = sql.value("SELECT id FROM change_history").unwrap();
+    assert_eq!(history::outbox_count(&db), 1);
+    db.rows("DROP TRIGGER fixture_ack ON vm.outbox");
+    let vm = stopped.start();
+    replace(&vm, APP);
+    assert_eq!(
+        sql.value("SELECT count(*) FROM change_history").as_deref(),
+        Some("1")
+    );
+    assert_eq!(sql.value("SELECT id FROM change_history"), Some(id));
+    assert_eq!(count_with(&sql, &retired, &inserted_title("pending-1")), 1);
+}
+
+#[test]
+fn the_last_transaction_committing_during_retirement_is_shipped_before_drop() {
+    let own = out_of_reach::start();
+    let db = own.install(APP, &history::history_standard());
+    let (stopped, sql) = pending_changes(&db, own, 1);
+    let retired = quarantine(&sql);
+    sql.batch("DROP TRIGGER fixture_hold ON change_history");
+    // Stage the one genuine captured change without interpreting its private
+    // columns. Only the fixture transaction can see it until COMMIT.
+    let writer = db.superuser();
+    writer.batch(
+        "CREATE TEMP TABLE pending AS WITH moved AS (DELETE FROM vm.outbox RETURNING *)
+           SELECT * FROM moved",
+    );
+    writer.batch("BEGIN; INSERT INTO vm.outbox OVERRIDING SYSTEM VALUE SELECT * FROM pending");
+    assert_eq!(
+        writer.value("SELECT count(*) FROM vm.outbox").as_deref(),
+        Some("1")
+    );
+    assert_eq!(history::outbox_count(&db), 0);
+    let vm = stopped.start();
+    wait::until(
+        "retirement closing logins",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || remaining_logins(&db).is_empty().then_some(()),
+    );
+    assert_closed_during_cleanup(&vm, &db);
+    writer.batch("COMMIT");
+    drop(writer);
+    replace(&vm, APP);
+    assert_eq!(
+        count_with(&sql, &retired, &inserted_title("pending-1")),
+        1,
+        "the last committed outbox change was lost"
+    );
 }
 
 fn assert_live_roles(db: &OwnDatabase) {
@@ -389,8 +869,11 @@ fn expiry_closes_only_the_retired_applications_roles_with_limited_platform_privi
 
 // Model an interrupted cleanup that dropped this fixture's own database
 // while its roles still had credentials. Only touch roles that still exist.
-fn restart_with_stale_logins(vm: Vm, db: &OwnDatabase) -> Vm {
+fn restart_with_stale_logins(vm: Vm, ahead: &OwnDatabase, db: &OwnDatabase) -> Vm {
     let stopped = kill(vm);
+    let sql = history::platform_sql(db);
+    set_expiry_in_past(&sql, "ahead", 2);
+    sql.batch("ALTER SEQUENCE fixture_retry RESTART");
     let instance = db.instance();
     assert!(
         instance
@@ -410,12 +893,21 @@ fn restart_with_stale_logins(vm: Vm, db: &OwnDatabase) -> Vm {
             )).as_deref(), Some("t"));
         }
     }
-    stopped.start()
+    let snapshot = retirement_snapshot(ahead, db);
+    let vm = stopped.start();
+    let still_open = sql.batch(&snapshot);
+    assert!(
+        still_open.is_empty(),
+        "unclaimed or still open at readiness: {still_open:?}"
+    );
+    vm
 }
 
 #[test]
 fn interrupted_batches_preserve_the_reservation_and_leave_the_replacement_alone() {
-    let (own, db) = history::installed();
+    let own = Own::start();
+    let ahead = own.install("ahead", &[]);
+    let db = own.install(APP, &history::history_standard());
     // Exactly 300 small changes and 35 Versions, just beyond cleanup's
     // 256-row and 32-Version bounds.
     let (_, written) = own.one(
@@ -458,11 +950,14 @@ fn interrupted_batches_preserve_the_reservation_and_leave_the_replacement_alone(
     // Fail the second nonempty batch until the fixture releases it. A
     // single unbounded DELETE cannot pass this checkpoint either.
     sql.batch(
-        "CREATE TABLE fixture_batches (removed integer NOT NULL);
+        "CREATE SEQUENCE fixture_retry;
+         CREATE TABLE fixture_batches (removed integer NOT NULL);
          CREATE FUNCTION fixture_stop() RETURNS trigger LANGUAGE plpgsql AS $$
-         DECLARE amount integer := (SELECT count(*) FROM removed_versions);
+         DECLARE amount integer := (SELECT count(*) FROM removed_versions
+             WHERE application_id=(SELECT id FROM applications WHERE name='board'));
          BEGIN
            IF amount > 32 OR (amount > 0 AND EXISTS (SELECT FROM fixture_batches)) THEN
+             PERFORM nextval('fixture_retry');
              RAISE EXCEPTION 'fixture: interrupted cleanup';
            END IF;
            IF amount > 0 THEN INSERT INTO fixture_batches VALUES (amount); END IF;
@@ -489,7 +984,19 @@ fn interrupted_batches_preserve_the_reservation_and_leave_the_replacement_alone(
         Duration::from_millis(100),
         || sql.value("SELECT removed FROM fixture_batches"),
     );
-    let vm = restart_with_stale_logins(vm, &db);
+    let holder = ahead.superuser();
+    holder.batch("BEGIN");
+    delete(&vm.api_as(&installer()), "ahead");
+    let vm = restart_with_stale_logins(vm, &ahead, &db);
+    assert_eq!(holder.value("SELECT 1").as_deref(), Some("1"));
+    drop(holder);
+    wait::until(
+        "next Version batch blocked after restart",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || sql.value("SELECT 1 FROM fixture_retry WHERE is_called"),
+    );
+    assert_closed_during_cleanup(&vm, &db);
     assert_eq!(
         sql.value("SELECT removed FROM fixture_batches").as_deref(),
         Some("32")
@@ -509,17 +1016,6 @@ fn interrupted_batches_preserve_the_reservation_and_leave_the_replacement_alone(
         ))
         .is_none(),
         "cleanup recreated or retained the expired own database"
-    );
-    assert_api_error(
-        &vm.api_as(&carol()).create_application(APP),
-        409,
-        "name-taken",
-    );
-    assert_api_error(
-        &vm.api_as(&administrator())
-            .post(&restoration(APP), &json!({})),
-        404,
-        "not-found",
     );
     assert!(admin::every_application(&vm, 10).0.is_empty());
     assert_eq!(
@@ -541,7 +1037,13 @@ fn interrupted_batches_preserve_the_reservation_and_leave_the_replacement_alone(
         remaining.is_empty(),
         "after interrupted cleanup: {remaining:?}"
     );
-    assert!(sql.value("SELECT 1 FROM versions").is_none());
+    assert!(
+        sql.value(&format!(
+            "SELECT 1 FROM versions WHERE application_id={}",
+            literal(&original_id)
+        ))
+        .is_none()
+    );
     assert_eq!(sql.value(&quarantined).as_deref(), Some("300"));
     assert!(
         sql.value("SELECT 1 FROM change_history WHERE application='board'")

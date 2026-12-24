@@ -1,7 +1,7 @@
 //! Statements, transactions and history. Each operation checks the
 //! current Grants before it can use a connection.
 
-use super::accounting::{ANSWER_WAIT, Audit, Intent};
+use super::accounting::{ANSWER_WAIT, Admission, Audit, Authorized, Intent};
 use super::args::{
     self, Args, Begin, Call, HistoryAsked, Resolved, Target, read_end, read_history,
 };
@@ -16,7 +16,7 @@ use crate::executor::{
 };
 use crate::log;
 use crate::oplog::{self, Ending, Operation};
-use crate::own_db::{HistoryRead, OwnDatabases};
+use crate::own_db::{HistoryAnswer, HistoryRead, OwnDatabases};
 use crate::platform_db::Verbatim;
 use crate::shares::{Budget, Holding};
 use crate::statement;
@@ -423,14 +423,9 @@ impl Database {
         };
         let own = Arc::clone(&self.own);
         self.shared
-            .run_authorized(authorized, move |audit| async move {
-                let Some(pool) = own
-                    .pool(audit.in_flight.facts.application(), Level::Read)
-                    .await
-                else {
-                    return audit.failed_unsent(Failed::unavailable()).await;
-                };
-                audit.read_history(&own, &pool, &read).await
+            .operations
+            .history(authorized, move |work, admission| async move {
+                work.read_history(&admission, &own, &read).await
             })
     }
 }
@@ -619,39 +614,67 @@ impl Audit {
         self.finish(id, &ending).await;
         transaction::ended_answer(reason)
     }
+}
 
+impl Authorized {
     /// `history`, allowed: its entry written before anything is read, the
     /// read ([`OwnDatabases::read_history`]) within [`HISTORY_TIME`],
     /// shipment included, and the entry completed with the number of
     /// changes answered.
-    async fn read_history(&self, own: &OwnDatabases, pool: &Pool, read: &HistoryRead) -> Said {
-        let id = match self.begin().await {
+    async fn read_history(
+        &self,
+        admission: &Admission,
+        own: &OwnDatabases,
+        read: &HistoryRead,
+    ) -> Said {
+        let audit = self.audit();
+        let id = match audit.begin().await {
             Ok(id) => id,
             Err(said) => return said,
         };
-        let label = Label {
-            user: &self.in_flight.facts.user().id,
-            application: self.in_flight.facts.application(),
-            request: &self.in_flight.facts.request,
-            actor: Some(self.actor.into()),
-        };
         let started = tokio::time::Instant::now();
         let deadline = started + HISTORY_TIME;
-        // Given up with its request, as a statement is (the same signal).
-        let end = self.in_flight.request_end(Activity::InFlight);
-        let read = tokio::time::timeout_at(
-            deadline,
-            own.read_history(
-                self.in_flight.facts.application(),
-                pool,
-                read,
-                label,
-                deadline,
-                &end,
-            ),
-        )
-        .await
-        .unwrap_or(Err(Failure::Limit(crate::executor::Limit::Time)));
+        let end = audit.in_flight.request_end(Activity::InFlight);
+        let facts = &audit.in_flight.facts;
+        // Keep the places outside the timeout so even a timed-out query
+        // retains both until its original entry has been completed.
+        let mut places = None;
+        let query = async {
+            let pool = own
+                .wait_for_shipment(facts.application(), deadline, &end)
+                .await?;
+            places = Some(admission.after_shipment(self).await?);
+            // Own database authority depends only on the live request and
+            // its disable signal. No Resource Grant participates.
+            if end.has_ended() {
+                return Err(Failure::Unavailable);
+            }
+            let label = Label {
+                user: &facts.user().id,
+                application: facts.application(),
+                request: &facts.request,
+                actor: Some(audit.actor.into()),
+            };
+            own.read_history(facts.application(), &pool, read, label, deadline, &end)
+                .await
+        };
+        let read = tokio::time::timeout_at(deadline, query)
+            .await
+            .unwrap_or(Err(Failure::Limit(crate::executor::Limit::Time)));
+        let answer = audit.finish_history(id, started, end, read).await;
+        drop(places);
+        answer
+    }
+}
+
+impl Audit {
+    async fn finish_history(
+        &self,
+        id: i64,
+        started: tokio::time::Instant,
+        end: RequestEnd<'_>,
+        read: Result<HistoryAnswer, Failure>,
+    ) -> Said {
         if read.is_err() && end.has_ended() {
             return self
                 .given_up(id, request::ended_reason(&self.in_flight.stop))

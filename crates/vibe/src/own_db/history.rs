@@ -274,9 +274,35 @@ impl<'a> Setting<'a> {
 }
 
 impl OwnDatabases {
+    /// Waits, by `deadline` and unless `stop` gives it up, until what
+    /// `application` committed before now is in its Change history (a
+    /// shipment asked for): before a read of the history. `Unavailable`
+    /// when the shipment failed or there is no own database. The read holds
+    /// no place of the operations while it waits (blackbox/CONTRACT.md, "A
+    /// read of `history` that waits for a shipment holds no place while it
+    /// waits"): the caller asks for its place after this.
+    pub async fn wait_for_shipment(
+        &self,
+        application: &ApplicationName,
+        deadline: Instant,
+        stop: &impl GiveUp,
+    ) -> Result<std::sync::Arc<executor::Pool>, Failure> {
+        // Resolve an own database first, including one discovered at use.
+        // No connection is checked out until the query has both places.
+        let pool = bounded(deadline, stop, self.pool(application, Level::Read))
+            .await?
+            .ok_or(Failure::Unavailable)?;
+        if bounded(deadline, stop, self.ship_and_wait(application)).await? {
+            Ok(pool)
+        } else {
+            Err(Failure::Unavailable)
+        }
+    }
+
     /// Reads the history of `read`'s table of `application`'s own database
     /// (whose runtime pool is `pool`), labelled `label`, all of it by
-    /// `deadline`; see the module's comment.
+    /// `deadline`, once [`OwnDatabases::wait_for_shipment`] has answered;
+    /// see the module's comment.
     pub async fn read_history(
         &self,
         application: &ApplicationName,
@@ -286,10 +312,6 @@ impl OwnDatabases {
         deadline: Instant,
         stop: &impl GiveUp,
     ) -> Result<HistoryAnswer, Failure> {
-        let shipped = bounded(deadline, stop, self.ship_and_wait(application)).await?;
-        if !shipped {
-            return Err(Failure::Unavailable);
-        }
         let mut held = bounded(deadline, stop, pool.checkout(Level::Read)).await??;
         bounded(deadline, stop, held.begin(None, label)).await??;
         let read_whole = self

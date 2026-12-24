@@ -183,16 +183,9 @@ impl Registry {
                 let expired = Expired::from_row(&row)?;
                 // Advance even if the claim rolls back on an owner or role error.
                 cursor.last_id = expired.id;
-                let claimed = tx
-                    .execute(
-                        "UPDATE applications SET retiring = true, serving_version = NULL
-                          WHERE id = $1 AND NOT retiring",
-                        &[&expired.id],
-                    )
+                self.own
+                    .claim_locked(&tx, expired.id, crate::own_db::Claim::Worker)
                     .await?;
-                if claimed == 1 && expired.provisioned {
-                    self.own.close_claimed_roles(&tx, expired.id).await?;
-                }
                 tx.commit().await?;
                 Ok(Some(expired))
             })
@@ -201,8 +194,8 @@ impl Registry {
             *cursor = Cursor::default();
             return Ok(());
         };
-        if expired.provisioned {
-            self.own.retire(&expired.name, expired.id).await?;
+        if expired.provisioned && !self.own.retire(&expired.name, expired.id).await? {
+            return Ok(());
         }
         self.quarantine(&expired, cleanup).await
     }

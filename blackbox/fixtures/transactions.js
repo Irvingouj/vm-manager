@@ -7,6 +7,8 @@
 // name.
 //
 // POST / with JSON { "steps": [ <step>, ... ] }, run one after another:
+// With "returnImmediately": true and a single operation, send a prepared
+// response as soon as its host call settles, even if the call failed.
 //
 //   { "op": "<operation>", "args": { ... },
 //     "save": "<name>",       keep answer.ok.tx under <name>
@@ -144,6 +146,16 @@ async function run(step, kept) {
 globalThis.default = {
   async fetch(request, ctx) {
     const body = await request.json();
+    if (body.returnImmediately) {
+      const response = new Response("host call settled");
+      const [step] = body.steps;
+      try {
+        await env.VM.invoke(step.op, step.args);
+      } catch (_) {
+        // A rejected call also gives the handler a chance to return.
+      }
+      return response;
+    }
     const kept = {};
     const answers = [];
     for (const step of body.steps || []) {

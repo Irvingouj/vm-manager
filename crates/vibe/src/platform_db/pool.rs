@@ -154,6 +154,21 @@ impl Pool {
         Connection::open(&self.config, self.limits.connect).await
     }
 
+    /// One disposable retirement connection, authenticated as the installer.
+    /// Pin name resolution before executing anything in the own database.
+    pub(crate) async fn retirement_target(
+        &self,
+        database: &str,
+        limit: Duration,
+    ) -> Result<Connection, DbError> {
+        let mut config = self.config.clone();
+        config.dbname(database).options(super::startup_options(
+            super::SearchPath::Pinned,
+            Some(limit),
+        ));
+        Connection::open(&config, self.limits.connect).await
+    }
+
     pub(crate) fn new(config: Config, limits: PoolLimits, first: Option<Connection>) -> Self {
         let size = limits.size.max(1);
         let mut idle = Vec::with_capacity(size);

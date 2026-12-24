@@ -369,14 +369,17 @@ pub fn restore(vm: &Vm, name: &str) {
 }
 
 pub fn expire_and_restart(vm: Vm, name: &str) -> Vm {
-    let sql = platform_sql(&vm);
-    let stopped = crate::storage::kill(vm);
-    expire(&sql, name);
-    stopped.start()
+    stop_and_expire(vm, name).start()
 }
 
-/// Move just this Application's deadline while its disposable VM is stopped.
-pub fn expire(sql: &Sql, name: &str) {
+pub fn stop_and_expire(vm: Vm, name: &str) -> crate::storage::Stopped {
+    let sql = platform_sql(&vm);
+    let stopped = crate::storage::kill(vm);
+    set_expiry_in_past(&sql, name, 1);
+    stopped
+}
+
+pub fn set_expiry_in_past(sql: &Sql, name: &str, days_ago: u32) {
     // A schema keeping both instants may enforce their order or distance.
     let deletion_time = if sql
         .value(
@@ -385,17 +388,21 @@ pub fn expire(sql: &Sql, name: &str) {
         )
         .is_some()
     {
-        "deleted_at = now() - interval '31 days',"
+        format!("deleted_at = now() - interval '{} days',", days_ago + 30)
     } else {
-        ""
+        String::new()
     };
     let changed = sql.batch(&format!(
         "UPDATE applications SET {deletion_time}
-         expires_at = now() - interval '1 day'
+         expires_at = now() - interval '{days_ago} days'
          WHERE name={} AND expires_at > now() RETURNING 1",
         literal(name)
     ));
     assert_eq!(changed.len(), 1);
+}
+
+pub fn expire(sql: &Sql, name: &str) {
+    set_expiry_in_past(sql, name, 1);
 }
 
 pub fn restart_after_expiry(vm: Vm, name: &str) -> Vm {

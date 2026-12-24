@@ -24,7 +24,7 @@
 //! it accepts this project's superuser and password on the port the file
 //! names and says its data folder is this project's.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::OpenOptionsExt;
@@ -651,13 +651,14 @@ impl Local {
                 error,
             }));
         }
-        let pwfile = format!("--pwfile={}", password_file.display());
+        let mut pwfile = OsString::from("--pwfile=");
+        pwfile.push(&password_file);
         let args: [&OsStr; 11] = [
             OsStr::new("-D"),
             data.as_os_str(),
             OsStr::new("-U"),
             OsStr::new(SUPERUSER),
-            OsStr::new(&pwfile),
+            pwfile.as_os_str(),
             OsStr::new("--auth=scram-sha-256"),
             OsStr::new("-E"),
             OsStr::new("UTF8"),

@@ -42,6 +42,35 @@ the original name available. These records and private files can continue
 to consume space. Neither a shared Resource nor an external repository is
 a cleanup target.
 
+### Final Change history shipment
+
+The own database can still hold committed changes in `vm.outbox` when
+retention ends. The following protocol was chosen by the agent. On the
+first retirement claim, close all three own database logins. Before
+admitting traffic, sample the database time and highest Application id
+in one statement. In id order, claim Applications already expired at
+that instant and revisit unfinished claims, including those whose database
+is gone. Each transaction locks one Application and rechecks the deadline
+under the same lock used for restoration. A failure to close those logins
+stops startup. The worker handles later expirations.
+
+Hold the Application id's advisory lock on a disposable maintenance
+connection. Check the database owner. Use the installation login to
+connect to the own database, granting it `CONNECT` if necessary, and
+assume the database's platform role in that session. Keep the old roles
+unable to log in. Each turn ships at most one ordinary relay batch. Lock
+the retiring Application by id and name before writing to Change history.
+Check every change id and commit before acknowledging the batch in the
+outbox. Retrying the same ids after a lost reply is safe.
+
+After an empty read, wait for other sessions and prepared transactions
+to leave. Block new connections, then check again for other transactions
+and read the outbox in a fresh snapshot. Only an empty, quiet database
+can be dropped. If interrupted, the worker can admit the installation
+again on its next turn under the same lock. If the database is already
+gone, continue with Version cleanup. A failed shipment leaves the database
+and reservation in place. The original deadline still excludes restoration.
+
 ## Hosted Git expiry (#52)
 
 Step 30 stores the installation's Git namespace and the push records

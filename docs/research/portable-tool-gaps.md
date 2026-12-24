@@ -1,0 +1,244 @@
+# The tool on Linux, macOS and Windows: what remains to port
+
+2026-12-24 · [The tool on Linux, macOS and Windows, installed as an npm package](https://github.com/Irvingouj/vm-manager/issues/40)
+· local source snapshot `8137a94d23a229cec26311a4e585b179bdff7fea`
+
+**Verified** means observed on Linux x64 in this worktree, including the two
+preceding changes. **Read from source** identifies code or a recorded earlier
+experiment. **Not verified** identifies what still needs a run. The links to
+historical runs below come from the original reports. No remote jobs were
+started or inspected for this assessment.
+
+## What a Builder can expect from the evidence
+
+| Target | Read from source | Verified here | Not verified here |
+| --- | --- | --- | --- |
+| `x86_64-unknown-linux-gnu` | `ubuntu-22.04` builds the release tool and checks that the newest required glibc symbol is at most 2.35. | Debug tool, private npm installation, real local requests and Postgres 18.6. | Release build, glibc floor on an older host, published npm installation. |
+| `aarch64-apple-darwin` | `macos-15` builds and tries the archive. [ADR 0024](../adr/0024-each-applications-code-runs-in-a-process-of-its-own.md) records a successful request in [rehearsal 46555053777](https://github.com/Irvingouj/vm-manager/actions/runs/46555053777). | Offline dependency resolution only. | This revision on a Mac, npm installation, complete local loop, CPU enforcement and cleanup. No Intel Mac release target. |
+| `x86_64-pc-windows-msvc` | The private npm fixture names this target. The release matrix omits it. Both engine IPC endpoints reject non-Unix operation. | Offline dependency resolution only. | Native build, installation, standard-user operation, path fallback, process cleanup and CPU enforcement. |
+
+**Read from source.** The [release workflow](../../.github/workflows/release.yml)
+runs on version tags or manual dispatch. Its tool jobs build with `--locked`,
+pack a tar archive and check the checksum command against good and bad sums.
+[The archive trial](../../scripts/try-tool.sh) checks the version, runs
+`vibe new`, installs the generated Application's dependencies, sends
+`vibe request --as outsider /`, then uses a loopback installation for
+`vibe check`. The executable comes from the archive. The trial uses Bash,
+Unix sockets for the additional Postgres and Unix process control.
+[Release policy](../releasing.md) excludes the full gate and install gate.
+The [test scope](../../scripts/test-scope.sh) requires Linux systemd; the
+Linux test command cannot simply be moved to the other runners.
+
+**Not verified — macOS.** The first useful native check is the
+[standalone npm trial](../../scripts/npm-tool/README.md) against an unpacked
+Apple silicon archive. Check that npm preserves executable permissions,
+Node provides `process.execve`, and the selected `darwin-arm64` Postgres
+starts under a standard account. Exercise `dev` shutdown and reset on a
+case-insensitive volume. [ADR 0019](../adr/0019-storage-is-flat-keys-behind-one-backend-interface.md)
+records the local Storage distinction for keys differing only in case.
+
+## Reproduce the Linux evidence
+
+**Verified.** At `149084ae`, the [npm test](../../blackbox/tests/npm_tool.rs)
+installed two local archives offline and, separately, installed only the
+launcher. An [isolated registry](../../blackbox/fixtures/npm_tool_install.mjs)
+on loopback offered metadata for all three targets. npm requested only the
+Linux archive. The installed `vibe --version` matched the package version.
+The [signal test](../../blackbox/fixtures/npm_tool.mjs) sent SIGINT and
+SIGTERM to the launcher PID during a real MCP session and during `dev`
+startup with a controlled Postgres probe. Both exited successfully; the
+launcher group disappeared and the separate probe PID disappeared within
+one second. This used Node 26.15.1, private fixture names and fixture notices.
+
+**Verified.** Before `8137a94d`, a real `vibe request` with byte `0xff` in
+an absolute `TMPDIR` failed with `postgres-failed`. The `initdb` observer
+saw the replacement character in `--pwfile`. After the change it saw the
+original bytes and real `initdb` succeeded. The [regression test](../../blackbox/tests/local_postgres_paths.rs)
+checks that boundary only for arbitrary bytes. In a separate case with
+spaces and Unicode in the project, program and temporary paths, requests
+returned 200 on first start, restart and after reset. The observer saw
+one initialization before reset and a second at reset. It checked modes
+0600/0700 for the password file/parent, removal of the scratch directory,
+and absence of the observed password in stdout, stderr and available
+`vibe.log` and `postgres.log` files. Controlled failure and interruption
+also left no scratch directory or observed local process.
+
+The path run used the cached Linux Postgres 18.6 distribution and disposable
+SDK dependencies prepared offline from the lockfile. With those prerequisites,
+Node and npm on `PATH`, and the repository's build prerequisites available,
+the two separate targeted runs are:
+
+```sh
+nice -n 19 env CARGO_BUILD_JOBS=2 VIBE_TEST_THREADS=1 CARGO_NET_OFFLINE=true \
+  scripts/test-capped.sh npm_tool
+nice -n 19 env CARGO_BUILD_JOBS=2 VIBE_TEST_THREADS=1 CARGO_NET_OFFLINE=true \
+  scripts/test-capped.sh local_postgres_paths local_processes local_postgres_failed local_no_fsync structure_rig
+```
+
+**Verified.** The second run passed 3 + 8 + 6 + 3 + 12 tests. Cargo's offline
+flag covers Cargo only. Supply a local Postgres 18 bin directory via
+`VIBE_TEST_PG_BIN` or ensure the [rig cache](../../blackbox/src/postgres.rs)
+is populated before repeating offline.
+
+## Windows: where Postgres needs a usable path
+
+**Read from source — historical experiment.** The [Postgres study, section 4](local-postgres-without-docker.md)
+records [run 43163614664 at `a506251`](https://github.com/Irvingouj/vm-manager/actions/runs/43163614664).
+Both distributions ran under a Windows standard account with an ASCII
+path. An inherited administrator `LOCALAPPDATA` caused access denial.
+On code page 1252, `Zoë` failed during bootstrap, CJK executable paths
+failed binary discovery and CJK data paths failed opening the password
+file even with ASCII binaries. An 8.3 alias worked under `C:\Users` and
+failed on a volume without short names. The standard-account run and
+the short-name experiment do not establish a working fallback for a
+standard account on a volume without aliases.
+
+**Read from source — current code.**
+
+| Boundary | Existing behavior | Not verified: required Windows evidence |
+| --- | --- | --- |
+| Acquisition | [Downloader](../../crates/vibe/src/tool/local/download.rs) pins zonky 18.6.0 SHA-256 values for Linux and macOS x64/arm64 only. It checks the extracted `bin/postgres`, `initdb` and `pg_ctl`. [Program discovery](../../crates/vibe/src/tool/local/postgres.rs) checks those same unsuffixed names even for `VIBE_LOCAL_POSTGRES_BIN`. | Validate the actual Windows archive, digest, `.exe` layout, DLLs and cold/warm starts. Verify an explicit bin directory works without a download. |
+| User and scratch directories | [Settings](../../crates/vibe/src/config.rs) use XDG/HOME and `TMPDIR` or `/tmp`. [Scratch](../../crates/vibe/src/tool/project_tools.rs) owns the command's temporary files. Preserving native argument bytes fixes the Unix conversion loss. | Obtain the current user's writable location under the actual account. Exercise non-ASCII profile, project and temporary paths separately and together. Check executable, working, data and password paths as seen by Postgres. |
+| State and recovery | [`Local`](../../crates/vibe/src/tool/local/postgres.rs) keeps data under `.vibe/local/postgres`. Recovery authenticates the server and compares `SHOW data_directory` with the canonical project data directory. [Local control](../../crates/vibe/src/tool/local/control.rs) uses `flock`. | With short names unavailable, prove that a private ASCII location is available without elevation. Keep two projects isolated across restart, reset, concurrent commands and crash recovery. Verify another account cannot read credentials or substitute a directory. |
+
+**Not verified.** No generally writable private ASCII root has been established.
+Do not assume a drive root, a shared temporary folder, 8.3 aliases, a UTF-8
+system code page or a change to machine policy. A proposed fallback needs
+tests for access denial and reparse points, explicit cleanup ownership and
+a clear failure when no safe location exists. [The contract](../../blackbox/CONTRACT.md)
+currently confines writes to the user's folder, project and temporary
+directory. Moving durable state outside those locations changes that promise.
+
+## Process lifetime, engine and native dependencies
+
+**Read from source.**
+
+- [Signals](../../crates/vibe/src/signals.rs), [tool children](../../crates/vibe/src/tool/child.rs)
+  and [Postgres shutdown](../../crates/vibe/src/tool/local/postgres.rs)
+  use Unix signals, process groups and child reaping. The [npm launcher](../../scripts/npm-tool/vibe.mjs)
+  uses `process.execve` on Unix and `spawnSync` on Windows. Windows needs
+  separate checks for console Ctrl+C, closing MCP stdin, launcher death,
+  timeouts and surviving descendants, including a running database.
+- [The parent](../../crates/vibe/src/engine_processes/spawn.rs) creates two
+  Unix socket pairs. [The engine](../../crates/engine/src/child.rs) uses
+  inherited stdin/stdout as duplex HTTP/2 channels. Their non-Unix paths
+  return `SpawnError::Other` and `EngineProcessError::Unsupported`.
+  ADR 0024 proposes named pipes. The port must preserve channel ownership,
+  cancellation and shutdown. The [resident memory and swap reader](../../crates/vibe/src/engine_processes/memory.rs)
+  returns `None` outside Linux.
+- [Disk](../../crates/vibe/src/disk.rs), [local file traversal](../../crates/vibe/src/tool/local/walk.rs)
+  and [Storage](../../crates/vibe/src/storage/directory.rs) use Unix modes,
+  file identity, descriptor-relative operations and extended attributes.
+  [`rustix` 1.1.6](https://docs.rs/crate/rustix/1.1.6/source/src/lib.rs)
+  excludes its public `fs` and `process` modules on Windows. Access control,
+  atomic writes and link confinement need equivalent guarantees.
+- [The engine](../../crates/engine/src/local.rs) supplies the CPU budget.
+  The vendored [watchdog](../../vendor/openworkers-runtime-v8/src/security/cpu_enforcer.rs)
+  and [timer](../../vendor/openworkers-runtime-v8/src/security/cpu_timer.rs)
+  include Windows `GetThreadTimes`. A clock-read failure can leave the
+  current turn uncut. The [earlier execution-core study](execution-core-on-three-platforms.md)
+  reports 52.7–68.7 ms for a 50 ms Windows budget in a prototype
+  ([patched run](https://github.com/Irvingouj/vm-manager/actions/runs/43143637239),
+  [final run](https://github.com/Irvingouj/vm-manager/actions/runs/43144318280)).
+  **Not verified:** the current native engine on macOS and Windows.
+  The Linux follow-up below checks the reason for termination and recovery.
+
+**Verified — offline preflight.** Rust 1.99.1 reported only
+`x86_64-unknown-linux-gnu` installed. For each triple in the first table:
+
+```sh
+rustc --print cfg --target "$target"
+cargo tree --offline --locked -p vibe --target "$target" --prefix none
+```
+
+The foreign configurations reported family `unix`, OS `macos`, and
+family `windows`, environment `msvc`, respectively.
+All three graphs resolved `pg_query` 18.1.0, `openworkers-v8` 152.2.0 and
+`rustix` 1.1.6; Windows also resolved `windows-sys` 0.61.2.
+**Read from source:** the cached build scripts for
+[`pg_query`](https://docs.rs/crate/pg_query/18.1.0/source/build.rs) and
+[`openworkers-v8`](https://docs.rs/crate/openworkers-v8/152.2.0/source/build.rs)
+contain MSVC include selection and Windows-specific V8 library selection,
+respectively. **Not verified:** foreign compilation, libclang and native
+linker setup, V8 archive availability and runtime loading. Resolving a
+dependency graph runs none of these steps.
+
+## Follow-up after the snapshot: installed command and local loop
+
+**Verified on Linux x64.** The [extended installation check](../../blackbox/fixtures/npm_tool_install.mjs)
+traced the top-level-only install's npm entry point for `new`, two requests,
+`local reset` and a third request. The [trial](../../scripts/npm-tool/local-loop.mjs)
+used the generated SDK, locally prepared dependencies and cached Postgres
+18.6. All three requests returned 200 and greeted `outsider`. The Postgres
+system identifier stayed the same across restart, changed at reset and
+stayed at the new value on the last request. The test found no surviving
+processes or scratch directories. It also checked cleanup with missing
+Postgres and missing project dependencies.
+
+**Not verified:** running the [same trial](../../scripts/npm-tool/README.md)
+on macOS or Windows. The Linux process check uses `/proc`; native checks
+for surviving processes are still needed on those systems.
+
+## CPU limit through the installed command
+
+**Verified on Linux x64 glibc only.** Starting from `8f8a75b3`, the
+[standalone trial](../../scripts/npm-tool/local-loop.mjs) ran with the
+debug tool (0.1.10), Node 26.15.1, cached Postgres 18.6 and local
+dependencies matching the lockfile. The Linux trace saw all eight calls
+through the npm entry point. After the original five calls, the trial
+kept the reset database and ran the [same Application](../../blackbox/fixtures/npm_cpu.ts)
+three times as `outsider` with `request-cpu` set to 100 ms:
+
+| Request | Observation |
+| --- | --- |
+| `/busy` | 500, `x-vm-limit: cpu`, `limits: [{"limit":"cpu","operation":null,"times":1}]`. |
+| `/wait` | 200 `waited`. The handler requested an 800 ms timer and checked that more than 100 ms elapsed inside the handler. |
+| `/healthy` | 200 `healthy outsider`. Both successful requests had no limit header and empty `limits`. |
+
+**Read from source.** The busy loop stops at a 600 ms wall-clock deadline
+or 30 million iterations, whichever comes first. Those bounds and the
+timer duration were chosen by the agent. Each `request` starts a separate
+local run. This trial measures neither the exact CPU time consumed nor
+watchdog overshoot. The [standalone instructions](../../scripts/npm-tool/README.md)
+require a working native tool and Postgres on the target host.
+
+**Verified on Linux x64 glibc only — one development server.** The
+[Linux test](../../blackbox/tests/npm_tool.rs) also used the offline
+two-archive installation to create a separate project and start `vibe dev`.
+`/proc/<pid>/exe` resolved inside the installed Linux package. After choosing
+`outsider` through the browser fixture, one listener returned 500 with
+`x-vm-limit: cpu`, then 200 `waited` and 200 `healthy outsider` without
+that header. SIGINT ended the service with exit code zero. The rig found
+no surviving processes by its environment and directory checks within
+one second. This verifies recovery on the same service. Engine process
+identity across those requests was not observed.
+
+The targeted run used a prebuilt debug `vibe` and the existing Postgres
+directory set in `VIBE_TEST_PG_BIN`:
+
+```sh
+CARGO_BUILD_JOBS=2 VIBE_TEST_THREADS=1 CARGO_NET_OFFLINE=true \
+  nice -n 19 scripts/test-capped.sh npm_tool structure_rig limits_local
+```
+
+## Git availability in the installed tool
+
+**Read from source.** The [deployment test](../../blackbox/tests/deploy_git.rs)
+restricts `PATH` for the directly built program. The [npm test](../../blackbox/tests/npm_tool.rs)
+uses the same `path_without_git` helper for the installed launcher. It
+checks the path at the npm entry point and in the running Linux development
+server. The host still supplies npm and archive tools for trial setup.
+The [cold-cache instructions](../../scripts/npm-tool/README.md) keep
+Postgres available to the rig while the local commands receive its
+absolute directory separately.
+
+**Verified on Linux x64 glibc only, following `2e3cbb32`.** With
+`VIBE_TEST_PG_BIN` unset, Postgres 18.6 on the rig's `PATH` and an empty
+XDG cache, the eight calls and the single `dev` session above passed
+with only Node 26.15.1 on the installed tool's `PATH`. The rig created
+no `vm-blackbox` cache. After `dev` stopped, the same installed tool
+signed in to a disposable loopback installation and tried to deploy
+the same project without any approval flags. It exited 1 with
+`git-missing`. The signed-in Builder's API lookup returned 404.
+This checks Git discovery on the Builder's machine. Hosted Git, upload
+confirmation and the server's Git dependencies were not exercised.

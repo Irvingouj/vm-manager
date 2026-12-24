@@ -110,6 +110,8 @@ mod migrate;
 mod problem;
 mod provision;
 mod relay;
+mod retirement;
+pub(crate) use retirement::Claim;
 mod structure;
 
 #[cfg(test)]

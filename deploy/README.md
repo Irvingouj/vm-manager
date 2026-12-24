@@ -439,6 +439,16 @@ and isolating linked records. If the name stays reserved, check the
 platform logs and ask the DBA to investigate open sessions, database
 ownership and role permissions. Leave the reserved names and roles intact.
 
+Before dropping an own database the worker ships outstanding Change
+history in batches. The installation login needs to connect to that
+database under the server's authentication rules. A failed shipment or
+an unresolved prepared transaction keeps the name reserved. After a
+restart the platform closes the old roles of unfinished retirements
+and Applications that expired during downtime before serving traffic.
+Allow one transaction per affected Application. If startup fails at this step, check the
+installation role's permissions and the recorded database owner with
+the DBA. Do not re-enable the old logins or discard the outbox.
+
 Budget for retained databases and Versions, plus ongoing space for
 isolated records and private files after expiry. This includes historical
 rows and sealed Secrets in the platform database. The Operation log follows

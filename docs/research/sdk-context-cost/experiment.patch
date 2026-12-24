@@ -1,0 +1,184 @@
+diff --git i/blackbox/tests/sdk_context_cost.rs w/blackbox/tests/sdk_context_cost.rs
+index 77974174..78e0fdf0 100644
+--- i/blackbox/tests/sdk_context_cost.rs
++++ w/blackbox/tests/sdk_context_cost.rs
+@@ -1,18 +1,21 @@
+ //! End-to-end GET latency, including the fresh context and the HTTP round trip.
+ //! Run explicitly with `--ignored --nocapture` inside scripts/test-scope.sh.
+
+-use std::time::Instant;
++use std::io::Write;
++use std::process::Command;
++use std::time::{Duration, Instant};
+
+ use blackbox::Vm;
+ use blackbox::people::ann;
+-use blackbox::sdk::{TSCONFIG, TempProject};
++use blackbox::program::run_to_exit;
++use blackbox::sdk::{TOOLING_TIMEOUT, TSCONFIG, TempProject, repository_root};
+
+ const RAW: &str = r#"globalThis.default = { fetch() { return new Response("ok"); } };"#;
+ const PAIRS: usize = 21;
+
+-fn sdk_bundle() -> String {
++fn sdk_project() -> TempProject {
+     let project = TempProject::new("context-cost");
+-    let result = project
++    project
+         .write("tsconfig.json", TSCONFIG)
+         .write("src/db/schema.ts", "export {};")
+         .write(
+@@ -25,20 +28,97 @@ export default defineManifest({ name: "sdk-cost", description: "Context timing."
+             r#"import { defineApp } from "@vm/sdk";
+ import manifest from "../manifest.ts";
+ export default defineApp(manifest, { fetch() { return new Response("ok"); } });"#,
+-        )
+-        .bundle();
++        );
++    project
++}
++
++fn sdk_bundle(project: &TempProject) -> String {
++    let result = project.bundle();
+     assert_eq!(result.code, Some(0), "{}", result.describe());
+     result.stdout
+ }
+
+-fn get_ms(vm: &Vm, app: &str) -> f64 {
++fn get_duration(vm: &Vm, app: &str) -> Duration {
+     let request = vm.request(app, "/").as_user(&ann());
+     let start = Instant::now();
+     let response = request.send();
+-    let ms = start.elapsed().as_secs_f64() * 1000.0;
++    let elapsed = start.elapsed();
+     assert_eq!(response.status, 200, "{}", response.describe());
+     assert_eq!(response.body(), b"ok");
+-    ms
++    elapsed
++}
++
++fn get_ms(vm: &Vm, app: &str) -> f64 {
++    get_duration(vm, app).as_secs_f64() * 1000.0
++}
++
++fn whitespace_bundle(project: &TempProject) -> String {
++    let root = repository_root();
++    let mut command = Command::new("node");
++    command
++        .current_dir(&root)
++        .args(["sdk/tooling/main.js", "bundle"])
++        .arg(project.path("").strip_prefix(&root).unwrap())
++        .env("VM_COST_WHITESPACE", "1");
++    let result = run_to_exit(command, TOOLING_TIMEOUT).unwrap();
++    assert!(
++        result.status.is_some_and(|s| s.success()),
++        "{}",
++        result.stderr
++    );
++    result.stdout
++}
++
++#[test]
++fn compare_whitespace_cost() {
++    let Some(path) = std::env::var_os("VM_COST_CSV") else {
++        return;
++    };
++    assert!(std::env::var_os("VM_COST_WHITESPACE").is_none());
++    let project = sdk_project();
++    let ordinary = sdk_bundle(&project);
++    let candidate = whitespace_bundle(&project);
++    assert!(
++        candidate.len() < ordinary.len(),
++        "candidate {} bytes, ordinary {} bytes",
++        candidate.len(),
++        ordinary.len()
++    );
++
++    let mut csv = std::io::BufWriter::new(std::fs::File::create_new(path).unwrap());
++    writeln!(csv, "phase,triplet,position,app,bytes,ns").unwrap();
++    let vm = Vm::with_stand_in(&[]);
++    let apps = [
++        ("raw-cost", RAW),
++        ("sdk-cost", &ordinary),
++        ("candidate-cost", &candidate),
++    ];
++    for (app, bundle) in apps {
++        vm.install(app, bundle);
++    }
++    let orders = [
++        [0, 1, 2],
++        [0, 2, 1],
++        [1, 0, 2],
++        [1, 2, 0],
++        [2, 0, 1],
++        [2, 1, 0],
++    ];
++    for (phase, cycles) in [("warmup", 1), ("measured", 4)] {
++        for triplet in 0..cycles * orders.len() {
++            for (position, index) in orders[triplet % orders.len()].into_iter().enumerate() {
++                let (app, bundle) = apps[index];
++                let ns = get_duration(&vm, app).as_nanos();
++                writeln!(
++                    csv,
++                    "{phase},{triplet},{position},{app},{},{ns}",
++                    bundle.len()
++                )
++                .unwrap();
++            }
++        }
++    }
++    csv.flush().unwrap();
+ }
+
+ fn report(label: &str, mut samples: [f64; PAIRS]) {
+@@ -51,7 +131,7 @@ fn report(label: &str, mut samples: [f64; PAIRS]) {
+ #[test]
+ #[ignore = "manual timing probe; no latency threshold"]
+ fn fresh_context_with_and_without_the_sdk() {
+-    let sdk = sdk_bundle();
++    let sdk = sdk_bundle(&sdk_project());
+     println!("Bundle bytes: raw {}, SDK {}", RAW.len(), sdk.len());
+     let vm = Vm::with_stand_in(&[]);
+     vm.install("raw-cost", RAW);
+diff --git i/sdk/src/tooling/bundle.ts w/sdk/src/tooling/bundle.ts
+index a69275cc..1362ba79 100644
+--- i/sdk/src/tooling/bundle.ts
++++ w/sdk/src/tooling/bundle.ts
+@@ -86,7 +86,7 @@ export function entrySource(project: string): string {
+ /**
+  * Builds the project in `project`. Answers `{ bundle }` (the script's text)
+  * or `{ error }` (`{ reason: "build-failed", message, errors: [{ file, line, message }] }`).
+- * `minify` is for measuring; the tooling's command does not minify. With
++ * `minify` is for measuring; the command leaves minification off by default. With
+  * `map`, the bundle's source map is written to that file (blackbox/CONTRACT.md,
+  * "A Version is made only of a bundle that loads: The SDK"): the bundle is
+  * the same text, with no comment that names the map, and its `sources` are
+@@ -102,6 +102,7 @@ export async function bundleProject(
+     const result = await build({
+       ...BUILD,
+       minify,
++      ...(process.env.VM_COST_WHITESPACE === "1" ? { minifyWhitespace: true } : {}),
+       ...(map === undefined ? {} : { sourcemap: "external" as const, outfile: path.join(root, "vm-bundle.js") }),
+       absWorkingDir: root,
+       ...(existsSync(tsconfig) ? { tsconfig } : {}),
+diff --git i/sdk/tooling/bundle.js w/sdk/tooling/bundle.js
+index e33885b8..a3851a94 100644
+--- i/sdk/tooling/bundle.js
++++ w/sdk/tooling/bundle.js
+@@ -65,7 +65,7 @@ export function entrySource(project) {
+ /**
+  * Builds the project in `project`. Answers `{ bundle }` (the script's text)
+  * or `{ error }` (`{ reason: "build-failed", message, errors: [{ file, line, message }] }`).
+- * `minify` is for measuring; the tooling's command does not minify. With
++ * `minify` is for measuring; the command leaves minification off by default. With
+  * `map`, the bundle's source map is written to that file (blackbox/CONTRACT.md,
+  * "A Version is made only of a bundle that loads: The SDK"): the bundle is
+  * the same text, with no comment that names the map, and its `sources` are
+@@ -78,6 +78,7 @@ export async function bundleProject(project, { minify = false, map } = {}) {
+         const result = await build({
+             ...BUILD,
+             minify,
++            ...(process.env.VM_COST_WHITESPACE === "1" ? { minifyWhitespace: true } : {}),
+             ...(map === undefined ? {} : { sourcemap: "external", outfile: path.join(root, "vm-bundle.js") }),
+             absWorkingDir: root,
+             ...(existsSync(tsconfig) ? { tsconfig } : {}),

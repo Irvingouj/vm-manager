@@ -559,7 +559,16 @@ impl Courier {
             serve_all(shipping, marks, asked, reads);
             return Ok(true);
         };
-        within("writing change_history", self.write_batch(route, &rows)).await?;
+        within(
+            "writing change_history",
+            self.write_batch(
+                route.known.number,
+                &route.application,
+                Destination::Serving,
+                &rows,
+            ),
+        )
+        .await?;
         within(
             "deleting what was shipped from the outbox",
             delete_batch(client, &ids),
@@ -613,33 +622,98 @@ impl Courier {
         })
     }
 
+    /// One retirement turn. Even after a successful acknowledgment, wait
+    /// for a later empty read before fencing connections and dropping.
+    pub(super) async fn drain_once(
+        &self,
+        client: &Client,
+        number: i64,
+        application: &ApplicationName,
+    ) -> Result<Drain, DbError> {
+        // Join the same fair queue as ordinary shipments. A busy relay
+        // must not starve retirement, or hold the worker past its turn.
+        let _turn = tokio::time::timeout(STEP_TIMEOUT, self.turns.acquire())
+            .await
+            .map_err(|_| DbError::timed_out("waiting for retirement shipment", STEP_TIMEOUT))?
+            .map_err(|_| DbError::closed())?;
+        let (ids, rows) = read_batch(client).await?;
+        match (ids, rows) {
+            (None, None) => Ok(Drain::Empty),
+            (Some(ids), Some(rows)) => {
+                // Commit before acknowledging. If either reply is lost the
+                // same ids can safely be offered to WRITE_BATCH again.
+                self.write_batch(number, application, Destination::Retiring(&ids), &rows)
+                    .await?;
+                delete_batch(client, &ids).await?;
+                Ok(Drain::Retry)
+            }
+            _ => Err(DbError::unexpected("incomplete retirement shipment")),
+        }
+    }
+
     /// One batch in one transaction of the platform database, with no
     /// savepoint: its rows share one `xmin`.
-    async fn write_batch(&self, route: &Route, rows: &str) -> Result<(), DbError> {
+    async fn write_batch(
+        &self,
+        number: i64,
+        application: &ApplicationName,
+        destination: Destination<'_>,
+        rows: &str,
+    ) -> Result<(), DbError> {
         let settings = crate::platform_db::statement_timeout(STEP_TIMEOUT);
         self.platform
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
                 transaction.batch_execute(settings.sql()).await?;
-                let destination = transaction
+                let locked = transaction
                     .query_opt(
                         "SELECT id FROM applications
-                          WHERE id = $1 AND name = $2 AND NOT retiring
+                          WHERE id = $1 AND name = $2 AND retiring = $3
                           FOR SHARE",
-                        &[&route.known.number, &route.application.as_str()],
+                        &[
+                            &number,
+                            &application.as_str(),
+                            &matches!(destination, Destination::Retiring(_)),
+                        ],
                     )
                     .await?;
-                if destination.is_none() {
-                    return Err(DbError::unexpected("retired Change history destination"));
+                if locked.is_none() {
+                    return Err(DbError::unexpected("Change history destination changed"));
                 }
                 transaction
-                    .execute(WRITE_BATCH, &[&route.application.as_str(), &rows])
+                    .execute(WRITE_BATCH, &[&application.as_str(), &rows])
                     .await?;
+                if let Destination::Retiring(ids) = destination {
+                    // A conflict is expected after a lost acknowledgment.
+                    // Check every id before discarding its last local copy.
+                    let missing = transaction
+                        .query_opt(
+                            "SELECT i.id FROM unnest($2::bigint[]) AS i(id)
+                          WHERE NOT EXISTS (SELECT FROM change_history h
+                                             WHERE h.application = $1 AND h.id = i.id)
+                          LIMIT 1",
+                            &[&application.as_str(), &ids],
+                        )
+                        .await?;
+                    if missing.is_some() {
+                        return Err(DbError::unexpected("incomplete Change history write"));
+                    }
+                }
                 transaction.commit().await.map_err(DbError::from)
             })
             .await
     }
+}
+
+enum Destination<'a> {
+    Serving,
+    Retiring(&'a [i64]),
+}
+
+pub(super) enum Drain {
+    Empty,
+    Retry,
 }
 
 /// Every request counted in `asked` and every read counted in `reads` is
@@ -654,7 +728,7 @@ fn serve_all(shipping: &Shipping, marks: &mut Marks, asked: u64, reads: u64) {
 }
 
 /// The mark: the greatest id in the outbox now; `None` when it is empty.
-async fn read_mark(client: &Client) -> Result<Option<i64>, DbError> {
+pub(super) async fn read_mark(client: &Client) -> Result<Option<i64>, DbError> {
     client
         .query_one(MARK, &[])
         .await

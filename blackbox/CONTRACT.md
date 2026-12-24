@@ -4639,7 +4639,7 @@ Each of these ends **that request** with the fixed `500`: the program serves on,
 ### What this does not close
 
 - **A native the code cannot interrupt** still runs to its own end: a derivation within the PBKDF2 bound (about a second), a digest of a 64 MiB buffer. One engine thread serves several requests, and they wait while it runs. The bounds above keep each such call short; a limit on what one request may take of a thread in all is the ticket "Limits per request".
-- **Memory the engine does not count**: a `WebAssembly.Memory` (up to what the engine allows for one, and any number of them), what the engine keeps outside its heap for compiled code and regular expressions, and what the host queues for timers a loop sets without yielding. These are bounded by the request's CPU and time limits and, together for an Application, by its engine process's memory limit ("Each Application's code runs in a process of its own: The memory limit"); a bound for one request is the ticket "Limits per request" ("allocates without bound").
+- **Memory the engine does not count**: a `WebAssembly.Memory` (up to what the engine allows for one, and any number of them) and what the engine keeps outside its heap for code compiled from WebAssembly. These are bounded by the request's CPU and time limits and, together for an Application, by its engine process's memory limit ("Each Application's code runs in a process of its own: The memory limit"); why a request has no bound of its own for them is in "Limits per request: Memory that stays the engine process's". What the host queues for timers a loop sets without yielding is bounded for one request ("Limits per request: What the engine process holds for a request beside its memory is bounded").
 - **The limits themselves** (64 MiB of heap, the CPU and time limits) are fixed numbers of the program, as before; setting them is the ticket "Limits per request".
 - A bug in the engine itself (V8) that an argument can reach is outside what this section can promise; the walk above would find one that a plain call provokes.
 
@@ -5299,7 +5299,7 @@ A bundle that does not load is refused with `422`, nothing changed: no Version i
 
 ## Limits per request (ticket: Limits per request)
 
-What one request may use has a number, each number has a default, and a Platform administrator changes it while the installation runs. A request that passes a limit is ended, or the call that passed it is refused, the User is told which limit it was, and the Application's logs say so. This chapter is built in stages; "Still to come in this ticket" at its end lists what the later stages add, and the ticket is closed when that list is empty.
+What one request may use has a number, each number has a default, and a Platform administrator changes it while the installation runs. A request that passes a limit is ended, or the call that passed it is refused, the User is told which limit it was, and the Application's logs say so.
 
 It builds on "What the log records per request" (the fixed `500`), "What an Application is handed", "Operations on a shared database" (a statement's limits), "A host call's arguments are bounded: The bounds", "Logs, on the platform's API", "Outbound calls: The list" (a list an administrator writes while the program runs) and "A write whose answer is lost".
 
@@ -5455,7 +5455,10 @@ From outside the order of two moments cannot be chosen. So what depends on an or
 
 ### An Application's share of the operations under way
 
-- **The program runs at most 256 operations at once** on databases and Storage Resources (a statement outside a transaction, a read of `history`, a Storage operation; from the moment it is decided until its Operation log entry is complete). An operation that finds no place waits up to 5 seconds, then is not run: `{ error: { kind: "unavailable" } }`, no Operation log entry, and the program's log has `operations-busy` ("When a request ends, what it left under way is ended" has its members). A statement in a transaction holds no place of these: its transaction's connection bounds it. (This bound was the program's from the first operation on a shared database and was stated nowhere.)
+- **The program runs at most 256 operations at once** on databases and Storage Resources (a statement outside a transaction, a read of `history`, a Storage operation; from the moment it is decided until its Operation log entry is complete). An operation that finds no place waits up to 5 seconds, then is not run: `{ error: { kind: "unavailable" } }`, no Operation log entry, and the program's log has `operations-busy` ("When a request ends, what it left under way is ended" has its members). A statement in a transaction holds no place of these: its transaction's connection bounds it.
+- **A read of `history` that waits for a shipment holds no place while it waits**, either in the program or in its Application's share (chosen by the agent). The 64 shipment waits per own database and the read's single 10-second deadline still apply. Even with all 64 waits occupied, writes and plain statements of that Application and statements of another Application can finish while shipping is blocked.
+- **Outstanding history reads** have a separate bound, including their Operation log writes: 512 for the program and 128 for one Application (chosen by the agent, allowing a second group of 64 to wait for shipment places). A further read is answered `unavailable` before it starts, with no Operation log entry and an `operations-busy` record. One Application at this bound leaves room for another Application to read its own history.
+- Check authority before waiting. Write the read's one Operation log entry before the wait. After shipment, acquire the usual places for the query, check that the request is still authorized to proceed and hold the places through completion of the entry. A read of the own database requires no Resource Grant. Cancellation, failed shipment, timeout or failure to obtain a place completes the existing entry as failed and releases any places held. This is an exception to the absence of an entry when no place is available.
 - **One Application's share of them is 64**, a cap as the other shares are. An operation that would pass its Application's share waits up to 5 seconds for a place of the share, holding none of the program's meanwhile, and is then answered as above, `unavailable` with no entry; the program's log has `share-full` with `what` `operations` (one, then none for a minute) and no `operations-busy` for it. One that waits for a place of the share when its request ends stops waiting at once, as for the program's places, and is as one that found none: not run, no entry, `share-full`. The entry of a refused call, which the program writes beside the answer ("The Operation log"), takes a place of the 256 for its write and none of the share: a refusal's entry is not lost because its Application is busy.
 - What a test shows: Application A has 64 statements under way (each waiting in the database: on its shared databases and its own database, as many as their connections take, the others waiting for a connection); its 65th, a statement that would end at once, is `unavailable` after about 5 seconds with no entry, and `share-full` `operations` is in the log; a statement of Application B meanwhile is answered at once. Four Applications at their share fill the 256, and a fifth's statement is `unavailable` after about 5 seconds with `operations-busy`.
 
@@ -5482,6 +5485,30 @@ From outside the order of two moments cannot be chosen. So what depends on an or
 - **A response within `response-size` is served whole whatever the limit is set to**, made whole or streamed: with `response-size` 64 (its most) and `request-memory` 128, a body of exactly 64 MiB the code made whole is answered `200` with every byte, and one of a byte more is `response-size`. (The boundary's bound on one message, 64 MiB, is not a second bound on a response.)
 - What a test shows, under `request-memory` 512 and `response-size` 1: three requests at once that each make a buffer of 510 MiB, fill it, and answer it whole are each answered `500` `response-size`, and their engine process is the same process afterwards (with the copy, a fourth 510 MiB passed the process's 2 GiB and ended it: `application-process-ended`, `memory`).
 
+### What the engine process holds for a request beside its memory is bounded
+
+A request's memory has its limit (`request-memory`: its heap, and its buffers). Until this stage a request could make its Application's engine process hold more beside them, without bound but the process's own 2 GiB: what the host queues for it while its code does not yield, and texts copied out of the engine. Past the 2 GiB the process ends and takes every request of the Application in flight with it ("Each Application's code runs in a process of its own: The memory limit"). From this stage on each of these has a bound of its own, for one request, held in the host (a native called directly, past the glue, meets the same bound):
+
+- **A request has at most 10,000 timers pending at once** (chosen by the agent): set by `setTimeout` or `setInterval` and neither fired (a timeout) nor cleared. The call that would make one more throws a `RangeError` whose message names the bound, and sets nothing; the timers pending go on, and when one has fired or been cleared the next call is served. An interval is one timer for as long as it is set. An id names one timer: a native called directly that sets a timer under an id that is pending replaces that timer and makes no second one.
+- **A timer cleared is given back where it is cleared**, not when its time would have come: code that sets a timer and clears it a million times in one turn is served, and its engine process holds nothing more at the end than at the start. **Clearing what is no timer** (an id never given, one that fired, one cleared before, a million of them in one turn) does nothing and keeps nothing.
+- **A read of a stream** that is not one of the request's open streams, or of one that has a read under way (asked and not yet answered), is refused where it is asked and the host keeps nothing for it: the promise of the read rejects, as before, and the native called directly throws or gives its callback the error. So a request has at most one read under way for each stream it has open, and those are bounded themselves ("Storage: Bounds"). A read asked after the one before it was answered is a read like any other.
+- **A stream ends once.** After its end or its error, a further chunk, end or error given to it is refused (the native throws, or answers that it did not take it) and kept nowhere. **The text of a stream's error** is read to at most 16,384 bytes, cut at a character's boundary. (No User and no record is shown that text: what a test can hold is that the engine process keeps nothing of it.)
+- At most 64 stream reads can await their callbacks, including reads of streams already cancelled (chosen by the agent). A further native read throws a `RangeError` until a callback has returned its place.
+- **A request has at most 16,384 host calls whose answer its code has not been given yet** (chosen by the agent): allowed, refused and failed alike, since each waits its turn to be answered. The call that would be one more is not made: it fails with a `RangeError` (thrown by the native; through the interfaces an Application is handed, the rejection of the call's promise), it has no `host-call` record and no Operation log entry, and it is not one of the request's calls ("One request's calls, in all"). Code that awaits its calls never meets it: of calls made together 1,024 are taken and the others are refused `limit` `calls` ("A host call's arguments are bounded: The bounds"), and it is those refusals, not yet handed to the code, that count here, so the 16,385th call of one turn is the first to fail this way. When the answers have been handed over, the next call is served as any other. Calls that wait cost the engine process about 7 KiB each (measured on a debug build: about 110 MiB for 16,384), a refused one as much as one under way, since each is an exchange with the program, which writes its record.
+- **Whatever the code asks of the host in one turn, what waits for the host is bounded**: every queue between the code and the host has a number, and the call that would pass it throws a `RangeError` (`vendor/VENDORED.md` lists each queue, its number and what bounds it). No count of calls made in one turn without yielding makes the engine process hold memory in proportion to it, other than the code's own values in its heap.
+- **The engine process gives back what its requests freed.** What a request's work took in its engine process beside its heap (its calls waiting, its records, its bodies on the way) is free when the request has ended and, within 10 seconds of that (chosen by the agent), the system's again: an engine process's resident memory does not stay where its largest requests left it. (Until this stage the allocator kept freed memory for each engine thread and gave it back to nobody: measured, a request of 16,000 calls made together left about 80 MiB behind on the thread that ran it, and eight such requests, one for each thread, left the process at about 670 MiB for as long as it lived, counted against its 2 GiB.) On macOS, where only the local run exists, nothing is done for it: the system's allocator there is another.
+- **A text is read out of the engine to its bound, never whole to be cut afterwards**: a line the code prints, by `console` or by the console's native itself, to the 65,536 bytes of "One line of the program's log is bounded" (a character more, to know that it was cut); an error that ends a request (thrown by the handler, or the rejection of the promise it returned) or a load (thrown at the top of the module, a script that does not compile), its message and its stack together, to the 16,384 bytes of an `uncaught` record. An error whose message is 16 MiB has its record, cut and marked `"truncated": true`, as one of 20,000 bytes has; printing a line of 32 MiB or throwing such an error costs the engine process the text the code made, in the request's heap, and a copy of the bound.
+- **A name the host reads** where a call names what it is for (a binding's name and its command) is at most 1 KiB, as the other names are ("A native that copies what it is given"); past it the call throws a `TypeError` or `RangeError` and nothing is copied. A name within the bound that names nothing is answered as before.
+- The memory tests measure the engine process as in "The memory limit". Each request tries one workload: a million timers set (10,000 accepted), a million set and cleared, a million clears of unknown ids, a million reads of a missing stream, a 1 MiB error given seventeen times to each of sixteen streams, nine 32 MiB lines handed to the console's native, or 20,000 host calls made together. The stream and console inputs are just large enough to exceed 256 MiB if retained in full. The request is served or ended by its own limits, the engine process survives, and memory rises by at most 256 MiB and returns to within 64 MiB of the starting point.
+- Five successive requests of 20,000 calls must leave the process within 64 MiB of its starting point 15 seconds after the last. The 256 MiB bound applies to one request; consecutive requests can overlap the ten seconds allowed for returning freed memory. Separate tests check that another request of the same Application is served alongside bounded workloads, that 10,000 timeouts all fire, that timeouts run in order and that intervals can be cleared inside their own callbacks.
+
+### Memory that stays the engine process's
+
+- **A `WebAssembly.Memory`, and the code the engine compiles from WebAssembly, are not counted to a request.** They stay bounded as they were: by the request's CPU and time limits and, for all of an Application's requests together, by its engine process's 2 GiB ("Each Application's code runs in a process of its own: The memory limit"). Code that grows and fills WebAssembly memory without end is ended with its engine process, and the Application's other requests under way at that moment with it: each is answered the fixed `500` with `x-vm-limit: memory`, no other Application is touched, and the Application's next request is served in a fresh process.
+- **Why a request has no bound of its own there** (chosen by the agent, from measurements on the engine in use, V8 15.2; the product's side of it is the issue "A request's WebAssembly memory is bounded only with its whole Application"): the engine gives an embedder no count and no bound of one request's WebAssembly memory. None of its statistics for a request moves when such a memory is made, grown or written; the allocator that counts a request's buffers is not asked for it; the heap's limit is not reached by it; the engine's own bound is on one memory (4 GiB) and not on their number or their sum, and a memory costs nothing until it is written. The one number that moves is the process's resident memory, which cannot be told apart between the requests that share the process. Counting it for one request means replacing the allocator of pages inside the engine, which the engine as it is distributed does not let an embedder do.
+- **What else the engine keeps outside a request's heap**, measured: compiled WebAssembly, about 80 MiB for each second of CPU spent compiling (so about 160 MiB with the default `request-cpu`), given back when the request ends; a regular expression, however deep it backtracks, and JavaScript's own compiled functions are in the heap and counted.
+- So of "Memory the engine does not count" ("No argument and no native of the runtime lets an Application stop the program: What this does not close") what remains is WebAssembly's memory and compiled code, with the bound above; what the host queued for timers is bounded for one request ("What the engine process holds for a request beside its memory is bounded").
+
 ### The local run
 
 - `vibe dev` and `vibe request` run with the defaults, or with what the project's `vibe.dev.json` says: `"limits": { "<name>": <value>, ... }` (optional; the names, ranges and units of the table), so that a Builder runs the project under the limits of the installation it is for (`vibe limits` prints them). A file whose `limits` is not that shape, names no limit or gives a value outside the range: `test-users-file`, as any other fault of the file.
@@ -5506,12 +5533,9 @@ From outside the order of two moments cannot be chosen. So what depends on an or
 - "What an Application is handed" (what the code prints), "Logs" ("the program's log still has every record", "as it was", "every record, unchanged") and "What the boundary does not change for a request" ("No line is lost on the way"): a `printed` record's `message` and an `uncaught` record's `error` are cut at their bounds, with `truncated`.
 - "The Dashboard for Platform administrators: The installation": the limits.
 - "The platform's API": `/v1/limits` and `/v1/limits/<name>`.
-
-### Still to come in this ticket
-
-Each is a later stage of this chapter, written here before it is built:
-
-- The runtime's own queues (timers, cleared timers, stream reads, the scheduler's channels) and the memory the engine does not count: `WebAssembly.Memory`, and a text that is copied out of the engine before it is cut (an uncaught error's message, and a line the code hands the console's native itself instead of `console`: one copy of the text in the Application's own engine process, which "One line of the program's log is bounded" does not promise away).
+- "No argument and no native of the runtime lets an Application stop the program: What this does not close", "Memory the engine does not count": what the host queues for timers has a bound for one request; a `WebAssembly.Memory` and compiled WebAssembly stay the engine process's ("Memory that stays the engine process's"). It is changed in place.
+- "No argument and no native of the runtime lets an Application stop the program" ("A native that copies what it is given": a name is at most 1 KiB): a binding's name and its command are names too.
+- "Storage: Bounds" and the streams of a response's body: a stream ends once, and the text of its error is at most 16,384 bytes.
 
 ## Application Secrets: use a named credential on an approved outbound call
 
@@ -6185,3 +6209,127 @@ address from service immediately (ADR 0016) leaves the name reserved.
   cleanup retries. Repeat this check before name release, even after an
   interrupted cleanup dropped the database. Leave unrelated roles and
   active Applications alone.
+- On restart, close all three old logins again before continuing a
+  retirement, even when the database has already gone and a later cleanup
+  batch is blocked. Never reopen an old login to ship Change history.
+- Before readiness, also claim Applications whose deadlines passed while
+  the installation was stopped. Use one database time and an upper bound
+  on Application ids for the startup scan. A busy first database cannot
+  defer closing the other expired logins. Serialize the claim with restore
+  under the Application lock. Leave unexpired Applications restorable.
+  Final shipment must work with the installation's ordinary PostgreSQL
+  `LOGIN CREATEDB CREATEROLE NOSUPERUSER` role.
+- Deletion cancels an in-flight `history` read while it waits for
+  shipment, waits for an operation place or reads Change history. Finish
+  its original Operation log entry without returning changes. Expiry
+  and reuse of the name must leave the old history isolated, the old
+  database removed and the replacement able to read its own changes.
+- Before dropping a provisioned own database, finish shipping committed
+  `vm.outbox` changes, including writes still in flight at expiry. Use
+  bounded batches and the immutable Application id. A failed shipment
+  leaves its unsent changes in the own database, the name reserved and
+  restoration forbidden. Retrying a committed batch after interruption
+  must leave one copy of each change. Quarantine the shipped rows with
+  the same expired id; a replacement has none of them. Resume cleanup
+  when the database was dropped but the reply was lost.
+
+## The tool as a local npm package
+
+Local rehearsal only, chosen by the agent for “The tool on Linux, macOS
+and Windows, installed as an npm package”. No release files change. From
+any directory, `node scripts/npm-tool/pack.mjs INPUT OUTPUT` takes a trusted
+unpacked tool directory (`vibe`, or `vibe.exe` on Windows, `LICENSE` and
+`THIRD-PARTY-LICENSES`) and a new output directory. It checks the native
+program's first `--version` line against the repository's vibe package,
+and refuses a failed probe, wrong version or missing file with a diagnostic,
+nonzero exit and no output packages. Ignore unrelated input files.
+
+Make two private npm tarballs, `tool.tgz` and `native.tgz`. The former
+exposes `vibe` and names all native packages as exact-version optional
+dependencies. The latter carries the host program and both licence files.
+Fixture names only: `@vibe-local/tool` and `@vibe-local/tool-<os>-<cpu>`.
+Use npm `os` and `cpu` constraints for linux-x64 (also `libc: ["glibc"]`),
+darwin-arm64 and win32-x64. These are packaging targets, not support claims.
+Use no install scripts or downloads. Keep npm offline with disposable home,
+configuration and cache, without credentials.
+
+In an empty disposable project (including spaces and non-ASCII characters),
+one offline npm install of both local archives with scripts disabled gives
+a working `node_modules/.bin/vibe`. Forward arguments literally, inherit
+standard streams and working directory and preserve the exit status.
+Select only the host package at the wrapper's version. A missing or
+mismatched package or unsupported host fails clearly without trying a
+global `vibe` or downloading anything.
+
+Also install just the top-level package into a second empty project. Use
+an isolated cache and a disposable loopback registry as the only network
+exception: npm resolves and installs the host dependency itself. Check
+the installed tool runs. On Linux, sending SIGINT or SIGTERM to the
+launcher PID alone must reach the native command, including long-running
+`dev` and `mcp` invocations. Preserve its termination and leave no
+launcher or native process behind. Check Ctrl+C semantics separately
+on Windows before claiming support there.
+
+## The private Postgres password file on Unix
+
+For the local loop, pass the actual path of the private password file
+to `initdb`, preserving every byte of an absolute `TMPDIR` even when
+it is not UTF-8. Keep the password in a private file in the command's
+private temporary directory. Do not print it in command output or logs.
+Remove it after initialization, including on failure and interruption.
+The project's data directory, restart and reset rules stay the same.
+This checks the Postgres boundary; it does not promise arbitrary byte
+paths for JavaScript tooling or an ASCII fallback on Windows.
+
+### A local loop through the installed npm command
+
+After installing the launcher alone in the disposable loopback trial,
+run `node scripts/npm-tool/local-loop.mjs INSTALL PG_BIN MODULES`.
+`INSTALL` is the temporary project containing the installed command;
+`PG_BIN` names a local Postgres 18 and `MODULES` the locked workspace
+dependencies already available on this host. Use no downloads or install
+hooks. Fail clearly if a prerequisite is missing. Use only the installed
+`INSTALL/node_modules/.bin/vibe` (its npm shim on Windows), never a global
+command or the original build, for all eight calls:
+
+1. Create a starter Application in a fresh temporary path with spaces and
+   Unicode. Use its bundled SDK and the supplied dependencies.
+2. Request `/` as `outsider` twice. Check for two successful greetings
+   and distinct request IDs with the same initialized database.
+3. Run `local reset`, verify the database was recreated, then request `/`
+   again and check the greeting.
+4. In the same disposable Application, set `request-cpu` to 100 ms and
+   run three more `request --json` commands as `outsider`. A finite busy
+   handler must return 500 with `x-vm-limit: cpu` and one `cpu` limit
+   record. A timer wait lasting longer than the budget and a healthy
+   follow-up must each return their expected 200 body with no limit.
+   Keep the reset database throughout. These separate commands check
+   recovery across local runs, without asserting engine process reuse.
+   The budget and 30-second command timeout were chosen by the agent.
+
+On Linux also start one installed `vibe dev` and choose `outsider` in
+the browser. Repeat `/busy`, `/wait` and `/healthy` on that listener
+under the same budget. Check the CPU refusal by status and header,
+both successful bodies and the absence of a limit header on success.
+Stop the service with SIGINT, require exit zero and check for surviving
+processes. This checks continuity of the service only.
+
+In the Linux npm test, give the installed commands in both runs a
+`PATH` containing only Node. Keep npm installation and SDK extraction
+outside that restriction. After stopping `dev`, use the same installed
+command and project with a disposable local installation and a signed-in
+Builder. With Git still unavailable, `deploy --json` must exit 1 with
+`git-missing` and leave the Application absent. No source upload or
+data-loss approval is given. Keep Postgres discovery offline throughout.
+
+Check for a stopped Postgres after each run. Remove the trial's scratch
+and project directories on success and failure. The Linux rig also checks
+for surviving processes. Leave the original version-only trial available
+without local-loop prerequisites.
+
+The npm tool test uses the rig's Postgres discovery order: an explicit
+`VIBE_TEST_PG_BIN` (an invalid override is an error), a matching Postgres
+on `PATH` or in a standard installation directory, then the existing
+unpacked cache. Stop there without creating a cache or downloading.
+The test must run by itself with a cold cache and only Postgres 18 on
+`PATH`, regardless of which other test files have run.
