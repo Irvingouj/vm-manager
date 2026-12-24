@@ -13,7 +13,7 @@ use rustix::process::{Signal, pidfd_send_signal};
 
 use super::chain::{ProcessChain, SessionGroups, VerifiedProcesses};
 use super::process::ProcessHandle;
-use super::{CLEANUP_WAIT, POLL, PROCESS_APPEAR_WAIT};
+use super::{CLEANUP_WAIT, CLI_STOP_WAIT, POLL, PROCESS_APPEAR_WAIT};
 
 pub(super) struct KillGuard {
     sessions: Vec<VerifiedProcesses>,
@@ -50,13 +50,32 @@ impl KillGuard {
     pub(super) fn session(&self, index: usize) -> &VerifiedProcesses {
         self.sessions.get(index).expect("a verified session")
     }
+}
 
-    pub(super) fn stop_cli(&self, index: usize) {
-        let cli = &self.session(index).cli;
-        pidfd_send_signal(&cli.pidfd, Signal::STOP).unwrap_or_else(|error| {
-            panic!("cannot stop session {index}'s CLI child with SIGSTOP via its pidfd: {error}")
-        });
-    }
+/// Stops the real verified CLI through its pidfd and waits bounded for the
+/// kernel to show it stopped. `what` names the check; `context` carries any
+/// caller diagnostics appended to failures.
+pub(super) fn stop_cli_and_wait_stopped(cli: &ProcessHandle, what: &str, context: &str) {
+    let context = if context.is_empty() {
+        String::new()
+    } else {
+        format!("; {context}")
+    };
+    pidfd_send_signal(&cli.pidfd, Signal::STOP).unwrap_or_else(|error| {
+        panic!(
+            "cannot stop the verified CLI child {} with SIGSTOP via its pidfd: {error}{context}",
+            cli.id.pid
+        )
+    });
+    wait::within(CLI_STOP_WAIT, POLL, || {
+        cli.stopped().then_some(()).ok_or(())
+    })
+    .unwrap_or_else(|()| {
+        panic!(
+            "the verified CLI child {} did not show stopped within {CLI_STOP_WAIT:?} ({what}){context}",
+            cli.id.pid
+        )
+    });
 }
 
 impl Drop for KillGuard {

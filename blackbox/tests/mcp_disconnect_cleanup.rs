@@ -22,12 +22,15 @@
 //!   no public switch or deterministic timing trigger. The public misinvoked
 //!   guard scenario covers refusal without signalling, while the cancellation
 //!   path remains code-review-only coverage.
-//! - Supervisor failures that cannot be induced through public behavior
-//!   (a lost/truncated/invalid terminal completion record, a supervisor
-//!   killed mid-protocol, or a cleanup wait timing out) have no product test
-//!   switch or unsafe hook. They remain review-only coverage; the public
-//!   controls here cover failed managed commands, normal exit, two sessions,
-//!   and a released browser.
+//! - Killing a verified supervisor through its pidfd while the connected RPC is
+//!   in flight or while EOF cleanup is due is covered below: the call must be
+//!   an explicit failure (never success) and EOF must exit nonzero with no
+//!   owned process left. Supervisor failures that cannot be selectively
+//!   injected through public behavior (a truncated/invalid terminal record,
+//!   start failure, or a cleanup wait timing out) have no product test switch
+//!   or unsafe hook and remain review-only coverage; the public controls here
+//!   cover failed managed commands, normal exit, two sessions, and a released
+//!   browser.
 
 #![cfg(target_os = "linux")]
 
@@ -66,7 +69,7 @@ use rustix::process::{Signal, pidfd_send_signal};
 use serde_json::json;
 
 use chain::VerifiedProcesses;
-use cleanup::{DevCleanupGuard, KillGuard, SpawnedGuard};
+use cleanup::{DevCleanupGuard, KillGuard, SpawnedGuard, stop_cli_and_wait_stopped};
 use process::{
     ProcSnapshot, ProcStat, ProcessHandle, ProcessId, cmdline_args, find_mcp_cli_child, open_pidfd,
     open_postgres_backends, open_same_executable_descendants, open_verified_process, read_pid,
@@ -99,6 +102,9 @@ const CLEANUP_WAIT: Duration = Duration::from_secs(5);
 /// Above the 50 s grace `vibe mcp` gives `vibe dev` after TERM.
 const STOPPED_DEV_MCP_EXIT_WAIT: Duration = Duration::from_secs(70);
 const STOPPED_DEV_CLEANUP_WAIT: Duration = Duration::from_secs(20);
+/// Signal 15 (SIGTERM) is bit 14 (0x4000) in a Linux `/proc/<pid>/status`
+/// pending-signal mask (`ShdPnd` or `SigPnd`).
+const SIGTERM_PENDING_BIT: u64 = 1 << 14;
 
 // ---------------------------------------------------------------------------
 // Scenario tests
@@ -130,12 +136,10 @@ fn eof_ends_a_stopped_checks_nested_process_group_and_spares_another_session() {
 
     // The stopped CLI cannot run the project command's own TERM cleanup.
     // Only session A is stopped; session B stays the concurrent control.
-    guard.stop_cli(a);
-    wait::until(
+    stop_cli_and_wait_stopped(
+        &guard.session(a).cli,
         "session A's CLI child to be stopped",
-        CLI_STOP_WAIT,
-        POLL,
-        || guard.session(a).cli.stopped().then_some(()),
+        "",
     );
     if let Some(supervisor) = &guard.session(a).supervisor {
         assert!(
@@ -281,12 +285,10 @@ fn a_stopped_checks_owned_processes_are_exit_ready_when_the_mcp_session_exits() 
 
     send_check(&mut client, &project.dir);
     let a = guard.verify_session(client.pid(), &records, &shell, &sleep, None);
-    guard.stop_cli(a);
-    wait::until(
+    stop_cli_and_wait_stopped(
+        &guard.session(a).cli,
         "the stopped session's CLI child to be stopped",
-        CLI_STOP_WAIT,
-        POLL,
-        || guard.session(a).cli.stopped().then_some(()),
+        "",
     );
     if let Some(supervisor) = &guard.session(a).supervisor {
         assert!(
@@ -543,6 +545,217 @@ fn a_managed_linux_mcp_session_has_a_verified_supervisor_between_mcp_and_cli() {
         run.code.is_some(),
         "the MCP session did not exit within {MCP_EXIT_WAIT:?} after EOF during a managed check; {}",
         run.describe()
+    );
+}
+
+/// Killing the already-verified per-command supervisor through its pidfd
+/// while the check's CLI/node/child are running must make the in-flight
+/// tools/call return an explicit failure result (not success or a fabricated
+/// completion record), leave the session usable via ping, then exit cleanly
+/// with no owned process left.
+#[test]
+fn killing_the_verified_supervisor_fails_the_connected_call_and_keeps_the_session_usable() {
+    let (_vm, machine) = signed_in();
+    let project = local_project(&machine, "mcp-supervisor-kill-rpc", &[]);
+    let records = session_dir(&machine, "supervisor-kill-rpc");
+    let mut client = start_client(&machine, &records);
+    let shell = fs::canonicalize("/bin/sh").expect("/bin/sh canonicalizes");
+    let sleep = fs::canonicalize("/bin/sleep").expect("/bin/sleep canonicalizes");
+    let mut guard = KillGuard::new();
+
+    send_check(&mut client, &project.dir);
+    let a = guard.verify_session(client.pid(), &records, &shell, &sleep, None);
+    {
+        let session = guard.session(a);
+        let supervisor = verified_supervisor(session, "before the connected call fails");
+        assert!(
+            session.cli.running()
+                && session.node.running()
+                && session.child.running()
+                && supervisor.running(),
+            "expected the CLI, node, child and verified supervisor running before the kill: {}",
+            session.state_summary()
+        );
+        kill_verified_supervisor(session, "while the connected call is in flight");
+    }
+
+    let reply = client.read(MCP_EXIT_WAIT);
+    assert_eq!(reply["id"], 2, "{reply}");
+    let failed = command_json(&reply["result"], true);
+    assert_eq!(
+        failed["error"]["reason"], "failed",
+        "expected an explicit failure command result, not success or a fabricated outcome: {failed}"
+    );
+    let message = failed["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("process cleanup could not be confirmed"),
+        "expected the explicit unconfirmed-cleanup failure message, got {failed}"
+    );
+    assert!(
+        failed.get("ok").is_none(),
+        "a killed supervisor's failure must not fabricate a successful command result: {failed}"
+    );
+    assert!(
+        !reply
+            .to_string()
+            .bytes()
+            .any(|byte| byte.is_ascii_control() && !matches!(byte, b'\n' | b'\r' | b'\t')),
+        "expected no private control bytes in the failure reply: {reply}"
+    );
+
+    client.ping();
+    let run = client.close_input().wait(MCP_EXIT_WAIT);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "expected the session to exit cleanly after the failed connected call and ping; {}",
+        run.describe()
+    );
+    assert_eq!(
+        run.stdout.lines().count(),
+        3,
+        "expected only the initialize, failed call and ping replies on stdout; {}",
+        run.describe()
+    );
+    for line in run.stdout.lines() {
+        let record: serde_json::Value =
+            serde_json::from_str(line).expect("MCP stdout carries only JSON-RPC records");
+        assert_eq!(record["jsonrpc"], "2.0", "{record}");
+        assert!(record.get("id").is_some(), "{record}");
+    }
+    assert!(
+        !run.stdout
+            .bytes()
+            .chain(run.stderr.bytes())
+            .any(|byte| byte.is_ascii_control() && !matches!(byte, b'\n' | b'\r' | b'\t')),
+        "expected no private control bytes in MCP output or standard error: {}",
+        run.describe()
+    );
+    let gone = wait::eventually_every(NESTED_CLEANUP_WAIT, POLL, || guard.session(a).all_gone());
+    assert!(
+        gone,
+        "after the killed supervisor's failure and clean session exit, owned processes were still running after {NESTED_CLEANUP_WAIT:?}: {}",
+        guard.session(a).state_summary()
+    );
+}
+
+/// Killing the already-verified per-command supervisor through its pidfd
+/// while the check's CLI/node/child are running, then immediately closing
+/// MCP input, must exit the session nonzero on the unconfirmed cleanup (never
+/// success or a fake command reply) and leave no owned process within a
+/// bounded wait.
+#[test]
+fn killing_the_verified_supervisor_during_eof_cleanup_exits_nonzero_without_fake_success() {
+    let (_vm, machine) = signed_in();
+    let project = local_project(&machine, "mcp-supervisor-kill-eof", &[]);
+    let records = session_dir(&machine, "supervisor-kill-eof");
+    let mut client = start_client(&machine, &records);
+    let shell = fs::canonicalize("/bin/sh").expect("/bin/sh canonicalizes");
+    let sleep = fs::canonicalize("/bin/sleep").expect("/bin/sleep canonicalizes");
+    let mut guard = KillGuard::new();
+
+    send_check(&mut client, &project.dir);
+    let a = guard.verify_session(client.pid(), &records, &shell, &sleep, None);
+    {
+        let session = guard.session(a);
+        let supervisor = verified_supervisor(session, "before stopping the CLI for EOF cleanup");
+        assert!(
+            session.cli.running()
+                && session.node.running()
+                && session.child.running()
+                && supervisor.running(),
+            "expected the CLI, node, child and verified supervisor running before stopping the CLI: {}",
+            session.state_summary()
+        );
+    }
+    stop_cli_and_wait_stopped(
+        &guard.session(a).cli,
+        "the verified CLI child to be stopped before EOF cleanup",
+        "",
+    );
+    {
+        let session = guard.session(a);
+        let supervisor =
+            verified_supervisor(session, "after stopping the CLI before closing MCP input");
+        assert!(
+            session.node.running()
+                && session.child.running()
+                && supervisor.running()
+                && !supervisor.stopped(),
+            "expected node, child and supervisor still running (only the CLI stopped) before EOF and the supervisor kill: {}",
+            session.state_summary()
+        );
+        let initial = read_cli_pending_signals(&session.cli, "before closing MCP input");
+        assert!(
+            !initial.sigterm_pending(),
+            "expected no SIGTERM pending initially in the verified stopped CLI child {} before MCP EOF, got {}",
+            session.cli.id.pid,
+            initial.masks()
+        );
+    }
+
+    // Close MCP input first: MCP processes EOF, shutdown sends the supervisor
+    // its stop request, and the supervisor sends SIGTERM to the stopped CLI.
+    // Wait for the kernel's pending-SIGTERM bit before killing the supervisor;
+    // cleanup then cannot confirm completion.
+    let running = client.close_input();
+    let pending = wait_for_cli_sigterm_pending(
+        &guard.session(a).cli,
+        "after MCP EOF shutdown sent SIGTERM to the stopped CLI",
+        CLI_STOP_WAIT,
+    );
+    assert!(
+        pending.sigterm_pending(),
+        "expected SIGTERM pending in the verified stopped CLI child {} after MCP EOF, got {}",
+        guard.session(a).cli.id.pid,
+        pending.masks()
+    );
+    {
+        let session = guard.session(a);
+        let supervisor =
+            verified_supervisor(session, "after SIGTERM became pending on the stopped CLI");
+        assert!(
+            session.node.running() && session.child.running() && supervisor.running(),
+            "expected node, child and supervisor still running when the EOF shutdown reached the stopped CLI: {}",
+            session.state_summary()
+        );
+        kill_verified_supervisor(session, "after the EOF shutdown reached the stopped CLI");
+    }
+
+    let run = running.wait(MCP_EXIT_WAIT);
+    assert!(
+        matches!(run.code, Some(code) if code != 0),
+        "expected the MCP session to exit nonzero on unconfirmed EOF cleanup after killing its supervisor; {}",
+        run.describe()
+    );
+    assert_eq!(
+        run.stdout.lines().count(),
+        1,
+        "expected no tool reply or fake success output after the supervisor was killed and EOF closed; {}",
+        run.describe()
+    );
+    let line = run
+        .stdout
+        .lines()
+        .next()
+        .expect("the initialized session's reply");
+    let record: serde_json::Value =
+        serde_json::from_str(line).expect("MCP stdout carries only JSON-RPC records");
+    assert_eq!(record["jsonrpc"], "2.0", "{record}");
+    assert_eq!(record["id"], 1, "{record}");
+    assert!(
+        !run.stdout
+            .bytes()
+            .chain(run.stderr.bytes())
+            .any(|byte| byte.is_ascii_control() && !matches!(byte, b'\n' | b'\r' | b'\t')),
+        "expected no private control bytes in MCP output or standard error: {}",
+        run.describe()
+    );
+    let gone = wait::eventually_every(NESTED_CLEANUP_WAIT, POLL, || guard.session(a).all_gone());
+    assert!(
+        gone,
+        "after the killed supervisor's nonzero EOF exit, owned processes were still running after {NESTED_CLEANUP_WAIT:?}: {}",
+        guard.session(a).state_summary()
     );
 }
 
@@ -1025,6 +1238,132 @@ fn start_client(machine: &Machine, records: &Path) -> Client {
     client
 }
 
+/// The verified per-command supervisor of one session, or a clear panic.
+fn verified_supervisor<'a>(session: &'a VerifiedProcesses, phase: &str) -> &'a ProcessHandle {
+    let supervisor = session.supervisor.as_ref().unwrap_or_else(|| {
+        panic!(
+            "expected a verified supervisor in the managed chain {phase}: {}",
+            session.state_summary()
+        )
+    });
+    assert!(
+        supervisor.running(),
+        "expected the verified supervisor {} still running {phase}: {}",
+        supervisor.id.pid,
+        session.state_summary()
+    );
+    supervisor
+}
+
+/// Kills the already-verified supervisor through its pidfd (never a raw PID).
+fn kill_verified_supervisor(session: &VerifiedProcesses, phase: &str) {
+    let supervisor = verified_supervisor(session, phase);
+    pidfd_send_signal(&supervisor.pidfd, Signal::KILL).unwrap_or_else(|error| {
+        panic!(
+            "cannot kill the verified supervisor {} through its pidfd {phase}: {error}; {}",
+            supervisor.id.pid,
+            session.state_summary()
+        )
+    });
+}
+
+/// The pending-signal masks read from a verified stopped CLI's status file.
+struct CliPendingSignals {
+    shared: u64,
+    private: u64,
+}
+
+impl CliPendingSignals {
+    fn sigterm_pending(&self) -> bool {
+        (self.shared | self.private) & SIGTERM_PENDING_BIT != 0
+    }
+
+    fn masks(&self) -> String {
+        format!(
+            "ShdPnd={:#018x}, SigPnd={:#018x}",
+            self.shared, self.private
+        )
+    }
+}
+
+/// Re-verifies the stopped CLI's identity (pid, start time and stopped state)
+/// around reading `/proc/<pid>/status`.
+fn verify_stopped_cli_identity(cli: &ProcessHandle, phase: &str) {
+    let stat = ProcStat::read(cli.id.pid).unwrap_or_else(|| {
+        panic!(
+            "expected the verified stopped CLI child {} to remain present {phase}",
+            cli.id.pid
+        )
+    });
+    assert_eq!(
+        stat.started, cli.id.started,
+        "expected the verified stopped CLI child {} identity (started {}) unchanged {phase}, found started {}",
+        cli.id.pid, cli.id.started, stat.started
+    );
+    assert!(
+        stat.stopped(),
+        "expected the verified CLI child {} still stopped {phase}, found state {:?}",
+        cli.id.pid,
+        stat.state
+    );
+}
+
+fn read_cli_pending_signals(cli: &ProcessHandle, phase: &str) -> CliPendingSignals {
+    verify_stopped_cli_identity(cli, phase);
+    let path = format!("/proc/{}/status", cli.id.pid);
+    let text = fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!(
+            "cannot read {path} of the verified stopped CLI child {} {phase}: {error}",
+            cli.id.pid
+        )
+    });
+    let parse = |field: &str| -> u64 {
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(field))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{path} has no {field} line for the verified stopped CLI child {} {phase}",
+                    cli.id.pid
+                )
+            });
+        let mask = line.strip_prefix(field).unwrap_or_default().trim();
+        u64::from_str_radix(mask, 16).unwrap_or_else(|error| {
+            panic!(
+                "{path} has a malformed {field} mask {mask:?} for the verified stopped CLI child {} {phase}: {error}",
+                cli.id.pid
+            )
+        })
+    };
+    let signals = CliPendingSignals {
+        shared: parse("ShdPnd:"),
+        private: parse("SigPnd:"),
+    };
+    verify_stopped_cli_identity(cli, phase);
+    signals
+}
+
+fn wait_for_cli_sigterm_pending(
+    cli: &ProcessHandle,
+    phase: &str,
+    limit: Duration,
+) -> CliPendingSignals {
+    wait::within(limit, POLL, || {
+        let signals = read_cli_pending_signals(cli, phase);
+        if signals.sigterm_pending() {
+            Ok(signals)
+        } else {
+            Err(signals.masks())
+        }
+    })
+    .unwrap_or_else(|seen| {
+        panic!(
+            "expected SIGTERM pending (bit 14, {SIGTERM_PENDING_BIT:#06x}) in the verified stopped CLI child {} {phase} within {limit:?}; last {seen}",
+            cli.id.pid
+        )
+    })
+}
+
 fn send_check(client: &mut Client, project: &Path) {
     let project = project.to_str().expect("project path is UTF-8");
     client.send(
@@ -1311,25 +1650,12 @@ impl StoppedDevFixture {
 
     fn stop_cli(&self) {
         let postgres_summary = self.postgres_summary();
-        let cli_snapshot_pid = self.cleanup.handle(self.cli_index).id.pid;
         let cli = self.cleanup.handle(self.cli_index);
-        pidfd_send_signal(&cli.pidfd, Signal::STOP).unwrap_or_else(|error| {
-            panic!(
-                "cannot stop the verified CLI child {cli_snapshot_pid} with SIGSTOP via its pidfd: {error}; {postgres_summary}"
-            )
-        });
-        wait::within(CLI_STOP_WAIT, POLL, || {
-            self.cleanup
-                .handle(self.cli_index)
-                .stopped()
-                .then_some(())
-                .ok_or(())
-        })
-        .unwrap_or_else(|()| {
-            panic!(
-                "the verified CLI child {cli_snapshot_pid} did not show stopped within {CLI_STOP_WAIT:?}; {postgres_summary}"
-            )
-        });
+        stop_cli_and_wait_stopped(
+            cli,
+            "the stopped dev fixture's real CLI child",
+            postgres_summary,
+        );
         if let Some(index) = self.supervisor_index {
             let supervisor = self.cleanup.handle(index);
             assert!(
