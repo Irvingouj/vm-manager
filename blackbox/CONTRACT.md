@@ -5913,3 +5913,55 @@ Choices made by the agent for this ticket:
   can give the caller `503` despite a durable `allowed` and its snapshot.
   A disconnect after the read or a later failure writing local project
   files cannot undo a commit. Never label a committed observation `failed`.
+
+## Git hosting: an Application's source lives on the platform
+
+### Hosted source, chosen by the agent
+
+- `vibe deploy` and `vibe push` each require `--allow-source-upload` for
+  this invocation. Otherwise exit 3, `source-upload-confirmation-required`,
+  before creating an Application or publishing anything. Ask the Builder
+  to approve sending the whole repository history reachable from the
+  selected commit, including deleted files and files outside a project
+  subdirectory. Identify the destination installation, Application and
+  audience (Contributors for hosted source). Send no other refs or objects.
+  This applies at the repository root too. Neither `--allow-data-loss` nor
+  `--allow-source-upload` answers the other question.
+- `vibe deploy` keeps the existing local checks, including the data-loss
+  question, before publishing any source. After those checks and creation
+  of a missing Application, push the exact checked commit before submitting
+  the Version. A failed push stops deployment. A push that succeeded stays
+  recorded even if a later step fails. A Version's `git_commit` remains
+  retrievable after subsequent pushes and a restart.
+- `vibe clone <name> <directory> [--json]` checks out the latest hosted
+  source in a new directory. Never overwrite an existing directory.
+  `vibe push <name> [--project <directory>] [--allow-source-upload] [--json]` publishes the
+  committed HEAD without deploying. Both use the tool's existing sign-in
+  and installation connection settings. On success exit 0; JSON includes
+  `application` and `git_commit`. A Contributor on another machine can
+  clone, install dependencies, edit, commit and deploy the same Application.
+- `vibe pushes <name> [--json]` returns the latest 50 successful pushes,
+  newest first: `{ "application": "...", "pushes": [
+  { "git_commit": "...", "pushed_by": "<user id>", "pushed_at": "<RFC 3339>" }
+  ] }`. Attribute the push to the signed-in User even when both author and
+  committer say otherwise. Refused writes add no success and change no refs.
+- Recheck Contributor standing for every hosted read and write, including
+  discovery and history. Sharing alone gives no source access. For a
+  signed-in User with only shared access the commands refuse with exit 3
+  and `not-a-contributor`. A removed Contributor loses access immediately.
+  Apply the tool's existing sign-in refusals. Never expose a credential in
+  output, logs, process arguments, Git configuration or a remote URL.
+- Git uses bounded input, output, time and concurrent work. End and reap
+  owned processes on cancellation or timeout. Ignore hooks, ambient
+  credentials and URL rewrites. Never push to a project's configured remote.
+  Preserve the deployment confirmation and sign-in rules through MCP.
+- Key hosted source by the Application's persistent identity. Deletion
+  prevents access during retention; restoration returns the same repository.
+  A new Application reusing the name cannot inherit it. Lifecycle cleanup
+  applies only to hosted source and never changes an external repository.
+- A legacy Version sent with a SHA alone has unverified source. Only
+  platform verification of the exact pushed commit for that Application
+  can attach a verified source location to a new deployment. A request's
+  assertion is insufficient. This says nothing about how the bundle was
+  built. An external destination requires explicit per-Application binding
+  to an administrator-approved target and separate Git authentication.
