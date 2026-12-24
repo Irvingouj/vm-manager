@@ -152,10 +152,12 @@ pub(super) struct Statement<'a> {
 /// Why the transaction's key, or a transaction's begin, could not be had.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Exchange {
-    /// The connection failed before the server answered anything: probably
-    /// closed while idle.
+    /// The connection closed before any reply to the host's setup.
     #[error("the connection failed before the server answered")]
     Stale,
+    /// Only an explicit begin can replace this session within its deadline.
+    #[error("the server closed the session before answering the begin")]
+    Shutdown,
     /// The server answered with an error (its SQLSTATE is not read).
     #[error("the server answered with an error")]
     Refused,
@@ -481,7 +483,7 @@ impl Connection {
                             ..self.ended(Err(Failure::Unavailable), None, Left::Closed)
                         };
                     }
-                    Ok(Err(Exchange::Failed | Exchange::Refused | Exchange::TimedOut)) | Err(_) => {
+                    Ok(Err(_)) | Err(_) => {
                         return self.ended(Err(Failure::Unavailable), None, Left::Closed);
                     }
                 };
@@ -661,7 +663,7 @@ impl Connection {
     }
 
     /// Begins a transaction that stays open (blackbox/CONTRACT.md,
-    /// "Transactions"), within `limit`: `BEGIN` with its level and
+    /// "Transactions"), by `deadline`: `BEGIN` with its level and
     /// isolation, and the host's first statement, which sets the label. On
     /// an own database (a key, and a label with an actor) the identity is
     /// attached too, as in [`Connection::operate`]: it is transaction-local,
@@ -670,7 +672,7 @@ impl Connection {
     pub(super) async fn begin_transaction(
         &mut self,
         begin: &Begin<'_>,
-        limit: Duration,
+        deadline: Instant,
     ) -> Result<(), Exchange> {
         let exchange = async {
             let mut out = BytesMut::new();
@@ -719,7 +721,7 @@ impl Connection {
                 _ => Err(Exchange::Failed),
             }
         };
-        timeout(limit, exchange)
+        timeout_at(deadline, exchange)
             .await
             .map_err(|_| Exchange::TimedOut)?
     }
@@ -749,19 +751,34 @@ impl Connection {
             .map_err(|_| Exchange::Failed)?
     }
 
+    /// Postgres can send a final ErrorResponse before closing an idle socket.
+    /// Only recognize it before the first setup reply, while no Application
+    /// statement or transaction ending has been sent.
+    async fn setup_reply(&mut self, heard: &mut Heard) -> Result<Incoming, Exchange> {
+        let incoming = match self.receive(MAX_MESSAGE).await {
+            Ok(incoming) => incoming,
+            Err(_) if *heard == Heard::Nothing => return Err(Exchange::Stale),
+            Err(_) => return Err(Exchange::Failed),
+        };
+        if *heard == Heard::Nothing
+            && let Incoming::Message(Message::ErrorResponse(body)) = &incoming
+            && matches!(
+                error_code(body).as_deref(),
+                Some("57P01" | "57P02" | "57P04" | "57P05")
+            )
+        {
+            return Err(Exchange::Shutdown);
+        }
+        *heard = Heard::Something;
+        Ok(incoming)
+    }
+
     /// Reads the answer to statements of the host's own, up to the Sync:
     /// the transaction status, or `Failed` if any of them failed.
-    async fn host_answer(&mut self, heard: Heard) -> Result<u8, Exchange> {
-        let mut answered = heard == Heard::Something;
+    async fn host_answer(&mut self, mut heard: Heard) -> Result<u8, Exchange> {
         let mut failed = false;
         loop {
-            let incoming = match self.receive(MAX_MESSAGE).await {
-                Ok(incoming) => incoming,
-                Err(_) if !answered => return Err(Exchange::Stale),
-                Err(_) => return Err(Exchange::Failed),
-            };
-            answered = true;
-            match incoming {
+            match self.setup_reply(&mut heard).await? {
                 Incoming::Message(Message::ReadyForQuery(body)) if !failed => {
                     return Ok(body.status());
                 }
@@ -854,17 +871,11 @@ impl Connection {
         encode_keyed_begin(level, isolation, label, &mut out).map_err(|_| Exchange::Failed)?;
         frontend::flush(&mut out);
         self.send(&mut out).await.map_err(|_| Exchange::Stale)?;
-        let mut answered = false;
+        let mut heard = Heard::Nothing;
         let mut completed = 0_u8;
         let mut key = None;
         loop {
-            let incoming = match self.receive(MAX_MESSAGE).await {
-                Ok(incoming) => incoming,
-                Err(_) if !answered => return Err(Exchange::Stale),
-                Err(_) => return Err(Exchange::Failed),
-            };
-            answered = true;
-            match incoming {
+            match self.setup_reply(&mut heard).await? {
                 Incoming::Message(
                     Message::ParseComplete
                     | Message::BindComplete

@@ -305,10 +305,12 @@ impl Database {
             Ok(authorized) => authorized,
             Err(decision) => return decision,
         };
-        let reserved =
-            in_flight
-                .transactions
-                .reserve(authorized.target().name(), begin.actor, begin.access);
+        let reserved = in_flight.transactions.reserve(
+            &self.shared.operations,
+            authorized.target().name(),
+            begin.actor,
+            begin.access,
+        );
         let made = match reserved {
             transaction::Reserved::Made(made) => made,
             // The request ended meanwhile.
@@ -319,7 +321,7 @@ impl Database {
                         .await
                 });
             }
-            transaction::Reserved::NoRandomness => {
+            transaction::Reserved::ProgramFull | transaction::Reserved::NoRandomness => {
                 return self.shared.run_authorized(authorized, |work| async move {
                     work.failed_unsent(Failed::unavailable()).await
                 });
@@ -331,6 +333,7 @@ impl Database {
         };
         let work = authorized.into_audit();
         let opened = transaction::Opened {
+            _place: made.place,
             id: made.id,
             in_flight: work.in_flight,
             actor: begin.actor,

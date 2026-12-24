@@ -15,4 +15,4 @@ export declare const NOT_SHARED = "Change history is kept only in the own databa
  * `target` (`{ own: true, as }`). Arguments are checked before anything is
  * sent.
  */
-export declare function readHistory(run: Run, target: OwnTarget, table: unknown, key: unknown, options: unknown): Promise<Change<PgTable>[]>;
+export declare function readHistory(run: Run, target: OwnTarget, exports: ReadonlySet<unknown>, table: unknown, key: unknown, options: unknown): Promise<Change<PgTable>[]>;

@@ -29,8 +29,8 @@ const MAX_LIMIT = 1000;
  * the database, its columns in declaration order with their property names,
  * and its primary key's columns (by property name), empty when it has none.
  */
-function describeTable(table) {
-    if (!is(table, PgTable)) {
+function describeTable(exports, table) {
+    if (!exports.has(table) || !is(table, PgTable)) {
         throw new TypeError("history(table, ...): `table` must be a table of the own database's structure (src/db/schema.ts)");
     }
     const config = getTableConfig(table);
@@ -66,7 +66,13 @@ function keyValues(table, key) {
     }
     const given = Object.keys(key);
     const extra = given.filter((name) => !names.includes(name));
-    const missing = names.filter((name) => !Object.hasOwn(key, name) || memberOf(key, name) === undefined || memberOf(key, name) === null);
+    const missing = table.key.filter(({ property, column }) => {
+        if (!Object.hasOwn(key, property))
+            return true;
+        const value = memberOf(key, property);
+        // JSON null is a valid jsonb primary key. Its driver value is the text "null".
+        return value === undefined || (value === null && column.dataType !== "json");
+    }).map(({ property }) => property);
     if (extra.length > 0 || missing.length > 0) {
         const what = [
             missing.length > 0 ? `missing ${missing.join(", ")}` : "",
@@ -198,8 +204,8 @@ function changeOf(table, properties, at, types, change) {
  * `target` (`{ own: true, as }`). Arguments are checked before anything is
  * sent.
  */
-export async function readHistory(run, target, table, key, options) {
-    const described = describeTable(table);
+export async function readHistory(run, target, exports, table, key, options) {
+    const described = describeTable(exports, table);
     const keyed = keyValues(described, key);
     const checked = optionsOf(options);
     const args = {

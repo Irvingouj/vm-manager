@@ -582,12 +582,26 @@ async fn as_captured(
     run(held, &pin, Vec::new(), Values::Text, deadline, stop).await?;
     let built = Statement::join(
         ", ",
-        table.key.iter().map(|c| {
-            sql!(
-                "{name}, vm_r.{column}",
-                name = Literal::quote(c),
-                column = Ident::quote(c)
-            )
+        table.columns.iter().filter_map(|(c, json)| {
+            if !key.contains_key(c) {
+                return None;
+            }
+            let name = Literal::quote(c);
+            // Drizzle sends JSON as driver text. populate_record would keep
+            // that text as a JSON string. Parse it once, including the quotes
+            // of a JSON string and the literal null of a JSON null.
+            Some(match json {
+                Some(kind) => sql!(
+                    "{name}, ($1::pg_catalog.jsonb OPERATOR(pg_catalog.->>) {name})::{kind}",
+                    name = name,
+                    kind = kind.word()
+                ),
+                None => sql!(
+                    "{name}, vm_r.{column}",
+                    name = name,
+                    column = Ident::quote(c)
+                ),
+            })
         }),
     );
     let key_text = serde_json::to_string(key).map_err(|_| Failure::Unavailable)?;

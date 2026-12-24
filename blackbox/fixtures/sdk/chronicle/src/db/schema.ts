@@ -1,7 +1,14 @@
 // The own database's structure, in its present shape. Its migrations,
 // migrations/*.sql, are written by hand to match; `reshaped` and `recast`
 // end in this shape only after 0002_reshape.
-import { bigint, integer, jsonb, numeric, pgSchema, pgTable, primaryKey, text, timestamp } from "drizzle-orm/pg-core";
+import { bigint, integer, jsonb, numeric, pgSchema, pgTable, primaryKey, text, timestamp, uuid } from "drizzle-orm/pg-core";
+
+export const instants = pgTable("instants", { id: timestamp().primaryKey(), label: text() });
+export const amounts = pgTable("amounts", { id: numeric().primaryKey(), label: text() });
+export const tokens = pgTable("tokens", { id: uuid().primaryKey(), label: text() });
+export const vectors = pgTable("vectors", { id: numeric().array().primaryKey(), label: text() });
+export const documents = pgTable("documents", { id: jsonb().primaryKey(), label: text() });
+export const labels = pgTable("labels", { id: integer().primaryKey(), label: text() });
 
 /** One column of each kind of value; `dueAt` is `due_at` in the database. */
 export const tasks = pgTable("tasks", {
@@ -33,6 +40,7 @@ export const events = pgTable("events", {
 
 /** A table in a schema other than `public`. */
 export const archive = pgSchema("archive");
+export const archivedLabels = archive.table("labels", { id: integer().primaryKey(), label: text() });
 export const archivedNotes = archive.table("notes", {
   id: integer("id").primaryKey(),
   body: text("body").notNull(),

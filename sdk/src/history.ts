@@ -49,8 +49,8 @@ const MAX_LIMIT = 1000;
  * the database, its columns in declaration order with their property names,
  * and its primary key's columns (by property name), empty when it has none.
  */
-function describeTable(table: unknown): Described {
-  if (!is(table, PgTable)) {
+function describeTable(exports: ReadonlySet<unknown>, table: unknown): Described {
+  if (!exports.has(table) || !is(table, PgTable)) {
     throw new TypeError(
       "history(table, ...): `table` must be a table of the own database's structure (src/db/schema.ts)",
     );
@@ -92,7 +92,12 @@ function keyValues(table: Described, key: unknown): Record<string, string | bool
   }
   const given = Object.keys(key);
   const extra = given.filter((name) => !names.includes(name));
-  const missing = names.filter((name) => !Object.hasOwn(key, name) || memberOf(key, name) === undefined || memberOf(key, name) === null);
+  const missing = table.key.filter(({ property, column }) => {
+    if (!Object.hasOwn(key, property)) return true;
+    const value = memberOf(key, property);
+    // JSON null is a valid jsonb primary key. Its driver value is the text "null".
+    return value === undefined || (value === null && column.dataType !== "json");
+  }).map(({ property }) => property);
   if (extra.length > 0 || missing.length > 0) {
     const what = [
       missing.length > 0 ? `missing ${missing.join(", ")}` : "",
@@ -240,11 +245,12 @@ function changeOf(
 export async function readHistory(
   run: Run,
   target: OwnTarget,
+  exports: ReadonlySet<unknown>,
   table: unknown,
   key: unknown,
   options: unknown,
 ): Promise<Change<PgTable>[]> {
-  const described = describeTable(table);
+  const described = describeTable(exports, table);
   const keyed = keyValues(described, key);
   const checked = optionsOf(options);
   const args: Record<string, unknown> = {

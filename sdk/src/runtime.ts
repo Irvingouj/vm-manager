@@ -226,15 +226,18 @@ function withoutRawSql(db: unknown): void {
  */
 class HostDatabase extends PgRemoteDatabase<Full> {
   declare readonly hostTarget: Target;
+  readonly #exports: ReadonlySet<unknown>;
 
   constructor(target: Target, dialect: PgDialect, session: HostSession, relational: Relational | undefined) {
     super(dialect, session, relational);
+    // TypeScript cannot distinguish separately declared tables of the same shape.
+    this.#exports = new Set(Object.values(relational?.fullSchema ?? {}));
     Object.defineProperty(this, "hostTarget", { value: target });
   }
 
   async history(table: unknown, key?: unknown, options?: unknown) {
     if (!("own" in this.hostTarget) || this.hostTarget.own !== true) throw new Error(NOT_SHARED);
-    return readHistory(run, this.hostTarget, table, key, options);
+    return readHistory(run, this.hostTarget, this.#exports, table, key, options);
   }
 }
 

@@ -26,6 +26,9 @@ use crate::version_number::VersionNumber;
 /// Operations under way at once; past it an operation waits to start.
 pub const OPERATIONS_AT_ONCE: usize = 256;
 
+/// Own and shared databases together, from reservation through settlement.
+const TRANSACTIONS_AT_ONCE: usize = 16;
+
 /// One Application's share of [`OPERATIONS_AT_ONCE`] (blackbox/CONTRACT.md,
 /// "Limits per request: An Application's share of the operations under
 /// way").
@@ -86,6 +89,7 @@ pub(super) struct Operations {
     /// program place. Transactions and outbound calls have their own bounds.
     tasks: Mutex<JoinSet<()>>,
     permits: Arc<Semaphore>,
+    transactions: Arc<Semaphore>,
     /// Each Application's share of the permits, asked for before them.
     shares: Places,
 }
@@ -114,8 +118,13 @@ impl Operations {
             runtime,
             tasks: Mutex::new(JoinSet::new()),
             permits: Arc::new(Semaphore::new(OPERATIONS_AT_ONCE)),
+            transactions: Arc::new(Semaphore::new(TRANSACTIONS_AT_ONCE)),
             shares: Places::shared(OPERATIONS_SHARE, mentions, crate::shares::Kind::Operations),
         }
+    }
+
+    pub(super) fn try_transaction(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.transactions).try_acquire_owned().ok()
     }
 
     /// A Job needs both places immediately. A refusal outside a request

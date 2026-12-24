@@ -170,12 +170,13 @@ const CANCEL_GRACE: Duration = Duration::from_secs(3);
 
 /// Runtime pools held at once. Past it the least recently used is let go
 /// (its idle connections close; operations running on it finish), and
-/// made again when next needed. With [`RUNTIME_POOL_SIZE`], at most 256
-/// connections to own databases at once.
+/// made again when next needed. With [`RUNTIME_POOL_SIZE`], the cached
+/// pools hold at most 320 connections, excluding work finishing on evicted pools.
 pub const OWN_POOLS_HELD: usize = 64;
 
 /// Connections of one own database's runtime pool, open or being opened.
-pub const RUNTIME_POOL_SIZE: usize = 4;
+/// Four transactions in one request leave room for another request's query.
+pub const RUNTIME_POOL_SIZE: usize = 5;
 
 /// How often, at most, the structure and the capture of an own database
 /// are compared with what is kept, with a write (blackbox/CONTRACT.md, "What

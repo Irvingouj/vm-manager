@@ -22,6 +22,9 @@
 //   { "together": [ <step>, ... ] }
 //                             every inner step made before any is awaited;
 //                             its answer is the array of theirs
+//   { "first": [ <step>, ... ] }
+//                             as together, but return the first answer
+//                             while the other calls are still pending
 //   { "throw": "<message>" }  throw an Error, not caught: the request fails
 //   { "oom": true }           `new Array(2**27).fill(0)`: the engine ends
 //                             its process (blackbox/tests/process_fault_operations.rs)
@@ -81,6 +84,9 @@ async function run(step, kept) {
   }
   if (step.together !== undefined) {
     return await Promise.all(step.together.map((inner) => run(inner, kept)));
+  }
+  if (step.first !== undefined) {
+    return await Promise.race(step.first.map((inner) => run(inner, kept)));
   }
   if (step.fire !== undefined) {
     run(step.fire, kept).catch(() => {});

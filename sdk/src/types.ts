@@ -424,6 +424,8 @@ export interface HistoryOptions {
   readonly before?: string;
 }
 
+type OwnTable = Extract<OwnStructure[keyof OwnStructure], PgTable>;
+
 /** What the own database's handles have besides Drizzle's. */
 export interface ReadsHistory {
   /**
@@ -433,7 +435,11 @@ export interface ReadsHistory {
    * structure is in every row's history. One host operation `history`, as
    * this handle's actor.
    */
-  history<T extends PgTable>(table: T, key?: HistoryKey<T>, options?: HistoryOptions): Promise<Change<T>[]>;
+  history<T extends PgTable>(
+    table: T & Extract<T, OwnTable>,
+    key?: HistoryKey<T>,
+    options?: HistoryOptions,
+  ): Promise<Change<T>[]>;
 }
 
 /** A handle of the own database: a Drizzle database, and its Change history. */
