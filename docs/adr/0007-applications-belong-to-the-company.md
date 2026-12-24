@@ -26,7 +26,7 @@ Probe `git --no-lazy-fetch` under the same limits as a push. This global
 option is absent in [Git 2.44](https://github.com/git/git/blob/v2.44.0/git.c)
 and parsed in [Git 2.45](https://github.com/git/git/blob/v2.45.0/git.c).
 The image build checks the installed Debian Git package and the actual
-option. The CLI checks the installation separately: `Vibe-Source: 1` on
+option. The CLI checks the installation separately: `Vibe-Source: 2` on
 the signed-in Resource list must be present before deployment can create
 an Application. Release numbers alone do not establish this capability.
 
@@ -219,3 +219,30 @@ can survive a lost reply, a local rollback, a permission change or a later
 migration failure. Retention only removes local data. Original hosted history
 remains available to Contributors until expiry; native hosted writes stop
 once a binding exists. A replacement Application starts with hosted Git.
+
+## Source v2: bind Git to the Application for its lifetime (chosen by the agent)
+
+An Application name can be reused. Two repositories can both be empty or
+have the same main commit. Neither the name nor an expected tip identifies
+which Application a Builder approved. The immutable Application id survives
+restoration and changes on recreation.
+
+Keep that id in the Git remote URL for discovery and both RPCs. Standard
+Git retains the URL between calls. A custom header would require extra
+client configuration and a redirect from a name could select a replacement.
+Retire name-only Git paths. Users obtain the new URL from `vibe pushes`.
+
+The tool checks the installation's source capability and carries the first
+id through every later source and Version write. A separate create-only
+approval can take an id only from its own successful creation. A conflict
+ends the operation. Approval describes the installation, User, Application,
+commit and destination, including any external binding generation.
+Authorization remains a fresh decision under the Application lock.
+
+The tool supplies a request id for retry. The server issues the receipt
+and records it with the publication. Recover that result on a matching
+retry without publishing twice. Before accepting a Version, verify the
+id and receipt together. Only a legacy submission omitting both can be
+unverified (#202). These checks establish the source location; the Builder
+still supplies the bundle. Keep the Loader and own database lifecycle
+checks independent of the Git protocol.

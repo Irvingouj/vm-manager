@@ -5953,6 +5953,48 @@ Choices made by the agent for this ticket:
 
 ### Hosted source, chosen by the agent
 
+#### Source v2 (chosen by the agent, ADR 0007)
+
+- Signed-in `GET /v1/resources` advertises exactly one `Vibe-Source: 2`.
+  Both `deploy` and `push` require it before preparing a write. An absent,
+  ambiguous or different value refuses with exit 1 `source-unavailable`,
+  without creating an Application or uploading anything.
+- `GET /v1/applications/<name>` for a Contributor, creation's `201` and
+  `GET /v1/applications/<name>/pushes` include `application_id`, the
+  immutable positive integer. Carry the first id through preflight,
+  publication and Version submission. Never substitute a later lookup.
+  The tool exposes the id and the native Git URL through `vibe pushes`.
+- For every target require both `--allow-source-upload` and
+  `--confirm-source <confirmation>` in the CLI and MCP. Return exit 3
+  `source-upload-confirmation-required` and `error.confirmation` for
+  missing or stale approval. Explain who can read the history, the
+  installation, User, Application, commit and exact destination. Bind
+  these facts into the confirmation, including the id for an existing
+  Application and the generation for external Git. For an absent Application
+  `deploy` offers a distinct `create-` confirmation explicitly for creation
+  only. Only its successful create response supplies the id. If another
+  caller wins creation, stop; never adopt their Application. Neither type
+  of confirmation authorizes the other. Keep data loss independent.
+- POST `source` requires `application_id`, `expected` (null for empty),
+  `git_commit`, `pack` and a tool-generated `request_id` (32 lowercase hex
+  digits) for retry. Only external publication carries the additional
+  external `confirmation`. Reject caller-supplied `receipt`. On success
+  return `application`, `application_id`, `git_commit` and the server's
+  fresh opaque `receipt`. A retry of the same publication by the same
+  Contributor returns the original receipt without another audit row or
+  ref update, even after restart or a lost response. Recheck standing,
+  identity and current binding before returning a prior result. Reject
+  conflicting reuse. A retry of an uncertain external write must still
+  reconcile the remote. The identity check precedes repository creation
+  and is repeated under the lock for publication.
+- A verified Version submission includes both `application_id` and
+  `hosted_receipt`. Require the id, receipt, User, commit and destination
+  to agree before load, before migrations and under the recording lock.
+  Include `application_id` in verified Version `source` and check it in
+  the CLI. Reject partial, malformed or explicitly null fields. Only
+  omission of both on a genuine legacy SHA-only submission to a hosted
+  Application means `unverified` (#202).
+
 - Source operations negotiated for one Application cannot write to a
   replacement with the same name. This holds even for the same Contributor
   and identical starting tips (including two empty repositories). Refuse
@@ -6013,11 +6055,15 @@ Choices made by the agent for this ticket:
 ### Native Git Smart HTTP (paths and ref policy chosen by the agent)
 
 - Each Application has a bare Git repository at
-  `https://api.<domain>/v1/applications/<name>/git`. A standard Git
+  `https://api.<domain>/v1/applications/<name>/git/<application_id>`. A standard Git
   client can push `HEAD:refs/heads/main`, clone and fetch. Serve
   `GET /info/refs?service=git-upload-pack` or `git-receive-pack` and
   `POST /git-upload-pack` or `/git-receive-pack` beneath that URL.
   Check the API sign-in and current Contributor standing on each request.
+  Match the canonical positive decimal id under the Application lock on
+  discovery and both RPCs. A stale id or old name-only Git path returns
+  404 without redirects, repository reads or writes. A standard Git
+  client needs no extra identity header.
   No dumb HTTP, filesystem paths, redirects or credential forwarding.
   The tool supplies its existing sign-in without persisting a credential
   in Git or passing it in arguments. Development HTTP is loopback only.
@@ -6034,7 +6080,7 @@ Choices made by the agent for this ticket:
   retry already up to date adds no second push. Explicit tool publication
   for deployment may record the same tip with a new receipt.
   `GET /v1/applications/<name>/pushes` returns the command's history.
-- An optional `hosted_receipt` in a Version submission must match the
+- A `hosted_receipt` in a Version submission must match the
   Application, commit and signed-in User before migrations. The Version
   response and history include `source` with `status: "hosted"` and the
   matching `receipt`, or `status: "unverified"` when submitted without
@@ -6195,7 +6241,7 @@ after multiple updates and restarts.
 
 ### Git compatibility and deployment limits (chosen by the agent)
 
-- Advertise `Vibe-Source: 1` on signed-in `GET /v1/resources`. Before
+- Advertise `Vibe-Source: 2` on signed-in `GET /v1/resources`. Before
   creating an Application or sending source, `vibe deploy` requires that
   capability. Without it, exit 1 `source-unavailable`, tell the Builder
   to upgrade the installation and leave no empty Application. Never infer

@@ -778,7 +778,11 @@ fn native_push(vm: &Vm, dir: &Path) -> bool {
             "-c",
             &format!("http.extraHeader=Host: {}", vm.api_host()),
             "push",
-            &format!("http://{}/v1/applications/{APP}/git", vm.address()),
+            &format!(
+                "http://{}/v1/applications/{APP}/git/{}",
+                vm.address(),
+                id_of(vm)
+            ),
             "HEAD:refs/heads/main",
         ]);
     let result = run_to_exit(command, WAIT).unwrap_or_else(|_| panic!("cannot start Git"));

@@ -81,7 +81,7 @@ fn installed(repo: &Path) -> BTreeSet<PathBuf> {
 fn fetch_from_scratch(vm: &Vm, sha: &str, contents: &str) {
     let fresh = Client::new(vm, Some(&dana()));
     fresh.init();
-    fresh.ok(&["fetch", &url(vm.address()), sha]);
+    fresh.ok(&["fetch", &fresh.remote(vm), sha]);
     assert_eq!(fresh.ok(&["rev-parse", "FETCH_HEAD"]), sha);
     assert_eq!(fresh.ok(&["show", "FETCH_HEAD:file"]), contents);
     fresh.ok(&["fsck", "--full", sha]);
@@ -116,7 +116,7 @@ fn deferred_push_failures_cannot_accumulate_journals_or_publish_objects() {
     for n in 1..=4 {
         client.ok(&["reset", "--hard", &first]);
         refused.push(client.commit(&format!("refused {n}")));
-        client.denied(&["push", &url(vm.address()), MAIN]);
+        client.denied(&["push", &client.remote(&vm), MAIN]);
         assert_eq!(
             db.value("SELECT last_value FROM attempts WHERE is_called"),
             Some(n.to_string())
@@ -134,11 +134,11 @@ fn deferred_push_failures_cannot_accumulate_journals_or_publish_objects() {
     let fresh = Client::new(&vm, Some(&dana()));
     fresh.init();
     for sha in refused {
-        fresh.denied(&["fetch", &url(vm.address()), &sha]);
+        fresh.denied(&["fetch", &fresh.remote(&vm), &sha]);
     }
     client.ok(&["reset", "--hard", &first]);
     let next = client.commit("accepted");
-    client.ok(&["push", &url(vm.address()), MAIN]);
+    client.ok(&["push", &client.remote(&vm), MAIN]);
     audit(&vm, &[(&next, "dana"), (&first, "dana")]);
 
     // Git may write a reverse index (.rev) alongside the pack and index.
@@ -163,7 +163,7 @@ fn a_first_initialization_interrupted_after_writing_head_can_be_retried() {
     let client = Client::new(&vm, Some(&dana()));
     client.init();
     let first = client.commit("first");
-    assert!(client.ok(&["ls-remote", &url(vm.address())]).is_empty());
+    assert!(client.ok(&["ls-remote", &client.remote(&vm)]).is_empty());
     let repo = repository(&vm);
     let options = vm.options().clone().platform(vm.platform());
     drop(vm);
@@ -175,7 +175,7 @@ fn a_first_initialization_interrupted_after_writing_head_can_be_retried() {
         fs::remove_dir_all(repo.join(dir)).unwrap();
     }
     let vm = Vm::start(&options);
-    client.ok(&["push", &url(vm.address()), MAIN]);
+    client.ok(&["push", &client.remote(&vm), MAIN]);
     client.tip(&vm, &first);
     audit(&vm, &[(&first, "dana")]);
     fetch_from_scratch(&vm, &first, "first");
@@ -193,12 +193,12 @@ fn fail_closed(which: Missing, extension: &str) {
     let repo = repository(&vm);
     let original = installed(&repo);
     let middle = client.commit("middle");
-    client.ok(&["push", &url(vm.address()), MAIN]);
+    client.ok(&["push", &client.remote(&vm), MAIN]);
     let previous = installed(&repo);
     // A complete, independent new tree cannot excuse a lost older pack.
     client.ok(&["switch", "--orphan", "replacement"]);
     let latest = client.commit("latest");
-    client.ok(&["push", "--force", &url(vm.address()), MAIN]);
+    client.ok(&["push", "--force", &client.remote(&vm), MAIN]);
     let all = installed(&repo);
     let expected = [
         (latest.as_str(), "dana"),
@@ -233,7 +233,7 @@ fn fail_closed(which: Missing, extension: &str) {
     for service in ["git-upload-pack", "git-receive-pack"] {
         let answer = vm
             .api_as(&dana())
-            .get(&endpoint(&format!("info/refs?service={service}")));
+            .get(&format!("{}/info/refs?service={service}", client.path));
         assert!(
             (400..600).contains(&answer.status),
             "advertised {service} without {name:?}"
@@ -280,14 +280,14 @@ fn a_lost_commit_reply_and_repeated_interruption_during_recovery_keep_all_tips()
     let (client, first) = seeded(&vm);
     let repo = repository(&vm);
     let middle = client.commit("middle");
-    client.ok(&["push", &url(vm.address()), MAIN]);
+    client.ok(&["push", &client.remote(&vm), MAIN]);
     let vm = vm.restart();
     client.tip(&vm, &middle);
     let prior = installed(&repo);
     let refs = files(&repo.join("refs"));
     client.ok(&["switch", "--orphan", "independent"]);
     let last = client.commit("last");
-    client.ok(&["push", "--force", &url(vm.address()), MAIN]);
+    client.ok(&["push", "--force", &client.remote(&vm), MAIN]);
     let expected = [
         (last.as_str(), "dana"),
         (middle.as_str(), "dana"),
@@ -346,7 +346,7 @@ fn a_lost_commit_reply_and_repeated_interruption_during_recovery_keep_all_tips()
     }
     let vm = Vm::start(&options);
     let next = client.commit("after recovery");
-    client.ok(&["push", &url(vm.address()), MAIN]);
+    client.ok(&["push", &client.remote(&vm), MAIN]);
     let vm = vm.restart();
     client.tip(&vm, &next);
     for (sha, text) in [
@@ -368,19 +368,21 @@ fn a_lost_commit_reply_and_repeated_interruption_during_recovery_keep_all_tips()
     );
 }
 
-fn endpoint(suffix: &str) -> String {
-    format!("/v1/applications/{APP}/git/{suffix}")
+fn git_path(vm: &Vm) -> String {
+    let id = application_id(&admin::platform_sql(vm));
+    format!("/v1/applications/{APP}/git/{id}")
 }
 
-fn url(address: SocketAddr) -> String {
+fn url(address: SocketAddr, path: &str) -> String {
     assert!(address.ip().is_loopback());
-    format!("http://{address}/v1/applications/{APP}/git")
+    format!("http://{address}{path}")
 }
 
 struct Client {
     machine: Machine,
     credential: Option<String>,
     host: String,
+    path: String,
 }
 
 impl Client {
@@ -391,7 +393,12 @@ impl Client {
             machine,
             credential: who.map(|person| vm.api_as(person).tool_credential().0),
             host: vm.api_host(),
+            path: git_path(vm),
         }
+    }
+
+    fn remote(&self, vm: &Vm) -> String {
+        url(vm.address(), &self.path)
     }
 
     fn repo(&self) -> PathBuf {
@@ -497,7 +504,7 @@ impl Client {
         let refs = self.ok(&[
             "ls-remote",
             "--symref",
-            &url(vm.address()),
+            &self.remote(vm),
             "HEAD",
             "refs/heads/main",
         ]);
@@ -548,7 +555,7 @@ fn seeded(vm: &Vm) -> (Client, String) {
     let client = Client::new(vm, Some(&dana()));
     client.init();
     let first = client.commit("first");
-    client.ok(&["push", &url(vm.address()), MAIN]);
+    client.ok(&["push", &client.remote(vm), MAIN]);
     client.tip(vm, &first);
     (client, first)
 }
@@ -562,10 +569,10 @@ fn deletion_revokes_discovery_and_already_negotiated_transfers_until_restore() {
     let repo = repository(&vm);
     writer.ok(&["switch", "--orphan", "new-root"]);
     let last = writer.commit("last");
-    writer.ok(&["push", "--force", &url(vm.address()), MAIN]);
+    writer.ok(&["push", "--force", &writer.remote(&vm), MAIN]);
     let expected = [(last.as_str(), "dana"), (first.as_str(), "dana")];
     let before = audit(&vm, &expected);
-    writer.commit("never published");
+    let pending = writer.commit("pending until restore");
     let reader = Client::new(&vm, Some(&dana()));
     reader.init();
     let calls = [
@@ -575,11 +582,7 @@ fn deletion_revokes_discovery_and_already_negotiated_transfers_until_restore() {
     admin::delete(&owner, APP);
     let hidden = |vm: &Vm| {
         for (rpc, client) in &calls {
-            vm.api_request(&endpoint(&format!("info/refs?service={}", rpc.service)))
-                .bearer(client.credential.as_deref().unwrap())
-                .send()
-                .expect_status(404);
-            rpc.request(vm, client).send().expect_status(404);
+            rpc.assert_hidden(vm, client, &rpc.path);
         }
         assert_api_error(
             &vm.api_as(&dana())
@@ -598,7 +601,64 @@ fn deletion_revokes_discovery_and_already_negotiated_transfers_until_restore() {
     assert_eq!(audit(&vm, &expected), before);
     fetch_from_scratch(&vm, &first, "first");
     fetch_from_scratch(&vm, &last, "last");
-    writer.ok(&["push", &url(vm.address()), MAIN]);
+    for (rpc, client) in calls.iter().rev() {
+        rpc.request(&vm, client).send().expect_status(200);
+    }
+    writer.tip(&vm, &pending);
+}
+
+#[test]
+fn pending_first_push_cannot_initialize_a_replacement() {
+    pending_after_reuse(None);
+}
+
+#[test]
+fn pending_push_cannot_advance_a_replacement_from_the_same_tip() {
+    pending_after_reuse(Some("shared"));
+}
+
+fn pending_after_reuse(base: Option<&str>) {
+    let vm = with_application(admin::start());
+    let db = admin::platform_sql(&vm);
+    let original = application_id(&db);
+    let mut writer = Client::new(&vm, Some(&dana()));
+    writer.init();
+    let tip = base.map(|text| {
+        let sha = writer.commit(text);
+        writer.ok(&["push", &writer.remote(&vm), MAIN]);
+        sha
+    });
+    writer.commit("intended for original");
+    let pending = capture(&vm, &writer, "git-receive-pack");
+    let reader = Client::new(&vm, Some(&dana()));
+    reader.init();
+    let fetch = tip
+        .as_ref()
+        .map(|_| capture(&vm, &reader, "git-upload-pack"));
+    admin::delete(&vm.api_as(&dana()), APP);
+    let vm = admin::restart_after_expiry(vm, APP);
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    admin::create_when_free(|| owner.create_application(APP));
+    assert_ne!(application_id(&db), original);
+    writer.path = git_path(&vm);
+    if let Some(sha) = &tip {
+        writer.ok(&[
+            "push",
+            &writer.remote(&vm),
+            &format!("{sha}:refs/heads/main"),
+        ]);
+    }
+    let expected: Vec<_> = tip.iter().map(|sha| (sha.as_str(), "dana")).collect();
+    let history = audit(&vm, &expected);
+    let refs = || writer.ok(&["ls-remote", &writer.remote(&vm)]);
+    let before = refs();
+    if let Some(fetch) = fetch {
+        fetch.assert_hidden(&vm, &reader, &fetch.path);
+    }
+    pending.assert_hidden(&vm, &writer, &pending.path);
+    assert_eq!(refs(), before);
+    assert_eq!(audit(&vm, &expected), history);
+    assert!(owner.versions(APP).is_empty());
 }
 
 #[test]
@@ -606,7 +666,18 @@ fn deletion_blocks_tool_source_commands_and_restore_keeps_verified_versions() {
     let vm = admin::start();
     let machine = signed_in(&vm);
     let project = deploy_project("retained-source", APP);
-    let release = || deploy(&machine, &project.dir, &["--allow-source-upload"]).ok_json();
+    let release = || {
+        let ask = deploy(&machine, &project.dir, &[]);
+        ask.json_error(3, "source-upload-confirmation-required");
+        let answer = ask.json();
+        let approval = answer["error"]["confirmation"].as_str().unwrap();
+        deploy(
+            &machine,
+            &project.dir,
+            &["--allow-source-upload", "--confirm-source", approval],
+        )
+        .ok_json()
+    };
     let first = release();
     project.write("note.txt", "second");
     commit_all(&project.dir, "second");
@@ -815,26 +886,26 @@ fn same_owner_restores_the_original_remote_but_recreation_needs_a_new_one() {
     let db = admin::platform_sql(&vm);
     let original = application_id(&db);
     let owner = vm.api_as(&dana());
-    let (writer, first) = seeded(&vm);
+    let (mut writer, first) = seeded(&vm);
     admin::delete(&owner, APP);
     admin::restore(&vm, APP);
     assert_eq!(application_id(&db), original);
     writer.tip(&vm, &first);
     let shared = writer.commit("shared base");
-    writer.ok(&["push", &url(vm.address()), MAIN]);
-    let path = endpoint("");
+    writer.ok(&["push", &writer.remote(&vm), MAIN]);
+    let path = writer.path.clone();
     admin::delete(&owner, APP);
     let vm = admin::restart_after_expiry(vm, APP);
     let current = vm.api_as(&dana().in_groups(&[BUILDERS]));
     admin::create_when_free(|| current.create_application(APP));
     assert_ne!(application_id(&db), original);
+    writer.path = git_path(&vm);
     // Same account and same starting commit, with a fresh negotiation for
     // the replacement. Only the disposable test listener's port changed.
-    writer.ok(&["push", &url(vm.address()), MAIN]);
+    writer.ok(&["push", &writer.remote(&vm), MAIN]);
     writer.tip(&vm, &shared);
     writer.commit("work for the original project");
-    let saved = format!("http://{}{}", vm.address(), path);
-    assert!(vm.address().ip().is_loopback());
+    let saved = url(vm.address(), &path);
     let result = writer.git(&["push", &saved, MAIN]);
     let pushes = current
         .get(&format!("/v1/applications/{APP}/pushes"))
@@ -859,7 +930,11 @@ fn expiry_reclaims_only_the_deleted_id_and_reuse_cannot_fetch_its_objects() {
     assert_eq!(repo.file_stem().unwrap().to_str().unwrap(), id);
     let owner = vm.api_as(&dana());
     owner.create_application("sibling").expect_status(201);
-    let sibling = |vm: &Vm| url(vm.address()).replace(APP, "sibling");
+    let sibling_id = db
+        .value("SELECT id FROM applications WHERE name='sibling'")
+        .unwrap();
+    let sibling_path = format!("/v1/applications/sibling/git/{sibling_id}");
+    let sibling = |vm: &Vm| url(vm.address(), &sibling_path);
     let live = Client::new(&vm, Some(&dana()));
     live.init();
     let kept = live.commit("unrelated");
@@ -883,7 +958,7 @@ fn expiry_reclaims_only_the_deleted_id_and_reuse_cannot_fetch_its_objects() {
     replacement.init();
     assert!(
         replacement
-            .ok(&["ls-remote", &url(vm.address())])
+            .ok(&["ls-remote", &replacement.remote(&vm)])
             .is_empty()
     );
     assert_eq!(
@@ -892,10 +967,11 @@ fn expiry_reclaims_only_the_deleted_id_and_reuse_cannot_fetch_its_objects() {
             .json()["pushes"],
         serde_json::json!([])
     );
-    replacement.denied(&["fetch", &url(vm.address()), &sha]);
-    old.denied(&["push", &url(vm.address()), MAIN]);
+    replacement.denied(&["fetch", &replacement.remote(&vm), &sha]);
+    old.denied(&["push", &old.remote(&vm), MAIN]);
+    old.denied(&["push", &replacement.remote(&vm), MAIN]);
     let current = replacement.commit("replacement");
-    replacement.ok(&["push", &url(vm.address()), MAIN]);
+    replacement.ok(&["push", &replacement.remote(&vm), MAIN]);
     let vm = vm.restart();
     replacement.tip(&vm, &current);
     assert_eq!(
@@ -1119,7 +1195,7 @@ fn interrupted_push_removal_retries_after_restart() {
 fn native_push_clone_fetch_force_and_fetch_a_previous_tip_from_a_fresh_repository() {
     let vm = installation();
     let (owner, first) = seeded(&vm);
-    let remote = url(vm.address());
+    let remote = owner.remote(&vm);
     contributors_ok(&vm.api_as(&dana()), &vm, APP, &add(&[user("alice")]));
     let other = Client::new(&vm, Some(&alice()));
     other.ok(&["clone", &remote, "repo"]);
@@ -1153,7 +1229,7 @@ fn native_push_clone_fetch_force_and_fetch_a_previous_tip_from_a_fresh_repositor
     fresh.tip(&vm, &new);
     for (sha, text) in [(&first, "first"), (&second, "second")] {
         fresh.denied(&["cat-file", "-e", sha]);
-        fresh.ok(&["fetch", &url(vm.address()), sha]);
+        fresh.ok(&["fetch", &fresh.remote(&vm), sha]);
         assert_eq!(fresh.ok(&["rev-parse", "FETCH_HEAD"]), *sha);
         assert_eq!(fresh.ok(&["show", "FETCH_HEAD:file"]), text);
     }
@@ -1164,7 +1240,7 @@ fn native_push_clone_fetch_force_and_fetch_a_previous_tip_from_a_fresh_repositor
 fn only_main_can_change_and_it_cannot_be_deleted() {
     let vm = installation();
     let (client, first) = seeded(&vm);
-    let remote = url(vm.address());
+    let remote = client.remote(&vm);
     client.commit("not published");
     for spec in [
         ":refs/heads/main",
@@ -1183,12 +1259,12 @@ fn only_main_can_change_and_it_cannot_be_deleted() {
 }
 
 fn forbidden(client: &Client, vm: &Vm) {
-    let remote = url(vm.address());
+    let remote = client.remote(vm);
     client.denied(&["ls-remote", &remote]);
     client.denied(&["fetch", &remote, "refs/heads/main"]);
     client.denied(&["push", "--force", &remote, MAIN]);
     for service in ["git-upload-pack", "git-receive-pack"] {
-        let request = vm.api_request(&endpoint(&format!("info/refs?service={service}")));
+        let request = vm.api_request(&format!("{}/info/refs?service={service}", client.path));
         let request = match &client.credential {
             Some(secret) => request.bearer(secret),
             None => request,
@@ -1213,7 +1289,7 @@ fn discovery_and_post_both_require_current_contributor_standing() {
     other.commit("shared");
     forbidden(&other, &vm);
     contributors_ok(&api, &vm, APP, &add(&members));
-    other.ok(&["fetch", &url(vm.address()), "refs/heads/main"]);
+    other.ok(&["fetch", &other.remote(&vm), "refs/heads/main"]);
     other.ok(&["reset", "--hard", "FETCH_HEAD"]);
     other.commit("before removal");
     let pending = capture(&vm, &other, "git-receive-pack");
@@ -1230,13 +1306,29 @@ fn discovery_and_post_both_require_current_contributor_standing() {
 }
 
 struct Rpc {
+    path: String,
     service: &'static str,
     body: Vec<u8>,
 }
 
 impl Rpc {
+    fn assert_hidden(&self, vm: &Vm, client: &Client, path: &str) {
+        let discovery = vm
+            .api_request(&format!("{path}/info/refs?service={}", self.service))
+            .bearer(client.credential.as_deref().unwrap());
+        for request in [discovery, self.at(vm, client, path)] {
+            let answer = request.send();
+            answer.expect_status(404);
+            assert!(answer.header("location").is_none());
+        }
+    }
+
     fn request(&self, vm: &Vm, client: &Client) -> Request {
-        vm.api_request(&endpoint(self.service))
+        self.at(vm, client, &self.path)
+    }
+
+    fn at(&self, vm: &Vm, client: &Client, path: &str) -> Request {
+        vm.api_request(&format!("{path}/{}", self.service))
             .bearer(client.credential.as_deref().unwrap())
             .method("POST")
             .header(
@@ -1253,7 +1345,9 @@ impl Rpc {
 // POST reaches the installation. This fixes the expected old tip without
 // relying on scheduling. The stand-in never receives a credential.
 fn capture(vm: &Vm, client: &Client, service: &'static str) -> Rpc {
-    let discovery = endpoint(&format!("info/refs?service={service}"));
+    let path = client.path.clone();
+    let discovery = format!("{path}/info/refs?service={service}");
+    let post = format!("POST {path}/{service} ");
     let ad = vm
         .api_request(&discovery)
         .bearer(client.credential.as_deref().unwrap())
@@ -1273,7 +1367,7 @@ fn capture(vm: &Vm, client: &Client, service: &'static str) -> Rpc {
             stream.write_all(ad.body()).unwrap();
             return;
         }
-        assert!(head.starts_with(&format!("POST {} ", endpoint(service))));
+        assert!(head.starts_with(&post));
         let length = head
             .lines()
             .filter_map(|s| s.split_once(':'))
@@ -1291,7 +1385,7 @@ fn capture(vm: &Vm, client: &Client, service: &'static str) -> Rpc {
             .unwrap();
         sender.try_send(body).unwrap();
     });
-    let remote = url(server.address());
+    let remote = url(server.address(), &path);
     let verb = if service == "git-receive-pack" {
         "push"
     } else {
@@ -1306,7 +1400,11 @@ fn capture(vm: &Vm, client: &Client, service: &'static str) -> Rpc {
     let body = receiver
         .recv_timeout(Duration::from_secs(2))
         .expect("native Git POST");
-    Rpc { service, body }
+    Rpc {
+        path,
+        service,
+        body,
+    }
 }
 
 #[test]
@@ -1315,7 +1413,7 @@ fn simultaneous_updates_from_one_old_tip_publish_exactly_one_new_tip_and_record(
     let (left, first) = seeded(&vm);
     contributors_ok(&vm.api_as(&dana()), &vm, APP, &add(&[user("alice")]));
     let right = Client::new(&vm, Some(&alice()));
-    right.ok(&["clone", &url(vm.address()), "repo"]);
+    right.ok(&["clone", &right.remote(&vm), "repo"]);
     let a = left.commit("left");
     let b = right.commit("right");
     let one = capture(&vm, &left, "git-receive-pack").request(&vm, &left);
@@ -1342,7 +1440,7 @@ fn send_without_reading(vm: &Vm, client: &Client) -> std::net::TcpStream {
     let mut socket = std::net::TcpStream::connect_timeout(&vm.address(), LIMIT).unwrap();
     socket.set_write_timeout(Some(LIMIT)).unwrap();
     write!(socket, "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/x-git-receive-pack-request\r\nAccept: application/x-git-receive-pack-result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        endpoint(rpc.service), vm.api_host(), client.credential.as_deref().unwrap(), rpc.body.len()).unwrap();
+        format_args!("{}/{}", rpc.path, rpc.service), vm.api_host(), client.credential.as_deref().unwrap(), rpc.body.len()).unwrap();
     socket.write_all(&rpc.body).unwrap();
     socket
 }
@@ -1357,7 +1455,7 @@ fn restart_during_receive_pack_recovers_one_consistent_tip_and_accepts_a_retry()
     let pending = send_without_reading(&vm, &client);
     let vm = vm.restart();
     drop(pending);
-    let remote = url(vm.address());
+    let remote = client.remote(&vm);
     let expected = [(next.as_str(), "dana"), (first.as_str(), "dana")];
     let observed = client.ok(&["ls-remote", &remote, "refs/heads/main"]);
     if observed == format!("{first}\trefs/heads/main") {
@@ -1382,7 +1480,7 @@ fn a_lost_receive_pack_reply_then_retry_and_restart_keep_ref_and_audit_together(
     socket.set_read_timeout(Some(LIMIT)).unwrap();
     assert_eq!(socket.peek(&mut [0]).unwrap(), 1);
     drop(socket);
-    let remote = url(vm.address());
+    let remote = client.remote(&vm);
     let observed = client.ok(&["ls-remote", &remote, "refs/heads/main"]);
     let expected = [(next.as_str(), "dana"), (first.as_str(), "dana")];
     if observed == format!("{first}\trefs/heads/main") {
@@ -1402,11 +1500,38 @@ fn a_lost_receive_pack_reply_then_retry_and_restart_keep_ref_and_audit_together(
 }
 
 #[test]
+fn both_git_services_require_a_canonical_application_id_without_redirects() {
+    let vm = installation();
+    let (writer, first) = seeded(&vm);
+    writer.commit("next");
+    let reader = Client::new(&vm, Some(&dana()));
+    reader.init();
+    let base = format!("/v1/applications/{APP}/git");
+    let id = application_id(&admin::platform_sql(&vm));
+    for (rpc, client) in [
+        (capture(&vm, &reader, "git-upload-pack"), &reader),
+        (capture(&vm, &writer, "git-receive-pack"), &writer),
+    ] {
+        for path in [
+            base.clone(),
+            format!("{base}/0"),
+            format!("{base}/0{id}"),
+            format!("{base}/+{id}"),
+        ] {
+            rpc.assert_hidden(&vm, client, &path);
+        }
+    }
+    writer.tip(&vm, &first);
+    audit(&vm, &[(&first, "dana")]);
+}
+
+#[test]
 fn discovery_requires_a_smart_service_and_never_redirects_to_dumb_git() {
     let vm = installation();
     let api = vm.api_as(&dana());
+    let path = git_path(&vm);
     for service in ["git-upload-pack", "git-receive-pack"] {
-        let ad = api.get(&endpoint(&format!("info/refs?service={service}")));
+        let ad = api.get(&format!("{path}/info/refs?service={service}"));
         ad.expect_status(200);
         let mime = format!("application/x-{service}-advertisement");
         assert_eq!(ad.header("content-type"), Some(mime.as_str()));
@@ -1415,7 +1540,7 @@ fn discovery_requires_a_smart_service_and_never_redirects_to_dumb_git() {
         ));
     }
     for suffix in ["HEAD", "info/refs", "objects/info/packs", "config"] {
-        let answer = api.get(&endpoint(suffix));
+        let answer = api.get(&format!("{path}/{suffix}"));
         assert!(
             (400..500).contains(&answer.status),
             "{suffix}: {}",
@@ -1432,13 +1557,13 @@ fn cold_restore_recovers_a_committed_pending_pack_and_displaced_tips() {
     let vm = installation();
     let (client, first) = seeded(&vm);
     let middle = client.commit("middle");
-    client.ok(&["push", &url(vm.address()), MAIN]);
+    client.ok(&["push", &client.remote(&vm), MAIN]);
     let repo = repository(&vm);
     let prior = installed(&repo);
     let refs = files(&repo.join("refs"));
     client.ok(&["switch", "--orphan", "replacement"]);
     let latest = client.commit("latest");
-    client.ok(&["push", "--force", &url(vm.address()), MAIN]);
+    client.ok(&["push", "--force", &client.remote(&vm), MAIN]);
     let expected = [
         (latest.as_str(), "dana"),
         (middle.as_str(), "dana"),

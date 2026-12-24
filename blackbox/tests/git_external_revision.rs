@@ -20,7 +20,7 @@ use blackbox::outbound::{Origin, Reply, Seen, Wire};
 use blackbox::own_database::{Migration, OwnDatabase};
 use blackbox::people::{alice, dana};
 use blackbox::program::run_with_input;
-use blackbox::sharing::{add, contributors_ok, user};
+use blackbox::sharing::{add, contributors_ok, remove, user};
 use blackbox::tls::{Authority, Files, Front, requests};
 use blackbox::tool::{Machine, Run, refs, set_mode, sign_in_args, signed_in_as};
 use blackbox::{Vm, VmOptions};
@@ -249,6 +249,7 @@ fn denied(run: &Run) -> Value {
 
 enum Relay {
     CaptureVersion,
+    Hosted,
     LosePush(Arc<AtomicUsize>),
 }
 
@@ -258,7 +259,7 @@ enum Relay {
 fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
     let address = vm.address();
     let host = vm.api_host();
-    let (tx, rx) = sync_channel(1);
+    let (tx, rx) = sync_channel(3);
     let mut lost = false;
     let proxy = Acceptor::start(move |mut client| {
         client.set_read_timeout(Some(WAIT)).unwrap();
@@ -289,10 +290,14 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
             .unwrap();
         let count = || match &mode {
             Relay::LosePush(receives) => receives.load(Ordering::SeqCst),
-            Relay::CaptureVersion => 0,
+            Relay::CaptureVersion | Relay::Hosted => 0,
         };
         let before = count();
         let answer = upstream.body(&body).send();
+        if matches!(mode, Relay::Hosted) && method == "POST" && path == SOURCE {
+            tx.try_send(serde_json::from_slice(&body).unwrap()).unwrap();
+            tx.try_send(answer.json()).unwrap();
+        }
         if !lost && count() > before {
             lost = true;
             tx.try_send(json!({"status":answer.status})).unwrap();
@@ -322,6 +327,291 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
     let args = sign_in_args(proxy.address(), &dana().in_groups(&[BUILDERS]));
     machine.run(&refs(&args)).ok_text();
     (proxy, machine, rx)
+}
+
+const SOURCE: &str = "/v1/applications/board/source";
+const PUSHES: &str = "/v1/applications/board/pushes";
+
+#[test]
+fn creation_application_and_source_preflight_identify_the_same_application() {
+    let vm = admin::start();
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let created = owner.create_application(APP).expect_status(201).json();
+    let id = created["application_id"].as_i64().unwrap();
+    assert!(id > 0);
+    assert_eq!(owner.application(APP)["application_id"], id);
+    assert_eq!(
+        owner.get(PUSHES).expect_status(200).json()["application_id"],
+        id
+    );
+    let resources = owner.get("/v1/resources");
+    resources.expect_status(200);
+    assert_eq!(resources.headers_named("Vibe-Source"), ["2"]);
+}
+
+struct Hosted {
+    upload: Value,
+    publication: Value,
+    version: Value,
+}
+
+fn hosted(vm: &Vm, dir: &Path) -> Hosted {
+    let (_proxy, machine, captured) = relay(vm, Relay::Hosted);
+    let consent = approval(&deploy(&machine, dir, &[]));
+    deploy(&machine, dir, &approved(&consent)).ok_json();
+    let next = || captured.recv_timeout(WAIT).unwrap();
+    Hosted {
+        upload: next(),
+        publication: next(),
+        version: next(),
+    }
+}
+
+fn publish_base(vm: &Vm, dir: &Path) {
+    let machine = signed_in(vm);
+    let consent = approval(&push(&machine, dir, &[]));
+    push(&machine, dir, &approved(&consent)).ok_json();
+}
+
+#[test]
+fn old_tool_upload_and_version_cannot_initialize_a_replacement() {
+    tool_after_reuse(None);
+}
+
+#[test]
+fn old_tool_upload_and_version_cannot_advance_a_replacement_from_the_same_tip() {
+    tool_after_reuse(Some("shared base"));
+}
+
+fn tool_after_reuse(base: Option<&str>) {
+    let vm = admin::start();
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    owner.create_application(APP).expect_status(201);
+    let project = deploy_project("original-upload", APP);
+    let shared = base.map(|message| {
+        let sha = head(&project.dir);
+        publish_base(&vm, &project.dir);
+        project.write("note.txt", "for original only");
+        commit_all(&project.dir, message);
+        sha
+    });
+    let Hosted {
+        upload,
+        publication,
+        version,
+    } = hosted(&vm, &project.dir);
+    assert_eq!(upload.get("expected"), Some(&json!(shared)));
+    let id = owner.application(APP)["application_id"].clone();
+    assert_eq!(upload["application_id"], id);
+    let prior = owner.get(PUSHES).expect_status(200).json();
+    admin::delete(&owner, APP);
+    assert!((400..500).contains(&owner.post(SOURCE, &upload).status));
+    admin::restore(&vm, APP);
+    assert_eq!(owner.application(APP)["application_id"], id);
+    let retry = owner.post(SOURCE, &upload);
+    assert!((200..300).contains(&retry.status));
+    assert_eq!(retry.json()["receipt"], publication["receipt"]);
+    assert_eq!(owner.get(PUSHES).expect_status(200).json(), prior);
+    owner.send_version(APP, &version).expect_status(201);
+    admin::delete(&owner, APP);
+    let vm = admin::restart_after_expiry(vm, APP);
+    let current = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    admin::create_when_free(|| current.create_application(APP));
+    if let Some(sha) = &shared {
+        git_ok(
+            &project.dir,
+            &["-c", "core.hooksPath=/dev/null", "reset", "--hard", sha],
+        );
+        publish_base(&vm, &project.dir);
+    }
+    let history = || current.get(PUSHES).expect_status(200).json();
+    let before = history();
+    assert_ne!(before["application_id"], id);
+    let refs = || {
+        let path = format!(
+            "/v1/applications/board/git/{}/info/refs?service=git-upload-pack",
+            before["application_id"]
+        );
+        current.get(&path).expect_status(200).body().to_vec()
+    };
+    let advertised = refs();
+    assert!((400..500).contains(&current.send_version(APP, &version).status));
+    let source = current.post(SOURCE, &upload);
+    let submission = current.send_version(APP, &version);
+    let pushes = history();
+    assert_eq!(
+        (
+            pushes["pushes"].as_array().unwrap().len(),
+            current.versions(APP).len()
+        ),
+        (usize::from(shared.is_some()), 0),
+        "old source HTTP {}, Version HTTP {}",
+        source.status,
+        submission.status
+    );
+    assert_eq!(before, pushes);
+    assert_eq!(advertised, refs());
+    assert!((400..500).contains(&source.status));
+    assert!((400..500).contains(&submission.status));
+}
+
+#[test]
+fn hosted_publication_retries_return_the_server_receipt_even_after_restart() {
+    let vm = admin::start();
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let id = owner.create_application(APP).expect_status(201).json()["application_id"].clone();
+    let project = deploy_project("hosted-retry", APP);
+    let Hosted {
+        upload,
+        publication,
+        version,
+    } = hosted(&vm, &project.dir);
+    assert_eq!(upload.get("expected"), Some(&Value::Null));
+    assert!(upload.get("receipt").is_none());
+    assert!(upload.get("confirmation").is_none());
+    assert!(upload.get("pack").is_some_and(|pack| !pack.is_null()));
+    let request = upload["request_id"].as_str().unwrap();
+    assert_eq!(request.len(), 32);
+    assert!(
+        request
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
+    let sha = head(&project.dir);
+    for body in [&upload, &publication, &version] {
+        assert_eq!(body["application_id"], id);
+        assert_eq!(body["git_commit"], sha);
+    }
+    assert_eq!(publication["application"], APP);
+    let receipt = publication["receipt"].as_str().unwrap();
+    assert!(!receipt.is_empty());
+    assert_ne!(receipt, request);
+    assert_eq!(version["hosted_receipt"], receipt);
+    let source = &owner.versions(APP)[0]["source"];
+    assert_eq!(source["status"], "hosted");
+    assert_eq!(source["application_id"], id);
+    assert_eq!(source["receipt"], receipt);
+    assert_eq!(
+        owner.get_version(APP, 1).expect_status(200).json()["source"],
+        *source
+    );
+    let history = owner.get(PUSHES).expect_status(200).json();
+    assert_eq!(history["pushes"].as_array().unwrap().len(), 1);
+    let retry = |vm: &Vm| {
+        let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
+        let answer = api.post(SOURCE, &upload);
+        assert!((200..300).contains(&answer.status));
+        assert_eq!(answer.json(), publication);
+        assert_eq!(api.get(PUSHES).expect_status(200).json(), history);
+    };
+    retry(&vm);
+    let vm = vm.restart();
+    retry(&vm);
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let members = [user("alice")];
+    contributors_ok(&owner, &vm, APP, &add(&members));
+    let other = vm.api_as(&alice());
+    assert!((400..500).contains(&other.send_version(APP, &version).status));
+    assert!((400..500).contains(&other.post(SOURCE, &upload).status));
+    contributors_ok(&owner, &vm, APP, &remove(&members));
+    assert!((400..500).contains(&other.post(SOURCE, &upload).status));
+    let mut next = upload.clone();
+    next["expected"] = json!(sha);
+    // Valid starting tip, but the previous request id belongs to another publication.
+    assert!((400..500).contains(&owner.post(SOURCE, &next).status));
+    let fresh = if request.starts_with('a') { "b" } else { "a" }.repeat(32);
+    next["request_id"] = json!(fresh);
+    for field in [
+        "application_id",
+        "expected",
+        "git_commit",
+        "pack",
+        "request_id",
+    ] {
+        let mut missing = next.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(
+            (400..500).contains(&owner.post(SOURCE, &missing).status),
+            "{field}"
+        );
+    }
+    for (field, value) in [
+        ("receipt", json!(receipt)),
+        ("receipt", Value::Null),
+        ("request_id", json!("A".repeat(32))),
+        ("request_id", json!("a".repeat(31))),
+        ("application_id", Value::Null),
+        ("application_id", json!(0)),
+    ] {
+        let mut invalid = next.clone();
+        invalid[field] = value;
+        assert!(
+            (400..500).contains(&owner.post(SOURCE, &invalid).status),
+            "{field}"
+        );
+    }
+    assert_eq!(owner.get(PUSHES).expect_status(200).json(), history);
+    let answer = owner.post(SOURCE, &next);
+    assert!((200..300).contains(&answer.status));
+    let second = answer.json();
+    assert!(
+        second["receipt"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s != receipt)
+    );
+}
+
+#[test]
+fn only_omitting_both_version_fields_means_legacy_unverified_source() {
+    let vm = admin::start();
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    owner.create_application(APP).expect_status(201);
+    let project = deploy_project("verified-version", APP);
+    let Hosted { mut version, .. } = hosted(&vm, &project.dir);
+    let reject = |body: &Value| {
+        let answer = owner.send_version(APP, body);
+        assert!(
+            (400..500).contains(&answer.status),
+            "Version HTTP {}",
+            answer.status
+        );
+    };
+    for field in ["application_id", "hosted_receipt"] {
+        let mut partial = version.clone();
+        partial.as_object_mut().unwrap().remove(field);
+        reject(&partial);
+        partial[field] = Value::Null;
+        reject(&partial);
+    }
+    for (field, value) in [
+        ("application_id", json!(0)),
+        ("application_id", json!("1")),
+        (
+            "application_id",
+            json!(version["application_id"].as_i64().unwrap() + 1),
+        ),
+        ("hosted_receipt", json!("")),
+        ("hosted_receipt", json!(42)),
+        ("hosted_receipt", json!("unissued")),
+    ] {
+        let mut invalid = version.clone();
+        invalid[field] = value;
+        reject(&invalid);
+    }
+    version["application_id"] = Value::Null;
+    version["hosted_receipt"] = Value::Null;
+    reject(&version);
+    for field in ["application_id", "hosted_receipt"] {
+        let mut single_null = version.clone();
+        single_null.as_object_mut().unwrap().remove(field);
+        reject(&single_null);
+    }
+    assert_eq!(owner.versions(APP).len(), 1);
+    version.as_object_mut().unwrap().remove("application_id");
+    version.as_object_mut().unwrap().remove("hosted_receipt");
+    let legacy = owner.send_version(APP, &version).expect_status(201).json();
+    assert_eq!(legacy["source"]["status"], "unverified");
+    assert_eq!(owner.versions(APP)[1]["source"], legacy["source"]);
 }
 
 struct Published {
