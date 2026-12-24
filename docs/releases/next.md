@@ -18,6 +18,25 @@ New projects made with the default `vibe new` template have a mobile layout, lig
 
 The website's update instructions now link directly to the relevant backup, verification and Storage sections.
 
+## Database transactions and Change history
+
+The program now allows 16 open Application transactions across own and
+shared databases together. A new transaction at that limit returns
+`unavailable`. The limit per request stays at four. Each own database's
+runtime pool can now open five connections, so another request can query
+while one holds four transactions. Allow for the extra connection per
+active pool when sizing Postgres.
+
+If Postgres closed an idle connection, starting a transaction can reconnect
+once within the original deadline. Application statements and commits are
+never replayed by this retry.
+
+After updating the SDK, pass `history()` the table imported from
+`src/db/schema.ts`. TypeScript rejects unrelated tables. A separately
+declared copy throws `TypeError` at runtime even if its columns match.
+Lookups by `jsonb` primary key now match JSON values, including JSON `null`
+as a key property, separately from strings such as `"null"`.
+
 ## Larger text on narrow screens
 
 The website navigation, documentation search results and local test User chooser now fit a 320 px screen with the text size doubled.

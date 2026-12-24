@@ -27,6 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::shares::Holding;
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout, timeout_at};
+use tokio_postgres::error::SqlState;
 
 use super::oid;
 use super::{Cancelled, GRACE};
@@ -763,8 +764,13 @@ impl Connection {
         if *heard == Heard::Nothing
             && let Incoming::Message(Message::ErrorResponse(body)) = &incoming
             && matches!(
-                error_code(body).as_deref(),
-                Some("57P01" | "57P02" | "57P04" | "57P05")
+                error_code(body).as_deref().map(SqlState::from_code),
+                Some(
+                    SqlState::ADMIN_SHUTDOWN
+                        | SqlState::CRASH_SHUTDOWN
+                        | SqlState::DATABASE_DROPPED
+                        | SqlState::IDLE_SESSION_TIMEOUT
+                )
             )
         {
             return Err(Exchange::Shutdown);
