@@ -3,12 +3,14 @@
 use std::time::Duration;
 
 use blackbox::INSTALLER;
+use blackbox::changed_outside::{Stopped, stop};
 use blackbox::history::{
     APP, Change, assert_change, history, history_where, platform_sql, send_later_ok,
 };
 use blackbox::history_reading::{public, read_ok, write};
 use blackbox::own_database::{Migration, Own, OwnDatabase};
 use blackbox::people::alice;
+use blackbox::sql::Sql;
 use blackbox::wait;
 use serde_json::{Value, json};
 
@@ -263,6 +265,43 @@ struct IndexReads {
     all_entries: i64,
 }
 
+fn reads(sql: &Sql) -> IndexReads {
+    let rows = sql.batch(
+        "SELECT t.seq_scan,
+                coalesce(sum(i.idx_tup_read) FILTER (WHERE i.indexrelname='change_history_row'),0),
+                sum(i.idx_tup_read)
+         FROM pg_stat_user_tables t JOIN pg_stat_user_indexes i USING (relid)
+         WHERE t.relid='change_history'::regclass GROUP BY t.seq_scan",
+    );
+    let count = |column: usize| rows[0][column].as_ref().unwrap().parse().unwrap();
+    IndexReads {
+        sequential: count(0),
+        key_entries: count(1),
+        all_entries: count(2),
+    }
+}
+
+fn stop_and_drain(own: Own, sql: &Sql) -> Stopped {
+    // pg_stat_force_next_flush affects only the loader. Other backends can
+    // still owe statistics for building indexes on the empty table or for
+    // reading a key. Stop the program so it cannot open more connections,
+    // then wait for all its backends to publish on exit. Each poll and the
+    // subsequent sample run in separate transactions on the observer.
+    let stopped = stop(own);
+    assert!(
+        wait::eventually(Duration::from_secs(5), || {
+            sql.value(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+                 AND backend_type='client backend' AND pid<>pg_backend_pid()",
+            )
+            .as_deref()
+                == Some("0")
+        }),
+        "the program's platform database sessions did not exit"
+    );
+    stopped
+}
+
 fn indexed_lookup(definition: &str) {
     let own = Own::start();
     let db = own.install(APP, &[Migration::new("0000_items", &[definition])]);
@@ -281,34 +320,31 @@ fn indexed_lookup(definition: &str) {
          ANALYZE change_history;
          SELECT pg_stat_force_next_flush();"
     ));
-    let reads = || {
-        let rows = sql.batch(
-            "SELECT t.seq_scan,
-                    coalesce(sum(i.idx_tup_read) FILTER (WHERE pg_get_indexdef(i.indexrelid) ~ '\\mkey\\M'),0),
-                    sum(i.idx_tup_read)
-             FROM pg_stat_user_tables t JOIN pg_stat_user_indexes i USING (relid)
-             WHERE t.relid='change_history'::regclass GROUP BY t.seq_scan",
-        );
-        let count = |column: usize| rows[0][column].as_ref().unwrap().parse().unwrap();
-        IndexReads {
-            sequential: count(0),
-            key_entries: count(1),
-            all_entries: count(2),
-        }
-    };
+    // Warm a different key and verify its statistics reached the baseline.
+    // The restarted program receives exactly one measured request.
+    let warm = public("user", "items", &json!({"key":{"id":42}}));
+    let (_, warmed, _) = read_ok(&own, APP, &alice(), &warm);
+    assert_eq!(warmed.len(), 1);
+    assert_eq!(warmed[0]["id"], "42");
+    let stopped = stop_and_drain(own, &sql);
+    let own = stopped.start();
     let call = public("user", "items", &json!({"key":{"id":1703}}));
-    let before = reads();
+    let before = reads(&sql);
+    assert!(
+        before.key_entries > 0,
+        "missing warm-up statistics: {before:?}"
+    );
     let (_, changes, _) = read_ok(&own, APP, &alice(), &call);
+    stop_and_drain(own, &sql);
+    let after = reads(&sql);
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0]["id"], "1703");
+    assert_eq!(changes[0]["key"], json!({"id":1703}));
     assert_eq!(changes[0]["new"], json!([1703, 1703]));
-    let after = wait::poll_until(
-        Duration::from_secs(5),
-        Duration::from_millis(100),
-        reads,
-        |now| now.all_entries > before.all_entries || now.sequential > before.sequential,
+    assert_eq!(
+        after.sequential, before.sequential,
+        "{before:?} -> {after:?}"
     );
-    assert_eq!(after.sequential, before.sequential);
     assert!(
         after.key_entries > before.key_entries,
         "{before:?} -> {after:?}"
