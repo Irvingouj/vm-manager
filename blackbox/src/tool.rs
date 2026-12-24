@@ -106,6 +106,7 @@ pub struct Machine {
 #[derive(Default)]
 struct CommandSettings {
     installed_tool: Option<PathBuf>,
+    tool_path: Option<String>,
     umask: Option<String>,
 }
 
@@ -116,6 +117,10 @@ impl Default for Machine {
 }
 
 impl Machine {
+    pub fn use_tool_path(&mut self, path: &str) {
+        self.settings.tool_path = Some(path.to_owned());
+    }
+
     /// Run subsequent commands on this machine through the installed launcher.
     pub fn use_installed_tool(&mut self, shim: PathBuf) {
         self.settings.installed_tool = Some(shim);
@@ -506,6 +511,9 @@ impl Machine {
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &self.home)
             .current_dir(self.cwd());
+        if let Some(path) = &self.settings.tool_path {
+            command.env("PATH", path);
+        }
         match &self.config_home {
             ConfigHome::Absolute => {
                 command.env("XDG_CONFIG_HOME", self.absolute_config_home());

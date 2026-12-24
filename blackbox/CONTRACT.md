@@ -6030,6 +6030,14 @@ both successful bodies and the absence of a limit header on success.
 Stop the service with SIGINT, require exit zero and check for surviving
 processes. This checks continuity of the service only.
 
+In the Linux npm test, give the installed commands in both runs a
+`PATH` containing only Node. Keep npm installation and SDK extraction
+outside that restriction. After stopping `dev`, use the same installed
+command and project with a disposable local installation and a signed-in
+Builder. With Git still unavailable, `deploy --json` must exit 1 with
+`git-missing` and leave the Application absent. No source upload or
+data-loss approval is given. Keep Postgres discovery offline throughout.
+
 Check for a stopped Postgres after each run. Remove the trial's scratch
 and project directories on success and failure. The Linux rig also checks
 for surviving processes. Leave the original version-only trial available

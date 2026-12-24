@@ -187,9 +187,10 @@ fn has_all_three(bin: &Path) -> bool {
         .all(|name| bin.join(exe(name)).is_file())
 }
 
+static BINARIES: OnceLock<Result<Binaries, String>> = OnceLock::new();
+
 /// The Postgres binaries, found or downloaded once per test binary.
 pub fn binaries() -> &'static Binaries {
-    static BINARIES: OnceLock<Result<Binaries, String>> = OnceLock::new();
     match BINARIES.get_or_init(|| find_binaries(CacheMiss::Download)) {
         Ok(binaries) => binaries,
         Err(problem) => panic!("cannot get Postgres binaries for the tests: {problem}"),
@@ -202,12 +203,14 @@ enum CacheMiss {
     Fail,
 }
 
-/// Discover an existing installation without populating the shared result
-/// or creating the download cache.
-pub fn offline_binaries() -> Binaries {
-    match find_binaries(CacheMiss::Fail) {
+/// Pin the existing installation for the disposable VM without caching offline misses.
+pub fn offline_binaries() -> &'static Binaries {
+    let found = find_binaries(CacheMiss::Fail).unwrap_or_else(|problem| {
+        panic!("cannot get Postgres binaries offline for the tests: {problem}")
+    });
+    match BINARIES.get_or_init(|| Ok(found)) {
         Ok(binaries) => binaries,
-        Err(problem) => panic!("cannot get Postgres binaries offline for the tests: {problem}"),
+        Err(problem) => panic!("previous Postgres discovery failed: {problem}"),
     }
 }
 

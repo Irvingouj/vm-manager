@@ -58,6 +58,10 @@ function dependencies(project, modules, options) {
 
 function trial(home, install, pgBin, modules) {
   const options = { cwd: home, env: environment(home, pgBin) };
+  const vibeOptions = {
+    ...options,
+    env: { ...options.env, PATH: process.env.VIBE_TEST_NODE_ONLY_PATH ?? options.env.PATH },
+  };
   const project = join(home, "starter");
   const data = join(project, ".vibe/local/postgres");
   const pg = name => join(pgBin, windows ? `${name}.exe` : name);
@@ -71,8 +75,8 @@ function trial(home, install, pgBin, modules) {
   if (windows) symlinkSync(install, join(home, "installed"), "junction");
   function vibe(...args) {
     const stdout = windows
-      ? run(process.env.ComSpec, ["/d", "/c", "installed\\node_modules\\.bin\\vibe.cmd", ...args], options)
-      : run(shim, args, options);
+      ? run(process.env.ComSpec, ["/d", "/c", "installed\\node_modules\\.bin\\vibe.cmd", ...args], vibeOptions)
+      : run(shim, args, vibeOptions);
     if (existsSync(data)) run(pg("pg_ctl"), ["status", "-D", data], options, 3);
     try {
       return JSON.parse(stdout);

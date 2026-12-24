@@ -65,6 +65,14 @@ surviving processes. This checks the service across requests. The test
 does not track engine process identity. Run it with the capped command
 below; this part requires Linux.
 
+The Linux test gives the installed commands a private `PATH` containing
+only `node`. The driver still uses npm to install the tool and `tar` to
+unpack the SDK. Postgres runs from the supplied absolute directory.
+After `dev` stops, the same installed tool signs in to a disposable
+loopback installation as a Builder. `deploy --json` must exit 1 with
+`git-missing`. The Builder must still get 404 for the Application.
+The test gives no approval to upload source or discard data.
+
 ## Check Postgres discovery with a cold cache
 
 On Linux, set `pg_bin` to the absolute path of an existing Postgres 18
