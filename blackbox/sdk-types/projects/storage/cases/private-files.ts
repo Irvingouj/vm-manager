@@ -1,0 +1,16 @@
+import { defineApp, type Storage } from "@vm/sdk";
+import manifest from "../manifest.ts";
+
+export default defineApp(manifest, {
+  async fetch(request, ctx) {
+    const app: Storage = ctx.app().ownStorage();
+    const user: Storage = ctx.user().ownStorage();
+    await user.put("copy", request.body);
+    await app.delete("copy");
+    // @expect TS2554 Expected 0 arguments
+    ctx.user().ownStorage("another-user");
+    // @expect TS2554 Expected 0 arguments
+    ctx.app().ownStorage("marketing");
+    return app.serve(request, "copy");
+  },
+});
