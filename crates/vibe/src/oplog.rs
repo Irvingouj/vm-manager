@@ -20,7 +20,7 @@
 use std::time::Duration;
 
 use crate::calendar::Timestamp;
-use crate::platform_db::Client;
+use crate::platform_db::{Client, Transaction, statement_timeout};
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, Statement, all, column, sql};
 use crate::resource_name::ResourceName;
 use crate::version_number::VersionNumber;
@@ -358,8 +358,8 @@ impl OperationLog {
 
     /// Writes the entry of an allowed pull of `resource`'s structure by
     /// `user` in `request`, `unfinished`, before anything is sent to the
-    /// shared database, and answers its id. [`OperationLog::finish`]
-    /// completes it.
+    /// shared database, and answers its id. A database pull completes
+    /// with its snapshot in [`OperationLog::allow_structure`].
     pub async fn begin_structure(&self, pull: &Pull<'_>) -> Result<i64, DbError> {
         let Pull {
             request,
@@ -389,6 +389,75 @@ impl OperationLog {
             column(&row, "id")
         })
         .await
+    }
+
+    /// Only a transition of this started pull permits publication.
+    /// `query_opt` also rejects an update returning more than one row.
+    pub(crate) async fn allow_structure(
+        tx: &Transaction<'_>,
+        id: i64,
+        duration: Duration,
+    ) -> Result<(), DbError> {
+        match Self::complete_structure(tx, id, None, Some(duration)).await? {
+            Some(Outcome::Allowed) => Ok(()),
+            _ => Err(DbError::unexpected(
+                "structure pull was not completed as allowed",
+            )),
+        }
+    }
+
+    /// A publication may have committed before its reply was lost. The
+    /// conditional update waits for that transaction, then leaves an
+    /// allowed entry alone. A suppressed update of an unfinished entry
+    /// still needs an operation-log-unwritten record.
+    pub(crate) async fn fail_structure(
+        &self,
+        id: i64,
+        error: &str,
+        duration: Option<Duration>,
+    ) -> Result<(), DbError> {
+        self.write(async |client: &mut Client| {
+            let tx = client.transaction().await?;
+            tx.batch_execute(statement_timeout(WRITE_TIMEOUT).sql()).await?;
+            match Self::complete_structure(&tx, id, Some(error), duration).await? {
+                Some(Outcome::Failed) => {}
+                None => {
+                    let row = tx.query_one(
+                        "SELECT outcome FROM operation_log WHERE id = $1 AND operation = 'structure'",
+                        &[&id],
+                    ).await?;
+                    if column::<Outcome>(&row, "outcome")? != Outcome::Allowed {
+                        return Err(DbError::unexpected("failed structure pull was not recorded"));
+                    }
+                }
+                Some(_) => return Err(DbError::unexpected("unexpected structure pull outcome")),
+            }
+            tx.commit().await?;
+            Ok(())
+        }).await
+    }
+
+    async fn complete_structure(
+        tx: &Transaction<'_>,
+        id: i64,
+        error: Option<&str>,
+        duration: Option<Duration>,
+    ) -> Result<Option<Outcome>, DbError> {
+        let outcome = if error.is_some() {
+            Outcome::Failed
+        } else {
+            Outcome::Allowed
+        };
+        let duration = duration.map(millis_of).transpose()?;
+        let row = tx
+            .query_opt(
+                "UPDATE operation_log SET outcome = $2, error = $3, duration_ms = $4
+              WHERE id = $1 AND operation = 'structure' AND outcome = 'unfinished'
+              RETURNING outcome",
+                &[&id, &outcome, &error, &duration],
+            )
+            .await?;
+        row.as_ref().map(|row| column(row, "outcome")).transpose()
     }
 
     /// Writes the whole entry of a refused pull of `resource`'s structure.

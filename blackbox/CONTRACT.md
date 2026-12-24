@@ -5814,3 +5814,25 @@ Choices made by the agent for this ticket:
   but no saved baseline for that fingerprint (e.g. pre-upgrade or supplied
   by a client), show `current` and leave the other three null. Explain
   unavailable details in words. Never guess that an unknown change is safe.
+
+### Publishing a pull and upgrading an installation
+
+- Platform database step 28 creates empty `pulled_structures` and
+  `latest_pulls` tables. Startup applies it once. It neither contacts shared
+  databases nor rewrites Versions. After an upgrade the report stays empty
+  until a successful pull. An older Version with a different fingerprint
+  but no matching snapshot has unknown changes; one without a fingerprint
+  stays out of the report. A later pull of the exact build structure can
+  supply a missing baseline.
+- A successful database pull commits its snapshot, latest observation and
+  `allowed` completion of its own started Operation log entry together,
+  after encoding. Among overlapping successes the highest started entry id
+  wins. No refusal, failed catalog read, failed encoding, failed snapshot
+  write or failed log completion advances the observation or saves a new
+  baseline. A platform database write failure answers `503 unavailable`.
+  Attempt to mark a failed pull `failed` only while its entry is still
+  `unfinished`; if even that fails, emit `operation-log-unwritten`.
+- Success here means a committed platform operation. A lost commit reply
+  can give the caller `503` despite a durable `allowed` and its snapshot.
+  A disconnect after the read or a later failure writing local project
+  files cannot undo a commit. Never label a committed observation `failed`.

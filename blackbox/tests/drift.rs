@@ -1,14 +1,18 @@
 //! The drift report (ADR 0004). Only a successful pull observes a structure.
 
+use std::time::{Duration, Instant};
+
 use blackbox::api::{marked_bundle, version_body_declaring};
 use blackbox::deploy::{
     BUILDERS, Deployed, READS_INCIDENTS_TS, commit_all, deploy, init_repository, signed_in,
 };
+use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE};
 use blackbox::people::{administrator, alice, rita};
 use blackbox::scenario::{READERS, RESOURCE, Scenario};
+use blackbox::sql::Sql;
 use blackbox::structure::{pull, pull_into};
 use blackbox::tool::signed_in_as;
-use blackbox::{Api, assert_api_error};
+use blackbox::{Api, Vm, VmOptions, assert_api_error, wait};
 use serde_json::{Value, json};
 
 const ADMIN: &str = "/v1/admin/drift";
@@ -49,6 +53,324 @@ fn finding(app: &str, built: &Value, current: &Value, changes: &[Value]) -> Valu
 fn change(table: &str, column: Option<&str>, kind: &str) -> Value {
     json!({"schema":"public", "table":table, "column":column, "change":kind,
         "breaking":matches!(kind, "removed" | "retyped")})
+}
+
+fn assert_startup(vm: &Vm, applied: &[u64]) {
+    let starts: Vec<_> = vm
+        .records()
+        .into_iter()
+        .filter(|record| record["event"] == "platform-database")
+        .collect();
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    assert_eq!(starts[0]["steps_applied"], json!(applied));
+    assert_eq!(starts[0]["structure_step"], 28);
+}
+
+#[test]
+fn upgrading_step_27_preserves_versions_until_new_pulls_supply_evidence() {
+    let mut s = Scenario::ready();
+    assert_startup(&s.vm, &(1..=28).collect::<Vec<_>>());
+    let built = observe(&s, RESOURCE);
+    publish(&s, "shop", &built, 1);
+    // board's Version was sent without structures. Keep both Versions, their
+    // serving pointers and the Operation log from the original installation.
+    let versions = [s.admin().versions("shop"), s.admin().versions("board")];
+    assert_eq!(versions[0][0]["structures"][RESOURCE], built);
+    assert_eq!(versions[1][0]["structures"], json!({}));
+    let db = Sql::connect(s.vm.platform().url()).unwrap();
+    let options = s.vm.options().clone().platform(s.vm.platform());
+    drop(s.vm);
+    db.batch(
+        "BEGIN;
+         DROP TABLE latest_pulls;
+         DROP TABLE pulled_structures;
+         DELETE FROM structure_steps WHERE number = 28;
+         COMMIT",
+    );
+    assert_eq!(
+        db.value("SELECT max(number) FROM structure_steps")
+            .as_deref(),
+        Some("27")
+    );
+    s.db.superuser()
+        .batch("ALTER TABLE incidents ADD COLUMN area text");
+    let before = s.db.statements();
+    s.vm = Vm::start(&options);
+    assert_startup(&s.vm, &[28]);
+    assert_eq!(
+        db.value(
+            "SELECT (SELECT count(*) FROM latest_pulls) + (SELECT count(*) FROM pulled_structures)"
+        )
+        .as_deref(),
+        Some("0")
+    );
+    assert_eq!(report(&s.admin(), ADMIN), page(json!([])));
+    s.vm = s.vm.restart();
+    assert_startup(&s.vm, &[]);
+    assert_eq!(report(&s.admin(), ADMIN), page(json!([])));
+    assert_eq!(s.db.statements(), before);
+    let current = observe(&s, RESOURCE);
+    assert_ne!(current, built);
+    assert_eq!(
+        report(&s.admin(), ADMIN),
+        page(
+            json!([{"application":"shop","version":1,"resource":RESOURCE,
+            "built":built,"current":current,"changes":null,"breaking":null,"more":null}])
+        )
+    );
+    s.db.superuser()
+        .batch("ALTER TABLE incidents DROP COLUMN area");
+    assert_eq!(observe(&s, RESOURCE), built);
+    assert_eq!(report(&s.admin(), ADMIN), page(json!([])));
+    s.db.superuser()
+        .batch("ALTER TABLE incidents ADD COLUMN area text");
+    assert_eq!(observe(&s, RESOURCE), current);
+    let changes = [change("incidents", Some("area"), "added")];
+    assert_eq!(
+        report(&s.admin(), ADMIN),
+        page(json!([finding("shop", &built, &current, &changes)]))
+    );
+    assert_eq!(
+        [s.admin().versions("shop"), s.admin().versions("board")],
+        versions
+    );
+    for app in ["shop", "board"] {
+        assert_eq!(
+            s.vm.api_as(&alice())
+                .get_application(app)
+                .expect_status(200)
+                .json()["serving_version"],
+            1
+        );
+    }
+    assert_eq!(
+        s.vm.get_as(&alice(), "shop", "/").expect_status(200).json()["marker"],
+        "shop"
+    );
+}
+
+/// Release the standby wait even if a harness check fails before the join.
+struct HeldCommits<'a>(&'a HeldPostgres);
+
+impl Drop for HeldCommits<'_> {
+    fn drop(&mut self) {
+        self.0.let_through();
+    }
+}
+
+#[test]
+fn losing_the_publication_commit_reply_keeps_the_allowed_entry_and_its_observation() {
+    let held = HeldPostgres::start();
+    let platform = held.platform("drift_commit");
+    let mut s = Scenario::start_with(&VmOptions::new().platform(&platform));
+    s.register(RESOURCE);
+    s.grant(RESOURCE, READERS, "read");
+    let built = observe(&s, RESOURCE);
+    publish(&s, "shop", &built, 1);
+    s.db.superuser()
+        .batch("ALTER TABLE incidents DROP COLUMN severity");
+
+    let db = Sql::connect(platform.url()).unwrap();
+    let request =
+        s.vm.api_as(&rita().in_groups(&[READERS]))
+            .request("/v1/resources/devops/structure")
+            .timeout(LOST_WRITE_TIMEOUT);
+    let response = std::thread::scope(|scope| {
+        // Keep the start entry's commit free. Only the publication needs
+        // a write lock on pulled_structures. Drop this session on unwind.
+        let gate = Sql::connect(platform.url()).unwrap();
+        gate.batch("BEGIN; LOCK TABLE pulled_structures IN SHARE MODE");
+        let pending = scope.spawn(move || request.send());
+        let writer = wait::until(
+            "snapshot writer waiting on the harness lock",
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            || {
+                db.value("SELECT pid FROM pg_locks WHERE relation = 'pulled_structures'::regclass
+                         AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())")
+            },
+        );
+        let writer: u32 = writer.parse().unwrap();
+        assert_eq!(db.value("SELECT count(*) FROM operation_log WHERE operation='structure' AND outcome='unfinished'").as_deref(), Some("1"));
+        held.hold();
+        let commits = HeldCommits(&held);
+        gate.batch("ROLLBACK");
+        wait::until(
+            "the snapshot writer's commit waiting for its standby",
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            || {
+                db.value(&format!(
+                    "SELECT 1 FROM pg_stat_activity WHERE pid={writer} AND wait_event='SyncRep'"
+                ))
+            },
+        );
+        // A fallback UPDATE can itself be blocked by the committing writer.
+        // In that case it must recheck unfinished when the row is unlocked.
+        wait::until(
+            "the pull's answer or a blocked attempt to finish its log entry",
+            Duration::from_secs(35),
+            Duration::from_millis(25),
+            || {
+                if pending.is_finished() {
+                    return Some(());
+                }
+                db.value(&format!(
+                    "SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+                     AND {writer}=ANY(pg_blocking_pids(pid)) AND query ILIKE '%operation_log%'"
+                ))
+                .map(|_| ())
+            },
+        );
+        drop(commits);
+        pending.join().unwrap()
+    });
+    assert_api_error(&response, 503, "unavailable");
+    held.wait_until_none_waiting("publication released");
+    let entry = wait::until(
+        "settled pull entry",
+        SETTLE,
+        Duration::from_millis(25),
+        || {
+            let entry = s.entry_of(&response);
+            (entry["outcome"] != "unfinished").then_some(entry)
+        },
+    );
+    assert_eq!(entry["outcome"], "allowed", "{entry}");
+    assert_eq!(entry["error"], Value::Null);
+    let current = db
+        .value(&format!(
+            "SELECT fingerprint FROM latest_pulls WHERE pull_id = {}",
+            entry["id"].as_u64().unwrap()
+        ))
+        .unwrap();
+    let changes = [change("incidents", Some("severity"), "removed")];
+    let expected = page(json!([finding("shop", &built, &json!(current), &changes)]));
+    assert_eq!(report(&s.admin(), ADMIN), expected);
+    s.vm = s.vm.restart();
+    assert_eq!(s.entry_of(&response), entry);
+    assert_eq!(report(&s.admin(), ADMIN), expected);
+}
+
+enum Fault {
+    Snapshot,
+    DelaySnapshot,
+    RejectAllowed,
+    SkipAllowed,
+    SkipBoth,
+}
+
+impl Fault {
+    fn install(&self, db: &Sql) {
+        let (event, action) = match self {
+            Self::Snapshot => (
+                "INSERT ON pulled_structures",
+                "RAISE EXCEPTION 'snapshot refused';",
+            ),
+            // One pull, one server-side delay, bounded even without cancellation.
+            Self::DelaySnapshot => ("INSERT ON pulled_structures", "PERFORM pg_sleep(13);"),
+            Self::RejectAllowed => (
+                "UPDATE ON operation_log",
+                "IF NEW.outcome = 'allowed' THEN RAISE EXCEPTION 'finish refused'; END IF;",
+            ),
+            Self::SkipAllowed => (
+                "UPDATE ON operation_log",
+                "IF NEW.outcome = 'allowed' THEN RETURN NULL; END IF;",
+            ),
+            Self::SkipBoth => ("UPDATE ON operation_log", "RETURN NULL;"),
+        };
+        db.batch(&format!(
+            "CREATE FUNCTION refuse_publication() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN {action} RETURN NEW; END $$;
+             CREATE TRIGGER refuse_publication BEFORE {event}
+             FOR EACH ROW EXECUTE FUNCTION refuse_publication()"
+        ));
+    }
+}
+
+fn check_failed_publication(fault: &Fault) {
+    let s = Scenario::ready();
+    let built = observe(&s, RESOURCE);
+    publish(&s, "shop", &built, 1);
+    s.db.superuser()
+        .batch("ALTER TABLE incidents ADD COLUMN area text");
+    let previous = observe(&s, RESOURCE);
+    let changes = [change("incidents", Some("area"), "added")];
+    let expected = page(json!([finding("shop", &built, &previous, &changes)]));
+    assert_eq!(report(&s.admin(), ADMIN), expected);
+    let db = Sql::connect(s.vm.platform().url()).unwrap();
+    let snapshots = "SELECT fingerprint FROM pulled_structures ORDER BY fingerprint";
+    let saved = db.batch(snapshots);
+    assert_eq!(saved.len(), 2);
+    s.db.superuser()
+        .batch("ALTER TABLE incidents DROP COLUMN area, DROP COLUMN severity");
+    let reader = s.vm.api_as(&rita().in_groups(&[READERS]));
+    fault.install(&db);
+    let start = Instant::now();
+    let refused = pull(&reader, RESOURCE);
+    let elapsed = start.elapsed();
+    // Dropping the trigger takes the table lock after any late writer.
+    // Check the durable result only once that transaction has settled.
+    db.batch("SET lock_timeout = '16s'; DROP FUNCTION refuse_publication() CASCADE");
+    assert_api_error(&refused, 503, "unavailable");
+    if matches!(fault, Fault::DelaySnapshot) {
+        assert!(elapsed < Duration::from_secs(13), "pull waited {elapsed:?}");
+    }
+    assert_eq!(
+        report(&s.admin(), ADMIN),
+        expected,
+        "failed pull became current"
+    );
+    assert_eq!(db.batch(snapshots), saved, "failed pull saved a baseline");
+    let entry = s.entry_of(&refused);
+    assert_eq!(entry["operation"], "structure");
+    assert_eq!(entry["resource"], RESOURCE);
+    let records = s.vm.records_of(&refused);
+    let unwritten = records.of_event("operation-log-unwritten");
+    if matches!(fault, Fault::SkipBoth) {
+        assert_eq!(entry["outcome"], "unfinished");
+        assert_eq!(unwritten.len(), 1, "{unwritten:?}");
+        assert_eq!(unwritten[0]["resource"], RESOURCE);
+    } else {
+        assert_eq!(entry["outcome"], "failed", "{entry}");
+        assert_eq!(entry["error"], "unavailable", "{entry}");
+        assert!(unwritten.is_empty(), "{unwritten:?}");
+    }
+    let recovery = pull(&reader, RESOURCE);
+    let current = recovery.expect_status(200).json()["fingerprint"].clone();
+    assert_ne!(current, previous);
+    assert_eq!(s.entry_of(&recovery)["outcome"], "allowed");
+    assert_eq!(s.entry_of(&refused), entry);
+    let changes = [change("incidents", Some("severity"), "removed")];
+    assert_eq!(
+        report(&s.admin(), ADMIN),
+        page(json!([finding("shop", &built, &current, &changes)]))
+    );
+}
+
+#[test]
+fn a_snapshot_write_error_preserves_the_last_successful_pull() {
+    check_failed_publication(&Fault::Snapshot);
+}
+
+#[test]
+fn a_timed_out_snapshot_write_cannot_publish_later() {
+    check_failed_publication(&Fault::DelaySnapshot);
+}
+
+#[test]
+fn a_log_completion_error_rolls_back_the_snapshot_and_latest_pull() {
+    check_failed_publication(&Fault::RejectAllowed);
+}
+
+#[test]
+fn silently_skipping_allowed_is_a_failed_completion() {
+    check_failed_publication(&Fault::SkipAllowed);
+}
+
+#[test]
+fn silently_skipping_both_completions_reports_an_unwritten_entry() {
+    check_failed_publication(&Fault::SkipBoth);
 }
 
 #[test]

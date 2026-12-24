@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use super::{OperationLogUnwritten, ReadProblem, held};
 use crate::log;
 use crate::oplog::{Ending, OperationLog, Outcome, Pull};
-use crate::platform_db::{Client, DbError, PlatformDatabase};
+use crate::platform_db::{Client, DbError, PlatformDatabase, Transaction, statement_timeout};
 use crate::request_id::RequestId;
 use crate::resource_name::ResourceName;
 use crate::resources::{Resource, ResourceKind, Resources};
@@ -155,8 +155,8 @@ impl Resources {
             };
             let _delivered = reply.send(outcome);
         })?;
-        // The two log writes, snapshot publication and the pull each
-        // have their own deadline.
+        // Start, publication and a possible failure record each have
+        // their own write deadline in addition to the catalog read.
         let wait = structure::PULL_TIME + 3 * crate::oplog::WRITE_TIMEOUT + Duration::from_secs(1);
         tokio::time::timeout(wait, answer)
             .await
@@ -230,26 +230,25 @@ impl Database<'_> {
         // Measure the pull itself. Encoding can still turn a database
         // result into a refusal at the byte bound.
         let took = began.elapsed();
-        let answer = match result {
-            Err(error) => Err(error),
-            Ok(pulled) => {
-                let answer = encode(Structure::Database {
-                    level: self.started.level,
-                    contact: &resource.contact(),
-                    pulled: &pulled,
-                });
-                if answer.is_ok()
-                    && let Err(error) = self.started.observe(&pulled).await
-                {
-                    self.started
-                        .finish(Some(structure::Failed::Unavailable.word()), Some(took))
-                        .await;
-                    return Err(error.into());
-                }
-                answer
-            }
+        let pulled = match result {
+            Ok(pulled) => pulled,
+            Err(error) => return self.started.complete(Err(error), took).await,
         };
-        self.started.complete(answer, took).await
+        let answer = match encode(Structure::Database {
+            level: self.started.level,
+            contact: &resource.contact(),
+            pulled: &pulled,
+        }) {
+            Ok(answer) => answer,
+            Err(error) => return self.started.complete(Err(error), took).await,
+        };
+        if let Err(error) = self.started.publish(&pulled, took).await {
+            self.started
+                .finish(Some(structure::Failed::Unavailable.word()), Some(took))
+                .await;
+            return Err(error.into());
+        }
+        Ok(answer)
     }
 }
 
@@ -257,33 +256,64 @@ impl Started<'_> {
     /// Publish only after the API accepts the encoded size. Overlapping
     /// pulls are ordered by their started entries, never by how long a
     /// definition takes to build. Both remain usable as build baselines.
-    async fn observe(&self, pulled: &structure::Pulled) -> Result<(), DbError> {
+    async fn publish(&self, pulled: &structure::Pulled, took: Duration) -> Result<(), DbError> {
         let limit = crate::oplog::WRITE_TIMEOUT;
+        let deadline = Instant::now() + limit;
+        let timed_out = || DbError::timed_out("recording a structure pull", limit);
         let save = self.database.pool().run(async |client: &mut Client| {
-            client
-                .execute(
-                    "WITH saved AS (
-                       INSERT INTO pulled_structures(resource_id, fingerprint, snapshot)
-                       VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
-                     )
-                     INSERT INTO latest_pulls(resource_id, fingerprint, pull_id)
-                     VALUES ($1, $2, $4)
-                     ON CONFLICT (resource_id) DO UPDATE
-                     SET fingerprint = excluded.fingerprint, pull_id = excluded.pull_id
-                     WHERE latest_pulls.pull_id < excluded.pull_id",
-                    &[
-                        &self.resource.id(),
-                        &pulled.fingerprint.as_str(),
-                        &pulled.snapshot,
-                        &self.id,
-                    ],
-                )
-                .await?;
-            Ok(())
+            // Dropping the transaction on error or cancellation rolls
+            // back both writes. No COMMIT is sent after a late statement.
+            let tx = client.transaction().await?;
+            tx.batch_execute(statement_timeout(limit).sql()).await?;
+            self.observe(&tx, pulled).await?;
+            OperationLog::allow_structure(&tx, self.id, took).await?;
+            // A ready statement can win timeout_at on the same poll.
+            // Give the deadline priority before polling COMMIT.
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => Err(timed_out()),
+                result = tx.commit() => result.map_err(DbError::from),
+            }
         });
-        tokio::time::timeout(limit, save)
+        tokio::time::timeout_at(deadline, save)
             .await
-            .map_err(|_| DbError::timed_out("recording a structure pull", limit))?
+            .map_err(|_| timed_out())?
+    }
+
+    async fn observe(
+        &self,
+        tx: &Transaction<'_>,
+        pulled: &structure::Pulled,
+    ) -> Result<(), DbError> {
+        tx.execute(
+            "WITH saved AS (
+               INSERT INTO pulled_structures(resource_id, fingerprint, snapshot)
+               VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
+             )
+             INSERT INTO latest_pulls(resource_id, fingerprint, pull_id)
+             VALUES ($1, $2, $4)
+             ON CONFLICT (resource_id) DO UPDATE
+             SET fingerprint = excluded.fingerprint, pull_id = excluded.pull_id
+             WHERE latest_pulls.pull_id < excluded.pull_id",
+            &[
+                &self.resource.id(),
+                &pulled.fingerprint.as_str(),
+                &pulled.snapshot,
+                &self.id,
+            ],
+        )
+        .await?;
+        // Either insert may legitimately affect zero rows: a repeated
+        // fingerprint or a newer pull already published. Check both
+        // postconditions before allowing the Operation log entry.
+        tx.query_one(
+            "SELECT p.pull_id FROM latest_pulls p JOIN pulled_structures s USING (resource_id)
+              WHERE p.resource_id = $1 AND s.fingerprint = $2
+                AND (p.pull_id > $3 OR (p.pull_id = $3 AND p.fingerprint = $2))",
+            &[&self.resource.id(), &pulled.fingerprint.as_str(), &self.id],
+        )
+        .await?;
+        Ok(())
     }
 
     async fn complete<T>(
@@ -299,18 +329,20 @@ impl Started<'_> {
     }
 
     async fn finish(self, error: Option<&'static str>, duration: Option<Duration>) {
-        let ending = Ending {
-            outcome: if error.is_some() {
-                Outcome::Failed
-            } else {
-                Outcome::Allowed
-            },
-            error,
-            rows: None,
-            duration,
-            began_nothing: false,
+        let result = if let Some(error) = error {
+            self.log.fail_structure(self.id, error, duration).await
+        } else {
+            // Storage pulls have no database observation to publish.
+            let ending = Ending {
+                outcome: Outcome::Allowed,
+                error: None,
+                rows: None,
+                duration,
+                began_nothing: false,
+            };
+            self.log.finish(self.id, &ending).await
         };
-        if let Err(error) = self.log.finish(self.id, &ending).await {
+        if let Err(error) = result {
             log::report(&OperationLogUnwritten {
                 resource: &self.resource.name,
                 error: error.to_string(),

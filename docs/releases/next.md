@@ -2,6 +2,26 @@
 
 These are the notes of changes on `main` that no release has shipped yet. When the next release is made, they move into `docs/releases/v<version>.md` (which `scripts/release-check.sh` requires) and this file is left with this heading and paragraph only (`docs/releasing.md`, step 3).
 
+## Shared database drift and platform database step 28
+
+Take a [cold backup](../../deploy/README.md#backing-up-and-restoring) before
+upgrading. Step 28 creates two empty tables in the platform database.
+It leaves existing Versions and shared databases untouched. To roll back
+after migration, restore the pre-upgrade backup with the old release.
+
+Run `vibe admin drift` for the installation or `vibe drift <application>`
+as a Contributor. Both accept `--json`. Contributors need a current Grant
+to see change details. The report never stops a serving Version.
+
+The report starts empty. A successful pull, including one during deployment,
+records the visible structure. If a Version's build fingerprint differs but
+its structure was never saved, the report shows the mismatch with unknown
+changes and severity. Versions without a fingerprint are skipped.
+
+Each distinct fingerprint per Resource adds up to 16 MiB of snapshot data.
+History remains until Resource removal. Allow for growth in both the
+platform database and its backups; see [sizing and retention](../../deploy/README.md#shared-database-drift-history).
+
 ## Signing in with the tool
 
 `vibe sign-in` and `vibe whoami` now show your name and email when available, followed by your User ID. Older installations still show the ID. The JSON output is unchanged.
