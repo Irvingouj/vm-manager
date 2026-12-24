@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
-use hyper::service::service_fn;
+use hyper::service::{Service, service_fn};
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -387,52 +387,24 @@ impl<H: Handler> Connection<H> {
         }
     }
 
-    /// Serves HTTP/1.1 on `io` until the client is done, the connection's
-    /// time is over, the server stops, or a body being sent is ended early.
-    ///
-    /// `cut` is the connection's own flag for the one ending that must not
-    /// wait: a body being sent that is cut (a disable, a client that takes
-    /// no byte, a client gone) is closed with a **reset**
-    /// ([`ResetOnCut`]), which reaches the client at once. Every other
-    /// ending is as it was.
+    /// Serve HTTP/1.1 and keep any upgraded tunnel under the same lifetime.
     async fn serve<S>(self, stream: S)
     where
         S: SocketOf + AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let cut = Arc::new(AtomicBool::new(false));
-        let io = ResetOnCut {
-            io: stream,
-            cut: Arc::clone(&cut),
-        };
-        let handler = self.handler;
-        let tunnel = handler.upgrades().then(Tunnel::default);
-        let handoff = tunnel.clone();
-        // The handler hears about the connection through this pair: a body
-        // it sends as a stream marks itself here, and asks for the
-        // connection to end (`cut`) when it must be ended early.
         let sent::SentPair { control, watch } = sent::pair();
-        let service = service_fn(move |mut request: Request<Incoming>| {
-            if let Some(slot) = &handoff
-                && request.headers().contains_key(hyper::header::UPGRADE)
-            {
-                request.extensions_mut().insert(slot.clone());
-            }
-            request.extensions_mut().insert(control.clone());
-            let handler = Arc::clone(&handler);
-            async move { Ok::<_, Infallible>(handler.handle(request).await) }
-        });
-        let mut builder = http1::Builder::new();
-        builder
-            .timer(TokioTimer::new())
-            .header_read_timeout(self.header_read);
-        let connection = builder.serve_connection(TokioIo::new(io), service);
         let life = Lifetime {
             stopped: self.stopped,
             connection_limit: self.connection_limit,
             watch,
-            cut,
-            tunnel,
+            cut: Arc::default(),
+            tunnel: self.handler.upgrades().then(Tunnel::default),
         };
+
+        let io = life.transport(stream);
+        let service = request_service(self.handler, control, life.tunnel.clone());
+        let connection = http1_builder(self.header_read).serve_connection(io, service);
+
         if life.tunnel.is_some() {
             life.drive(connection.with_upgrades(), |c| c.graceful_shutdown())
                 .await;
@@ -440,6 +412,34 @@ impl<H: Handler> Connection<H> {
             life.drive(connection, |c| c.graceful_shutdown()).await;
         }
     }
+}
+
+fn http1_builder(header_read: Duration) -> http1::Builder {
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read);
+    builder
+}
+
+/// Each request can signal body activity to its connection. Only an upgrade
+/// request gets access to the connection's tunnel.
+fn request_service<H: Handler>(
+    handler: Arc<H>,
+    control: sent::SentControl,
+    tunnel: Option<Tunnel>,
+) -> impl Service<Request<Incoming>, Response = Response<H::Body>, Error = Infallible, Future: Send>
+{
+    service_fn(move |mut request: Request<Incoming>| {
+        if let Some(slot) = &tunnel
+            && request.headers().contains_key(hyper::header::UPGRADE)
+        {
+            request.extensions_mut().insert(slot.clone());
+        }
+        request.extensions_mut().insert(control.clone());
+        let handler = Arc::clone(&handler);
+        async move { Ok(handler.handle(request).await) }
+    })
 }
 
 struct Lifetime {
@@ -451,6 +451,13 @@ struct Lifetime {
 }
 
 impl Lifetime {
+    fn transport<S: SocketOf>(&self, stream: S) -> TokioIo<ResetOnCut<S>> {
+        TokioIo::new(ResetOnCut {
+            io: stream,
+            cut: Arc::clone(&self.cut),
+        })
+    }
+
     async fn drive<C: Future<Output = Result<(), hyper::Error>>>(
         mut self,
         connection: C,
