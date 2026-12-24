@@ -1427,8 +1427,14 @@ finish in time, the session ends every owned process group itself before
 the session exits. Retain ownership by a live process handle or verified
 process identity, never a bare process id that could be reused after the
 process exits: a reused id is never signalled, and cleanup of one session
-leaves other sessions' commands running. Keep normal graceful shutdown,
-protocol stream privacy and local database cleanup as before.
+leaves other sessions' commands running. A group guard signals only a
+private process group it established for its own command, never a caller's
+existing group; invoking an internal guard entry when it does not lead such
+a new group refuses and signals nothing. The private process group and
+session of a local run's Postgres postmaster and its backends remain owned
+work of that session even if the database server changes them. Keep normal
+graceful shutdown, protocol stream privacy and local database cleanup as
+before.
 Give child commands closed input and private output, never the
 protocol streams. Limit captured command output to 64 MiB per result;
 stop an overflowing command and return a tool error without partial data.

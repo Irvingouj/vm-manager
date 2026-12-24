@@ -7,14 +7,19 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::fd::OwnedFd;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use blackbox::deploy::{self, tool_path};
-use blackbox::local::local_project;
+use blackbox::dev::free_port;
+use blackbox::local::{Local, local_postgres_bin, local_project, port_open, postmaster_of};
 use blackbox::mcp::{Client, LATEST};
+use blackbox::program::vm_binary;
 use blackbox::project::{signed_in, stand_ins};
 use blackbox::tool::Machine;
 use blackbox::wait;
@@ -37,6 +42,13 @@ const CLI_STOP_WAIT: Duration = Duration::from_secs(5);
 const MCP_EXIT_WAIT: Duration = Duration::from_secs(25);
 const NESTED_CLEANUP_WAIT: Duration = Duration::from_secs(20);
 const NORMAL_CLEANUP_WAIT: Duration = Duration::from_secs(15);
+/// A short poll for a guard that may refuse and exit at once when misinvoked.
+const LEADER_POLL: Duration = Duration::from_millis(1);
+const GUARD_EXIT_WAIT: Duration = Duration::from_secs(5);
+const CLEANUP_WAIT: Duration = Duration::from_secs(5);
+/// Above the 50 s grace `vibe mcp` gives `vibe dev` after TERM.
+const STOPPED_DEV_MCP_EXIT_WAIT: Duration = Duration::from_secs(70);
+const STOPPED_DEV_CLEANUP_WAIT: Duration = Duration::from_secs(20);
 
 #[test]
 fn eof_ends_a_stopped_checks_nested_process_group_and_spares_another_session() {
@@ -134,6 +146,376 @@ fn eof_ends_a_stopped_checks_nested_process_group_and_spares_another_session() {
     );
 }
 
+/// Misinvoking the hidden guard entry in a test-exclusive process group that
+/// already has a member must not signal that existing group.
+///
+/// The wrapper is a direct child of the test, starts the finite companion
+/// and `exec`s the real program with the hidden guard flag while the test
+/// keeps its stdin pipe open. The first implementation waits for EOF and
+/// then kills the whole existing group (including the companion); a safe
+/// guard refuses because it is already a group leader and cannot know the
+/// group is its own.
+#[test]
+fn a_misinvoked_process_guard_refuses_without_signalling_an_existing_private_group() {
+    let machine = Machine::new();
+    let dir = machine.root().join("guard-misinvocation");
+    fs::create_dir_all(&dir)
+        .unwrap_or_else(|error| panic!("cannot make {}: {error}", dir.display()));
+    let pid_file = dir.join("companion.pid");
+    let vibe = vm_binary();
+    let expected_exe = fs::canonicalize(vibe)
+        .unwrap_or_else(|error| panic!("cannot canonicalize {}: {error}", vibe.display()));
+    let sleep = fs::canonicalize("/bin/sleep").expect("/bin/sleep canonicalizes");
+    let test_pid = std::process::id();
+    let test_group = ProcStat::read(test_pid)
+        .unwrap_or_else(|| panic!("cannot read /proc/{test_pid}/stat of the test process"))
+        .group;
+
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(
+            r#"/bin/sleep 60 </dev/null &
+child=$!
+printf '%s\n' "$child" > "$1"
+exec "$2" "$3""#,
+        )
+        .arg("guard-wrapper")
+        .arg(&pid_file)
+        .arg(vibe)
+        .arg("--vibe-process-guard")
+        .current_dir(&dir)
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|error| panic!("cannot start the guard wrapper: {error}"));
+    let leader_pid = child.id();
+    let input = child.stdin.take().expect("wrapper stdin pipe");
+    let initial_leader_stat = ProcStat::read_raw(leader_pid);
+    let mut guard = SpawnedGuard::new(child, input);
+
+    let (leader_snapshot, mut leader_note) =
+        match wait_for_guard_leader(leader_pid, test_pid, test_group, &expected_exe) {
+            Ok(snapshot) => (Some(snapshot), None),
+            Err(error) => (None, Some(error)),
+        };
+
+    let companion_snapshot = wait::within(
+        PROCESS_APPEAR_WAIT,
+        POLL,
+        || -> Result<ProcSnapshot, String> {
+            let pid = read_pid(&pid_file)?;
+            let snapshot = ProcSnapshot::read(pid, "companion")?;
+            validate_companion(&snapshot, leader_pid, test_group, &sleep)?;
+            Ok(snapshot)
+        },
+    )
+    .unwrap_or_else(|error| {
+        panic!("expected the wrapper's finite companion to show a verified /proc snapshot: {error}")
+    });
+    let companion_pid = companion_snapshot.pid;
+    let companion_fd = open_pidfd(companion_pid)
+        .unwrap_or_else(|error| panic!("cannot open the companion's pidfd: {error}"));
+    let companion_after = ProcSnapshot::read(companion_pid, "companion")
+        .unwrap_or_else(|error| panic!("cannot revalidate the companion: {error}"));
+    validate_companion(&companion_after, leader_pid, test_group, &sleep)
+        .unwrap_or_else(|error| panic!("companion validation after opening its pidfd: {error}"));
+    companion_snapshot
+        .unchanged(&companion_after, "companion")
+        .unwrap_or_else(|error| panic!("{error}"));
+    guard.companion = Some(ProcessHandle {
+        id: ProcessId {
+            pid: companion_after.pid,
+            started: companion_after.started,
+        },
+        pidfd: companion_fd,
+    });
+
+    if let Some(snapshot) = &leader_snapshot {
+        match open_verified_process(snapshot, "guard leader") {
+            Ok(handle) => guard.leader = Some(handle),
+            Err(error) => leader_note = Some(error),
+        }
+    }
+
+    let companion_group = companion_after.group;
+    let detail = |exit: Option<&ExitStatus>| {
+        format!(
+            "test pid {test_pid} (pgrp {test_group}), wrapper/guard pid {leader_pid} (pgrp {}), companion pid {companion_pid} (pgrp {companion_group}, exe {}), leader verification {}, exit {}",
+            initial_leader_stat.map_or_else(|| "unread".to_owned(), |stat| stat.group.to_string()),
+            companion_after.exe.display(),
+            leader_note.as_deref().unwrap_or("verified"),
+            exit.map_or_else(
+                || "not exited".to_owned(),
+                |status| format!("code {:?}, signal {:?}", status.code(), status.signal())
+            ),
+        )
+    };
+
+    assert!(
+        initial_leader_stat.is_some_and(|stat| stat.parent == test_pid
+            && stat.group == leader_pid
+            && stat.group != test_group),
+        "expected the wrapper/guard to lead a test-private process group whose id is its pid and differs from the test process's group; {}",
+        detail(None)
+    );
+    if let Some(snapshot) = &leader_snapshot {
+        assert_eq!(
+            snapshot.exe.as_path(),
+            expected_exe.as_path(),
+            "expected the wrapper/guard to execute the real vibe binary; {}",
+            detail(None)
+        );
+        assert_eq!(
+            snapshot.group,
+            leader_pid,
+            "expected the wrapper/guard to be its process group leader; {}",
+            detail(None)
+        );
+        assert_ne!(
+            snapshot.group,
+            test_group,
+            "expected the wrapper/guard not to share the test process's group; {}",
+            detail(None)
+        );
+    }
+    assert!(
+        guard.companion.is_some(),
+        "the companion pidfd guard must be installed before EOF; {}",
+        detail(None)
+    );
+
+    drop(guard.input.take());
+    let status = match guard.wait_exit(GUARD_EXIT_WAIT) {
+        Ok(status) => status,
+        Err(error) => panic!(
+            "expected the process guard to exit within {GUARD_EXIT_WAIT:?} after stdin EOF: {error}; {}",
+            detail(None)
+        ),
+    };
+    let companion = guard.companion.as_ref().expect("companion guard installed");
+    assert!(
+        companion.running(),
+        "after stdin EOF the misinvoked process guard killed an existing member of its own private process group; {}",
+        detail(Some(&status))
+    );
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "expected the misinvoked process guard to refuse without signalling and exit with failure code 1; {}",
+        detail(Some(&status))
+    );
+}
+
+/// A stopped `vibe dev` inside an MCP session must not leave the real
+/// private Postgres (which may be in its own process group) or its backends
+/// running after EOF. The MCP's direct CLI child is stopped with SIGSTOP
+/// via its verified pidfd, then EOF is closed; the session gives the CLI
+/// its 50 s grace and kills it. The test waits 70 s for MCP exit (above the
+/// grace) and then up to 20 s for the Postgres tree, CLI and guards to be
+/// gone (about 70-90 s when green; about 100 s while red).
+#[test]
+fn eof_ends_a_stopped_dev_commands_private_postgres_and_backends() {
+    let local = Local::new();
+    let project = local_project(&local.machine, "mcp-dev-disconnect", &[]);
+    local.watch(&project.dir);
+    let mut client = Client::local(&local);
+    let mcp_pid = client.pid();
+    let test_pid = std::process::id();
+    let mcp_snapshot = ProcSnapshot::read(mcp_pid, "MCP")
+        .unwrap_or_else(|error| panic!("cannot read the MCP session's /proc snapshot: {error}"));
+    assert_eq!(
+        mcp_snapshot.parent, test_pid,
+        "expected the MCP session ({mcp_pid}) to be a direct child of the test process ({test_pid})"
+    );
+    let mut cleanup = DevCleanupGuard::new();
+    let mcp_handle = open_verified_process(&mcp_snapshot, "MCP").unwrap_or_else(|error| {
+        panic!("cannot open a verified pidfd for the MCP session: {error}")
+    });
+    cleanup.keep("MCP", mcp_handle);
+
+    let port = free_port();
+    let port_arg = port.to_string();
+    let project_arg = project
+        .dir
+        .to_str()
+        .unwrap_or_else(|| panic!("project path is not UTF-8: {:?}", project.dir));
+    let event = client.ok("vibe_dev", &["--project", project_arg, "--port", &port_arg]);
+    assert_eq!(event["event"], "listening");
+    assert!(
+        port_open(port),
+        "expected `vibe dev` to listen on port {port}"
+    );
+
+    let mcp_exe = mcp_snapshot.exe.as_path();
+    let cli_snapshot = wait::within(PROCESS_APPEAR_WAIT, POLL, || {
+        find_mcp_cli_child(mcp_pid, mcp_exe, project_arg, &port_arg)
+    })
+    .unwrap_or_else(|error| {
+        panic!(
+            "expected the MCP session {mcp_pid} to have one verified direct `vibe dev` CLI child within {PROCESS_APPEAR_WAIT:?}: {error}"
+        )
+    });
+    let cli_args_before = cmdline_args(cli_snapshot.pid)
+        .unwrap_or_else(|error| panic!("cannot read the CLI child's command line: {error}"));
+    let cli_handle = open_verified_process(&cli_snapshot, "CLI child").unwrap_or_else(|error| {
+        panic!(
+            "cannot open a verified pidfd for the CLI child {}: {error}",
+            cli_snapshot.pid
+        )
+    });
+    let cli_args_after = cmdline_args(cli_snapshot.pid)
+        .unwrap_or_else(|error| panic!("cannot re-read the CLI child's command line: {error}"));
+    assert_eq!(
+        cli_args_before, cli_args_after,
+        "the CLI child {} changed its command line while its pidfd was being opened",
+        cli_snapshot.pid
+    );
+    let cli_index = cleanup.keep("CLI child", cli_handle);
+
+    let postgres_bin = local_postgres_bin();
+    let expected_postgres = fs::canonicalize(Path::new(&postgres_bin).join("postgres"))
+        .unwrap_or_else(|error| panic!("cannot canonicalize the harness Postgres binary: {error}"));
+    let postmaster_snapshot = wait::within(PROCESS_APPEAR_WAIT, POLL, || {
+        let postmaster = postmaster_of(&project.dir).ok_or_else(|| {
+            "the project's postmaster.pid does not yet name a listening Postgres".to_owned()
+        })?;
+        let snapshot = ProcSnapshot::read(postmaster.pid, "private Postgres postmaster")?;
+        if snapshot.parent != cli_snapshot.pid {
+            return Err(format!(
+                "private Postgres postmaster {} has parent {}, expected the CLI child {}",
+                snapshot.pid, snapshot.parent, cli_snapshot.pid
+            ));
+        }
+        if snapshot.exe.as_path() != expected_postgres.as_path() {
+            return Err(format!(
+                "private Postgres postmaster {} executes {}, expected {}",
+                snapshot.pid,
+                snapshot.exe.display(),
+                expected_postgres.display()
+            ));
+        }
+        Ok(snapshot)
+    })
+    .unwrap_or_else(|error| {
+        panic!(
+            "expected the private Postgres postmaster of the stopped dev command to be verified within {PROCESS_APPEAR_WAIT:?}: {error}"
+        )
+    });
+    let postmaster_handle =
+        open_verified_process(&postmaster_snapshot, "private Postgres postmaster")
+            .unwrap_or_else(|error| {
+                panic!(
+                    "cannot open a verified pidfd for the private Postgres postmaster {} (PGID {}, SID {}): {error}",
+                    postmaster_snapshot.pid, postmaster_snapshot.group, postmaster_snapshot.session
+                )
+            });
+    cleanup.keep("private Postgres postmaster", postmaster_handle);
+
+    let backends = wait::within(PROCESS_APPEAR_WAIT, POLL, || {
+        open_postgres_backends(&postmaster_snapshot)
+    })
+    .unwrap_or_else(|error| {
+        panic!(
+            "expected the private Postgres postmaster {} (PGID {}, SID {}) to have verified backends within {PROCESS_APPEAR_WAIT:?}: {error}",
+            postmaster_snapshot.pid, postmaster_snapshot.group, postmaster_snapshot.session
+        )
+    });
+    let backend_summary: Vec<String> = backends
+        .iter()
+        .map(|(snapshot, _)| {
+            format!(
+                "pid {} (PGID {}, SID {}, started {}, exe {})",
+                snapshot.pid,
+                snapshot.group,
+                snapshot.session,
+                snapshot.started,
+                snapshot.exe.display()
+            )
+        })
+        .collect();
+    for (_, handle) in backends {
+        cleanup.keep("Postgres backend", handle);
+    }
+
+    let vibe_descendants = wait::within(PROCESS_APPEAR_WAIT, POLL, || {
+        open_same_executable_descendants(mcp_pid, mcp_exe, &[mcp_pid, cli_snapshot.pid])
+    })
+    .unwrap_or_else(|error| {
+        panic!(
+            "failed while opening verified pidfds for descendants of the MCP session's own executable: {error}"
+        )
+    });
+    let descendant_summary: Vec<String> = vibe_descendants
+        .iter()
+        .map(|(snapshot, _)| {
+            format!(
+                "pid {} (PGID {}, SID {})",
+                snapshot.pid, snapshot.group, snapshot.session
+            )
+        })
+        .collect();
+    for (_, handle) in vibe_descendants {
+        cleanup.keep("same-executable descendant", handle);
+    }
+
+    let postgres_summary = format!(
+        "test pid {test_pid} (pgrp {}), MCP pid {mcp_pid} (pgrp {}), CLI pid {} (ppid {}, PGID {}, SID {}), private Postgres postmaster pid {} (ppid {}, PGID {}, SID {}, started {}, exe {}), backends [{}], same-executable descendants [{}], port {port}",
+        ProcStat::read(test_pid).map_or(0, |stat| stat.group),
+        mcp_snapshot.group,
+        cli_snapshot.pid,
+        cli_snapshot.parent,
+        cli_snapshot.group,
+        cli_snapshot.session,
+        postmaster_snapshot.pid,
+        postmaster_snapshot.parent,
+        postmaster_snapshot.group,
+        postmaster_snapshot.session,
+        postmaster_snapshot.started,
+        postmaster_snapshot.exe.display(),
+        backend_summary.join("; "),
+        descendant_summary.join("; "),
+    );
+
+    let cli = cleanup.handle(cli_index);
+    pidfd_send_signal(&cli.pidfd, Signal::STOP).unwrap_or_else(|error| {
+        panic!(
+            "cannot stop the verified CLI child {} with SIGSTOP via its pidfd: {error}; {postgres_summary}",
+            cli_snapshot.pid
+        )
+    });
+    wait::within(CLI_STOP_WAIT, POLL, || {
+        cleanup.handle(cli_index).stopped().then_some(()).ok_or(())
+    })
+    .unwrap_or_else(|()| {
+        panic!(
+            "the verified CLI child {} did not show stopped within {CLI_STOP_WAIT:?}; {postgres_summary}",
+            cli_snapshot.pid
+        )
+    });
+
+    let run = client.close_input().wait(STOPPED_DEV_MCP_EXIT_WAIT);
+    assert!(
+        run.code.is_some(),
+        "the MCP session did not exit within {STOPPED_DEV_MCP_EXIT_WAIT:?} after EOF during a stopped `vibe dev`; {postgres_summary}\n{}",
+        run.describe()
+    );
+    let gone = wait::eventually_every(STOPPED_DEV_CLEANUP_WAIT, POLL, || cleanup.all_gone());
+    assert!(
+        gone,
+        "after the stopped `vibe dev` command's MCP session exited on EOF, owned processes were still running after {STOPPED_DEV_CLEANUP_WAIT:?}: {}; {postgres_summary}",
+        cleanup.state_summary()
+    );
+    let left = local.processes_after(Duration::from_secs(5));
+    assert!(
+        left.is_empty(),
+        "after the stopped `vibe dev` command's MCP session exited on EOF, processes of the local run were still running: {left:#?}; {postgres_summary}"
+    );
+}
+
 fn session_dir(machine: &Machine, label: &str) -> PathBuf {
     let dir = machine.root().join(format!("mcp-disconnect-{label}"));
     fs::create_dir_all(&dir)
@@ -168,24 +550,31 @@ struct ProcStat {
     state: char,
     parent: u32,
     group: u32,
+    session: u32,
     started: u64,
 }
 
 impl ProcStat {
-    fn read(pid: u32) -> Option<Self> {
+    fn read_raw(pid: u32) -> Option<Self> {
         let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let (_, after_name) = text.rsplit_once(')')?;
         let fields: Vec<&str> = after_name.split_whitespace().collect();
         let state = fields.first()?.chars().next()?;
-        if matches!(state, 'Z' | 'X' | 'x') {
-            return None;
-        }
         Some(Self {
             state,
             parent: fields.get(1)?.parse().ok()?,
             group: fields.get(2)?.parse().ok()?,
+            session: fields.get(3)?.parse().ok()?,
             started: fields.get(19)?.parse().ok()?,
         })
+    }
+
+    fn read(pid: u32) -> Option<Self> {
+        let stat = Self::read_raw(pid)?;
+        if matches!(stat.state, 'Z' | 'X' | 'x') {
+            return None;
+        }
+        Some(stat)
     }
 
     fn stopped(self) -> bool {
@@ -214,6 +603,7 @@ struct ProcSnapshot {
     pid: u32,
     parent: u32,
     group: u32,
+    session: u32,
     started: u64,
     exe: PathBuf,
 }
@@ -229,6 +619,7 @@ impl ProcSnapshot {
             pid,
             parent: stat.parent,
             group: stat.group,
+            session: stat.session,
             started: stat.started,
             exe,
         })
@@ -238,6 +629,7 @@ impl ProcSnapshot {
         if self.pid != now.pid
             || self.parent != now.parent
             || self.group != now.group
+            || self.session != now.session
             || self.started != now.started
             || self.exe.as_path() != now.exe.as_path()
         {
@@ -388,6 +780,10 @@ fn open_pidfd(pid: u32) -> Result<OwnedFd, String> {
         .map_err(|error| format!("cannot open a pidfd for process {pid}: {error}"))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the fixture validates one complete process chain in one place"
+)]
 fn validate_chain(
     mcp_pid: u32,
     mcp: &ProcSnapshot,
@@ -716,4 +1112,380 @@ fn assert_no_protocol_streams(mcp_pid: u32, session: &VerifiedProcesses) {
             }
         }
     }
+}
+
+struct SpawnedGuard {
+    child: Option<Child>,
+    input: Option<ChildStdin>,
+    leader: Option<ProcessHandle>,
+    companion: Option<ProcessHandle>,
+}
+
+impl SpawnedGuard {
+    fn new(child: Child, input: ChildStdin) -> Self {
+        Self {
+            child: Some(child),
+            input: Some(input),
+            leader: None,
+            companion: None,
+        }
+    }
+
+    fn wait_exit(&mut self, limit: Duration) -> Result<ExitStatus, String> {
+        let status = {
+            let child = self
+                .child
+                .as_mut()
+                .ok_or_else(|| "the process guard was already reaped".to_owned())?;
+            wait::within(limit, POLL, || {
+                child
+                    .try_wait()
+                    .map_err(|error| format!("cannot wait for the process guard: {error}"))?
+                    .ok_or_else(|| "the process guard is still running".to_owned())
+            })
+        };
+        match status {
+            Ok(status) => {
+                self.child = None;
+                Ok(status)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Drop for SpawnedGuard {
+    fn drop(&mut self) {
+        drop(self.input.take());
+        if let Some(handle) = &self.leader {
+            let _sent = pidfd_send_signal(&handle.pidfd, Signal::KILL);
+        }
+        if let Some(handle) = &self.companion {
+            let _sent = pidfd_send_signal(&handle.pidfd, Signal::KILL);
+        }
+        if let Some(child) = self.child.as_mut() {
+            let _reaped = wait::within(CLEANUP_WAIT, POLL, || {
+                child.try_wait().ok().flatten().ok_or(())
+            });
+        }
+        if let Some(companion) = &self.companion {
+            let _gone = wait::within(CLEANUP_WAIT, POLL, || {
+                (!companion.running()).then_some(()).ok_or(())
+            });
+        }
+    }
+}
+
+fn validate_companion(
+    snapshot: &ProcSnapshot,
+    leader_pid: u32,
+    test_group: u32,
+    sleep: &Path,
+) -> Result<(), String> {
+    if snapshot.parent != leader_pid {
+        return Err(format!(
+            "companion {} has parent {}, expected the wrapper/guard {}",
+            snapshot.pid, snapshot.parent, leader_pid
+        ));
+    }
+    if snapshot.group != leader_pid {
+        return Err(format!(
+            "companion {} is in group {}, expected the wrapper/guard's group {leader_pid}",
+            snapshot.pid, snapshot.group
+        ));
+    }
+    if snapshot.group == test_group {
+        return Err(format!(
+            "companion {} shares the test process's group {test_group}",
+            snapshot.pid
+        ));
+    }
+    if snapshot.exe.as_path() != sleep {
+        return Err(format!(
+            "companion {} executes {}, expected {}",
+            snapshot.pid,
+            snapshot.exe.display(),
+            sleep.display()
+        ));
+    }
+    Ok(())
+}
+
+fn wait_for_guard_leader(
+    leader_pid: u32,
+    test_pid: u32,
+    test_group: u32,
+    expected_exe: &Path,
+) -> Result<ProcSnapshot, String> {
+    let looked = wait::probe(PROCESS_APPEAR_WAIT, LEADER_POLL, || {
+        let Some(stat) = ProcStat::read(leader_pid) else {
+            return wait::Probe::GiveUp(format!(
+                "process guard {leader_pid} ended before its executable could be verified"
+            ));
+        };
+        if stat.parent != test_pid || stat.group != leader_pid || stat.group == test_group {
+            return wait::Probe::GiveUp(format!(
+                "process guard {leader_pid} has parent {} and group {}, expected parent {test_pid}, group {leader_pid} different from the test group {test_group}",
+                stat.parent, stat.group
+            ));
+        }
+        let exe = match fs::read_link(format!("/proc/{leader_pid}/exe")) {
+            Ok(exe) => exe,
+            Err(error) => {
+                return wait::Probe::GiveUp(format!(
+                    "cannot read the executable of process guard {leader_pid}: {error}"
+                ));
+            }
+        };
+        if exe.as_path() != expected_exe {
+            return wait::Probe::Again(format!(
+                "process guard {leader_pid} runs {} instead of {}",
+                exe.display(),
+                expected_exe.display()
+            ));
+        }
+        match ProcSnapshot::read(leader_pid, "guard leader") {
+            Ok(snapshot)
+                if snapshot.parent == test_pid
+                    && snapshot.group == leader_pid
+                    && snapshot.group != test_group
+                    && snapshot.exe.as_path() == expected_exe =>
+            {
+                wait::Probe::Done(snapshot)
+            }
+            Ok(snapshot) => wait::Probe::GiveUp(format!(
+                "process guard {leader_pid} changed during verification: parent {}, group {}, exe {}",
+                snapshot.parent,
+                snapshot.group,
+                snapshot.exe.display()
+            )),
+            Err(error) => wait::Probe::GiveUp(error),
+        }
+    });
+    match looked {
+        Ok(snapshot) => Ok(snapshot),
+        Err(wait::Missed::TimedOut(seen)) => Err(seen),
+        Err(wait::Missed::GaveUp(seen)) => Err(seen),
+    }
+}
+
+fn open_verified_process(snapshot: &ProcSnapshot, label: &str) -> Result<ProcessHandle, String> {
+    let pidfd = open_pidfd(snapshot.pid)?;
+    let after = ProcSnapshot::read(snapshot.pid, label)?;
+    snapshot.unchanged(&after, label)?;
+    Ok(ProcessHandle {
+        id: ProcessId {
+            pid: after.pid,
+            started: after.started,
+        },
+        pidfd,
+    })
+}
+
+struct DevCleanupGuard {
+    handles: Vec<(&'static str, ProcessHandle)>,
+}
+
+impl DevCleanupGuard {
+    fn new() -> Self {
+        Self {
+            handles: Vec::new(),
+        }
+    }
+
+    fn keep(&mut self, label: &'static str, handle: ProcessHandle) -> usize {
+        let index = self.handles.len();
+        self.handles.push((label, handle));
+        index
+    }
+
+    fn handle(&self, index: usize) -> &ProcessHandle {
+        &self
+            .handles
+            .get(index)
+            .expect("a verified process handle")
+            .1
+    }
+
+    fn all_gone(&self) -> bool {
+        self.handles.iter().all(|(_, handle)| !handle.running())
+    }
+
+    fn state_summary(&self) -> String {
+        self.handles
+            .iter()
+            .map(|(label, handle)| {
+                let state = if handle.running() { "running" } else { "gone" };
+                format!(
+                    "{label} pid {} (started {}, {state})",
+                    handle.id.pid, handle.id.started
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+impl Drop for DevCleanupGuard {
+    fn drop(&mut self) {
+        for (_, handle) in &self.handles {
+            let _sent = pidfd_send_signal(&handle.pidfd, Signal::KILL);
+        }
+        let _gone = wait::within(CLEANUP_WAIT, POLL, || {
+            self.all_gone().then_some(()).ok_or(())
+        });
+    }
+}
+
+fn live_proc_pids() -> Result<Vec<u32>, String> {
+    let entries = fs::read_dir("/proc").map_err(|error| format!("cannot read /proc: {error}"))?;
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        pids.push(pid);
+    }
+    pids.sort_unstable();
+    Ok(pids)
+}
+
+fn descendants_of(root: u32) -> Result<Vec<u32>, String> {
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for pid in live_proc_pids()? {
+        if pid == root {
+            continue;
+        }
+        let Some(stat) = ProcStat::read(pid) else {
+            continue;
+        };
+        children.entry(stat.parent).or_default().push(pid);
+    }
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut frontier = vec![root];
+    while let Some(parent) = frontier.pop() {
+        let Some(kids) = children.get(&parent) else {
+            continue;
+        };
+        for &kid in kids {
+            if seen.insert(kid) {
+                found.push(kid);
+                frontier.push(kid);
+            }
+        }
+    }
+    found.sort_unstable();
+    Ok(found)
+}
+
+fn cmdline_args(pid: u32) -> Result<Vec<String>, String> {
+    let bytes = fs::read(format!("/proc/{pid}/cmdline"))
+        .map_err(|error| format!("cannot read /proc/{pid}/cmdline: {error}"))?;
+    Ok(bytes
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect())
+}
+
+fn find_mcp_cli_child(
+    mcp_pid: u32,
+    mcp_exe: &Path,
+    project: &str,
+    port: &str,
+) -> Result<ProcSnapshot, String> {
+    let test_pid = std::process::id();
+    let mut candidates = Vec::new();
+    for pid in live_proc_pids()? {
+        if pid == mcp_pid || pid == test_pid {
+            continue;
+        }
+        let Some(stat) = ProcStat::read(pid) else {
+            continue;
+        };
+        if stat.parent != mcp_pid {
+            continue;
+        }
+        let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) else {
+            continue;
+        };
+        if exe.as_path() != mcp_exe {
+            continue;
+        }
+        let snapshot = ProcSnapshot::read(pid, "CLI child")?;
+        let args = cmdline_args(pid)?;
+        let has = |needle: &str| args.iter().any(|arg| arg == needle);
+        if has("dev") && has("--project") && has(project) && has("--port") && has(port) {
+            candidates.push(snapshot);
+        }
+    }
+    match candidates.len() {
+        0 => Err(format!(
+            "no direct child of MCP {mcp_pid} runs the same executable with dev, --project {project:?} and --port {port}"
+        )),
+        1 => candidates
+            .into_iter()
+            .next()
+            .ok_or_else(|| "expected one verified CLI child".to_owned()),
+        count => Err(format!(
+            "expected one direct child of MCP {mcp_pid} running dev for the project, found {count}: {:?}",
+            candidates
+                .iter()
+                .map(|snapshot| snapshot.pid)
+                .collect::<Vec<_>>()
+        )),
+    }
+}
+
+fn open_postgres_backends(
+    postmaster: &ProcSnapshot,
+) -> Result<Vec<(ProcSnapshot, ProcessHandle)>, String> {
+    let mut opened = Vec::new();
+    for pid in descendants_of(postmaster.pid)? {
+        let snapshot = ProcSnapshot::read(pid, "Postgres backend")?;
+        if snapshot.exe.as_path() != postmaster.exe.as_path() {
+            return Err(format!(
+                "descendant {pid} of the private Postgres postmaster {} executes {}, expected {}",
+                postmaster.pid,
+                snapshot.exe.display(),
+                postmaster.exe.display()
+            ));
+        }
+        let handle = open_verified_process(&snapshot, "Postgres backend")?;
+        opened.push((snapshot, handle));
+    }
+    if opened.is_empty() {
+        return Err(format!(
+            "no Postgres backend (a descendant of postmaster {}) was visible",
+            postmaster.pid
+        ));
+    }
+    Ok(opened)
+}
+
+fn open_same_executable_descendants(
+    root_pid: u32,
+    exe: &Path,
+    exclude: &[u32],
+) -> Result<Vec<(ProcSnapshot, ProcessHandle)>, String> {
+    let mut opened = Vec::new();
+    for pid in descendants_of(root_pid)? {
+        if exclude.contains(&pid) || ProcStat::read(pid).is_none() {
+            continue;
+        }
+        let Ok(snapshot) = ProcSnapshot::read(pid, "same-executable descendant") else {
+            continue;
+        };
+        if snapshot.exe.as_path() != exe {
+            continue;
+        }
+        let handle = open_verified_process(&snapshot, "same-executable descendant")?;
+        opened.push((snapshot, handle));
+    }
+    Ok(opened)
 }
