@@ -7,6 +7,7 @@ words! {
     OidcPattern {
         SignIn => "/sign-in",
         Callback => "/callback",
+        Result => "/sign-in/result",
         Tool => "/tool",
         Me => "/me",
         SignOut => "/sign-out",

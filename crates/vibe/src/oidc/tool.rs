@@ -8,7 +8,8 @@
 //!    never finished, however many, takes nothing of the platform's.
 //! 2. Back at `/callback` (crate::oidc), the code exchanged and the ID
 //!    token checked: the sign-in now **awaits an answer**, a row of
-//!    `tool_sign_ins` ([`Oidc::tool_awaiting`]), and the page asks.
+//!    `tool_sign_ins` ([`Oidc::tool_awaiting`]). After the redirect,
+//!    [`Oidc::tool_confirmation`] checks the row and asks for the answer.
 //! 3. `POST /tool` ([`Oidc::tool_answer`]): confirmed, declined, or a
 //!    wrong check code.
 //! 4. `POST /v1/tool-sign-ins` ([`Oidc::take_tool_sign_in`]), by the tool:
@@ -353,23 +354,18 @@ impl Oidc {
     }
 
     /// Step 2: someone signed in at the provider; the sign-in now awaits an
-    /// answer, and the page asks.
+    /// answer. Keep only its secret until the browser follows the redirect.
     pub(super) async fn tool_awaiting(
         &self,
         pin: &Pinned,
         under_way: &ToolUnderWay,
         browser: &[u8; 32],
         tokens: &Tokens,
-    ) -> Page {
-        let Some(value) = Secret::random() else {
-            return pages::unavailable(&self.domain, None);
-        };
+    ) -> Option<Secret> {
+        let value = Secret::random()?;
         let row_digest = value.digest();
         let sealed = match &tokens.refresh_token {
-            Some(token) => match self.sessions.seal_token(token, &row_digest) {
-                Some(sealed) => Some(sealed),
-                None => return pages::unavailable(&self.domain, None),
-            },
+            Some(token) => Some(self.sessions.seal_token(token, &row_digest)?),
             None => None,
         };
         let claims = &tokens.claims;
@@ -430,21 +426,25 @@ impl Oidc {
             Ok(()) => self.sessions.keep_seen(pin, &tokens.told).await,
             Err(error) => {
                 log_database(&error);
-                return pages::unavailable(&self.domain, None);
+                return None;
             }
         }
-        pages::tool_ask(
-            &self.domain,
-            &Person {
-                id: claims.sub.as_str(),
-                name: claims.name.as_deref(),
-                email: claims.email.as_deref(),
-            },
-            &under_way.machine,
-            under_way.port,
-            value.expose(),
-            pages::Code::Asked,
-        )
+        Some(value)
+    }
+
+    /// A sign-in revoked or expired between the callback and its result
+    /// must no longer offer a confirmation form.
+    pub(super) async fn tool_confirmation(&self, value: Secret, browser: &[u8; 32]) -> Page {
+        match self.awaiting(&value.digest()).await {
+            Ok(Some(awaiting)) if same(&awaiting.browser, browser) => {
+                self.ask_tool(&awaiting, value.expose(), pages::Code::Asked)
+            }
+            Ok(_) => pages::tool_over(&self.domain),
+            Err(error) => {
+                log_database(&error);
+                pages::unavailable(&self.domain, None)
+            }
+        }
     }
 
     /// Step 3: `POST /tool`, from the page (its origin was checked
@@ -638,7 +638,11 @@ impl Oidc {
             });
             return Ok(pages::tool_over(&self.domain));
         }
-        Ok(pages::tool_ask(
+        Ok(self.ask_tool(awaiting, sign_in, pages::Code::Wrong))
+    }
+
+    fn ask_tool(&self, awaiting: &Awaiting, sign_in: &str, code: pages::Code) -> Page {
+        pages::tool_ask(
             &self.domain,
             &Person {
                 id: awaiting.user.as_str(),
@@ -646,10 +650,10 @@ impl Oidc {
                 email: awaiting.email.as_deref(),
             },
             &awaiting.machine,
-            None,
+            awaiting.port,
             sign_in,
-            pages::Code::Wrong,
-        ))
+            code,
+        )
     }
 
     /// Step 4: `POST /v1/tool-sign-ins`, by anyone, with `{ verifier,

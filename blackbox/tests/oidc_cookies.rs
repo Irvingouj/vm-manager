@@ -95,7 +95,7 @@ fn every_cookie_value_is_256_random_bits_and_no_two_are_alike() {
         let steps = at.sign_in(&mut browser, "honest", "/");
         let sign_in = the_set_cookie(&steps[0].response, SIGN_IN_COOKIE, "step 1");
         let platform = the_set_cookie(&steps[3].response, SESSION_COOKIE, "the callback");
-        let application = the_set_cookie(&steps[4].response, SESSION_COOKIE, "/_vm/session");
+        let application = the_set_cookie(&steps[5].response, SESSION_COOKIE, "/_vm/session");
         for (cookie, which) in [
             (&platform, "the platform session's cookie"),
             (&application, "the Application's session cookie"),

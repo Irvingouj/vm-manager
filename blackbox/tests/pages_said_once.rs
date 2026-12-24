@@ -265,7 +265,10 @@ fn a_page_of_the_sign_in_address_says_which_installation_it_is_in_its_header() {
     let tool = &steps.last().unwrap().response;
     assert_says_the_installation(tool, 200, "the tool's sign-in page");
 
-    let failed = browser.open(&at.auth_url("/callback?state=not-one-of-ours&code=x"));
+    let failed = at.refused_callback(
+        &mut browser,
+        &at.auth_url("/callback?state=not-one-of-ours&code=x"),
+    );
     assert_says_the_installation(&failed.response, 400, "a page of a failed sign-in");
 }
 

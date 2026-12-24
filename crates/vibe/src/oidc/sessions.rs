@@ -507,6 +507,23 @@ impl Sessions {
             .await
     }
 
+    /// Another callback may already have replaced the browser's session
+    /// cookie. Check the session that issued this particular result.
+    pub(super) async fn active(&self, id: i64) -> Result<bool, DbError> {
+        self.database
+            .pool()
+            .run(async |client: &mut Client| {
+                let found = client
+                    .query_opt(
+                        "SELECT id FROM sessions WHERE id = $1 AND ends_at > now()",
+                        &[&id],
+                    )
+                    .await?;
+                Ok(found.is_some())
+            })
+            .await
+    }
+
     /// A Job refers to the platform session, not its cookie.
     pub(super) async fn by_id(&self, id: i64) -> Result<Option<Found>, DbError> {
         let renewal = Interval(self.renewal.renewal);

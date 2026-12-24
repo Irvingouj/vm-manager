@@ -24,15 +24,15 @@ fn installation_after(fault: ConfigFault) -> Installation {
 }
 
 /// Steps 1 to 3 and the callback with a fresh browser; fails unless the
-/// callback is a failure page with this status linking to honest.
+/// result is a failure page with this status linking to honest.
 fn assert_callback_fails(at: &Installation, status: u16, context: &str) {
     let mut browser = at.browser_as(ADA);
     let steps = at.walk_to_callback(&mut browser, "honest", "/");
-    let callback = browser.follow(steps.last().unwrap());
+    let result = at.refused_callback(&mut browser, &steps.last().unwrap().location());
     let mut hidden = at.provider.issued();
     hidden.push(at.provider.client_secret().expose().to_owned());
     assert_failure_page(
-        &callback.response,
+        &result.response,
         &[status],
         Link::To(&at.app_origin("honest")),
         &hidden,
@@ -193,12 +193,12 @@ fn a_token_endpoint_that_takes_too_long_is_logged_as_timed_out() {
     let mut browser = at.browser_as(ADA);
     let steps = at.walk_to_callback(&mut browser, "honest", "/");
     at.provider.token_delay(Duration::from_secs(20));
-    let callback = browser.follow(steps.last().unwrap());
+    let result = at.refused_callback(&mut browser, &steps.last().unwrap().location());
     assert_eq!(
-        callback.response.status,
+        result.response.status,
         502,
         "{}",
-        callback.response.describe()
+        result.response.describe()
     );
     at.assert_logged(
         "identity-provider-unanswered",

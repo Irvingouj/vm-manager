@@ -69,6 +69,8 @@ pub(crate) trait SignInHost: Send + Sync + 'static {
         params: CallbackParams,
     ) -> impl Future<Output = Option<Answer>> + Send;
 
+    fn callback_result(&self, parts: &Parts, view: &str) -> impl Future<Output = Answer> + Send;
+
     /// `GET /tool`, with its query as the route read it.
     fn tool_begin(
         &self,
@@ -131,10 +133,11 @@ impl SignInHost for Oidc {
         port: Option<u16>,
         params: CallbackParams,
     ) -> Option<Answer> {
-        let Some(pin) = self.live.pin() else {
-            return Some(pages::unavailable(&self.domain, None));
-        };
-        Some(self.callback_step(&pin, parts, port, params).await)
+        Some(self.callback_step(parts, port, params).await)
+    }
+
+    async fn callback_result(&self, parts: &Parts, view: &str) -> Answer {
+        self.show_result(parts, view).await
     }
 
     async fn tool_begin(
@@ -317,6 +320,10 @@ pub(crate) fn routes<H: SignInHost>(host: Arc<H>) -> Router {
             PageRoute::new().reading(callback::<H>).finish(),
         )
         .routed(
+            OidcPattern::Result.word(),
+            PageRoute::new().reading(callback_result::<H>).finish(),
+        )
+        .routed(
             OidcPattern::Tool.word(),
             PageRoute::new()
                 .reading(tool_begin::<H>)
@@ -375,10 +382,30 @@ async fn callback<H: SignInHost>(
     // Cloned: the head, once a request, for the cookies and address the step reads.
     parts: Parts,
 ) -> Result<Answer, PageError> {
-    let params = read_unless_unconnected(&*host, query, None)?;
+    let params = match read_unless_unconnected(&*host, query, None) {
+        Ok(params) => params,
+        Err(PageError::BadQuery { .. }) => return Ok(super::callback::failed_redirect()),
+        Err(error) => return Err(error),
+    };
     host.callback(&parts, at.port, params)
         .await
         .ok_or_else(|| not_found_of(&*host))
+}
+
+#[derive(serde::Deserialize)]
+struct ResultParams {
+    #[serde(default)]
+    view: String,
+}
+
+async fn callback_result<H: SignInHost>(
+    State(host): State<Arc<H>>,
+    query: Result<PageQuery<ResultParams>, FormError>,
+    // Cloned once for the browser cookie, bounded by the head limit.
+    parts: Parts,
+) -> Result<Answer, PageError> {
+    let params = read_unless_unconnected(&*host, query, None)?;
+    Ok(host.callback_result(&parts, &params.view).await)
 }
 
 async fn tool_begin<H: SignInHost>(
