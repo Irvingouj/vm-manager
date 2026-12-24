@@ -620,12 +620,13 @@ or Windows release binary was used.
 
 ### Simulated Windows launcher folder defaults
 
-**Verified on Linux x64 glibc only, not on Windows, at `51dde5fe`.** The
+**Verified by simulation on Linux x64 glibc at `32e28c26`.** The
 two focused tests in [the npm test](../../blackbox/tests/npm_tool.rs)
 drive the [fixture](../../blackbox/fixtures/npm_tool_windows_folders.mjs)
 with Node 26.15.1 and npm 11.21.3. The Windows-mode run packs the private
-package with a packer preload, installs only `tool.tgz` from a disposable
-loopback registry with `--os=win32 --cpu=x64`, and starts the installed
+package with a packer preload and installs the local `tool.tgz` with
+`--os=win32 --cpu=x64`. npm fetches the matching optional native package
+from a disposable loopback registry. The test starts the installed
 `node_modules/.bin/vibe` through Node with a test-only preload that reports
 `process.platform` as `win32` and `process.arch` as `x64`. The native
 package is an executable Node-script stand-in named `vibe.exe` (with
@@ -676,12 +677,10 @@ nice -n 19 env PATH="${node_bin:?}:$PATH" CARGO_NET_OFFLINE=true \
   --test-threads=1
 ```
 
-**Limits — not verified.** This is Linux simulation only and is not
-native Windows validation. Native Windows path handling, ACLs, npm
+**Not verified.** Native Windows path handling, ACLs, npm
 `.cmd`/`.ps1` shims, loading a real `vibe.exe`, direct invocation without
 npm, Windows console and signal behavior, parent termination and child
-cleanup, and the local development loop remain unverified and outside
-this launcher fix. These results do not establish Windows support.
+cleanup, and the local development loop still need a Windows run.
 
 ### Repeat on Linux
 
