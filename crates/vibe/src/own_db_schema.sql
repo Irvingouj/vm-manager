@@ -29,6 +29,16 @@
 CREATE SCHEMA IF NOT EXISTS vm;
 REVOKE ALL ON SCHEMA vm FROM PUBLIC;
 
+-- One checkpoint for an interrupted form upgrade. Only the host reads it,
+-- while the platform database still records the source form.
+CREATE TABLE IF NOT EXISTS vm.form_upgrade (
+    one boolean PRIMARY KEY DEFAULT true CHECK (one),
+    source_form integer NOT NULL,
+    target_form integer NOT NULL,
+    installed jsonb NOT NULL,
+    changed text[] NOT NULL
+);
+
 -- Which migrations have been applied (ticket "An Application's own
 -- database"). Written only by vm.record_migration().
 CREATE TABLE IF NOT EXISTS vm.migrations (
@@ -313,6 +323,7 @@ DECLARE
     v_old_nulls jsonb;
     v_new_nulls jsonb;
     v_written bigint;
+    v_direct_child boolean := false;
 BEGIN
     IF TG_OP = 'INSERT' THEN
         IF NOT EXISTS (SELECT FROM vm_new) THEN
@@ -324,20 +335,27 @@ BEGIN
     v_who := vm.attached();
     PERFORM vm.capture_guard();
     v_at := pg_catalog.clock_timestamp();
-    -- A partition made during this migration has no independent history
-    -- yet. Use the highest ancestor with history for attribution, key and
-    -- column order. The transition rows themselves are read by name.
-    IF v_who ->> 'actor' = 'migration' AND EXISTS (
-        SELECT FROM vm.rewrite_nodes t WHERE t.relid = TG_RELID AND NOT t.history) THEN
-        v_relation := coalesce(vm.partition_history(TG_RELID), TG_RELID);
-        SELECT ns.nspname, c.relname INTO STRICT v_schema, v_table
-          FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace ns ON ns.oid = c.relnamespace
-         WHERE c.oid = v_relation;
+    IF v_who ->> 'actor' = 'migration' THEN
+        SELECT t.ordinary_child INTO v_direct_child
+          FROM vm.rewrite_nodes t WHERE t.relid = TG_RELID AND NOT t.history;
+        IF NOT FOUND THEN
+            v_direct_child := false;
+        ELSIF NOT v_direct_child THEN
+            -- A partition made during this migration has no independent
+            -- history yet. Use the highest ancestor with history.
+            v_relation := coalesce(vm.partition_history(TG_RELID), TG_RELID);
+            SELECT ns.nspname, c.relname INTO STRICT v_schema, v_table
+              FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace ns ON ns.oid = c.relnamespace
+             WHERE c.oid = v_relation;
+        END IF;
     END IF;
+    -- indkey is zero-based. Only positions below indnkeyatts identify
+    -- the row; the remaining INCLUDE columns belong to the images alone.
     SELECT pg_catalog.array_agg(a.attname::text ORDER BY pg_catalog.array_position(i.indkey::int2[], a.attnum))
       INTO v_key
       FROM pg_catalog.pg_index i
-      JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid
+       AND pg_catalog.array_position(i.indkey::int2[], a.attnum) < i.indnkeyatts
      WHERE i.indrelid = v_relation AND i.indisprimary;
     IF TG_OP = 'UPDATE' AND EXISTS (
         SELECT FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID AND c.relkind = 'r' AND NOT c.relispartition) THEN
@@ -378,9 +396,12 @@ BEGIN
                       OR (p.oz ? c) IS DISTINCT FROM (p.nz ? c))),
                v_who ->> 'user_id', v_who ->> 'application', v_who ->> 'actor',
                v_who ->> 'request', v_who ->> 'migration', vm.json_nulls(p.oz, p.nz)
-          FROM pairs p ORDER BY p.seq;
+          -- A direct UPDATE of a new ordinary child has no history yet.
+          -- The DELETE in taken still runs to completion, so a later
+          -- parent UPDATE cannot pick up these pairs.
+          FROM pairs p WHERE NOT v_direct_child ORDER BY p.seq;
         GET DIAGNOSTICS v_written = ROW_COUNT;
-        IF v_written <> (SELECT pg_catalog.count(*) FROM vm_old) THEN
+        IF NOT v_direct_child AND v_written <> (SELECT pg_catalog.count(*) FROM vm_old) THEN
             RAISE EXCEPTION USING ERRCODE = 'VM004', MESSAGE = 'incomplete Change history update pairs';
         END IF;
         RETURN NULL;
@@ -506,8 +527,9 @@ $f$;
 -- rights, which may make triggers on the migration role's tables through
 -- its inheriting membership; a table of another role's (a superuser made
 -- it there) is left as it is, and `vm.capture_problems()` names it.
--- Install on just the partitions discovered after a statement, or on
--- all tables (NULL) at migration end or when restoring the capture.
+-- Between statements, install full capture on discovered partitions but
+-- only the two UPDATE triggers on new ordinary inheritance children. The
+-- remaining triggers arrive at migration end (NULL), as for any new table.
 CREATE OR REPLACE FUNCTION vm.install_capture(p_tables oid[]) RETURNS integer
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER PARALLEL UNSAFE
 SET search_path = pg_catalog, pg_temp
@@ -515,6 +537,8 @@ AS $f$
 DECLARE
     v_table record;
     v_made integer := 0;
+    v_name text;
+    v_suffix integer;
 BEGIN
     FOR v_table IN
         SELECT c.oid::pg_catalog.regclass AS relation, e.event, e.timing, e.referencing, e.fn
@@ -532,13 +556,27 @@ BEGIN
            AND pg_catalog.pg_has_role(c.relowner, 'USAGE')
            AND (e.event <> 'update_pair' OR c.relkind = 'r')
            AND (p_tables IS NULL OR c.oid = ANY (p_tables))
+           AND (p_tables IS NULL OR c.relispartition OR e.event IN ('update', 'update_pair'))
            AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger t
-                            WHERE t.tgrelid = c.oid AND t.tgname = 'vm_capture_' || e.event)
+                            WHERE t.tgrelid = c.oid AND CASE WHEN e.event = 'update_pair'
+                                THEN t.tgfoid = 'vm.capture_pair()'::pg_catalog.regprocedure
+                                ELSE t.tgname = 'vm_capture_' || e.event END)
          ORDER BY c.oid, e.event
     LOOP
+        v_name := 'vm_capture_' || v_table.event;
+        IF v_table.event = 'update_pair' THEN
+            -- Form 4 allowed an Application trigger with this name. Each
+            -- occupied candidate consumes a distinct trigger on this table.
+            v_suffix := 0;
+            WHILE EXISTS (SELECT FROM pg_catalog.pg_trigger g
+                           WHERE g.tgrelid = v_table.relation AND g.tgname = v_name) LOOP
+                v_suffix := v_suffix + 1;
+                v_name := 'vm_capture_update_pair_' || v_suffix;
+            END LOOP;
+        END IF;
         EXECUTE pg_catalog.format(
             'CREATE TRIGGER %I %s %s ON %s %s FOR EACH %s EXECUTE FUNCTION %s',
-            'vm_capture_' || v_table.event, v_table.timing,
+            v_name, v_table.timing,
             CASE WHEN v_table.event = 'update_pair' THEN 'UPDATE' ELSE pg_catalog.upper(v_table.event) END,
             v_table.relation, v_table.referencing,
             CASE WHEN v_table.event = 'update_pair' THEN 'ROW' ELSE 'STATEMENT' END, v_table.fn);
@@ -548,7 +586,7 @@ BEGIN
 END
 $f$;
 
--- Remember the same catalog facts as capture_state for a partition
+-- Remember the same catalog facts as capture_state for a table
 -- whose triggers did not exist at the start of the migration.
 CREATE OR REPLACE FUNCTION vm.capture_stamp(p_table oid) RETURNS text
 LANGUAGE sql STABLE PARALLEL UNSAFE
@@ -575,7 +613,7 @@ BEGIN
      LIMIT 1;
     IF FOUND THEN
         RAISE EXCEPTION USING ERRCODE = 'VM004', MESSAGE = pg_catalog.format(
-            'a Change history capture trigger of the new partition %s was changed during the migration',
+            'a Change history capture trigger of the new table %s was changed during the migration',
             v_changed::pg_catalog.regclass);
     END IF;
     RETURN vm.install_capture(NULL);
@@ -600,18 +638,18 @@ SELECT NOT EXISTS (
      WHERE (w.tgtype <> 17 OR EXISTS (SELECT FROM pg_catalog.pg_class c WHERE c.oid = p_table AND c.relkind = 'r'))
        AND NOT EXISTS (
         SELECT FROM pg_catalog.pg_trigger g
-         WHERE g.tgrelid = p_table AND g.tgname = w.name
+         WHERE g.tgrelid = p_table
+           AND (g.tgname = w.name OR (w.tgtype = 17 AND g.tgname ~ '^vm_capture_update_pair_[1-9][0-9]*$'))
            AND g.tgtype = w.tgtype AND g.tgfoid = w.fn
            AND g.tgenabled IN ('O', 'A') AND g.tgqual IS NULL
            AND g.tgnargs = 0 AND coalesce(pg_catalog.array_length(g.tgattr::int2[], 1), 0) = 0
            AND NOT g.tgdeferrable AND g.tgconstraint = 0
            AND g.tgoldtable IS NOT DISTINCT FROM w.oldt
            AND g.tgnewtable IS NOT DISTINCT FROM w.newt))
-   AND NOT EXISTS (
-    SELECT FROM pg_catalog.pg_trigger g
+   AND (SELECT pg_catalog.count(*) FROM pg_catalog.pg_trigger g
       JOIN pg_catalog.pg_proc p ON p.oid = g.tgfoid
-     WHERE g.tgrelid = p_table AND p.pronamespace = 'vm'::pg_catalog.regnamespace
-       AND g.tgname NOT LIKE 'vm\_capture\_%')
+     WHERE g.tgrelid = p_table AND p.pronamespace = 'vm'::pg_catalog.regnamespace)
+       = (SELECT CASE WHEN c.relkind = 'r' THEN 5 ELSE 4 END FROM pg_catalog.pg_class c WHERE c.oid = p_table)
 $f$;
 
 -- Puts the capture back whole (blackbox/CONTRACT.md, "What something else
@@ -809,7 +847,8 @@ SELECT 'capture-missing',
   FROM tabs t CROSS JOIN want w
  WHERE (w.tgtype <> 17 OR t.relkind = 'r') AND NOT EXISTS (
     SELECT FROM pg_catalog.pg_trigger g
-     WHERE g.tgrelid = t.oid AND g.tgname = w.name
+     WHERE g.tgrelid = t.oid
+       AND (g.tgname = w.name OR (w.tgtype = 17 AND g.tgname ~ '^vm_capture_update_pair_[1-9][0-9]*$'))
        AND g.tgtype = w.tgtype AND g.tgfoid = w.fn
        AND g.tgenabled IN ('O', 'A') AND g.tgqual IS NULL
        AND g.tgnargs = 0 AND coalesce(pg_catalog.array_length(g.tgattr::int2[], 1), 0) = 0
@@ -822,7 +861,14 @@ SELECT 'capture-missing',
                          g.tgname, g.tgrelid::pg_catalog.regclass, g.tgfoid::pg_catalog.regprocedure)
   FROM pg_catalog.pg_trigger g
  WHERE g.tgfoid IN (SELECT oid FROM vm_functions)
-   AND (g.tgname NOT LIKE 'vm\_capture\_%' OR g.tgrelid NOT IN (SELECT oid FROM tabs))
+   AND NOT EXISTS (
+       SELECT FROM tabs t CROSS JOIN want w
+        WHERE t.oid = g.tgrelid AND w.fn = g.tgfoid AND w.tgtype = g.tgtype
+          AND (w.tgtype <> 17 OR t.relkind = 'r')
+          AND (g.tgname = w.name OR (w.tgtype = 17 AND g.tgname ~ '^vm_capture_update_pair_[1-9][0-9]*$'))
+          AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger other
+                           WHERE other.tgrelid = g.tgrelid AND other.tgfoid = g.tgfoid
+                             AND other.tgtype = g.tgtype AND other.oid <> g.oid))
 UNION ALL
 SELECT 'deferrable',
        pg_catalog.format('the constraint %s on %s is DEFERRABLE: its work would run at the commit, after the platform''s checks. Declare it NOT DEFERRABLE (the default)',
@@ -1228,8 +1274,8 @@ $f$;
 --   `vm.rewrite_before` reads the rows of those tables into
 --   `vm.rewrite_rows`;
 -- - after every statement, `vm.rewrites_seen()` says whether a watched
---   table has a new file node, or a watched partitioned table may have
---   other partitions; if so, `vm.rewrite_after` says which tables with history
+--   table has a new file node or its children may have changed. If so,
+--   `vm.rewrite_after` installs capture on new descendants and says which tables with history
 --   were written anew (each the highest above the table written anew in
 --   its partition tree that had history when the migration began, by its
 --   name then), watching from then on the partitions made under them, and
@@ -1264,7 +1310,7 @@ $f$;
 -- applies to a rewrite's reading.
 --
 -- `vm.rewrite_nodes`: `stamp`, the trigger tuples checked at migration
--- end for a partition first seen during the migration (the host has the
+-- end for a child first seen during the migration (the host has the
 -- other tables' tuples); `history`, whether the table was there when the
 -- migration began (a partition made by the migration is not, until the
 -- next migration); `node`, its file node when last looked at (none for a
@@ -1295,6 +1341,9 @@ CREATE UNLOGGED TABLE IF NOT EXISTS vm.rewrite_nodes (
     kids oid[]
 );
 ALTER TABLE vm.rewrite_nodes ADD COLUMN IF NOT EXISTS stamp text;
+-- An ordinary child needs pairs for its parent's statements while its
+-- own direct writes still follow the new-table rule.
+ALTER TABLE vm.rewrite_nodes ADD COLUMN IF NOT EXISTS ordinary_child boolean NOT NULL DEFAULT false;
 
 -- A new partition belongs to the highest ancestor that already had
 -- history when the migration began. A detached subtree can have none.
@@ -1390,7 +1439,8 @@ BEGIN
             DELETE FROM vm.rewrite_nodes r WHERE r.relid = v_table;
         END IF;
     END LOOP;
-    UPDATE vm.rewrite_nodes r SET s = ns.nspname::text, n = c.relname::text, history = true
+    UPDATE vm.rewrite_nodes r SET s = ns.nspname::text, n = c.relname::text, history = true,
+                                  ordinary_child = false
       FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace ns ON ns.oid = c.relnamespace
      WHERE c.oid = r.relid
        AND (NOT r.history OR r.s <> ns.nspname::text OR r.n <> c.relname::text);
@@ -1425,13 +1475,13 @@ SELECT CASE WHEN pg_catalog.current_setting('track_counts')::boolean
 $f$;
 
 -- Whether a watched table has a new file node or is gone, or a watched
--- partitioned table may have other partitions: asked after every
+-- table may have new descendants: asked after every
 -- statement. Reads only `vm` and the catalog (the file node by
 -- `pg_relation_filenode`, from Postgres's cache: no join of `pg_class`,
 -- whose plan would be made on no statistics), writes nothing. The
 -- partitions are compared only when the count of `vm.rewrite_mark` is
 -- unknown; otherwise a count other than the one noted says yes, and
--- `vm.rewrite_after` finds out which partitions, if any, are new.
+-- `vm.rewrite_after` finds out which descendants, if any, are new.
 CREATE OR REPLACE FUNCTION vm.rewrites_seen() RETURNS boolean
 LANGUAGE sql VOLATILE SECURITY DEFINER PARALLEL UNSAFE
 SET search_path = pg_catalog, pg_temp
@@ -1448,6 +1498,12 @@ SELECT EXISTS (
                                SELECT i.inhrelid FROM pg_catalog.pg_inherits i
                                 WHERE i.inhparent OPERATOR(pg_catalog.=) r.relid
                                 ORDER BY i.inhrelid))
+                         OR EXISTS (
+                             SELECT FROM pg_catalog.pg_inherits i
+                               JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid
+                               JOIN vm.rewrite_nodes parent ON parent.relid = i.inhparent
+                              WHERE c.relkind = 'r' AND NOT c.relispartition
+                                AND NOT EXISTS (SELECT FROM vm.rewrite_nodes t WHERE t.relid = c.oid))
                     ELSE NOT EXISTS (SELECT FROM vm.rewrite_mark m
                                       WHERE m.inherits OPERATOR(pg_catalog.=) k.n) END
           FROM (SELECT vm.rewrite_inherits() AS n) k)
@@ -1470,9 +1526,8 @@ $f$;
 -- on, the new file nodes and partitions noted, the tables gone forgotten.
 -- A row is written again only for a table whose file node or partitions
 -- changed, and only the partitions not there before, and what is under
--- them, are looked up: the cost grows with the watched partitioned tables'
--- partitions (their lists compared) and with the tables made, not with a
--- scan of the catalog.
+-- them, are looked up. When inheritance may have changed, also follow
+-- ordinary inheritance edges to find new tables needing UPDATE triggers.
 CREATE OR REPLACE FUNCTION vm.rewrite_after(p_token text)
 RETURNS TABLE (relid oid, s text, n text, read boolean)
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER PARALLEL UNSAFE
@@ -1493,6 +1548,7 @@ DECLARE
     v_next oid[];
     v_node oid;
     v_kids oid[];
+    v_stamp text;
 BEGIN
     PERFORM vm.rewrite_who(p_token);
     -- The tables with storage gone, as in `vm.rewrite_begin`; the
@@ -1526,6 +1582,17 @@ BEGIN
     WHILE pg_catalog.cardinality(v_todo) > 0 LOOP
         v_next := '{}';
         FOREACH v_table IN ARRAY v_todo LOOP
+            -- A new ordinary child can lose its inheritance and then be
+            -- attached as a partition. Check its pair triggers before
+            -- replacing the watch with the normal partition watch.
+            DELETE FROM vm.rewrite_nodes t
+             WHERE t.relid = v_table AND t.ordinary_child
+            RETURNING t.stamp INTO v_stamp;
+            IF FOUND AND v_stamp IS DISTINCT FROM vm.capture_stamp(v_table) THEN
+                RAISE EXCEPTION USING ERRCODE = 'VM004', MESSAGE = pg_catalog.format(
+                    'a Change history capture trigger of the new table %s was changed during the migration',
+                    v_table::pg_catalog.regclass);
+            END IF;
             CONTINUE WHEN EXISTS (SELECT FROM vm.rewrite_nodes x WHERE x.relid = v_table);
             INSERT INTO vm.rewrite_nodes (relid, node, s, n, history, kids)
             SELECT c.oid, pg_catalog.pg_relation_filenode(c.oid), ns.nspname::text, c.relname::text, false,
@@ -1552,6 +1619,28 @@ BEGIN
         END LOOP;
         v_todo := v_next;
     END LOOP;
+    -- An UPDATE naming a parent with history needs a physical row pair
+    -- even from a child created in this migration. Follow ordinary edges
+    -- only. UNION visits a multiply inherited descendant just once.
+    IF NOT EXISTS (SELECT FROM vm.rewrite_mark m WHERE m.inherits = vm.rewrite_inherits()) THEN
+        WITH RECURSIVE descendants(id) AS (
+            SELECT i.inhrelid FROM pg_catalog.pg_inherits i
+              JOIN vm.rewrite_nodes t ON t.relid = i.inhparent AND t.history
+              JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid
+             WHERE c.relkind = 'r' AND NOT c.relispartition
+            UNION
+            SELECT i.inhrelid FROM pg_catalog.pg_inherits i
+              JOIN descendants d ON d.id = i.inhparent),
+        added AS (
+            INSERT INTO vm.rewrite_nodes (relid, node, s, n, history, ordinary_child)
+            SELECT c.oid, pg_catalog.pg_relation_filenode(c.oid), ns.nspname, c.relname, false, true
+              FROM descendants d JOIN pg_catalog.pg_class c ON c.oid = d.id
+              JOIN pg_catalog.pg_namespace ns ON ns.oid = c.relnamespace
+             WHERE c.relkind = 'r' AND NOT c.relispartition
+               AND NOT EXISTS (SELECT FROM vm.rewrite_nodes t WHERE t.relid = c.oid)
+            RETURNING vm.rewrite_nodes.relid)
+        SELECT v_new || ARRAY(SELECT a.relid FROM added a) INTO v_new;
+    END IF;
     IF pg_catalog.cardinality(v_new) > 0 THEN
         PERFORM vm.install_capture(v_new);
         UPDATE vm.rewrite_nodes t SET stamp = vm.capture_stamp(t.relid)
@@ -1633,9 +1722,11 @@ BEGIN
     SELECT ns.nspname, c.relname INTO STRICT v_schema, v_table
       FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace ns ON ns.oid = c.relnamespace
      WHERE c.oid = p_root;
-    SELECT pg_catalog.array_agg(a.attname::text) INTO v_key
+    SELECT pg_catalog.array_agg(a.attname::text ORDER BY pg_catalog.array_position(i.indkey::int2[], a.attnum))
+      INTO v_key
       FROM pg_catalog.pg_index i
-      JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid
+       AND pg_catalog.array_position(i.indkey::int2[], a.attnum) < i.indnkeyatts
      WHERE i.indrelid = p_root AND i.indisprimary;
     INSERT INTO vm.outbox (at, schema_name, table_name, kind, key, new,
                            user_id, application, actor, migration, json_nulls)
@@ -1689,7 +1780,8 @@ BEGIN
         SELECT p_relid, p_phase, a.attnum, a.attname::text, a.attgenerated = 'v',
                (SELECT pg_catalog.array_position(i.indkey::int2[], a.attnum)::smallint
                   FROM pg_catalog.pg_index i
-                 WHERE i.indrelid = p_relid AND i.indisprimary)
+                 WHERE i.indrelid = p_relid AND i.indisprimary
+                   AND pg_catalog.array_position(i.indkey::int2[], a.attnum) < i.indnkeyatts)
           FROM pg_catalog.pg_attribute a
          WHERE a.attrelid = p_relid AND a.attnum > 0 AND NOT a.attisdropped;
         GET DIAGNOSTICS v_made = ROW_COUNT;
@@ -2050,7 +2142,8 @@ BEGIN
 END
 $f$;
 
-SELECT vm.capture_new_tables();
+-- The host compares vm.structure_state() with the last committed baseline
+-- before installing or repairing triggers, still in this transaction.
 
 -- New functions are executable by PUBLIC: none is by anyone but the
 -- platform's role, except as granted by name (crate::own_db).

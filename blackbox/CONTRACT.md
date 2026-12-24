@@ -578,6 +578,7 @@ Every table an Application's migrations make, in any schema but `vm`, is capture
 - Inside a `DO` block that creates a partition, a parent insert or move must not acquire an extra insert from the final contents of the leaf. Direct writes to that leaf before the block ends can escape capture (issue #197); the final contents alone cannot reconstruct them.
 - A change that is rolled back leaves no history row; a history row is never left for a change that did not happen.
 - Rows a migration changes in a table that an earlier migration made are recorded with `actor` `migration`, `user_id` the Contributor who sent the Version, the migration's name, and no request. Except for partitions of a table with history as above, rows a migration puts into a table it makes itself are not recorded: that table's history begins when the migration ends.
+- An UPDATE naming an existing ordinary parent also records rows reached through a child created with `INHERITS` earlier in the same migration. Use the named parent's columns and original key. Direct inserts and updates on that new child still follow the new-table rule above and leave no pending pairs.
 - The runtime role may read `vm.history` (`SELECT`), so an Application can show its own history through `query`, under the usual limits. Whoever can use the Application can therefore read its history, as ADR 0005 says.
 
 ### A change with no identity fails
@@ -829,6 +830,10 @@ For an Application the platform numbers `n`, with `<p>` the platform database's 
 - An own database in the earlier form (its `vm` owned by `_owner`) is brought to this form when the program starts, before it serves; its history, its keys and its tables' rows are unchanged.
 - This startup check also covers ready own databases from before the `vm` schema existed. With working credentials and an available database, capture is installed before the program listens, without an Application request.
 - In own database form 5, an ordinary, non-partitioned table's update capture includes an `AFTER UPDATE FOR EACH ROW` trigger. Postgres supplies `OLD` and `NEW` as one pair. The platform verifies identity once per statement that updates rows. An update that leaves every value unchanged still records its pair with `changed: []`. Rolling back discards the pairs. Upgrading from form 4 replaces the old capture atomically, preserving existing history; restarting again leaves the triggers intact. The same protection against disabling, renaming or dropping capture applies to the row trigger.
+- During an upgrade, a change made outside the host to a previously monitored table still follows "What something else changed" below. Installing the new capture alone does not count as an outside change. An Application trigger accepted by form 4 keeps its name and behavior even if its name coincides with the new row trigger's usual name. Successful writes after the upgrade have complete capture and leave earlier history intact.
+- If the own database commits its upgrade but the platform database cannot record completion, retrying at startup preserves earlier history and reports any outstanding outside change once. A retry without an outside change adds no such report. The installed row capture remains protected from changes in migrations even when an Application trigger already used its usual name.
+- The current own database form is 6. A new database starts in this form. Upgrades from forms 4 and 5 compare against the previous committed baseline before installing capture. Repair incomplete capture even if form 5 already saved its incomplete state as the baseline. The platform cannot infer an earlier change from a lost baseline or recover row changes for which no history was recorded. Preserve the entries that do exist.
+- An upgrade waiting for the migration lock observes the preceding holder's committed changes when it acquires the lock. This includes a new table that needs capture. Publication must not replace a newer baseline with an older one or report the same outside change twice.
 - For a single own database operation outside an explicit transaction, waiting for the transaction key uses the same statement budget as running the operation. A slow key lookup leaves only the remaining time for the statement. An explicit begin retains its single deadline.
 - The transaction key identifies the backend, transaction and transaction start. In a read-write transaction, even one that writes no rows, it uses the top-level `xid8` allocated during setup. In a read-only transaction it still uses the virtual transaction id and allocates no permanent transaction id. The key remains stable across statements, nested calls and savepoint rollback, including in migrations. The check before commit still applies.
 
@@ -1078,6 +1083,8 @@ env.VM.invoke("history", { own: true, as: "user", schema: "public", table: "task
 
   `old` and `new` are rows in the order of `columns`, each value as `query` gives a value of that column (so as text with `values: "text"`). `changed` names columns by their names in the database.
 - **Which changes.** Those of the table `schema`.`table` of the Application in flight, and of no other Application, whatever is passed. With `key`: the changes of rows recorded under that key, and every `structure` entry of the table. The key is compared as the table's key columns compare values, not as text: `7` and `"7"` name the same `integer` or `bigint` key, `"1.5"` the `numeric` key `1.50`, a `timestamptz` in any notation the same instant. A number or a boolean given for a `text` key is compared as its text. A `key` that names something other than exactly the table's primary key columns (one missing, another column, a name the table does not have, any key for a table without a primary key) answers no row's changes (the `structure` entries only); a value its column's type refuses is `{ error: { kind: "database", code } }` with Postgres's SQLSTATE. `before`: only changes with a lesser `id`. `limit` counts every change answered, `structure` entries too.
+- From form 6, a column listed only in the primary key index's `INCLUDE` clause is a non-key column. It belongs in the row images and in `changed` when its value changes. Exclude it from the recorded `key` for ordinary writes, rows brought in by attaching a partition and migration rewrites, and from the primary key columns accepted in a history lookup. Keep every actual key column, including in a composite key.
+- **Legacy keys** (development default for [How should keyed Change history reads treat ambiguous legacy INCLUDE keys?](https://github.com/Irvingouj/vm-manager/issues/206)): preserve the original entries and keep them available in table-wide reads. An older `{id,v}` could have been a composite key or included `v` as payload. The present definition cannot establish which. A lookup by `{id}` matches only that exact stored key, never `{id,v}`. Retain indexed equality, newest-first ordering, `structure` entries, `before`, `limit` and the same time and byte limits across old and new records.
 - **In the table's present shape**, as "Reading the Change history" says: read by the host in the own database, **as the runtime role, in a read-only transaction**. Code of the Application's that this runs (a domain's check, a type's input) runs with the runtime role's rights and can write nothing. A table that is not there now is `{ error: { kind: "database", code: "42P01" } }`; a value that no longer fits its column's type fails the read whole with that SQLSTATE.
 - One correction to "Reading the Change history": **a `jsonb` (or `json`) column that held JSON `null` reads as JSON `null`**, not as SQL null. (With `values: "text"` that is the string `"null"` against `null`; without it, and in Application code through the SDK, both are `null`, as for `query`.) A `json` column reads as the capture recorded it: as `jsonb` does (key order, white space and duplicate keys are not kept).
 - **It ships first.** The answer holds every change of that table committed, and its write answered, before the read began: in the same request or an earlier one. What it shipped is out of the outbox when the read answers.
@@ -6094,6 +6101,16 @@ darwin-arm64 and win32-x64. These are packaging targets, not support claims.
 Use no install scripts or downloads. Keep npm offline with disposable home,
 configuration and cache, without credentials.
 
+Only the private launcher declares `engines.node` as
+`^22.15.0 || >=23.11.0`. This conservative cross-platform range covers
+the POSIX `process.execve` requirement. Windows uses a child process.
+If `process.execve` is not a function on POSIX, exit 1 before running
+the native program, leave stdout empty and identify the required API and
+Node range on stderr with a single `vibe:` prefix. The Linux `npm_tool`
+test needs this API to exercise the real launcher. If it is unavailable,
+fail explicitly with the test prerequisite and how to select a suitable
+Node on `PATH`. Keep the project and SDK's general Node requirement.
+
 In an empty disposable project (including spaces and non-ASCII characters),
 one offline npm install of both local archives with scripts disabled gives
 a working `node_modules/.bin/vibe`. Forward arguments literally, inherit
@@ -6162,6 +6179,15 @@ command and project with a disposable local installation and a signed-in
 Builder. With Git still unavailable, `deploy --json` must exit 1 with
 `git-missing` and leave the Application absent. No source upload or
 data-loss approval is given. Keep Postgres discovery offline throughout.
+
+Then restore a `PATH` with Git for a separate MCP session through the
+installed npm command. Reuse the signed-in Builder and disposable
+installation. With a clean committed project and an Application owned
+by another User, initialize MCP and call `vibe_deploy` without approval
+flags. Require a tool error with `not-a-contributor`, unchanged Application
+and Versions, no publication request and an unchanged checkout. The
+session must still answer a ping, exit zero on EOF and leave no observed
+processes. This checks Contributor standing before any upload approval.
 
 Check for a stopped Postgres after each run. Remove the trial's scratch
 and project directories on success and failure. The Linux rig also checks

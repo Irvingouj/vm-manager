@@ -35,6 +35,7 @@ use blackbox::history_earlier::{
     CHANGE_COLUMNS, EARLIER_COMMIT, change_history_now, differences, duplicate_ids,
     earlier_history, id_of, with_both_programs,
 };
+use blackbox::history_earlier::{CURRENT_FORM, assert_form};
 use blackbox::history_op::{changes_of, history_call};
 use blackbox::out_of_reach::{base_and, install_seeded, platform_role, start};
 use blackbox::own_database::{Migration, Own, OwnDatabase, own_execute};
@@ -134,6 +135,7 @@ fn an_own_database_from_before_the_ticket_has_its_history_in_change_history_once
             programs.use_earlier();
             let own = start();
             let db = install_seeded(&own, APP);
+            assert_form(&db, 2);
             write(
                 &own,
                 &[
@@ -172,6 +174,7 @@ fn an_own_database_from_before_the_ticket_has_its_history_in_change_history_once
             // The program under test starts on what it left.
             programs.use_current();
             let own = Own::start_with(&VmOptions::new().platform(&platform));
+            assert_form(&db, CURRENT_FORM);
             assert_kept_by_its_creator_alone(&own);
             // Shared now by its creator, so that the writes below, as
             // alice, reach it.

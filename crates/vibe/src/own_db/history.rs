@@ -494,7 +494,8 @@ async fn bounded<T>(
 }
 
 /// The table `read` names as it is now, or `42P01` when there is no table
-/// of that name.
+/// of that name. The zero-based positions after the key in `indkey`
+/// describe INCLUDE columns, which cannot be supplied as a history key.
 async fn describe(
     held: &mut Held<'_>,
     read: &HistoryRead,
@@ -507,7 +508,8 @@ async fn describe(
             "SELECT (c.oid IS NOT NULL)::text, a.attname::text,
                 CASE a.atttypid WHEN 'pg_catalog.json'::pg_catalog.regtype THEN 'pg_catalog.json'
                                 WHEN 'pg_catalog.jsonb'::pg_catalog.regtype THEN 'pg_catalog.jsonb' END,
-                coalesce(a.attnum = ANY (i.indkey::pg_catalog.int2[]), false)::text
+                coalesce(pg_catalog.array_position(i.indkey::pg_catalog.int2[], a.attnum)
+                         < i.indnkeyatts, false)::text
            FROM (SELECT pg_catalog.to_regclass(pg_catalog.format('%I.%I', $1::pg_catalog.text,
                                                                  $2::pg_catalog.text)) AS oid) t
            LEFT JOIN pg_catalog.pg_class c ON c.oid = t.oid AND c.relkind IN ('r', 'p')

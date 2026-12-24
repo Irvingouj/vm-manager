@@ -2,6 +2,7 @@
 //! table update together. Identity is checked once per statement.
 
 use blackbox::history::{APP, Change, assert_change, history, platform_sql, send_later};
+use blackbox::history_earlier::{CURRENT_FORM, assert_form};
 use blackbox::out_of_reach::{CaptureTrigger, ON_UPDATE, assert_answer, capture_triggers, refused};
 use blackbox::own_database::{Migration, Own, OwnDatabase, assert_ok, ident, own_execute};
 use blackbox::people::{administrator, alice};
@@ -431,10 +432,7 @@ fn startup_upgrades_form_four_once_preserving_history_and_statement_capture() {
     let options = VmOptions::new().platform(&platform);
     let upgraded = Own::start_with(&options);
     update_trigger(&db);
-    assert_eq!(
-        admin.value("SELECT form FROM own_databases").as_deref(),
-        Some("5")
-    );
+    assert_form(&db, CURRENT_FORM);
     assert_eq!(history(&db), before);
     let installed = capture_triggers(&db);
     write(&upgraded, "UPDATE items SET v = 12 WHERE id = 1");

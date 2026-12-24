@@ -33,6 +33,28 @@ use std::path::{Path, PathBuf};
 mod support;
 use support::{read, root};
 
+#[test]
+fn upgrade_waiters_take_the_programs_migration_lock() {
+    let mark = "const MIGRATIONS_LOCK: i64 =";
+    assert_eq!(
+        line_with("crates/vibe/src/own_db/mod.rs", mark).trim(),
+        line_with("blackbox/tests/history_upgrade_lock.rs", mark).trim()
+    );
+}
+
+#[test]
+fn own_database_form_agrees_with_the_contract_and_upgrade_fixtures() {
+    let form = blackbox::history_earlier::CURRENT_FORM;
+    assert_eq!(
+        line_with("crates/vibe/src/own_db/mod.rs", "pub const FORM:").trim(),
+        format!("pub const FORM: i32 = {form};")
+    );
+    assert!(
+        line_with("blackbox/CONTRACT.md", "The current own database form is")
+            .contains(&format!("The current own database form is {form}."))
+    );
+}
+
 /// The texts between double quotes in `text`.
 fn quoted(text: &str) -> Vec<String> {
     text.split('"')

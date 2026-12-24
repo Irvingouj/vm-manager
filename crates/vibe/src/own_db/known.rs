@@ -203,7 +203,7 @@ pub(super) struct Names {
 
 /// What the platform database's server says of an own database's form.
 pub(super) struct Facts {
-    form: i32,
+    pub(super) form: i32,
     platform_role: bool,
     owned_by_platform_role: bool,
     owner_can_log_in: bool,

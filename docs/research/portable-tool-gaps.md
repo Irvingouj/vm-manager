@@ -242,3 +242,23 @@ the same project without any approval flags. It exited 1 with
 `git-missing`. The signed-in Builder's API lookup returned 404.
 This checks Git discovery on the Builder's machine. Hosted Git, upload
 confirmation and the server's Git dependencies were not exercised.
+
+## Deployment refusal over the installed MCP entry point
+
+**Verified on Linux x64 glibc only, following `9f725469`.** The
+[npm test](../../blackbox/tests/npm_tool.rs) reused the offline installation,
+project, sign-in and loopback service from the Git discovery check. With
+Git available to MCP, the [shared client](../../blackbox/src/mcp.rs)
+initialized protocol `2025-11-25`. The running executable matched the
+installed native program used by `dev`. Another Builder had created the
+Application. The signed-in User called `vibe_deploy` with the project
+directory alone and received the tool error `not-a-contributor`.
+
+The Application and Version list were unchanged. The observed requests
+under `/v1/applications` during the check were reads. HEAD stayed at
+the same commit and Git reported a clean checkout. The session answered
+`ping`, exited zero on EOF and left no processes observed by the rig
+after its one-second grace period. The targeted capped run passed
+`npm_tool`, `tool_mcp` and `structure_rig` (1 + 14 + 12 tests).
+The installed session exercised Contributor standing. Source upload
+approval on a Git-hosting installation remains unverified here.
