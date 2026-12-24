@@ -331,7 +331,10 @@ impl RequestRunner {
         };
         // The name's `Arc` is shared, not copied.
         let version = VersionKey {
-            application: serving.application.clone(),
+            application: crate::boundary::EngineApplication {
+                name: serving.application.clone(),
+                id: serving.declared.application_id,
+            },
             version: Code::Version(serving.version),
         };
 

@@ -323,6 +323,39 @@ pub fn platform_sql(vm: &Vm) -> Sql {
     })
 }
 
+/// Delete Alice's board, backdate its retention window in the disposable
+/// database and wait for the running installation to release the name.
+pub fn expire_board(vm: &Vm, sql: &Sql) {
+    vm.api_as(&crate::people::alice())
+        .post(
+            "/v1/applications/board/delete",
+            &json!({"confirm": "board"}),
+        )
+        .expect_status(200);
+    let deleted = if sql
+        .value(
+            "SELECT 1 FROM information_schema.columns
+             WHERE table_name='applications' AND column_name='deleted_at'",
+        )
+        .is_some()
+    {
+        "deleted_at = now() - interval '31 days',"
+    } else {
+        ""
+    };
+    let changed = sql.batch(&format!(
+        "UPDATE applications SET {deleted} expires_at = now() - interval '1 day'
+         WHERE name='board' AND expires_at > now() RETURNING 1"
+    ));
+    assert_eq!(changed.len(), 1);
+    crate::wait::until(
+        "release of board",
+        Duration::from_secs(30),
+        Duration::from_millis(20),
+        || sql.value("SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE name='board')"),
+    );
+}
+
 /// Return a stopped, disposable installation with no deleted Applications
 /// to the schema before retention. Both upgrade fixtures start from here.
 pub fn revert_retention_step(sql: &Sql) {

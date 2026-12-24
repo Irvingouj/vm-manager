@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::{End, EngineProcess, left};
-use crate::application_name::ApplicationName;
+use crate::boundary::EngineApplication;
 
 /// The wait after an early fall: 250 ms, doubling, to at most 30 seconds.
 const FAULT_WAIT_MIN: Duration = Duration::from_millis(250);
@@ -23,12 +23,12 @@ struct Backoff {
 
 #[derive(Default)]
 pub(super) struct Restarts {
-    faults: HashMap<ApplicationName, Backoff>,
+    faults: HashMap<EngineApplication, Backoff>,
 }
 
 impl Restarts {
     /// An early fall of `application`: the wait before it is started again.
-    pub(super) fn note_early_fall(&mut self, application: &ApplicationName) -> Duration {
+    pub(super) fn note_early_fall(&mut self, application: &EngineApplication) -> Duration {
         let now = Instant::now();
         // A fall is forgotten once its wait and the time a process must live
         // to be stable after it have passed.
@@ -48,7 +48,7 @@ impl Restarts {
             .saturating_mul(1u32 << u32::from(failures.min(7)))
             .min(FAULT_WAIT_MAX);
         self.faults.insert(
-            ApplicationName::clone(application),
+            EngineApplication::clone(application),
             Backoff {
                 failures: failures.saturating_add(1).min(7),
                 until: now + wait,
@@ -67,13 +67,13 @@ impl Restarts {
         self.note_early_fall(&process.application)
     }
 
-    pub(super) fn wait(&self, application: &ApplicationName) -> Option<Duration> {
+    pub(super) fn wait(&self, application: &EngineApplication) -> Option<Duration> {
         let backoff = self.faults.get(application)?;
         let remaining = backoff.until.saturating_duration_since(Instant::now());
         (!remaining.is_zero()).then_some(remaining)
     }
 
-    pub(super) fn after_fall(&self, application: &ApplicationName) -> Duration {
+    pub(super) fn after_fall(&self, application: &EngineApplication) -> Duration {
         self.wait(application).unwrap_or(FAULT_WAIT_MIN)
     }
 

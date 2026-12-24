@@ -5991,6 +5991,11 @@ address from service immediately (ADR 0016) leaves the name reserved.
   A replacement starts empty, with no inherited access, data, private
   files in either scope, Secrets, Jobs or sessions. Keep Operation log
   entries readable by administrators across deletion, expiry and reuse.
+  Reusing the same Application name and Version number in a running
+  installation must execute only the replacement's bundle, including
+  when an engine still has the earlier Version loaded. The replacement's
+  deployment load, HTTP requests and Jobs use its own engine process.
+  A late reply or exit from the previous process cannot affect it.
   Shared Resources and external repositories are outside the cleanup.
 - The MCP tool `vibe_delete` requires the same explicit confirmation on
   each call. Missing or different names are refused. A successful call

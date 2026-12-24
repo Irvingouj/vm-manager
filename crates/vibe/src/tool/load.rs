@@ -194,7 +194,7 @@ async fn load_here(manifest: &Manifest, bundle: &str, who: &Who) -> Result<Loadi
         Arc::new(crate::shares::Mentions::default()),
     )
     .map_err(|error| failed(&format!("cannot start an engine process ({error})")))?;
-    let loading = runner.load_bundle(&name, &user, bundle).await;
+    let loading = runner.load_bundle(&name, None, &user, bundle).await;
     runner.stop(STOP_WAIT).await;
     Ok(loading)
 }

@@ -191,7 +191,7 @@ impl Registry {
         let Some(loader) = self.loader.get() else {
             return Ok(Sent::LoadUnavailable);
         };
-        match loader.load(name, sender, &version.bundle).await {
+        match loader.load(name, id, sender, &version.bundle).await {
             Loading::Loaded => {}
             Loading::Refused(refusal) => return Ok(Sent::NotLoaded(refusal)),
             Loading::Unavailable => return Ok(Sent::LoadUnavailable),

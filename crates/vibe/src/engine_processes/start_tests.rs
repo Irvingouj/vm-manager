@@ -664,7 +664,10 @@ fn request(id: &str) -> EngineRequest {
             request: id.to_owned(),
             job: None,
             version: VersionKey {
-                application: ApplicationName::from(APPLICATION),
+                application: vibe_protocol::boundary::EngineApplication {
+                    name: ApplicationName::from(APPLICATION),
+                    id: None,
+                },
                 version: Code::Version(1),
             },
             user_id: vibe_protocol::user::UserId::from("alice"),
@@ -1346,7 +1349,10 @@ async fn a_process_that_opens_both_channels_and_then_closes_operations_before_it
 fn version_code() -> VersionCode {
     VersionCode {
         key: VersionKey {
-            application: ApplicationName::from(APPLICATION),
+            application: vibe_protocol::boundary::EngineApplication {
+                name: ApplicationName::from(APPLICATION),
+                id: None,
+            },
             version: Code::Version(1),
         },
         code: "globalThis.default = {};".to_owned(),

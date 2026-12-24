@@ -70,3 +70,14 @@ can be dropped. If interrupted, the worker can admit the installation
 again on its next turn under the same lock. If the database is already
 gone, continue with Version cleanup. A failed shipment leaves the database
 and reservation in place. The original deadline still excludes restoration.
+
+### Engine identity after name reuse
+
+Version numbers start again at one when a name is reused. The process
+manager and the engine therefore share one identity: the Application
+name and its registry id, including for the temporary Load at deployment.
+Local execution has no registry id. This choice by the agent also scopes
+restart delays, outstanding process loans and cached code to the original
+Application. The child checks that identity on both load and execution.
+An old child can finish under the existing idle and capacity limits
+without serving the replacement. The changed wire format uses protocol 2.

@@ -36,6 +36,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::application_name::ApplicationName;
+use crate::boundary::EngineApplication;
 use crate::boundary::{
     Engine as EngineInterface, EngineEventReceiver, EngineFuture, EngineRequest, LoadError,
     PoolLimits, Program, SubmitError, SubmitFailure, VersionCode,
@@ -219,7 +220,7 @@ enum FirstWord {
 // ---- An engine process ---------------------------------------------------------
 
 struct EngineProcess {
-    application: ApplicationName,
+    application: EngineApplication,
     pid: u32,
     started_at: Instant,
     /// The process said its first word.
@@ -509,7 +510,7 @@ enum StartResult {
 
 #[derive(Default)]
 struct State {
-    entries: HashMap<ApplicationName, Entry>,
+    entries: HashMap<EngineApplication, Entry>,
     /// Every process that exists, from its start until its end is recorded.
     live: HashMap<u64, Arc<EngineProcess>>,
     restarts: recovery::Restarts,
@@ -610,9 +611,9 @@ struct ProcessConfig {
 }
 
 impl ProcessConfig {
-    fn wire(&self, application: &ApplicationName) -> EngineConfig {
+    fn wire(&self, application: &EngineApplication) -> EngineConfig {
         EngineConfig {
-            application: ApplicationName::clone(application),
+            application: EngineApplication::clone(application),
             threads: self.threads,
             requests_per_thread: self.requests_per_thread,
             queue_per_thread: self.queue_per_thread,
@@ -630,7 +631,7 @@ impl Manager {
     /// for the end of a process being ended, and for room.
     async fn ensure(
         self: &Arc<Self>,
-        application: &ApplicationName,
+        application: &EngineApplication,
         deadline: Instant,
     ) -> Result<Lease, EnsureError> {
         enum Wait {
@@ -685,11 +686,11 @@ impl Manager {
                             let (done, receiver) = watch::channel(None);
                             // The name is shared, not copied (`Arc<str>`).
                             state.entries.insert(
-                                ApplicationName::clone(application),
+                                EngineApplication::clone(application),
                                 Entry::Starting(receiver.clone()),
                             );
                             let manager = Arc::clone(self);
-                            let application = ApplicationName::clone(application);
+                            let application = EngineApplication::clone(application);
                             let starter = OwnedTask::spawn(async move {
                                 let result = manager.start_process(&application).await;
                                 done.send_replace(Some(result));
@@ -756,12 +757,12 @@ impl Manager {
     }
 
     /// Starts the Application's process and waits for its first word.
-    async fn start_process(self: &Arc<Self>, application: &ApplicationName) -> StartResult {
-        let spawned = match self.spawn(application).await {
+    async fn start_process(self: &Arc<Self>, application: &EngineApplication) -> StartResult {
+        let spawned = match self.spawn(&application.name).await {
             Ok(spawned) => spawned,
             Err(error) => {
                 log::report(&ProcessNotStarted {
-                    application,
+                    application: &application.name,
                     error: error.word(),
                 });
                 return self.start_failed(application);
@@ -822,7 +823,7 @@ impl Manager {
                         (false, Some(state.restarts.note_fall_of(&process)))
                     } else {
                         state.entries.insert(
-                            ApplicationName::clone(application),
+                            EngineApplication::clone(application),
                             Entry::Running(Arc::clone(&process)),
                         );
                         (false, None)
@@ -865,7 +866,7 @@ impl Manager {
 
     /// A start that did not give a process (none could be made): an early
     /// fall.
-    fn start_failed(&self, application: &ApplicationName) -> StartResult {
+    fn start_failed(&self, application: &EngineApplication) -> StartResult {
         let mut state = self.lock();
         state.entries.remove(application);
         if state.stopping {
@@ -899,7 +900,11 @@ impl Manager {
     }
 
     /// Makes the process of a child that exists, and its watcher.
-    fn adopt(self: &Arc<Self>, application: &ApplicationName, spawned: Spawned) -> Option<Adopted> {
+    fn adopt(
+        self: &Arc<Self>,
+        application: &EngineApplication,
+        spawned: Spawned,
+    ) -> Option<Adopted> {
         let Spawned {
             process: pid,
             requests,
@@ -912,7 +917,7 @@ impl Manager {
         let (finished_sender, finished) = watch::channel(Recorded::Pending);
         let now = Instant::now();
         let process = Arc::new(EngineProcess {
-            application: ApplicationName::clone(application),
+            application: EngineApplication::clone(application),
             pid,
             started_at: now,
             hello: AtomicBool::new(false),
@@ -955,7 +960,7 @@ impl Manager {
             return None;
         }
         log::report(&ProcessStarted {
-            application,
+            application: &application.name,
             process: pid,
         });
         state.live.insert(id, Arc::clone(&process));
@@ -1001,7 +1006,7 @@ impl Manager {
             && let Some(observed) = observed
         {
             log::report(&EngineFault {
-                application: &process.application,
+                application: &process.application.name,
                 process: process.pid,
                 error: observed.kind,
                 detail: &observed.detail,
@@ -1015,7 +1020,7 @@ impl Manager {
             Exit::Signal(signal) => (None, Some(signal)),
         };
         log::report(&ProcessEnded {
-            application: &process.application,
+            application: &process.application.name,
             process: process.pid,
             reason: end,
             requests: lost,
@@ -1048,7 +1053,7 @@ impl Manager {
 
     /// The claim kept for `request`, when its process is still there to be
     /// run in.
-    fn take_loan(&self, request: &str, application: &ApplicationName) -> Option<Lease> {
+    fn take_loan(&self, request: &str, application: &EngineApplication) -> Option<Lease> {
         let mut loans = self.loans.lock();
         if &loans.get(request)?.lease.process.application != application {
             return None;
