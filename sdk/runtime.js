@@ -161,17 +161,17 @@ function withoutRawSql(db) {
  * the host. A transaction's `tx` is not one of these, so it has none.
  */
 class HostDatabase extends PgRemoteDatabase {
-    #exports;
+    history;
     constructor(target, dialect, session, relational) {
         super(dialect, session, relational);
-        // TypeScript cannot distinguish separately declared tables of the same shape.
-        this.#exports = new Set(Object.values(relational?.fullSchema ?? {}));
-        Object.defineProperty(this, "hostTarget", { value: target });
-    }
-    async history(table, key, options) {
-        if (!("own" in this.hostTarget) || this.hostTarget.own !== true)
-            throw new Error(NOT_SHARED);
-        return readHistory(run, this.hostTarget, this.#exports, table, key, options);
+        if (!("own" in target) || target.own !== true) {
+            this.history = async () => { throw new Error(NOT_SHARED); };
+            return;
+        }
+        // Keep the exported objects with the frozen target. TypeScript cannot
+        // distinguish separately declared tables of the same shape.
+        const exported = new Set(Object.values(relational?.fullSchema ?? {}));
+        this.history = (table, key, options) => readHistory(run, target, exported, table, key, options);
     }
 }
 /**
