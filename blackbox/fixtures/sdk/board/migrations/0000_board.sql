@@ -1,3 +1,10 @@
+CREATE TABLE "samples" ("times" timestamp[], "counts" bigint[]);
+--> statement-breakpoint
+INSERT INTO "samples" VALUES (
+  ARRAY['2026-01-02 03:04:05.678'::timestamp, NULL, '2030-06-07 08:09:10.123'::timestamp],
+  ARRAY[9007199254740993::bigint, NULL, -42]
+);
+--> statement-breakpoint
 CREATE TABLE "notes" (
 	"id" serial PRIMARY KEY NOT NULL,
 	"body" text NOT NULL,

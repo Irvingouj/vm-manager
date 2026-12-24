@@ -13,8 +13,9 @@
 
 use std::collections::BTreeMap;
 
+use blackbox::own_database::ident;
 use blackbox::people::ann;
-use blackbox::scenario::{READERS, WRITERS, lines};
+use blackbox::scenario::{READERS, RESOURCE, WRITERS, lines};
 use blackbox::sdk::{OWN_TIME_ZONE, SHARED_TIME_ZONE, Sdk, assert_entry_holds_no_parameter, d};
 use serde_json::{Value, json};
 
@@ -386,6 +387,17 @@ fn every_value_type_round_trips_through_drizzle_in_the_own_database() {
 #[test]
 fn every_value_type_reads_as_drizzle_declares_from_a_shared_database_in_another_time_zone() {
     let sdk = Sdk::board();
+    // Change the database default before the first query. A fresh independent
+    // connection confirms the server really would return non-ISO text.
+    let db = &sdk.scenario.db;
+    db.superuser().batch(&format!(
+        "ALTER DATABASE {} SET DateStyle = 'SQL, DMY'",
+        ident(db.name())
+    ));
+    assert_eq!(
+        db.superuser().value("SHOW DateStyle").as_deref(),
+        Some("SQL, DMY")
+    );
     let (response, body) = sdk.get_ok(&ann().in_groups(&[READERS, WRITERS]), "/values/shared");
     let mut expected = vec![
         every(
@@ -424,5 +436,141 @@ fn every_value_type_reads_as_drizzle_declares_from_a_shared_database_in_another_
             entry["resource"], "devops",
             "expected every statement on devops: {entry}"
         );
+    }
+}
+
+#[test]
+fn raw_queries_use_iso_output_and_keep_the_shared_databases_input_order_and_zone() {
+    let s = blackbox::scenario::Scenario::start();
+    s.db.superuser().batch(&format!(
+        "ALTER DATABASE {db} SET DateStyle = 'SQL, DMY';
+         ALTER DATABASE {db} SET TimeZone = '{SHARED_TIME_ZONE}'",
+        db = ident(s.db.name())
+    ));
+    s.register(RESOURCE);
+    s.grant(RESOURCE, READERS, "read");
+    s.install("dates", "query.js", &[(RESOURCE, "read")]);
+    let (_, answer) = s.query(
+        &ann().in_groups(&[READERS]),
+        "dates",
+        &json!({"resource": RESOURCE, "sql":
+          "select date '02/01/2026' as day, timestamptz '2026-01-02 03:04:05+00' as moment"}),
+    );
+    blackbox::scenario::assert_rows(
+        &answer,
+        &["day", "moment"],
+        &json!([["2026-01-02", "2026-01-02 08:34:05+05:30"]]),
+        "raw query in SQL, DMY and Asia/Kolkata",
+    );
+}
+
+#[test]
+fn relational_queries_preserve_exact_numbers_and_leave_json_types_alone() {
+    let sdk = Sdk::board();
+    let (response, body) = sdk.get_ok(&ann().in_groups(&[READERS]), "/values/costs");
+    let cost = d::object(&[
+        ("units", d::bigint("9007199254740993")),
+        ("price", d::string("12345678901234567890.012345678900")),
+        (
+            "metadata",
+            d::object(&[("units", d::number("123")), ("price", d::string("123"))]),
+        ),
+    ]);
+    assert_eq!(
+        body["rows"],
+        json!([
+            d::object(&[
+                ("name", d::string("Platform")),
+                ("costs", d::array(&[cost]))
+            ]),
+            d::object(&[("name", d::string("Payments")), ("costs", d::array(&[]))]),
+        ])
+    );
+    assert_entries_match_statements(&sdk, &response, &body);
+}
+
+#[test]
+fn timestamp_and_bigint_arrays_keep_null_elements_between_typed_values() {
+    let sdk = Sdk::board();
+    let (response, body) = sdk.get_ok(&ann(), "/values/samples");
+    let row = d::object(&[
+        (
+            "counts",
+            d::array(&[d::bigint("9007199254740993"), d::null(), d::bigint("-42")]),
+        ),
+        (
+            "times",
+            d::array(&[
+                d::date("2026-01-02T03:04:05.678Z"),
+                d::null(),
+                d::date("2030-06-07T08:09:10.123Z"),
+            ]),
+        ),
+    ]);
+    assert_eq!(body["seeded"], json!([row]));
+    assert_eq!(body["inserted"], json!([row]));
+    assert_eq!(body["updated"], json!([row, row]));
+    assert_entries_match_statements(&sdk, &response, &body);
+}
+
+fn assert_date_or_unreadable(actual: &Value, instant: Option<&str>, context: &str) {
+    if let Some(iso) = instant
+        && actual == &d::date(iso)
+    {
+        return;
+    }
+    assert!(
+        actual["caught"]["isOperationFailed"] == true
+            && actual["caught"]["errorCode"] == "unreadable",
+        "{context}: expected {instant:?} or PlatformError unreadable, got {actual}"
+    );
+}
+
+#[test]
+fn seconds_in_a_historical_time_zone_offset_are_never_rounded_away() {
+    let sdk = Sdk::board();
+    let (_, body) = sdk.get_ok(&ann().in_groups(&[READERS]), "/values/moments?label=offset");
+    assert_eq!(body["text"]["tz"], "1900-01-02 05:21:10.123456+05:21:10");
+    assert_date_or_unreadable(
+        &body["dates"]["tz"],
+        Some("1900-01-02T00:00:00.123Z"),
+        "offset",
+    );
+}
+
+#[test]
+fn bc_dates_keep_the_era_or_fail_loudly() {
+    let sdk = Sdk::board();
+    let (_, body) = sdk.get_ok(&ann().in_groups(&[READERS]), "/values/moments?label=bc");
+    assert_eq!(
+        body["text"],
+        json!({
+            "d": "0002-01-02 BC",
+            "ts": "0002-01-02 03:04:05.678 BC",
+            "tz": "0002-01-02 05:53:28.123+05:53:28 BC",
+        })
+    );
+    // ISO year zero is 1 BC.
+    for (column, instant) in [
+        ("d", "-000001-01-02T00:00:00.000Z"),
+        ("ts", "-000001-01-02T03:04:05.678Z"),
+        ("tz", "-000001-01-02T00:00:00.123Z"),
+    ] {
+        assert_date_or_unreadable(&body["dates"][column], Some(instant), column);
+    }
+}
+
+#[test]
+fn infinite_dates_are_text_or_unreadable() {
+    let sdk = Sdk::board();
+    for label in ["infinity", "-infinity"] {
+        let (_, body) = sdk.get_ok(
+            &ann().in_groups(&[READERS]),
+            &format!("/values/moments?label={label}"),
+        );
+        for column in ["d", "ts", "tz"] {
+            assert_eq!(body["text"][column], label);
+            assert_date_or_unreadable(&body["dates"][column], None, column);
+        }
     }
 }

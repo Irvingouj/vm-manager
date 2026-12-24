@@ -297,10 +297,8 @@ impl Connection {
             secret_key: 0,
         };
         let mut out = BytesMut::new();
-        // The session as the database is set: only the encoding the program
-        // reads, a name to recognise it by, and the string syntax the
-        // statement scanner (crate::statement) uses. TimeZone and DateStyle
-        // are left as the database sets them.
+        // The scanner assumes conforming strings. Keep TimeZone and the
+        // database's input order (see HOST_FIRST_STATEMENT for DateStyle).
         frontend::startup_message(
             [
                 ("user", target.role.as_str()),
@@ -1210,14 +1208,20 @@ fn first_text(body: &DataRowBody) -> Option<String> {
 /// parameters, never part of the text. Once a statement has run, a
 /// read-only transaction can no longer be made read-write (`SET
 /// TRANSACTION READ WRITE` fails with 25001).
-const HOST_FIRST_STATEMENT: &str = "SELECT set_config('vm.user', $1, true), \
+///
+/// Request ISO output here on every transaction. A startup parameter wins
+/// before Postgres applies the database's DateStyle, losing e.g. DMY. Here
+/// ISO alone keeps that order, including on reuse after DISCARD ALL.
+const HOST_FIRST_STATEMENT: &str = "SELECT pg_catalog.set_config('DateStyle', 'ISO', true), \
+     set_config('vm.user', $1, true), \
      set_config('vm.application', $2, true), set_config('vm.request', $3, true)";
 
 /// The same on an Application's own database, with the fourth setting
 /// `vm.actor` (blackbox/CONTRACT.md, "Operations on the own database"). A
 /// label still: the ticket on identity and Change history replaces it there
 /// with one that cannot be forged.
-const HOST_FIRST_STATEMENT_OWN: &str = "SELECT set_config('vm.user', $1, true), \
+const HOST_FIRST_STATEMENT_OWN: &str = "SELECT pg_catalog.set_config('DateStyle', 'ISO', true), \
+     set_config('vm.user', $1, true), \
      set_config('vm.application', $2, true), set_config('vm.request', $3, true), \
      set_config('vm.actor', $4, true)";
 
@@ -1226,6 +1230,7 @@ const HOST_FIRST_STATEMENT_OWN: &str = "SELECT set_config('vm.user', $1, true), 
 /// name is qualified: the runtime role may set its own `search_path` for
 /// its future sessions.
 const HOST_FIRST_STATEMENT_KEYED: &str = "SELECT vm.transaction_key(), \
+     pg_catalog.set_config('DateStyle', 'ISO', true), \
      pg_catalog.set_config('vm.user', $1, true), \
      pg_catalog.set_config('vm.application', $2, true), \
      pg_catalog.set_config('vm.request', $3, true), \

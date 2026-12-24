@@ -33,6 +33,23 @@ export const teams = pgTable("teams", {
   name: text("name").notNull(),
 });
 
+export const costs = pgTable("costs", {
+  teamId: integer("team_id").references(() => teams.id),
+  units: bigint("units", { mode: "bigint" }),
+  price: numeric("price"),
+  metadata: jsonb("metadata"),
+});
+
+export const moments = pgTable("moments", {
+  label: text("label").primaryKey(),
+  d: date("d", { mode: "date" }),
+  ts: timestamp("ts"),
+  tz: timestamp("tz", { withTimezone: true }),
+  dText: date("d_text"),
+  tsText: timestamp("ts_text", { mode: "string" }),
+  tzText: timestamp("tz_text", { withTimezone: true, mode: "string" }),
+});
+
 export const services = pgTable("services", {
   id: integer("id").primaryKey(),
   name: text("name").notNull(),

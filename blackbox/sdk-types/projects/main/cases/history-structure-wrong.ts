@@ -12,24 +12,24 @@ import { notes } from "../src/db/schema.ts";
 const right: StructureChange = { change: "column-dropped", column: "tags" };
 
 // A `change` the table does not have.
-// @expect TS*
+// @expect TS2322
 const renamed: StructureChange = { change: "column-renamed", column: "tags" };
 // A member's property missing (`to`).
-// @expect TS*
+// @expect TS2322
 const half: StructureChange = { change: "column-type", column: "price", from: "integer" };
 // A property the member does not have.
-// @expect TS*
+// @expect TS2353
 const extra: StructureChange = { change: "table-dropped", column: "tags" };
 // Another member's property, not narrowed to it.
-// @expect TS*
+// @expect TS2339
 const partitionOf = (s: StructureChange): string => s.partition;
 // `columns` is a list of names, not one.
-// @expect TS*
+// @expect TS2322
 const one: StructureChange = { change: "enum-value-renamed", type: "public.mood", from: "a", to: "b", columns: "a" };
 
 /** Comparing `change` with a word the union does not have. */
 function wrong(s: StructureChange): boolean {
-  // @expect TS*
+  // @expect TS2367
   return s.change === "table-truncated";
 }
 
@@ -39,12 +39,12 @@ export default defineApp(manifest, {
     for (const change of changes) {
       if (change.kind === "structure") {
         // Narrowed to a change of structure: no row.
-        // @expect TS*
+        // @expect TS18047
         const body: string = change.new.body;
         void body;
       } else {
         // Narrowed to a row's change: `structure` is null.
-        // @expect TS*
+        // @expect TS18047
         const what: string = change.structure.change;
         void what;
       }

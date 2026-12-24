@@ -34,6 +34,11 @@ export const tags = pgTable("tags", {
   name: text("name").primaryKey(),
 });
 
+export const samples = pgTable("samples", {
+  times: timestamp("times").array().$type<(Date | null)[]>(),
+  counts: bigint("counts", { mode: "bigint" }).array().$type<(bigint | null)[]>(),
+});
+
 // One column of each type of CONTRACT.md's table "Values".
 export const vals = pgTable("vals", {
   id: serial("id").primaryKey(),

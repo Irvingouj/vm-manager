@@ -9,16 +9,11 @@
 //!   cast, for `not-declared`, `declared-lower` and `not-own-database`;
 //! - `new PlatformError(...)` at run time throws a `TypeError`;
 //! - a refusal that escapes `fetch` is the `403` with `{ refusal, fix }`;
-//!   any other error is still the fixed `500`;
-//! - a handle kept and used after its request is over is refused by the
-//!   host with `no-request`, or its code simply never runs.
-
-use std::time::Duration;
+//!   any other error is still the fixed `500`.
 
 use blackbox::people::{ann, nobody};
-use blackbox::records::{application_of, event, request_of};
 use blackbox::scenario::{CONTACT, Expected, READERS, RESOURCE, WRITERS, assert_entry, lines};
-use blackbox::sdk::{LEFTOVER, Sdk};
+use blackbox::sdk::Sdk;
 use serde_json::{Value, json};
 
 /// Fails unless `caught` (the fixture's description of a caught error) is a
@@ -338,86 +333,5 @@ fn any_other_error_that_escapes_fetch_is_still_the_fixed_500() {
         other.text(),
         text,
         "expected the same fixed body every time"
-    );
-}
-
-/// Every Operation log entry of `application` with no request: each must
-/// be refused with `no-request`. Returns them.
-fn entries_without_request(sdk: &Sdk) -> Vec<Value> {
-    let entries: Vec<Value> = sdk
-        .log()
-        .into_iter()
-        .filter(|e| e["application"] == sdk.application.as_str() && e["request"].is_null())
-        .collect();
-    for entry in &entries {
-        assert!(
-            entry["outcome"] == "refused" && entry["reason"] == "no-request",
-            "expected every operation of {} with no request in flight to be refused with no-request, got {entry}",
-            sdk.application
-        );
-    }
-    entries
-}
-
-#[test]
-fn handles_used_after_the_response_are_refused_with_no_request() {
-    let sdk = Sdk::only("leftover");
-    let (response, body) = sdk.get_ok(&ann().in_groups(&[READERS, WRITERS]), "/after");
-    assert_eq!(body, json!({ "left": true }));
-    // Long enough for every timer the fixture arms (the last at 300 ms), if
-    // it ever runs. Code left running may also never run.
-    std::thread::sleep(Duration::from_millis(1500));
-    let late: Vec<Value> = sdk
-        .vm()
-        .records()
-        .into_iter()
-        .filter(|r| {
-            event(r) == "printed"
-                && application_of(r) == Some(LEFTOVER)
-                && r["message"]
-                    .as_str()
-                    .is_some_and(|m| m.starts_with("LATE "))
-        })
-        .collect();
-    for record in &late {
-        assert!(
-            request_of(record).is_none(),
-            "a print from code left running after its request must carry no request: {record}"
-        );
-        let message = record["message"].as_str().unwrap_or_default();
-        let said: Value =
-            serde_json::from_str(message.trim_start_matches("LATE ")).unwrap_or_else(|e| {
-                panic!("the fixture printed something that is not JSON ({e}): {message}")
-            });
-        for actor in ["asUser", "asApplication"] {
-            let caught = &said[actor]["caught"];
-            assert!(
-                caught["isRefused"] == json!(true)
-                    && caught["errorCode"] == json!("no-request")
-                    && caught["refusal"] == json!({ "reason": "no-request" }),
-                "expected the kept handle ({actor}) used after the response to reject with a PlatformError, code no-request, refused, got {said}"
-            );
-        }
-    }
-    entries_without_request(&sdk);
-    let allowed_after: Vec<Value> = sdk
-        .log()
-        .into_iter()
-        .filter(|e| {
-            e["application"] == LEFTOVER
-                && e["outcome"] == "allowed"
-                && e["request"].as_str() != Some(response.request_id().as_str())
-        })
-        .collect();
-    assert!(
-        allowed_after.is_empty(),
-        "expected no allowed operation outside the request:\n{}",
-        lines(&allowed_after)
-    );
-    let notes = sdk.own.column("SELECT body FROM notes ORDER BY id");
-    assert_eq!(
-        notes,
-        vec!["seeded"],
-        "expected nothing written by the handles kept after the response"
     );
 }

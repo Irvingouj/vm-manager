@@ -9,11 +9,11 @@ export default defineApp(manifest, {
   async fetch(_request, ctx) {
     await ctx.user().db("devops").transaction(async (tx) => {
       await tx.select().from(incidents);
-      // @expect TS*
+      // @expect TS2684
       const inserting = tx.insert(incidents);
-      // @expect TS*
+      // @expect TS2684
       const updating = tx.update(incidents);
-      // @expect TS*
+      // @expect TS2684
       const deleting = tx.delete(incidents);
       return [inserting, updating, deleting].map(String);
     });

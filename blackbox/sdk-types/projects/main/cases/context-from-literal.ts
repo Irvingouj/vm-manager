@@ -5,7 +5,7 @@ import manifest from "../manifest.ts";
 
 export default defineApp(manifest, {
   async fetch(_request, ctx) {
-    // @expect TS*
+    // @expect TS2741
     const forged: typeof ctx = { user: () => ctx.user(), app: () => ctx.app() };
     return Response.json({ same: forged === ctx });
   },

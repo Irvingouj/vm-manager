@@ -276,6 +276,16 @@ fn the_tarball_is_the_sdk_this_program_carries() {
         serde_json::from_str(&tar_member(&tarball, "package/package.json").unwrap()).unwrap();
     assert_eq!(package["name"], json!("@vm/sdk"));
     assert_eq!(
+        package["peerDependencies"]["drizzle-orm"],
+        read_json(&dir, "package.json")["dependencies"]["drizzle-orm"],
+        "the SDK tarball must require the project's exact Drizzle pin"
+    );
+    assert_eq!(
+        package["peerDependencies"]["drizzle-orm"],
+        lock_version("drizzle-orm"),
+        "the SDK tarball must require the tested Drizzle release"
+    );
+    assert_eq!(
         package["version"],
         json!(version),
         "expected the version in the file's name"

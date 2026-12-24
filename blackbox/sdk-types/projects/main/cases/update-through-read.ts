@@ -7,7 +7,7 @@ import { incidents } from "../resources/devops/schema.ts";
 export default defineApp(manifest, {
   async fetch(_request, ctx) {
     const devops = ctx.user().db("devops");
-    // @expect TS* 'devops' is declared at 'read' in manifest.ts. Declare it at 'write' to change rows.
+    // @expect TS2684 'devops' is declared at 'read' in manifest.ts. Declare it at 'write' to change rows.
     const changing = devops.update(incidents);
     return Response.json({ changing: String(changing) });
   },

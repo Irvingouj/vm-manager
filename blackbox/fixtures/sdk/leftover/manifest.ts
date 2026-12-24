@@ -1,10 +1,7 @@
 import { defineManifest } from "@vm/sdk";
 
-// A fixture that uses its handles after its request is over
-// (blackbox/tests/sdk_refusals.rs). It declares no Resource: the own
-// database is enough to show the host's `no-request`.
 export default defineManifest({
   name: "sdk-leftover",
-  description: "Uses its database handles after the response.",
+  description: "Reads notes as the User and as the Application.",
   resources: {},
 });

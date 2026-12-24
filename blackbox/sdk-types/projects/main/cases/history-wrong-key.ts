@@ -12,15 +12,15 @@ export default defineApp(manifest, {
   async fetch(_request, ctx) {
     await ctx.user().ownDb().history(notes, { id: 7 });
     await ctx.app().ownDb().history(counters, { name: "hits" });
-    // @expect TS*
+    // @expect TS2353
     await ctx.user().ownDb().history(notes, { nope: 7 });
-    // @expect TS*
+    // @expect TS2322
     await ctx.user().ownDb().history(notes, { id: "7" });
-    // @expect TS*
+    // @expect TS2353
     await ctx.app().ownDb().history(notes, { incidentId: 7 });
-    // @expect TS*
+    // @expect TS2322
     await ctx.app().ownDb().history(counters, { name: 1 });
-    // @expect TS*
+    // @expect TS2353
     await ctx.user().ownDb().history(counters, { id: 1 });
     return new Response("unreachable");
   },

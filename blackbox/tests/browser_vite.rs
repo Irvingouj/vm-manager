@@ -15,7 +15,7 @@ use blackbox::local::{Local, dev_json, write_dev_json};
 use blackbox::program::{Finished, run_to_exit};
 use blackbox::project::{
     CHECK_TIMEOUT, Report, Tree, check_args, lock_version, new_args, read_json, sdk_version,
-    tarball_path,
+    tar_member, tarball_path,
 };
 use blackbox::sessions::{ADA, ada};
 use blackbox::tool::{Machine, assert_wrong_command_line};
@@ -146,6 +146,18 @@ fn vite_pins_direct_registry_dependencies_to_the_lock_and_shared_tools_to_the_wo
             "workspace pin for {name}"
         );
     }
+    let pin = &dependencies["drizzle-orm"];
+    assert_eq!(
+        &lock["packages"]["node_modules/@vm/sdk"]["peerDependencies"]["drizzle-orm"], pin,
+        "the Vite lock's SDK peer must match the project's exact Drizzle pin"
+    );
+    let archive = dir.join(tarball_path(&sdk_version()));
+    let sdk: Value =
+        serde_json::from_str(&tar_member(&archive, "package/package.json").unwrap()).unwrap();
+    assert_eq!(
+        &sdk["peerDependencies"]["drizzle-orm"], pin,
+        "the Vite SDK archive must declare the same Drizzle peer as the lock"
+    );
 }
 
 #[test]
