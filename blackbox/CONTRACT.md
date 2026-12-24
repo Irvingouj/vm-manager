@@ -5965,3 +5965,33 @@ Choices made by the agent for this ticket:
   assertion is insufficient. This says nothing about how the bundle was
   built. An external destination requires explicit per-Application binding
   to an administrator-approved target and separate Git authentication.
+
+### Native Git Smart HTTP (paths and ref policy chosen by the agent)
+
+- Each Application has a bare Git repository at
+  `https://api.<domain>/v1/applications/<name>/git`. A standard Git
+  client can push `HEAD:refs/heads/main`, clone and fetch. Serve
+  `GET /info/refs?service=git-upload-pack` or `git-receive-pack` and
+  `POST /git-upload-pack` or `/git-receive-pack` beneath that URL.
+  Check the API sign-in and current Contributor standing on each request.
+  No dumb HTTP, filesystem paths, redirects or credential forwarding.
+  The tool supplies its existing sign-in without persisting a credential
+  in Git or passing it in arguments. Development HTTP is loopback only.
+- HEAD points to `refs/heads/main`. Reject deletion and writes outside
+  that ref. Retain earlier pushed tips for fetching by full SHA-1,
+  including after a forced update. `vibe clone <name> <directory>
+  --commit <full SHA-1>` selects a previous pushed tip. Reuse Git objects
+  across pushes. The repository belongs to the immutable Application id.
+- Serialize publication per Application. A stale expected tip cannot
+  overwrite a concurrent update. Publish a ref and its signed-in push
+  record together: after disconnect, lost reply or restart, observers
+  must see either the previous state or the new tip and its audit entry.
+  A failed update cannot appear as a successful push. An ordinary Git
+  retry already up to date adds no second push. Explicit tool publication
+  for deployment may record the same tip with a new receipt.
+  `GET /v1/applications/<name>/pushes` returns the command's history.
+- An optional `hosted_receipt` in a Version submission must match the
+  Application, commit and signed-in User before migrations. The Version
+  response and history include `source` with `status: "hosted"` and the
+  matching `receipt`, or `status: "unverified"` when submitted without
+  one, even if the commit was previously pushed.
