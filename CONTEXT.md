@@ -34,6 +34,9 @@ _Avoid_: Binding (the Cloudflare and OpenWorkers term), service, backend
 A kind of Resource: a named place of files, registered on a directory beneath the installation's storage root (an S3 bucket later), reached through the SDK as the User, with Grants at `read` or `write`. A file in it is named by a key.
 _Avoid_: File system, bucket, drive, volume (the mount is the installation's, not the Resource)
 
+**Private Storage**:
+Files of one Application, either shared under the control of its code (`ctx.app().ownStorage()`) or isolated by the platform for the current User of that Application (`ctx.user().ownStorage()`). Neither namespace is a registered Resource. See [ADR 0046](docs/adr/0046-private-storage-belongs-to-the-application-or-the-current-user.md).
+
 **Secret**:
 A named credential for one Application and one HTTPS destination. A Version declares it by name. The platform authenticates a call on the User's behalf without giving the credential to Application code.
 _Avoid_: Environment variable, Grant, service account
@@ -43,7 +46,7 @@ Work for one Application, bound to the User who requested it. A one-off Job runs
 _Avoid_: System job, service account, anonymous task
 
 **Key**:
-The name of one file of a Storage Resource: segments separated by `/`. There are no directories; a folder is the keys that begin with `<folder>/` and exists only while one of them does.
+The name of one file in Private Storage or a Storage Resource: segments separated by `/`. There are no directories; a folder is the keys that begin with `<folder>/` and exists only while one of them does.
 _Avoid_: Path, file name
 
 **Resource owner**:
@@ -81,7 +84,7 @@ The list, taken from an Application's Manifest at deploy and fixed for that Vers
 _Avoid_: Binding, scope, app permission
 
 **Autonomous grant**:
-A Grant that lets code reach a Resource as itself, whatever the User it is serving may access. Only an Integration can hold one on a shared Resource; an Application acts as itself only in its own database.
+A Grant that lets code reach a Resource as itself, whatever the User it is serving may access. Only an Integration can hold one on a shared Resource; an Application acts as itself in its own database and its Application scope of Private Storage.
 _Avoid_: Service account, elevated access, bypass
 
 ### Audit

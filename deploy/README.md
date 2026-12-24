@@ -344,10 +344,10 @@ sudo -u postgres pg_ctl -D "$d" stop -m fast -w
 sudo -u postgres tar -C "$d" -cf - . > /secure/vibe-db-backup/cluster.tar
 ```
 
-Transfer that archive securely to `$b/cluster.tar` on the installation host. For **either** cluster, finish there. If `VIBE_STORAGE_DIR` points outside the site, first run `sudo tar --numeric-owner -C /srv/vibe/storage -cf - . > "$b/storage.tar"` with the actual path. Include any out-of-tree configuration and link targets separately.
+Transfer that archive securely to `$b/cluster.tar` on the installation host. For **either** cluster, finish there. Archive the entire Storage directory, including hidden entries. Use GNU tar with user extended attributes on both backup and restore: copying only file bytes loses stored content types. If `VIBE_STORAGE_DIR` points outside the site, first run `sudo tar --numeric-owner --xattrs --xattrs-include='user.*' -C /srv/vibe/storage -cf - . > "$b/storage.tar"` with the actual path. Include any out-of-tree configuration and link targets separately.
 
 ```sh
-sudo tar --numeric-owner -cf - . > "$b/site.tar"
+sudo tar --numeric-owner --xattrs --xattrs-include='user.*' -cf - . > "$b/site.tar"
 test -s "$b/cluster.tar"
 (cd "$b" && sha256sum ./*.tar > SHA256SUMS)
 ```
@@ -364,12 +364,12 @@ b=/secure/vibe-backup
 (cd "$b" && sha256sum -c SHA256SUMS)
 mkdir -m 700 /opt/vibe-recovery
 cd /opt/vibe-recovery
-sudo tar --numeric-owner -xpf - < "$b/site.tar"
+sudo tar --numeric-owner --xattrs --xattrs-include='user.*' -xpf - < "$b/site.tar"
 chmod 600 .env
 export COMPOSE_PROJECT_NAME=vibe-recovery
 ```
 
-Restore any separate Storage archive into a new directory (`sudo mkdir /srv/vibe-recovery-storage` then `sudo tar --numeric-owner -C /srv/vibe-recovery-storage -xpf - < "$b/storage.tar"`). Set `VIBE_STORAGE_DIR` in the restored `.env` to that copy. Check every bind mount, including absolute paths, and restore outside configuration. Preserve modes and ownership, especially `65532` for writable Storage folders and the private key. Keep the original key, domain and credentials.
+Restore any separate Storage archive into a new directory (`sudo mkdir /srv/vibe-recovery-storage` then `sudo tar --numeric-owner --xattrs --xattrs-include='user.*' -C /srv/vibe-recovery-storage -xpf - < "$b/storage.tar"`). Set `VIBE_STORAGE_DIR` in the restored `.env` to that copy. Check every bind mount, including absolute paths, and restore outside configuration. Preserve modes and ownership, especially `65532` for writable Storage folders and the private key. Keep the original key, domain and credentials.
 
 **Bundled.** With the supplied volume naming, refuse an existing project or volume. Create the container without starting it; check the actual mount and require an empty volume:
 
