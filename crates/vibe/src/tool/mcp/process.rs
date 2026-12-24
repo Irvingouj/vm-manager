@@ -11,7 +11,8 @@ use tokio::time::timeout;
 
 use super::super::child::{GUARD_CHILDREN_ARGUMENT, Group};
 #[cfg(target_os = "linux")]
-use super::supervisor::{self, CleanupCompletion, CleanupFailure, CliCompletion};
+use super::supervisor::{self, CliCompletion};
+use super::supervisor::{CleanupFailure, within};
 use super::wire::Output;
 use crate::open;
 use crate::task::OwnedTask;
@@ -21,8 +22,6 @@ const MAX_OUTPUT: u64 = 64 * 1024 * 1024;
 const CALL_LIMIT: Duration = Duration::from_secs(75 * 60);
 const START_FAILED: &str =
     "Could not start the command. Check argument sizes and the installation.";
-const CLEANUP_UNCONFIRMED: &str =
-    "The command's process cleanup could not be confirmed. Check its outcome before retrying.";
 const DIRECT_FORCE_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(PartialEq, Eq)]
@@ -67,20 +66,15 @@ impl Work {
                 let stopped = stop(&mut self.foreground).await;
                 match error {
                     #[cfg(target_os = "linux")]
-                    Ok(Err(Failure::Cleanup { status })) => {
-                        return Output::failure(&cleanup_failed_message(status));
+                    Ok(Err(Failure::Cleanup(failure))) => {
+                        return Output::failure(&failure.words());
                     }
                     #[cfg(target_os = "linux")]
                     Ok(Err(Failure::Start)) => return Output::failure(START_FAILED),
                     _ => {}
                 }
-                #[cfg(target_os = "linux")]
                 if let Err(failure) = stopped {
-                    return Output::failure(&cleanup_failed_message(failure.status));
-                }
-                #[cfg(not(target_os = "linux"))]
-                if stopped.is_err() {
-                    return Output::failure(CLEANUP_UNCONFIRMED);
+                    return Output::failure(&failure.words());
                 }
                 match error {
                     Err(_) => {
@@ -113,32 +107,9 @@ fn grace_of(mode: &Mode) -> Duration {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn cleanup_failed_message(status: Option<CliCompletion>) -> String {
-    match status {
-        Some(CliCompletion::Exited { code }) => format!(
-            "The command ended with exit code {code}, but its process cleanup could not be confirmed. Check its outcome before retrying."
-        ),
-        Some(CliCompletion::Signaled { signal }) => format!(
-            "The command ended by signal {signal}, but its process cleanup could not be confirmed. Check its outcome before retrying."
-        ),
-        Some(CliCompletion::StartFailed | CliCompletion::StatusLost) | None => {
-            CLEANUP_UNCONFIRMED.to_owned()
-        }
-    }
-}
-
-fn within(limit: Duration) -> tokio::time::Instant {
-    tokio::time::Instant::now() + limit
-}
-
-#[cfg(target_os = "linux")]
 fn direct_failure() -> CleanupFailure {
-    CleanupFailure { status: None }
+    CleanupFailure::unconfirmed()
 }
-
-#[cfg(not(target_os = "linux"))]
-fn direct_failure() {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectStop {
@@ -158,7 +129,7 @@ struct Direct {
 /// browser's group is never signalled. On grace expiry the owned group is
 /// stopped explicitly and the child is bounded-reaped; an unconfirmed wait
 /// or forced reap is an explicit failure.
-async fn stop_direct(direct: &mut Direct, grace: Duration) -> StopOutcome {
+async fn stop_direct(direct: &mut Direct, grace: Duration) -> Result<(), CleanupFailure> {
     if direct.group.released() {
         return match direct.child.try_wait() {
             Ok(Some(_status)) => Ok(()),
@@ -223,15 +194,10 @@ async fn stop_direct(direct: &mut Direct, grace: Duration) -> StopOutcome {
     }
 }
 
-#[cfg(target_os = "linux")]
-type StopOutcome = Result<(), CleanupFailure>;
-#[cfg(not(target_os = "linux"))]
-type StopOutcome = Result<(), ()>;
-
 // Keep the handle in its slot throughout: EOF may also interrupt a stop, and
 // the supervised state (deadline, stop request, partial record, reaping) must
 // survive for the retry.
-async fn stop(slot: &mut Option<Running>) -> StopOutcome {
+async fn stop(slot: &mut Option<Running>) -> Result<(), CleanupFailure> {
     let Some(running) = slot.as_mut() else {
         return Ok(());
     };
@@ -285,7 +251,7 @@ enum Failure {
     Start,
     #[cfg(target_os = "linux")]
     #[error("command cleanup could not be confirmed")]
-    Cleanup { status: Option<CliCompletion> },
+    Cleanup(CleanupFailure),
     #[error("could not run command")]
     Io(#[from] io::Error),
 }
@@ -373,25 +339,14 @@ impl Running {
             }
             #[cfg(target_os = "linux")]
             Execution::Supervised(supervised) => match supervised.finish().await {
-                Ok(record) => {
-                    if record.cleanup == CleanupCompletion::Failed {
-                        return Err(Failure::Cleanup {
-                            status: Some(record.cli),
-                        });
+                Ok(record) => match record.cli {
+                    CliCompletion::Exited { code } => code,
+                    CliCompletion::StartFailed => return Err(Failure::Start),
+                    CliCompletion::Signaled { .. } | CliCompletion::StatusLost => {
+                        return Err(Failure::Invalid);
                     }
-                    match record.cli {
-                        CliCompletion::Exited { code } => code,
-                        CliCompletion::StartFailed => return Err(Failure::Start),
-                        CliCompletion::Signaled { .. } | CliCompletion::StatusLost => {
-                            return Err(Failure::Invalid);
-                        }
-                    }
-                }
-                Err(failure) => {
-                    return Err(Failure::Cleanup {
-                        status: failure.status,
-                    });
-                }
+                },
+                Err(failure) => return Err(Failure::Cleanup(failure)),
             },
         };
         if code == 2 {

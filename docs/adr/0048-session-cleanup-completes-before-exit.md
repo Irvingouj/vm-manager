@@ -65,6 +65,13 @@ cleanup failure is an explicit failure result while the RPC is connected and
 makes an EOF session exit nonzero; the CLI's exact exit code/signal remains in
 the record and is never replaced by supervisor status.
 
+Within `tool::mcp::supervisor`, `record.rs` owns the shared fixed terminal
+codec, partial-record accumulator and expected-exit mapping,
+`linux/child.rs` owns the child-side subreaper lifecycle, `linux/parent.rs`
+owns the MCP's reentry-safe supervisor handle, and `unsupported.rs` is the
+non-Linux refusal boundary; `CleanupFailure` and the shared deadline helper
+`within` live in `supervisor/mod.rs`.
+
 The supervisor enables `PR_SET_CHILD_SUBREAPER` for itself, reaps every
 child with `waitpid(-1, WNOHANG)` in bounded rounds on `SIGCHLD` (including
 while a long dev command is alive; deadlines take priority over further
