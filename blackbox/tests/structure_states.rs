@@ -35,6 +35,65 @@ use syn::{
 mod support;
 use support::{aliases_of, is_test, is_test_module, root, rust_files};
 
+#[test]
+fn only_a_consumed_ready_installation_activates_execution() {
+    struct Activations(usize);
+    impl<'ast> Visit<'ast> for Activations {
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            let loaded = match &*call.receiver {
+                syn::Expr::Path(p) => p.path.is_ident("loaded"),
+                syn::Expr::Field(f) => matches!(&f.member, syn::Member::Named(n) if n == "loaded"),
+                _ => false,
+            };
+            if loaded && call.method == "activate" {
+                self.0 += 1;
+            }
+            visit::visit_expr_method_call(self, call);
+        }
+    }
+
+    let platform = root().join("crates/vibe/src/platform");
+    let parent = fs::read_to_string(platform.join("installation.rs")).unwrap();
+    let mut direct = Activations(0);
+    direct.visit_file(&syn::parse_file(&parent).unwrap());
+    assert_eq!(
+        direct.0, 0,
+        "installation.rs must leave activation to startup"
+    );
+
+    let source = fs::read_to_string(platform.join("installation/startup.rs")).unwrap();
+    let file = syn::parse_file(&source).unwrap();
+    let mut all = Activations(0);
+    all.visit_file(&file);
+    let mut ready = Activations(0);
+    for item in &file.items {
+        let Item::Impl(owner) = item else { continue };
+        // Ready can borrow the workers for the duration of startup.
+        if owner.trait_.is_some()
+            || !matches!(&*owner.self_ty, Type::Path(p)
+                if p.path.segments.last().is_some_and(|s| s.ident == "Ready"))
+        {
+            continue;
+        }
+        for member in &owner.items {
+            if let ImplItem::Fn(method) = member
+                && method.sig.ident == "activate"
+                && method.sig.inputs.len() == 1
+                && let Some(receiver) = method.sig.receiver()
+                && receiver.reference.is_none()
+                && receiver.colon_token.is_none()
+            {
+                ready.visit_block(&method.block);
+            }
+        }
+    }
+    assert_eq!(all.0, 1, "expected one loaded.activate(...) call");
+    assert_eq!(
+        ready.0, 1,
+        "loaded.activate(...) requires Ready::activate(self)"
+    );
+}
+
 /// The three things this holds, for one file: the name of each hit.
 #[derive(Debug, Default, PartialEq)]
 struct Hits {
