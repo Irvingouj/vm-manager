@@ -8,11 +8,11 @@ use tokio_postgres::types::Json;
 use crate::application_name::ApplicationName;
 use crate::log;
 use crate::oplog::WRITE_TIMEOUT;
-use crate::platform_db::{Client, Connection, DbError, FromRow, Prepared, all};
+use crate::platform_db::{Client, Connection, DbError, FromRow, Prepared, Transaction, all};
 
 use super::known::{Known, Names};
 use super::problem::{Problem, Recorded, steps};
-use super::{COMPARE_EVERY, OwnDatabases, SETUP_TIMEOUT};
+use super::{COMPARE_EVERY, FORM, OwnDatabases, SETUP_TIMEOUT};
 
 impl OwnDatabases {
     pub(super) async fn compare_at_use(
@@ -128,7 +128,7 @@ impl OwnDatabases {
         let (record, found) = read_structure(connection.client_mut()).await?;
         let expected = match self.kept(known.number).await? {
             None => {
-                self.keep(known.number, &found).await?;
+                self.keep(known.number, &found, None).await?;
                 return Ok(Some(connection));
             }
             Some(Kept {
@@ -150,17 +150,12 @@ impl OwnDatabases {
                 .transaction()
                 .await
                 .map_err(|e| Problem::postgres(steps::CAPTURE, &e))?;
-            let rows = transaction
-                .query("SELECT * FROM vm.restore_capture()", &[])
-                .await
-                .map_err(|e| Problem::postgres(steps::CAPTURE, &e))?;
+            let uncaptured = restore_capture(&transaction).await?;
             transaction
                 .commit()
                 .await
                 .map_err(|e| Problem::postgres(steps::CAPTURE, &e))?;
-            rows.iter()
-                .filter_map(|row| row.try_get::<_, String>("uncaptured").ok())
-                .collect()
+            uncaptured
         };
         let (_, now) = read_structure(connection.client_mut()).await?;
         // The entry and what is kept are written together: when the entry
@@ -168,7 +163,7 @@ impl OwnDatabases {
         // the change again against what was kept before it (the capture
         // already put back has new triggers, so the same tables still
         // differ) and says it then, once.
-        self.keep_said(known.number, application, &now).await?;
+        self.keep(known.number, &now, Some(application)).await?;
         log::report(&CaptureChangedOutside {
             application: application.as_str(),
             tables,
@@ -177,53 +172,21 @@ impl OwnDatabases {
         Ok(None)
     }
 
-    /// Keeps `structure` as what `number`'s own database (of the
-    /// Application `application`) is, nothing pending, in the same
-    /// statement as the Operation log's `capture-check` entry that says it
-    /// was changed outside: both or neither.
-    async fn keep_said(
+    async fn keep(
         &self,
         number: i64,
-        application: &ApplicationName,
         structure: &Structure,
+        changed: Option<&ApplicationName>,
     ) -> Result<(), Problem> {
-        let tables = Json(structure);
-        let kept = Problem::within(
+        Problem::within(
             steps::CAPTURE_CHECK,
             WRITE_TIMEOUT,
             self.platform.pool().run(async |client: &mut Client| {
-                client
-                    .query_one(
-                        "WITH entry AS (
-                           INSERT INTO operation_log (application, version, actor, own_database,
-                                                      operation, statement, outcome, error)
-                           SELECT $2, coalesce(max(number), 0), 'platform', true,
-                                  'capture-check', 'capture-check', 'failed', 'changed-outside'
-                             FROM versions WHERE application_id = $1
-                           RETURNING id)
-                         , kept AS (
-                           INSERT INTO own_database_states (application_id, tables)
-                           SELECT $1, $3 FROM entry
-                           ON CONFLICT (application_id) DO UPDATE
-                           SET tables = excluded.tables, pending = NULL, pending_record = NULL
-                           RETURNING application_id)
-                         SELECT count(*) AS count FROM kept",
-                        &[&number, &application.as_str(), &tables],
-                    )
-                    .await
-                    .and_then(|row| row.try_get::<_, i64>("count"))
-                    .map_err(DbError::from)
+                save_baseline(client, number, structure, changed).await
             }),
         )
         .await?
-        .map_err(|e| Problem::unavailable(steps::CAPTURE_CHECK, &e))?;
-        if kept == 1 {
-            Ok(())
-        } else {
-            Err(Problem::internal(steps::CAPTURE_CHECK.said(
-                "writing the capture-check entry: what is kept was not written with it",
-            )))
-        }
+        .map_err(|e| Problem::unavailable(steps::CAPTURE_CHECK, &e))
     }
 
     /// What is kept of `number`'s own database's structure, if anything.
@@ -252,28 +215,6 @@ impl OwnDatabases {
             )
         };
         Ok(Some(Kept::from_row(&row).map_err(unreadable)?))
-    }
-
-    /// Keeps `structure` as what `number`'s own database is; nothing
-    /// pending.
-    async fn keep(&self, number: i64, structure: &Structure) -> Result<(), Problem> {
-        let tables = Json(structure);
-        self.platform
-            .pool()
-            .run(async |client: &mut Client| {
-                client
-                    .execute(
-                        "INSERT INTO own_database_states (application_id, tables) VALUES ($1, $2)
-                         ON CONFLICT (application_id) DO UPDATE
-                         SET tables = excluded.tables, pending = NULL, pending_record = NULL",
-                        &[&number, &tables],
-                    )
-                    .await
-                    .map_err(DbError::from)
-            })
-            .await
-            .map(|_| ())
-            .map_err(|e| Problem::unavailable(steps::STRUCTURE_KEEP, &e))
     }
 
     /// Keeps `structure` as what `number`'s own database is once the
@@ -331,14 +272,228 @@ impl OwnDatabases {
         }
     }
 
-    /// Keeps what `number`'s own database's structure is now, read as its
-    /// platform role: after it was made, or brought to form (whose capture
-    /// triggers the platform itself made).
-    pub(super) async fn keep_found(&self, names: &Names, known: &Known) -> Result<(), Problem> {
-        let mut connection = self.connect_platform(names, known).await?;
-        let (_, found) = read_structure(connection.client_mut()).await?;
-        self.keep(known.number, &found).await
+    /// The new catalog readers are installed, but no Application trigger
+    /// has been touched. Forms before the platform owned vm had no baseline.
+    pub(super) async fn install_capture(
+        &self,
+        transaction: &Transaction<'_>,
+        number: i64,
+        source_form: Option<i32>,
+    ) -> Result<Installation, Problem> {
+        let fail = |e| Problem::postgres(steps::STRUCTURE_READ, &e);
+        // Re-establishing ownership alone does not advance the form.
+        let upgrade = source_form.filter(|form| (3..FORM).contains(form));
+        let changed = match upgrade {
+            Some(source) => self.upgrade_changes(transaction, number, source).await?,
+            None => Vec::new(),
+        };
+        // A previous installation may already have kept a disabled trigger
+        // as its baseline. Check the actual capture even on a digest match.
+        transaction
+            .execute("SELECT vm.capture_new_tables()", &[])
+            .await
+            .map_err(fail)?;
+        let uncaptured = restore_capture(transaction).await?;
+        let installed = structure_rows(transaction).await.map_err(fail)?;
+        if let Some(source) = upgrade {
+            transaction
+                .execute(
+                    "INSERT INTO vm.form_upgrade (source_form, target_form, installed, changed)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (one) DO UPDATE SET source_form = excluded.source_form,
+                        target_form = excluded.target_form, installed = excluded.installed,
+                        changed = excluded.changed",
+                    &[&source, &FORM, &Json(&installed), &changed],
+                )
+                .await
+                .map_err(|e| Problem::postgres(steps::STRUCTURE_KEEP, &e))?;
+        }
+        Ok(Installation {
+            source_form,
+            installed,
+            changed,
+            uncaptured,
+        })
     }
+
+    /// A committed upgrade supersedes the pre-installation baseline only
+    /// for this retry. Pending migrations count only with their own record.
+    async fn upgrade_changes(
+        &self,
+        transaction: &Transaction<'_>,
+        number: i64,
+        source: i32,
+    ) -> Result<Vec<String>, Problem> {
+        let fail = |e| Problem::postgres(steps::STRUCTURE_READ, &e);
+        let checkpoint = transaction
+            .query_opt(
+                "SELECT installed, changed FROM vm.form_upgrade
+                 WHERE source_form = $1 AND target_form = $2",
+                &[&source, &FORM],
+            )
+            .await
+            .map_err(fail)?;
+        let (expected, mut changed) = if let Some(row) = checkpoint {
+            let previous = Checkpoint::from_row(&row).map_err(fail)?;
+            (previous.installed, previous.changed)
+        } else {
+            let Some(kept) = self.kept(number).await? else {
+                return Ok(Vec::new());
+            };
+            let expected = match kept.pending {
+                Some((pending, digest)) if digest == migration_digest(transaction).await? => {
+                    pending
+                }
+                _ => kept.tables,
+            };
+            (expected, Vec::new())
+        };
+        let found = structure_rows(transaction).await.map_err(fail)?;
+        changed.extend(differing(&expected, &found));
+        changed.sort();
+        changed.dedup();
+        Ok(changed)
+    }
+
+    /// The own commit has succeeded. A rollback here leaves the checkpoint
+    /// as the comparison point for the next attempt, including prior drift.
+    pub(super) async fn publish_form(
+        &self,
+        number: i64,
+        application: &ApplicationName,
+        installation: Installation,
+    ) -> Result<(), Problem> {
+        let Installation {
+            source_form,
+            installed,
+            changed,
+            uncaptured,
+        } = installation;
+        let audit = (!changed.is_empty()).then_some(application);
+        let step = if source_form.is_some() {
+            steps::FORM_RECORD
+        } else {
+            steps::RECORD_READY
+        };
+        self.platform
+            .pool()
+            .run(async |client: &mut Client| {
+                let transaction = client.transaction().await?;
+                // A first baseline's foreign key takes KEY SHARE on the
+                // Application. Take it first and without waiting, so we
+                // never wait for an Application writer while holding the
+                // migration lock or a row of own_databases.
+                transaction
+                    .query_one(
+                        "SELECT id FROM applications WHERE id = $1 FOR KEY SHARE NOWAIT",
+                        &[&number],
+                    )
+                    .await?;
+                let updated = transaction
+                    .execute(
+                        "UPDATE own_databases SET ready = true, form = $2, owner_password = NULL
+                         WHERE application_id = $1 AND (NOT ready OR form = $3)",
+                        &[&number, &FORM, &source_form],
+                    )
+                    .await?;
+                if updated != 1 {
+                    return Err(DbError::unexpected("the own database changed during setup"));
+                }
+                save_baseline(&transaction, number, &installed, audit).await?;
+                transaction.commit().await.map_err(DbError::from)
+            })
+            .await
+            .map_err(|e| Problem::unavailable(step, &e))?;
+        if audit.is_some() {
+            log::report(&CaptureChangedOutside {
+                application: application.as_str(),
+                tables: changed,
+                uncaptured,
+            });
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Installation {
+    source_form: Option<i32>,
+    installed: Structure,
+    changed: Vec<String>,
+    uncaptured: Vec<String>,
+}
+
+struct Checkpoint {
+    installed: Structure,
+    changed: Vec<String>,
+}
+
+impl FromRow for Checkpoint {
+    type Error = tokio_postgres::Error;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, Self::Error> {
+        let Json(installed) = row.try_get("installed")?;
+        Ok(Self {
+            installed,
+            changed: row.try_get("changed")?,
+        })
+    }
+}
+
+async fn restore_capture(transaction: &Transaction<'_>) -> Result<Vec<String>, Problem> {
+    let fail = |e| Problem::postgres(steps::CAPTURE, &e);
+    transaction
+        .query("SELECT * FROM vm.restore_capture()", &[])
+        .await
+        .map_err(fail)?
+        .iter()
+        .map(|row| row.try_get("uncaptured").map_err(fail))
+        .collect()
+}
+
+/// Keep the new baseline and any required Operation log entry together.
+async fn save_baseline(
+    client: &impl Prepared,
+    number: i64,
+    structure: &Structure,
+    changed: Option<&ApplicationName>,
+) -> Result<(), DbError> {
+    let tables = Json(structure);
+    let rows = match changed {
+        Some(application) => {
+            client
+                .execute(
+                    "WITH entry AS (
+               INSERT INTO operation_log (application, version, actor, own_database,
+                                          operation, statement, outcome, error)
+               SELECT $2, coalesce(max(number), 0), 'platform', true,
+                      'capture-check', 'capture-check', 'failed', 'changed-outside'
+                 FROM versions WHERE application_id = $1
+               RETURNING id)
+             INSERT INTO own_database_states (application_id, tables)
+             SELECT $1, $3 FROM entry
+             ON CONFLICT (application_id) DO UPDATE
+             SET tables = excluded.tables, pending = NULL, pending_record = NULL",
+                    &[&number, &application.as_str(), &tables],
+                )
+                .await?
+        }
+        None => {
+            client
+                .execute(
+                    "INSERT INTO own_database_states (application_id, tables) VALUES ($1, $2)
+             ON CONFLICT (application_id) DO UPDATE
+             SET tables = excluded.tables, pending = NULL, pending_record = NULL",
+                    &[&number, &tables],
+                )
+                .await?
+        }
+    };
+    if rows != 1 {
+        return Err(DbError::unexpected(
+            "the own database baseline was not recorded",
+        ));
+    }
+    Ok(())
 }
 
 /// When a comparison is made (blackbox/CONTRACT.md, "What something else
@@ -430,6 +585,14 @@ async fn read_structure(client: &mut Client) -> Result<(String, Structure), Prob
         .start()
         .await
         .map_err(fail)?;
+    let digest = migration_digest(&transaction).await?;
+    let structure = structure_rows(&transaction).await.map_err(fail)?;
+    transaction.commit().await.map_err(fail)?;
+    Ok((digest, structure))
+}
+
+async fn migration_digest(transaction: &Transaction<'_>) -> Result<String, Problem> {
+    let fail = |e| Problem::postgres(steps::STRUCTURE_READ, &e);
     let record = transaction
         .query(
             "SELECT name, sha256 FROM vm.migrations ORDER BY position",
@@ -438,9 +601,7 @@ async fn read_structure(client: &mut Client) -> Result<(String, Structure), Prob
         .await
         .map_err(fail)?;
     let migrations = all::<Recorded>(&record).map_err(fail)?;
-    let structure = structure_rows(&transaction).await.map_err(fail)?;
-    transaction.commit().await.map_err(fail)?;
-    Ok((record_digest(migrations.iter()), structure))
+    Ok(record_digest(migrations.iter()))
 }
 
 /// A row of `vm.structure_state()`: a table (`table_name`) and its `digest`.
