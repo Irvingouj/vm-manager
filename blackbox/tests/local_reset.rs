@@ -7,16 +7,21 @@
 //! A project declaring `devops` (pulled), whose own database has `notes`,
 //! with a file of test rows for each.
 
+use std::io::Write;
 use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
+use blackbox::body::{BodyEnd, Framing, Raw};
 use blackbox::dev::Dev;
 use blackbox::generate::{Generated, generate};
 use blackbox::local::{
-    APP, BUILDER, Board, DEVOPS, Local, Mirror, OUTSIDER, Serving, handler, local_project,
+    APP, BUILDER, Board, DEVOPS, Local, Mirror, OUTSIDER, Serving, handler, local_postgres_bin,
+    local_project,
 };
-use blackbox::project::{NOTES_SCHEMA_TS, Tree};
+use blackbox::project::{NOTES_SCHEMA_TS, Tree, stand_ins};
+use blackbox::storage::mkfifo;
+use blackbox::wait;
 use serde_json::{Value, json};
 
 const DEVOPS_ROWS: &str = "test-rows/devops.sql";
@@ -254,10 +259,54 @@ fn a_reset_that_fails_fails_as_a_run_fails() {
     local.reset(&elsewhere, &[]).json_error(1, "not-a-project");
 }
 
+/// A reset makes a new private Postgres. Hold its initdb until the test
+/// has written the whole request. Pass version checks and startup through.
+fn board_with_reset_barrier() -> Board {
+    let local = Local::new();
+    let root = local.machine.root();
+    let real = local_postgres_bin();
+    let initdb = format!(
+        r#"for arg in "$@"; do
+  case "$arg" in
+    --pwfile=*)
+      if test -p '{root}/hold-reset'; then
+        touch '{root}/reset-started' || exit 1
+        /bin/bash -c 'read -r -t 30 release' <>'{root}/hold-reset' || exit 1
+      fi
+      ;;
+  esac
+done
+exec '{real}/initdb' "$@""#,
+        root = root.display()
+    );
+    let bin = stand_ins(
+        &root.join("bin"),
+        &[
+            ("postgres", &format!("exec '{real}/postgres' \"$@\"")),
+            ("pg_ctl", &format!("exec '{real}/pg_ctl' \"$@\"")),
+            ("initdb", &initdb),
+        ],
+    );
+    let board = Board::on(
+        local.with_bin(bin.to_str().unwrap()),
+        APP,
+        "read",
+        "read",
+        "",
+    );
+    with_notes_and_rows(&board);
+    let code = handler(true, true).replace(
+        r#"case "/slow":"#,
+        r#"case "/slow":
+        await ctx.user().ownDb().insert(notes).values({ body: "slow started" });"#,
+    );
+    board.project.write("src/index.ts", &code);
+    board
+}
+
 #[test]
 fn while_vm_dev_runs_the_reset_is_done_by_it_and_it_goes_on_serving_the_same_user() {
-    let board = Board::start("read", "read");
-    with_notes_and_rows(&board);
+    let board = board_with_reset_barrier();
     let dev = Dev::start(&board.local, board.dir(), APP);
     let mut browser = dev.browser();
     browser.choose(BUILDER);
@@ -268,20 +317,54 @@ fn while_vm_dev_runs_the_reset_is_done_by_it_and_it_goes_on_serving_the_same_use
         ["from the file", "before the reset"]
     );
 
-    // A request under way, the reset, and a request sent meanwhile.
+    let root = board.local.machine.root();
+    let hold = root.join("hold-reset");
+    mkfifo(&hold);
+    // Keep both ends open so neither side waits for the other to open it,
+    // even if the request is sent before the stand-in reaches its read.
+    let mut release = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&hold)
+        .unwrap();
     let slow = browser.build("GET", "/slow?ms=6000");
-    let meanwhile = browser.build("GET", "/notes");
-    let (slow, body, late) = thread::scope(|scope| {
+    let limit = Duration::from_secs(120);
+    let (slow, body, mut late) = thread::scope(|scope| {
         let slow = scope.spawn(|| slow.send());
-        thread::sleep(Duration::from_millis(1000));
+        wait::until(
+            "the slow handler to write its note",
+            Duration::from_secs(30),
+            Duration::from_millis(50),
+            || {
+                note_bodies(&browser.get("/notes").json())
+                    .iter()
+                    .any(|body| body == "slow started")
+                    .then_some(())
+            },
+        );
+        assert!(!slow.is_finished(), "expected /slow still under way");
         let reset = scope.spawn(|| reset_ok(&board.local, board.dir(), &["--timeout", "120"]));
-        thread::sleep(Duration::from_millis(2000));
-        let late = scope.spawn(|| meanwhile.send());
-        (
-            slow.join().unwrap(),
-            reset.join().unwrap(),
-            late.join().unwrap(),
-        )
+        wait::until(
+            "vibe dev to start the reset's initdb",
+            limit,
+            Duration::from_millis(50),
+            || {
+                assert!(!reset.is_finished(), "reset ended before the barrier");
+                root.join("reset-started").exists().then_some(())
+            },
+        );
+        let mut late = Raw::connect(dev.address());
+        let cookie = format!("vm_test_user={}", browser.cookie("vm_test_user").unwrap());
+        late.send_head(
+            "GET",
+            "/notes",
+            &dev.host(),
+            None,
+            Framing::None,
+            &[("Cookie", &cookie)],
+        );
+        writeln!(release, "continue").unwrap();
+        (slow.join().unwrap(), reset.join().unwrap(), late)
     });
     assert_eq!(
         slow.status,
@@ -292,14 +375,18 @@ fn while_vm_dev_runs_the_reset_is_done_by_it_and_it_goes_on_serving_the_same_use
     assert_eq!(slow.text(), "slow");
     assert_eq!(body["version"], json!(1));
     assert_eq!(body["migrations_applied"], json!(["0000_add_notes"]));
+    let head = late.read_head(limit);
     assert_eq!(
-        late.status,
-        200,
-        "expected the request sent meanwhile answered after the reset\n{}",
-        late.describe()
+        head.status, 200,
+        "expected the request sent meanwhile answered after the reset\n{head:?}"
+    );
+    let mut bytes = Vec::new();
+    assert_eq!(
+        late.drain_body(limit, |chunk| bytes.extend_from_slice(chunk)),
+        BodyEnd::Whole
     );
     assert_eq!(
-        note_bodies(&late.json()),
+        note_bodies(&serde_json::from_slice(&bytes).unwrap()),
         ["from the file"],
         "expected the request sent meanwhile to have waited for the reset"
     );
