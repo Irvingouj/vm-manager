@@ -973,6 +973,11 @@ pub const STEPS: &[Step] = &[
         );
         ",
     },
+    Step {
+        number: 29,
+        name: "hosted Git history and Version source receipts",
+        sql: include_str!("hosted_git.sql"),
+    },
 ];
 
 /// The advisory lock every step's transaction takes first: "vm steps".
