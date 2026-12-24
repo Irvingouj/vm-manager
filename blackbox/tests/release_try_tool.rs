@@ -15,7 +15,8 @@
 //! empty afterwards, `/tmp` holds no new entry but the harness's own
 //! (`vm-blackbox-...`), and the archive's folder holds the archive alone.
 //!
-//! The whole run (a download of Postgres, `npm install` from the registry)
+//! Readiness uses stand-ins and a simulated monotonic clock. The whole
+//! run (a download of Postgres, `npm install` from the registry)
 //! is not in the gate: the release workflow runs it on each system.
 
 use std::collections::BTreeSet;
@@ -121,6 +122,7 @@ impl Machine {
         );
         command
             .env("PATH", search)
+            .env("TRACE", self.dir("calls"))
             .env("TMPDIR", self.dir("tmp"))
             .env("HOME", self.dir("home"))
             .env("XDG_CONFIG_HOME", self.dir("config"))
@@ -137,6 +139,156 @@ impl Machine {
             .map(str::to_owned)
             .collect()
     }
+}
+
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn readiness(case: &str, failure: Option<&str>) {
+    let _one = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let machine = Machine::new();
+    let (folder, name) = names();
+    fs::write(machine.dir("calls/ms"), "0\n").unwrap();
+    fs::write(machine.dir("calls/case"), case).unwrap();
+    for (tool, body) in [
+        ("npm", "exit 0"),
+        (
+            "node",
+            r#"case "$*" in
+                *process.hrtime.bigint*) cat "$TRACE/ms" ;;
+                *) echo port >> "$TRACE/ports"; echo $((32123 + $(wc -l < "$TRACE/ports"))) ;;
+            esac"#,
+        ),
+        (
+            "vibe",
+            r#"case "$1" in
+                --version) echo "vibe $VERSION" ;;
+                new) mkdir -p "$2" ;;
+                request)
+                    bin="$XDG_DATA_HOME/vibe/postgres/fake/bin"
+                    mkdir -p "$bin"
+                    cp "$TRACE/../bin/"{initdb,pg_ctl} "$bin/"
+                    echo 'Hello, outsider!' ;;
+                serve)
+                    trap 'echo stopped > "$TRACE/server"' EXIT
+                    trap 'exit' TERM
+                    echo server-diagnostic >&2
+                    touch "$TRACE/started"
+                    [ "$(cat "$TRACE/case")" != exit ] || exit 1
+                    for i in {1..1500}; do /bin/sleep .02; done ;;
+                sign-in|check) echo "$1" >> "$TRACE/events" ;;
+            esac"#,
+        ),
+        ("initdb", "exit 0"),
+        (
+            "pg_ctl",
+            r#"echo "$*" >> "$TRACE/pg"
+            if [[ $* == *start* ]]; then
+                [[ $1 == -D && $2 == */pg ]] || exit 1
+                mkdir -p "$2"
+                touch "$2/postmaster.pid"
+                dirname "$2" > "$TRACE/work"
+            fi"#,
+        ),
+        (
+            "curl",
+            r#"for i in {1..100}; do [[ -f $TRACE/started ]] && break; /bin/sleep .01; done
+            [[ -f $TRACE/started ]] || exit 1
+            echo probe >> "$TRACE/events"
+            scenario=$(cat "$TRACE/case")
+            case "$scenario" in
+                ready) exit 0 ;;
+                slow) [ "$(grep -c probe "$TRACE/events")" -lt 3 ] || exit 0 ;;
+                exit) /bin/sleep .02; exit 1 ;;
+            esac
+            while (($#)) && [[ $1 != --max-time ]]; do shift; done
+            # With 2s probes and 1s delays, two .75s responses leave .5s for the last delay.
+            if [[ $scenario == delay && $(<"$TRACE/ms") -lt 2000 ]]; then advance .75
+            elif [[ $(<"$TRACE/ms") == 0 ]]; then advance .375
+            else advance "${2:-999}"; fi
+            exit 28"#,
+        ),
+        ("sleep", r#"advance "$1""#),
+    ] {
+        let program = format!(
+            r#"#!/bin/bash
+VERSION={}
+advance() {{
+    read -r ms < "$TRACE/ms"
+    awk -v ms="$ms" -v secs="$1" 'BEGIN {{printf "%.0f\n", ms + secs * 1000}}' > "$TRACE/ms"
+}}
+{body}
+"#,
+            package_version()
+        );
+        write_program(&machine.dir("bin").join(tool), program.as_bytes()).unwrap();
+    }
+    let archive = machine.pack(
+        &name,
+        &[(&format!("{folder}/vibe"), &machine.dir("bin/vibe"))],
+    );
+    let ran = machine.try_tool(&archive);
+    let events = machine.calls("events");
+    let elapsed = machine.calls("ms")[0].parse::<u64>().unwrap();
+    assert_eq!(machine.calls("server"), ["stopped"], "{}", ran.describe());
+    let pg = machine.calls("pg");
+    assert!(!Path::new(&machine.calls("work")[0]).exists());
+    assert!(
+        pg.last().is_some_and(|args| args.contains("stop")),
+        "{pg:?}"
+    );
+    assert!(names_in(&machine.dir("tmp")).is_empty());
+    if let Some(reason) = failure {
+        assert!(ran.code.is_some_and(|c| c != 0), "{}", ran.describe());
+        for word in [reason, "server-diagnostic"] {
+            assert!(ran.stderr.contains(word), "{}", ran.describe());
+        }
+        assert!(events.iter().all(|e| e == "probe"));
+        if case == "exit" {
+            assert!(elapsed < 120_000);
+        } else {
+            assert_eq!(elapsed, 120_000, "{} probes", events.len());
+        }
+    } else {
+        ran.expect_ok();
+        let probes = if case == "ready" { 1 } else { 3 };
+        let mut expected = vec!["probe"; probes];
+        expected.extend(["sign-in", "check"]);
+        assert_eq!(events, expected);
+        assert!(elapsed <= 120_000);
+    }
+}
+
+#[test]
+fn first_success_goes_straight_to_sign_in() {
+    readiness("ready", None);
+}
+
+#[test]
+fn slow_probes_can_recover() {
+    readiness("slow", None);
+}
+
+#[test]
+fn early_server_exit_shows_the_log() {
+    readiness("exit", Some("vibe serve ended"));
+}
+
+#[test]
+fn probes_and_delays_share_the_readiness_deadline() {
+    readiness(
+        "timeout",
+        Some("vibe serve did not answer within 120 seconds"),
+    );
+}
+
+#[test]
+fn final_retry_delay_stays_within_the_deadline() {
+    readiness(
+        "delay",
+        Some("vibe serve did not answer within 120 seconds"),
+    );
 }
 
 /// The entries of `/tmp` but the harness's own.
@@ -161,7 +313,6 @@ fn tmp_entries() -> BTreeSet<String> {
 fn assert_refused(machine: &Machine, archive: &Path, words: &[&str]) {
     // One run at a time in this test binary: a run of another test, in
     // the middle of its own, would show in /tmp as this one's.
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _one = ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

@@ -136,15 +136,30 @@ VIBE_DATABASE_URL="postgres://postgres@127.0.0.1:$pg_port/postgres" VIBE_SECRET_
   --public-scheme http 2>"$work/serve.log" &
 serve_pid=$!
 key=""
-for _ in $(seq 1 120); do
-  if curl -fsS --max-time 2 -H "Host: api.$domain" "http://127.0.0.1:$port/v1/installation" >/dev/null 2>&1; then
+
+now_ms() { node -p '(process.hrtime.bigint() / 1000000n).toString()'; }
+
+# Cap each probe and delay at the time left, in fractional seconds.
+readiness_limit() {
+  local now left
+  kill -0 "$serve_pid" 2>/dev/null || { cat "$work/serve.log" >&2; refuse "vibe serve ended"; }
+  now="$(now_ms)"
+  left=$((deadline - now))
+  ((left > 0)) || { cat "$work/serve.log" >&2; refuse "vibe serve did not answer within 120 seconds"; }
+  ((left <= $1)) || left=$1
+  printf -v limit '%d.%03d' "$((left / 1000))" "$((left % 1000))"
+}
+
+start="$(now_ms)"
+deadline=$((start + 120000))
+while true; do
+  readiness_limit 2000
+  if curl -fsS --max-time "$limit" -H "Host: api.$domain" "http://127.0.0.1:$port/v1/installation" >/dev/null 2>&1; then
     break
   fi
-  kill -0 "$serve_pid" 2>/dev/null || { cat "$work/serve.log" >&2; refuse "vibe serve ended"; }
-  sleep 1
+  readiness_limit 1000
+  sleep "$limit"
 done
-curl -fsS --max-time 5 -H "Host: api.$domain" "http://127.0.0.1:$port/v1/installation" >/dev/null \
-  || { cat "$work/serve.log" >&2; refuse "vibe serve did not answer within 120 seconds"; }
 
 step "vibe sign-in (the stand-in), vibe check"
 "$vibe" sign-in --domain "$domain" --connect "127.0.0.1:$port" --stand-in-user try-tool-builder
