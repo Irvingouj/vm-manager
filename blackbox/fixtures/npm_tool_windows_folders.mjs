@@ -239,6 +239,30 @@ function disposableNode(root) {
   return node;
 }
 
+const unusablePaths = [
+  "",
+  "relative\\Local",
+  ".\\Local",
+  "..\\Local",
+  "C:foo",
+  "C:Local\\AppData",
+  "C:",
+  "\\Users\\Zoë\\AppData",
+  "/Users/Zoë/AppData",
+  "\\\\server",
+  "\\\\server\\",
+  "\\foo",
+  "/foo",
+  "//server",
+  "//server/",
+  "\\\\.\\pipe\\Zoë",
+  "//./pipe/Zoë",
+  "\\\\?\\UNC\\server",
+  "\\\\?\\UNC\\server\\",
+  "\\\\?\\C:relative",
+  "\\\\?\\C:",
+];
+
 const scratch = mkdtempSync(join(tmpdir(), "vibe-npm-folders-"));
 try {
   if (mode === "windows") await runWindows();
@@ -295,9 +319,7 @@ function runPosix() {
   }
 }
 
-async function runWindows() {
-  const node = disposableNode(scratch);
-  const preloadDirectory = longSpacedDirectory(scratch, "preloads");
+async function installWindowsTool(node, preloadDirectory) {
   const input = join(scratch, "windows input");
   const packed = join(scratch, "windows packed");
   writeNativeInput(input, "vibe.exe");
@@ -357,7 +379,10 @@ async function runWindows() {
   } finally {
     registry.close();
   }
+  return project;
+}
 
+function createWindowsLauncher(node, preloadDirectory, project) {
   const preload = launcherPreload(preloadDirectory);
   const bin = join(project, "node_modules/.bin/vibe");
   assert.ok(existsSync(bin), "Windows-target install did not create .bin/vibe");
@@ -375,7 +400,27 @@ async function runWindows() {
     assertDedicated(view, label);
     return view;
   }
+  return { launch, emptyCwd };
+}
 
+async function runWindows() {
+  const node = disposableNode(scratch);
+  const preloadDirectory = longSpacedDirectory(scratch, "preloads");
+  const project = await installWindowsTool(node, preloadDirectory);
+  const { launch, emptyCwd } = createWindowsLauncher(node, preloadDirectory, project);
+
+  checkUserFolderPrecedence(launch);
+  checkPathForms(launch);
+  checkTemporaryDirectory(launch);
+  checkCaseInsensitiveNames(launch);
+
+  // The launcher must not create folders, including under the working
+  // directory or traversed managed roots.
+  assert.deepEqual(readdirSync(emptyCwd), [],
+    "launcher created entries in its working directory");
+}
+
+function checkUserFolderPrecedence(launch) {
   // LOCALAPPDATA supplies separate Config and Data subfolders; USERPROFILE does
   // not become HOME while those roots are usable.
   {
@@ -466,57 +511,6 @@ async function runWindows() {
     view.absent("XDG_DATA_HOME");
   }
 
-  // Forward-slash drive paths are fully qualified.
-  {
-    const label = "LOCALAPPDATA forward slash";
-    const view = launch({
-      LOCALAPPDATA: "C:/Users/Zoë Ops/AppData/Local",
-      USERPROFILE: "C:\\Users\\Zoë Ops",
-      TEMP: "C:/Temp Zoë",
-    }, label);
-    assert.equal(
-      normalizeSlashes(view.value("XDG_CONFIG_HOME")),
-      "C:\\Users\\Zoë Ops\\AppData\\Local\\Config",
-      `${label}: XDG_CONFIG_HOME`);
-    assert.equal(
-      normalizeSlashes(view.value("XDG_DATA_HOME")),
-      "C:\\Users\\Zoë Ops\\AppData\\Local\\Data",
-      `${label}: XDG_DATA_HOME`);
-    view.absent("HOME");
-    assert.equal(normalizeSlashes(view.value("TMPDIR")), "C:\\Temp Zoë",
-      `${label}: TMPDIR`);
-  }
-
-  // Every fully qualified Windows directory form is accepted, including UNC
-  // with forward or mixed separators and extended-length drive/UNC paths.
-  for (const [label, base] of [
-    ["standard UNC", "\\\\server\\partage\\Zoë Ops\\AppData"],
-    ["standard UNC share root", "\\\\server\\partage"],
-    ["forward-slash UNC", "//server/partage/Zoë Ops/AppData"],
-    ["mixed-separator UNC backslash", "\\\\server/partage\\Zoë Ops/AppData"],
-    ["mixed-separator UNC forward", "//server\\partage/Zoë Ops\\AppData"],
-    ["drive absolute backslashes", "D:\\Users\\Zoë Ops\\AppData"],
-    ["drive absolute forward slashes", "D:/Users/Zoë Ops/AppData"],
-    ["extended drive absolute", "\\\\?\\C:\\Users\\Zoë Ops\\AppData"],
-    ["extended drive absolute forward slashes", "\\\\?\\C:/Users/Zoë Ops/AppData"],
-    ["extended drive mixed separators", "\\\\?\\C:\\Users/Zoë Ops/AppData"],
-    ["extended UNC", "\\\\?\\UNC\\server\\partage\\Zoë Ops\\AppData"],
-    ["extended UNC forward slashes", "\\\\?\\UNC\\server/partage/Zoë Ops/AppData"],
-  ]) {
-    const view = launch({
-      LOCALAPPDATA: base,
-      USERPROFILE: "C:\\Profil de repli Zoë",
-      TEMP: "C:\\Temp Zoë",
-    }, `LOCALAPPDATA ${label}`);
-    view.canonical("XDG_CONFIG_HOME");
-    view.canonical("XDG_DATA_HOME");
-    assert.equal(normalizeSlashes(view.value("XDG_CONFIG_HOME")),
-      `${normalizeSlashes(base)}\\Config`, `${label}: XDG_CONFIG_HOME`);
-    assert.equal(normalizeSlashes(view.value("XDG_DATA_HOME")),
-      `${normalizeSlashes(base)}\\Data`, `${label}: XDG_DATA_HOME`);
-    view.absent("HOME");
-  }
-
   // Each XDG root is kept independently while the missing one comes from
   // LOCALAPPDATA.
   for (const [label, present, absent, value] of [
@@ -536,44 +530,6 @@ async function runWindows() {
       ? "C:\\Users\\Zoë\\AppData\\Local\\Data"
       : "C:\\Users\\Zoë\\AppData\\Local\\Config");
     view.absent("HOME");
-  }
-
-  // Every invalid/unusable path shape is rejected as a LOCALAPPDATA candidate
-  // and falls back to USERPROFILE as HOME.
-  const unusablePaths = [
-    "",
-    "relative\\Local",
-    ".\\Local",
-    "..\\Local",
-    "C:foo",
-    "C:Local\\AppData",
-    "C:",
-    "\\Users\\Zoë\\AppData",
-    "/Users/Zoë/AppData",
-    "\\\\server",
-    "\\\\server\\",
-    "\\foo",
-    "/foo",
-    "//server",
-    "//server/",
-    "\\\\.\\pipe\\Zoë",
-    "//./pipe/Zoë",
-    "\\\\?\\UNC\\server",
-    "\\\\?\\UNC\\server\\",
-    "\\\\?\\C:relative",
-    "\\\\?\\C:",
-  ];
-  for (const bad of unusablePaths) {
-    const label = `LOCALAPPDATA unusable ${JSON.stringify(bad)}`;
-    const view = launch({
-      LOCALAPPDATA: bad,
-      USERPROFILE: "C:\\Profils\\Zoë Ops",
-      TEMP: "C:\\Temp Zoë",
-    }, label);
-    view.absent("XDG_CONFIG_HOME");
-    view.absent("XDG_DATA_HOME");
-    view.equal("HOME", "C:\\Profils\\Zoë Ops");
-    view.equal("TMPDIR", "C:\\Temp Zoë");
   }
 
   // Roaming APPDATA is never used for the XDG roots; USERPROFILE supplies HOME.
@@ -636,7 +592,77 @@ async function runWindows() {
     view.absent("HOME");
     view.absent("TMPDIR");
   }
+}
 
+function checkPathForms(launch) {
+  // Forward-slash drive paths are fully qualified.
+  {
+    const label = "LOCALAPPDATA forward slash";
+    const view = launch({
+      LOCALAPPDATA: "C:/Users/Zoë Ops/AppData/Local",
+      USERPROFILE: "C:\\Users\\Zoë Ops",
+      TEMP: "C:/Temp Zoë",
+    }, label);
+    assert.equal(
+      normalizeSlashes(view.value("XDG_CONFIG_HOME")),
+      "C:\\Users\\Zoë Ops\\AppData\\Local\\Config",
+      `${label}: XDG_CONFIG_HOME`);
+    assert.equal(
+      normalizeSlashes(view.value("XDG_DATA_HOME")),
+      "C:\\Users\\Zoë Ops\\AppData\\Local\\Data",
+      `${label}: XDG_DATA_HOME`);
+    view.absent("HOME");
+    assert.equal(normalizeSlashes(view.value("TMPDIR")), "C:\\Temp Zoë",
+      `${label}: TMPDIR`);
+  }
+
+  // Every fully qualified Windows directory form is accepted, including UNC
+  // with forward or mixed separators and extended-length drive/UNC paths.
+  for (const [label, base] of [
+    ["standard UNC", "\\\\server\\partage\\Zoë Ops\\AppData"],
+    ["standard UNC share root", "\\\\server\\partage"],
+    ["forward-slash UNC", "//server/partage/Zoë Ops/AppData"],
+    ["mixed-separator UNC backslash", "\\\\server/partage\\Zoë Ops/AppData"],
+    ["mixed-separator UNC forward", "//server\\partage/Zoë Ops\\AppData"],
+    ["drive absolute backslashes", "D:\\Users\\Zoë Ops\\AppData"],
+    ["drive absolute forward slashes", "D:/Users/Zoë Ops/AppData"],
+    ["extended drive absolute", "\\\\?\\C:\\Users\\Zoë Ops\\AppData"],
+    ["extended drive absolute forward slashes", "\\\\?\\C:/Users/Zoë Ops/AppData"],
+    ["extended drive mixed separators", "\\\\?\\C:\\Users/Zoë Ops/AppData"],
+    ["extended UNC", "\\\\?\\UNC\\server\\partage\\Zoë Ops\\AppData"],
+    ["extended UNC forward slashes", "\\\\?\\UNC\\server/partage/Zoë Ops/AppData"],
+  ]) {
+    const view = launch({
+      LOCALAPPDATA: base,
+      USERPROFILE: "C:\\Profil de repli Zoë",
+      TEMP: "C:\\Temp Zoë",
+    }, `LOCALAPPDATA ${label}`);
+    view.canonical("XDG_CONFIG_HOME");
+    view.canonical("XDG_DATA_HOME");
+    assert.equal(normalizeSlashes(view.value("XDG_CONFIG_HOME")),
+      `${normalizeSlashes(base)}\\Config`, `${label}: XDG_CONFIG_HOME`);
+    assert.equal(normalizeSlashes(view.value("XDG_DATA_HOME")),
+      `${normalizeSlashes(base)}\\Data`, `${label}: XDG_DATA_HOME`);
+    view.absent("HOME");
+  }
+
+  // Every invalid/unusable path shape is rejected as a LOCALAPPDATA candidate
+  // and falls back to USERPROFILE as HOME.
+  for (const bad of unusablePaths) {
+    const label = `LOCALAPPDATA unusable ${JSON.stringify(bad)}`;
+    const view = launch({
+      LOCALAPPDATA: bad,
+      USERPROFILE: "C:\\Profils\\Zoë Ops",
+      TEMP: "C:\\Temp Zoë",
+    }, label);
+    view.absent("XDG_CONFIG_HOME");
+    view.absent("XDG_DATA_HOME");
+    view.equal("HOME", "C:\\Profils\\Zoë Ops");
+    view.equal("TMPDIR", "C:\\Temp Zoë");
+  }
+}
+
+function checkTemporaryDirectory(launch) {
   // TMPDIR is kept whenever present, including empty; otherwise TEMP then TMP.
   {
     const label = "TMPDIR empty preserved";
@@ -685,7 +711,9 @@ async function runWindows() {
     view.equal("TEMP", "relative\\temp");
     view.equal("TMP", "C:foo");
   }
+}
 
+function checkCaseInsensitiveNames(launch) {
   // Windows names are recognized case-insensitively and duplicate spellings
   // are deduplicated before reaching the child.
   {
@@ -749,9 +777,4 @@ async function runWindows() {
     view.equal("TMPDIR", "C:\\Temp Zoë");
     view.equal("VIBE_PROBE_DUPE", "same=value");
   }
-
-  // The launcher must not create folders, including under the working
-  // directory or traversed managed roots.
-  assert.deepEqual(readdirSync(emptyCwd), [],
-    "launcher created entries in its working directory");
 }
