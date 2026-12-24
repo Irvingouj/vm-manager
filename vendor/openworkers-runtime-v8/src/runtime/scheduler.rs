@@ -1,24 +1,22 @@
 //! Scheduler and event loop for async operations (timers, fetch, bindings).
 //!
-//! Uses FuturesUnordered for timers instead of spawning individual tasks,
-//! similar to Deno's approach.
+//! The timers are the request's one table (`TimerTable`, vendor/VENDORED.md,
+//! patch 60), which the natives change and this loop reads: it sleeps until
+//! the earliest of them.
 //!
 //! All spawned I/O tasks observe a CancellationToken so they are cleaned up
 //! when the request ends (timeout, response sent, or context dropped).
 
 use std::collections::{HashMap, HashSet};
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 #[cfg(feature = "invoke")]
 use futures::FutureExt;
-use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
 
 use super::stream_manager::{self, StreamManager};
+use super::timer_table::{Due, TimerTable};
 #[cfg(feature = "invoke")]
 use openworkers_core::InvokeResult;
 use openworkers_core::{
@@ -81,13 +79,17 @@ impl CallbackSender {
     }
 }
 
+/// What the code's calls and the host ask of the scheduler.
+///
+/// Patched (vendor/VENDORED.md, patch 60): no message is sent for a timer
+/// set or cleared (the natives change the request's `TimerTable`, which the
+/// scheduler reads), nor for a stream cancelled (the native cancels it in
+/// the code's call); each kind left has a bound on how many can wait here,
+/// listed in vendor/VENDORED.md with the patch.
 pub enum SchedulerMessage {
-    ScheduleTimeout(CallbackId, u64),
     /// A timer that fires when the response stream of this id has room for a
-    /// piece, or is closed (see `stream_body.js`)
+    /// piece, or is closed (see `stream_body.js`): one at a time a stream
     ScheduleWritable(CallbackId, stream_manager::StreamId),
-    ScheduleInterval(CallbackId, u64),
-    ClearTimer(CallbackId),
     FetchStreaming(CallbackId, FetchFuture),
     BindingFetch(CallbackId, String, HttpRequest),
     BindingStorage(CallbackId, String, StorageOp),
@@ -111,7 +113,6 @@ pub enum SchedulerMessage {
     /// committed, and closes if one fails (output gate)
     OutputBarrier(oneshot::Sender<()>),
     StreamRead(CallbackId, stream_manager::StreamId),
-    StreamCancel(stream_manager::StreamId),
     WebSocketConnect(CallbackId, WebSocketId, String, HashMap<String, String>),
     /// The server end of a WebSocketPair, open until the response of its
     /// event gives it a socket
@@ -129,8 +130,13 @@ pub enum SchedulerMessage {
 }
 
 pub enum CallbackMessage {
-    ExecuteTimeout(CallbackId),
-    ExecuteInterval(CallbackId),
+    /// A timeout of the table is due: its id and generation (patch 60)
+    ExecuteTimeout(CallbackId, u64),
+    /// An interval of the table is due: its id and generation (patch 60)
+    ExecuteInterval(CallbackId, u64),
+    /// A wait for room in a stream is over: the timer id the glue gave it
+    /// and the stream (patch 60)
+    ExecuteWritable(CallbackId, stream_manager::StreamId),
     FetchError(CallbackId, String),
     FetchStreamingSuccess(CallbackId, HttpResponseMeta, stream_manager::StreamId),
     /// A binding answered a 101 that hands over the socket of this id
@@ -148,47 +154,7 @@ pub enum CallbackMessage {
     WebSocketEvent(WebSocketId, WebSocketIncoming),
 }
 
-/// Timer entry for FuturesUnordered
-struct Timer {
-    id: CallbackId,
-    is_interval: bool,
-    interval_ms: u64,
-    sleep: Pin<Box<Sleep>>,
-}
-
-impl std::future::Future for Timer {
-    type Output = TimerResult;
-
-    fn poll(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        match self.sleep.as_mut().poll(cx) {
-            std::task::Poll::Ready(()) => std::task::Poll::Ready(TimerResult {
-                id: self.id,
-                is_interval: self.is_interval,
-                interval_ms: self.interval_ms,
-            }),
-            std::task::Poll::Pending => std::task::Poll::Pending,
-        }
-    }
-}
-
-struct TimerResult {
-    id: CallbackId,
-    is_interval: bool,
-    interval_ms: u64,
-}
-
-fn create_timer(id: CallbackId, delay_ms: u64, is_interval: bool) -> Timer {
-    Timer {
-        id,
-        is_interval,
-        interval_ms: delay_ms,
-        sleep: Box::pin(tokio::time::sleep(Duration::from_millis(delay_ms))),
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 pub async fn run_event_loop(
     mut scheduler_rx: mpsc::UnboundedReceiver<SchedulerMessage>,
     callback_tx: mpsc::UnboundedSender<CallbackMessage>,
@@ -196,11 +162,15 @@ pub async fn run_event_loop(
     stream_manager: Arc<StreamManager>,
     ops: OperationsHandle,
     cancel: CancellationToken,
+    timers: Arc<TimerTable>,
 ) {
     let callback_tx = CallbackSender::new(callback_tx, callback_notify);
 
-    let mut timers: FuturesUnordered<Timer> = FuturesUnordered::new();
-    let mut cancelled: HashSet<CallbackId> = HashSet::new();
+    // Patched (vendor/VENDORED.md, patch 60): the timers are the request's
+    // table, which the natives change; this loop sleeps until the earliest
+    // of them and is woken by the table when a set makes one earlier.
+    let mut sleep = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+    let mut armed: Option<tokio::time::Instant> = None;
     let mut shutdown = false;
 
     // Ops are cancelled per request, not per context: a cancelled child leaves the
@@ -226,6 +196,14 @@ pub async fn run_event_loop(
     let mut pairs: Option<HashSet<WebSocketId>> = Some(HashSet::new());
 
     loop {
+        let next = timers.next_due();
+        if next != armed {
+            if let Some(at) = next {
+                sleep.as_mut().reset(at);
+            }
+            armed = next;
+        }
+
         tokio::select! {
             biased;
 
@@ -234,16 +212,6 @@ pub async fn run_event_loop(
                 let Some(msg) = msg else { break };
 
                 match msg {
-                    SchedulerMessage::ScheduleTimeout(id, delay_ms) => {
-                        cancelled.remove(&id);
-                        timers.push(create_timer(id, delay_ms, false));
-                    }
-
-                    SchedulerMessage::ScheduleInterval(id, interval_ms) => {
-                        cancelled.remove(&id);
-                        timers.push(create_timer(id, interval_ms, true));
-                    }
-
                     SchedulerMessage::ScheduleWritable(id, stream_id) => {
                         let callback_tx = callback_tx.clone();
                         let cancel = request_cancel.clone();
@@ -263,12 +231,8 @@ pub async fn run_event_loop(
                                 }
                             }
 
-                            let _ = callback_tx.send(CallbackMessage::ExecuteTimeout(id));
+                            let _ = callback_tx.send(CallbackMessage::ExecuteWritable(id, stream_id));
                         });
-                    }
-
-                    SchedulerMessage::ClearTimer(id) => {
-                        cancelled.insert(id);
                     }
 
                     SchedulerMessage::FetchStreaming(promise_id, call) => {
@@ -622,15 +586,6 @@ pub async fn run_event_loop(
                         });
                     }
 
-                    SchedulerMessage::StreamCancel(stream_id) => {
-                        // A guest's cancel of a host-fed stream the response
-                        // has not taken closes it for good, marks it used and
-                        // does not ask for it; one the response took is the
-                        // host's and the cancel is ignored. Any other stream
-                        // closes as before (vendor/VENDORED.md, patch 12).
-                        stream_manager.cancel_stream(stream_id);
-                    }
-
                     SchedulerMessage::BeginRequest(abort) => {
                         // Patched (vendor/VENDORED.md, patch 53): the first
                         // request of a context owns the scope the context's
@@ -665,21 +620,21 @@ pub async fn run_event_loop(
                 }
             }
 
-            // Handle timer completions
-            Some(result) = timers.next() => {
-                if cancelled.remove(&result.id) {
-                    // Timer was cancelled, don't fire callback
-                    continue;
-                }
+            // A set made a time earlier than the one slept for: the next
+            // round sleeps for it
+            () = timers.changed().notified() => {}
 
-                if result.is_interval {
-                    // Send interval callback and reschedule
-                    let _ = callback_tx.send(CallbackMessage::ExecuteInterval(result.id));
-                    timers.push(create_timer(result.id, result.interval_ms, true));
-                } else {
-                    // Send timeout callback (one-shot)
-                    let _ = callback_tx.send(CallbackMessage::ExecuteTimeout(result.id));
-                }
+            // The earliest timer is due: each due one is sent once, in the
+            // order of its time (the table keeps an interval's next tick)
+            () = &mut sleep, if armed.is_some() => {
+                timers.take_due(tokio::time::Instant::now(), |id, generation, due| {
+                    let message = match due {
+                        Due::Timeout => CallbackMessage::ExecuteTimeout(id, generation),
+                        Due::Interval => CallbackMessage::ExecuteInterval(id, generation),
+                    };
+                    let _ = callback_tx.send(message);
+                });
+                armed = None;
             }
         }
 
