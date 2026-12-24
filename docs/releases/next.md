@@ -10,6 +10,10 @@ These are the notes of changes on `main` that no release has shipped yet. When t
 
 New projects made with the default `vibe new` template have a mobile layout, light and dark colours, and a reminder to edit `src/index.ts`. Existing projects and the Vite starter are unchanged.
 
+## Signing in
+
+When the identity provider sends you back, the browser leaves the platform’s callback address before showing a tool confirmation or a refusal such as “No such Application”. The provider’s `code` and `state` no longer appear in the address bar on those pages. If you reload a used link, start sign-in again from the Application or run `vibe sign-in` again.
+
 ## Administrator guide
 
 The website's update instructions now link directly to the relevant backup, verification and Storage sections.
