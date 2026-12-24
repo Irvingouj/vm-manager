@@ -46,7 +46,7 @@ postgres-protocol.workspace = true
 sha2.workspace = true
 httpdate.workspace = true
 tokio-postgres.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
 socket2.workspace = true
 uuid.workspace = true
 rustix.workspace = true

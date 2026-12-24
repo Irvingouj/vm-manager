@@ -9,6 +9,8 @@ Run `vibe docs` for versions and topics, or `vibe docs --search <text>` to searc
 {{docs}}
 ## How to work
 
+If connected through `vibe mcp`, use the corresponding Builder tools. For example, call `vibe_request` with `{"args":["/","--as","builder"]}`. Omit `--json`, use inline request data and read refusals in the text result. The same approval rules apply.
+
 | Stage | Commands |
 |---|---|
 | Prepare | `vibe capabilities --json`, `vibe resources`, `vibe pull <name>`, `vibe generate` |

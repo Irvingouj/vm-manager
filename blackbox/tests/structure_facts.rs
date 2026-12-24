@@ -1081,7 +1081,7 @@ fn the_program_delegates_the_tool_commands_to_clap_without_redeclaring_them() {
             Declaration::Flatten(inner) => inventory.walk(inner, "", &mut delegated, 1),
         }
     }
-    assert_eq!(program, ["serve", "setup"]);
+    assert_eq!(program, ["serve", "setup", "mcp"]);
     for command in ["admin", "contributors", "local", "go-back"] {
         assert!(
             delegated.contains(command),

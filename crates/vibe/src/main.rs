@@ -61,6 +61,8 @@ enum Command {
     /// once (vibe admin connect-oidc). The platform database is named by
     /// VIBE_DATABASE_URL.
     Setup(SetupArgs),
+    /// Serve the Builder's commands over MCP on standard input and output.
+    Mcp,
     #[command(flatten)]
     Tool(tool::ToolCommand),
     /// An Application's engine process, started by the program itself with
@@ -268,6 +270,7 @@ fn main() -> ExitCode {
             Some(SetupCommand::Administrator(who)) => run_setup_administrator(who),
             None => run_setup(&args),
         },
+        Some(Command::Mcp) => tool::mcp::run(),
         Some(Command::Tool(command)) => {
             // Additional argument conflicts must carry the root command's usage.
             if let tool::ToolCommand::Admin(args) = &command

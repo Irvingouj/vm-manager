@@ -1377,6 +1377,62 @@ The Structure puller (ADR 0003, ADR 0012, ADR 0014). The platform reads a shared
 
 ### The tool
 
+#### The agent interface (MCP)
+
+`vibe mcp` serves one Coding agent over standard input and output. The
+transport choices here are chosen by the agent (ADR 0006 and ADR 0015).
+Use UTF-8 JSON-RPC 2.0, one object per line, in order. `initialize`
+negotiates `2025-11-25`, `2025-06-18`, `2025-03-26` or `2024-11-05`
+(offer the newest for an unknown version), gives serverInfo and advertises
+tools. Send `notifications/initialized` before discovery or calls. No
+notification gets a reply. Support `ping`. Preserve string and integer ids.
+Malformed JSON, invalid requests, unknown methods and invalid parameters
+use the standard RPC errors without echoing input. Discard a line over
+1 MiB through its newline and resume. Only protocol replies go to stdout.
+
+`tools/list` gives one tool per executable Builder command, including
+nested commands. Use `vibe_` followed by the command path with spaces and
+hyphens changed to underscores (`vibe_go_back`, `vibe_local_reset`).
+Each description explains its use and arguments. No administrator, setup,
+server, engine, recursive MCP or arbitrary command tool. `tools/call` takes
+`name` and optional `arguments`, a closed object with optional `args`, an
+array of individual command arguments after that fixed path. For example
+`vibe_request` takes `{"args":["/","--as","builder"]}`. Never interpret a
+shell string. The adapter supplies JSON output. Use `vibe_logs` for a
+snapshot (no `--follow`). `vibe_dev` returns its listening event and the
+session owns that local run until disconnect. Allow one local run and
+one foreground call per session. End owned work on EOF, including during
+a call. Give child commands closed input and private output, never the
+protocol streams. Limit captured command output to 64 MiB per result;
+stop an overflowing command and return a tool error without partial data.
+Apply option restrictions to parsed command arguments, including equivalent
+spellings, leaving option-like text in a value untouched.
+Manual sign-in (`--no-browser`) needs the terminal's prompt: return a
+usage result directing the Builder there before contacting an installation.
+Accept up to 4,096 arguments. Stop the session on overflow of its 16
+queued lines. Stop a foreground command after 75 minutes, and report
+that its outcome should be checked before a retry.
+
+The result has `content` with one `text` item containing the command's
+JSON object, and `isError` true for a nonzero exit. Command failures,
+invalid command arguments and refusals are tool results. Preserve reason,
+message, contact and details. Reuse the current tool sign-in; accept no
+credential override and never return the credential or raw diagnostics.
+Use only trusted local projects as with the shell tool. A local request
+can take inline data; refuse `--data-file` over MCP to prevent reading the
+credential file as a request body. Keep the same authorization, checks
+and consent as the command. Never supply `--allow-data-loss` automatically:
+show the Builder exactly what would be lost and ask before passing it
+unless they already explicitly agreed. Generation and deployment each stop
+independently. A refusal leaves the session usable.
+
+`vibe_drift` takes the Application name and returns the Contributor's
+report with the same Grant checks as `vibe drift`. `vibe_admin_drift`
+is neither listed nor callable. When the installation answers deployment
+with `422 migration-timed-out`, `vibe_deploy` returns a tool error with
+that reason and the message naming the 45-second limit. The previous
+Version keeps serving.
+
 ```
 vibe pull <resource> [--project <directory>] [--json]
 ```
