@@ -15,7 +15,7 @@ use crate::own_database::{Own, OwnDatabase, ident, literal};
 use crate::postgres::{Platform, shared};
 use crate::sql::Sql;
 use crate::vm::{Vm, VmOptions};
-use crate::wait::poll_until;
+use crate::wait::{eventually, poll_until};
 
 /// The `capture-check` entries of the Operation log for `application`.
 pub fn capture_checks(own: &Own, application: &str) -> Vec<Value> {
@@ -121,6 +121,29 @@ pub fn stop(own: Own) -> Stopped {
         options: vm.options().clone(),
     };
     drop(vm);
+    stopped
+}
+
+/// Stop the program and wait for its platform database sessions to publish
+/// their statistics. `sql` must be the only other client of this database.
+pub fn stop_and_drain(own: Own, sql: &Sql) -> Stopped {
+    // pg_stat_force_next_flush affects only the loader. Other backends can
+    // still owe statistics for building indexes on the empty table or for
+    // reading a key. Stop the program so it cannot open more connections,
+    // then wait for all its backends to publish on exit. Each poll and the
+    // subsequent sample run in separate transactions on the observer.
+    let stopped = stop(own);
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            sql.value(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+                 AND backend_type='client backend' AND pid<>pg_backend_pid()",
+            )
+            .as_deref()
+                == Some("0")
+        }),
+        "the program's platform database sessions did not exit"
+    );
     stopped
 }
 
