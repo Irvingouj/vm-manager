@@ -49,8 +49,9 @@ tokio-rustls.workspace = true
 # resets its connection, `Raw::reset`); its `pty` feature gives the tool a
 # terminal for its standard input and error (`terminal.rs`); its `event`
 # feature polls the verified pidfds for exit readiness in the MCP cleanup
-# tests without a fixed sleep or a Tokio reactor.
-rustix = { workspace = true, features = ["net", "pty", "event"] }
+# tests, and its `pipe` feature reads F_GETPIPE_SZ on the live Git stdin pipe
+# in the MCP push-disconnect test, without a fixed sleep or a Tokio reactor.
+rustix = { workspace = true, features = ["net", "pty", "event", "pipe"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [dev-dependencies]
