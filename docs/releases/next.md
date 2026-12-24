@@ -18,6 +18,12 @@ New projects made with the default `vibe new` template have a mobile layout, lig
 
 When the identity provider sends you back, the browser leaves the platform’s callback address before showing a tool confirmation or a refusal such as “No such Application”. The provider’s `code` and `state` no longer appear in the address bar on those pages. If you reload a used link, start sign-in again from the Application or run `vibe sign-in` again.
 
+## Builders: own database migrations
+
+All pending migrations in a Version share 45 seconds, including time spent waiting for locks. If time runs out before commit, `vibe deploy` reports `migration-timed-out` (HTTP 422). The previous Version keeps serving. Check for lock waits and slow statements before trying again.
+
+If deployment stops after the database commits but before the platform records the Version, send the same Version again. The platform checks the migration record and skips migrations that already committed.
+
 ## Administrator guide
 
 The website's update instructions now link directly to the relevant backup, verification and Storage sections.
@@ -40,6 +46,12 @@ After updating the SDK, pass `history()` the table imported from
 declared copy throws `TypeError` at runtime even if its columns match.
 Lookups by `jsonb` primary key now match JSON values, including JSON `null`
 as a key property, separately from strings such as `"null"`.
+
+## Administrators: own database recovery
+
+When upgrading an installation that predates own databases, start with `VIBE_SECRET_KEY` configured. The platform creates an empty own database for each Application whose Versions all predate that feature and have no migrations. An interrupted setup resumes at the next start.
+
+If Postgres rejects an own database's runtime password, the platform restores the stored password and retries login once within the original connection deadline. This leaves shared database logins unchanged. Restrict network access to Postgres to the platform and trusted operators: a password the runtime role sets for itself can be used by anyone who knows it and can reach Postgres until it is replaced.
 
 ## Larger text on narrow screens
 
