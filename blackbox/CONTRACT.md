@@ -1792,6 +1792,24 @@ the project's installed frontend tooling to run as the Builder.
   general proxy or arbitrary files: no filesystem URLs, traversal, links
   out, dotfiles, project metadata, backend sources or local state.
 
+### Installed browser packages in live development (#185)
+
+`vibe dev --vite` also resolves bare imports of installed, locked npm
+browser libraries from the project's `browser/` modules. This includes
+static imports, literal dynamic imports and module workers. Use the
+project's direct registry dependencies and their public entry points;
+do not install anything or read stale `public/` output. Missing, undeclared
+or mismatched dependencies cannot be supplied by an ancestor installation.
+Restart after changing the dependency set and running `npm ci`.
+
+On the Application origin an authenticated Firefox session observes the
+library's result, a hot-accepted edit without navigation, and the same
+edited result after `vibe deploy --build-static`. The same User, API,
+Host and origin checks apply as above. Only browser code produced for
+imports may be served, not a general package or file resolver. Direct
+requests for `node_modules`, package metadata, private files, server
+code, filesystem URLs or unrequested dependency paths remain refused.
+
 ### Which requests it serves
 
 - **Only its own name.** A request whose `Host` is `<application>.localhost` (with or without the port) is the Application's. `localhost` and `127.0.0.1` (and `[::1]`), with or without the port, are answered `307` to the same path at `<application>.localhost:<port>`. Any other `Host` is answered `421` with a page of the local run's own that gives the address, and the Application's code is not run: a page of another site that points a name of its own at the loopback address reaches nothing.
