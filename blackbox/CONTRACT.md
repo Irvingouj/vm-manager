@@ -6860,7 +6860,12 @@ records directly.
 4. Run that project against local stand-ins. The granted test User sees
    local open incidents and can add a note. The outsider gets `no-grant`.
    Preserve a distinct local note as evidence for the deployment check.
-5. Commit and deploy that same project as the Builder. Verify the first
+5. Commit that same project as the Builder. First attempt deployment
+   without approval. Verify exit 3, `source-upload-confirmation-required`,
+   a creation confirmation and that no Application was created. Check
+   the target against the project and commit. As the Builder explicitly
+   approve creation and sending the reachable history to the hosted
+   repository for this deployment. Verify the first
    serving Version, its Git commit, the applied migration and the
    Application address. The deployed database starts with no local notes.
 6. As a signed-in User with Application access and a read Grant, see the
