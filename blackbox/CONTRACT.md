@@ -5984,6 +5984,13 @@ address from service immediately (ADR 0016) leaves the name reserved.
 - On restart, close all three old logins again before continuing a
   retirement, even when the database has already gone and a later cleanup
   batch is blocked. Never reopen an old login to ship Change history.
+- Before readiness, also claim Applications whose deadlines passed while
+  the installation was stopped. Use one database time and an upper bound
+  on Application ids for the startup scan. A busy first database cannot
+  defer closing the other expired logins. Serialize the claim with restore
+  under the Application lock. Leave unexpired Applications restorable.
+  Final shipment must work with the installation's ordinary PostgreSQL
+  `LOGIN CREATEDB CREATEROLE NOSUPERUSER` role.
 - Before dropping a provisioned own database, finish shipping committed
   `vm.outbox` changes, including writes still in flight at expiry. Use
   bounded batches and the immutable Application id. A failed shipment

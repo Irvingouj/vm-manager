@@ -46,10 +46,13 @@ a cleanup target.
 
 The own database can still hold committed changes in `vm.outbox` when
 retention ends. The following protocol was chosen by the agent. On the
-first retirement claim, close all three own database logins. On restart,
-repeat that check for unfinished claims before admitting traffic, including
-claims whose database is already gone. A failure to close those logins
-stops startup.
+first retirement claim, close all three own database logins. Before
+admitting traffic, sample the database time and highest Application id
+in one statement. In id order, claim Applications already expired at
+that instant and revisit unfinished claims, including those whose database
+is gone. Each transaction locks one Application and rechecks the deadline
+under the same lock used for restoration. A failure to close those logins
+stops startup. The worker handles later expirations.
 
 Hold the Application id's advisory lock on a disposable maintenance
 connection. Check the database owner. Use the installation login to

@@ -3,17 +3,38 @@
 use super::known::Names;
 use super::{OwnDatabases, SETUP_TIMEOUT, relay};
 use crate::application_name::ApplicationName;
+use crate::calendar::Timestamp;
 use crate::platform_db::{Client, DbError, FromRow, Ident, Transaction, column, sql};
 
+struct StartupScan {
+    cutoff: Timestamp,
+    last_id: i64,
+}
+
+impl FromRow for StartupScan {
+    type Error = DbError;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        Ok(Self {
+            cutoff: column(row, "cutoff")?,
+            last_id: column(row, "last_id")?,
+        })
+    }
+}
+
+pub(crate) enum Claim {
+    Startup(Timestamp),
+    Worker,
+}
+
 impl OwnDatabases {
-    /// Before readiness, revisit every unfinished claim, even after DROP.
-    /// Bound the walk to the ids present at startup. Each page locks one
-    /// Application for one pool operation. Never skip a busy row: a timeout
-    /// or failed role change must stop startup.
+    /// Claim offline expirations and revisit unfinished claims, even after
+    /// DROP. Never skip a busy Application row: a timeout or failed role
+    /// change stops startup. The worker handles the own database itself.
     pub(crate) async fn close_pending_logins(&self) -> Result<(), DbError> {
-        let last = self.last_pending_id().await?;
+        let scan = self.startup_scan().await?;
         let mut cursor = 0_i64;
-        while cursor < last {
+        while cursor < scan.last_id {
             let next = self
                 .platform
                 .pool()
@@ -22,18 +43,19 @@ impl OwnDatabases {
                     let row = tx
                         .query_opt(
                             "SELECT a.id FROM applications a
-                               JOIN own_databases o ON o.application_id = a.id
-                              WHERE a.expires_at IS NOT NULL AND a.retiring AND a.name NOT LIKE ':%'
+                              WHERE a.expires_at IS NOT NULL AND a.name NOT LIKE ':%'
                                 AND a.id > $1 AND a.id <= $2
+                                AND (a.retiring OR a.expires_at <= $3)
                               ORDER BY a.id LIMIT 1 FOR UPDATE OF a",
-                            &[&cursor, &last],
+                            &[&cursor, &scan.last_id, &scan.cutoff],
                         )
                         .await?;
                     let Some(row) = row else {
                         return Ok(None);
                     };
                     let number = column(&row, "id")?;
-                    self.close_claimed_roles(&tx, number).await?;
+                    self.claim_locked(&tx, number, Claim::Startup(scan.cutoff))
+                        .await?;
                     tx.commit().await?;
                     Ok(Some(number))
                 })
@@ -46,29 +68,62 @@ impl OwnDatabases {
         Ok(())
     }
 
-    async fn last_pending_id(&self) -> Result<i64, DbError> {
+    async fn startup_scan(&self) -> Result<StartupScan, DbError> {
         self.platform
             .pool()
             .run(async |client: &mut Client| {
                 let row = client
                     .query_one(
-                        "SELECT coalesce(max(a.id), 0) AS last_id FROM applications a
-                          WHERE a.expires_at IS NOT NULL AND a.retiring AND a.name NOT LIKE ':%'",
+                        "SELECT now() AS cutoff, coalesce(max(a.id), 0) AS last_id
+                           FROM applications a",
                         &[],
                     )
                     .await?;
-                column(&row, "last_id")
+                StartupScan::from_row(&row)
             })
             .await
     }
 
-    /// Close logins in the first claim, before a busy database can delay
-    /// DROP. The claim and all role changes roll back together on failure.
-    pub(crate) async fn close_claimed_roles(
+    /// Both selectors hold the same Application lock as restore. Recheck
+    /// against the selector's clock: now() is fixed for the worker's
+    /// transaction, while startup spans many transactions.
+    pub(crate) async fn claim_locked(
         &self,
         tx: &Transaction<'_>,
         number: i64,
+        claim: Claim,
     ) -> Result<(), DbError> {
+        let cutoff = match claim {
+            Claim::Startup(at) => Some(at),
+            Claim::Worker => None,
+        };
+        let claimed = tx
+            .execute(
+                "UPDATE applications SET retiring = true, serving_version = NULL
+                  WHERE id = $1 AND NOT retiring AND name NOT LIKE ':%'
+                    AND expires_at <= coalesce($2::timestamptz, now())",
+                &[&number, &cutoff],
+            )
+            .await?;
+        // Require a durable claim even when UPDATE affected no rows.
+        let row = tx
+            .query_one(
+                "SELECT EXISTS (SELECT FROM own_databases o WHERE o.application_id = a.id)
+                        AS provisioned
+                   FROM applications a WHERE a.id = $1 AND a.retiring AND a.name NOT LIKE ':%'",
+                &[&number],
+            )
+            .await?;
+        // Reclose once per restart, never once per cleanup batch.
+        if column::<bool>(&row, "provisioned")?
+            && (claimed == 1 || matches!(claim, Claim::Startup(_)))
+        {
+            self.close_claimed_roles(tx, number).await?;
+        }
+        Ok(())
+    }
+
+    async fn close_claimed_roles(&self, tx: &Transaction<'_>, number: i64) -> Result<(), DbError> {
         let names = self
             .names(number)
             .map_err(|_| DbError::unexpected("invalid own database identity"))?;

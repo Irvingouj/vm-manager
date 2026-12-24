@@ -389,7 +389,8 @@ history in batches. The installation login needs to connect to that
 database under the server's authentication rules. A failed shipment or
 an unresolved prepared transaction keeps the name reserved. After a
 restart the platform closes the old roles of unfinished retirements
-before serving traffic. If startup fails at this step, check the
+and Applications that expired during downtime before serving traffic.
+Allow one transaction per affected Application. If startup fails at this step, check the
 installation role's permissions and the recorded database owner with
 the DBA. Do not re-enable the old logins or discard the outbox.
 

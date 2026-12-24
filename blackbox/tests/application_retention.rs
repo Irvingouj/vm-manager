@@ -415,6 +415,87 @@ fn database_roles(db: &OwnDatabase) -> [String; 3] {
     [db.runtime.clone(), platform_role(db), db.owner.clone()]
 }
 
+fn role_names(db: &OwnDatabase) -> String {
+    let [runtime, platform, owner] = database_roles(db);
+    blackbox::own_database::sql_array(&[&runtime, &platform, &owner])
+}
+
+// Prepare this before startup. One snapshot from a separate, already open
+// session must see both committed claims and no usable expired credentials.
+fn retirement_snapshot(first: &OwnDatabase, later: &OwnDatabase) -> String {
+    format!(
+        "WITH expected(app, roles) AS (VALUES ({}, {}), ({}, {}))
+         SELECT e.app, a.retiring, r.rolname
+         FROM expected e LEFT JOIN applications a ON a.name=e.app
+         LEFT JOIN pg_authid r ON r.rolname::text=ANY(e.roles)
+             AND (r.rolcanlogin OR r.rolpassword IS NOT NULL)
+         WHERE a.retiring IS DISTINCT FROM true OR r.rolname IS NOT NULL",
+        literal(&first.application),
+        role_names(first),
+        literal(&later.application),
+        role_names(later)
+    )
+}
+
+#[test]
+fn readiness_claims_both_offline_expirations_even_when_the_first_database_is_busy() {
+    let own = out_of_reach::start();
+    let first = own.install("ahead", &[]);
+    let later = own.install(APP, &[]);
+    let retained = own.install("retained", &[]);
+    let live = own.install("live", &[]);
+    let holders = [first.superuser(), later.superuser()];
+    for holder in &holders {
+        holder.batch("BEGIN");
+    }
+    let sql = history::platform_sql(&first);
+    delete(&own.api(), "ahead");
+    delete(&own.api(), APP);
+    let kept = delete(&own.api(), "retained");
+    let stopped = kill(own.vm);
+    set_expiry_in_past(&sql, "ahead", 2);
+    set_expiry_in_past(&sql, APP, 1);
+    assert_eq!(
+        sql.value("SELECT count(*) FROM applications WHERE retiring")
+            .as_deref(),
+        Some("0")
+    );
+    assert_live_roles(&first);
+    assert_live_roles(&later);
+    let snapshot = retirement_snapshot(&first, &later);
+    let vm = stopped.start();
+    let unfinished = sql.batch(&snapshot);
+    assert!(
+        unfinished.is_empty(),
+        "unclaimed or still open at readiness: {unfinished:?}"
+    );
+    for holder in &holders {
+        assert_eq!(holder.value("SELECT 1").as_deref(), Some("1"));
+    }
+    assert_closed_during_cleanup(&vm, &later);
+    assert_eq!(
+        sql.value("SELECT count(*) FROM applications WHERE retiring")
+            .as_deref(),
+        Some("2")
+    );
+    assert_live_roles(&retained);
+    assert_live_roles(&live);
+    let own = Own { vm };
+    assert_eq!(own.serving(&bob(), "live"), 1);
+    own.vm.get_as(&bob(), "retained", "/").expect_status(404);
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT expires_at = {}::timestamptz FROM applications WHERE name='retained'",
+            literal(kept["expires_at"].as_str().unwrap())
+        ))
+        .as_deref(),
+        Some("t")
+    );
+    restore(&own.vm, "retained");
+    assert_eq!(own.serving(&bob(), "retained"), 1);
+    drop(holders);
+}
+
 // Report only the two flags, never the stored credential.
 fn remaining_logins(db: &OwnDatabase) -> Vec<String> {
     let instance = db.instance();
@@ -658,15 +739,23 @@ fn failed_retirement_shipment_preserves_the_outbox_and_retries_in_bounded_batche
     );
     // Record the inserting transactions, since later quarantine updates
     // can replace the original xmin on change_history.
-    let [runtime, platform, owner] = database_roles(&db);
-    let roles = blackbox::own_database::sql_array(&[&runtime, &platform, &owner]);
+    let roles = role_names(&db);
+    let installer = literal(vm.platform().role());
+    let observer = sql
+        .value("SELECT pg_backend_pid()")
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
     sql.batch(&format!(
         "BEGIN;
-         CREATE TABLE fixture_shipments (batch xid8, amount bigint, reopened boolean);
+         CREATE TABLE fixture_shipments (batch xid8, amount bigint, reopened boolean, limited_writer boolean);
          CREATE FUNCTION fixture_record() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
            INSERT INTO fixture_shipments SELECT pg_current_xact_id(), count(*),
-             EXISTS (SELECT FROM pg_roles WHERE rolcanlogin AND rolname::text=ANY({roles}))
+             EXISTS (SELECT FROM pg_roles WHERE rolcanlogin AND rolname::text=ANY({roles})),
+             pg_backend_pid() <> {observer} AND SESSION_USER = {installer}
+               AND EXISTS (SELECT FROM pg_roles WHERE rolname=SESSION_USER
+                           AND rolcanlogin AND rolcreatedb AND rolcreaterole AND NOT rolsuper)
              FROM shipped;
            RETURN NULL;
          END $$;
@@ -676,6 +765,14 @@ fn failed_retirement_shipment_preserves_the_outbox_and_retries_in_bounded_batche
          COMMIT",
     ));
     replace(&vm, APP);
+    assert_eq!(
+        sql.value("SELECT coalesce(sum(amount),0) FROM fixture_shipments WHERE limited_writer")
+            .unwrap()
+            .parse::<i64>()
+            .unwrap(),
+        ROWS,
+        "all changes must be shipped by the limited installation login"
+    );
     assert!(
         sql.value("SELECT 1 FROM fixture_shipments WHERE reopened")
             .is_none()
@@ -870,7 +967,7 @@ fn expiry_closes_only_the_retired_applications_roles_with_limited_platform_privi
 
 // Model an interrupted cleanup that dropped this fixture's own database
 // while its roles still had credentials. Only touch roles that still exist.
-fn restart_with_stale_logins(vm: Vm, db: &OwnDatabase) -> Vm {
+fn restart_with_stale_logins(vm: Vm, ahead: &OwnDatabase, db: &OwnDatabase) -> Vm {
     let stopped = kill(vm);
     let sql = history::platform_sql(db);
     set_expiry_in_past(&sql, "ahead", 2);
@@ -894,19 +991,12 @@ fn restart_with_stale_logins(vm: Vm, db: &OwnDatabase) -> Vm {
             )).as_deref(), Some("t"));
         }
     }
-    // Read all three roles through the already-open observer immediately
-    // at readiness. The first cleanup turn belongs to the busy lower id.
-    let [runtime, platform, owner] = database_roles(db);
-    let roles = blackbox::own_database::sql_array(&[&runtime, &platform, &owner]);
-    let open = format!(
-        "SELECT rolname FROM pg_authid WHERE rolname::text=ANY({roles})
-         AND (rolcanlogin OR rolpassword IS NOT NULL)"
-    );
+    let snapshot = retirement_snapshot(ahead, db);
     let vm = stopped.start();
-    let still_open = instance.batch(&open);
+    let still_open = sql.batch(&snapshot);
     assert!(
         still_open.is_empty(),
-        "stale roles at readiness: {still_open:?}"
+        "unclaimed or still open at readiness: {still_open:?}"
     );
     vm
 }
@@ -995,7 +1085,7 @@ fn interrupted_batches_preserve_the_reservation_and_leave_the_replacement_alone(
     let holder = ahead.superuser();
     holder.batch("BEGIN");
     delete(&vm.api_as(&installer()), "ahead");
-    let vm = restart_with_stale_logins(vm, &db);
+    let vm = restart_with_stale_logins(vm, &ahead, &db);
     assert_eq!(holder.value("SELECT 1").as_deref(), Some("1"));
     drop(holder);
     wait::until(
