@@ -22,15 +22,39 @@ three targets. The check requires npm to fetch only the host archive
 and verifies the installed command's version. Both commands isolate
 npm's configuration and cache. Neither publishes anything.
 
+## Try a local Application
+
+For the longer trial, supply an existing Postgres 18 `bin` directory
+and the repository's prepared `node_modules` for this host. Use trusted
+inputs only. The trial also requires `tar` on `PATH`.
+
+```sh
+node blackbox/fixtures/npm_tool_install.mjs "$output" "$version" "$pg_bin" "$PWD/node_modules"
+```
+
+After the same installation, the [local loop](local-loop.mjs) uses the
+installed command to create a disposable Application. It extracts the
+starter's own SDK and links the four required packages after comparing
+their versions with the generated manifest. No Application dependencies
+are fetched. The trial checks two greetings for `outsider`, runs
+`vibe local reset`, then checks another greeting. It compares the Postgres
+18 system identifier in `global/pg_control` across runs and checks
+`pg_ctl status` after each command with a data directory. The temporary
+Application and home are removed when the trial ends.
+
 ## Evidence and limits
 
 - **Verified locally on Linux x64 glibc:** `scripts/test-capped.sh npm_tool`
-  uses a debug build and fixture notices. It also installs both archives
+  runs the longer trial with a debug build and fixture notices. Supply
+  `VIBE_TEST_PG_BIN` or the rig's already unpacked Postgres 18 cache.
+  The test traces all five calls through the installed npm entry point,
+  checks for surviving processes and tests missing Postgres and missing
+  Application dependencies. It also installs both archives
   offline. The POSIX launcher replaces itself with the tool, preserving
   its PID. The test sends SIGINT and SIGTERM to that PID during an MCP
   session and during `dev` startup with a controlled Postgres probe. It
-  checks the process group and the separate probe PID. A running database
-  and a full Application build are outside this check.
+  checks the process group and the separate probe PID. The interruption
+  check stops `dev` before a real database starts.
 - **From source:** [release workflow](../../.github/workflows/release.yml)
   and [release instructions](../../docs/releasing.md) cover Linux x64
   (glibc 2.35 ceiling) and macOS arm64 archives. This rehearsal leaves

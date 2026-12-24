@@ -5996,3 +5996,26 @@ Remove it after initialization, including on failure and interruption.
 The project's data directory, restart and reset rules stay the same.
 This checks the Postgres boundary; it does not promise arbitrary byte
 paths for JavaScript tooling or an ASCII fallback on Windows.
+
+### A local loop through the installed npm command
+
+After installing the launcher alone in the disposable loopback trial,
+run `node scripts/npm-tool/local-loop.mjs INSTALL PG_BIN MODULES`.
+`INSTALL` is the temporary project containing the installed command;
+`PG_BIN` names a local Postgres 18 and `MODULES` the locked workspace
+dependencies already available on this host. Use no downloads or install
+hooks. Fail clearly if a prerequisite is missing. Use only the installed
+`INSTALL/node_modules/.bin/vibe` (its npm shim on Windows), never a global
+command or the original build, for all five calls:
+
+1. Create a starter Application in a fresh temporary path with spaces and
+   Unicode. Use its bundled SDK and the supplied dependencies.
+2. Request `/` as `outsider` twice. Check for two successful greetings
+   and distinct request IDs with the same initialized database.
+3. Run `local reset`, verify the database was recreated, then request `/`
+   again and check the greeting.
+
+Check for a stopped Postgres after each run. Remove the trial's scratch
+and project directories on success and failure. The Linux rig also checks
+for surviving processes. Leave the original version-only trial available
+without local-loop prerequisites.

@@ -8,7 +8,7 @@ import {
 import { delimiter, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-const [, , pack, binary, version] = process.argv;
+const [, , pack, binary, version, modulesDir] = process.argv;
 const input = resolve("native entrée");
 const output = resolve("packed tools");
 const project = resolve("équipe locale");
@@ -109,8 +109,10 @@ for (const name of ["LICENSE", "THIRD-PARTY-LICENSES"]) {
 }
 assert.equal(success(command, ["--version"], { cwd: project }), banner);
 
-success(process.execPath, [join(import.meta.dirname, "npm_tool_install.mjs"), output, version],
-  { timeout: 120000 });
+success(process.execPath, [
+  join(import.meta.dirname, "npm_tool_install.mjs"), output, version,
+  process.env.VIBE_LOCAL_POSTGRES_BIN, modulesDir,
+], { timeout: 510000 });
 
 async function interrupt(mode, signal, postgres) {
   // Only cleanup targets the private process group. The test itself signals
