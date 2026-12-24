@@ -5981,3 +5981,14 @@ address from service immediately (ADR 0016) leaves the name reserved.
   cleanup retries. Repeat this check before name release, even after an
   interrupted cleanup dropped the database. Leave unrelated roles and
   active Applications alone.
+- On restart, close all three old logins again before continuing a
+  retirement, even when the database has already gone and a later cleanup
+  batch is blocked. Never reopen an old login to ship Change history.
+- Before dropping a provisioned own database, finish shipping committed
+  `vm.outbox` changes, including writes still in flight at expiry. Use
+  bounded batches and the immutable Application id. A failed shipment
+  leaves its unsent changes in the own database, the name reserved and
+  restoration forbidden. Retrying a committed batch after interruption
+  must leave one copy of each change. Quarantine the shipped rows with
+  the same expired id; a replacement has none of them. Resume cleanup
+  when the database was dropped but the reply was lost.

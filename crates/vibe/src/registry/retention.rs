@@ -199,8 +199,8 @@ impl Registry {
             *cursor = Cursor::default();
             return Ok(());
         };
-        if expired.provisioned {
-            self.own.retire(&expired.name, expired.id).await?;
+        if expired.provisioned && !self.own.retire(&expired.name, expired.id).await? {
+            return Ok(());
         }
         self.quarantine(&expired).await
     }
