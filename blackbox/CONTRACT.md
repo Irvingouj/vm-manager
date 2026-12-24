@@ -812,6 +812,8 @@ For an Application the platform numbers `n`, with `<p>` the platform database's 
 - `<p>_app_<n>_runtime`: as before.
 - The platform still needs only `CREATEDB` and `CREATEROLE`.
 - An own database in the earlier form (its `vm` owned by `_owner`) is brought to this form when the program starts, before it serves; its history, its keys and its tables' rows are unchanged.
+- This startup check also covers ready own databases from before the `vm` schema existed. With working credentials and an available database, capture is installed before the program listens, without an Application request.
+- For a single own database operation outside an explicit transaction, waiting for the transaction key uses the same statement budget as running the operation. A slow key lookup leaves only the remaining time for the statement. An explicit begin retains its single deadline.
 
 ### What a migration cannot do
 

@@ -122,18 +122,18 @@ pub use problem::{Migration, Problem, Recorded, Step, continues, steps};
 pub(crate) use problem::{Mismatch, ProposedMigration, first_difference};
 
 /// The form of the platform's part of an own database this program brings
-/// every one to: 4 is three roles and `own_db_schema.sql` as it is (3 had
-/// no reading of a rewrite's rows; 2 kept the history in `vm.history`).
+/// every one to: 5 captures new partitions during a migration (4 added
+/// reading a rewrite's rows; 2 kept the history in `vm.history`).
 /// Raise it whenever `own_db_schema.sql` or the roles change, so that
 /// every own database is brought to the new form at the next start.
-pub const FORM: i32 = 4;
+pub const FORM: i32 = 5;
 
 /// The SHA-256 (hex) of `own_db_schema.sql` followed by [`vm_grants`] of two
 /// fixed names, as it was when [`FORM`] was last raised. A unit test holds
 /// the two together: it fails when the schema or the grants change, which
 /// is when `FORM` must be raised.
 #[cfg(test)]
-const FORM_FINGERPRINT: &str = "8677f07a7a0934d58776c6d64c92efae9475e4a77b91b19c365308286715d79c";
+const FORM_FINGERPRINT: &str = "4ef5d0a720099e0ca5df0c1c6f7955d267e53c6ca619cbd1d0028ce81ce656c9";
 
 /// The longest opening a connection to an own database may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1139,13 +1139,17 @@ mod tests {
         /// Functions of `vm` that no role is granted: the capture's own
         /// (reached through its triggers, which Postgres runs as their
         /// owner), and what only another function of `vm` calls.
-        const NOT_GRANTED_ON_PURPOSE: [&str; 8] = [
+        const NOT_GRANTED_ON_PURPOSE: [&str; 12] = [
             "attached",
             "capture",
             "json_nulls",
             "capture_truncate",
+            "install_capture",
+            "capture_stamp",
             "capture_whole",
             "restore_capture",
+            "partition_history",
+            "record_attachment",
             "rewrite_who",
             "rewrite_inherits",
         ];
