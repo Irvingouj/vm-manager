@@ -18,11 +18,15 @@
 //! **Stopping.** [`Server::stop`] asks for a fast shutdown (`SIGINT`) and
 //! waits up to [`STOP_WAIT`]; then an immediate one (`SIGQUIT`); then
 //! `SIGKILL` to its whole process group. A server dropped without being
-//! stopped is sent `SIGKILL` (its group too). A server left running by a run
-//! killed outright is found by its `postmaster.pid` and stopped by the next
-//! run ([`stop_leftover`]), but only once it has shown it is this project's:
-//! it accepts this project's superuser and password on the port the file
-//! names and says its data folder is this project's.
+//! stopped is sent `SIGKILL` (its group too). In a command owned by an MCP
+//! session the server joins a guard leader's process group (see
+//! `tool::child`), and the guard ends the group if the command itself dies;
+//! the command still signals the postmaster directly for the graceful ways.
+//! A server left running by a run killed outright is found by its
+//! `postmaster.pid` and stopped by the next run ([`stop_leftover`]), but
+//! only once it has shown it is this project's: it accepts this project's
+//! superuser and password on the port the file names and says its data
+//! folder is this project's.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -36,7 +40,7 @@ use rustix::fs::{FlockOperation, flock};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
 
 use super::super::Exit;
-use super::super::child::{self, Kept};
+use super::super::child::{self, BoundedWait, Kept};
 use super::download::{self, Archive};
 use super::{NoRandomness, PgFailed};
 use crate::hidden::HiddenText;
@@ -825,7 +829,12 @@ impl Local {
                 return Ok(());
             }
         }
-        kill_process_group(pid, Signal::KILL).ok();
+        // Only an old server that leads its own group is signalled as a
+        // group. A guarded server's group leader is its guard, so the id
+        // from postmaster.pid is never used as a group there.
+        if rustix::process::getpgid(Some(pid)).ok() == Some(pid) {
+            kill_process_group(pid, Signal::KILL).ok();
+        }
         kill_process(pid, Signal::KILL).ok();
         if gone(pid, STOP_WAIT).await {
             Ok(())
@@ -1069,7 +1078,12 @@ async fn gone(pid: Pid, limit: Duration) -> bool {
 /// running, it is killed.
 pub(super) struct Server {
     child: tokio::process::Child,
+    /// The postmaster's own process id, while it is not known reaped.
     pid: Option<Pid>,
+    /// The guard leader when an MCP session owns this command.
+    guard: Option<child::Guard>,
+    /// The process group to kill: the guard's, or the postmaster's own.
+    group: Option<Pid>,
     pub port: Port,
 }
 
@@ -1122,6 +1136,13 @@ impl Server {
                     error,
                 })
             })?;
+            let guard = child::guard_for_command()
+                .await
+                .map_err(|e| ended(format!("postgres cannot be started ({e})")))?;
+            let process_group = match &guard {
+                Some(guard) => guard.group_raw(),
+                None => 0,
+            };
             let mut command = tokio::process::Command::new(programs.program("postgres"));
             command
                 .arg("-D")
@@ -1153,16 +1174,35 @@ impl Server {
                 .stdin(Stdio::null())
                 .stdout(log)
                 .stderr(log_too)
-                .process_group(0)
-                .kill_on_drop(true);
-            let child = command
-                .spawn()
-                .map_err(|e| ended(format!("postgres cannot be started ({e})")))?;
+                .process_group(process_group)
+                // `Server` stops the group and kills the postmaster while
+                // `pid` still proves the child is ours; never let a dropped
+                // handle signal a possibly reused bare pid.
+                .kill_on_drop(false);
+            let child = match command.spawn() {
+                Ok(child) => child,
+                Err(e) => {
+                    if let Some(guard) = guard {
+                        guard.abort().await;
+                    }
+                    return Err(ended(format!("postgres cannot be started ({e})")).into());
+                }
+            };
             let pid = child
                 .id()
                 .and_then(|id| i32::try_from(id).ok())
                 .and_then(Pid::from_raw);
-            let mut server = Self { child, pid, port };
+            let group = match &guard {
+                Some(guard) => Some(guard.group()),
+                None => pid,
+            };
+            let mut server = Self {
+                child,
+                pid,
+                guard,
+                group,
+                port,
+            };
             match server.ready(local).await {
                 Ok(()) => return Ok(server),
                 Err(cause) => {
@@ -1207,6 +1247,9 @@ impl Server {
         let pid_file = local.data().join("postmaster.pid");
         let deadline = tokio::time::Instant::now() + READY_WAIT;
         let child = &mut self.child;
+        let pid = &mut self.pid;
+        let group = &mut self.group;
+        let guarded = self.guard.is_some();
         let answer = crate::wait::until(deadline, POLL, async || {
             // The same rule as the leftover's read: a regular file only, no
             // link followed, never a wait on a pipe, its first 4 KiB.
@@ -1220,6 +1263,13 @@ impl Server {
                 return Probe::Done(Ok(()));
             }
             if let Ok(Some(status)) = child.try_wait() {
+                // `try_wait` reaped it: its id is no longer ours to signal.
+                // Only a guarded server still has a valid group id, the
+                // unreaped guard's.
+                *pid = None;
+                if !guarded {
+                    *group = None;
+                }
                 return Probe::Done(Err(Ready::Ended(status)));
             }
             Probe::Again
@@ -1228,38 +1278,81 @@ impl Server {
         answer.unwrap_or(Err(Ready::TimedOut))
     }
 
+    fn kill_group(&self) {
+        if let Some(group) = self.group {
+            kill_process_group(group, Signal::KILL).ok();
+        }
+    }
+
+    async fn finish(&mut self) {
+        self.pid = None;
+        self.group = None;
+        if let Some(mut guard) = self.guard.take() {
+            guard.close_lifeline();
+            guard.reap().await;
+        }
+    }
+
     /// Stops the server (see the module's text) and waits for it.
     pub(super) async fn stop(mut self) {
+        let mut ownership_lost = false;
         if let Some(pid) = self.pid {
             for signal in [Signal::INT, Signal::QUIT] {
                 kill_process(pid, signal).ok();
-                if tokio::time::timeout(STOP_WAIT, self.child.wait())
-                    .await
-                    .is_ok()
-                {
-                    // Its backends ended before it did; anything else of
-                    // its group goes too.
-                    kill_process_group(pid, Signal::KILL).ok();
-                    self.pid = None;
-                    return;
+                match child::wait_bounded(&mut self.child, STOP_WAIT).await {
+                    BoundedWait::Reaped => {
+                        // The postmaster is reaped now. Only a guard is
+                        // still unreaped and holds a group id we may
+                        // signal; an unguarded server's group id was the
+                        // postmaster's own pid and is not ours to signal
+                        // any more.
+                        if self.guard.is_some() {
+                            self.kill_group();
+                        }
+                        self.finish().await;
+                        return;
+                    }
+                    BoundedWait::StillRunning => {}
+                    BoundedWait::Lost => {
+                        ownership_lost = true;
+                        break;
+                    }
                 }
             }
-            kill_process_group(pid, Signal::KILL).ok();
         }
+        if ownership_lost {
+            // `child.wait()` failed: the bare postmaster pid is not proven
+            // to be ours, so never signal it or its old group. A guarded
+            // group is still owned through its unreaped guard handle.
+            self.pid = None;
+            if self.guard.is_none() {
+                self.group = None;
+            }
+            self.kill_group();
+            self.finish().await;
+            return;
+        }
+        // Either the postmaster is not reaped (its id and unguarded group
+        // are still ours) or `ready` reaped it and cleared them when there
+        // was no guard. A guarded group's id stays ours while its guard is
+        // unreaped.
+        self.kill_group();
         self.child.start_kill().ok();
-        tokio::time::timeout(STOP_WAIT, self.child.wait())
-            .await
-            .ok();
-        self.pid = None;
+        let _waited = child::wait_bounded(&mut self.child, STOP_WAIT).await;
+        self.finish().await;
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // Not stopped: the whole group is killed now (the child itself
-        // again by tokio as it is dropped).
-        if let Some(pid) = self.pid.take() {
-            kill_process_group(pid, Signal::KILL).ok();
+        // Not stopped: the whole group is killed now, and the postmaster
+        // itself only while its pid is still our unreaped child.
+        self.kill_group();
+        if self.pid.take().is_some() {
+            self.child.start_kill().ok();
+        }
+        if let Some(guard) = &mut self.guard {
+            guard.close_lifeline();
         }
     }
 }

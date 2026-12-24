@@ -8,7 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-use super::super::child::Group;
+use super::super::child::{GUARD_CHILDREN_ARGUMENT, Group};
 use super::wire::Output;
 use crate::open;
 use crate::task::OwnedTask;
@@ -125,12 +125,15 @@ enum Started {
 impl Running {
     fn start<'a>(argv: impl Iterator<Item = &'a str>, mode: Mode) -> std::io::Result<Self> {
         let child = Command::new(std::env::current_exe()?)
+            .arg(GUARD_CHILDREN_ARGUMENT)
             .args(argv)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
             .process_group(0)
-            .kill_on_drop(true)
+            // `Group` owns stopping the CLI's group before this handle is
+            // dropped; never signal a bare pid after lost ownership.
+            .kill_on_drop(false)
             .spawn()?;
         Ok(Self {
             mode,
@@ -162,9 +165,18 @@ impl Running {
             return Ok(Outcome::Listening(Output::command(text, 0)));
         }
         let status = if self.mode == Mode::SignIn {
-            let status = self.child.wait().await?;
-            self.group.release_browser();
-            status
+            match self.child.wait().await {
+                Ok(status) => {
+                    self.group.release_browser();
+                    status
+                }
+                Err(error) => {
+                    // Wait failed: ownership of the bare leader id is not
+                    // proven, so do not signal its old group on drop.
+                    self.group.lost_child();
+                    return Err(error.into());
+                }
+            }
         } else {
             self.group.wait(&mut self.child).await?
         };

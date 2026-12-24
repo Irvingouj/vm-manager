@@ -77,6 +77,9 @@ mod wire;
 pub use admin::{AdminArgs, usage_problem as admin_usage_problem};
 pub use administrators::WhoArgs;
 pub use check::CheckArgs;
+pub use child::{
+    GUARD_CHILDREN_FLAG, PROCESS_GUARD_FLAG, guard_children_in_this_process, run_process_guard,
+};
 pub use deploy::DeployArgs;
 pub use generate::GenerateArgs;
 pub use jobs::JobsArgs;

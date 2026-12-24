@@ -35,6 +35,15 @@ struct Cli {
     /// Print the version and the execution core, and exit.
     #[arg(short = 'V', long)]
     version: bool,
+    /// Internal: an MCP session owns the child process groups of this
+    /// command (`vibe mcp` passes it, never a person).
+    #[arg(
+        long = vibe::tool::GUARD_CHILDREN_FLAG,
+        global = true,
+        hide = true,
+        action = clap::ArgAction::Count
+    )]
+    guard_children: u8,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -69,6 +78,10 @@ enum Command {
     /// the hidden flag `--vibe-engine` and never by a person (ADR 0024).
     #[command(long_flag = vibe::engine_processes::ENGINE_FLAG, hide = true)]
     Engine,
+    /// A private process-group guard started by the program itself with
+    /// the hidden flag `--vibe-process-guard` and never by a person.
+    #[command(long_flag = vibe::tool::PROCESS_GUARD_FLAG, hide = true)]
+    ProcessGuard,
 }
 
 #[derive(clap::Args)]
@@ -255,6 +268,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some(Command::ProcessGuard) => vibe::tool::run_process_guard(),
         _ if cli.version => match version() {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
@@ -272,6 +286,9 @@ fn main() -> ExitCode {
         },
         Some(Command::Mcp) => tool::mcp::run(),
         Some(Command::Tool(command)) => {
+            if cli.guard_children > 0 {
+                tool::guard_children_in_this_process();
+            }
             // Additional argument conflicts must carry the root command's usage.
             if let tool::ToolCommand::Admin(args) = &command
                 && let Some(problem) = tool::admin_usage_problem(args)
