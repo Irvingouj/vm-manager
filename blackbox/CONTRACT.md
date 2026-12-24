@@ -6865,7 +6865,10 @@ records directly.
    a creation confirmation and that no Application was created. Check
    the target against the project and commit. As the Builder explicitly
    approve creation and sending the reachable history to the hosted
-   repository for this deployment. Verify the first
+   repository for this deployment. Each deploy attempt refreshes `devops`
+   during checks. The target preview does not. Verify exactly three
+   allowed structure pulls in the Operation log, including step 3, each
+   with a distinct request id and the Builder's Group Grant. Verify the first
    serving Version, its Git commit, the applied migration and the
    Application address. The deployed database starts with no local notes.
 6. As a signed-in User with Application access and a read Grant, see the
