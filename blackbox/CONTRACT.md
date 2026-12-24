@@ -6058,6 +6058,40 @@ launcher PID alone must reach the native command, including long-running
 launcher or native process behind. Check Ctrl+C semantics separately
 on Windows before claiming support there.
 
+### Windows user folders in the private npm launcher
+
+On Windows the installed launcher supplies missing folder settings to its
+native child. These defaults are chosen by the agent. Keep an absolute
+`XDG_CONFIG_HOME` or `XDG_DATA_HOME` independently. An absolute `HOME`
+still lets the tool use its usual `.config` and `.local/share` defaults.
+Otherwise use a fully qualified `LOCALAPPDATA` with separate `Config` and
+`Data` subfolders as the two XDG roots. This keeps the tool credential
+and local database files out of a roaming profile. If `LOCALAPPDATA` is
+unusable, use a fully qualified `USERPROFILE` as `HOME` instead. Do not
+change `HOME` when the two XDG roots are already usable. Never manufacture
+a path from the working directory or a drive-relative or root-relative
+value. Preserve spaces and Unicode. Handle Windows environment names
+case-insensitively without passing duplicate spellings to the child.
+Accept a drive letter followed by a colon and a separator, or a UNC
+path with both server and share. Ordinary Windows paths can use either
+separator, including mixed separators. Also accept verbatim drive and
+UNC paths such as `\\?\C:\work` and `\\?\UNC\server\share\work`.
+Reject device paths such as `\\.\pipe\name`, incomplete UNC roots and
+drive-relative paths even under a verbatim prefix.
+
+Keep `TMPDIR` when present, including an empty value. Otherwise use the
+first fully qualified path among `TEMP` and `TMP` for `TMPDIR`. Leave
+missing settings absent if there is no usable candidate. Do not create
+folders in the launcher. Keep other variables, arguments and exit status
+intact. On POSIX pass the environment unchanged even when these Windows
+variables are present.
+
+Exercise the installed package with a recording native stand-in and
+disposable settings. Simulated package tests on Linux establish only
+the launcher's choices. Native Windows path handling, ACLs, direct
+invocation without npm and the local development loop need separate
+verification.
+
 ## The private Postgres password file on Unix
 
 For the local loop, pass the actual path of the private password file
