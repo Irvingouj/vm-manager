@@ -58,6 +58,23 @@ for (const file of files) {
   }
 }
 
+// Check the guide's prose links even if a build drops one or links only
+// to a page. The general check above verifies the id on the linked page.
+function guideLink(page, label, fragment, samePage = false) {
+  const html = readFileSync(join(DIST, "docs/admin", page, "index.html"), "utf8");
+  const article = html.match(/<article\b[^>]*>([\s\S]*?)<\/article>/)?.[1] ?? "";
+  const found = [...article.matchAll(/<a href="([^"]+)">([^<]+)<\/a>/g)].some(([, href, text]) =>
+    text === label && (samePage ? href === `#${fragment}` :
+      href.startsWith(`${BASE}docs/admin/`) && href !== `${BASE}docs/admin/${page}/#${fragment}` &&
+      href.endsWith(`/#${fragment}`)));
+  if (!found) problems.push(`admin/${page}: expected "${label}" to link to #${fragment} ${samePage ? "on this page" : "on another guide page"}`);
+}
+
+guideLink("updating", "cold backup", "backing-up-and-restoring");
+guideLink("updating", "verify sign-in and data", "verify-before-admitting-traffic");
+guideLink("updating", "Storage", "storage");
+guideLink("oidc", "Your company&#39;s own certificate authority", "your-companys-own-certificate-authority", true);
+
 if (problems.length) {
   console.error(problems.join("\n"));
   console.error(`${problems.length} problems in ${files.length} pages.`);

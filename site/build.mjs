@@ -135,14 +135,19 @@ function sdkMarkdown(path) {
 
 const pageUrl = (slug) => (slug ? `docs/${slug}/` : "docs/");
 
-// Every page's headings, for links that name a heading of another page.
-const anchors = new Map(); // id -> page slug (first page that has it)
+// A fragment belongs to its source document. Different guides can use the
+// same heading, and a guide section can appear on more than one page.
+const anchors = new Map(); // repository path -> heading id -> page slugs
 for (const page of pages) {
   page.md = partsOf(page);
   for (const part of page.md) {
+    if (part.from === null) continue;
+    if (!anchors.has(part.from)) anchors.set(part.from, new Map());
+    const headings = anchors.get(part.from);
     for (const m of part.md.matchAll(/^#{2,4} (.+)$/gm)) {
       const id = slugify(plain(m[1]));
-      if (!anchors.has(id)) anchors.set(id, page.slug);
+      if (!headings.has(id)) headings.set(id, new Set());
+      headings.get(id).add(page.slug);
     }
   }
 }
@@ -156,14 +161,20 @@ const repoPages = new Map([
   ["sdk/index.d.ts", "builders/sdk"],
 ]);
 
+function headingPage(source, hash, current) {
+  const targets = anchors.get(source)?.get(hash);
+  if (!targets || targets.has(current)) return current;
+  const [first] = targets;
+  return first;
+}
+
 function rewriteHref(href, from, pageSlug) {
   if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith("//")) return href;
   const [path, hash] = href.split("#");
   if (!path) {
     // A heading of the same document: it may now be on another page.
-    const target = anchors.get(hash);
-    if (target !== undefined && target !== pageSlug) return BASE + pageUrl(target) + "#" + hash;
-    return "#" + hash;
+    const target = headingPage(from, hash, pageSlug);
+    return target === pageSlug ? href : BASE + pageUrl(target) + "#" + hash;
   }
   if (from === null) {
     // This site's own words: a path from /docs/.
@@ -171,8 +182,7 @@ function rewriteHref(href, from, pageSlug) {
   }
   const repoPath = posix.normalize(posix.join(posix.dirname(from), path)).replace(/\/$/, "");
   if (repoPages.has(repoPath)) {
-    let slug = repoPages.get(repoPath);
-    if (hash && anchors.has(hash)) slug = anchors.get(hash);
+    const slug = headingPage(repoPath, hash, repoPages.get(repoPath));
     return BASE + pageUrl(slug) + (hash ? "#" + hash : "");
   }
   const kind = existsSync(join(REPO, repoPath)) && !repoPath.includes(".") ? "tree" : "blob";

@@ -115,6 +115,16 @@ export const groups = [
         parts: [{ repo: "deploy/README.md", sections: ["## Your own Postgres"] }],
       },
       {
+        slug: "admin/storage",
+        title: "Storage",
+        parts: [{ repo: "deploy/README.md", sections: ["## Storage"] }],
+      },
+      {
+        slug: "admin/backup",
+        title: "Backing up and restoring",
+        parts: [{ repo: "deploy/README.md", sections: ["## Backing up and restoring"] }],
+      },
+      {
         slug: "admin/updating",
         title: "Upgrading and stopping",
         parts: [

@@ -5740,3 +5740,10 @@ latest undismissed query can publish results or errors. Chosen by the agent:
 a ten-second timeout per attempt and Enter as the retry action.
 An explicit retry must reach the server even when the browser cached an
 invalid index with a fresh HTTP cache lifetime.
+
+## Administrator guide links on the website
+
+When the website splits `deploy/README.md`, a fragment link still leads to
+the same section. Keep local fragments on the current page and link across
+pages to the generated destination under the configured base path, including
+`/` and `/vm-manager/`. Keep the repository guide's Markdown URLs unchanged.
