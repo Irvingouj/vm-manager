@@ -73,6 +73,18 @@ loopback installation as a Builder. `deploy --json` must exit 1 with
 `git-missing`. The Builder must still get 404 for the Application.
 The test gives no approval to upload source or discard data.
 
+## Check deployment permissions through MCP (Linux)
+
+The same test restores Git on the MCP process's `PATH`, commits the
+project and has another User create an Application of the same name on
+the disposable installation. The signed-in Builder has no Contributor
+access. The test initializes the installed `vibe mcp`, calls `vibe_deploy`
+without approval flags and expects `not-a-contributor`. It checks the
+Application, Versions and checkout for changes, then checks that the
+session answers a ping and exits cleanly when its input closes.
+This exercises the permission check independently of source upload
+approval. The separate startup tests still cover SIGINT and SIGTERM.
+
 ## Check Postgres discovery with a cold cache
 
 On Linux, set `pg_bin` to the absolute path of an existing Postgres 18
