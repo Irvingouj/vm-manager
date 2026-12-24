@@ -6,15 +6,19 @@ From the project root on a fresh checkout, run:
 ```sh
 npm ci
 npm test
-npm run build
-vibe dev
+vibe dev --vite
 ```
 
 Open the address `vibe dev` prints and choose a test User. The page calls
 `GET /api/hello` for your greeting. “Module ready” means the separate script
 loaded; “Worker ready” means the Web Worker replied. Stop with Ctrl+C.
 
-Edit `browser/` for the page. Vite follows `import("./message")` and
+Use `--vite` only in a trusted project: the installed frontend tools run
+as your local account. Edit `browser/` and watch the page update at the
+same address. Vite can reload the page when a module does not accept a hot
+update. No build or `public/` is needed. Keep API routes under `/api/`.
+
+Vite follows `import("./message")` and
 `new Worker(new URL("./worker.ts", import.meta.url), …)` to build separate
 files on the Application's own origin. Keep the SDK and data access in
 `src/`. The runtime restrictions in the agent instructions apply to that
@@ -22,7 +26,7 @@ server code. `npm test` checks it with `tsconfig.json` (no browser globals)
 and checks the page separately with `browser/tsconfig.json` (DOM).
 
 After browser changes, repeat `npm test` and `npm run build` before
-`vibe dev` or `vibe check`. The build replaces `public/` completely.
+plain `vibe dev` or `vibe check`. The build replaces `public/` completely.
 Keep original assets in `browser/`, never in `public/`.
 
 Run `vibe check`. Commit the sources, `package.json`, `package-lock.json`

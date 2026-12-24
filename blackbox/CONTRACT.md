@@ -1312,8 +1312,8 @@ determinism and output rules above, but `next` starts with `npm ci`,
 - `npm run build` produces the static site in `public/`. The project explains
   prerequisites, the commands above, rebuilding before `vibe dev` or
   `vibe check`, and committing the sources, lock and built files before
-  ordinary `vibe deploy`. Only the explicit `--build-static` workflow
-  below runs Vite on the Builder's behalf.
+  ordinary `vibe deploy`. Only explicit `dev --vite` and `deploy --build-static`
+  workflows run Vite on the Builder's behalf.
 - At `/` in `vibe dev` and on a deployed Application, a phone-width page
   (device-width viewport, no horizontal scrolling) greets the current User
   by id from `GET /api/hello` (JSON `{ "id": "<User id>" }`). On page load
@@ -1760,7 +1760,7 @@ From this ticket on the template's `AGENTS.md` names `vibe request` in its table
 ### The command
 
 ```
-vibe dev [--port <n>] [--project <directory>] [--json]
+vibe dev [--vite] [--port <n>] [--project <directory>] [--json]
 ```
 
 - It does what a run of `vibe request` does up to the request (the private Postgres, the stand-ins, the Grants of `vibe.dev.json`, the local Version, the migrations, the test rows), then **listens and serves until it is interrupted**. Failures before it listens are those of `vibe request`, with the same reasons and exit codes. `SIGINT`, `SIGTERM` and `SIGHUP` end it: everything it started is stopped, as a run stops it, and the exit code is `0`.
@@ -1768,6 +1768,29 @@ vibe dev [--port <n>] [--project <directory>] [--json]
 - The address is `http://<application>.localhost:<port>/`. Browsers resolve `*.localhost` to the loopback address by themselves; a tool that does not connects to `127.0.0.1:<port>` and names the Application in `Host`.
 - When it listens it says so: in words, on standard output, the address and that it runs until interrupted; with `--json`, one JSON object a line, the first `{ "event": "listening", "url": "http://<application>.localhost:<port>/", "application", "port", "version" }`. Then one line for each request the Application's code was given: in words the method, the path, the status and the test User; with `--json` `{ "event": "request", "as", "method", "path", "status", "request_id" }`. What the local run answers by itself (a `307`, a `421`, a `404`, anything under `/_vm/`, a request with no chosen User) has no line. A rebuild (below) is a line too: `{ "event": "rebuilt", "application", "url", "version", "migrations_applied", "standins", "test_rows" }`, or `{ "event": "rebuild-failed", "error": { "reason", "message", ... } }`. An output that is closed ends it as `vibe logs --follow` ends.
 - **One `vibe dev` a project.** A second one in the same project: reason `already-running`, exit code `1`, at once, the message giving the address of the first. One started while the first has not yet said that it listens ends so as soon as the first does: it does not wait for the first to end.
+
+### Unified frontend development (chosen by the agent)
+
+`vibe dev --vite` runs the Vite starter after `npm ci`, without a build,
+without needing or changing `public/` and without installing anything.
+Plain `vibe dev` keeps its static-only workflow. The flag explicitly trusts
+the project's installed frontend tooling to run as the Builder.
+
+- Print the usual `listening` only after both the local runtime and the
+  frontend are ready. A missing frontend entry or broken Vite installation
+  fails with exit 1, `frontend-failed` and useful guidance, never a stale
+  page. Keep normal port conflict and project lock errors. Interrupt,
+  termination, startup failure and frontend death release the address,
+  project and owned process trees; unexpected frontend death fails the run.
+- Keep one browser origin and the same loopback, Host, test User and
+  `/_vm/` gates. `/api` and `/api/...` always run the Application, with
+  the chosen User and normal runtime permissions. Serve the browser entry,
+  imports (including lazy modules), module workers and Vite hot updates
+  on that same origin. A hot-accepted edit updates the open page without
+  navigation; ordinary edits can trigger Vite's automatic reload.
+- Do not expose a second public frontend, cross-origin hot sockets, a
+  general proxy or arbitrary files: no filesystem URLs, traversal, links
+  out, dotfiles, project metadata, backend sources or local state.
 
 ### Which requests it serves
 

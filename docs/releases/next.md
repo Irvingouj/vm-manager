@@ -6,6 +6,10 @@ These are the notes of changes on `main` that no release has shipped yet. When t
 
 Use `vibe new hello --template vite` with the new tool to start a browser project with a locked npm install, a lazy module and a Web Worker. The default starter needs no frontend build. For Vite, run `npm ci`, `npm test` and `npm run build` before `vibe check`. Existing projects need no change.
 
+## Develop the browser and server together
+
+After `npm ci`, run `vibe dev --vite` in a trusted Vite starter project. Open the printed Application address and choose a test User. Vite updates the page as you edit `browser/`; `/api/hello` still runs locally as that User. Ctrl+C stops both. Plain `vibe dev` still serves built files.
+
 ## Build static files from a commit
 
 `vibe deploy --build-static` builds the Vite starter on the Builder's machine from committed sources and the lockfile. It reports the source commit and a SHA-256 of the generated file inventory. Ordinary deployments still send the declared directory as it stands.
@@ -29,7 +33,9 @@ vibe check
 
 On a fresh checkout, start at `npm ci`. `npm test` checks `browser/` with browser types and `src/` with the SDK's server types. The page gets the current User's id from `/api/hello` and shows when a lazy module loads and a Web Worker replies.
 
-After browser changes, repeat `npm test` and `npm run build` before `vibe dev` or `vibe check`. Vite replaces `public/` on each build. For ordinary `vibe deploy`, commit the sources, `package-lock.json`, `.vibe/packages/` and the built `public/` together.
+For live edits, run `vibe dev --vite` after `npm ci`. This runs the installed frontend tools as your local account. Use trusted projects only. Choose a test User at the printed address. Vite applies accepted updates in place and can reload the page for other edits. No `public/` is needed or generated. Stop with Ctrl+C.
+
+After browser changes, repeat `npm test` and `npm run build` before plain `vibe dev` or `vibe check`. Vite replaces `public/` on each build. For ordinary `vibe deploy`, commit the sources, `package-lock.json`, `.vibe/packages/` and the built `public/` together.
 
 ### Deploy without committing generated browser files
 
