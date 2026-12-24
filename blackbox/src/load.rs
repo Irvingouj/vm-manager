@@ -72,6 +72,12 @@ impl LoadsThenFails {
     /// The bundle: `fixtures/throws-at-load.js` with the moment written
     /// before it (the bundle's lines are one further down than the file's).
     pub fn bundle(&self) -> String {
+        self.bundle_of("throws-at-load.js")
+    }
+
+    /// As [`LoadsThenFails::bundle`], of another fixture that reads
+    /// `LOAD_FAILS_FROM_MS` the same way (`throws-long-at-load.js`).
+    pub fn bundle_of(&self, fixture: &str) -> String {
         let millis = self
             .fails_from
             .duration_since(UNIX_EPOCH)
@@ -79,14 +85,20 @@ impl LoadsThenFails {
             .unwrap_or_default();
         format!(
             "const LOAD_FAILS_FROM_MS = {millis};\n{}",
-            fixture_bundle("throws-at-load.js")
+            fixture_bundle(fixture)
         )
     }
 
     /// Installs it in `vm` as the fixture Application `name` (which must
     /// be taken: it loads at the deploy), then waits past the moment.
     pub fn install(&self, vm: &Vm, name: &str) {
-        vm.install(name, &self.bundle());
+        self.install_of(vm, name, "throws-at-load.js");
+    }
+
+    /// As [`LoadsThenFails::install`], of [`LoadsThenFails::bundle_of`]
+    /// `fixture`.
+    pub fn install_of(&self, vm: &Vm, name: &str, fixture: &str) {
+        vm.install(name, &self.bundle_of(fixture));
         assert!(
             SystemTime::now() < self.fails_from,
             "the harness's own timing: the Version was sent after the moment its bundle starts to throw"
