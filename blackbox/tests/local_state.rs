@@ -364,8 +364,87 @@ fn assert_local_state_refusal(run: &blackbox::tool::Run, context: &str) {
     );
 }
 
+/// Fails unless a run recovered from a stale truncated `postmaster.pid`:
+/// the request succeeded, the stale file was removed, and nothing the run
+/// started is left running.
+fn assert_stale_recovery(local: &Local, dir: &Path, pid_file: &Path, context: &str) {
+    let requested = local.request_ok(dir, "/", OUTSIDER, &[]);
+    assert_eq!(
+        requested.status(),
+        200,
+        "{context}: expected the stale file not believed and the request to succeed\n{}",
+        requested.describe()
+    );
+    assert!(
+        !pid_file.exists(),
+        "{context}: expected the stale postmaster.pid removed"
+    );
+    assert_nothing_left(local, context);
+}
+
+/// Fails unless `vibe local reset` refuses a single-user `postmaster.pid`
+/// in an already warmed project and preserves everything it must leave
+/// untouched: the PID file's exact bytes, the sentinel data file, `PG_VERSION`,
+/// the live Bystander, `state.json`'s exact bytes, and nothing the command
+/// started still running.
+fn assert_reset_preserves_single_user(local: &Local, dir: &Path, extra_line: &[u8]) {
+    let data = dir.join(".vibe/local/postgres");
+    assert!(
+        data.is_dir(),
+        "the harness's own check: the warmed data folder is there: {}",
+        data.display()
+    );
+    let version = data.join("PG_VERSION");
+    assert!(
+        version.is_file(),
+        "the harness's own check: Postgres data is there: {}",
+        version.display()
+    );
+    let sentinel = data.join("sentinel.txt");
+    let sentinel_bytes = b"kept through the refused reset\n";
+    fs::write(&sentinel, sentinel_bytes).unwrap();
+    let state = dir.join(".vibe/local/state.json");
+    assert!(
+        state.is_file(),
+        "the harness's own check: local state is there: {}",
+        state.display()
+    );
+    let state_before = fs::read(&state).unwrap();
+    let mut bystander = Bystander::start();
+    let pid_file = data.join("postmaster.pid");
+    let mut pid_bytes = format!("-{}\n", bystander.pid()).into_bytes();
+    pid_bytes.extend_from_slice(extra_line);
+    fs::write(&pid_file, &pid_bytes).unwrap();
+    let context = "vibe local reset with a single-user postmaster.pid";
+    let run = local.reset(dir, &[]);
+    assert_local_state_refusal(&run, context);
+    assert!(
+        fs::read(&pid_file).unwrap() == pid_bytes,
+        "{context}: expected the single-user postmaster.pid left with its exact bytes"
+    );
+    assert!(
+        fs::read(&sentinel).unwrap() == sentinel_bytes,
+        "{context}: expected the sentinel data file left as it was"
+    );
+    assert!(
+        version.is_file(),
+        "{context}: expected PG_VERSION left in the data folder"
+    );
+    assert!(
+        bystander.still_running(),
+        "{context}: expected the process whose negative pid the file holds ({}) left alone",
+        bystander.pid()
+    );
+    let state_after = fs::read(&state).unwrap();
+    assert!(
+        state_before == state_after,
+        "{context}: expected state.json left with its exact original bytes"
+    );
+    assert_nothing_left(local, context);
+}
+
 #[test]
-fn a_single_user_negative_pid_in_a_truncated_postmaster_pid_is_refused_and_left_alone() {
+fn request_refuses_single_user_pid_of_live_process() {
     let local = Local::new();
     let project = local_project(&local.machine, "single-user-request-board", &[]);
     warm(&local, &project.dir);
@@ -374,9 +453,8 @@ fn a_single_user_negative_pid_in_a_truncated_postmaster_pid_is_refused_and_left_
     let (pid_file, bytes) = write_truncated_postmaster_pid(&data, &format!("-{}", bystander.pid()));
     let run = local.request(&project.dir, "/", OUTSIDER, &[]);
     assert_local_state_refusal(&run, "a negative pid of a live process on request");
-    assert_eq!(
-        fs::read(&pid_file).unwrap(),
-        bytes,
+    assert!(
+        fs::read(&pid_file).unwrap() == bytes,
         "expected the single-user postmaster.pid left with its exact bytes"
     );
     assert!(
@@ -388,43 +466,37 @@ fn a_single_user_negative_pid_in_a_truncated_postmaster_pid_is_refused_and_left_
 }
 
 #[test]
-fn a_zero_pid_in_a_truncated_postmaster_pid_is_recovered_as_stale_by_request() {
+fn request_recovers_from_zero_pid() {
     let local = Local::new();
     let project = local_project(&local.machine, "zero-pid-request-board", &[]);
     warm(&local, &project.dir);
     let data = project.dir.join(".vibe/local/postgres");
     let (pid_file, _) = write_truncated_postmaster_pid(&data, "0");
-    let requested = local.request_ok(&project.dir, "/", OUTSIDER, &[]);
-    assert_eq!(requested.status(), 200, "{}", requested.describe());
-    assert!(
-        !pid_file.exists(),
-        "expected the stale postmaster.pid removed"
+    assert_stale_recovery(
+        &local,
+        &project.dir,
+        &pid_file,
+        "a zero pid in a truncated postmaster.pid",
     );
-    assert_nothing_left(&local, "a zero pid in a truncated postmaster.pid");
 }
 
 #[test]
-fn the_most_negative_pid_in_a_truncated_postmaster_pid_is_recovered_as_stale_by_request() {
+fn request_recovers_from_most_negative_pid() {
     let local = Local::new();
     let project = local_project(&local.machine, "min-pid-request-board", &[]);
     warm(&local, &project.dir);
     let data = project.dir.join(".vibe/local/postgres");
     let (pid_file, _) = write_truncated_postmaster_pid(&data, "-2147483648");
-    let requested = local.request_ok(&project.dir, "/", OUTSIDER, &[]);
-    assert_eq!(requested.status(), 200, "{}", requested.describe());
-    assert!(
-        !pid_file.exists(),
-        "expected the stale postmaster.pid removed"
-    );
-    assert_nothing_left(
+    assert_stale_recovery(
         &local,
+        &project.dir,
+        &pid_file,
         "the most negative pid in a truncated postmaster.pid",
     );
 }
 
 #[test]
-fn a_negative_pid_of_a_reaped_child_in_a_truncated_postmaster_pid_is_recovered_as_stale_by_request()
-{
+fn request_recovers_from_reaped_child_negative_pid() {
     let local = Local::new();
     let project = local_project(&local.machine, "reaped-child-request-board", &[]);
     warm(&local, &project.dir);
@@ -437,77 +509,27 @@ fn a_negative_pid_of_a_reaped_child_in_a_truncated_postmaster_pid_is_recovered_a
         "the harness's own check: the test's own child ended and was reaped"
     );
     let (pid_file, _) = write_truncated_postmaster_pid(&data, &format!("-{pid}"));
-    let requested = local.request_ok(&project.dir, "/", OUTSIDER, &[]);
-    assert_eq!(requested.status(), 200, "{}", requested.describe());
-    assert!(
-        !pid_file.exists(),
-        "expected the stale postmaster.pid removed"
-    );
-    assert_nothing_left(
+    assert_stale_recovery(
         &local,
+        &project.dir,
+        &pid_file,
         "a negative pid of a reaped child in a truncated postmaster.pid",
     );
 }
 
 #[test]
-fn a_single_user_negative_pid_is_refused_by_reset_and_leaves_readable_state_alone() {
+fn reset_refuses_single_user_pid_with_readable_state() {
     let local = Local::new();
     let project = local_project(&local.machine, "single-user-reset-board", &[]);
     warm(&local, &project.dir);
-    let data = project.dir.join(".vibe/local/postgres");
-    let version = data.join("PG_VERSION");
-    assert!(
-        version.is_file(),
-        "the harness's own check: Postgres data is there: {}",
-        version.display()
-    );
-    let sentinel = data.join("sentinel.txt");
-    let sentinel_bytes = b"kept through the refused reset\n";
-    fs::write(&sentinel, sentinel_bytes).unwrap();
-    let mut bystander = Bystander::start();
-    let (pid_file, bytes) = write_truncated_postmaster_pid(&data, &format!("-{}", bystander.pid()));
-    let run = local.reset(&project.dir, &[]);
-    assert_local_state_refusal(
-        &run,
-        "a negative pid of a live process on reset with readable state",
-    );
-    assert_eq!(
-        fs::read(&pid_file).unwrap(),
-        bytes,
-        "expected the single-user postmaster.pid left with its exact bytes"
-    );
-    assert_eq!(
-        fs::read(&sentinel).unwrap(),
-        sentinel_bytes,
-        "expected the sentinel data file left as it was"
-    );
-    assert!(
-        version.is_file(),
-        "expected PG_VERSION left in the data folder"
-    );
-    assert!(
-        bystander.still_running(),
-        "expected the process whose negative pid the file holds ({}) left alone",
-        bystander.pid()
-    );
-    assert_nothing_left(
-        &local,
-        "a negative pid of a live process on reset with readable state",
-    );
+    assert_reset_preserves_single_user(&local, &project.dir, &[]);
 }
 
 #[test]
-fn a_single_user_negative_pid_is_refused_by_reset_even_when_state_is_corrupt() {
+fn reset_refuses_single_user_pid_with_corrupt_state() {
     let local = Local::new();
     let project = local_project(&local.machine, "single-user-reset-corrupt-board", &[]);
     warm(&local, &project.dir);
-    let data = project.dir.join(".vibe/local/postgres");
-    let version = data.join("PG_VERSION");
-    assert!(
-        version.is_file(),
-        "the harness's own check: Postgres data is there: {}",
-        version.display()
-    );
     let state = project.dir.join(".vibe/local/state.json");
     assert!(
         state.is_file(),
@@ -515,95 +537,21 @@ fn a_single_user_negative_pid_is_refused_by_reset_even_when_state_is_corrupt() {
         state.display()
     );
     fs::write(&state, "not the local state of any run {\n").unwrap();
-    let sentinel = data.join("sentinel.txt");
-    let sentinel_bytes = b"kept through the refused corrupt-state reset\n";
-    fs::write(&sentinel, sentinel_bytes).unwrap();
-    let mut bystander = Bystander::start();
-    let (pid_file, bytes) = write_truncated_postmaster_pid(&data, &format!("-{}", bystander.pid()));
-    let run = local.reset(&project.dir, &[]);
-    assert_local_state_refusal(
-        &run,
-        "a negative pid of a live process on reset with corrupt state",
-    );
-    assert_eq!(
-        fs::read(&pid_file).unwrap(),
-        bytes,
-        "expected the single-user postmaster.pid left with its exact bytes"
-    );
-    assert_eq!(
-        fs::read(&sentinel).unwrap(),
-        sentinel_bytes,
-        "expected the sentinel data file left as it was"
-    );
-    assert!(
-        version.is_file(),
-        "expected PG_VERSION left in the data folder"
-    );
-    assert!(
-        bystander.still_running(),
-        "expected the process whose negative pid the file holds ({}) left alone",
-        bystander.pid()
-    );
-    assert_nothing_left(
-        &local,
-        "a negative pid of a live process on reset with corrupt state",
-    );
+    assert_reset_preserves_single_user(&local, &project.dir, &[]);
 }
 
 #[test]
-fn a_single_user_pid_is_refused_by_reset_when_the_later_line_is_not_utf8() {
+fn reset_refuses_single_user_pid_with_non_utf8_later_line() {
     let local = Local::new();
     let project = local_project(&local.machine, "single-user-reset-non-utf8-board", &[]);
     warm(&local, &project.dir);
-    let data = project.dir.join(".vibe/local/postgres");
-    let version = data.join("PG_VERSION");
-    assert!(
-        version.is_file(),
-        "the harness's own check: Postgres data is there: {}",
-        version.display()
-    );
-    let sentinel = data.join("sentinel.txt");
-    let sentinel_bytes = b"kept through the refused non-UTF-8 reset\n";
-    fs::write(&sentinel, sentinel_bytes).unwrap();
-    let mut bystander = Bystander::start();
-    let pid_file = data.join("postmaster.pid");
-    let mut bytes = format!("-{}\n", bystander.pid()).into_bytes();
     // A later line of a real Postgres PID file can hold path bytes that are
     // not UTF-8; the single-user id is still read from the first line.
-    bytes.extend_from_slice(b"\xff\xfe\n");
-    fs::write(&pid_file, &bytes).unwrap();
-    let run = local.reset(&project.dir, &[]);
-    assert_local_state_refusal(
-        &run,
-        "a negative pid of a live process on reset with a non-UTF-8 later line",
-    );
-    assert_eq!(
-        fs::read(&pid_file).unwrap(),
-        bytes,
-        "expected the single-user postmaster.pid left with its exact bytes"
-    );
-    assert_eq!(
-        fs::read(&sentinel).unwrap(),
-        sentinel_bytes,
-        "expected the sentinel data file left as it was"
-    );
-    assert!(
-        version.is_file(),
-        "expected PG_VERSION left in the data folder"
-    );
-    assert!(
-        bystander.still_running(),
-        "expected the process whose negative pid the file holds ({}) left alone",
-        bystander.pid()
-    );
-    assert_nothing_left(
-        &local,
-        "a negative pid of a live process on reset with a non-UTF-8 later line",
-    );
+    assert_reset_preserves_single_user(&local, &project.dir, b"\xff\xfe\n");
 }
 
 #[test]
-fn reset_remakes_corrupt_local_state_when_there_is_no_single_user_pid() {
+fn reset_remakes_corrupt_state_without_single_user_pid() {
     let local = Local::new();
     let project = local_project(&local.machine, "reset-corrupt-state-board", &[]);
     warm(&local, &project.dir);
@@ -626,7 +574,10 @@ fn reset_remakes_corrupt_local_state_when_there_is_no_single_user_pid() {
     fs::write(&state, corrupt).unwrap();
     let run = local.reset(&project.dir, &[]);
     let body = run.ok_json();
-    assert_eq!(body["reset"].as_bool(), Some(true), "{}", run.describe());
+    assert!(
+        body["reset"].as_bool() == Some(true),
+        "expected the reset to report `reset: true`"
+    );
     assert!(
         !sentinel.exists(),
         "expected reset to remake the data folder without the old sentinel"
@@ -636,7 +587,7 @@ fn reset_remakes_corrupt_local_state_when_there_is_no_single_user_pid() {
         "expected reset to remake the Postgres data folder with PG_VERSION"
     );
     let remade = fs::read_to_string(&state).unwrap();
-    assert_ne!(remade, corrupt, "expected reset to write state.json anew");
+    assert!(remade != corrupt, "expected reset to write state.json anew");
     assert!(
         !remade.trim().is_empty(),
         "expected reset to write a non-empty state.json"
