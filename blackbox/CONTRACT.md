@@ -1772,6 +1772,12 @@ The platform keeps, for each request an Application was given, what its code pri
   - A NUL character in a message or an error is kept as U+FFFD (the platform database cannot hold it); the program's log has it as it was.
   - The platform keeps the newest 5,000 entries of an Application; older ones are deleted as new ones are written, at the latest when 100 more have been: an Application never has more than 5,100.
   - When entries are made faster than the platform database takes them (more than 1,024 waiting), entries are dropped, not requests held: the next entry kept has in `dropped_before` how many were dropped before it.
+  - Attribute both queue drops and failed writes to the immutable Application
+    identity. Within a running installation the next kept entry of that
+    Application reports the count once. A replacement using the same name
+    inherits neither the count nor the entries, even when an old write
+    fails late. Reading with an old request id or cursor cannot expose
+    the previous Application's entries.
 - Logs hold what the Application chose to print. They are not the Operation log: a Platform administrator's record of every operation is that one, and nothing here replaces or feeds it.
 - Entries of an Application stay when a Version is gone back from. Any other method on the path is `405`. (A request a static file answers has no entry: "Static files: Serving".)
 - The program's own log (standard error) is as before: every record, unchanged.

@@ -153,6 +153,21 @@ pub use types::{
 };
 pub(crate) use visibility::{Summary, Viewing};
 
+/// Shared by every Version and retained across deletion until restoration
+/// is permanently closed. A late Logs write holds only its original counts.
+#[derive(Debug)]
+pub(crate) struct LogCounts {
+    pub id: i64,
+    pub queue_drops: Mutex<u64>,
+    pub writer: Mutex<LogProgress>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct LogProgress {
+    pub unwritten: u64,
+    pub since_trim: Option<u64>,
+}
+
 pub struct Registry {
     issuer: crate::serving::Issuer,
     database: Arc<PlatformDatabase>,
@@ -172,6 +187,9 @@ pub struct Registry {
     /// [`Registry::held`] is held (read or written), after it, and never
     /// across an await.
     stops: Mutex<HashMap<Arc<ApplicationName>, Arc<Stop>>>,
+    /// At most one per live or restorable Application. Insert only during
+    /// lookup under `held`, before deletion can invalidate the snapshot.
+    log_counts: Mutex<HashMap<i64, Arc<LogCounts>>>,
     /// Who is in each Group of the platform (crate::administrators follows
     /// it): what an opening is decided with, taken at each request.
     groups: Arc<crate::platform_groups::GroupsMemory>,
@@ -351,6 +369,7 @@ impl Registry {
             forgotten,
             reading_back,
             stops: Mutex::new(HashMap::new()),
+            log_counts: Mutex::default(),
             groups,
             loader: std::sync::OnceLock::new(),
         })

@@ -555,10 +555,8 @@ impl Ingress {
         self.applications
             .logs
             .request_ended(observation, method, path, status);
-        if let Access::Installed { usage, .. } = &self.access
-            && let Some(id) = observation.application_id
-        {
-            usage.count(id, observation.user.as_str());
+        if let Access::Installed { usage, .. } = &self.access {
+            usage.count(observation.log_counts.id, observation.user.as_str());
         }
     }
 }

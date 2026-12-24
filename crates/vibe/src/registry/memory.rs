@@ -26,10 +26,15 @@ pub enum ForRequest<'a> {
 /// comes from the same lookup as its lists and stop signal.
 pub struct Known<'a> {
     kept: Arc<Kept>,
+    log_counts: Option<Arc<super::LogCounts>>,
     issuer: &'a crate::serving::Issuer,
 }
 
 impl<'a> Known<'a> {
+    pub(crate) fn into_log_counts(self) -> Option<Arc<super::LogCounts>> {
+        self.log_counts
+    }
+
     pub fn entry(&self) -> &Kept {
         &self.kept
     }
@@ -62,8 +67,20 @@ impl Registry {
                         }
                     }
                 };
+                let log_counts = kept.serving().and_then(|version| {
+                    let id = version.declared.application_id?;
+                    let mut counts = self.log_counts.lock();
+                    Some(Arc::clone(counts.entry(id).or_insert_with(|| {
+                        Arc::new(super::LogCounts {
+                            id,
+                            queue_drops: Default::default(),
+                            writer: Default::default(),
+                        })
+                    })))
+                });
                 ForRequest::Known {
                     kept: Known {
+                        log_counts,
                         kept: Arc::clone(kept),
                         issuer: &self.issuer,
                     },

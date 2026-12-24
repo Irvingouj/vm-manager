@@ -76,6 +76,7 @@ pub(super) enum Invocation<'a> {
 }
 
 pub(crate) struct Prepared<'a> {
+    pub(super) log_counts: Arc<crate::registry::LogCounts>,
     pub(super) in_flight: Arc<InFlight>,
     pub(super) serving: Arc<Serving>,
     pub(super) invocation: Invocation<'a>,
@@ -83,8 +84,13 @@ pub(crate) struct Prepared<'a> {
 
 impl<'a> Prepared<'a> {
     fn new(pinned: Pinned<'_>, facts: Facts, invocation: Invocation<'a>) -> Self {
-        let crate::opening::Version { serving, stop } = pinned.into_version();
+        let crate::opening::Version {
+            serving,
+            stop,
+            log_counts,
+        } = pinned.into_version();
         Self {
+            log_counts,
             in_flight: Arc::new(InFlight::new(facts, stop)),
             serving,
             invocation,

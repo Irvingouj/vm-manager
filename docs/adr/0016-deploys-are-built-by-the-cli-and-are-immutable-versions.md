@@ -81,3 +81,15 @@ restart delays, outstanding process loans and cached code to the original
 Application. The child checks that identity on both load and execution.
 An old child can finish under the existing idle and capacity limits
 without serving the replacement. The changed wire format uses protocol 2.
+
+### Logs during retirement
+
+The registry owns one set of counters per Application that has served
+requests, shared across Versions and restoration. On a committed retirement
+claim it drops that reference. Outstanding requests, the bounded queue
+and the writer batch keep their own references until settlement. A late
+failure cannot recreate an expired counter or charge the next owner of
+the name. This design was chosen by the agent. Queue losses travel with
+the next accepted entry. The writer adds its own losses to the first
+entry for that id in the next batch, even if it was already queued.
+Trimming uses the same id.

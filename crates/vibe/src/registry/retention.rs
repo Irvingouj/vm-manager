@@ -192,6 +192,9 @@ impl Registry {
             *cursor = Cursor::default();
             return Ok(());
         };
+        // The committed claim permanently closes restoration. Neither
+        // queued entries nor late failures can insert into this table.
+        self.log_counts.lock().remove(&expired.id);
         if expired.provisioned && !self.own.retire(&expired.name, expired.id).await? {
             return Ok(());
         }
