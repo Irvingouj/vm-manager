@@ -83,7 +83,7 @@ pub fn step_5_commit_deploy_and_verify_first_version(
         "expected the refused deploy to offer the current source target's confirmation"
     );
 
-    let flags = deploy::source_flags(&confirmation);
+    let flags = deploy::source_flags(confirmation);
     let run = deploy::deploy(&builder.machine, &dir, &flags);
     world.audit.keep_run(&run, "vibe deploy");
     let deployed = Deployed::of(&run);
