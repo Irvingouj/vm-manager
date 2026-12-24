@@ -6115,6 +6115,73 @@ Choices made by the agent for this ticket:
   built. An external destination requires explicit per-Application binding
   to an administrator-approved target and separate Git authentication.
 
+#### Source v2 static files and Version lookup (chosen by the agent)
+
+- After a successful Source publication, `vibe deploy` uses the same
+  positive immutable Application id for every static request and the
+  Version. For an existing Application this is the first id checked by
+  the tool. For creation it comes from the tool's own successful `201`.
+  The publication must confirm that id. Never refresh the id by name to
+  finish an operation. MCP deployment uses the same flow.
+- Use these routes for every batch and every file, keeping the original
+  request and response bodies, limits, authentication, Contributor checks
+  and digest checks:
+  `POST /v1/applications/{name}/static/{application_id}/missing` and
+  `PUT /v1/applications/{name}/static/{application_id}/files/{sha256}`.
+  `missing` answers 200 and reports only missing digests. A new upload
+  answers 201. An upload of a held file still checks the bytes and answers
+  200. A matching digest alone grants no authority. Neither route creates
+  an Application or reserves a name.
+- An authenticated request for a missing, deleted or replaced identity
+  answers 404 without redirecting, disclosing file presence, refreshing
+  `sent_at`, claiming a file or accepting a new one. Treat the id as a
+  canonical positive decimal bigint; invalid values cannot select a
+  name-only route. For a matching active identity a non-Contributor
+  receives the usual 403. Restoring that same identity permits an
+  otherwise authorized operation to continue.
+- Check identity and current authority before querying held files or
+  consuming the upload. The `missing` lookup and its timestamp update
+  must refer to that checked identity in one transaction. Carry that
+  identity through streaming. Recheck at finalization, including duplicate
+  and already-held results. Coordinate the final check and publication
+  with deletion using the existing retention locks. Do not hold a database
+  lock over client streaming. Discard this upload's uncommitted pieces on
+  refusal; never let a replacement claim them.
+- If the identity route refuses, is unavailable or returns an unexpected
+  answer, stop. Never fall back to the name route, switch id, recreate,
+  republish Source or submit a Version. A successful Source push can remain
+  in the original history. The final Version check still applies if the
+  identity changes after the last successful PUT.
+- Keep `POST .../{name}/static/missing` and
+  `PUT .../{name}/static/files/{sha256}` available to legacy clients. In
+  particular a signed-in User may upload for a genuinely free name without
+  creating it, and the original claiming rules still apply. Only those
+  routes can select the free-name behavior. A stale identity request at a
+  free name must leave nothing for a subsequent creation to claim.
+- Carry the Application id established at Version admission through
+  `registry/versions.rs::static_refusal` to the initial `static_held`
+  lookup. This also applies when a legacy Version omits the wire id: use
+  the identity selected by the authenticated Editor. Preserve the existing
+  no-files and oversized-list short circuits.
+- Qualify the inventory read by the active Application's name and expected
+  id in one statement or the same database snapshot, or lock the matching
+  Application only in the statement that reads its inventory. Distinguish
+  a missing identity from an active identity holding zero requested files;
+  an empty inventory result is not an identity refusal. If the identity is
+  gone, refuse with no Application before loading the bundle or running
+  migrations. Neither the answer nor a decision to proceed may depend on
+  the replacement's digests or sizes. Do not refresh `sent_at` or claim
+  files during Version admission. Keep this lookup read-only;
+  `static_missing` refreshes timestamps and cannot substitute for
+  `static_held`. Do not acquire a row lock in a separate statement before
+  the inventory query: waiting for that query must not block deletion or
+  restoration of the same identity. Release any initial lock before bundle
+  loading or migration work.
+- Keep the independent final `held_digests` check under the checked
+  Application lock in the Version recording transaction, including
+  `FOR KEY SHARE` on the file rows. Preserve the final Contributor,
+  migration continuity and Source receipt checks.
+
 ### Native Git Smart HTTP (paths and ref policy chosen by the agent)
 
 - Each Application has a bare Git repository at
