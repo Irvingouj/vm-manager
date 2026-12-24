@@ -47,3 +47,14 @@ Each is shown only when its `.mp4` is there at build time; otherwise the build l
 ## Publishing
 
 Publishing is not set up yet. The build's output, `dist/`, is plain static files: any static host can serve it, from the base path it was built with.
+
+## Search browser checks
+
+After building, run `scripts/search-test.mjs` against `dist/` with the same
+`BASE_PATH`. The checks use a local Chrome executable and intercept requests
+in the browser. To keep the static build independent of browser tooling:
+
+```sh
+npm install --prefix /tmp/vm-search-tests playwright-core
+NODE_PATH=/tmp/vm-search-tests/node_modules CHROME=/path/to/chrome node scripts/search-test.mjs
+```

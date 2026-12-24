@@ -5658,3 +5658,13 @@ Only local startup can populate the stand-ins and Group Grants from the project'
 Every first-party submission to a blocking worker has an owner. Cancellation stops queued work or leaves it with a bounded owner. A timeout or a disconnected caller does not free a running worker's place early. A database pull keeps both its Resource place and its started entry while building the definition. Deriving own-database verifiers also stays bounded after cancellation. Existing deadlines, saturation responses and resolver limits still apply. Local cancellation cleans up its download and staging directory even if unpacking never started.
 
 Certificate and key paths may be symbolic links to regular files. A non-regular target, including a FIFO with no writer, fails startup within the existing startup bound. On reload it leaves the current certificate serving; replacing it with a valid pair restores reload within the usual ten seconds. At most one look runs at a time. Neither server nor tool shutdown waits indefinitely for an operating-system call in the blocking pool. Existing process and file worker shutdown bounds still apply.
+
+## Public documentation search
+
+On `/docs/` under either `/` or `/vm-manager/`, `/` focuses search. Clearing
+(including whitespace), Escape and an outside click collapse the popup,
+clear selection and invalidate pending results. Escape clears and blurs;
+an outside click keeps the text. Refocusing alone leaves dismissed links
+inactive. Arrows and Enter act only on visible results for the current
+query. The combobox exposes expansion and its active option; Enter opens
+that option (default: first) under the site's base path.

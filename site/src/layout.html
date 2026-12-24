@@ -17,9 +17,9 @@
   <a class="crumb" href="{{base}}docs/">Docs</a>
   <div class="search" role="search">
     <label class="visually-hidden" for="q">Search the documentation</label>
-    <input id="q" type="search" placeholder="Search the docs" autocomplete="off" spellcheck="false" aria-controls="results" aria-expanded="false">
+    <input id="q" type="search" role="combobox" placeholder="Search the docs" autocomplete="off" spellcheck="false" aria-autocomplete="list" aria-controls="results" aria-expanded="false">
     <kbd aria-hidden="true">/</kbd>
-    <div id="results" class="results" hidden></div>
+    <div id="results" class="results" role="listbox" aria-label="Search results" hidden></div>
   </div>
   <nav class="toplinks" aria-label="Elsewhere">
     <a href="{{github}}/releases/tag/v{{version}}">v{{version}}</a>
