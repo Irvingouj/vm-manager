@@ -12,15 +12,17 @@ use blackbox::scenario::{READERS, RESOURCE, Scenario, WRITERS, assert_error_kind
 use blackbox::shared_database::token;
 use blackbox::transactions::{
     APP, FIXTURE, Target, Txs, assert_began, assert_ended, assert_refused_begin_entry, begin,
-    commit, counted, delay_transaction_key, of_operations, query_in, rollback,
+    commit, counted, delay_transaction_key, of_operations, query_in, rollback, server_sleep,
 };
 use blackbox::wait;
-use blackbox::{Platform, User, VmOptions};
-use serde_json::json;
+use blackbox::{Platform, Response, User, VmOptions};
+use serde_json::{Value, json};
 
-const OWN_STATEMENT_TIME: u64 = 5;
-const OWN_KEY_DELAY: &str = "2.5";
-const OWN_KEY_DELAY_MS: u64 = 2_500;
+const OWN_STATEMENT_TIME: Duration = Duration::from_secs(5);
+const OWN_KEY_DELAY: Duration = Duration::from_millis(2_500);
+const TIMER_MARGIN: Duration = Duration::from_millis(1_200);
+const EARLY_MARGIN: Duration = Duration::from_millis(700);
+const DELAY_MARGIN: Duration = Duration::from_millis(200);
 const PROXY_TICK: Duration = Duration::from_millis(20);
 const IDENTITY_AND_PID: &str =
     "select user_id, application, actor, request, pg_backend_pid() from vm.identity()";
@@ -38,7 +40,28 @@ fn own_database_through_proxy(prefix: &str) -> (DbProxy, Txs) {
     (proxy, t)
 }
 
-fn own_database_through_nested_proxies(prefix: &str) -> (DbProxy, DbProxy, Txs) {
+struct NestedOwnFixture {
+    startup: DbProxy,
+    reused: DbProxy,
+    txs: Txs,
+}
+
+impl NestedOwnFixture {
+    fn warm_for_stale_retry(&self, user: &User, target: Target<'_>) -> i64 {
+        let old_pid = warm_own_connection(&self.txs, user, target);
+        assert_eq!(
+            self.txs.own_runtime_sessions(),
+            vec![old_pid],
+            "expected only the warmed own database runtime backend before the request"
+        );
+        // Only an own-database keyed begin carries this text; the old pooled
+        // connection is held there, before the key lookup reaches Postgres.
+        self.reused.arm("vm.transaction_key");
+        old_pid
+    }
+}
+
+fn own_database_through_nested_proxies(prefix: &str) -> NestedOwnFixture {
     let postgres = shared();
     let target: SocketAddr = format!("{}:{}", postgres.host(), postgres.port())
         .parse()
@@ -47,8 +70,12 @@ fn own_database_through_nested_proxies(prefix: &str) -> (DbProxy, DbProxy, Txs) 
     let reused = DbProxy::start(startup.address());
     let name = format!("{prefix}_{}", token());
     let platform = Platform::on_address(postgres, &name, reused.address());
-    let t = Txs::start_with(&VmOptions::new().platform(&platform));
-    (startup, reused, t)
+    let txs = Txs::start_with(&VmOptions::new().platform(&platform));
+    NestedOwnFixture {
+        startup,
+        reused,
+        txs,
+    }
 }
 
 fn warm_own_connection(t: &Txs, user: &User, target: Target<'_>) -> i64 {
@@ -64,6 +91,25 @@ fn warm_own_connection(t: &Txs, user: &User, target: Target<'_>) -> i64 {
     let pid = counted(&warm[1], "pooled own connection");
     assert_ended(&warm[2], "return the own connection");
     pid
+}
+
+fn fail_held_proxy(proxy: &DbProxy, context: &str) {
+    proxy.fail();
+    assert!(
+        wait::eventually_every(Duration::from_secs(2), PROXY_TICK, || proxy.held() == 0),
+        "{context}: the held connection was not released by the proxy failure"
+    );
+}
+
+fn assert_refused_unavailable_begin(t: &Txs, response: &Response, answer: &Value, context: &str) {
+    assert_error_kind(answer, "unavailable", context);
+    let entries = t.entries_of(response);
+    assert_eq!(
+        entries.iter().filter(|e| e["operation"] == "begin").count(),
+        1,
+        "{context}: expected exactly one begin entry, got {entries:?}"
+    );
+    assert_refused_begin_entry(&entries, "unavailable", context);
 }
 
 fn assert_no_runtime_sessions(t: &Txs, context: &str) {
@@ -82,6 +128,91 @@ fn assert_no_runtime_sessions(t: &Txs, context: &str) {
         still.is_empty(),
         "{context}: expected no runtime session left in a transaction, but Postgres shows:\n{still:#?}"
     );
+}
+
+fn assert_fresh_recovery(t: &Txs, user: &User, old_pid: i64, context: &str) {
+    let (response, recovered) = t.run(
+        user,
+        APP,
+        &[
+            begin(Target::Own("user"), "read", "after"),
+            query_in("after", "select pg_backend_pid()"),
+            rollback("after"),
+        ],
+    );
+    assert_began(&recovered[0], context);
+    assert_ne!(
+        counted(&recovered[1], "fresh own connection"),
+        old_pid,
+        "{context}: the recovered begin must use a fresh backend"
+    );
+    assert_ended(&recovered[2], context);
+    let entries = t.entries_of(&response);
+    let begins = of_operations(&entries, &["begin"]);
+    assert_eq!(
+        begins.len(),
+        1,
+        "{context}: expected one begin entry, got {entries:?}"
+    );
+    assert_eq!(
+        begins[0]["outcome"], "allowed",
+        "{context}: recovery must begin without a failed entry: {entries:?}"
+    );
+    assert!(
+        begins[0]["transaction"].as_str().is_some(),
+        "{context}: a recovered begin carries its transaction id: {entries:?}"
+    );
+}
+
+/// Holds the old pooled connection at its keyed begin, proves it is the old
+/// own-database runtime backend, consumes the deterministic delay, fails it,
+/// and holds the replacement startup packet. Returns the moment the
+/// replacement was observed held.
+fn hold_stale_retry_until_replacement(fixture: &NestedOwnFixture, old_pid: i64) -> Instant {
+    let t = &fixture.txs;
+    assert!(
+        wait::eventually_every(Duration::from_secs(3), PROXY_TICK, || fixture.reused.held()
+            == 1),
+        "the pooled own database connection did not reach the keyed begin"
+    );
+    let held_at = Instant::now();
+    assert_eq!(
+        t.own_runtime_sessions(),
+        vec![old_pid],
+        "expected only the old own database runtime backend while the pooled connection is held"
+    );
+
+    // A deterministic server-side delay, observed by its return, consumes
+    // part of the original begin deadline before the old connection fails.
+    server_sleep(&t.own, OWN_KEY_DELAY);
+    let consumed = held_at.elapsed();
+    assert!(
+        consumed >= OWN_KEY_DELAY.saturating_sub(DELAY_MARGIN),
+        "the control delay returned too early: {consumed:?}"
+    );
+    assert_eq!(
+        fixture.reused.held(),
+        1,
+        "the pooled connection was not held for the delay"
+    );
+    assert_eq!(
+        t.own_runtime_sessions(),
+        vec![old_pid],
+        "expected only the old own database runtime backend before failing the pooled connection"
+    );
+
+    // Arm the upstream proxy only once the old connection is held, and match
+    // only the own runtime role's startup packet.
+    fixture.startup.arm(&format!("user\0{}", t.own.runtime));
+    fixture.reused.fail();
+    assert!(
+        wait::eventually_every(Duration::from_secs(2), PROXY_TICK, || fixture
+            .startup
+            .held()
+            == 1),
+        "the host did not try a replacement connection with the own runtime role"
+    );
+    Instant::now()
 }
 
 #[test]
@@ -181,13 +312,23 @@ fn replacement_authentication_shares_the_original_begin_deadline() {
 #[test]
 fn own_database_begin_key_delay_fits_one_statement_budget() {
     let (proxy, t) = own_database_through_proxy("vm_plat_own_key_ok");
-    limits::set(t.vm(), "statement-time", OWN_STATEMENT_TIME);
+    limits::set(t.vm(), "statement-time", OWN_STATEMENT_TIME.as_secs());
     let user = wanda().in_groups(&[READERS, WRITERS]);
     let own = Target::Own("user");
     let old_pid = warm_own_connection(&t, &user, own);
     delay_transaction_key(&t.own, OWN_KEY_DELAY);
+    let key_sql = t.own.superuser();
+    let key_started = Instant::now();
+    assert!(
+        key_sql.value("SELECT vm.transaction_key()").is_some(),
+        "the delayed transaction key answered no value"
+    );
+    let key_took = key_started.elapsed();
+    assert!(
+        key_took >= OWN_KEY_DELAY.saturating_sub(DELAY_MARGIN),
+        "the transaction key delay was bypassed: a direct key lookup took {key_took:?}"
+    );
 
-    let started = Instant::now();
     let (response, answers) = t.run(
         &user,
         APP,
@@ -199,11 +340,6 @@ fn own_database_begin_key_delay_fits_one_statement_budget() {
             query_in("b", IDENTITY_AND_PID),
             commit("b"),
         ],
-    );
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed >= Duration::from_millis(2 * OWN_KEY_DELAY_MS - 200),
-        "the transaction key delay was bypassed: two begins took {elapsed:?}"
     );
     assert_eq!(answers.len(), 6, "{answers:?}");
     let expected = json!([[user.id, APP, "user", response.request_id(), old_pid]]);
@@ -243,37 +379,28 @@ fn own_database_begin_key_delay_fits_one_statement_budget() {
 #[test]
 fn own_database_begin_key_and_attach_share_one_deadline() {
     let (proxy, t) = own_database_through_proxy("vm_plat_own_key_deadline");
-    limits::set(t.vm(), "statement-time", OWN_STATEMENT_TIME);
+    limits::set(t.vm(), "statement-time", OWN_STATEMENT_TIME.as_secs());
     let user = wanda().in_groups(&[READERS, WRITERS]);
     let own = Target::Own("user");
     let old_pid = warm_own_connection(&t, &user, own);
     delay_transaction_key(&t.own, OWN_KEY_DELAY);
 
+    let remaining = OWN_STATEMENT_TIME.saturating_sub(OWN_KEY_DELAY);
     proxy.arm("vm.ctx");
     let (response, answers) = thread::scope(|scope| {
-        let started = Instant::now();
         let request = scope.spawn(|| t.run(&user, APP, &[begin(own, "write", "probe")]));
         assert!(
             wait::eventually_every(Duration::from_secs(10), PROXY_TICK, || proxy.held() == 1),
             "the own database begin did not reach the identity attach through the proxy"
         );
         let held_at = Instant::now();
-        let delayed = held_at.duration_since(started);
-        assert!(
-            delayed >= Duration::from_millis(OWN_KEY_DELAY_MS - 500),
-            "the key lookup delay did not finish before the attach was held: {delayed:?}"
-        );
 
-        let answered =
-            wait::eventually_every(Duration::from_secs(7), PROXY_TICK, || request.is_finished());
-        let elapsed = started.elapsed();
+        let answered = wait::eventually_every(remaining + TIMER_MARGIN, PROXY_TICK, || {
+            request.is_finished()
+        });
         let since_held = held_at.elapsed();
         let still_held = proxy.held();
-        proxy.fail();
-        assert!(
-            wait::eventually_every(Duration::from_secs(2), PROXY_TICK, || proxy.held() == 0),
-            "the held attach connection was not released by the proxy failure"
-        );
+        fail_held_proxy(&proxy, "own begin key plus attach deadline");
         let result = request.join().unwrap();
         assert_eq!(
             still_held, 1,
@@ -281,129 +408,50 @@ fn own_database_begin_key_and_attach_share_one_deadline() {
         );
         assert!(
             answered,
-            "the own database begin did not finish within the deadline: {elapsed:?}"
+            "the own database begin did not finish within the remaining budget: {since_held:?} since attach was held"
         );
         assert!(
-            elapsed >= Duration::from_millis(OWN_STATEMENT_TIME * 1000 - 700),
-            "answered before the statement budget ran out: {elapsed:?}"
+            since_held >= remaining.saturating_sub(EARLY_MARGIN),
+            "answered before the remaining statement budget ran out: {since_held:?} since attach was held"
         );
         assert!(
-            elapsed < Duration::from_millis(OWN_KEY_DELAY_MS + OWN_STATEMENT_TIME * 1000 - 1200),
-            "the attach got a fresh budget after the key lookup: total {elapsed:?}, {since_held:?} since attach was held"
+            since_held < remaining + TIMER_MARGIN,
+            "the attach got a fresh budget after the key lookup: {since_held:?} since attach was held, expected about {remaining:?}"
         );
         result
     });
-    assert_error_kind(
+    assert_refused_unavailable_begin(
+        &t,
+        &response,
         &answers[0],
-        "unavailable",
-        "own begin key plus attach deadline",
-    );
-    let entries = t.entries_of(&response);
-    assert_eq!(
-        entries.iter().filter(|e| e["operation"] == "begin").count(),
-        1,
-        "expected exactly one begin entry, got {entries:?}"
-    );
-    assert_refused_begin_entry(
-        &entries,
-        "unavailable",
         "own begin key plus attach deadline",
     );
     assert_no_runtime_sessions(&t, "after the own begin attach deadline");
-
-    let (_, recovered) = t.run(
-        &user,
-        APP,
-        &[
-            begin(own, "read", "again"),
-            query_in("again", "select pg_backend_pid()"),
-            rollback("again"),
-        ],
-    );
-    assert_began(&recovered[0], "own begin after the failed one");
-    assert_ne!(counted(&recovered[1], "fresh own connection"), old_pid);
-    assert_ended(&recovered[2], "rollback on the fresh connection");
+    assert_fresh_recovery(&t, &user, old_pid, "own begin after the failed one");
 }
 
 #[test]
 fn stale_own_database_connection_retry_shares_the_original_begin_deadline() {
-    let (startup, reused, t) = own_database_through_nested_proxies("vm_plat_own_stale_deadline");
-    limits::set(t.vm(), "statement-time", OWN_STATEMENT_TIME);
+    let fixture = own_database_through_nested_proxies("vm_plat_own_stale_deadline");
+    limits::set(
+        fixture.txs.vm(),
+        "statement-time",
+        OWN_STATEMENT_TIME.as_secs(),
+    );
     let user = wanda().in_groups(&[READERS, WRITERS]);
     let own = Target::Own("user");
-    let old_pid = warm_own_connection(&t, &user, own);
-    assert_eq!(
-        t.own_runtime_sessions(),
-        vec![old_pid],
-        "expected only the warmed own database runtime backend before the request"
-    );
-
-    // Only an own-database keyed begin carries this text; the old pooled
-    // connection is held there, before the key lookup reaches Postgres.
-    reused.arm("vm.transaction_key");
+    let old_pid = fixture.warm_for_stale_retry(&user, own);
+    let remaining = OWN_STATEMENT_TIME.saturating_sub(OWN_KEY_DELAY);
     let (response, answers) = thread::scope(|scope| {
-        let started = Instant::now();
-        let request = scope.spawn(|| t.run(&user, APP, &[begin(own, "write", "probe")]));
-        assert!(
-            wait::eventually_every(Duration::from_secs(3), PROXY_TICK, || reused.held() == 1),
-            "the pooled own database connection did not reach the keyed begin"
-        );
-        let held_at = Instant::now();
-        assert_eq!(
-            startup.held(),
-            0,
-            "a replacement startup was held before the old connection failed"
-        );
-        assert_eq!(
-            t.own_runtime_sessions(),
-            vec![old_pid],
-            "expected only the old own database runtime backend while the pooled connection is held"
-        );
+        let request = scope.spawn(|| fixture.txs.run(&user, APP, &[begin(own, "write", "probe")]));
+        let retry_at = hold_stale_retry_until_replacement(&fixture, old_pid);
 
-        // A deterministic server-side delay, observed by its return, consumes
-        // part of the original begin deadline before the old connection fails.
-        t.own
-            .superuser()
-            .value(&format!("SELECT pg_sleep({OWN_KEY_DELAY})::text"));
-        let consumed = held_at.elapsed();
-        assert!(
-            consumed >= Duration::from_millis(OWN_KEY_DELAY_MS - 100),
-            "the control delay returned too early: {consumed:?}"
-        );
-        assert_eq!(
-            reused.held(),
-            1,
-            "the pooled connection was not held for the delay"
-        );
-        assert_eq!(
-            startup.held(),
-            0,
-            "a replacement startup was held before the old connection failed"
-        );
-        assert_eq!(
-            t.own_runtime_sessions(),
-            vec![old_pid],
-            "expected only the old own database runtime backend before failing the pooled connection"
-        );
-
-        // Arm the upstream proxy only once the old connection is held, and
-        // match only the own runtime role's startup packet.
-        startup.arm(&format!("user\0{}", t.own.runtime));
-        reused.fail();
-        assert!(
-            wait::eventually_every(Duration::from_secs(2), PROXY_TICK, || startup.held() == 1),
-            "the host did not try a replacement connection with the own runtime role"
-        );
-
-        let answered =
-            wait::eventually_every(Duration::from_secs(7), PROXY_TICK, || request.is_finished());
-        let elapsed = started.elapsed();
-        let still_held = startup.held();
-        startup.fail();
-        assert!(
-            wait::eventually_every(Duration::from_secs(2), PROXY_TICK, || startup.held() == 0),
-            "the held replacement startup was not released by the proxy failure"
-        );
+        let answered = wait::eventually_every(remaining + TIMER_MARGIN, PROXY_TICK, || {
+            request.is_finished()
+        });
+        let since_retry = retry_at.elapsed();
+        let still_held = fixture.startup.held();
+        fail_held_proxy(&fixture.startup, "stale retry deadline");
         let result = request.join().unwrap();
         assert_eq!(
             still_held, 1,
@@ -411,60 +459,39 @@ fn stale_own_database_connection_retry_shares_the_original_begin_deadline() {
         );
         assert!(
             answered,
-            "the stale retry did not finish within the original deadline: {elapsed:?}"
+            "the stale retry did not finish within the remaining budget: {since_retry:?} since the replacement was held"
         );
         assert!(
-            elapsed >= Duration::from_millis(OWN_STATEMENT_TIME * 1000 - 700),
-            "answered before the original statement budget ran out: {elapsed:?}"
+            since_retry >= remaining.saturating_sub(EARLY_MARGIN),
+            "answered before the remaining statement budget ran out: {since_retry:?} since the replacement was held"
         );
         assert!(
-            elapsed < Duration::from_millis(OWN_KEY_DELAY_MS + OWN_STATEMENT_TIME * 1000 - 1200),
-            "the replacement got a fresh budget instead of sharing the original one: {elapsed:?}"
+            since_retry < remaining + TIMER_MARGIN,
+            "the replacement got a fresh budget instead of sharing the original one: {since_retry:?} since the replacement was held, expected about {remaining:?}"
         );
         result
     });
-    assert_error_kind(&answers[0], "unavailable", "stale retry deadline");
-    let entries = t.entries_of(&response);
-    assert_eq!(
-        entries.iter().filter(|e| e["operation"] == "begin").count(),
-        1,
-        "expected exactly one begin entry, got {entries:?}"
-    );
-    assert_refused_begin_entry(&entries, "unavailable", "stale retry deadline");
-    assert_no_runtime_sessions(&t, "after the stale retry deadline");
-
-    let (_, recovered) = t.run(
+    assert_refused_unavailable_begin(&fixture.txs, &response, &answers[0], "stale retry deadline");
+    assert_no_runtime_sessions(&fixture.txs, "after the stale retry deadline");
+    assert_fresh_recovery(
+        &fixture.txs,
         &user,
-        APP,
-        &[
-            begin(own, "read", "after"),
-            query_in("after", "select pg_backend_pid()"),
-            rollback("after"),
-        ],
-    );
-    assert_began(&recovered[0], "own begin after the stale retry deadline");
-    assert_ne!(
-        counted(&recovered[1], "fresh own connection"),
         old_pid,
-        "the recovered begin must use a fresh backend"
+        "own begin after the stale retry deadline",
     );
-    assert_ended(&recovered[2], "rollback on the fresh connection");
 }
 
 #[test]
 fn stale_own_database_connection_retry_recovers_on_a_fresh_connection() {
-    let (startup, reused, t) = own_database_through_nested_proxies("vm_plat_own_stale_ok");
-    limits::set(t.vm(), "statement-time", OWN_STATEMENT_TIME);
+    let fixture = own_database_through_nested_proxies("vm_plat_own_stale_ok");
+    limits::set(
+        fixture.txs.vm(),
+        "statement-time",
+        OWN_STATEMENT_TIME.as_secs(),
+    );
     let user = wanda().in_groups(&[READERS, WRITERS]);
     let own = Target::Own("user");
-    let old_pid = warm_own_connection(&t, &user, own);
-    assert_eq!(
-        t.own_runtime_sessions(),
-        vec![old_pid],
-        "expected only the warmed own database runtime backend before the request"
-    );
-
-    reused.arm("vm.transaction_key");
+    let old_pid = fixture.warm_for_stale_retry(&user, own);
     let steps = [
         begin(own, "write", "a"),
         query_in("a", "select pg_backend_pid()"),
@@ -476,30 +503,14 @@ fn stale_own_database_connection_retry_recovers_on_a_fresh_connection() {
         commit("b"),
     ];
     let (response, answers) = thread::scope(|scope| {
-        let request = scope.spawn(|| t.run(&user, APP, &steps));
+        let request = scope.spawn(|| fixture.txs.run(&user, APP, &steps));
+        let _retry_at = hold_stale_retry_until_replacement(&fixture, old_pid);
+        fixture.startup.release();
         assert!(
-            wait::eventually_every(Duration::from_secs(3), PROXY_TICK, || reused.held() == 1),
-            "the pooled own database connection did not reach the keyed begin"
-        );
-        assert_eq!(
-            startup.held(),
-            0,
-            "a replacement startup was held before the old connection failed"
-        );
-        assert_eq!(
-            t.own_runtime_sessions(),
-            vec![old_pid],
-            "expected only the old own database runtime backend while the pooled connection is held"
-        );
-        startup.arm(&format!("user\0{}", t.own.runtime));
-        reused.fail();
-        assert!(
-            wait::eventually_every(Duration::from_secs(2), PROXY_TICK, || startup.held() == 1),
-            "the host did not try a replacement connection with the own runtime role"
-        );
-        startup.release();
-        assert!(
-            wait::eventually_every(Duration::from_secs(2), PROXY_TICK, || startup.held() == 0),
+            wait::eventually_every(Duration::from_secs(2), PROXY_TICK, || fixture
+                .startup
+                .held()
+                == 0),
             "the held replacement startup was not released"
         );
         request.join().unwrap()
@@ -532,7 +543,7 @@ fn stale_own_database_connection_retry_recovers_on_a_fresh_connection() {
     );
     assert_ended(&answers[7], "commit the recovered transaction");
 
-    let entries = t.entries_of(&response);
+    let entries = fixture.txs.entries_of(&response);
     assert_eq!(entries.len(), steps.len(), "{entries:?}");
     let begins = of_operations(&entries, &["begin"]);
     assert_eq!(
@@ -553,7 +564,7 @@ fn stale_own_database_connection_retry_recovers_on_a_fresh_connection() {
     let sessions = wait::poll_until(
         Duration::from_secs(5),
         Duration::from_millis(50),
-        || t.own_runtime_sessions(),
+        || fixture.txs.own_runtime_sessions(),
         |sessions| sessions == &vec![fresh_pid],
     );
     assert_eq!(

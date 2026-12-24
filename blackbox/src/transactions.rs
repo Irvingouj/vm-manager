@@ -425,11 +425,17 @@ impl Txs {
                 literal(&self.own.runtime)
             ))
             .into_iter()
-            .filter_map(|row| {
-                row.into_iter()
-                    .next()
-                    .flatten()
-                    .and_then(|pid| pid.parse().ok())
+            .map(|row| {
+                let pid = row.into_iter().next().flatten().unwrap_or_else(|| {
+                    panic!(
+                        "the harness's own pg_stat_activity pid query returned a row without a PID"
+                    )
+                });
+                pid.parse::<i64>().unwrap_or_else(|error| {
+                    panic!(
+                        "the harness's own pg_stat_activity pid query returned a non-integer PID {pid:?}: {error}"
+                    )
+                })
             })
             .collect()
     }
@@ -535,9 +541,23 @@ pub fn wait_for_none(timeout: Duration, look: impl Fn() -> Vec<String>) -> Vec<S
     poll_until(timeout, Duration::from_millis(100), look, Vec::is_empty)
 }
 
-/// Interposes a server-side delay of `seconds` in this disposable own
+/// A decimal number of seconds with at most microsecond precision, for SQL
+/// text built from a [`Duration`].
+fn sleep_seconds(delay: Duration) -> String {
+    let seconds = delay.as_secs();
+    let micros = delay.subsec_micros();
+    if micros == 0 {
+        seconds.to_string()
+    } else {
+        let fraction = format!("{micros:06}");
+        format!("{seconds}.{}", fraction.trim_end_matches('0'))
+    }
+}
+
+/// Interposes a server-side delay of `delay` in this disposable own
 /// database's `vm.transaction_key()`, preserving its return type and result.
-pub fn delay_transaction_key(db: &OwnDatabase, seconds: &str) {
+pub fn delay_transaction_key(db: &OwnDatabase, delay: Duration) {
+    let seconds = sleep_seconds(delay);
     db.rows(&format!(
         "DO $$ BEGIN
         ALTER FUNCTION vm.transaction_key() RENAME TO original_transaction_key;
@@ -546,6 +566,19 @@ pub fn delay_transaction_key(db: &OwnDatabase, seconds: &str) {
             pg_get_function_result('vm.original_transaction_key()'::regprocedure));
     END $$;",
     ));
+}
+
+/// Sleeps for `delay` on a harness connection to `db`, returning when
+/// Postgres has finished the delay: a deterministic server-side delay, not a
+/// client-side wait.
+pub fn server_sleep(db: &OwnDatabase, delay: Duration) {
+    let seconds = sleep_seconds(delay);
+    assert!(
+        db.superuser()
+            .value(&format!("SELECT pg_sleep({seconds})::text"))
+            .is_some(),
+        "the harness's own control sleep returned no row"
+    );
 }
 
 /// Fails if the server log of `db` shows `text` in anything a login other
