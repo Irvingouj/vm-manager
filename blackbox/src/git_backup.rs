@@ -27,6 +27,7 @@ use crate::sql::Sql;
 use crate::tool::{Machine, windows_in};
 use crate::vm::{Vm, VmOptions};
 use crate::wait;
+use crate::walks::Site;
 
 pub const MAIN: &str = "HEAD:refs/heads/main";
 const LIMIT: Duration = Duration::from_secs(15);
@@ -459,12 +460,25 @@ pub fn assert_every_hosted_path_refused(vm: &Vm, app: &str, forbidden_sha: &str)
     published.json_error(1, "unavailable");
 }
 
+/// How a native Git client reaches the hosted repository.
+enum Transport {
+    /// Plain HTTP to the program's loopback address.
+    Plain,
+    /// HTTPS to `api.<domain>:<port>` through the site's TLS front.
+    Https {
+        port: u16,
+        ca_file: String,
+        resolve: String,
+    },
+}
+
 /// A native Git client on a pristine machine of its own.
 pub struct GitClient {
     machine: Machine,
     pub credential: Option<String>,
     host: String,
     pub path: String,
+    transport: Transport,
 }
 
 impl GitClient {
@@ -477,11 +491,44 @@ impl GitClient {
             credential,
             host: vm.api_host(),
             path: git_path(vm, app),
+            transport: Transport::Plain,
+        }
+    }
+
+    /// A native Git client over HTTPS to the Application's hosted
+    /// repository behind `site`'s TLS front. The credential, when given, is
+    /// passed only in the child process environment as a URL-scoped
+    /// `http.<remote>.extraHeader`. The test CA is trusted through
+    /// `GIT_SSL_CAINFO`; `api.<domain>:<port>` resolves to loopback with
+    /// `http.curloptResolve`.
+    pub fn https(site: &Site, app: &str, credential: Option<&str>) -> Self {
+        let vm = &site.at.vm;
+        let machine = Machine::new();
+        fs::create_dir(machine.root().join("empty")).unwrap();
+        let host = vm.api_host();
+        let port = site.port();
+        let (_, ca_file) = site.ca_env();
+        let resolve = format!("{host}:{port}:127.0.0.1");
+        Self {
+            machine,
+            credential: credential.map(str::to_owned),
+            host,
+            path: git_path(vm, app),
+            transport: Transport::Https {
+                port,
+                ca_file,
+                resolve,
+            },
         }
     }
 
     pub fn remote(&self, vm: &Vm) -> String {
-        url(vm.address(), &self.path)
+        match &self.transport {
+            Transport::Plain => url(vm.address(), &self.path),
+            Transport::Https { port, .. } => {
+                format!("https://{}:{}{}", self.host, port, self.path)
+            }
+        }
     }
 
     pub fn repo(&self) -> PathBuf {
@@ -501,14 +548,10 @@ impl GitClient {
             .env("GIT_TEMPLATE_DIR", &empty)
             .env("GIT_CEILING_DIRECTORIES", self.machine.root())
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ALLOW_PROTOCOL", "http")
             .env("GIT_AUTHOR_NAME", AUTHOR)
             .env("GIT_AUTHOR_EMAIL", AUTHOR_EMAIL)
             .env("GIT_COMMITTER_NAME", AUTHOR)
             .env("GIT_COMMITTER_EMAIL", AUTHOR_EMAIL)
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
-            .env("GIT_CONFIG_VALUE_0", format!("Host: {}", self.host))
             .args([
                 "-c",
                 "credential.helper=",
@@ -517,18 +560,51 @@ impl GitClient {
             ])
             .args(["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=5"])
             .args(["-c", &format!("core.hooksPath={}", empty.display())]);
-        if matches!(
+        let authenticating = matches!(
             args.first(),
             Some(&("push" | "clone" | "fetch" | "ls-remote"))
-        ) && let Some(secret) = &self.credential
-        {
-            command
-                .env("GIT_CONFIG_COUNT", "2")
-                .env("GIT_CONFIG_KEY_1", "http.extraHeader")
-                .env(
-                    "GIT_CONFIG_VALUE_1",
-                    format!("Authorization: Bearer {secret}"),
-                );
+        );
+        match &self.transport {
+            Transport::Plain => {
+                command
+                    .env("GIT_ALLOW_PROTOCOL", "http")
+                    .env("GIT_CONFIG_COUNT", "1")
+                    .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+                    .env("GIT_CONFIG_VALUE_0", format!("Host: {}", self.host));
+                if authenticating && let Some(secret) = &self.credential {
+                    command
+                        .env("GIT_CONFIG_COUNT", "2")
+                        .env("GIT_CONFIG_KEY_1", "http.extraHeader")
+                        .env(
+                            "GIT_CONFIG_VALUE_1",
+                            format!("Authorization: Bearer {secret}"),
+                        );
+                }
+            }
+            Transport::Https {
+                port,
+                ca_file,
+                resolve,
+            } => {
+                command
+                    .env("GIT_ALLOW_PROTOCOL", "https")
+                    .env("GIT_SSL_CAINFO", ca_file)
+                    .args(["-c", &format!("http.curloptResolve={resolve}")])
+                    .args(["-c", "http.sslVerify=true"])
+                    .args(["-c", "http.proxy="]);
+                if authenticating && let Some(secret) = &self.credential {
+                    let remote = format!("https://{}:{}{}", self.host, port, self.path);
+                    command
+                        .env("GIT_CONFIG_COUNT", "1")
+                        .env("GIT_CONFIG_KEY_0", format!("http.{remote}.extraHeader"))
+                        .env(
+                            "GIT_CONFIG_VALUE_0",
+                            format!("Authorization: Bearer {secret}"),
+                        );
+                } else {
+                    command.env("GIT_CONFIG_COUNT", "0");
+                }
+            }
         }
         if self.repo().exists() {
             command.current_dir(self.repo());
@@ -600,6 +676,29 @@ impl GitClient {
             .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
         assert!(bytes.starts_with(b"PACK"), "{}", path.display());
         base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    /// Fails unless the remote URL, this client's machine files and the
+    /// platform log hold none of the credential.
+    pub fn assert_no_credential_kept(&self, vm: &Vm) {
+        let Some(secret) = &self.credential else {
+            return;
+        };
+        assert!(
+            !self.remote(vm).contains(secret.as_str()),
+            "the remote URL holds the credential"
+        );
+        let files = self.machine.files_holding(secret);
+        assert!(
+            files.is_empty(),
+            "Git machine files hold the credential: {files:?}"
+        );
+        let texts = [("platform log".to_owned(), format!("{:?}", vm.lines()))];
+        let leaks = windows_in(&texts, secret);
+        assert!(
+            leaks.is_empty(),
+            "the platform log holds the credential: {leaks:?}"
+        );
     }
 
     pub fn tip(&self, vm: &Vm, expected: &str) {

@@ -340,6 +340,47 @@ impl Site {
         ("VIBE_CA_FILE", text_of(&self.ca_file))
     }
 
+    /// The requests the site's TLS front saw after its first `from`
+    /// connections; fails unless every new connection completed a TLS
+    /// handshake for `api.<domain>` and sent `Host: api.<domain>:<port>`.
+    pub fn api_requests_since(&self, from: usize, context: &str) -> Vec<crate::tls::SeenRequest> {
+        let front = self
+            .front
+            .as_ref()
+            .unwrap_or_else(|| panic!("{context}: the site has no TLS front"));
+        let seen = front.settled();
+        let fresh = seen.get(from..).unwrap_or_default();
+        assert!(
+            !fresh.is_empty(),
+            "{context}: expected requests through the TLS front\n{}",
+            front.describe()
+        );
+        let name = crate::tls::api_name();
+        assert!(
+            fresh.iter().all(|s| {
+                s.handshake == crate::tls::Handshake::Completed
+                    && s.server_name.as_deref() == Some(name.as_str())
+            }),
+            "{context}: expected every new connection to ask for {name} and complete TLS\n{}",
+            front.describe()
+        );
+        let requests: Vec<crate::tls::SeenRequest> = fresh
+            .iter()
+            .flat_map(|s| crate::tls::requests(&s.received))
+            .collect();
+        let host = format!("{name}:{}", self.port());
+        let hosts: Vec<String> = requests
+            .iter()
+            .flat_map(|r| r.header_values("host"))
+            .collect();
+        assert!(
+            !hosts.is_empty() && hosts.iter().all(|h| h.as_str() == host.as_str()),
+            "{context}: expected Host: {host} through the TLS front, got {hosts:?}\n{}",
+            front.describe()
+        );
+        requests
+    }
+
     /// `--domain <domain> --resolve 127.0.0.1 --port <the front's port>`:
     /// where the tool reaches the installation.
     pub fn place(&self) -> Vec<String> {

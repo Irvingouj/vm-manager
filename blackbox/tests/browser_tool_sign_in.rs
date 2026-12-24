@@ -6,11 +6,19 @@
 //! Signing the tool in").
 //!
 //! Acceptance criteria: "In a real browser, as tests of the gate: ... the
-//! confirmation page of the tool's sign-in".
+//! confirmation page of the tool's sign-in". The signed-in machine then
+//! deploys, clones and pushes its Application over HTTPS using only its
+//! saved sign-in and `VIBE_CA_FILE`.
 
+use std::fs;
 use std::time::Duration;
 
+use blackbox::deploy::{
+    AUTHOR, AUTHOR_EMAIL, DEPLOY_TIMEOUT, Deployed, commit_all, deploy_approved_with_env, git_ok,
+    head, init_repository, source_flags, source_target, tool_path,
+};
 use blackbox::firefox::{self, Firefox};
+use blackbox::project::new_project_in_repository;
 use blackbox::sessions::ADA;
 use blackbox::tool::{Machine, Running};
 use blackbox::tool_sign_ins::{
@@ -86,15 +94,14 @@ fn wait_end(running: Running) -> blackbox::tool::Run {
     running.wait(Duration::from_secs(60))
 }
 
-#[test]
-fn without_a_browser_the_check_code_typed_into_the_page_signs_the_tool_in() {
-    firefox::required();
-    let site = site();
-    let machine = Machine::new();
-    let running = spawn_sign_in(&site, &machine, &["--no-browser", "--json"], &[]);
-    let (address, code) = shown_address_and_code(&site, &running);
+/// Signs `machine` in to the tool as Ada through the real Firefox, using
+/// the check code `vibe sign-in --no-browser` shows, and returns what the
+/// tool printed.
+fn sign_in_with_check_code(site: &Site, machine: &Machine) -> serde_json::Value {
+    let running = spawn_sign_in(site, machine, &["--no-browser", "--json"], &[]);
+    let (address, code) = shown_address_and_code(site, &running);
     let mut browser = site.browser(&[]);
-    to_the_page(&mut browser, &site, &address);
+    to_the_page(&mut browser, site, &address);
     let input = browser.the("form input[name=\"code\"]");
     browser.type_into(&input, &code);
     let confirm = confirm_button(&mut browser);
@@ -110,11 +117,157 @@ fn without_a_browser_the_check_code_typed_into_the_page_signs_the_tool_in() {
         "expected a page saying it is done, not the form again\n{}",
         browser.describe()
     );
-    let run = wait_end(running);
-    let printed = run.ok_json();
-    assert_eq!(printed["user"], ADA, "{}", run.describe());
+    wait_end(running).ok_json()
+}
+
+#[test]
+fn without_a_browser_the_check_code_typed_into_the_page_signs_the_tool_in() {
+    firefox::required();
+    let site = site();
+    let machine = Machine::new();
+    let printed = sign_in_with_check_code(&site, &machine);
+    assert_eq!(printed["user"], ADA, "{}", printed);
     let who = whoami(&site, &machine).ok_json();
     assert_eq!(who["user"], ADA, "expected `vibe whoami` to say Ada: {who}");
+}
+
+#[test]
+fn a_signed_in_builder_clones_and_pushes_her_application_over_https() {
+    firefox::required();
+    assert_ne!(AUTHOR, ADA);
+    let site = site();
+    let machine = Machine::new();
+    let printed = sign_in_with_check_code(&site, &machine);
+    assert_eq!(printed["user"], ADA, "{}", printed);
+    let who = whoami(&site, &machine).ok_json();
+    assert_eq!(who["user"], ADA, "expected `vibe whoami` to say Ada: {who}");
+
+    let app = "https-source";
+    let (ca_name, ca_value) = site.ca_env();
+    let env = [
+        (ca_name, ca_value.as_str()),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ];
+    let path = tool_path(&machine);
+    let run = |args: &[&str]| {
+        let mut all = vec![("PATH", path.as_str())];
+        all.extend_from_slice(&env);
+        machine.run_into_files(args, &all, DEPLOY_TIMEOUT)
+    };
+    let pushes = || run(&["pushes", app, "--json"]).ok_json();
+    let front = site.front.as_ref().expect("the site has a TLS front");
+    let before = front.settled().len();
+
+    let project = new_project_in_repository(&machine, app);
+    init_repository(&project.dir);
+    let first = commit_all(&project.dir, "First version");
+    assert_eq!(
+        git_ok(&project.dir, &["show", "-s", "--format=%an:%cn", "HEAD"]).trim(),
+        format!("{AUTHOR}:{AUTHOR}")
+    );
+    assert_eq!(
+        git_ok(&project.dir, &["show", "-s", "--format=%ae:%ce", "HEAD"]).trim(),
+        format!("{AUTHOR_EMAIL}:{AUTHOR_EMAIL}")
+    );
+    let deployed = Deployed::of(&deploy_approved_with_env(&machine, &project.dir, &[], &env));
+    assert_eq!(deployed.application, app);
+    assert_eq!(deployed.git_commit, first);
+
+    let checkout = machine.cwd().join("checkout");
+    let cloned = run(&["clone", app, checkout.to_str().unwrap(), "--json"]).ok_json();
+    assert_eq!(cloned["application"], app);
+    assert_eq!(cloned["git_commit"], first);
+    assert_eq!(head(&checkout), first);
+    assert_eq!(
+        fs::read_to_string(checkout.join("src/index.ts")).unwrap(),
+        fs::read_to_string(project.dir.join("src/index.ts")).unwrap()
+    );
+
+    let note = "Pushed over HTTPS from the signed-in tool\n";
+    fs::write(checkout.join("push-note.txt"), note).unwrap();
+    let second = commit_all(&checkout, "Publish a note");
+    assert_eq!(head(&checkout), second);
+    assert_eq!(
+        git_ok(&checkout, &["show", "-s", "--format=%an:%cn", "HEAD"]).trim(),
+        format!("{AUTHOR}:{AUTHOR}")
+    );
+    assert_eq!(
+        git_ok(&checkout, &["show", "-s", "--format=%ae:%ce", "HEAD"]).trim(),
+        format!("{AUTHOR_EMAIL}:{AUTHOR_EMAIL}")
+    );
+    let confirmation = source_target(&machine, &checkout, Some(app), &env);
+    let base_push = [
+        "push",
+        app,
+        "--project",
+        checkout.to_str().unwrap(),
+        "--json",
+    ];
+    let assert_consent_required = |args: &[&str]| {
+        let refused = run(args);
+        refused.json_error(3, "source-upload-confirmation-required");
+        let body = refused.json();
+        assert_eq!(
+            body["error"]["confirmation"].as_str(),
+            Some(confirmation.as_str()),
+            "expected the refusal to return the current preview confirmation\n{}",
+            refused.describe()
+        );
+    };
+    assert_consent_required(&base_push);
+    let mut allow_only = base_push.to_vec();
+    allow_only.push("--allow-source-upload");
+    assert_consent_required(&allow_only);
+    let mut confirm_only = base_push.to_vec();
+    confirm_only.push("--confirm-source");
+    confirm_only.push(confirmation.as_str());
+    assert_consent_required(&confirm_only);
+
+    let still_first = pushes();
+    assert_eq!(still_first["application"], app);
+    let rows = still_first["pushes"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{still_first}");
+    assert_eq!(rows[0]["git_commit"], first, "{still_first}");
+    assert_eq!(rows[0]["pushed_by"], ADA, "{still_first}");
+    let refused_checkout = machine.cwd().join("still-first");
+    let refused_clone_args = ["clone", app, refused_checkout.to_str().unwrap(), "--json"];
+    let refused_clone = run(&refused_clone_args).ok_json();
+    assert_eq!(refused_clone["git_commit"], first);
+    assert_eq!(head(&refused_checkout), first);
+    assert!(!refused_checkout.join("push-note.txt").exists());
+
+    let mut approved_push = base_push.to_vec();
+    approved_push.extend_from_slice(&source_flags(&confirmation));
+    let pushed = run(&approved_push).ok_json();
+    assert_eq!(pushed["application"], app);
+    assert_eq!(pushed["git_commit"], second);
+
+    let updated = machine.cwd().join("updated");
+    let again = run(&["clone", app, updated.to_str().unwrap(), "--json"]).ok_json();
+    assert_eq!(again["application"], app);
+    assert_eq!(again["git_commit"], second);
+    assert_eq!(
+        fs::read_to_string(updated.join("push-note.txt")).unwrap(),
+        note
+    );
+
+    let listing = pushes();
+    assert_eq!(listing["application"], app);
+    let rows = listing["pushes"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{listing}");
+    assert_eq!(rows[0]["git_commit"], second, "{listing}");
+    assert_eq!(rows[0]["pushed_by"], ADA, "{listing}");
+    assert_eq!(rows[1]["git_commit"], first, "{listing}");
+    assert_eq!(rows[1]["pushed_by"], ADA, "{listing}");
+
+    let requests = site.api_requests_since(before, "the signed-in tool over HTTPS");
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.line.starts_with("POST /v1/applications/")),
+        "expected the signed-in tool's deploy through the TLS front"
+    );
 }
 
 #[test]
