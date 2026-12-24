@@ -196,6 +196,15 @@ impl DevCleanupGuard {
             .1
     }
 
+    /// Every verified process guard kept by this cleanup owner, with its
+    /// label, for direct readiness checks.
+    pub(super) fn kept(&self) -> Vec<(&'static str, &ProcessHandle)> {
+        self.handles
+            .iter()
+            .map(|(label, handle)| (*label, handle))
+            .collect()
+    }
+
     pub(super) fn all_gone(&self) -> bool {
         self.handles.iter().all(|(_, handle)| !handle.running())
     }

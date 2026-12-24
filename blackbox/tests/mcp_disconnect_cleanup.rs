@@ -31,6 +31,8 @@ mod chain;
 mod cleanup;
 #[path = "mcp_disconnect_cleanup/process.rs"]
 mod process;
+#[path = "mcp_disconnect_cleanup/readiness.rs"]
+mod readiness;
 
 use std::fs;
 use std::fs::File;
@@ -234,6 +236,72 @@ impl GuardDetails<'_> {
             ),
         )
     }
+}
+
+/// Contract timing: "the session ends every owned process group itself
+/// before the session exits." On the first exit-ready observation of the
+/// MCP session's verified pidfd, every owned CLI/guard/nested-process pidfd
+/// must already be exit-ready. This is the check the existing after-exit
+/// wait tests did not make: they let the session exit first and waited up to
+/// 20 seconds for what remained.
+#[test]
+fn a_stopped_checks_owned_processes_are_exit_ready_when_the_mcp_session_exits() {
+    let (_vm, machine) = signed_in();
+    let project = local_project(&machine, "mcp-instant-check", &[]);
+    let records = session_dir(&machine, "instant-check");
+    let mut client = start_client(&machine, &records);
+    let shell = fs::canonicalize("/bin/sh").expect("/bin/sh canonicalizes");
+    let sleep = fs::canonicalize("/bin/sleep").expect("/bin/sleep canonicalizes");
+    let mut guard = KillGuard::new();
+
+    send_check(&mut client, &project.dir);
+    let a = guard.verify_session(client.pid(), &records, &shell, &sleep, None);
+    guard.stop_cli(a);
+    wait::until(
+        "the stopped session's CLI child to be stopped",
+        CLI_STOP_WAIT,
+        POLL,
+        || guard.session(a).cli.stopped().then_some(()),
+    );
+
+    let running = client.close_input();
+    let not_ready = {
+        let session = guard.session(a);
+        let mut owned: Vec<(&'static str, &ProcessHandle)> = vec![
+            ("CLI child", &session.cli),
+            ("node", &session.node),
+            ("child", &session.child),
+        ];
+        if let Some(leader) = &session.guard_leader {
+            owned.push(("guard leader", leader));
+        }
+        readiness::wait_for_mcp_exit_and_probe_owned(&session.mcp, &owned, MCP_EXIT_WAIT)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "could not observe the MCP session's pidfd exit readiness: {error}; {}",
+                    session.state_summary()
+                )
+            })
+    };
+    assert!(
+        not_ready.is_empty(),
+        "when the MCP session first became exit-ready on its pidfd, owned process pidfds were not already exit-ready: {not_ready:?}; {}",
+        guard.session(a).state_summary()
+    );
+
+    let run = running.wait(MCP_EXIT_WAIT);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "expected the MCP session to exit normally after EOF during a stopped check; {}",
+        run.describe()
+    );
+    assert_eq!(
+        run.stdout.lines().count(),
+        1,
+        "expected only the initialized session's reply on stdout; {}",
+        run.describe()
+    );
 }
 
 /// Misinvoking the hidden guard entry in a test-exclusive process group that
@@ -687,6 +755,230 @@ fn eof_ends_a_stopped_dev_commands_private_postgres_and_backends() {
     assert!(
         left.is_empty(),
         "after the stopped `vibe dev` command's MCP session exited on EOF, processes of the local run were still running: {left:#?}; {postgres_summary}"
+    );
+}
+
+/// Contract timing for a stopped local run: at the first exit-ready
+/// observation of the MCP session's verified pidfd, every owned process
+/// pidfd — CLI, guard leaders/same-executable descendants, the private
+/// Postgres postmaster and its backends — must already be exit-ready. The
+/// existing after-exit test allowed up to 20 s after MCP exit; this one does
+/// not wait after the exit observation to pass.
+#[test]
+fn a_stopped_devs_owned_processes_are_exit_ready_when_the_mcp_session_exits() {
+    let local = Local::new();
+    let project = local_project(&local.machine, "mcp-dev-instant", &[]);
+    local.watch(&project.dir);
+    let mut client = Client::local(&local);
+    let mcp_pid = client.pid();
+    let test_pid = std::process::id();
+    let mcp_snapshot = ProcSnapshot::read(mcp_pid, "MCP")
+        .unwrap_or_else(|error| panic!("cannot read the MCP session's /proc snapshot: {error}"));
+    assert_eq!(
+        mcp_snapshot.parent, test_pid,
+        "expected the MCP session ({mcp_pid}) to be a direct child of the test process ({test_pid})"
+    );
+    let mut cleanup = DevCleanupGuard::new();
+    let mcp_handle = open_verified_process(&mcp_snapshot, "MCP").unwrap_or_else(|error| {
+        panic!("cannot open a verified pidfd for the MCP session: {error}")
+    });
+    let mcp_index = cleanup.keep("MCP", mcp_handle);
+
+    let port = free_port();
+    let port_arg = port.to_string();
+    let project_arg = project
+        .dir
+        .to_str()
+        .unwrap_or_else(|| panic!("project path is not UTF-8: {:?}", project.dir));
+    let event = client.ok("vibe_dev", &["--project", project_arg, "--port", &port_arg]);
+    assert_eq!(event["event"], "listening");
+    assert!(
+        port_open(port),
+        "expected `vibe dev` to listen on port {port}"
+    );
+
+    let mcp_exe = mcp_snapshot.exe.as_path();
+    let cli_snapshot = wait::within(PROCESS_APPEAR_WAIT, POLL, || {
+        find_mcp_cli_child(mcp_pid, mcp_exe, project_arg, &port_arg)
+    })
+    .unwrap_or_else(|error| {
+        panic!(
+            "expected the MCP session {mcp_pid} to have one verified direct `vibe dev` CLI child within {PROCESS_APPEAR_WAIT:?}: {error}"
+        )
+    });
+    let cli_args_before = cmdline_args(cli_snapshot.pid)
+        .unwrap_or_else(|error| panic!("cannot read the CLI child's command line: {error}"));
+    let cli_handle = open_verified_process(&cli_snapshot, "CLI child").unwrap_or_else(|error| {
+        panic!(
+            "cannot open a verified pidfd for the CLI child {}: {error}",
+            cli_snapshot.pid
+        )
+    });
+    let cli_args_after = cmdline_args(cli_snapshot.pid)
+        .unwrap_or_else(|error| panic!("cannot re-read the CLI child's command line: {error}"));
+    assert_eq!(
+        cli_args_before, cli_args_after,
+        "the CLI child {} changed its command line while its pidfd was being opened",
+        cli_snapshot.pid
+    );
+    let cli_index = cleanup.keep("CLI child", cli_handle);
+
+    let postgres_bin = local_postgres_bin();
+    let expected_postgres = fs::canonicalize(Path::new(&postgres_bin).join("postgres"))
+        .unwrap_or_else(|error| panic!("cannot canonicalize the harness Postgres binary: {error}"));
+    let postmaster_snapshot = wait::within(PROCESS_APPEAR_WAIT, POLL, || {
+        let postmaster = postmaster_of(&project.dir).ok_or_else(|| {
+            "the project's postmaster.pid does not yet name a listening Postgres".to_owned()
+        })?;
+        let snapshot = ProcSnapshot::read(postmaster.pid, "private Postgres postmaster")?;
+        if snapshot.parent != cli_snapshot.pid {
+            return Err(format!(
+                "private Postgres postmaster {} has parent {}, expected the CLI child {}",
+                snapshot.pid, snapshot.parent, cli_snapshot.pid
+            ));
+        }
+        if snapshot.exe.as_path() != expected_postgres.as_path() {
+            return Err(format!(
+                "private Postgres postmaster {} executes {}, expected {}",
+                snapshot.pid,
+                snapshot.exe.display(),
+                expected_postgres.display()
+            ));
+        }
+        Ok(snapshot)
+    })
+    .unwrap_or_else(|error| {
+        panic!(
+            "expected the private Postgres postmaster of the stopped dev command to be verified within {PROCESS_APPEAR_WAIT:?}: {error}"
+        )
+    });
+    let postmaster_handle =
+        open_verified_process(&postmaster_snapshot, "private Postgres postmaster")
+            .unwrap_or_else(|error| {
+                panic!(
+                    "cannot open a verified pidfd for the private Postgres postmaster {} (PGID {}, SID {}): {error}",
+                    postmaster_snapshot.pid, postmaster_snapshot.group, postmaster_snapshot.session
+                )
+            });
+    cleanup.keep("private Postgres postmaster", postmaster_handle);
+
+    let backends = wait::within(PROCESS_APPEAR_WAIT, POLL, || {
+        open_postgres_backends(&postmaster_snapshot)
+    })
+    .unwrap_or_else(|error| {
+        panic!(
+            "expected the private Postgres postmaster {} (PGID {}, SID {}) to have verified backends within {PROCESS_APPEAR_WAIT:?}: {error}",
+            postmaster_snapshot.pid, postmaster_snapshot.group, postmaster_snapshot.session
+        )
+    });
+    let backend_summary: Vec<String> = backends
+        .iter()
+        .map(|(snapshot, _)| {
+            format!(
+                "pid {} (PGID {}, SID {}, started {}, exe {})",
+                snapshot.pid,
+                snapshot.group,
+                snapshot.session,
+                snapshot.started,
+                snapshot.exe.display()
+            )
+        })
+        .collect();
+    for (_, handle) in backends {
+        cleanup.keep("Postgres backend", handle);
+    }
+
+    let vibe_descendants = wait::within(PROCESS_APPEAR_WAIT, POLL, || {
+        open_same_executable_descendants(mcp_pid, mcp_exe, &[mcp_pid, cli_snapshot.pid])
+    })
+    .unwrap_or_else(|error| {
+        panic!(
+            "failed while opening verified pidfds for descendants of the MCP session's own executable: {error}"
+        )
+    });
+    let descendant_summary: Vec<String> = vibe_descendants
+        .iter()
+        .map(|(snapshot, _)| {
+            format!(
+                "pid {} (PGID {}, SID {})",
+                snapshot.pid, snapshot.group, snapshot.session
+            )
+        })
+        .collect();
+    for (_, handle) in vibe_descendants {
+        cleanup.keep("same-executable descendant", handle);
+    }
+
+    let postgres_summary = format!(
+        "test pid {test_pid} (pgrp {}), MCP pid {mcp_pid} (pgrp {}), CLI pid {} (ppid {}, PGID {}, SID {}), private Postgres postmaster pid {} (ppid {}, PGID {}, SID {}, started {}, exe {}), backends [{}], same-executable descendants [{}], port {port}",
+        ProcStat::read(test_pid).map_or(0, |stat| stat.group),
+        mcp_snapshot.group,
+        cli_snapshot.pid,
+        cli_snapshot.parent,
+        cli_snapshot.group,
+        cli_snapshot.session,
+        postmaster_snapshot.pid,
+        postmaster_snapshot.parent,
+        postmaster_snapshot.group,
+        postmaster_snapshot.session,
+        postmaster_snapshot.started,
+        postmaster_snapshot.exe.display(),
+        backend_summary.join("; "),
+        descendant_summary.join("; "),
+    );
+
+    let cli = cleanup.handle(cli_index);
+    pidfd_send_signal(&cli.pidfd, Signal::STOP).unwrap_or_else(|error| {
+        panic!(
+            "cannot stop the verified CLI child {} with SIGSTOP via its pidfd: {error}; {postgres_summary}",
+            cli_snapshot.pid
+        )
+    });
+    wait::within(CLI_STOP_WAIT, POLL, || {
+        cleanup.handle(cli_index).stopped().then_some(()).ok_or(())
+    })
+    .unwrap_or_else(|()| {
+        panic!(
+            "the verified CLI child {} did not show stopped within {CLI_STOP_WAIT:?}; {postgres_summary}",
+            cli_snapshot.pid
+        )
+    });
+
+    let running = client.close_input();
+    let not_ready = {
+        let mcp = cleanup.handle(mcp_index);
+        let mut owned: Vec<(&'static str, &ProcessHandle)> = Vec::new();
+        for (label, handle) in cleanup.kept() {
+            if label != "MCP" {
+                owned.push((label, handle));
+            }
+        }
+        readiness::wait_for_mcp_exit_and_probe_owned(mcp, &owned, STOPPED_DEV_MCP_EXIT_WAIT)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "could not observe the MCP session's pidfd exit readiness: {error}; {postgres_summary}; {}",
+                    cleanup.state_summary()
+                )
+            })
+    };
+    assert!(
+        not_ready.is_empty(),
+        "when the MCP session first became exit-ready on its pidfd, owned process pidfds were not already exit-ready: {not_ready:?}; {postgres_summary}; {}",
+        cleanup.state_summary()
+    );
+
+    let run = running.wait(STOPPED_DEV_MCP_EXIT_WAIT);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "expected the MCP session to exit normally after EOF during a stopped `vibe dev`; {postgres_summary}\n{}",
+        run.describe()
+    );
+    assert_eq!(
+        run.stdout.lines().count(),
+        2,
+        "expected the initialized session's reply and the dev listening event on stdout; {postgres_summary}\n{}",
+        run.describe()
     );
 }
 

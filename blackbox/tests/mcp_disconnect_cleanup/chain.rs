@@ -5,7 +5,7 @@
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
-use super::process::{ProcSnapshot, ProcessHandle, ProcessId, open_pidfd, read_pid};
+use super::process::{ProcSnapshot, ProcessHandle, open_pidfd, read_pid};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SessionGroups {
@@ -16,7 +16,7 @@ pub(super) struct SessionGroups {
 
 #[derive(Debug)]
 pub(super) struct VerifiedProcesses {
-    pub(super) mcp: ProcessId,
+    pub(super) mcp: ProcessHandle,
     pub(super) cli: ProcessHandle,
     pub(super) node: ProcessHandle,
     pub(super) child: ProcessHandle,
@@ -66,6 +66,7 @@ impl VerifiedProcesses {
 
 /// Pidfds opened for one process chain, before the chain is re-verified.
 struct OpenedPidfds {
+    mcp: OwnedFd,
     cli: OwnedFd,
     node: OwnedFd,
     child: OwnedFd,
@@ -346,6 +347,7 @@ impl<'a> ProcessChain<'a> {
     }
 
     fn open_pidfds(&self) -> Result<OpenedPidfds, String> {
+        let mcp = open_pidfd(self.mcp.pid)?;
         let cli = open_pidfd(self.cli.pid)?;
         let node = open_pidfd(self.node.pid)?;
         let child = open_pidfd(self.child.pid)?;
@@ -354,6 +356,7 @@ impl<'a> ProcessChain<'a> {
             None => None,
         };
         Ok(OpenedPidfds {
+            mcp,
             cli,
             node,
             child,
@@ -390,10 +393,7 @@ impl<'a> ProcessChain<'a> {
             _ => return Err("guard leader handle changed while it was being verified".to_owned()),
         };
         Ok(VerifiedProcesses {
-            mcp: ProcessId {
-                pid: self.mcp.pid,
-                started: self.mcp.started,
-            },
+            mcp: ProcessHandle::verified(&self.mcp, pidfds.mcp),
             cli: ProcessHandle::verified(&self.cli, pidfds.cli),
             node: ProcessHandle::verified(&self.node, pidfds.node),
             child: ProcessHandle::verified(&self.child, pidfds.child),
