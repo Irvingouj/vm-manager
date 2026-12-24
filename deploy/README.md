@@ -272,8 +272,10 @@ identifier is stable across restarts. Contributors get the current HTTPS
 remote from `vibe pushes <name> --json` (`git_url`). Its last segment is
 the immutable Application id. Replace old name-only remotes; the server
 returns 404 for those URLs and for an id that no longer matches the name.
-Use `vibe source-target` before each upload. Require explicit Builder
-approval for both `--allow-source-upload` and `--confirm-source`.
+Use `vibe source-target` before each upload. Get one explicit Builder
+approval for the target and the complete history upload, then pass both
+`--allow-source-upload` and the preview's `--confirm-source <confirmation>`
+value. Data-loss approval is separate.
 
 ### Optional external Git (development setting)
 
@@ -329,8 +331,13 @@ The host controls readership and backups; verify its access policy before
 asking a Builder to approve the complete history. A remote push can
 survive a lost response or a failed deployment. Before retrying with approval, check
 `vibe pushes <name>`, `refs/heads/vibe/<commit>` and `vibe versions <name>`.
-A new invocation can record another push while reusing the matching ref. Never clean up external refs as part of Application
-retention. See ADR 0007 for the transport limits and recovery rules.
+A new invocation can record another push while reusing the matching ref.
+Application expiry removes the local hosted repository and this
+Application's platform push records, including records of external Git
+pushes, before releasing the name. External Git repositories and their
+contents are never cleaned up by Application retention. A backup of `git-data` can
+still contain an expired local repository. See ADR 0007 for the transport
+limits and recovery rules.
 
 ## Storage
 
@@ -458,16 +465,22 @@ and the serving Version afterwards. A previously disabled Application
 remains disabled. Review cancelled Jobs with their owners before scheduling
 new work. An upgrade from own database form 4 to form 5 also covers
 Applications still within retention; the original deadline stays fixed.
+A replacement that reuses a name starts with no old static files, an empty
+hosted Git repository at its own application-id URL, and cannot access old
+private files.
 
 The development default is 30 days. **Downtime and restoring a backup
 do not reset the deadline.** On startup, cleanup can resume immediately.
 At expiry restoration closes. When cleanup claims the Application it
 disables login and clears passwords for its own database roles. An open
 database connection can delay removal. The worker retries after failures
-and releases the name only after removing the own database and Versions
-and isolating linked records. If the name stays reserved, check the
-platform logs and ask the DBA to investigate open sessions, database
-ownership and role permissions. Leave the reserved names and roles intact.
+and releases the name only after removing the own database, Versions,
+static files and staged static pieces, and the local hosted Git repository
+and this Application's platform push records, including records of
+external Git pushes, and isolating linked records. External Git repositories
+and their contents are untouched. If the name stays reserved, check the platform
+logs and ask the DBA to investigate open sessions, database ownership and
+role permissions. Leave the reserved names and roles intact.
 
 Before dropping an own database the worker ships outstanding Change
 history in batches. The installation login needs to connect to that
@@ -485,8 +498,9 @@ rows and sealed Secrets in the platform database. The Operation log follows
 its own policy. Shared Resources and external Git repositories are unchanged.
 Keep isolated files in backups, including hidden Storage directories and
 their extended attributes. Backup copies can still contain data removed
-from the running installation. Protect and expire those copies under your
-backup policy.
+from the running installation, including an expired local hosted Git
+repository in a `git-data` archive. Protect and expire those copies under
+your backup policy.
 
 ## Backing up and restoring
 

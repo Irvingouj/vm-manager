@@ -6075,8 +6075,11 @@ Choices made by the agent for this ticket:
   before creating an Application or publishing anything. Ask the Builder
   to approve sending the whole repository history reachable from the
   selected commit, including deleted files and files outside a project
-  subdirectory. Identify the destination installation, Application and
-  audience (Contributors for hosted source). Send no other refs or objects.
+  subdirectory. One approval covers passing both flags for that upload;
+  `--confirm-source` is the confirmation value returned by the preview,
+  not an additional approval request. Identify the destination
+  installation, Application and audience (Contributors for hosted source).
+  Send no other refs or objects.
   This applies at the repository root too. Neither `--allow-data-loss` nor
   `--allow-source-upload` answers the other question.
 - `vibe deploy` keeps the existing local checks, including the data-loss
@@ -6409,11 +6412,22 @@ The interface below was chosen by the agent. As in #51, removing the
 address from service immediately (ADR 0016) leaves the name reserved.
 
 - `vibe delete [--json] <application> [--confirm <application>]` is a
-  Builder command. Its help and its refusal tell the Coding agent to ask
-  the Builder first and supply the matching name only with their explicit
-  agreement. Missing or different confirmation leaves everything intact
-  (exit 3, `confirmation-required`, naming the Application, immediate
-  stop and permanent loss after retention). Never infer consent.
+  Builder command. Its long help, shared with the MCP delete tool, and its
+  refusal tell the Coding agent to ask the Builder first and supply the
+  exact matching name with --confirm only after explicit agreement for that
+  invocation; the existing first sentence "Delete an Application. Ask the
+  Builder first." stays, followed by the every-invocation requirement.
+  Missing or different confirmation leaves everything intact (exit 3,
+  `confirmation-required`, naming the Application, immediate stop and
+  permanent loss after retention). Never infer consent. The shared help
+  also says only a Platform administrator can restore the Application with
+  `vibe admin restore <application>` before the 30-day retention period
+  ends, that restoration is unavailable through MCP, and that after 30
+  days cleanup permanently removes the own database, Versions, static files
+  and staged pieces, and the local hosted Git repository and its push
+  records, including platform records of external Git pushes. External Git
+  repositories themselves are untouched. Backups may still contain copies
+  made before removal.
 - `POST /v1/applications/<name>/delete` takes `{"confirm":"<name>"}`.
   Check Contributor standing, including current Group membership, before
   revealing confirmation errors and again under the write lock. Administrator
