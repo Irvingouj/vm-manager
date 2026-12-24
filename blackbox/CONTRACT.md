@@ -5969,6 +5969,16 @@ darwin-arm64 and win32-x64. These are packaging targets, not support claims.
 Use no install scripts or downloads. Keep npm offline with disposable home,
 configuration and cache, without credentials.
 
+Only the private launcher declares `engines.node` as
+`^22.15.0 || >=23.11.0`. This conservative cross-platform range covers
+the POSIX `process.execve` requirement. Windows uses a child process.
+If `process.execve` is not a function on POSIX, exit 1 before running
+the native program, leave stdout empty and identify the required API and
+Node range on stderr with a single `vibe:` prefix. The Linux `npm_tool`
+test needs this API to exercise the real launcher. If it is unavailable,
+fail explicitly with the test prerequisite and how to select a suitable
+Node on `PATH`. Keep the project and SDK's general Node requirement.
+
 In an empty disposable project (including spaces and non-ASCII characters),
 one offline npm install of both local archives with scripts disabled gives
 a working `node_modules/.bin/vibe`. Forward arguments literally, inherit
