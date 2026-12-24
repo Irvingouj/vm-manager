@@ -100,6 +100,12 @@ pub struct Machine {
     root: PathBuf,
     home: PathBuf,
     config_home: ConfigHome,
+    settings: Box<CommandSettings>,
+}
+
+#[derive(Default)]
+struct CommandSettings {
+    installed_tool: Option<PathBuf>,
     umask: Option<String>,
 }
 
@@ -110,6 +116,11 @@ impl Default for Machine {
 }
 
 impl Machine {
+    /// Run subsequent commands on this machine through the installed launcher.
+    pub fn use_installed_tool(&mut self, shim: PathBuf) {
+        self.settings.installed_tool = Some(shim);
+    }
+
     /// A machine whose `XDG_CONFIG_HOME` is an absolute path.
     pub fn new() -> Self {
         Self::with_config_home(ConfigHome::Absolute)
@@ -129,14 +140,14 @@ impl Machine {
             root,
             home,
             config_home,
-            umask: None,
+            settings: Box::default(),
         }
     }
 
     /// Runs every command under this umask (`000`, say), through `sh`.
     #[must_use]
     pub fn umask(mut self, umask: &str) -> Self {
-        self.umask = Some(umask.to_owned());
+        self.settings.umask = Some(umask.to_owned());
         self
     }
 
@@ -467,13 +478,18 @@ impl Machine {
     }
 
     fn command(&self, args: &[&str], env: &[(&str, &str)], broken: Option<Broken>) -> Command {
+        let tool = match self.settings.installed_tool.as_deref() {
+            Some(shim) => shim,
+            None => vm_binary(),
+        };
         let close = broken.map_or("", Broken::redirections);
-        let mut command = if self.umask.is_none() && close.is_empty() {
-            let mut command = Command::new(vm_binary());
+        let mut command = if self.settings.umask.is_none() && close.is_empty() {
+            let mut command = Command::new(tool);
             command.args(args);
             command
         } else {
             let umask = self
+                .settings
                 .umask
                 .as_ref()
                 .map_or_else(String::new, |u| format!("umask {u} && "));
@@ -481,7 +497,7 @@ impl Machine {
             command
                 .arg("-c")
                 .arg(format!("{umask}exec \"$0\" \"$@\"{close}"))
-                .arg(vm_binary())
+                .arg(tool)
                 .args(args);
             command
         };

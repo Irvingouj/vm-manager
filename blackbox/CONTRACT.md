@@ -6006,7 +6006,7 @@ run `node scripts/npm-tool/local-loop.mjs INSTALL PG_BIN MODULES`.
 dependencies already available on this host. Use no downloads or install
 hooks. Fail clearly if a prerequisite is missing. Use only the installed
 `INSTALL/node_modules/.bin/vibe` (its npm shim on Windows), never a global
-command or the original build, for all five calls:
+command or the original build, for all eight calls:
 
 1. Create a starter Application in a fresh temporary path with spaces and
    Unicode. Use its bundled SDK and the supplied dependencies.
@@ -6014,6 +6014,21 @@ command or the original build, for all five calls:
    and distinct request IDs with the same initialized database.
 3. Run `local reset`, verify the database was recreated, then request `/`
    again and check the greeting.
+4. In the same disposable Application, set `request-cpu` to 100 ms and
+   run three more `request --json` commands as `outsider`. A finite busy
+   handler must return 500 with `x-vm-limit: cpu` and one `cpu` limit
+   record. A timer wait lasting longer than the budget and a healthy
+   follow-up must each return their expected 200 body with no limit.
+   Keep the reset database throughout. These separate commands check
+   recovery across local runs, without asserting engine process reuse.
+   The budget and 30-second command timeout were chosen by the agent.
+
+On Linux also start one installed `vibe dev` and choose `outsider` in
+the browser. Repeat `/busy`, `/wait` and `/healthy` on that listener
+under the same budget. Check the CPU refusal by status and header,
+both successful bodies and the absence of a limit header on success.
+Stop the service with SIGINT, require exit zero and check for surviving
+processes. This checks continuity of the service only.
 
 Check for a stopped Postgres after each run. Remove the trial's scratch
 and project directories on success and failure. The Linux rig also checks

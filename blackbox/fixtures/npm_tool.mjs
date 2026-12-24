@@ -276,7 +276,14 @@ function unavailable(reason, environment = env) {
 
 writeFileSync("unsupported.cjs", `Object.defineProperty(process, "arch", {value:"s390x"})`);
 unavailable(/unsupported|s390x/i, { ...env, NODE_OPTIONS: "--require=./unsupported.cjs" });
-writeFileSync(join(native, "package.json"), JSON.stringify({ ...pkg, version: "999.999.999" }));
+const nativeManifest = join(native, "package.json");
+renameSync(nativeManifest, "installed-manifest");
+writeFileSync(nativeManifest, JSON.stringify({ ...pkg, version: "999.999.999" }));
 unavailable(/version|mismatch|999\.999\.999/i);
 renameSync(native, "removed");
 unavailable(/missing|not (found|installed)|cannot find|tool-linux-x64/i);
+
+// Leave the original offline installation for the rig's subsequent commands.
+renameSync("removed", native);
+renameSync("installed-manifest", nativeManifest);
+renameSync("installed", join(native, program));
