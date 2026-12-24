@@ -15,7 +15,7 @@ started or inspected for this assessment.
 | --- | --- | --- | --- |
 | `x86_64-unknown-linux-gnu` | `ubuntu-22.04` builds the release tool and checks that the newest required glibc symbol is at most 2.35. | Debug tool, private npm installation, real local requests and Postgres 18.6. | Release build, glibc floor on an older host, published npm installation. |
 | `aarch64-apple-darwin` | `macos-15` builds and tries the archive. [ADR 0024](../adr/0024-each-applications-code-runs-in-a-process-of-its-own.md) records a successful request in [rehearsal 46555053777](https://github.com/Irvingouj/vm-manager/actions/runs/46555053777). | Offline dependency resolution and [simulated Darwin npm packaging and selection on Linux](#darwin-arm64-package-selection-on-linux). | This revision on a Mac, native npm installation, complete local loop, CPU enforcement and cleanup. No Intel Mac release target. |
-| `x86_64-pc-windows-msvc` | The private npm fixture names this target. The release matrix omits it. Both engine IPC endpoints reject non-Unix operation. | Offline dependency resolution only. | Native build, installation, standard-user operation, path fallback, process cleanup and CPU enforcement. |
+| `x86_64-pc-windows-msvc` | The private npm fixture names this target. The release matrix omits it. Both engine IPC endpoints reject non-Unix operation. | Offline dependency resolution and [Linux simulation of private package selection](#windows-x64-package-selection-on-linux). | Native build, `vibe.exe` execution, npm `.cmd`/`.ps1` shims, Windows ACLs, standard-user operation, path fallback, process cleanup and CPU enforcement. |
 
 **Read from source.** The [release workflow](../../.github/workflows/release.yml)
 runs on version tags or manual dispatch. Its tool jobs build with `--locked`,
@@ -530,3 +530,118 @@ private fixtures. Apple tar, APFS case and Unicode behavior, extended
 attributes, quarantine and Gatekeeper, Mach-O loading, real macOS npm
 permissions, Postgres, CPU limits and cleanup still need a native Apple
 silicon run. No public registry or release binary was tested.
+
+## Windows x64 package selection on Linux
+
+**Verified on Linux x64 glibc starting at `0732eb53`, with Node 26.15.1,
+npm 11.21.3 and private fixture version 0.1.10.** These are simulations
+of the Windows target on Linux, not native Windows results.
+
+### Package layout and manifest
+
+Running the unmodified [packer](../../scripts/npm-tool/pack.mjs) with a
+local CommonJS preload that replaced `process.platform`, `process.arch`
+and `process.execPath` (to reach a disposable `node_modules/npm/bin/npm-cli.js`)
+produced both archives. The native fixture was an executable POSIX shell
+script named `vibe.exe` that printed the version; no PE image was used.
+The Windows CLI branch in the packer ran the Linux npm executable.
+
+- `native.tgz` contained exactly `package/LICENSE`,
+  `package/THIRD-PARTY-LICENSES`, `package/package.json` and
+  `package/vibe.exe`. Its manifest was:
+
+  ```json
+  {"name":"@vibe-local/tool-win32-x64","version":"0.1.10","private":true,"os":["win32"],"cpu":["x64"]}
+  ```
+
+  It had no `libc`, `bin` or `engines`. The Linux fixture supplied the
+  archive modes `0755` for `vibe.exe` and `0644` for the other files;
+  those modes say nothing about Windows ACLs or executable permissions.
+
+- `tool.tgz` had the wrapper's `bin: {"vibe":"vibe.mjs"}`, `engines.node:
+  "^22.15.0 || >=23.11.0"` and exact optional dependencies on all three
+  private native packages. The wrapper manifest matched the Linux pack
+  run. The native package has no `bin`, so only the wrapper supplies
+  the installed command entry.
+
+### Unlocked loopback selection and installed files
+
+With a fresh HOME, cache and project containing only `{"private":true}`,
+each install ran with `--ignore-scripts --no-audit --no-fund
+--no-update-notifier --no-package-lock --fetch-retries=0
+--fetch-timeout=5000`, no inherited proxy or credentials, and only the
+local `tool.tgz` on the command line. A disposable HTTP server bound to
+`127.0.0.1:0` served metadata for all three targets and local native
+archives for the Windows and Linux targets. A preload restricted npm's
+TCP connections to that numeric host and port; no unexpected requests
+were observed. Each install was repeated under umask `022` and `077`.
+
+| `--os` / `--cpu` | umask | Metadata GETs | Only native archive GET | Installed native files | Linux `.bin` entries |
+| --- | --- | --- | --- | --- | --- |
+| `win32` / `x64` | `022` | Darwin, Linux, Windows | `/tool-win32-x64.tgz` | `LICENSE`, `THIRD-PARTY-LICENSES`, `package.json`, `vibe.exe` | `vibe` only |
+| `win32` / `x64` | `077` | Darwin, Linux, Windows | `/tool-win32-x64.tgz` | same | `vibe` only |
+| `linux` / `x64` | `022` | Darwin, Linux, Windows | `/tool-linux-x64.tgz` | `LICENSE`, `THIRD-PARTY-LICENSES`, `package.json`, `vibe` | `vibe` only |
+| `linux` / `x64` | `077` | Darwin, Linux, Windows | `/tool-linux-x64.tgz` | same | `vibe` only |
+
+Each result contained only the wrapper and the selected native package
+under `node_modules/@vibe-local`. npm fetched one native archive per
+install, despite requesting metadata for every optional candidate. No
+package lockfile was written. Installed wrapper/native/license modes
+were `0755`/`0755`/`0644` under `022` and `0700`/`0700`/`0600` under
+`077` on Linux.
+
+### Shim and launch boundaries
+
+**Verified on Linux, not Windows:** `node_modules/.bin` contained only
+the symlink `vibe` to `@vibe-local/tool/vibe.mjs`; it contained no
+`vibe.cmd`, `vibe.ps1` or separate `vibe` executable. npm's `bin-links` chooses
+shim behavior from npm's actual host platform, not from `--os`. In the
+local npm 11.21.3 source, `node_modules/bin-links/lib/is-windows.js`
+checks `process.platform === "win32"`, and `shim-bin.js` passes the
+wrapper's bin target to `cmd-shim` for the base name plus `.cmd` and
+`.ps1` on Windows. That Windows shim generation and execution were not
+run here.
+
+**Simulation only:** running the installed wrapper through Node with a
+preload setting `process.platform="win32"` and `process.arch="x64"`
+selected `@vibe-local/tool-win32-x64`, found its `vibe.exe`, and entered
+the `spawnSync` branch; the POSIX shell fixture then printed
+`vibe 0.1.10`. This confirms manifest lookup and branch selection against
+the fixture, not loading a Windows PE executable or preserving Windows
+child-process behavior.
+
+**Not verified.** Native `vibe.exe` loading and arguments, Windows npm
+`vibe`/`vibe.cmd`/`vibe.ps1` generation and invocation, PowerShell
+execution policy, Windows ACLs and executable semantics, drive-letter
+and Unicode paths, junctions, console signals, child cleanup, native
+Windows Node's bundled-npm path, and the Windows Postgres and local
+Application loop all still require a real Windows run. No public registry
+or Windows release binary was used.
+
+### Repeat on Linux
+
+1. Use Node 26.15.1/npm 11.21.3 and disposable fixture directories. Make
+   a trusted `vibe.exe` shell stand-in that prints `vibe 0.1.10`, with
+   `LICENSE` and `THIRD-PARTY-LICENSES`; make an equivalent `vibe` input
+   for the Linux control. Run the unmodified packer with a preload that
+   sets `platform` to `win32` and `arch` to `x64` for the Windows target.
+   If exercising its Windows CLI selection, point `process.execPath` at
+   a disposable node path next to a bundled `npm/bin/npm-cli.js`; this
+   remains Linux npm. Pack Linux without the preload.
+2. Inspect the archives with `bsdtar -tzf` and the manifests, then start a
+   fresh loopback HTTP registry for each installation. Return candidate
+   metadata for `tool-darwin-arm64`, `tool-linux-x64` and
+   `tool-win32-x64`, but log every request and serve the Windows and
+   Linux archives without matching the registry host to the requested
+   target. Reject non-GETs, credentials and unknown paths.
+3. Start each project with only `{"private":true}`. Use a clean HOME,
+   cache and user/global npmrc paths, no proxy variables, and a preload
+   guard that only permits a socket to `127.0.0.1` on the bound port.
+   Install the local `tool.tgz` with the flags above and `--os=win32
+   --cpu=x64`; repeat with `--os=linux --cpu=x64`. Repeat both under umask
+   `022` and `077`. Assert the three metadata names, the single matching
+   archive GET, no lockfile, exact installed file sets, symlink target,
+   and modes. Verify no `.cmd`/`.ps1` exists on Linux. Only then run a
+   simulated `win32` wrapper preload if checking the `vibe.exe` selection
+   branch; keep it separate from native Windows claims. Remove the
+   disposable registry, homes, projects and archives.
