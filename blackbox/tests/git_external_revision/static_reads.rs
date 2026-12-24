@@ -79,6 +79,425 @@ fn a_static_file_beneath_a_linked_directory_after_checking_refuses_put() {
     run_static_read_case(Change::DirectorySymlink);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_static_file_grown_after_the_folder_walk_is_refused_as_project_file() {
+    walk::run_walk_change_case("grow", LONGER);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_static_file_shrunk_after_the_folder_walk_is_refused_as_project_file() {
+    walk::run_walk_change_case("shrink", SHORTER);
+}
+
+#[cfg(target_os = "linux")]
+mod walk {
+    use std::fs;
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::fd::OwnedFd;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use blackbox::deploy::deploy_args;
+    use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+    use rustix::io::Errno;
+
+    use super::*;
+
+    const INOTIFY_FIRST: &str = "a-first.txt";
+    const INOTIFY_TARGET: &str = "z-target.txt";
+    const INOTIFY_MIDDLE_COUNT: usize = 10;
+    const INOTIFY_MIDDLE_BYTES: usize = 64 * 1024;
+    const MAX_WALK_EVENTS: usize = 64;
+    const WALK_BOUND: Duration = Duration::from_secs(25);
+    const MAX_WALK_ATTEMPTS: usize = 3;
+    const WALK_ORIGINAL: &[u8] = b"short\noriginal-tail\n";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum InotifyEvent {
+        FirstAccess,
+        TargetModify,
+        TargetOpen,
+        Overflow,
+        Ambiguous,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum WalkPhase {
+        BeforeFirstAccess,
+        FirstAccessSeen,
+        Mutated,
+        ModifySeen,
+        Hit,
+        Miss(&'static str),
+    }
+
+    fn advance(phase: &mut WalkPhase, event: InotifyEvent) {
+        if matches!(phase, WalkPhase::Hit | WalkPhase::Miss(_)) {
+            return;
+        }
+        let current = *phase;
+        *phase = match (current, event) {
+            (_, InotifyEvent::Overflow) => WalkPhase::Miss("inotify queue overflow"),
+            (_, InotifyEvent::Ambiguous) => WalkPhase::Miss("ambiguous target event"),
+            (WalkPhase::BeforeFirstAccess, InotifyEvent::FirstAccess) => WalkPhase::FirstAccessSeen,
+            (WalkPhase::FirstAccessSeen, InotifyEvent::TargetModify) => {
+                WalkPhase::Miss("target modified before the test's mutation")
+            }
+            (WalkPhase::Mutated, InotifyEvent::TargetModify) => WalkPhase::ModifySeen,
+            (WalkPhase::ModifySeen, InotifyEvent::TargetModify) => WalkPhase::ModifySeen,
+            (WalkPhase::BeforeFirstAccess, InotifyEvent::TargetModify) => {
+                WalkPhase::Miss("target modified before first file access")
+            }
+            (WalkPhase::ModifySeen, InotifyEvent::TargetOpen) => WalkPhase::Hit,
+            (WalkPhase::Mutated, InotifyEvent::TargetOpen) => {
+                WalkPhase::Miss("target opened before the mutation's IN_MODIFY")
+            }
+            (WalkPhase::FirstAccessSeen, InotifyEvent::TargetOpen) => {
+                WalkPhase::Miss("target opened before the test's mutation")
+            }
+            (WalkPhase::BeforeFirstAccess, InotifyEvent::TargetOpen) => {
+                WalkPhase::Miss("target opened before first file access")
+            }
+            (
+                WalkPhase::FirstAccessSeen | WalkPhase::Mutated | WalkPhase::ModifySeen,
+                InotifyEvent::FirstAccess,
+            ) => current,
+            _ => WalkPhase::Miss("unexpected inotify event order"),
+        };
+    }
+
+    fn drain_inotify(
+        inotify: &OwnedFd,
+        first_wd: i32,
+        target_wd: i32,
+        phase: &mut WalkPhase,
+        count: &mut usize,
+    ) {
+        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+        let mut reader = inotify::Reader::new(inotify, &mut buf);
+        loop {
+            match reader.next() {
+                Ok(event) => {
+                    *count += 1;
+                    if *count > MAX_WALK_EVENTS {
+                        *phase = WalkPhase::Miss("inotify event bound exceeded");
+                        break;
+                    }
+                    let wd = event.wd();
+                    let flags = event.events();
+                    if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
+                        advance(phase, InotifyEvent::Overflow);
+                    } else if wd == first_wd && flags.contains(ReadFlags::ACCESS) {
+                        advance(phase, InotifyEvent::FirstAccess);
+                    } else if wd == target_wd {
+                        let modify = flags.contains(ReadFlags::MODIFY);
+                        let open = flags.contains(ReadFlags::OPEN);
+                        let event = if modify && open {
+                            InotifyEvent::Ambiguous
+                        } else if modify {
+                            InotifyEvent::TargetModify
+                        } else if open {
+                            InotifyEvent::TargetOpen
+                        } else {
+                            continue;
+                        };
+                        advance(phase, event);
+                    }
+                    if matches!(phase, WalkPhase::Miss(_)) {
+                        break;
+                    }
+                }
+                Err(Errno::INTR) => continue,
+                Err(error) if error == Errno::AGAIN || error == Errno::WOULDBLOCK => break,
+                Err(_) => {
+                    *phase = WalkPhase::Miss("inotify read failed");
+                    break;
+                }
+            }
+        }
+    }
+
+    struct WatchQueue {
+        inotify: OwnedFd,
+        first_wd: i32,
+        target_wd: i32,
+        phase: WalkPhase,
+        events: usize,
+    }
+
+    impl WatchQueue {
+        fn open(first: &Path, target: &Path) -> Self {
+            let inotify = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
+            let first_wd = inotify::add_watch(&inotify, first, WatchFlags::ACCESS).unwrap();
+            let target_wd =
+                inotify::add_watch(&inotify, target, WatchFlags::MODIFY | WatchFlags::OPEN)
+                    .unwrap();
+            assert_ne!(first_wd, target_wd, "duplicate watch descriptor");
+            Self {
+                inotify,
+                first_wd,
+                target_wd,
+                phase: WalkPhase::BeforeFirstAccess,
+                events: 0,
+            }
+        }
+
+        fn drain(&mut self) {
+            let Self {
+                inotify,
+                first_wd,
+                target_wd,
+                phase,
+                events,
+            } = self;
+            drain_inotify(inotify, *first_wd, *target_wd, phase, events);
+        }
+
+        fn wait_for_first(&mut self, within: Duration) -> Result<(), String> {
+            let last = blackbox::wait::poll_until(
+                within,
+                Duration::from_millis(1),
+                || {
+                    self.drain();
+                    self.phase
+                },
+                |phase| *phase != WalkPhase::BeforeFirstAccess,
+            );
+            match last {
+                WalkPhase::FirstAccessSeen => Ok(()),
+                WalkPhase::Miss(reason) => Err(reason.to_owned()),
+                other => Err(format!(
+                    "the first file was not read within the bound: {other:?}"
+                )),
+            }
+        }
+    }
+
+    struct WalkHit {
+        vm: Vm,
+        run: Run,
+        events: Vec<Value>,
+        id: i64,
+    }
+
+    pub(super) fn run_walk_change_case(mode: &str, changed: &[u8]) {
+        assert_eq!(ORIGINAL.len(), SAME_LENGTH.len());
+        assert!(LONGER.len() > ORIGINAL.len());
+        assert!(SHORTER.len() < ORIGINAL.len());
+        assert!(WALK_ORIGINAL.starts_with(SHORTER));
+        assert!(LONGER.len() > WALK_ORIGINAL.len());
+        let files = inotify_files();
+        let mut names: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+        let expected = names.clone();
+        names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        assert_eq!(
+            names, expected,
+            "the fixture's files must be in bytewise order"
+        );
+        assert_eq!(names.first().copied(), Some(INOTIFY_FIRST));
+        assert_eq!(names.last().copied(), Some(INOTIFY_TARGET));
+        let mut misses = Vec::new();
+        for attempt in 1..=MAX_WALK_ATTEMPTS {
+            match run_walk_attempt(mode, changed, attempt, &files) {
+                Ok(hit) => {
+                    assert_walk_hit(mode, changed, hit);
+                    return;
+                }
+                Err(reason) => misses.push(format!("attempt {attempt}: {reason}")),
+            }
+        }
+        panic!(
+            "no confirmed inotify fixture hit in {MAX_WALK_ATTEMPTS} attempts: {}",
+            misses.join("; ")
+        );
+    }
+
+    fn inotify_files() -> Vec<File> {
+        let mut files = vec![File::new(INOTIFY_FIRST, "first file\n")];
+        for index in 0..INOTIFY_MIDDLE_COUNT {
+            files.push(File::new(
+                &format!("m-{index:03}.txt"),
+                static_files::pattern(INOTIFY_MIDDLE_BYTES + index),
+            ));
+        }
+        files.push(File::new(INOTIFY_TARGET, WALK_ORIGINAL));
+        files
+    }
+
+    fn mutate_walk_target(target: &mut fs::File, mode: &str, changed: &[u8]) {
+        match mode {
+            "grow" => {
+                target.seek(SeekFrom::Start(0)).unwrap();
+                target.write_all(changed).unwrap();
+            }
+            "shrink" => {
+                target.set_len(changed.len() as u64).unwrap();
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn run_walk_attempt(
+        mode: &str,
+        changed: &[u8],
+        attempt: usize,
+        files: &[File],
+    ) -> Result<WalkHit, String> {
+        let vm = admin::start();
+        let id = {
+            let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+            let created = owner.create_application(APP).expect_status(201).json();
+            created["application_id"].as_i64().unwrap()
+        };
+        let project = static_project(
+            &format!("static-walk-{mode}-{attempt}"),
+            APP,
+            Some(STATIC_PUBLIC),
+            files,
+        );
+        let first_path = project.dir.join("public").join(INOTIFY_FIRST);
+        let target_path = project.dir.join("public").join(INOTIFY_TARGET);
+        // Open the writable handle before adding watches and never reopen the
+        // target: our mutation must produce IN_MODIFY, not IN_OPEN.
+        let mut target_file = fs::OpenOptions::new()
+            .write(true)
+            .open(&target_path)
+            .unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        for entry in fs::read_dir(project.dir.join("public")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() && path != target_path {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+            }
+        }
+        target_file.set_modified(old).unwrap();
+        git_ok(&project.dir, &["update-index", "--refresh"]);
+        let authorization = Arc::new(OnceLock::new());
+        let (paused, _reached) = sync_channel(1);
+        let (_release, resume) = sync_channel(1);
+        let trace = StaticRelay {
+            authorization: Arc::clone(&authorization),
+            pause: Pause::Never,
+            paused,
+            resume,
+        };
+        let (proxy, machine, captured) = relay(&vm, Relay::Static(trace));
+        let consent = source_target(&machine, &project.dir, None, &[]);
+        let credential = machine.kept_credential(&vm);
+        assert!(authorization.set(format!("Bearer {credential}")).is_ok());
+        let mut queue = WatchQueue::open(&first_path, &target_path);
+        let dir = project.dir.to_str().unwrap().to_owned();
+        let flags = approved(&consent);
+        let args = deploy_args(&dir, &flags);
+        let path = tool_path(&machine);
+        let cwd = machine.cwd();
+        let mut running = machine.spawn_into_files(&cwd, &args, &[("PATH", &path)]);
+        let deadline = Instant::now() + WALK_BOUND;
+        queue.wait_for_first(deadline.saturating_duration_since(Instant::now()))?;
+        mutate_walk_target(&mut target_file, mode, changed);
+        queue.phase = WalkPhase::Mutated;
+        let left = deadline.saturating_duration_since(Instant::now());
+        let (last_phase, _ended) = blackbox::wait::poll_until(
+            left,
+            Duration::from_millis(1),
+            || {
+                queue.drain();
+                (queue.phase, running.has_ended())
+            },
+            |(phase, ended)| matches!(phase, WalkPhase::Hit | WalkPhase::Miss(_)) || *ended,
+        );
+        queue.phase = last_phase;
+        if let WalkPhase::Miss(reason) = queue.phase {
+            return Err(reason.to_owned());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        let run = running.wait(left.max(Duration::from_millis(1)));
+        if queue.phase != WalkPhase::Hit {
+            queue.drain();
+        }
+        if let WalkPhase::Miss(reason) = queue.phase {
+            return Err(reason.to_owned());
+        }
+        if queue.phase != WalkPhase::Hit {
+            return Err("insufficient evidence: missing a target IN_MODIFY or IN_OPEN".to_owned());
+        }
+        assert!(
+            queue.events <= MAX_WALK_EVENTS,
+            "inotify event count exceeded the bound"
+        );
+        drop(proxy);
+        let events: Vec<Value> = captured.try_iter().collect();
+        Ok(WalkHit {
+            vm,
+            run,
+            events,
+            id,
+        })
+    }
+
+    fn assert_walk_hit(mode: &str, changed: &[u8], hit: WalkHit) {
+        let WalkHit {
+            vm,
+            run,
+            events,
+            id,
+        } = hit;
+        let message = run.json_error(1, "project-file");
+        assert_preparation_change_message(&message, INOTIFY_TARGET);
+        assert!(
+            events.is_empty(),
+            "{mode}: expected no Source publication, static PUT or Version, got {events:?}\n{}",
+            run.describe()
+        );
+        let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+        let current = owner.application(APP);
+        assert_eq!(
+            current["application_id"], id,
+            "{mode}: the existing Application was replaced"
+        );
+        assert!(
+            owner.versions(APP).is_empty(),
+            "{mode}: a Version was stored"
+        );
+        let pushes = owner.get(PUSHES).expect_status(200).json();
+        assert_eq!(
+            pushes["pushes"],
+            json!([]),
+            "{mode}: a push was recorded: {pushes}"
+        );
+        let original = File::new(INOTIFY_TARGET, WALK_ORIGINAL);
+        let changed_file = File::new(INOTIFY_TARGET, changed);
+        let missing =
+            static_files::missing_of(&owner, APP, &[original.clone(), changed_file.clone()]);
+        assert_eq!(
+            missing,
+            vec![original.sha256(), changed_file.sha256()],
+            "{mode}: a static file was stored on the installation"
+        );
+    }
+
+    fn assert_preparation_change_message(message: &str, path: &str) {
+        assert!(
+            message.contains(path),
+            "expected the message to name {path:?}, got {message:?}"
+        );
+        let words = message.to_lowercase();
+        let says_changed_after_check = words.contains("chang") && words.contains("check");
+        let says_size = words.contains("size") || words.contains("byte");
+        assert!(
+            says_changed_after_check || says_size,
+            "expected the message to say the file changed after the folder walk, got {message:?}"
+        );
+    }
+}
+
 fn run_static_read_case(change: Change) {
     assert_eq!(ORIGINAL.len(), SAME_LENGTH.len());
     assert!(LONGER.len() > ORIGINAL.len());

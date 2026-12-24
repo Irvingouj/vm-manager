@@ -449,6 +449,9 @@ pub(super) struct Statics {
     /// The project root the files sit beneath.
     root: PathBuf,
     files: Vec<Carried>,
+    /// The files with distinct digests, as indices into `files`, in
+    /// first-occurrence order.
+    unique: Vec<usize>,
     source: StaticSource,
 }
 
@@ -458,6 +461,13 @@ struct Carried {
     beneath: PathBuf,
     digest: crate::static_site::Digest,
     size: u64,
+}
+
+impl Statics {
+    /// The files with distinct digests, in first-occurrence order.
+    fn unique_files(&self) -> impl Iterator<Item = &Carried> {
+        self.unique.iter().filter_map(|at| self.files.get(*at))
+    }
 }
 
 /// The outer fallback of the sending stage: every request and local step
@@ -474,21 +484,15 @@ fn sending_fallback(ready: &Ready) -> Duration {
     total = total.saturating_add(request);
     if let Some(statics) = &ready.statics {
         // Files with the same digest are one unique file, sent once.
-        let unique: BTreeSet<&str> = statics
-            .files
-            .iter()
-            .map(|file| file.digest.as_str())
-            .collect();
-        let files = u32::try_from(unique.len()).unwrap_or(u32::MAX);
-        if files > 0 {
-            let most = u32::try_from(crate::static_site::MAX_FILES).unwrap_or(u32::MAX);
-            let groups = files.saturating_add(most).saturating_sub(1) / most;
-            total = total.saturating_add(request.saturating_mul(groups));
-            let each = super::static_folder::READ_TIMEOUT
-                .saturating_add(client::CONNECT_TIMEOUT)
-                .saturating_add(SEND_TIMEOUT);
-            total = total.saturating_add(each.saturating_mul(files));
-        }
+        let unique = statics.unique.len();
+        let files = u32::try_from(unique).unwrap_or(u32::MAX);
+        let groups =
+            u32::try_from(unique.div_ceil(crate::static_site::MAX_FILES)).unwrap_or(u32::MAX);
+        total = total.saturating_add(request.saturating_mul(groups));
+        let each = super::static_folder::READ_TIMEOUT
+            .saturating_add(client::CONNECT_TIMEOUT)
+            .saturating_add(SEND_TIMEOUT);
+        total = total.saturating_add(each.saturating_mul(files));
     }
     // The Version.
     total = total.saturating_add(client::CONNECT_TIMEOUT.saturating_add(SEND_TIMEOUT));
@@ -717,7 +721,8 @@ async fn hashed(
     } = folder;
     let mut files = Vec::with_capacity(entries.len());
     for entry in entries {
-        let hashed = super::static_folder::hash(&root, &entry.beneath)
+        let size = entry.size;
+        let hashed = super::static_folder::hash(&root, &entry.beneath, size)
             .await
             .map_err(|error| {
                 Ending::new(
@@ -733,17 +738,26 @@ async fn hashed(
             path: entry.path,
             beneath: entry.beneath,
             digest: hashed.digest,
-            size: hashed.size,
+            size,
         });
     }
     if source == StaticSource::Build {
         // A depth-first walk is not path order (e.g. a.js precedes a/b).
         files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     }
+    let unique: Vec<usize> = {
+        let mut seen = BTreeSet::new();
+        files
+            .iter()
+            .enumerate()
+            .filter_map(|(at, file)| seen.insert(file.digest.as_str()).then_some(at))
+            .collect()
+    };
     Ok(Statics {
         not_found,
         root,
         files,
+        unique,
         source,
     })
 }
@@ -1962,15 +1976,7 @@ async fn send(
 /// and sent, one at a time and each in the time of a Version's send.
 async fn send_files(ready: &Ready, id: i64, statics: &Statics) -> Result<StaticOutput, Ending> {
     let kept = &ready.kept;
-    // Each digest once, in the listing's order: files with the same bytes
-    // are one file.
-    let mut asked: Vec<&Carried> = Vec::new();
-    let mut seen = BTreeSet::new();
-    for file in &statics.files {
-        if seen.insert(file.digest.as_str()) {
-            asked.push(file);
-        }
-    }
+    let asked: Vec<&Carried> = statics.unique_files().collect();
     let mut lacking: BTreeSet<String> = BTreeSet::new();
     for group in asked.chunks(crate::static_site::MAX_FILES) {
         let body = serde_json::to_vec(&StaticAskedIn {
@@ -2112,6 +2118,7 @@ async fn load_refused(ready: &Ready, reply: &client::Reply) -> Option<Ending> {
         cx: &cx,
         tooling: &ready.tooling,
         map: ready.map.as_deref(),
+        timeout: Some(super::load::MAPPING_TIMEOUT),
     };
     Some(super::load::refused(&mapper, reason, &refusal.message, members).await)
 }

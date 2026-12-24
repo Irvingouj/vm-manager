@@ -82,6 +82,8 @@ pub(super) struct Entry {
     pub on_disk: PathBuf,
     /// Beneath the project root, one component per path segment.
     pub beneath: PathBuf,
+    /// Its size when the walk read its metadata.
+    pub size: u64,
 }
 
 /// The files of a folder that holds nothing refused.
@@ -350,6 +352,7 @@ impl Walk {
                 path,
                 on_disk,
                 beneath: beneath.join(text),
+                size,
             });
         }
     }
@@ -487,17 +490,17 @@ async fn off_thread<R: Send + 'static>(
 }
 
 /// The digest and size of the bytes at `beneath` the project root `root`,
-/// as they are now, read in pieces of [`PIECE`] to at most
-/// [`MAX_FILE_BYTES`] plus one.
-pub(super) async fn hash(root: &Path, beneath: &Path) -> io::Result<File> {
+/// read in pieces of [`PIECE`] to at most the recorded `size` plus one and
+/// requiring exactly that recorded size.
+pub(super) async fn hash(root: &Path, beneath: &Path, recorded: u64) -> io::Result<File> {
     let root = root.to_path_buf();
     let beneath = beneath.to_path_buf();
     // Copied: the read owns its paths on its own thread; once a file.
-    off_thread(move || hash_beneath(&root, &beneath)).await
+    off_thread(move || hash_beneath(&root, &beneath, recorded)).await
 }
 
-fn hash_beneath(root: &Path, beneath: &Path) -> io::Result<File> {
-    let mut reading = open_beneath(root, beneath)?.take(MAX_FILE_BYTES + 1);
+fn hash_beneath(root: &Path, beneath: &Path, recorded: u64) -> io::Result<File> {
+    let mut reading = open_beneath(root, beneath)?.take(recorded.saturating_add(1));
     let mut hasher = Sha256::new();
     let mut piece = vec![0u8; PIECE];
     let mut size: u64 = 0;
@@ -508,12 +511,12 @@ fn hash_beneath(root: &Path, beneath: &Path) -> io::Result<File> {
         };
         hasher.update(taken);
         size = size.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
-        if size > MAX_FILE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("it is larger than {MAX_FILE_BYTES} bytes, the most a static file may be"),
-            ));
-        }
+    }
+    if size != recorded {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("it is no longer {recorded} bytes as it was when checked"),
+        ));
     }
     Ok(File {
         digest: Digest::of_hash(&hasher.finalize()),

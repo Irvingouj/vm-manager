@@ -8,8 +8,8 @@
 use std::time::Duration;
 
 use blackbox::deploy::{deploy_args, source_target};
-use blackbox::project::{KillOnDrop, pids_in, still_running_after};
-use blackbox::sdk::repository_root;
+use blackbox::project::{KillOnDrop, check_args, pids_in, still_running_after};
+use blackbox::sdk::{TempProject, repository_root};
 
 use super::*;
 
@@ -164,6 +164,90 @@ fn a_hanging_positions_mapper_times_out_without_replacing_the_load_refusal_and_s
         left.is_empty(),
         "the positions mapper or its child still runs after the deploy returned: {left:?}"
     );
+}
+
+#[test]
+fn local_check_keeps_its_own_timeout_when_load_position_mapping_hangs() {
+    let vm = admin::start();
+    let machine = signed_in(&vm);
+    let (project, pids) = throwing_load_project("mapper-check-timeout", "checked-load");
+    let _cleanup = KillOnDrop(pids.clone());
+    let dir = project.dir.to_str().unwrap();
+    let run = machine.run_into_files(&check_args(dir, &["--timeout", "12"]), &[], BOUND);
+    let started = pids_in(&pids);
+    assert!(
+        started.len() >= 2 && started[0] != started[1],
+        "expected the positions process and its child to record themselves, found {started:?}\n{}",
+        run.describe()
+    );
+    let left = still_running_after(&started, Duration::from_secs(2));
+    assert!(
+        left.is_empty(),
+        "the positions mapper or its child still runs after the check ended: {left:?}"
+    );
+    drop(fs::remove_file(&pids));
+    let message = run.json_error(1, "check-timed-out");
+    assert!(
+        message.to_lowercase().contains("load"),
+        "expected the message to name the load check: {message:?}"
+    );
+    assert!(
+        run.elapsed >= Duration::from_secs(11) && run.elapsed < BOUND,
+        "expected the check to end at its own 12 s timeout, took {:?}",
+        run.elapsed
+    );
+}
+
+#[test]
+fn deploy_preparation_keeps_its_own_timeout_when_local_load_position_mapping_hangs() {
+    let vm = admin::start();
+    let machine = signed_in(&vm);
+    let (project, pids) =
+        throwing_load_project("mapper-deploy-preparation-timeout", "prepared-load");
+    let _cleanup = KillOnDrop(pids.clone());
+    let dir = project.dir.to_str().unwrap();
+    let path = tool_path(&machine);
+    let run = machine.run_into_files(
+        &deploy_args(dir, &["--timeout", "12"]),
+        &[("PATH", &path)],
+        BOUND,
+    );
+    let started = pids_in(&pids);
+    assert!(
+        started.len() >= 2 && started[0] != started[1],
+        "expected the positions process and its child to record themselves, found {started:?}\n{}",
+        run.describe()
+    );
+    let left = still_running_after(&started, Duration::from_secs(2));
+    assert!(
+        left.is_empty(),
+        "the positions mapper or its child still runs after the deploy ended: {left:?}"
+    );
+    drop(fs::remove_file(&pids));
+    run.json_error(1, "deploy-timed-out");
+    assert!(
+        run.elapsed >= Duration::from_secs(11) && run.elapsed < BOUND,
+        "expected the deploy to end at its own 12 s timeout, took {:?}",
+        run.elapsed
+    );
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    assert_eq!(
+        owner.get_application("prepared-load").status,
+        404,
+        "a timed-out preparation sent or created something"
+    );
+}
+
+fn throwing_load_project(label: &str, name: &str) -> (TempProject, std::path::PathBuf) {
+    let project = deploy_project(label, name);
+    let pids = project.dir.with_extension("pids");
+    install_hanging_positions_sdk(&project.dir, &pids);
+    project.write(
+        "src/index.ts",
+        &blackbox::load::index_with_top_level("throw new Error(\"LOCAL-LOAD-BOOM\");\n"),
+    );
+    commit_all(&project.dir, "a project whose local load throws");
+    (project, pids)
 }
 
 fn install_hanging_positions_sdk(dir: &Path, pids: &Path) {

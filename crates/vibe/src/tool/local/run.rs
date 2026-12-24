@@ -772,6 +772,7 @@ pub(super) async fn bring_up(
         cx: &cx,
         tooling: &packages.tooling,
         map: map.as_deref(),
+        timeout: None,
     };
     let (number, mut applied) =
         local_version(live, &application, &manifest, version, who, &mapper).await?;

@@ -69,6 +69,9 @@ pub(super) struct Mapper<'a> {
     pub cx: &'a Cx<'a>,
     pub tooling: &'a Path,
     pub map: Option<&'a Path>,
+    /// The limit on one mapping call; none when the caller's own limit
+    /// covers it.
+    pub timeout: Option<Duration>,
 }
 
 /// The project built, with its source map in the command's own folder when
@@ -162,6 +165,7 @@ pub(super) async fn check(
                 cx,
                 tooling: &packages.tooling,
                 map: built.map.as_deref(),
+                timeout: None,
             };
             found.problems.push(problem(&mapper, &refusal).await);
             return Ok(None);
@@ -240,17 +244,20 @@ impl Mapper<'_> {
             map.as_os_str(),
             OsStr::new(&asked),
         ];
-        let ran = tokio::time::timeout(
-            MAPPING_TIMEOUT,
-            self.cx.run(
-                &args,
-                KeptOutput::up_to(TEXT_BYTES),
-                KeptOutput::up_to(TEXT_BYTES),
-            ),
-        )
-        .await;
+        let running = self.cx.run(
+            &args,
+            KeptOutput::up_to(TEXT_BYTES),
+            KeptOutput::up_to(TEXT_BYTES),
+        );
+        let ran = match self.timeout {
+            Some(limit) => match tokio::time::timeout(limit, running).await {
+                Ok(ran) => ran,
+                Err(_) => return Mapped::default(),
+            },
+            None => running.await,
+        };
         match ran {
-            Ok(Ok(ran)) if ran.status.success() => Open::read(ran.out.bytes())
+            Ok(ran) if ran.status.success() => Open::read(ran.out.bytes())
                 .ok()
                 .and_then(|open| open.to::<Mapped>().ok())
                 .unwrap_or_default(),
