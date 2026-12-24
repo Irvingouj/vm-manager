@@ -50,6 +50,10 @@ const CLEANUP_WAIT: Duration = Duration::from_secs(5);
 const STOPPED_DEV_MCP_EXIT_WAIT: Duration = Duration::from_secs(70);
 const STOPPED_DEV_CLEANUP_WAIT: Duration = Duration::from_secs(20);
 
+// ---------------------------------------------------------------------------
+// Scenario tests
+// ---------------------------------------------------------------------------
+
 #[test]
 fn eof_ends_a_stopped_checks_nested_process_group_and_spares_another_session() {
     let (vm, machine_a) = signed_in();
@@ -67,16 +71,9 @@ fn eof_ends_a_stopped_checks_nested_process_group_and_spares_another_session() {
     send_check(&mut client_a, &project_a.dir);
     send_check(&mut client_b, &project_b.dir);
 
-    let a = verify_into_guard(&mut guard, client_a.pid(), &records_a, &shell, &sleep, None);
+    let a = guard.verify_session(client_a.pid(), &records_a, &shell, &sleep, None);
     let a_groups = guard.session(a).groups();
-    let b = verify_into_guard(
-        &mut guard,
-        client_b.pid(),
-        &records_b,
-        &shell,
-        &sleep,
-        Some(a_groups),
-    );
+    let b = guard.verify_session(client_b.pid(), &records_b, &shell, &sleep, Some(a_groups));
 
     assert_no_protocol_streams(client_a.pid(), guard.session(a));
     assert_no_protocol_streams(client_b.pid(), guard.session(b));
@@ -516,6 +513,10 @@ fn eof_ends_a_stopped_dev_commands_private_postgres_and_backends() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Scenario fixtures and assertions
+// ---------------------------------------------------------------------------
+
 fn session_dir(machine: &Machine, label: &str) -> PathBuf {
     let dir = machine.root().join(format!("mcp-disconnect-{label}"));
     fs::create_dir_all(&dir)
@@ -544,6 +545,38 @@ fn send_check(client: &mut Client, project: &Path) {
         .to_string(),
     );
 }
+
+fn assert_no_protocol_streams(mcp_pid: u32, session: &VerifiedProcesses) {
+    let protocol: Vec<PathBuf> = (0..=2)
+        .map(|fd| {
+            fs::read_link(format!("/proc/{mcp_pid}/fd/{fd}"))
+                .expect("MCP has its three protocol streams")
+        })
+        .collect();
+    let mut inspected = vec![
+        ("node", session.node.id.pid),
+        ("child", session.child.id.pid),
+    ];
+    if let Some(leader) = &session.guard_leader {
+        inspected.push(("guard leader", leader.id.pid));
+    }
+    for (label, pid) in inspected {
+        let entries = fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap_or_else(|error| panic!("cannot read {label} {pid}'s open files: {error}"));
+        for entry in entries.flatten() {
+            if let Ok(target) = fs::read_link(entry.path()) {
+                assert!(
+                    !protocol.contains(&target),
+                    "session {label} process {pid} inherited an MCP protocol stream {target:?}"
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Process identity: /proc snapshots, verified pidfds and process discovery
+// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProcStat {
@@ -640,6 +673,18 @@ impl ProcSnapshot {
         }
         Ok(())
     }
+
+    fn summary(&self) -> String {
+        format!(
+            "pid {} (ppid {}, PGID {}, SID {}, started {}, exe {})",
+            self.pid,
+            self.parent,
+            self.group,
+            self.session,
+            self.started,
+            self.exe.display()
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -649,114 +694,22 @@ struct ProcessHandle {
 }
 
 impl ProcessHandle {
+    fn verified(snapshot: &ProcSnapshot, pidfd: OwnedFd) -> Self {
+        Self {
+            id: ProcessId {
+                pid: snapshot.pid,
+                started: snapshot.started,
+            },
+            pidfd,
+        }
+    }
+
     fn running(&self) -> bool {
         self.id.running()
     }
 
     fn stopped(&self) -> bool {
         self.id.stopped()
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SessionGroups {
-    mcp: u32,
-    cli: u32,
-    tool: u32,
-}
-
-#[derive(Debug)]
-struct VerifiedProcesses {
-    mcp: ProcessId,
-    cli: ProcessHandle,
-    node: ProcessHandle,
-    child: ProcessHandle,
-    /// Present when node joined a separate guard process's group instead of
-    /// leading its own group.
-    guard_leader: Option<ProcessHandle>,
-    mcp_group: u32,
-    cli_group: u32,
-    tool_group: u32,
-}
-
-impl VerifiedProcesses {
-    fn groups(&self) -> SessionGroups {
-        SessionGroups {
-            mcp: self.mcp_group,
-            cli: self.cli_group,
-            tool: self.tool_group,
-        }
-    }
-
-    fn all_gone(&self) -> bool {
-        !self.cli.running()
-            && !self.node.running()
-            && !self.child.running()
-            && self
-                .guard_leader
-                .as_ref()
-                .is_none_or(|leader| !leader.running())
-    }
-
-    fn state_summary(&self) -> String {
-        let guard_leader = self.guard_leader.as_ref().map_or_else(
-            || "none".to_owned(),
-            |leader| format!("{} (pid {})", leader.running(), leader.id.pid),
-        );
-        format!(
-            "cli={} (pid {}), node={} (pid {}), child={} (pid {}), guard_leader={guard_leader}",
-            self.cli.running(),
-            self.cli.id.pid,
-            self.node.running(),
-            self.node.id.pid,
-            self.child.running(),
-            self.child.id.pid,
-        )
-    }
-}
-
-struct KillGuard {
-    sessions: Vec<VerifiedProcesses>,
-}
-
-impl KillGuard {
-    fn new() -> Self {
-        Self {
-            sessions: Vec::new(),
-        }
-    }
-
-    fn keep(&mut self, session: VerifiedProcesses) -> usize {
-        let index = self.sessions.len();
-        self.sessions.push(session);
-        index
-    }
-
-    fn session(&self, index: usize) -> &VerifiedProcesses {
-        self.sessions.get(index).expect("a verified session")
-    }
-
-    fn stop_cli(&self, index: usize) {
-        let cli = &self.session(index).cli;
-        pidfd_send_signal(&cli.pidfd, Signal::STOP).unwrap_or_else(|error| {
-            panic!("cannot stop session {index}'s CLI child with SIGSTOP via its pidfd: {error}")
-        });
-    }
-}
-
-impl Drop for KillGuard {
-    fn drop(&mut self) {
-        for session in &self.sessions {
-            for handle in [&session.cli, &session.node, &session.child] {
-                // Each handle was verified at the pidfd's process start; ESRCH
-                // means it already ended. Dropping must not panic while a test
-                // unwinds, and a failed send cannot reach another process.
-                let _sent = pidfd_send_signal(&handle.pidfd, Signal::KILL);
-            }
-            if let Some(leader) = &session.guard_leader {
-                let _sent = pidfd_send_signal(&leader.pidfd, Signal::KILL);
-            }
-        }
     }
 }
 
@@ -780,561 +733,11 @@ fn open_pidfd(pid: u32) -> Result<OwnedFd, String> {
         .map_err(|error| format!("cannot open a pidfd for process {pid}: {error}"))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the fixture validates one complete process chain in one place"
-)]
-fn validate_chain(
-    mcp_pid: u32,
-    mcp: &ProcSnapshot,
-    cli: &ProcSnapshot,
-    node: &ProcSnapshot,
-    child: &ProcSnapshot,
-    guard_leader: Option<&ProcSnapshot>,
-    other: Option<&SessionGroups>,
-    shell: &Path,
-    sleep: &Path,
-) -> Result<(), String> {
-    if mcp.pid != mcp_pid {
-        return Err(format!("MCP snapshot is for {}, not {mcp_pid}", mcp.pid));
-    }
-    if cli.parent != mcp_pid {
-        return Err(format!(
-            "CLI {} has parent {}, expected MCP {mcp_pid}",
-            cli.pid, cli.parent
-        ));
-    }
-    if cli.group != cli.pid {
-        return Err(format!(
-            "CLI {} is in group {}, expected its own group",
-            cli.pid, cli.group
-        ));
-    }
-    if cli.group == mcp.group {
-        return Err(format!(
-            "CLI {} shares the MCP's group {}",
-            cli.pid, mcp.group
-        ));
-    }
-    if node.parent != cli.pid {
-        return Err(format!(
-            "node {} has parent {}, expected CLI {}",
-            node.pid, node.parent, cli.pid
-        ));
-    }
-    let tool_group = node.group;
-    if tool_group == cli.group {
-        return Err(format!(
-            "node {} shares CLI {}'s group {tool_group}",
-            node.pid, cli.pid
-        ));
-    }
-    if tool_group == mcp.group {
-        return Err(format!(
-            "node {} shares the MCP's group {tool_group}",
-            node.pid
-        ));
-    }
-    if tool_group == node.pid {
-        if let Some(leader) = guard_leader {
-            return Err(format!(
-                "node {} leads its own group {tool_group}, so guard leader {} was unexpected",
-                node.pid, leader.pid
-            ));
-        }
-    } else {
-        let Some(leader) = guard_leader else {
-            return Err(format!(
-                "node {} is in group {tool_group}, whose leader {tool_group} was not read",
-                node.pid
-            ));
-        };
-        if leader.pid != tool_group {
-            return Err(format!(
-                "guard leader {} is not the leader of node {}'s group {tool_group}",
-                leader.pid, node.pid
-            ));
-        }
-        if leader.group != leader.pid {
-            return Err(format!(
-                "guard leader {} is in group {}, expected its own group",
-                leader.pid, leader.group
-            ));
-        }
-        if leader.parent != cli.pid {
-            return Err(format!(
-                "guard leader {} has parent {}, expected CLI {}",
-                leader.pid, leader.parent, cli.pid
-            ));
-        }
-        if leader.exe.as_path() != mcp.exe.as_path() {
-            return Err(format!(
-                "guard leader executable {} does not match the MCP/CLI executable {}",
-                leader.exe.display(),
-                mcp.exe.display()
-            ));
-        }
-        if leader.pid == cli.pid || leader.pid == node.pid || leader.pid == child.pid {
-            return Err(format!(
-                "guard leader {} is not distinct from CLI {} node {} or child {}",
-                leader.pid, cli.pid, node.pid, child.pid
-            ));
-        }
-    }
-    if child.parent != node.pid {
-        return Err(format!(
-            "child {} has parent {}, expected node {}",
-            child.pid, child.parent, node.pid
-        ));
-    }
-    if child.group != tool_group {
-        return Err(format!(
-            "child {} is in group {}, expected node {}'s group {tool_group}",
-            child.pid, child.group, node.pid
-        ));
-    }
-    if let Some(other) = other {
-        if tool_group == other.tool {
-            return Err(format!(
-                "session tool group {tool_group} is the other session's tool group"
-            ));
-        }
-        if tool_group == other.cli {
-            return Err(format!(
-                "session tool group {tool_group} is the other session's CLI group"
-            ));
-        }
-        if tool_group == other.mcp {
-            return Err(format!(
-                "session tool group {tool_group} is the other session's MCP group"
-            ));
-        }
-        if other.tool == cli.group {
-            return Err(format!(
-                "the other session's tool group {} is this session's CLI group",
-                other.tool
-            ));
-        }
-        if other.tool == mcp.group {
-            return Err(format!(
-                "the other session's tool group {} is this session's MCP group",
-                other.tool
-            ));
-        }
-        if cli.group == other.cli {
-            return Err(format!(
-                "this session's CLI group {} is the other session's CLI group",
-                cli.group
-            ));
-        }
-    }
-    if cli.exe.as_path() != mcp.exe.as_path() {
-        return Err(format!(
-            "CLI executable {} does not match MCP executable {}",
-            cli.exe.display(),
-            mcp.exe.display()
-        ));
-    }
-    if node.exe.as_path() != shell {
-        return Err(format!(
-            "node executable {} is not the expected shell {}",
-            node.exe.display(),
-            shell.display()
-        ));
-    }
-    if child.exe.as_path() != sleep {
-        return Err(format!(
-            "child executable {} is not the expected sleep {}",
-            child.exe.display(),
-            sleep.display()
-        ));
-    }
-    Ok(())
-}
-
-fn verify_process_chain(
-    mcp_pid: u32,
-    records: &Path,
-    shell: &Path,
-    sleep: &Path,
-    other: Option<SessionGroups>,
-) -> Result<VerifiedProcesses, String> {
-    let cli_pid = read_pid(&records.join("cli.pid"))?;
-    let node_pid = read_pid(&records.join("node.pid"))?;
-    let child_pid = read_pid(&records.join("child.pid"))?;
-    let before_mcp = ProcSnapshot::read(mcp_pid, "MCP")?;
-    let before_cli = ProcSnapshot::read(cli_pid, "CLI")?;
-    let before_node = ProcSnapshot::read(node_pid, "node")?;
-    let before_child = ProcSnapshot::read(child_pid, "child")?;
-    let guard_leader_pid = (before_node.group != before_node.pid).then_some(before_node.group);
-    let before_guard_leader = match guard_leader_pid {
-        Some(pid) => Some(ProcSnapshot::read(pid, "guard leader")?),
-        None => None,
-    };
-    validate_chain(
-        mcp_pid,
-        &before_mcp,
-        &before_cli,
-        &before_node,
-        &before_child,
-        before_guard_leader.as_ref(),
-        other.as_ref(),
-        shell,
-        sleep,
-    )?;
-
-    // Every handle is opened before its process is verified again, and an
-    // unverified handle is only dropped (closed), never signalled or kept.
-    let cli_fd = open_pidfd(cli_pid)?;
-    let node_fd = open_pidfd(node_pid)?;
-    let child_fd = open_pidfd(child_pid)?;
-    let guard_leader_fd = match guard_leader_pid {
-        Some(pid) => Some(open_pidfd(pid)?),
-        None => None,
-    };
-    let after_mcp = ProcSnapshot::read(mcp_pid, "MCP")?;
-    let after_cli = ProcSnapshot::read(cli_pid, "CLI")?;
-    let after_node = ProcSnapshot::read(node_pid, "node")?;
-    let after_child = ProcSnapshot::read(child_pid, "child")?;
-    let after_guard_leader = match guard_leader_pid {
-        Some(pid) => Some(ProcSnapshot::read(pid, "guard leader")?),
-        None => None,
-    };
-    validate_chain(
-        mcp_pid,
-        &after_mcp,
-        &after_cli,
-        &after_node,
-        &after_child,
-        after_guard_leader.as_ref(),
-        other.as_ref(),
-        shell,
-        sleep,
-    )?;
-    before_mcp.unchanged(&after_mcp, "MCP")?;
-    before_cli.unchanged(&after_cli, "CLI")?;
-    before_node.unchanged(&after_node, "node")?;
-    before_child.unchanged(&after_child, "child")?;
-    match (&before_guard_leader, &after_guard_leader) {
-        (Some(before), Some(after)) => before.unchanged(after, "guard leader")?,
-        (None, None) => {}
-        _ => {
-            return Err("guard leader changed while its pidfd was being opened".to_owned());
-        }
-    }
-    let guard_leader = match (guard_leader_fd, after_guard_leader) {
-        (Some(pidfd), Some(snapshot)) => Some(ProcessHandle {
-            id: ProcessId {
-                pid: snapshot.pid,
-                started: snapshot.started,
-            },
-            pidfd,
-        }),
-        (None, None) => None,
-        _ => return Err("guard leader handle changed while it was being verified".to_owned()),
-    };
-
-    Ok(VerifiedProcesses {
-        mcp: ProcessId {
-            pid: mcp_pid,
-            started: after_mcp.started,
-        },
-        cli: ProcessHandle {
-            id: ProcessId {
-                pid: cli_pid,
-                started: after_cli.started,
-            },
-            pidfd: cli_fd,
-        },
-        node: ProcessHandle {
-            id: ProcessId {
-                pid: node_pid,
-                started: after_node.started,
-            },
-            pidfd: node_fd,
-        },
-        child: ProcessHandle {
-            id: ProcessId {
-                pid: child_pid,
-                started: after_child.started,
-            },
-            pidfd: child_fd,
-        },
-        guard_leader,
-        mcp_group: after_mcp.group,
-        cli_group: after_cli.group,
-        tool_group: after_node.group,
-    })
-}
-
-fn verify_into_guard(
-    guard: &mut KillGuard,
-    mcp_pid: u32,
-    records: &Path,
-    shell: &Path,
-    sleep: &Path,
-    other: Option<SessionGroups>,
-) -> usize {
-    let verified = wait::within(PROCESS_APPEAR_WAIT, POLL, || {
-        verify_process_chain(mcp_pid, records, shell, sleep, other)
-    })
-    .unwrap_or_else(|error| {
-        panic!(
-            "the MCP session at {mcp_pid} did not show a verified CLI -> node -> child chain (with any guard leader) within {PROCESS_APPEAR_WAIT:?}: {error}"
-        )
-    });
-    guard.keep(verified)
-}
-
-fn assert_no_protocol_streams(mcp_pid: u32, session: &VerifiedProcesses) {
-    let protocol: Vec<PathBuf> = (0..=2)
-        .map(|fd| {
-            fs::read_link(format!("/proc/{mcp_pid}/fd/{fd}"))
-                .expect("MCP has its three protocol streams")
-        })
-        .collect();
-    let mut inspected = vec![
-        ("node", session.node.id.pid),
-        ("child", session.child.id.pid),
-    ];
-    if let Some(leader) = &session.guard_leader {
-        inspected.push(("guard leader", leader.id.pid));
-    }
-    for (label, pid) in inspected {
-        let entries = fs::read_dir(format!("/proc/{pid}/fd"))
-            .unwrap_or_else(|error| panic!("cannot read {label} {pid}'s open files: {error}"));
-        for entry in entries.flatten() {
-            if let Ok(target) = fs::read_link(entry.path()) {
-                assert!(
-                    !protocol.contains(&target),
-                    "session {label} process {pid} inherited an MCP protocol stream {target:?}"
-                );
-            }
-        }
-    }
-}
-
-struct SpawnedGuard {
-    child: Option<Child>,
-    input: Option<ChildStdin>,
-    leader: Option<ProcessHandle>,
-    companion: Option<ProcessHandle>,
-}
-
-impl SpawnedGuard {
-    fn new(child: Child, input: ChildStdin) -> Self {
-        Self {
-            child: Some(child),
-            input: Some(input),
-            leader: None,
-            companion: None,
-        }
-    }
-
-    fn wait_exit(&mut self, limit: Duration) -> Result<ExitStatus, String> {
-        let status = {
-            let child = self
-                .child
-                .as_mut()
-                .ok_or_else(|| "the process guard was already reaped".to_owned())?;
-            wait::within(limit, POLL, || {
-                child
-                    .try_wait()
-                    .map_err(|error| format!("cannot wait for the process guard: {error}"))?
-                    .ok_or_else(|| "the process guard is still running".to_owned())
-            })
-        };
-        match status {
-            Ok(status) => {
-                self.child = None;
-                Ok(status)
-            }
-            Err(error) => Err(error),
-        }
-    }
-}
-
-impl Drop for SpawnedGuard {
-    fn drop(&mut self) {
-        drop(self.input.take());
-        if let Some(handle) = &self.leader {
-            let _sent = pidfd_send_signal(&handle.pidfd, Signal::KILL);
-        }
-        if let Some(handle) = &self.companion {
-            let _sent = pidfd_send_signal(&handle.pidfd, Signal::KILL);
-        }
-        if let Some(child) = self.child.as_mut() {
-            let _reaped = wait::within(CLEANUP_WAIT, POLL, || {
-                child.try_wait().ok().flatten().ok_or(())
-            });
-        }
-        if let Some(companion) = &self.companion {
-            let _gone = wait::within(CLEANUP_WAIT, POLL, || {
-                (!companion.running()).then_some(()).ok_or(())
-            });
-        }
-    }
-}
-
-fn validate_companion(
-    snapshot: &ProcSnapshot,
-    leader_pid: u32,
-    test_group: u32,
-    sleep: &Path,
-) -> Result<(), String> {
-    if snapshot.parent != leader_pid {
-        return Err(format!(
-            "companion {} has parent {}, expected the wrapper/guard {}",
-            snapshot.pid, snapshot.parent, leader_pid
-        ));
-    }
-    if snapshot.group != leader_pid {
-        return Err(format!(
-            "companion {} is in group {}, expected the wrapper/guard's group {leader_pid}",
-            snapshot.pid, snapshot.group
-        ));
-    }
-    if snapshot.group == test_group {
-        return Err(format!(
-            "companion {} shares the test process's group {test_group}",
-            snapshot.pid
-        ));
-    }
-    if snapshot.exe.as_path() != sleep {
-        return Err(format!(
-            "companion {} executes {}, expected {}",
-            snapshot.pid,
-            snapshot.exe.display(),
-            sleep.display()
-        ));
-    }
-    Ok(())
-}
-
-fn wait_for_guard_leader(
-    leader_pid: u32,
-    test_pid: u32,
-    test_group: u32,
-    expected_exe: &Path,
-) -> Result<ProcSnapshot, String> {
-    let looked = wait::probe(PROCESS_APPEAR_WAIT, LEADER_POLL, || {
-        let Some(stat) = ProcStat::read(leader_pid) else {
-            return wait::Probe::GiveUp(format!(
-                "process guard {leader_pid} ended before its executable could be verified"
-            ));
-        };
-        if stat.parent != test_pid || stat.group != leader_pid || stat.group == test_group {
-            return wait::Probe::GiveUp(format!(
-                "process guard {leader_pid} has parent {} and group {}, expected parent {test_pid}, group {leader_pid} different from the test group {test_group}",
-                stat.parent, stat.group
-            ));
-        }
-        let exe = match fs::read_link(format!("/proc/{leader_pid}/exe")) {
-            Ok(exe) => exe,
-            Err(error) => {
-                return wait::Probe::GiveUp(format!(
-                    "cannot read the executable of process guard {leader_pid}: {error}"
-                ));
-            }
-        };
-        if exe.as_path() != expected_exe {
-            return wait::Probe::Again(format!(
-                "process guard {leader_pid} runs {} instead of {}",
-                exe.display(),
-                expected_exe.display()
-            ));
-        }
-        match ProcSnapshot::read(leader_pid, "guard leader") {
-            Ok(snapshot)
-                if snapshot.parent == test_pid
-                    && snapshot.group == leader_pid
-                    && snapshot.group != test_group
-                    && snapshot.exe.as_path() == expected_exe =>
-            {
-                wait::Probe::Done(snapshot)
-            }
-            Ok(snapshot) => wait::Probe::GiveUp(format!(
-                "process guard {leader_pid} changed during verification: parent {}, group {}, exe {}",
-                snapshot.parent,
-                snapshot.group,
-                snapshot.exe.display()
-            )),
-            Err(error) => wait::Probe::GiveUp(error),
-        }
-    });
-    match looked {
-        Ok(snapshot) => Ok(snapshot),
-        Err(wait::Missed::TimedOut(seen)) => Err(seen),
-        Err(wait::Missed::GaveUp(seen)) => Err(seen),
-    }
-}
-
 fn open_verified_process(snapshot: &ProcSnapshot, label: &str) -> Result<ProcessHandle, String> {
     let pidfd = open_pidfd(snapshot.pid)?;
     let after = ProcSnapshot::read(snapshot.pid, label)?;
     snapshot.unchanged(&after, label)?;
-    Ok(ProcessHandle {
-        id: ProcessId {
-            pid: after.pid,
-            started: after.started,
-        },
-        pidfd,
-    })
-}
-
-struct DevCleanupGuard {
-    handles: Vec<(&'static str, ProcessHandle)>,
-}
-
-impl DevCleanupGuard {
-    fn new() -> Self {
-        Self {
-            handles: Vec::new(),
-        }
-    }
-
-    fn keep(&mut self, label: &'static str, handle: ProcessHandle) -> usize {
-        let index = self.handles.len();
-        self.handles.push((label, handle));
-        index
-    }
-
-    fn handle(&self, index: usize) -> &ProcessHandle {
-        &self
-            .handles
-            .get(index)
-            .expect("a verified process handle")
-            .1
-    }
-
-    fn all_gone(&self) -> bool {
-        self.handles.iter().all(|(_, handle)| !handle.running())
-    }
-
-    fn state_summary(&self) -> String {
-        self.handles
-            .iter()
-            .map(|(label, handle)| {
-                let state = if handle.running() { "running" } else { "gone" };
-                format!(
-                    "{label} pid {} (started {}, {state})",
-                    handle.id.pid, handle.id.started
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ")
-    }
-}
-
-impl Drop for DevCleanupGuard {
-    fn drop(&mut self) {
-        for (_, handle) in &self.handles {
-            let _sent = pidfd_send_signal(&handle.pidfd, Signal::KILL);
-        }
-        let _gone = wait::within(CLEANUP_WAIT, POLL, || {
-            self.all_gone().then_some(()).ok_or(())
-        });
-    }
+    Ok(ProcessHandle::verified(&after, pidfd))
 }
 
 fn live_proc_pids() -> Result<Vec<u32>, String> {
@@ -1488,4 +891,694 @@ fn open_same_executable_descendants(
         opened.push((snapshot, handle));
     }
     Ok(opened)
+}
+
+fn validate_companion(
+    snapshot: &ProcSnapshot,
+    leader_pid: u32,
+    test_group: u32,
+    sleep: &Path,
+) -> Result<(), String> {
+    if snapshot.parent != leader_pid {
+        return Err(format!(
+            "companion {} has parent {}, expected the wrapper/guard {}",
+            snapshot.pid, snapshot.parent, leader_pid
+        ));
+    }
+    if snapshot.group != leader_pid {
+        return Err(format!(
+            "companion {} is in group {}, expected the wrapper/guard's group {leader_pid}",
+            snapshot.pid, snapshot.group
+        ));
+    }
+    if snapshot.group == test_group {
+        return Err(format!(
+            "companion {} shares the test process's group {test_group}",
+            snapshot.pid
+        ));
+    }
+    if snapshot.exe.as_path() != sleep {
+        return Err(format!(
+            "companion {} executes {}, expected {}",
+            snapshot.pid,
+            snapshot.exe.display(),
+            sleep.display()
+        ));
+    }
+    Ok(())
+}
+
+fn wait_for_guard_leader(
+    leader_pid: u32,
+    test_pid: u32,
+    test_group: u32,
+    expected_exe: &Path,
+) -> Result<ProcSnapshot, String> {
+    let looked = wait::probe(PROCESS_APPEAR_WAIT, LEADER_POLL, || {
+        let Some(stat) = ProcStat::read(leader_pid) else {
+            return wait::Probe::GiveUp(format!(
+                "process guard {leader_pid} ended before its executable could be verified"
+            ));
+        };
+        if stat.parent != test_pid || stat.group != leader_pid || stat.group == test_group {
+            return wait::Probe::GiveUp(format!(
+                "process guard {leader_pid} has parent {} and group {}, expected parent {test_pid}, group {leader_pid} different from the test group {test_group}",
+                stat.parent, stat.group
+            ));
+        }
+        let exe = match fs::read_link(format!("/proc/{leader_pid}/exe")) {
+            Ok(exe) => exe,
+            Err(error) => {
+                return wait::Probe::GiveUp(format!(
+                    "cannot read the executable of process guard {leader_pid}: {error}"
+                ));
+            }
+        };
+        if exe.as_path() != expected_exe {
+            return wait::Probe::Again(format!(
+                "process guard {leader_pid} runs {} instead of {}",
+                exe.display(),
+                expected_exe.display()
+            ));
+        }
+        match ProcSnapshot::read(leader_pid, "guard leader") {
+            Ok(snapshot)
+                if snapshot.parent == test_pid
+                    && snapshot.group == leader_pid
+                    && snapshot.group != test_group
+                    && snapshot.exe.as_path() == expected_exe =>
+            {
+                wait::Probe::Done(snapshot)
+            }
+            Ok(snapshot) => wait::Probe::GiveUp(format!(
+                "process guard {leader_pid} changed during verification: parent {}, group {}, exe {}",
+                snapshot.parent,
+                snapshot.group,
+                snapshot.exe.display()
+            )),
+            Err(error) => wait::Probe::GiveUp(error),
+        }
+    });
+    match looked {
+        Ok(snapshot) => Ok(snapshot),
+        Err(wait::Missed::TimedOut(seen)) => Err(seen),
+        Err(wait::Missed::GaveUp(seen)) => Err(seen),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Process chain verification
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct SessionGroups {
+    mcp: u32,
+    cli: u32,
+    tool: u32,
+}
+
+#[derive(Debug)]
+struct VerifiedProcesses {
+    mcp: ProcessId,
+    cli: ProcessHandle,
+    node: ProcessHandle,
+    child: ProcessHandle,
+    /// Present when node joined a separate guard process's group instead of
+    /// leading its own group.
+    guard_leader: Option<ProcessHandle>,
+    mcp_group: u32,
+    cli_group: u32,
+    tool_group: u32,
+}
+
+impl VerifiedProcesses {
+    fn groups(&self) -> SessionGroups {
+        SessionGroups {
+            mcp: self.mcp_group,
+            cli: self.cli_group,
+            tool: self.tool_group,
+        }
+    }
+
+    fn all_gone(&self) -> bool {
+        !self.cli.running()
+            && !self.node.running()
+            && !self.child.running()
+            && self
+                .guard_leader
+                .as_ref()
+                .is_none_or(|leader| !leader.running())
+    }
+
+    fn state_summary(&self) -> String {
+        let guard_leader = self.guard_leader.as_ref().map_or_else(
+            || "none".to_owned(),
+            |leader| format!("{} (pid {})", leader.running(), leader.id.pid),
+        );
+        format!(
+            "cli={} (pid {}), node={} (pid {}), child={} (pid {}), guard_leader={guard_leader}",
+            self.cli.running(),
+            self.cli.id.pid,
+            self.node.running(),
+            self.node.id.pid,
+            self.child.running(),
+            self.child.id.pid,
+        )
+    }
+}
+
+/// Pidfds opened for one process chain, before the chain is re-verified.
+struct OpenedPidfds {
+    cli: OwnedFd,
+    node: OwnedFd,
+    child: OwnedFd,
+    guard_leader: Option<OwnedFd>,
+}
+
+/// One complete MCP -> CLI -> (node, optional guard leader) -> child process
+/// chain and the executable identities it must have.
+struct ProcessChain<'a> {
+    mcp: ProcSnapshot,
+    cli: ProcSnapshot,
+    node: ProcSnapshot,
+    child: ProcSnapshot,
+    /// Present when node joined a separate guard process's group instead of
+    /// leading its own group.
+    guard_leader: Option<ProcSnapshot>,
+    shell: &'a Path,
+    sleep: &'a Path,
+}
+
+impl<'a> ProcessChain<'a> {
+    fn read(
+        mcp_pid: u32,
+        records: &Path,
+        shell: &'a Path,
+        sleep: &'a Path,
+    ) -> Result<Self, String> {
+        let cli_pid = read_pid(&records.join("cli.pid"))?;
+        let node_pid = read_pid(&records.join("node.pid"))?;
+        let child_pid = read_pid(&records.join("child.pid"))?;
+        let mcp = ProcSnapshot::read(mcp_pid, "MCP")?;
+        let cli = ProcSnapshot::read(cli_pid, "CLI")?;
+        let node = ProcSnapshot::read(node_pid, "node")?;
+        let child = ProcSnapshot::read(child_pid, "child")?;
+        let guard_leader_pid = (node.group != node.pid).then_some(node.group);
+        let guard_leader = match guard_leader_pid {
+            Some(pid) => Some(ProcSnapshot::read(pid, "guard leader")?),
+            None => None,
+        };
+        Ok(Self {
+            mcp,
+            cli,
+            node,
+            child,
+            guard_leader,
+            shell,
+            sleep,
+        })
+    }
+
+    fn reread(&self) -> Result<Self, String> {
+        let mcp = ProcSnapshot::read(self.mcp.pid, "MCP")?;
+        let cli = ProcSnapshot::read(self.cli.pid, "CLI")?;
+        let node = ProcSnapshot::read(self.node.pid, "node")?;
+        let child = ProcSnapshot::read(self.child.pid, "child")?;
+        let guard_leader = match self.guard_leader.as_ref() {
+            Some(leader) => Some(ProcSnapshot::read(leader.pid, "guard leader")?),
+            None => None,
+        };
+        Ok(Self {
+            mcp,
+            cli,
+            node,
+            child,
+            guard_leader,
+            shell: self.shell,
+            sleep: self.sleep,
+        })
+    }
+
+    fn validate(&self, mcp_pid: u32, other: Option<SessionGroups>) -> Result<(), String> {
+        if self.mcp.pid != mcp_pid {
+            return Err(format!(
+                "MCP snapshot is for {}, not {mcp_pid}",
+                self.mcp.pid
+            ));
+        }
+        self.validate_ancestry()?;
+        self.validate_groups(other)?;
+        self.validate_guard_leader()?;
+        self.validate_executables()
+    }
+
+    fn validate_ancestry(&self) -> Result<(), String> {
+        if self.cli.parent != self.mcp.pid {
+            return Err(format!(
+                "CLI {} has parent {}, expected MCP {}",
+                self.cli.pid, self.cli.parent, self.mcp.pid
+            ));
+        }
+        if self.node.parent != self.cli.pid {
+            return Err(format!(
+                "node {} has parent {}, expected CLI {}",
+                self.node.pid, self.node.parent, self.cli.pid
+            ));
+        }
+        if self.child.parent != self.node.pid {
+            return Err(format!(
+                "child {} has parent {}, expected node {}",
+                self.child.pid, self.child.parent, self.node.pid
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_groups(&self, other: Option<SessionGroups>) -> Result<(), String> {
+        if self.cli.group != self.cli.pid {
+            return Err(format!(
+                "CLI {} is in group {}, expected its own group",
+                self.cli.pid, self.cli.group
+            ));
+        }
+        if self.cli.group == self.mcp.group {
+            return Err(format!(
+                "CLI {} shares the MCP's group {}",
+                self.cli.pid, self.mcp.group
+            ));
+        }
+        let tool_group = self.node.group;
+        if tool_group == self.cli.group {
+            return Err(format!(
+                "node {} shares CLI {}'s group {tool_group}",
+                self.node.pid, self.cli.pid
+            ));
+        }
+        if tool_group == self.mcp.group {
+            return Err(format!(
+                "node {} shares the MCP's group {tool_group}",
+                self.node.pid
+            ));
+        }
+        if tool_group == self.node.pid {
+            if let Some(leader) = &self.guard_leader {
+                return Err(format!(
+                    "node {} leads its own group {tool_group}, so guard leader {} was unexpected",
+                    self.node.pid, leader.pid
+                ));
+            }
+        } else {
+            let Some(leader) = &self.guard_leader else {
+                return Err(format!(
+                    "node {} is in group {tool_group}, whose leader {tool_group} was not read",
+                    self.node.pid
+                ));
+            };
+            if leader.pid != tool_group {
+                return Err(format!(
+                    "guard leader {} is not the leader of node {}'s group {tool_group}",
+                    leader.pid, self.node.pid
+                ));
+            }
+            if leader.group != leader.pid {
+                return Err(format!(
+                    "guard leader {} is in group {}, expected its own group",
+                    leader.pid, leader.group
+                ));
+            }
+        }
+        if self.child.group != tool_group {
+            return Err(format!(
+                "child {} is in group {}, expected node {}'s group {tool_group}",
+                self.child.pid, self.child.group, self.node.pid
+            ));
+        }
+        if let Some(other) = other {
+            self.validate_isolation(other)?;
+        }
+        Ok(())
+    }
+
+    fn validate_isolation(&self, other: SessionGroups) -> Result<(), String> {
+        let tool_group = self.node.group;
+        if tool_group == other.tool {
+            return Err(format!(
+                "session tool group {tool_group} is the other session's tool group"
+            ));
+        }
+        if tool_group == other.cli {
+            return Err(format!(
+                "session tool group {tool_group} is the other session's CLI group"
+            ));
+        }
+        if tool_group == other.mcp {
+            return Err(format!(
+                "session tool group {tool_group} is the other session's MCP group"
+            ));
+        }
+        if other.tool == self.cli.group {
+            return Err(format!(
+                "the other session's tool group {} is this session's CLI group",
+                other.tool
+            ));
+        }
+        if other.tool == self.mcp.group {
+            return Err(format!(
+                "the other session's tool group {} is this session's MCP group",
+                other.tool
+            ));
+        }
+        if self.cli.group == other.cli {
+            return Err(format!(
+                "this session's CLI group {} is the other session's CLI group",
+                self.cli.group
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_guard_leader(&self) -> Result<(), String> {
+        let Some(leader) = &self.guard_leader else {
+            return Ok(());
+        };
+        if self.node.group == self.node.pid {
+            // validate_groups already refused the unexpected leader.
+            return Ok(());
+        }
+        if leader.parent != self.cli.pid {
+            return Err(format!(
+                "guard leader {} has parent {}, expected CLI {}",
+                leader.pid, leader.parent, self.cli.pid
+            ));
+        }
+        if leader.exe.as_path() != self.mcp.exe.as_path() {
+            return Err(format!(
+                "guard leader executable {} does not match the MCP/CLI executable {}",
+                leader.exe.display(),
+                self.mcp.exe.display()
+            ));
+        }
+        if leader.pid == self.cli.pid || leader.pid == self.node.pid || leader.pid == self.child.pid
+        {
+            return Err(format!(
+                "guard leader {} is not distinct from CLI {} node {} or child {}",
+                leader.pid, self.cli.pid, self.node.pid, self.child.pid
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_executables(&self) -> Result<(), String> {
+        if self.cli.exe.as_path() != self.mcp.exe.as_path() {
+            return Err(format!(
+                "CLI executable {} does not match MCP executable {}",
+                self.cli.exe.display(),
+                self.mcp.exe.display()
+            ));
+        }
+        if self.node.exe.as_path() != self.shell {
+            return Err(format!(
+                "node executable {} is not the expected shell {}",
+                self.node.exe.display(),
+                self.shell.display()
+            ));
+        }
+        if self.child.exe.as_path() != self.sleep {
+            return Err(format!(
+                "child executable {} is not the expected sleep {}",
+                self.child.exe.display(),
+                self.sleep.display()
+            ));
+        }
+        Ok(())
+    }
+
+    fn unchanged(&self, after: &Self) -> Result<(), String> {
+        self.mcp.unchanged(&after.mcp, "MCP")?;
+        self.cli.unchanged(&after.cli, "CLI")?;
+        self.node.unchanged(&after.node, "node")?;
+        self.child.unchanged(&after.child, "child")?;
+        match (&self.guard_leader, &after.guard_leader) {
+            (Some(before), Some(after)) => before.unchanged(after, "guard leader")?,
+            (None, None) => {}
+            _ => {
+                return Err("guard leader changed while its pidfd was being opened".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn open_pidfds(&self) -> Result<OpenedPidfds, String> {
+        let cli = open_pidfd(self.cli.pid)?;
+        let node = open_pidfd(self.node.pid)?;
+        let child = open_pidfd(self.child.pid)?;
+        let guard_leader = match self.guard_leader.as_ref() {
+            Some(leader) => Some(open_pidfd(leader.pid)?),
+            None => None,
+        };
+        Ok(OpenedPidfds {
+            cli,
+            node,
+            child,
+            guard_leader,
+        })
+    }
+
+    fn verify(
+        mcp_pid: u32,
+        records: &Path,
+        shell: &'a Path,
+        sleep: &'a Path,
+        other: Option<SessionGroups>,
+    ) -> Result<VerifiedProcesses, String> {
+        let before = Self::read(mcp_pid, records, shell, sleep)?;
+        before
+            .validate(mcp_pid, other)
+            .map_err(|error| format!("{error}; chain {}", before.state_summary()))?;
+        // Every handle is opened before its process is verified again, and an
+        // unverified handle is only dropped (closed), never signalled or kept.
+        let pidfds = before.open_pidfds()?;
+        let after = before.reread()?;
+        after
+            .validate(mcp_pid, other)
+            .map_err(|error| format!("{error}; chain {}", after.state_summary()))?;
+        before.unchanged(&after)?;
+        after.into_verified(pidfds)
+    }
+
+    fn into_verified(self, pidfds: OpenedPidfds) -> Result<VerifiedProcesses, String> {
+        let guard_leader = match (pidfds.guard_leader, self.guard_leader.as_ref()) {
+            (Some(pidfd), Some(snapshot)) => Some(ProcessHandle::verified(snapshot, pidfd)),
+            (None, None) => None,
+            _ => return Err("guard leader handle changed while it was being verified".to_owned()),
+        };
+        Ok(VerifiedProcesses {
+            mcp: ProcessId {
+                pid: self.mcp.pid,
+                started: self.mcp.started,
+            },
+            cli: ProcessHandle::verified(&self.cli, pidfds.cli),
+            node: ProcessHandle::verified(&self.node, pidfds.node),
+            child: ProcessHandle::verified(&self.child, pidfds.child),
+            guard_leader,
+            mcp_group: self.mcp.group,
+            cli_group: self.cli.group,
+            tool_group: self.node.group,
+        })
+    }
+
+    fn state_summary(&self) -> String {
+        let guard_leader = self
+            .guard_leader
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), ProcSnapshot::summary);
+        format!(
+            "MCP {}, CLI {}, node {}, child {}, guard leader {guard_leader}",
+            self.mcp.summary(),
+            self.cli.summary(),
+            self.node.summary(),
+            self.child.summary(),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RAII cleanup guards: signals only through verified pidfds
+// ---------------------------------------------------------------------------
+
+struct KillGuard {
+    sessions: Vec<VerifiedProcesses>,
+}
+
+impl KillGuard {
+    fn new() -> Self {
+        Self {
+            sessions: Vec::new(),
+        }
+    }
+
+    fn verify_session(
+        &mut self,
+        mcp_pid: u32,
+        records: &Path,
+        shell: &Path,
+        sleep: &Path,
+        other: Option<SessionGroups>,
+    ) -> usize {
+        let verified = wait::within(PROCESS_APPEAR_WAIT, POLL, || {
+            ProcessChain::verify(mcp_pid, records, shell, sleep, other)
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "the MCP session at {mcp_pid} did not show a verified CLI -> node -> child chain (with any guard leader) within {PROCESS_APPEAR_WAIT:?}: {error}"
+            )
+        });
+        let index = self.sessions.len();
+        self.sessions.push(verified);
+        index
+    }
+
+    fn session(&self, index: usize) -> &VerifiedProcesses {
+        self.sessions.get(index).expect("a verified session")
+    }
+
+    fn stop_cli(&self, index: usize) {
+        let cli = &self.session(index).cli;
+        pidfd_send_signal(&cli.pidfd, Signal::STOP).unwrap_or_else(|error| {
+            panic!("cannot stop session {index}'s CLI child with SIGSTOP via its pidfd: {error}")
+        });
+    }
+}
+
+impl Drop for KillGuard {
+    fn drop(&mut self) {
+        for session in &self.sessions {
+            for handle in [&session.cli, &session.node, &session.child] {
+                // Each handle was verified at the pidfd's process start; ESRCH
+                // means it already ended. Dropping must not panic while a test
+                // unwinds, and a failed send cannot reach another process.
+                let _sent = pidfd_send_signal(&handle.pidfd, Signal::KILL);
+            }
+            if let Some(leader) = &session.guard_leader {
+                let _sent = pidfd_send_signal(&leader.pidfd, Signal::KILL);
+            }
+        }
+    }
+}
+
+struct SpawnedGuard {
+    child: Option<Child>,
+    input: Option<ChildStdin>,
+    leader: Option<ProcessHandle>,
+    companion: Option<ProcessHandle>,
+}
+
+impl SpawnedGuard {
+    fn new(child: Child, input: ChildStdin) -> Self {
+        Self {
+            child: Some(child),
+            input: Some(input),
+            leader: None,
+            companion: None,
+        }
+    }
+
+    fn wait_exit(&mut self, limit: Duration) -> Result<ExitStatus, String> {
+        let status = {
+            let child = self
+                .child
+                .as_mut()
+                .ok_or_else(|| "the process guard was already reaped".to_owned())?;
+            wait::within(limit, POLL, || {
+                child
+                    .try_wait()
+                    .map_err(|error| format!("cannot wait for the process guard: {error}"))?
+                    .ok_or_else(|| "the process guard is still running".to_owned())
+            })
+        };
+        match status {
+            Ok(status) => {
+                self.child = None;
+                Ok(status)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Drop for SpawnedGuard {
+    fn drop(&mut self) {
+        drop(self.input.take());
+        if let Some(handle) = &self.leader {
+            let _sent = pidfd_send_signal(&handle.pidfd, Signal::KILL);
+        }
+        if let Some(handle) = &self.companion {
+            let _sent = pidfd_send_signal(&handle.pidfd, Signal::KILL);
+        }
+        if let Some(child) = self.child.as_mut() {
+            let _reaped = wait::within(CLEANUP_WAIT, POLL, || {
+                child.try_wait().ok().flatten().ok_or(())
+            });
+        }
+        if let Some(companion) = &self.companion {
+            let _gone = wait::within(CLEANUP_WAIT, POLL, || {
+                (!companion.running()).then_some(()).ok_or(())
+            });
+        }
+    }
+}
+
+struct DevCleanupGuard {
+    handles: Vec<(&'static str, ProcessHandle)>,
+}
+
+impl DevCleanupGuard {
+    fn new() -> Self {
+        Self {
+            handles: Vec::new(),
+        }
+    }
+
+    fn keep(&mut self, label: &'static str, handle: ProcessHandle) -> usize {
+        let index = self.handles.len();
+        self.handles.push((label, handle));
+        index
+    }
+
+    fn handle(&self, index: usize) -> &ProcessHandle {
+        &self
+            .handles
+            .get(index)
+            .expect("a verified process handle")
+            .1
+    }
+
+    fn all_gone(&self) -> bool {
+        self.handles.iter().all(|(_, handle)| !handle.running())
+    }
+
+    fn state_summary(&self) -> String {
+        self.handles
+            .iter()
+            .map(|(label, handle)| {
+                let state = if handle.running() { "running" } else { "gone" };
+                format!(
+                    "{label} pid {} (started {}, {state})",
+                    handle.id.pid, handle.id.started
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+impl Drop for DevCleanupGuard {
+    fn drop(&mut self) {
+        for (_, handle) in &self.handles {
+            let _sent = pidfd_send_signal(&handle.pidfd, Signal::KILL);
+        }
+        let _gone = wait::within(CLEANUP_WAIT, POLL, || {
+            self.all_gone().then_some(()).ok_or(())
+        });
+    }
 }
