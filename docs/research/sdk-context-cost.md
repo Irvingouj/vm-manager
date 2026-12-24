@@ -96,6 +96,20 @@ was attempted.
 
 ### Independent repeat
 
+**Verified on the same machine.** A second series used the same experiment
+and a prebuilt debug `vibe` from `3b18aab5` via `VIBE_BIN`. Other local
+work continued during the repeat. The candidate was faster in six of eight
+runs. The median paired difference across run medians was −0.218 ms
+(range −1.553 to +0.350 ms). The SDK and candidate added 3.160 and
+2.514 ms respectively over plain JavaScript. Both series show substantial
+variation relative to the measured difference. We kept the original bundle.
+
+Recompute the [second series](sdk-context-cost/repeat/) separately:
+
+```bash
+python3 docs/research/sdk-context-cost/summarize.py docs/research/sdk-context-cost/repeat
+```
+
 Use a clean, disposable checkout of the commit containing this report
 with the same build prerequisites as above, Python 3 and systemd user
 scopes. The patch is research material only. Keep the machine otherwise
