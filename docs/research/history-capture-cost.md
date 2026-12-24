@@ -54,6 +54,23 @@ In B, `(Δ256 − Δ1)/255` gives about 7.2 and 7.0 µs per additional row. That
 
 **Unverified:** isolated host-side identity construction, exact extended-protocol overhead, production latency, contention with active writers, other Postgres versions, wide rows and migrations. The proxy omits the host's identity construction and other initial settings. The actual operation includes them. Scheduling noise, statistics collection, warm caches and fixed phase order limit comparisons. For example B's loaded baseline batches ranged from 17 to 318 µs. The two runs do not establish a per-lock slope or a reliable speedup from any proposed change.
 
+## Verified: ordinary row pairing and read-write transaction ids
+
+[Row pairing, virtual id](history-capture-pairs.log) is `6311b3e3`. [Row pairing, xid8](history-capture-xid.log) changes the read-write transaction key to the top-level transaction id. Same rig and medians as above; to repeat either measurement use the corresponding checkout, include `capture_pair` and `capture_guard` in the `funcname IN` list and change the output filename in the replay source. Each measurement ran separately, first without extra connections, then with the same 24 idle lock holders. Times are µs. `attached` includes `transaction_key`; Δ includes both, the row trigger and the outbox. `Wall` is a separate end-to-end sample.
+
+| Extra | Rows | attached virtual → xid8 | nested key virtual → xid8 | Δ/row virtual → xid8 | Wall virtual → xid8 |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 1 | 269.6 → 115.1 | 173.5 → 17.6 | 1528 → 1340 | 14470 → 13032 |
+| 0 | 32 | 265.1 → 110.4 | 163.6 → 16.7 | 93.0 → 88.3 | 16614 → 16788 |
+| 0 | 256 | 272.1 → 113.1 | 173.3 → 17.5 | 53.3 → 52.6 | 26964 → 27867 |
+| 24 | 1 | 411.9 → 87.1 | 310.3 → 14.0 | 1702 → 1001 | 15430 → 14784 |
+| 24 | 32 | 386.0 → 80.6 | 287.7 → 13.5 | 97.6 → 59.1 | 15109 → 16923 |
+| 24 | 256 | 402.4 → 86.3 | 302.1 → 14.2 | 53.9 → 32.6 | 28185 → 26523 |
+
+The isolated read-write key fell from 107.16 to 8.06 µs without extra sessions and from 118.60 to 5.42 µs with them. `before_commit` retained its lock check (105.62 → 105.26 and 164.60 → 146.66). The isolated loop reuses one transaction so it excludes most first-allocation cost. Each measured UPDATE verified once; with xid8 this was 2.5–3.5 µs per row at 32 and 0.34–0.44 at 256. **Single-row verification remains above 30 µs.** Keep the change for the consistently lower verification cost. The wall measurements show no consistent end-to-end improvement. Scheduling and other host activity varied; even the unchanged per-row cast check was faster in the last loaded phase.
+
+Correct pairing has a separate cost. At 256 rows the previous transition-order baseline B added about 12 µs per row. The new row trigger including the cast guard alone took 9,138 µs per 256 rows without extra connections and 5,671 µs with them in the xid8 run. The guard ran 257 times, once before each conversion of a pair and once in the statement trigger. A user trigger can run between rows. Omitting the guard there would require another way to ensure privileged conversion runs no Application code.
+
 ## Migration probes: partition discovery inside one statement
 
 **Verified** on `a0a6cf9b` through a fixture Application. Each run started from `CREATE TABLE parts (id int PRIMARY KEY, v int) PARTITION BY RANGE (id); CREATE TABLE low PARTITION OF parts FOR VALUES FROM (0) TO (10); INSERT INTO parts VALUES (1,7);` in the first Version. Each later Version below was accepted (201).

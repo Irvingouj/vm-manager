@@ -10,7 +10,8 @@
 //! never travel to Postgres in a statement or a parameter.
 //!
 //! Per transaction the host asks the database for the transaction's key
-//! (`vm.transaction_key()`: backend, virtual transaction id, start time),
+//! (`vm.transaction_key()`: backend, top-level xid8 or read-only virtual
+//! transaction id, and transaction start time),
 //! and sets `vm.ctx` to the tag of the identity bound to that key, followed
 //! by the identity itself. What the log can show of it, sent again in any
 //! other transaction, has the wrong tag there.

@@ -1,0 +1,121 @@
+Postgres 18.6
+extra=0 locks=14 advisory=0
+server 1: 4.10 1.08 1.72 1.18 1.26
+server vm.transaction_key(): 9.06 8.14 8.02 8.06 7.92
+server vm.before_commit(): 106.56 105.16 105.44 105.20 105.26
+server set_config('vm.ctx', repeat('x',192), true): 2.20 1.26 1.26 1.28 1.28
+client 0 baseline 40.52
+client 0 key 46.91
+client 0 joined 63.19
+client 0 split 90.37
+client 0 attach 44.09
+client 1 key 45.05
+client 1 joined 62.50
+client 1 split 91.02
+client 1 attach 44.05
+client 1 baseline 33.65
+client 2 joined 62.37
+client 2 split 90.70
+client 2 attach 43.99
+client 2 baseline 33.60
+client 2 key 45.15
+client 3 split 90.64
+client 3 attach 44.31
+client 3 baseline 33.63
+client 3 key 45.22
+client 3 joined 62.19
+client 4 attach 43.91
+client 4 baseline 33.69
+client 4 key 45.25
+client 4 joined 62.11
+client 4 split 90.63
+client 5 baseline 33.48
+client 5 key 45.10
+client 5 joined 62.00
+client 5 split 90.49
+client 5 attach 43.88
+0 1 18093 1139 110 attached:1:100.4,capture:1:819.9,capture_guard:2:156.5,capture_pair:1:255.8,transaction_key:1:13.7
+0 32 15498 2077 91 attached:1:83.8,capture:1:1047.2,capture_guard:33:531.3,capture_pair:32:904.7,transaction_key:1:13.2
+0 256 27726 8886 468 attached:1:85.3,capture:1:2501.3,capture_guard:257:3286.6,capture_pair:256:5651.7,transaction_key:1:14.1
+1 1 17281 2969 132 attached:1:248.8,capture:1:2190.3,capture_guard:2:358.9,capture_pair:1:566.2,transaction_key:1:41.1
+1 32 14690 2955 77 attached:1:117.0,capture:1:1335.9,capture_guard:33:750.2,capture_pair:32:1426.4,transaction_key:1:18.2
+1 256 27867 14095 376 attached:1:117.0,capture:1:3647.8,capture_guard:257:4627.5,capture_pair:256:9110.4,transaction_key:1:17.5
+2 1 13037 1362 61 attached:1:115.1,capture:1:964.6,capture_guard:2:202.6,capture_pair:1:320.1,transaction_key:1:17.2
+2 32 17702 2884 108 attached:1:109.8,capture:1:1298.1,capture_guard:33:743.1,capture_pair:32:1416.3,transaction_key:1:16.4
+2 256 25570 14137 306 attached:1:112.5,capture:1:3647.0,capture_guard:257:4615.4,capture_pair:256:9177.1,transaction_key:1:17.3
+3 1 13032 1401 54 attached:1:112.6,capture:1:967.2,capture_guard:2:202.2,capture_pair:1:346.1,transaction_key:1:17.1
+3 32 13444 2886 85 attached:1:108.9,capture:1:1301.6,capture_guard:33:733.6,capture_pair:32:1396.2,transaction_key:1:16.2
+3 256 26306 13890 417 attached:1:110.8,capture:1:3653.7,capture_guard:257:4630.7,capture_pair:256:9126.8,transaction_key:1:17.1
+4 1 11384 1360 69 attached:1:113.0,capture:1:963.2,capture_guard:2:200.7,capture_pair:1:321.3,transaction_key:1:17.6
+4 32 18308 2884 102 attached:1:109.9,capture:1:1308.2,capture_guard:33:736.4,capture_pair:32:1404.9,transaction_key:1:16.7
+4 256 24827 13836 425 attached:1:113.1,capture:1:3643.0,capture_guard:257:4621.1,capture_pair:256:9172.2,transaction_key:1:17.5
+5 1 13172 1393 53 attached:1:117.6,capture:1:970.4,capture_guard:2:198.3,capture_pair:1:336.3,transaction_key:1:17.6
+5 32 13737 2920 94 attached:1:110.4,capture:1:1300.3,capture_guard:33:750.2,capture_pair:32:1428.0,transaction_key:1:16.1
+5 256 28622 13802 339 attached:1:115.5,capture:1:3632.0,capture_guard:257:4616.6,capture_pair:256:9132.8,transaction_key:1:17.8
+6 1 12541 1388 62 attached:1:113.0,capture:1:975.8,capture_guard:2:203.4,capture_pair:1:335.6,transaction_key:1:17.2
+6 32 16827 2947 105 attached:1:117.2,capture:1:1341.4,capture_guard:33:754.3,capture_pair:32:1420.1,transaction_key:1:17.9
+6 256 28229 13722 307 attached:1:110.4,capture:1:3591.1,capture_guard:257:4619.8,capture_pair:256:9138.4,transaction_key:1:16.8
+7 1 12790 1427 55 attached:1:121.8,capture:1:984.5,capture_guard:2:209.1,capture_pair:1:343.7,transaction_key:1:18.6
+7 32 16788 3022 116 attached:1:123.5,capture:1:1358.7,capture_guard:33:781.8,capture_pair:32:1472.9,transaction_key:1:19.0
+7 256 28452 14139 280 attached:1:131.6,capture:1:3783.4,capture_guard:257:4725.2,capture_pair:256:9384.8,transaction_key:1:22.1
+end locks=4 advisory=0
+extra=24 locks=410 advisory=384
+server 1: 1.76 0.60 0.56 0.60 0.54
+server vm.transaction_key(): 6.26 5.40 5.38 5.42 5.52
+server vm.before_commit(): 140.92 148.72 145.16 146.66 161.12
+server set_config('vm.ctx', repeat('x',192), true): 1.64 0.92 0.82 0.80 0.80
+client 0 baseline 135.25
+client 0 key 100.29
+client 0 joined 85.37
+client 0 split 90.42
+client 0 attach 43.91
+client 1 key 44.85
+client 1 joined 61.81
+client 1 split 89.98
+client 1 attach 44.01
+client 1 baseline 33.47
+client 2 joined 61.80
+client 2 split 89.85
+client 2 attach 43.72
+client 2 baseline 33.18
+client 2 key 44.88
+client 3 split 90.27
+client 3 attach 44.06
+client 3 baseline 33.67
+client 3 key 45.19
+client 3 joined 62.08
+client 4 attach 44.14
+client 4 baseline 33.49
+client 4 key 45.43
+client 4 joined 62.08
+client 4 split 90.41
+client 5 baseline 33.53
+client 5 key 45.21
+client 5 joined 61.98
+client 5 split 90.28
+client 5 attach 79.05
+0 1 13707 1553 132 attached:1:148.0,capture:1:1073.8,capture_guard:2:213.2,capture_pair:1:375.8,transaction_key:1:20.0
+0 32 16881 2937 113 attached:1:114.9,capture:1:1341.7,capture_guard:33:753.9,capture_pair:32:1427.2,transaction_key:1:17.0
+0 256 27578 9846 538 attached:1:82.4,capture:1:2321.8,capture_guard:257:3856.1,capture_pair:256:6676.4,transaction_key:1:14.0
+1 1 19523 1103 44 attached:1:87.1,capture:1:761.9,capture_guard:2:153.7,capture_pair:1:257.4,transaction_key:1:13.8
+1 32 16923 2003 81 attached:1:85.9,capture:1:955.4,capture_guard:33:540.0,capture_pair:32:920.5,transaction_key:1:14.6
+1 256 24666 8576 226 attached:1:86.3,capture:1:2336.5,capture_guard:257:3259.3,capture_pair:256:5642.5,transaction_key:1:14.2
+2 1 14340 1051 50 attached:1:87.2,capture:1:746.6,capture_guard:2:157.1,capture_pair:1:253.1,transaction_key:1:14.0
+2 32 19093 1966 76 attached:1:80.6,capture:1:943.7,capture_guard:33:533.8,capture_pair:32:907.8,transaction_key:1:12.9
+2 256 29751 8584 214 attached:1:85.1,capture:1:2358.3,capture_guard:257:3277.4,capture_pair:256:5673.5,transaction_key:1:14.5
+3 1 12373 1465 60 attached:1:120.9,capture:1:991.6,capture_guard:2:216.1,capture_pair:1:368.2,transaction_key:1:19.7
+3 32 15530 1947 71 attached:1:79.3,capture:1:924.5,capture_guard:33:524.8,capture_pair:32:897.0,transaction_key:1:13.5
+3 256 25935 8600 243 attached:1:88.2,capture:1:2386.6,capture_guard:257:3284.4,capture_pair:256:5670.7,transaction_key:1:14.7
+4 1 16733 1029 52 attached:1:88.2,capture:1:739.5,capture_guard:2:150.2,capture_pair:1:238.2,transaction_key:1:13.8
+4 32 13800 1965 75 attached:1:78.4,capture:1:915.7,capture_guard:33:551.7,capture_pair:32:935.8,transaction_key:1:13.1
+4 256 26523 8820 209 attached:1:88.2,capture:1:2538.6,capture_guard:257:3297.8,capture_pair:256:5728.3,transaction_key:1:14.2
+5 1 16146 1067 39 attached:1:82.7,capture:1:733.5,capture_guard:2:151.1,capture_pair:1:255.1,transaction_key:1:14.0
+5 32 18725 2010 77 attached:1:83.8,capture:1:952.4,capture_guard:33:540.0,capture_pair:32:929.1,transaction_key:1:13.6
+5 256 21857 8471 225 attached:1:84.0,capture:1:2322.9,capture_guard:257:3264.7,capture_pair:256:5625.0,transaction_key:1:14.1
+6 1 14784 1008 45 attached:1:80.7,capture:1:709.5,capture_guard:2:150.7,capture_pair:1:239.9,transaction_key:1:13.5
+6 32 18584 2922 113 attached:1:113.0,capture:1:1333.2,capture_guard:33:744.5,capture_pair:32:1410.8,transaction_key:1:16.6
+6 256 26718 8494 223 attached:1:83.8,capture:1:2316.3,capture_guard:257:3262.8,capture_pair:256:5649.3,transaction_key:1:14.1
+7 1 14647 1036 42 attached:1:83.3,capture:1:712.7,capture_guard:2:150.8,capture_pair:1:251.0,transaction_key:1:14.2
+7 32 15193 1933 80 attached:1:77.9,capture:1:915.1,capture_guard:33:524.3,capture_pair:32:897.4,transaction_key:1:12.9
+7 256 30824 8781 217 attached:1:90.8,capture:1:2475.7,capture_guard:257:3291.2,capture_pair:256:5675.1,transaction_key:1:15.2
+end locks=418 advisory=384
