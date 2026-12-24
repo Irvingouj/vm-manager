@@ -172,26 +172,37 @@ name; `main` must hold 40 lowercase hex characters. A missing `main`, a
 and `pending` work are allowed for interrupted recovery. Any other head or
 publishable ref, malformed ref content, symbolic link, special file or
 non-empty `packed-refs` refuses. A regular `.lock` file beside a ref is
-ignored.
+ignored. `HEAD`, when present, must be a regular file whose content after
+an optional trailing newline is exactly `ref: refs/heads/main`: a detached
+commit, another symbolic branch, a symbolic link, special file or malformed
+content refuses. A missing `HEAD` is allowed only when there is no hosted
+push (first initialization); with a hosted push it refuses.
 
 The check is read-only and bounded by the authoritative hosted push rows
 already scanned by the same snapshot, without another history scan or a set
 of all history rows. That pagination counts `rows` committed hosted push
 rows in pages of at most 128. At most `rows + 1` loose registered refs may
-exist (one hidden tip per row and `main`). The refs scan in `hosted_git`
-reads only the fixed legal directory set (`refs/`, `refs/heads/`,
-`refs/tags/`, `refs/vibe/`, `refs/vibe/tips/`), holding at most one
-directory iterator open and no stack of siblings; any other entry refuses
-immediately. It visits at most `4 * (rows + 2) + 64` directory entries
-(including directories and legal `.lock` files), derived from `rows`, and
-refuses at the `(rows + 2)`th loose non-lock ref; history length never hits
-a fixed entry limit. Each ref file is opened without following links or
-blocking and read to at most 41 bytes (40 hex digits and one newline), with
-checked arithmetic. Memory stays constant and I/O is linear in the
-authoritative push rows rather than unbounded in forged disk entries.
-`hosted_git` exposes a private batch iterator holding that scan state; the
-registry receives only each bounded batch of at most 128 validated commits
-and runs one
+exist (one hidden tip per row and `main`). The check lives in the private
+`hosted_git/repository/refs.rs` submodule (`repository::refs`). It reads only
+the fixed legal directory set in order (`refs/`, `refs/heads/`, `refs/tags/`,
+`refs/vibe/`, `refs/vibe/tips/`) through one entry loop advanced by a
+directory/entry rules table that names the legal entries, whether an entry
+yields a commit, and whether a regular `.lock` file is ignored. At most one
+directory iterator is open at a time, with no dynamic stack of siblings and
+no stage-machine repetition; visit, lock, registration and bounded no-follow
+file/HEAD reading helpers are shared. `RefScan<'a>` borrows the locked
+repository path for its whole lifetime, so `Locked` cannot move into the
+recovery snapshot until the scan is complete and dropped. The scan visits at
+most `4 * (rows + 2) + 64` directory entries (including directories and
+legal `.lock` files), derived from `rows`, and refuses at the
+`(rows + 2)`th loose non-lock ref; history length never hits a fixed entry
+limit. Each ref file (at most 41 bytes: 40 hex digits and one newline) and
+`HEAD` (at most 21 bytes: the symbolic target and one newline) is opened
+without following links or blocking, with checked arithmetic. Memory stays
+constant and I/O is linear in the authoritative push rows rather than
+unbounded in forged disk entries. `hosted_git` exposes a private batch
+iterator holding that scan state; the registry receives only each bounded
+batch of at most 128 validated commits and runs one
 `SELECT DISTINCT git_commit ... WHERE application_id = $1 AND external_repository IS NULL AND git_commit = ANY($2)`
 query per batch in the existing transaction. That predicate uses the prefix
 of the existing unique `(application_id, git_commit, pushed_by, receipt)`

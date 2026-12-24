@@ -504,12 +504,15 @@ work, the program checks under the Application and repository locks that
 the publishable Git refs on disk are recorded in `hosted_git_pushes` for
 that Application. A mismatch refuses hosted Git discovery, transfer,
 publication and checkout with `503 unavailable` and leaves the Git volume
-unchanged. A leftover `update-ref` `.lock` file, pending work, a missing
-or older `main` and a missing latest hidden tip are allowed. This check
-covers ref registration only: it does not inspect objects or packs and
-does not claim to detect every Postgres/Git-volume mismatch. It is not a
-substitute for restoring Postgres and `git-data` from the same point as
-required above.
+unchanged. `HEAD`, when present, must be a regular file reading exactly
+`ref: refs/heads/main` (optional trailing newline); a detached commit or
+another symbolic branch is refused. A missing `HEAD` is allowed only with
+no hosted push. A leftover `update-ref` `.lock` file, pending work, a
+missing or older `main` and a missing latest hidden tip are allowed. This
+check covers ref registration and `HEAD` only: it does not inspect objects
+or packs and does not claim to detect every Postgres/Git-volume mismatch.
+It is not a substitute for restoring Postgres and `git-data` from the same
+point as required above.
 
 **Previously tried on Linux, before hosted Git:** a cold copy of the bundled Postgres volume and site restored into a fresh Compose project on the same host. A fresh OIDC sign-in opened the deployed Application and returned its saved own database row, Storage file and static file. A different host and external Postgres were not tested.
 

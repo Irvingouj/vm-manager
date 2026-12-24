@@ -425,6 +425,7 @@ async fn snapshot(
             return Ok(Err(Problem::Busy));
         }
     }
+    drop(refs);
     Ok(Ok(Snapshot { locked, current }))
 }
 

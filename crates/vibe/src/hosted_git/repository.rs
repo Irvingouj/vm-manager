@@ -2,15 +2,16 @@
 //! Only install packs named by a committed push. A receive-pack always
 //! runs in a disposable bare repository, never against the published refs.
 
+mod refs;
+
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use rustix::fs::OFlags;
 use tokio::fs;
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+use self::refs::RefScan;
 use super::{
     OBJECTS, Outcome, PACK_BYTES, Problem, Request, Service, Snapshot, Tip, check_sizes, command,
     commit, import, run,
@@ -20,10 +21,6 @@ const MAIN: &str = "refs/heads/main";
 const ZERO: &str = "0000000000000000000000000000000000000000";
 const ADVERTISEMENT: usize = 64 * 1024;
 const RPC_BYTES: usize = 16 * 1024 * 1024;
-const REF_BATCH: usize = 128;
-const REF_FILE_BYTES: usize = 41;
-const REF_ENTRY_FACTOR: usize = 4;
-const REF_ENTRY_SLACK: usize = 64;
 
 pub(crate) struct Locked {
     pub(super) bare: PathBuf,
@@ -33,24 +30,9 @@ pub(crate) struct Locked {
 
 impl Locked {
     /// Read-only ref registration check before recovery writes anything.
-    /// The returned iterator yields validated commits in bounded batches.
-    pub(crate) async fn ref_scan(&self, push_rows: usize) -> Result<RefScan, Problem> {
-        let limits = RefLimits::for_rows(push_rows)?;
-        check_packed_refs(&self.bare).await?;
-        let refs = self.bare.join("refs");
-        let stage = match fs::symlink_metadata(&refs).await {
-            Ok(metadata) if metadata.is_dir() => RefStage::Root(open_ref_dir(&refs).await?),
-            Err(error) if error.kind() == ErrorKind::NotFound => RefStage::Done,
-            _ => return Err(Problem::Busy),
-        };
-        Ok(RefScan {
-            refs,
-            limits,
-            push_rows,
-            visited: 0,
-            registered: 0,
-            stage,
-        })
+    /// The returned scan borrows this lock's path until it is dropped.
+    pub(crate) async fn ref_scan(&self, push_rows: usize) -> Result<RefScan<'_>, Problem> {
+        RefScan::open(&self.bare, push_rows).await
     }
 
     /// Only the latest transaction can still be waiting for installation.
@@ -65,338 +47,6 @@ impl Locked {
         }
         Ok(())
     }
-}
-
-pub(crate) struct RefScan {
-    refs: PathBuf,
-    limits: RefLimits,
-    push_rows: usize,
-    visited: usize,
-    registered: usize,
-    stage: RefStage,
-}
-
-enum RefStage {
-    Root(fs::ReadDir),
-    Heads(fs::ReadDir),
-    Tags(fs::ReadDir),
-    Vibe(fs::ReadDir),
-    Tips(fs::ReadDir),
-    Done,
-}
-
-impl RefScan {
-    /// At most 128 validated commits per batch; an empty result ends the scan.
-    pub(crate) async fn next_batch(&mut self) -> Result<Option<Vec<String>>, Problem> {
-        let mut batch = Vec::new();
-        while batch.len() < REF_BATCH {
-            let Some(oid) = self.advance().await? else {
-                break;
-            };
-            batch.push(oid);
-        }
-        if batch.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(batch))
-        }
-    }
-
-    async fn advance(&mut self) -> Result<Option<String>, Problem> {
-        loop {
-            let stage = std::mem::replace(&mut self.stage, RefStage::Done);
-            match stage {
-                RefStage::Root(mut entries) => {
-                    scan_root(&mut entries, &self.limits, &mut self.visited).await?;
-                    drop(entries);
-                    self.stage = open_heads_then_tags(&self.refs).await?;
-                }
-                RefStage::Heads(mut entries) => {
-                    let oid = scan_heads(
-                        &mut entries,
-                        &self.limits,
-                        &mut self.visited,
-                        &mut self.registered,
-                        self.push_rows,
-                    )
-                    .await?;
-                    if let Some(oid) = oid {
-                        self.stage = RefStage::Heads(entries);
-                        return Ok(Some(oid));
-                    }
-                    drop(entries);
-                    self.stage = open_tags_then_vibe(&self.refs).await?;
-                }
-                RefStage::Tags(mut entries) => {
-                    scan_tags(&mut entries, &self.limits, &mut self.visited).await?;
-                    drop(entries);
-                    self.stage = open_vibe(&self.refs).await?;
-                }
-                RefStage::Vibe(mut entries) => {
-                    let tips = scan_vibe(&mut entries, &self.limits, &mut self.visited).await?;
-                    drop(entries);
-                    self.stage = match tips {
-                        Some(path) => RefStage::Tips(open_ref_dir(&path).await?),
-                        None => RefStage::Done,
-                    };
-                }
-                RefStage::Tips(mut entries) => {
-                    let oid = scan_tips(
-                        &mut entries,
-                        &self.limits,
-                        &mut self.visited,
-                        &mut self.registered,
-                        self.push_rows,
-                    )
-                    .await?;
-                    if let Some(oid) = oid {
-                        self.stage = RefStage::Tips(entries);
-                        return Ok(Some(oid));
-                    }
-                    drop(entries);
-                    self.stage = RefStage::Done;
-                }
-                RefStage::Done => return Ok(None),
-            }
-        }
-    }
-}
-
-async fn open_heads_then_tags(refs: &Path) -> Result<RefStage, Problem> {
-    if let Some(entries) = optional_ref_dir(&refs.join("heads")).await? {
-        return Ok(RefStage::Heads(entries));
-    }
-    open_tags_then_vibe(refs).await
-}
-
-async fn open_tags_then_vibe(refs: &Path) -> Result<RefStage, Problem> {
-    if let Some(entries) = optional_ref_dir(&refs.join("tags")).await? {
-        return Ok(RefStage::Tags(entries));
-    }
-    open_vibe(refs).await
-}
-
-async fn open_vibe(refs: &Path) -> Result<RefStage, Problem> {
-    Ok(match optional_ref_dir(&refs.join("vibe")).await? {
-        Some(entries) => RefStage::Vibe(entries),
-        None => RefStage::Done,
-    })
-}
-
-struct RefEntry {
-    name: String,
-    file_type: std::fs::FileType,
-    path: PathBuf,
-}
-
-struct RefLimits {
-    registered: usize,
-    entries: usize,
-}
-
-impl RefLimits {
-    /// One registered loose ref per authoritative hosted push row plus main;
-    /// four visited entries per row plus a fixed allowance for the legal
-    /// directories and stale `.lock` files. Overflow refuses safely.
-    fn for_rows(push_rows: usize) -> Result<Self, Problem> {
-        let registered = push_rows.checked_add(1).ok_or(Problem::Busy)?;
-        let entries = push_rows
-            .checked_add(2)
-            .and_then(|rows| rows.checked_mul(REF_ENTRY_FACTOR))
-            .and_then(|rows| rows.checked_add(REF_ENTRY_SLACK))
-            .ok_or(Problem::Busy)?;
-        Ok(Self {
-            registered,
-            entries,
-        })
-    }
-
-    fn visit(&self, visited: &mut usize) -> Result<(), Problem> {
-        *visited = (*visited)
-            .checked_add(1)
-            .filter(|count| *count <= self.entries)
-            .ok_or(Problem::Busy)?;
-        Ok(())
-    }
-
-    fn register(&self, registered: &mut usize) -> Result<(), Problem> {
-        *registered = (*registered)
-            .checked_add(1)
-            .filter(|count| *count <= self.registered)
-            .ok_or(Problem::Busy)?;
-        Ok(())
-    }
-}
-
-async fn open_ref_dir(path: &Path) -> Result<fs::ReadDir, Problem> {
-    match fs::symlink_metadata(path).await {
-        Ok(metadata) if metadata.is_dir() => fs::read_dir(path).await.map_err(|_| Problem::Busy),
-        _ => Err(Problem::Busy),
-    }
-}
-
-async fn optional_ref_dir(path: &Path) -> Result<Option<fs::ReadDir>, Problem> {
-    match fs::symlink_metadata(path).await {
-        Ok(metadata) if metadata.is_dir() => fs::read_dir(path)
-            .await
-            .map(Some)
-            .map_err(|_| Problem::Busy),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        _ => Err(Problem::Busy),
-    }
-}
-
-async fn next_ref_entry(entries: &mut fs::ReadDir) -> Result<Option<RefEntry>, Problem> {
-    let Some(entry) = entries.next_entry().await.map_err(|_| Problem::Busy)? else {
-        return Ok(None);
-    };
-    let file_type = entry.file_type().await.map_err(|_| Problem::Busy)?;
-    let name = entry.file_name().to_str().ok_or(Problem::Busy)?.to_owned();
-    Ok(Some(RefEntry {
-        name,
-        file_type,
-        path: entry.path(),
-    }))
-}
-
-fn ignored_lock(entry: &RefEntry) -> bool {
-    entry.name.ends_with(".lock") && entry.file_type.is_file()
-}
-
-async fn check_packed_refs(bare: &Path) -> Result<(), Problem> {
-    match fs::symlink_metadata(bare.join("packed-refs")).await {
-        Ok(metadata) if metadata.is_file() && metadata.len() == 0 => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        _ => Err(Problem::Busy),
-    }
-}
-
-async fn read_ref_commit(path: &Path) -> Result<String, Problem> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed())
-        .open(path)
-        .await
-        .map_err(|_| Problem::Busy)?;
-    let metadata = file.metadata().await.map_err(|_| Problem::Busy)?;
-    let limit = u64::try_from(REF_FILE_BYTES).map_err(|_| Problem::Busy)?;
-    if !metadata.is_file() || metadata.len() > limit {
-        return Err(Problem::Busy);
-    }
-    let mut bytes = Vec::new();
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|_| Problem::Busy)?;
-    if bytes.len() > REF_FILE_BYTES {
-        return Err(Problem::Busy);
-    }
-    let text = std::str::from_utf8(&bytes).map_err(|_| Problem::Busy)?;
-    let text = text.strip_suffix('\n').unwrap_or(text);
-    if !commit(text) {
-        return Err(Problem::Busy);
-    }
-    Ok(text.to_owned())
-}
-
-async fn scan_root(
-    entries: &mut fs::ReadDir,
-    limits: &RefLimits,
-    visited: &mut usize,
-) -> Result<(), Problem> {
-    while let Some(entry) = next_ref_entry(entries).await? {
-        limits.visit(visited)?;
-        if ignored_lock(&entry) {
-            continue;
-        }
-        if !entry.file_type.is_dir() || !matches!(entry.name.as_str(), "heads" | "tags" | "vibe") {
-            return Err(Problem::Busy);
-        }
-    }
-    Ok(())
-}
-
-async fn scan_heads(
-    entries: &mut fs::ReadDir,
-    limits: &RefLimits,
-    visited: &mut usize,
-    registered: &mut usize,
-    push_rows: usize,
-) -> Result<Option<String>, Problem> {
-    while let Some(entry) = next_ref_entry(entries).await? {
-        limits.visit(visited)?;
-        if ignored_lock(&entry) {
-            continue;
-        }
-        if entry.name != "main" || !entry.file_type.is_file() {
-            return Err(Problem::Busy);
-        }
-        if push_rows == 0 {
-            return Err(Problem::Busy);
-        }
-        limits.register(registered)?;
-        return Ok(Some(read_ref_commit(&entry.path).await?));
-    }
-    Ok(None)
-}
-
-async fn scan_tags(
-    entries: &mut fs::ReadDir,
-    limits: &RefLimits,
-    visited: &mut usize,
-) -> Result<(), Problem> {
-    while let Some(entry) = next_ref_entry(entries).await? {
-        limits.visit(visited)?;
-        if ignored_lock(&entry) {
-            continue;
-        }
-        return Err(Problem::Busy);
-    }
-    Ok(())
-}
-
-async fn scan_vibe(
-    entries: &mut fs::ReadDir,
-    limits: &RefLimits,
-    visited: &mut usize,
-) -> Result<Option<PathBuf>, Problem> {
-    let mut tips = None;
-    while let Some(entry) = next_ref_entry(entries).await? {
-        limits.visit(visited)?;
-        if ignored_lock(&entry) {
-            continue;
-        }
-        if entry.name != "tips" || !entry.file_type.is_dir() {
-            return Err(Problem::Busy);
-        }
-        tips = Some(entry.path);
-    }
-    Ok(tips)
-}
-
-async fn scan_tips(
-    entries: &mut fs::ReadDir,
-    limits: &RefLimits,
-    visited: &mut usize,
-    registered: &mut usize,
-    push_rows: usize,
-) -> Result<Option<String>, Problem> {
-    while let Some(tip) = next_ref_entry(entries).await? {
-        limits.visit(visited)?;
-        if ignored_lock(&tip) {
-            continue;
-        }
-        if push_rows == 0 || !tip.file_type.is_file() || !commit(&tip.name) {
-            return Err(Problem::Busy);
-        }
-        limits.register(registered)?;
-        let content = read_ref_commit(&tip.path).await?;
-        if content != tip.name {
-            return Err(Problem::Busy);
-        }
-        return Ok(Some(content));
-    }
-    Ok(None)
 }
 
 pub(super) struct Repository {
