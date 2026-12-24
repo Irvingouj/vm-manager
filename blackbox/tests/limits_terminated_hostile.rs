@@ -9,8 +9,8 @@
 //! such record.
 //!
 //! The hostile statement is the Application's own: a migration makes
-//! `stubborn(seconds)`, which catches every cancel and sleeps on, in steps
-//! of 0.2 s, until its seconds are up.
+//! `stubborn(seconds)`, which catches every cancel and sleeps on until
+//! its seconds are up.
 //!
 //! One program of this file at a time ([`locked`]). Worst case while red:
 //! today the cancel is followed by a terminate already for the three
@@ -43,6 +43,7 @@ use blackbox::lost_answer::behind_a_proxy;
 use blackbox::memory_cap::locked;
 use blackbox::own_database::Migration;
 use blackbox::records::event;
+use blackbox::sql::Sql;
 use blackbox::wait;
 use serde_json::Value;
 
@@ -58,7 +59,7 @@ DECLARE
 BEGIN
   WHILE clock_timestamp() < until LOOP
     BEGIN
-      PERFORM pg_sleep(0.2);
+      PERFORM pg_sleep(extract(epoch from until - clock_timestamp()));
     EXCEPTION WHEN query_canceled THEN
       NULL;
     END;
@@ -74,7 +75,7 @@ fn start() -> Limited {
 }
 
 fn start_from(options: &VmOptions) -> Limited {
-    Limited::start_with_migrations(options, &[stubborn()])
+    Limited::start_with_migrations(&options.clone().memory_cap_mib(768), &[stubborn()])
 }
 
 /// The grace (2 s) and the program's own answer, with room for a loaded
@@ -342,30 +343,82 @@ fn past_statement_rows_a_stubborn_statement_is_ended_from_outside_and_answered_r
     assert_terminated(&h, "rows", "ended");
 }
 
-/// One row of 1 MiB and 1 KiB passes `statement-size` 1 by itself; four
-/// rows of 8 KiB after it push its tail out of Postgres's send buffer, and
-/// the sixth runs `stubborn`, so that the cancel finds `stubborn` running
-/// (with a second row of 1 MiB the cancel arrived while Postgres was
-/// still sending it and ended the statement by itself: 1 run of 3 had the
-/// record, the implementation agent reports, not checked).
+/// 129 rows of 8 KiB cross the byte limit. Two more flush the tail.
+/// A cancel during the send
+/// could end the statement normally, so let it through only when the
+/// backend is sleeping inside the exception handler's protected block.
 #[test]
 fn past_statement_size_a_stubborn_statement_is_ended_from_outside_and_answered_bytes() {
     let _lock = locked();
-    let h = start_from(&admin::options());
+    let (postgres, proxy, platform) = behind_a_proxy("vm_platform_limits_bytes");
+    let h = start_from(&admin::options().platform(&platform));
     set(h.vm(), "statement-size", 1);
+    let observer = Sql::connect(&postgres.url("postgres")).unwrap();
     let marker = "stubborn-bytes";
+    let statement = format!(
+        "select case when g = 132 then stubborn(30)::text else repeat('x', 8192) end as \"{marker}\" from generate_series(1, 132) g"
+    );
+    let sleeping = format!(
+        "SELECT pid FROM pg_stat_activity
+        WHERE pid <> pg_backend_pid() AND state = 'active' AND wait_event = 'PgSleep'
+          AND query LIKE '%{marker}%'"
+    );
+    proxy.arm_cancel();
     let started = Instant::now();
-    let answer = h.sql(&format!(
-        "select case when g = 1 then repeat('x', 1024 * 1024 + 1024) when g = 6 then stubborn(30)::text else repeat('x', 8192) end as s, 1 as \"{marker}\" from generate_series(1, 6) g"
-    ));
+    let (answer, backend, grace) = thread::scope(|scope| {
+        let query = scope.spawn(|| h.sql(&statement));
+        wait::until(
+            "the bytes cancel held at the proxy",
+            Duration::from_secs(5),
+            Duration::from_millis(2),
+            || (proxy.held() == 1).then_some(()),
+        );
+        let cancelled = Instant::now();
+        let backend = wait::within(Duration::from_secs(1), Duration::from_millis(2), || {
+            observer.value(&sleeping).ok_or(())
+        })
+        .unwrap_or_else(|()| {
+            let states = observer.batch(&format!(
+                "SELECT pid, state, wait_event, query LIKE '%{marker}%' AS marked
+                 FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND datname IS NOT NULL"
+            ));
+            panic!("no marked backend sleeping inside stubborn: {states:?}")
+        });
+        proxy.release();
+        (query.join().unwrap(), backend, cancelled.elapsed())
+    });
+    assert!(
+        proxy.cancel_forwarded(),
+        "the complete cancel reached the server socket"
+    );
+    assert!(proxy.held_chunks().is_empty());
     assert_limit_answer(&answer, "bytes");
+    assert!(
+        grace >= Duration::from_millis(1900),
+        "ended before the two-second grace: {grace:?}"
+    );
     assert!(
         started.elapsed() < ANSWERED_WITHIN,
         "{:?}",
         started.elapsed()
     );
-    assert_gone(&h, marker, Duration::from_secs(1), "bytes");
+    // The proxy fronts a private instance. Query it directly, rather than
+    // asking the rig's shared Postgres about an unrelated backend.
+    let still_running = format!(
+        "SELECT pid FROM pg_stat_activity
+        WHERE pid = {backend} OR (pid <> pg_backend_pid() AND query LIKE '%{marker}%')"
+    );
+    wait::until(
+        "the bytes backend gone",
+        Duration::from_secs(1),
+        Duration::from_millis(20),
+        || observer.value(&still_running).is_none().then_some(()),
+    );
     assert_terminated(&h, "bytes", "ended");
+    let entry = entry_of(&h, marker);
+    assert_eq!(entry["outcome"], "failed", "{entry}");
+    assert_eq!(entry["error"], "bytes", "{entry}");
+    assert_served_at_once(&h, "after the bytes limit");
 }
 
 /// The database does not answer the terminate either: the platform's

@@ -8,18 +8,16 @@
 //! request ended at `request-time` leaves nothing either; what the program
 //! held for 300 such statements is given back. A statement the code awaits
 //! is not touched.
-//!
-//! Red now (stage B is not built): a statement outside a transaction left
-//! behind runs on until its own `statement-time` (10 s). Green now: the
-//! statement the code awaits.
 
 use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::Response;
 use blackbox::admin;
+use blackbox::body::collect;
 use blackbox::limits::{assert_ended_at, set};
-use blackbox::people::wanda;
+use blackbox::logs::wait_for_entry;
+use blackbox::people::{installer, wanda};
 use blackbox::scenario::{READERS, RESOURCE, WRITERS, lines};
 use blackbox::transactions::{APP, Target, Txs, fire, outside, sleep, slow_select};
 use blackbox::wait;
@@ -169,27 +167,117 @@ fn a_statement_the_code_awaits_is_answered() {
 
 #[test]
 fn a_request_ended_at_request_time_leaves_no_statement_behind() {
-    let t = Txs::start_with(&admin::options());
-    set(t.vm(), "request-time", 2);
+    exercise_deadline(Return::Answers, 2);
+}
+
+#[test]
+fn an_immediate_return_from_an_expired_host_call_cannot_win_the_deadline_race() {
+    exercise_deadline(Return::Immediately, 1);
+}
+
+#[derive(Clone, Copy)]
+enum Return {
+    Answers,
+    Immediately,
+}
+
+// Repeat the original awaited query, then try an awaited write. One
+// statement at a time, bounded by statement-time even if cancellation fails.
+fn exercise_deadline(mode: Return, seconds: u64) {
+    let _lock = blackbox::memory_cap::locked();
+    let t = Txs::start_with(&admin::options().memory_cap_mib(768));
+    set(t.vm(), "request-time", seconds);
+    let mut failures = Vec::new();
     for target in WHERE {
-        let marker = format!("timed-{}", blackbox::shared_database::token());
-        let context = target.describe();
-        let started = Instant::now();
-        let response = t.send(
-            &wanda().in_groups(&GROUPS),
-            APP,
-            &[outside("query", target, &slow_select(20.0, &marker))],
-        );
-        let answered = Instant::now();
-        assert_ended_at(&response, "time", Some(2));
-        assert!(
-            started.elapsed() < Duration::from_secs(8),
-            "{context}: ended at about 2 s, took {:?}",
-            started.elapsed()
-        );
-        assert_gone(&t, target, &marker, answered, &context);
-        assert_request_ended(&t, &response, &context);
+        for (round, operation) in ["query", "query", "execute"].into_iter().enumerate() {
+            let context = format!("{} {operation} round {round}", target.describe());
+            collect(&mut failures, &context, || {
+                deadline_case(&t, target, operation, mode, seconds, &context);
+            });
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn deadline_case(
+    t: &Txs,
+    target: Target<'_>,
+    operation: &str,
+    mode: Return,
+    seconds: u64,
+    context: &str,
+) {
+    let marker = format!("timed-{}", blackbox::shared_database::token());
+    let sql = if operation == "query" {
+        slow_select(20.0, &marker)
+    } else {
+        slow_insert(target, &marker)
+    };
+    let step = outside(operation, target, &sql);
+    let observer = t.superuser_of(target);
+    let marked = format!(
+        "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
+         AND pid <> pg_backend_pid() AND query LIKE '%{marker}%'"
+    );
+    let sleeping = format!("{marked} AND state = 'active' AND wait_event = 'PgSleep'");
+    let started = Instant::now();
+    let (response, answered) = thread::scope(|scope| {
+        let request = scope.spawn(|| {
+            let user = wanda().in_groups(&GROUPS);
+            let response = match mode {
+                Return::Answers => t.send(&user, APP, std::slice::from_ref(&step)),
+                Return::Immediately => t
+                    .vm()
+                    .request(APP, "/")
+                    .as_user(&user)
+                    .method("POST")
+                    .json(&json!({"steps":[step],"returnImmediately":true}))
+                    .timeout(Duration::from_secs(12))
+                    .send(),
+            };
+            (response, Instant::now())
+        });
+        wait::until(
+            "the awaited statement in pg_sleep",
+            Duration::from_secs(4),
+            Duration::from_millis(20),
+            || observer.value(&sleeping),
+        );
+        request.join().unwrap()
+    });
+    let took = answered.duration_since(started);
+    assert!(
+        took >= Duration::from_secs(seconds).saturating_sub(Duration::from_millis(100))
+            && took < Duration::from_secs(8),
+        "{context}: deadline {seconds}s, took {took:?}"
+    );
+    // Reuse the observer so its own query, which contains the marker,
+    // stays excluded by pg_backend_pid() throughout the check.
+    wait::until(
+        format!("{context}: the cancelled statement gone"),
+        Duration::from_secs(3).saturating_sub(answered.elapsed()),
+        Duration::from_millis(20),
+        || observer.value(&marked).is_none().then_some(()),
+    );
+    assert_eq!(t.rows_with(target, &marker), 0, "{context}: no write kept");
+    assert_ended_at(&response, "time", Some(seconds));
+    assert_request_ended(t, &response, context);
+    let entries = t.entries_of(&response);
+    assert_eq!(entries.len(), 1, "{context}: {entries:?}");
+    assert_eq!(entries[0]["operation"], operation);
+    let records = t.vm().records_of(&response);
+    assert_eq!(records.request["status"], 500);
+    assert_eq!(records.request["limit"], "time");
+    assert_eq!(records.uncaught().len(), 1);
+    let calls = records.host_calls();
+    assert_eq!(calls.len(), 1, "{context}: {calls:?}");
+    assert_eq!(calls[0]["operation"], operation);
+    assert_eq!(calls[0]["outcome"], "allowed");
+    let (entry, _) = wait_for_entry(&t.vm().api_as(&installer()), APP, &response.request_id());
+    assert_eq!(
+        entry["limits"],
+        json!([{"limit":"time","operation":null,"times":1}])
+    );
 }
 
 /// Requests that, together, leave more statements behind than the 256

@@ -260,6 +260,8 @@ pub struct DbProxy {
 #[derive(Default)]
 struct ProxyState {
     needle: std::sync::Mutex<Option<Vec<u8>>>,
+    hold_cancel: std::sync::atomic::AtomicBool,
+    cancel_forwarded: std::sync::atomic::AtomicBool,
     first_bytes: std::sync::Mutex<Vec<String>>,
     held: std::sync::atomic::AtomicUsize,
     released: std::sync::atomic::AtomicBool,
@@ -309,6 +311,20 @@ impl DbProxy {
         if let Ok(mut slot) = self.state.needle.lock() {
             *slot = Some(needle.as_bytes().to_vec());
         }
+    }
+
+    /// Hold the first Postgres CancelRequest on a new connection. Only
+    /// inspect its public header; leave the backend id and key in the socket.
+    pub fn arm_cancel(&self) {
+        self.state
+            .hold_cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn cancel_forwarded(&self) -> bool {
+        self.state
+            .cancel_forwarded
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The first bytes (at most 120, lossy) of each chunk that was held.
@@ -370,6 +386,45 @@ fn take_needle(state: &ProxyState, bytes: &[u8]) -> bool {
     found
 }
 
+enum Startup {
+    Continue,
+    Cancel,
+}
+
+/// The startup packet may span several TCP reads. A CancelRequest is
+/// exactly 16 bytes in protocol 3.0, with request code 80877102. Never
+/// pass its payload to the SQL matcher or the held-chunk diagnostics.
+fn forward_startup(
+    client: &mut std::net::TcpStream,
+    server: &mut std::net::TcpStream,
+    state: &ProxyState,
+) -> std::io::Result<Startup> {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering::SeqCst;
+    const CANCEL: [u8; 8] = [0, 0, 0, 16, 4, 210, 22, 46];
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut header = [0; 8];
+    client.read_exact(&mut header)?;
+    if header != CANCEL || !state.hold_cancel.swap(false, SeqCst) {
+        server.write_all(&header)?;
+        return Ok(Startup::Continue);
+    }
+    state.held.fetch_add(1, SeqCst);
+    let released =
+        crate::wait::eventually_every(Duration::from_secs(5), Duration::from_millis(1), || {
+            state.released.load(SeqCst)
+        });
+    state.held.fetch_sub(1, SeqCst);
+    if released && !state.stopped.load(SeqCst) {
+        server.write_all(&header)?;
+        if std::io::copy(&mut client.take(8), server)? == 8 {
+            state.cancel_forwarded.store(true, SeqCst);
+        }
+    }
+    server.shutdown(std::net::Shutdown::Write)?;
+    Ok(Startup::Cancel)
+}
+
 fn proxy_pair(
     client: std::net::TcpStream,
     server: std::net::TcpStream,
@@ -396,6 +451,16 @@ fn proxy_pair(
     // Client to server: held when armed and a DELETE goes by.
     let state = Arc::clone(state);
     thread::spawn(move || {
+        if state.hold_cancel.load(SeqCst) {
+            match forward_startup(&mut client_in, &mut server_out, &state) {
+                Ok(Startup::Continue) => {}
+                Ok(Startup::Cancel) => return,
+                Err(_) => {
+                    drop(server_out.shutdown(Shutdown::Both));
+                    return;
+                }
+            }
+        }
         drop(client_in.set_read_timeout(Some(Duration::from_millis(50))));
         let mut chunk = [0_u8; 16 * 1024];
         let mut held: Option<Vec<u8>> = None;
