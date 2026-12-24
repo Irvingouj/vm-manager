@@ -1,5 +1,5 @@
 //! The listening sockets: accept HTTP/1.1 connections and hand each request
-//! to a [`Handler`]: [`Ingress`] for `vibe serve`, the local run's own front
+//! to a [`Handler`]: [`Hosts`] for `vibe serve`, the local run's own front
 //! for `vibe dev` (crate::tool's `local`), which hands the Application's
 //! requests on to its own [`Ingress`].
 //!
@@ -39,7 +39,7 @@ use hyper::{Request, Response};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
@@ -144,105 +144,96 @@ pub async fn serve_until<H: Handler>(
     tls: Option<Tls>,
     stop: impl Future<Output = ()>,
 ) {
-    // Bound: `limits.connections` connections at once, over every
-    // listener. Accepting waits for a free one.
-    let permits = Arc::new(Semaphore::new(limits.connections.max(1)));
-    // Told once: every connection then ends after its request.
     let (stopping, stopped) = watch::channel(false);
-    // Every connection's task is owned here and reaped as it ends.
     let mut connections = JoinSet::new();
-    // One accepting task per listener, owned here, each sending what it
-    // accepted, with its permit, through a channel of one: an accepted
-    // connection waits there until the loop below takes it.
-    let (accepted, mut incoming) =
-        tokio::sync::mpsc::channel::<(TcpStream, OwnedSemaphorePermit)>(1);
-    let mut accepting = JoinSet::new();
-    // Shared by every connection's task.
     let tls = tls.map(Arc::new);
-    for listener in listeners {
-        let accepted = accepted.clone();
-        let permits = Arc::clone(&permits);
-        accepting.spawn(async move {
-            let mut failures = AcceptFailures::default();
-            loop {
-                // A permit before accepting: the backlog holds the rest.
-                let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
-                    return;
-                };
-                match listener.accept().await {
-                    Ok((stream, _)) => {
-                        failures.ended();
-                        // The permit goes with the stream to the
-                        // connection's task, which holds it until it ends,
-                        // however it ends. Not sent: dropped here.
-                        if accepted.send((stream, permit)).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(error) => {
-                        drop(permit);
-                        failures.failed(&error, Instant::now());
-                        // An error such as too many open files passes; do
-                        // not spin on it.
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                }
-            }
-        });
-    }
-    drop(accepted);
+    let mut accepting = Accepting::start(listeners, limits.connections);
+
     tokio::pin!(stop);
     loop {
         tokio::select! {
             () = &mut stop => break,
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
-            stream = incoming.recv() => {
-                let Some((stream, permit)) = stream else { break };
-                let handler = Arc::clone(&handler);
-                let header_read = limits.header_read;
-                let connection_limit = limits.connection;
-                let stopped = stopped.clone();
-                let tls = tls.as_ref().map(Arc::clone);
-                connections.spawn(async move {
-                    // The connection's own flag for the one ending that
-                    // must not wait: a body being sent that is cut is closed
-                    // with a reset (see [`ResetOnCut`]).
-                    let cut = Arc::new(AtomicBool::new(false));
-                    let served = Connection { handler, header_read, connection_limit, stopped };
-                    match tls {
-                        None => {
-                            let io = ResetOnCut {
-                                io: stream,
-                                cut: Arc::clone(&cut),
-                            };
-                            served.serve(io, cut).await;
-                        }
-                        Some(tls) => {
-                            // A handshake not finished in time, or that
-                            // fails, ends the connection: the stream is
-                            // dropped, which closes it.
-                            if let Ok(Ok(stream)) =
-                                tokio::time::timeout(tls.handshake, tls.acceptor.accept(stream)).await
-                            {
-                                let io = ResetOnCut {
-                                    io: stream,
-                                    cut: Arc::clone(&cut),
-                                };
-                                served.serve(io, cut).await;
-                            }
-                        }
-                    }
-                    // Given back here, or when the task is dropped.
-                    drop(permit);
-                });
+            incoming = accepting.incoming.recv() => {
+                let Some(accepted) = incoming else { break };
+                let connection = Connection {
+                    handler: Arc::clone(&handler),
+                    header_read: limits.header_read,
+                    connection_limit: limits.connection,
+                    stopped: stopped.clone(),
+                };
+                connections.spawn(connection.run(accepted, tls.as_ref().map(Arc::clone)));
             }
         }
     }
-    // No connection is taken any more.
-    accepting.shutdown().await;
-    drop(incoming);
+
+    accepting.stop().await;
     stopping.send(true).ok();
-    let drained = tokio::time::timeout(limits.drain, async {
+    drain(connections, limits.drain).await;
+}
+
+struct Accepted {
+    stream: TcpStream,
+    // Held from before accept through handoff, handshake and HTTP serving.
+    _permit: OwnedSemaphorePermit,
+}
+
+struct Accepting {
+    tasks: JoinSet<()>,
+    incoming: mpsc::Receiver<Accepted>,
+}
+
+impl Accepting {
+    fn start(listeners: Vec<TcpListener>, limit: usize) -> Self {
+        let permits = Arc::new(Semaphore::new(limit.max(1)));
+        // One queued socket across all listeners. A full channel blocks handoff.
+        let (sender, incoming) = mpsc::channel(1);
+        let mut tasks = JoinSet::new();
+        for listener in listeners {
+            tasks.spawn(accept_loop(listener, Arc::clone(&permits), sender.clone()));
+        }
+        Self { tasks, incoming }
+    }
+
+    // Close any queued socket before signalling the active connections.
+    async fn stop(mut self) {
+        self.tasks.shutdown().await;
+    }
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    permits: Arc<Semaphore>,
+    sender: mpsc::Sender<Accepted>,
+) {
+    let mut failures = AcceptFailures::default();
+    loop {
+        // Leave excess connections in the OS backlog.
+        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+            return;
+        };
+        // On error the unused closure releases the permit before the retry delay.
+        let result = listener.accept().await.map(|(stream, _)| Accepted {
+            stream,
+            _permit: permit,
+        });
+        match result {
+            Ok(accepted) => {
+                failures.ended();
+                if sender.send(accepted).await.is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                failures.failed(&error, Instant::now());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+async fn drain(mut connections: JoinSet<()>, limit: Duration) {
+    let drained = tokio::time::timeout(limit, async {
         while connections.join_next().await.is_some() {}
     })
     .await;
@@ -381,6 +372,21 @@ impl Tunnel {
 }
 
 impl<H: Handler> Connection<H> {
+    async fn run(self, accepted: Accepted, tls: Option<Arc<Tls>>) {
+        let Accepted { stream, _permit } = accepted;
+        match tls {
+            None => self.serve(stream).await,
+            Some(tls) => {
+                // A failed or timed-out handshake closes the socket.
+                if let Ok(Ok(stream)) =
+                    tokio::time::timeout(tls.handshake, tls.acceptor.accept(stream)).await
+                {
+                    self.serve(stream).await;
+                }
+            }
+        }
+    }
+
     /// Serves HTTP/1.1 on `io` until the client is done, the connection's
     /// time is over, the server stops, or a body being sent is ended early.
     ///
@@ -389,10 +395,15 @@ impl<H: Handler> Connection<H> {
     /// no byte, a client gone) is closed with a **reset**
     /// ([`ResetOnCut`]), which reaches the client at once. Every other
     /// ending is as it was.
-    async fn serve<S>(self, io: S, cut: Arc<AtomicBool>)
+    async fn serve<S>(self, stream: S)
     where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        S: SocketOf + AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let cut = Arc::new(AtomicBool::new(false));
+        let io = ResetOnCut {
+            io: stream,
+            cut: Arc::clone(&cut),
+        };
         let handler = self.handler;
         let tunnel = handler.upgrades().then(Tunnel::default);
         let handoff = tunnel.clone();
