@@ -133,7 +133,7 @@ pub const FORM: i32 = 5;
 /// the two together: it fails when the schema or the grants change, which
 /// is when `FORM` must be raised.
 #[cfg(test)]
-const FORM_FINGERPRINT: &str = "4ef5d0a720099e0ca5df0c1c6f7955d267e53c6ca619cbd1d0028ce81ce656c9";
+const FORM_FINGERPRINT: &str = "218683318d6b1e3f499a657977229398b9f18b6a94a4736a3d09746fd5240d35";
 
 /// The longest opening a connection to an own database may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1139,9 +1139,10 @@ mod tests {
         /// Functions of `vm` that no role is granted: the capture's own
         /// (reached through its triggers, which Postgres runs as their
         /// owner), and what only another function of `vm` calls.
-        const NOT_GRANTED_ON_PURPOSE: [&str; 12] = [
+        const NOT_GRANTED_ON_PURPOSE: [&str; 13] = [
             "attached",
             "capture",
+            "capture_pair",
             "json_nulls",
             "capture_truncate",
             "install_capture",

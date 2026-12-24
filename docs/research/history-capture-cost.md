@@ -54,6 +54,22 @@ In B, `(Δ256 − Δ1)/255` gives about 7.2 and 7.0 µs per additional row. That
 
 **Unverified:** isolated host-side identity construction, exact extended-protocol overhead, production latency, contention with active writers, other Postgres versions, wide rows and migrations. The proxy omits the host's identity construction and other initial settings. The actual operation includes them. Scheduling noise, statistics collection, warm caches and fixed phase order limit comparisons. For example B's loaded baseline batches ranged from 17 to 318 µs. The two runs do not establish a per-lock slope or a reliable speedup from any proposed change.
 
+## Migration probes: partition discovery inside one statement
+
+**Verified** on `a0a6cf9b` through a fixture Application. Each run started from `CREATE TABLE parts (id int PRIMARY KEY, v int) PARTITION BY RANGE (id); CREATE TABLE low PARTITION OF parts FOR VALUES FROM (0) TO (10); INSERT INTO parts VALUES (1,7);` in the first Version. Each later Version below was accepted (201).
+
+```sql
+DO $$ BEGIN
+  CREATE TABLE high PARTITION OF parts FOR VALUES FROM (20) TO (30);
+  UPDATE parts SET id = 21 WHERE id = 1;
+  UPDATE high SET v = 8 WHERE id = 21;
+END $$;
+```
+
+The row ended at `(21,8)`. History under `parts` had the update from `(1,7)` to `(21,7)` followed by an **insert** of `(21,8)`. The direct update was lost. In a fresh run, replacing both updates by `INSERT INTO parts VALUES (21,7);` yielded two identical inserts with different history ids for one row.
+
+**Read from source:** [migration statement processing](../../crates/vibe/src/own_db/migrate.rs) sees the completed block. [Partition discovery](../../crates/vibe/src/own_db_schema.sql) can inspect the final leaf and the parent capture can see changes through the parent. Neither can reconstruct all intermediate writes through a newly created leaf. For example, two direct updates that return a row to its original value and no updates can leave the same final image. Deduplicating identical images cannot recover this information. [Postgres event triggers](https://www.postgresql.org/docs/18/sql-createeventtrigger.html) require superuser rights. We have not granted them or restricted migration syntax. [Decision pending](https://github.com/Irvingouj/vm-manager/issues/197).
+
 ## Replay from the repository root
 
 The test writes `docs/research/history-capture-cost.log` on success; preserve a previous run separately if needed. Run once per fresh test process. The temporary test file must be absent beforehand.

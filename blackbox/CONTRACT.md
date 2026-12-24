@@ -813,6 +813,7 @@ For an Application the platform numbers `n`, with `<p>` the platform database's 
 - The platform still needs only `CREATEDB` and `CREATEROLE`.
 - An own database in the earlier form (its `vm` owned by `_owner`) is brought to this form when the program starts, before it serves; its history, its keys and its tables' rows are unchanged.
 - This startup check also covers ready own databases from before the `vm` schema existed. With working credentials and an available database, capture is installed before the program listens, without an Application request.
+- In own database form 5, an ordinary, non-partitioned table's update capture includes an `AFTER UPDATE FOR EACH ROW` trigger. Postgres supplies `OLD` and `NEW` as one pair. The platform verifies identity once per statement that updates rows. An update that leaves every value unchanged still records its pair with `changed: []`. Rolling back discards the pairs. Upgrading from form 4 replaces the old capture atomically, preserving existing history; restarting again leaves the triggers intact. The same protection against disabling, renaming or dropping capture applies to the row trigger.
 - For a single own database operation outside an explicit transaction, waiting for the transaction key uses the same statement budget as running the operation. A slow key lookup leaves only the remaining time for the statement. An explicit begin retains its single deadline.
 
 ### What a migration cannot do
