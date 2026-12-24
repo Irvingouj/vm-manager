@@ -14,7 +14,10 @@ the POSIX launcher also checks for the function at startup.
 The launcher passes `process.env` explicitly. On Node 22.15.0 and 23.11.0,
 omitting it starts the native tool with an empty environment. This can
 lose the Builder's `PATH` and `VIBE_LOCAL_POSTGRES_BIN` even when
-`vibe --version` works.
+`vibe --version` works. On Windows the launcher supplies missing or
+unusable folder defaults (`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `HOME`,
+`TMPDIR`) while preserving usable fully qualified XDG/HOME values and an
+existing `TMPDIR`; POSIX passes the environment unchanged.
 
 On Linux x64 glibc the workspace gate includes `npm_tool`. Node 22.0–22.14
 and 23.0–23.10 cannot run the positive launch and signal checks. The test
@@ -159,12 +162,34 @@ already available, run this from the repository root:
   session and during `dev` startup with a controlled Postgres probe. It
   checks the process group and the separate probe PID. The interruption
   check stops `dev` before a real database starts.
+- **Verified on Linux x64 glibc by simulation only — not native Windows —
+  with Node 26.15.1 and npm 11.21.3:** the two focused `npm_tool` tests
+  exercise the installed package. The Windows test packs and installs the
+  private package from a loopback registry, then launches the installed
+  `.bin/vibe` with a test-only preload reporting `win32`/`x64` and a
+  recording Node-script stand-in named `vibe.exe` (`#!/usr/bin/env node`).
+  It checks ordinary drive and UNC paths with either or mixed separators,
+  verbatim drive and UNC paths, rejection of device namespaces and
+  incomplete or relative forms, XDG/`HOME`/`LOCALAPPDATA`/`USERPROFILE`
+  defaults including preserving a non-absolute `HOME` when both XDG roots
+  are usable, `TMPDIR`/`TEMP`/`TMP` choices, case-insensitive names and
+  duplicate spellings, unchanged arguments and exit status, and no folder
+  creation. The POSIX control installs the normal Linux package offline
+  and launches it without the platform preload, checking that Windows
+  variables pass through unchanged and no folder setting is invented
+  (2 passed). See the
+  [simulated launcher folder defaults](../../docs/research/portable-tool-gaps.md#simulated-windows-launcher-folder-defaults).
 - **From source:** [release workflow](../../.github/workflows/release.yml)
   and [release instructions](../../docs/releasing.md) cover Linux x64
   (glibc 2.35 ceiling) and macOS arm64 archives. This rehearsal leaves
   those archives and the release workflow unchanged.
-- **Unverified:** native npm execution on macOS and Windows. Windows still
-  needs engine IPC ([ADR 0024](../../docs/adr/0024-each-applications-code-runs-in-a-process-of-its-own.md)),
+- **Unverified:** native npm execution on macOS and Windows. The Windows
+  launcher folder defaults have only been checked by Linux simulation;
+  native Windows path handling, ACLs, `.cmd`/`.ps1` shims, a real
+  `vibe.exe`, direct invocation without npm, Windows console and signal
+  behavior, parent termination and the local development loop remain
+  unverified. Windows also still needs engine IPC
+  ([ADR 0024](../../docs/adr/0024-each-applications-code-runs-in-a-process-of-its-own.md)),
   alternatives to Unix signals and filesystem operations, and standard-user
   checks for the [Postgres path fallback](../../docs/research/local-postgres-without-docker.md).
   Windows uses a child process in the launcher; console interrupts and
