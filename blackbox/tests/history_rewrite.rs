@@ -1474,7 +1474,7 @@ fn static_calls(r: &Rewrite) -> Vec<String> {
 #[test]
 fn nothing_a_migration_calls_in_vm_changes_what_a_rewrite_records() {
     let mut r = Rewrite::start_with(&[forger()]);
-    assert_seed_log(&r.own, "after the first Version's seed writes");
+    assert_seed_log(&r.own, &r.seed, "after the first Version's seed writes");
     let last = last_history_id(&r.db);
     let calls = static_calls(&r);
     assert!(
@@ -1501,7 +1501,7 @@ $d$;"#
     statements.extend(calls.iter().cloned());
     let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
     let sent = r.send(&[Migration::new(migration, &refs)]);
-    assert_seed_log(&r.own, "after the later Version is sent");
+    assert_seed_log(&r.own, &r.seed, "after the later Version is sent");
     match sent.status {
         201 => {}
         422 => {

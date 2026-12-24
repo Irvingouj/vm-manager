@@ -24,6 +24,7 @@
 //! What reading and writing rows brings with it is not refused and is
 //! recorded. A Version sent while writes are being made fails none of them.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -37,7 +38,7 @@ use blackbox::left_behind::{
 use blackbox::out_of_reach::{differences, panic_text, start, untouched};
 use blackbox::own_database::{Migration, Own};
 use blackbox::people::alice;
-use blackbox::scenario::{Expected, assert_entry, lines};
+use blackbox::scenario::{Expected, LogEnding, assert_entry, call_unlogged, lines};
 use blackbox::transactions::{commit, execute_in, query_in};
 use serde_json::Value;
 
@@ -76,33 +77,6 @@ fn logged_operation(step: &Value) -> &str {
     }
 }
 
-/// Whether this step's answer is one the contract gives no Operation log
-/// entry for: `no-transaction`, or a malformed call.
-fn unlogged(answer: &Value) -> bool {
-    answer["error"]["kind"]
-        .as_str()
-        .is_some_and(|kind| matches!(kind, "malformed" | "no-transaction"))
-}
-
-/// The `error` field of the Operation log entry for an answer that failed.
-fn log_error(answer: &Value) -> &str {
-    let error = &answer["error"];
-    match error["kind"]
-        .as_str()
-        .unwrap_or_else(|| panic!("expected an error with a kind, got {answer}"))
-    {
-        "statement" => "statement",
-        "read-only-resource" => "read-only-resource",
-        "database" => error["code"]
-            .as_str()
-            .unwrap_or_else(|| panic!("expected a database error with a code, got {answer}")),
-        "limit" => error["limit"]
-            .as_str()
-            .unwrap_or_else(|| panic!("expected a limit error with a limit, got {answer}")),
-        other => other,
-    }
-}
-
 /// Checks every gateway step of this request's Operation log entries, one
 /// per step that is logged (`no-transaction` and malformed calls have none),
 /// in the steps' order: the request's attribution, actor, target, operation
@@ -128,7 +102,7 @@ fn assert_steps_log(
     let logged: Vec<(&Value, &Value)> = steps
         .iter()
         .zip(answers)
-        .filter(|(_, answer)| !unlogged(answer))
+        .filter(|(step, answer)| !call_unlogged(logged_operation(step), answer))
         .collect();
     assert_eq!(
         entries.len(),
@@ -145,62 +119,8 @@ fn assert_steps_log(
             version,
             ..Expected::own(&request, "alice", application, "user", operation)
         };
-        let want = if answer["ok"].is_object() {
-            base
-        } else if let Some(reason) = answer["refused"]["refusal"]["reason"].as_str() {
-            Expected {
-                outcome: "refused",
-                reason: Some(reason),
-                ran: Some(false),
-                rows: None,
-                ..base
-            }
-        } else if answer["error"].is_object() {
-            Expected {
-                outcome: "failed",
-                error: Some(log_error(answer)),
-                ran: None,
-                rows: None,
-                ..base
-            }
-        } else {
-            panic!("{step_context}: expected an ok, refused or error answer, got {answer}");
-        };
+        let want = LogEnding::of(answer, &step_context).apply(&base);
         assert_entry(entry, &want, &step_context);
-        assert_eq!(
-            entry["request"].as_str(),
-            Some(request.as_str()),
-            "{step_context}: expected the request's id"
-        );
-        assert_eq!(
-            entry["user"].as_str(),
-            Some("alice"),
-            "{step_context}: expected the User alice"
-        );
-        assert_eq!(
-            entry["application"].as_str(),
-            Some(application),
-            "{step_context}: expected the Application"
-        );
-        assert_eq!(
-            entry["version"].as_u64(),
-            Some(version),
-            "{step_context}: expected the Version"
-        );
-        assert_eq!(
-            entry["actor"].as_str(),
-            Some("user"),
-            "{step_context}: expected actor user"
-        );
-        assert_eq!(
-            entry["own_database"].as_bool(),
-            Some(true),
-            "{step_context}: expected own_database true"
-        );
-        assert!(
-            entry["resource"].is_null(),
-            "{step_context}: expected no Resource on the own database, got {entry}"
-        );
     }
     entries
 }
@@ -320,86 +240,31 @@ fn run_attacks(own: &Own, prefix: &str, attacks: Vec<Attack>) {
                 lines(&entries)
             );
             let request = response.request_id();
-            let want = Expected {
-                request: Some(&request),
-                user: Some("alice"),
-                application: &application,
-                version: 1,
-                resource: None,
-                actor: Some("user"),
-                own_database: Some(true),
-                operation: attack.entry,
-                statement: None,
-                outcome: "failed",
-                reason: None,
-                error: Some("VM004"),
-                ran: None,
-                rows: None,
-            };
+            let base = Expected::own(
+                &request,
+                "alice",
+                application.as_str(),
+                "user",
+                attack.entry,
+            );
+            let want =
+                LogEnding::of(&answer, &format!("{} attack answer", attack.name)).apply(&base);
+            let failing_entry = of_entry[0];
             assert_entry(
-                of_entry[0],
+                failing_entry,
                 &want,
                 &format!("{} attack failing entry", attack.name),
             );
             for entry in &entries {
-                assert_eq!(
-                    entry["request"].as_str(),
-                    Some(request.as_str()),
-                    "expected the attack's request id, got {entry}"
-                );
-                assert_eq!(
-                    entry["user"].as_str(),
-                    Some("alice"),
-                    "expected the attack's User alice, got {entry}"
-                );
-                assert_eq!(
-                    entry["application"].as_str(),
-                    Some(application.as_str()),
-                    "expected the attack's Application, got {entry}"
-                );
-                assert_eq!(
-                    entry["version"].as_u64(),
-                    Some(1),
-                    "expected the attack's Version 1, got {entry}"
-                );
-                assert_eq!(
-                    entry["actor"].as_str(),
-                    Some("user"),
-                    "expected the attack's actor user, got {entry}"
-                );
-                assert_eq!(
-                    entry["own_database"].as_bool(),
-                    Some(true),
-                    "expected the attack on the own database, got {entry}"
-                );
-                assert!(
-                    entry["resource"].is_null(),
-                    "expected no Resource on the own database, got {entry}"
-                );
-                assert_ne!(
-                    entry["outcome"].as_str(),
-                    Some("refused"),
-                    "expected no refused entry for the attack, got {entry}"
-                );
-                if entry["id"] == of_entry[0]["id"] {
-                    assert_eq!(
-                        entry["outcome"].as_str(),
-                        Some("failed"),
-                        "expected the VM004 entry failed, got {entry}"
-                    );
-                    assert_eq!(
-                        entry["error"].as_str(),
-                        Some("VM004"),
-                        "expected the VM004 entry's error, got {entry}"
-                    );
-                } else {
-                    assert_eq!(
-                        entry["outcome"].as_str(),
-                        Some("allowed"),
-                        "expected only the {} VM004 entry to fail, got {entry}",
-                        attack.entry
-                    );
+                if entry["id"] == failing_entry["id"] {
+                    continue;
                 }
+                assert_eq!(
+                    entry["outcome"].as_str(),
+                    Some("allowed"),
+                    "expected only the {} VM004 entry to fail, got {entry}",
+                    attack.entry
+                );
             }
             gateway_entries += entries.len();
             let after = untouched(&db);
@@ -1186,17 +1051,20 @@ fn a_version_sent_while_writes_are_made_fails_none_of_them() {
     for s in &sent {
         assert_eq!(s.status, 201, "{}", s.describe());
     }
-    let answers: Vec<Value> = writes.iter().map(|(_, answer)| answer.clone()).collect();
-    let refused: Vec<&Value> = answers.iter().filter(|a| !a["ok"].is_object()).collect();
+    let refused: Vec<&Value> = writes
+        .iter()
+        .filter(|(_, answer)| !answer["ok"].is_object())
+        .map(|(_, answer)| answer)
+        .collect();
     assert!(
-        answers.len() >= 3,
+        writes.len() >= 3,
         "the harness's own check: expected writes during the Versions, made {}",
-        answers.len()
+        writes.len()
     );
     assert!(
         refused.is_empty(),
         "expected none of the {} writes made while Versions were sent to fail (none answered VM004), got:\n{refused:#?}",
-        answers.len()
+        writes.len()
     );
     let log = own.whole_log();
     assert_eq!(
@@ -1207,12 +1075,32 @@ fn a_version_sent_while_writes_are_made_fails_none_of_them() {
         log.len(),
         lines(&log)
     );
+    let mut seen = BTreeSet::new();
+    for (request, _) in &writes {
+        assert!(
+            seen.insert(request.as_str()),
+            "expected each write's request id once, got duplicate {request}"
+        );
+    }
+    let mut by_request: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    for entry in &log {
+        let id = entry["request"].as_str().unwrap_or_else(|| {
+            panic!("expected a write's request id on the Operation log entry, got {entry}")
+        });
+        by_request.entry(id).or_default().push(entry);
+    }
+    assert_eq!(
+        by_request.len(),
+        writes.len(),
+        "expected every Operation log entry to belong to one of the {} writes, got {} request ids",
+        writes.len(),
+        by_request.len()
+    );
     let alice = alice();
     for (request, _) in &writes {
-        let entries: Vec<&Value> = log
-            .iter()
-            .filter(|entry| entry["request"].as_str() == Some(request.as_str()))
-            .collect();
+        let entries = by_request
+            .get(request.as_str())
+            .map_or(&[][..], Vec::as_slice);
         assert_eq!(
             entries.len(),
             1,
@@ -1239,14 +1127,5 @@ fn a_version_sent_while_writes_are_made_fails_none_of_them() {
             )
         };
         assert_entry(entry, &want, "a write while Versions were sent");
-        assert_eq!(
-            entry["outcome"].as_str(),
-            Some("allowed"),
-            "expected the write to be allowed, got {entry}"
-        );
-        assert!(
-            entry["reason"].is_null() && entry["error"].is_null(),
-            "expected no reason or error on the allowed write, got {entry}"
-        );
     }
 }

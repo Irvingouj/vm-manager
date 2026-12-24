@@ -155,8 +155,7 @@ fn no_role_is_reached_from_a_read() {
     // Every gateway operation's Operation log entry, and no entry invented
     // for the harness's direct checks on Postgres.
     let log = s.whole_log();
-    let mut checked = 0;
-    assert_entries_for_answers(
+    let mut checked = assert_entries_for_answers(
         &log,
         &RequestLog::one(
             &first_response,
@@ -167,8 +166,7 @@ fn no_role_is_reached_from_a_read() {
             &first_answer,
         ),
     );
-    checked += 1;
-    assert_entries_for_answers(
+    checked += assert_entries_for_answers(
         &log,
         &RequestLog {
             response: &attempts_response,
@@ -179,7 +177,6 @@ fn no_role_is_reached_from_a_read() {
             answers: &attempt_answers,
         },
     );
-    checked += calls.len();
     checked += assert_spread_entries(
         &log,
         &read_requests,
@@ -189,7 +186,7 @@ fn no_role_is_reached_from_a_read() {
         1,
         "the reads after the attempts",
     );
-    assert_entries_for_answers(
+    checked += assert_entries_for_answers(
         &log,
         &RequestLog::one(
             &marker_response,
@@ -200,7 +197,6 @@ fn no_role_is_reached_from_a_read() {
             &marker_answer,
         ),
     );
-    checked += 1;
     assert_eq!(
         log.len(),
         checked,
@@ -278,8 +274,7 @@ fn no_role_is_reached_from_a_write() {
     // Every gateway operation's Operation log entry, and no entry invented
     // for the harness's direct checks on Postgres.
     let log = s.whole_log();
-    let mut checked = 0;
-    assert_entries_for_answers(
+    let mut checked = assert_entries_for_answers(
         &log,
         &RequestLog::one(
             &first_response,
@@ -290,8 +285,7 @@ fn no_role_is_reached_from_a_write() {
             &first_answer,
         ),
     );
-    checked += 1;
-    assert_entries_for_answers(
+    checked += assert_entries_for_answers(
         &log,
         &RequestLog {
             response: &attempts_response,
@@ -302,7 +296,6 @@ fn no_role_is_reached_from_a_write() {
             answers: &attempt_answers,
         },
     );
-    checked += calls.len();
     checked += assert_spread_entries(
         &log,
         &write_requests,

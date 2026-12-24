@@ -108,29 +108,33 @@ fn a_query_from_a_timer_after_its_request_ended_is_never_allowed() {
     // query made without a request is ever allowed (and the fixture's query
     // made while loading, which may already have an entry from installing
     // the fixture, is refused for the same reason).
-    let own_entries = s.entries_of(&response);
-    assert!(
-        own_entries.is_empty(),
-        "expected the /later request itself to have no Operation log entry (its timer query has no request), got:\n{}",
-        lines(&own_entries)
-    );
-    let loader: Vec<Value> = s
-        .log()
-        .into_iter()
-        .filter(|e| e["application"] == "loader")
-        .collect();
-    for entry in &loader {
-        assert_entry(
-            entry,
-            &Expected {
-                request: None,
-                user: None,
-                actor: Some("user"),
-                own_database: Some(false),
-                ..Expected::refused("", "", "loader", "no-request")
-            },
-            "a query made with no request in flight from loader",
-        );
+    let request = response.request_id();
+    let log = s.whole_log();
+    // The original marker, the Application the timer belongs to, and any
+    // entry wrongly attributed to the /later request's own id are all
+    // checked: each must be exactly loader's refusal with no request, and
+    // a wrong Application or an allowed/other outcome fails. The expected
+    // `request: None` also catches an entry carrying the /later response's
+    // own id; an empty set remains allowed by the contract.
+    for entry in &log {
+        if entry["statement"]
+            .as_str()
+            .is_some_and(|statement| statement.contains("later_probe"))
+            || entry["application"].as_str() == Some("loader")
+            || entry["request"].as_str() == Some(request.as_str())
+        {
+            assert_entry(
+                entry,
+                &Expected {
+                    request: None,
+                    user: None,
+                    actor: Some("user"),
+                    own_database: Some(false),
+                    ..Expected::refused("", "", "loader", "no-request")
+                },
+                "a query made with no request in flight from loader",
+            );
+        }
     }
 }
 

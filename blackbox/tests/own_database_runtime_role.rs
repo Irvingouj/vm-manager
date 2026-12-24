@@ -344,7 +344,7 @@ fn application_code_cannot_change_the_structure_through_the_program() {
     let log = own.whole_log();
     let mut checked = 0;
     for (response, calls, answers) in &results {
-        assert_entries_for_answers(
+        checked += assert_entries_for_answers(
             &log,
             &RequestLog {
                 response,
@@ -355,13 +355,11 @@ fn application_code_cannot_change_the_structure_through_the_program() {
                 answers,
             },
         );
-        checked += calls.len();
     }
-    assert_entries_for_answers(
+    checked += assert_entries_for_answers(
         &log,
         &RequestLog::one(&final_response, "ann", "board", 1, &final_call, &answer),
     );
-    checked += 1;
     assert_eq!(
         log.len(),
         checked,
@@ -439,7 +437,7 @@ fn every_own_database_operation_runs_as_the_runtime_role_for_both_actors() {
     let log = own.whole_log();
     let mut checked = 0;
     for (response, calls, answers) in &initial {
-        assert_entries_for_answers(
+        checked += assert_entries_for_answers(
             &log,
             &RequestLog {
                 response,
@@ -450,7 +448,6 @@ fn every_own_database_operation_runs_as_the_runtime_role_for_both_actors() {
                 answers,
             },
         );
-        checked += calls.len();
     }
     // Many operations at once, as both actors, through query and execute,
     // so that they take every pooled connection.
@@ -615,7 +612,7 @@ fn the_runtime_role_cannot_make_a_temporary_table_even_through_a_function() {
     let log = own.whole_log();
     let mut checked = 0;
     for (response, calls, answers) in &results {
-        assert_entries_for_answers(
+        checked += assert_entries_for_answers(
             &log,
             &RequestLog {
                 response,
@@ -626,7 +623,6 @@ fn the_runtime_role_cannot_make_a_temporary_table_even_through_a_function() {
                 answers,
             },
         );
-        checked += calls.len();
     }
     assert_eq!(
         log.len(),

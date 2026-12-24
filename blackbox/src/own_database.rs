@@ -1021,9 +1021,9 @@ impl Own {
     }
 
     /// Fails unless the Operation log holds exactly the documented entries
-    /// for this request's gateway operations.
-    pub fn assert_operation_log(&self, request: &RequestLog<'_>) {
-        crate::scenario::assert_entries_for_answers(&self.log(), request);
+    /// for this request's gateway operations; returns how many matched.
+    pub fn assert_operation_log(&self, request: &RequestLog<'_>) -> usize {
+        crate::scenario::assert_entries_for_answers(&self.log(), request)
     }
 }
 

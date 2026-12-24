@@ -272,12 +272,14 @@ fn expected(
     })
 }
 
-/// Runs `calls` in [`APP`] as `user`, in requests of at most 40 calls.
-fn send_calls(own: &Own, user: &User, calls: &[Value]) -> usize {
+/// Runs `calls` in [`APP`] as `user`, in requests of at most 40 calls;
+/// returns the answers' count and the Operation log entries matched.
+fn send_calls(own: &Own, user: &User, calls: &[Value]) -> (usize, usize) {
     let mut answered = 0;
+    let mut matched = 0;
     for chunk in calls.chunks(40) {
         let (response, answers) = own.run(user, APP, chunk);
-        own.assert_operation_log(&RequestLog {
+        matched += own.assert_operation_log(&RequestLog {
             response: &response,
             user: &user.id,
             application: APP,
@@ -287,21 +289,22 @@ fn send_calls(own: &Own, user: &User, calls: &[Value]) -> usize {
         });
         answered += answers.len();
     }
-    answered
+    (answered, matched)
 }
 
-/// One write through the program; returns its request's id.
-fn write(own: &Own, user: &User, actor: &str, sql: &str) -> String {
+/// One write through the program; returns its request's id and the number
+/// of Operation log entries matched.
+fn write(own: &Own, user: &User, actor: &str, sql: &str) -> (String, usize) {
     let call = own_execute(actor, sql);
     let (response, answer): (Response, Value) = own.one(user, APP, &call);
     assert!(
         answer["ok"].is_object(),
         "the harness's own check: `{sql}` as the {actor}, got {answer}"
     );
-    own.assert_operation_log(&RequestLog::one(
+    let matched = own.assert_operation_log(&RequestLog::one(
         &response, &user.id, APP, 1, &call, &answer,
     ));
-    response.request_id()
+    (response.request_id(), matched)
 }
 
 /// The whole set of `change_history` entries of `db`'s Application, once
@@ -325,13 +328,13 @@ fn neither_role_can_make_an_entry_of_the_history_other_than_by_changing_a_row() 
     let mut gateway_calls = 0;
 
     // The changes the test makes, as the User and as the Application.
-    let inserted = write(
+    let (inserted, matched) = write(
         &own,
         &alice,
         "user",
         "insert into things (id, title) values (900, 'written by alice')",
     );
-    gateway_calls += 1;
+    gateway_calls += matched;
     want.push(expected(
         "things",
         "insert",
@@ -342,13 +345,13 @@ fn neither_role_can_make_an_entry_of_the_history_other_than_by_changing_a_row() 
         None,
         &Value::Null,
     ));
-    let updated = write(
+    let (updated, matched) = write(
         &own,
         &bob,
         "application",
         "update things set title = 'changed by the application' where id = 900",
     );
-    gateway_calls += 1;
+    gateway_calls += matched;
     want.push(expected(
         "things",
         "update",
@@ -379,13 +382,13 @@ fn neither_role_can_make_an_entry_of_the_history_other_than_by_changing_a_row() 
                 &json!({ "own": true, "as": actor, "sql": call }),
             ));
         }
-        let answered = send_calls(&own, user, &through);
+        let (answered, matched) = send_calls(&own, user, &through);
         assert_eq!(
             answered,
             through.len(),
             "the harness's own check: one answer per call as the {actor}"
         );
-        gateway_calls += through.len();
+        gateway_calls += matched;
     }
 
     // The runtime role in a session of its own, each statement committed.

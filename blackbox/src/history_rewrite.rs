@@ -21,7 +21,7 @@ use crate::history_op::history_call;
 use crate::http::Response;
 use crate::own_database::{Migration, Own, OwnDatabase, assert_ok, own_execute};
 use crate::people::alice;
-use crate::scenario::{Expected, assert_entry, lines};
+use crate::scenario::{RequestEvidence, lines};
 
 /// The name of the migration of the first Version that makes the tables of
 /// these tests.
@@ -156,54 +156,59 @@ pub fn turn_writes() -> Vec<String> {
 
 /// Gives every table of [`rewrite_tables`] history: the writes of [`SEED`]
 /// and [`turn_writes`] as [`alice`], acting as the User, each answered
-/// `ok`.
-pub fn seed(own: &Own) {
+/// `ok`. Returns the seed request's own evidence (response, calls and
+/// answers) for checking its Operation log entries independently.
+pub fn seed(own: &Own) -> RequestEvidence {
     let mut writes: Vec<String> = SEED.iter().map(|s| (*s).to_owned()).collect();
     writes.extend(turn_writes());
     let calls: Vec<Value> = writes.iter().map(|sql| own_execute("user", sql)).collect();
-    let (_, answers) = own.run(&alice(), APP, &calls);
+    let (response, answers) = own.run(&alice(), APP, &calls);
     for (sql, answer) in writes.iter().zip(&answers) {
         assert_ok(answer, &format!("the harness's own check: seeding {sql:?}"));
     }
+    RequestEvidence::new(response, calls, answers)
 }
 
 /// Fails unless the Operation log holds exactly the entries of [`seed`]'s
-/// writes ([`SEED`] and [`turn_writes`]): 24 `execute`s by [`alice`] as the
-/// User, at Version 1 of [`APP`]'s own database, all in one request, and
-/// nothing else (a later Version's migration is not an operation).
-pub fn assert_seed_log(own: &Own, context: &str) {
-    let log = own.whole_log();
+/// writes ([`SEED`] and [`turn_writes`]), checked against the seed request's
+/// own evidence (response request id, calls and answers): 24 `execute`s by
+/// [`alice`] as the User, at Version 1 of [`APP`]'s own database, all in one
+/// request, and nothing else (a later Version's migration is not an
+/// operation).
+pub fn assert_seed_log(own: &Own, seed: &RequestEvidence, context: &str) {
     let expected = SEED.len() + TURNS;
     assert_eq!(
-        log.len(),
+        seed.calls.len(),
         expected,
-        "{context}: expected one Operation log entry for each of the {expected} seed writes, got {}:\n{}",
+        "{context}: expected the seed request to carry {expected} writes, got {}",
+        seed.calls.len()
+    );
+    for call in &seed.calls {
+        assert_eq!(
+            call["operation"].as_str(),
+            Some("execute"),
+            "{context}: expected each seed call to be an execute, got {call}"
+        );
+        assert_eq!(
+            call["arguments"]["as"].as_str(),
+            Some("user"),
+            "{context}: expected each seed call as the User, got {call}"
+        );
+    }
+    let log = own.whole_log();
+    let alice = alice();
+    let matched = seed.assert_in_log(&log, &alice.id, APP, 1);
+    assert_eq!(
+        matched, expected,
+        "{context}: expected one Operation log entry for each of the {expected} seed writes, matched {matched}"
+    );
+    assert_eq!(
+        log.len(),
+        matched,
+        "{context}: expected only the seed request's Operation log entries ({matched}), got {}:\n{}",
         log.len(),
         lines(&log)
     );
-    let alice = alice();
-    let mut request: Option<&str> = None;
-    for entry in &log {
-        let id = entry["request"].as_str().unwrap_or_else(|| {
-            panic!("{context}: expected the seed writes' request id, got {entry}")
-        });
-        match request {
-            None => request = Some(id),
-            Some(first) => assert_eq!(
-                first, id,
-                "{context}: expected the seed writes in one request, got {entry}"
-            ),
-        }
-        let want = Expected {
-            version: 1,
-            ..Expected::own(id, &alice.id, APP, "user", "execute")
-        };
-        assert_entry(entry, &want, context);
-        assert!(
-            entry["rows"].is_u64(),
-            "{context}: expected a numeric rows count on a seed execute, got {entry}"
-        );
-    }
 }
 
 /// A program with [`APP`] installed and seeded, and the migrations its
@@ -212,6 +217,7 @@ pub struct Rewrite {
     pub own: Own,
     pub db: OwnDatabase,
     pub sent: Vec<Migration>,
+    pub seed: RequestEvidence,
 }
 
 impl Rewrite {
@@ -230,7 +236,7 @@ impl Rewrite {
         sent.push(rewrite_tables());
         sent.extend_from_slice(more);
         let db = own.install(APP, &sent);
-        seed(&own);
+        let seed = seed(&own);
         let seeded = history_where(&db, "true");
         assert!(
             seeded.len() == SEEDED_ROWS,
@@ -238,7 +244,12 @@ impl Rewrite {
             seeded.len(),
             lines(&seeded)
         );
-        Self { own, db, sent }
+        Self {
+            own,
+            db,
+            sent,
+            seed,
+        }
     }
 
     /// Sends a later Version of [`APP`]: every migration sent so far, then

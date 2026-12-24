@@ -416,10 +416,11 @@ fn nothing_one_operation_leaves_in_its_session_reaches_a_later_one() {
         }
     }
     let log = own.whole_log();
+    let mut checked = 0;
     for (((user, application, _), (response, answers)), calls) in
         leave.iter().zip(&leave_results).zip(&leave_calls)
     {
-        assert_entries_for_answers(
+        checked += assert_entries_for_answers(
             &log,
             &RequestLog {
                 response,
@@ -434,7 +435,7 @@ fn nothing_one_operation_leaves_in_its_session_reaches_a_later_one() {
     for (((user, application, _), (response, answers)), calls) in
         observe.iter().zip(&observe_results).zip(&observe_calls)
     {
-        assert_entries_for_answers(
+        checked += assert_entries_for_answers(
             &log,
             &RequestLog {
                 response,
@@ -451,11 +452,10 @@ fn nothing_one_operation_leaves_in_its_session_reaches_a_later_one() {
         "expected no session state to survive from one own-database operation to the next, but:\n{}",
         leftovers.join("\n")
     );
-    let expected: usize = leave_calls.iter().chain(&observe_calls).map(Vec::len).sum();
     assert_eq!(
         log.len(),
-        expected,
-        "expected one Operation log entry for each gateway operation ({expected}), got {}:\n{}",
+        checked,
+        "expected one Operation log entry for each gateway operation ({checked}), got {}:\n{}",
         log.len(),
         lines(&log)
     );
