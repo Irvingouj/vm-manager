@@ -1420,7 +1420,16 @@ shell string. The adapter supplies JSON output. Use `vibe_logs` for a
 snapshot (no `--follow`). `vibe_dev` returns its listening event and the
 session owns that local run until disconnect. Allow one local run and
 one foreground call per session. End owned work on EOF, including during
-a call. Give child commands closed input and private output, never the
+a call. Owned work is the command and every process group it starts; it is
+not another session's work or any process the session did not start. Give
+the command the existing grace to end its own work after TERM; if it cannot
+finish in time, the session ends every owned process group itself before
+the session exits. Retain ownership by a live process handle or verified
+process identity, never a bare process id that could be reused after the
+process exits: a reused id is never signalled, and cleanup of one session
+leaves other sessions' commands running. Keep normal graceful shutdown,
+protocol stream privacy and local database cleanup as before.
+Give child commands closed input and private output, never the
 protocol streams. Limit captured command output to 64 MiB per result;
 stop an overflowing command and return a tool error without partial data.
 Apply option restrictions to parsed command arguments, including equivalent
