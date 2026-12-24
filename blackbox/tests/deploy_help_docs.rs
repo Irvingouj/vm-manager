@@ -110,4 +110,12 @@ fn deployment_docs_explain_the_limits_static_checks_and_mapping_fallback() {
     ] {
         assert!(text.contains(token), "deployment docs must name {token:?}");
     }
+    assert!(
+        text.contains("at most") && text.contains("plus one byte"),
+        "deployment docs must say the initial hash reads at most the recorded size plus one byte"
+    );
+    assert!(
+        text.contains("exactly the recorded size"),
+        "deployment docs must say the initial hash accepts only the exact recorded length"
+    );
 }

@@ -40,18 +40,20 @@ which static files are missing each have 5 seconds to connect and 30 seconds
 for the answer. Sending a Version has 5 seconds to connect and 120 seconds
 for the answer, with migrations included in that answer time.
 
-The initial hash during preparation reads no more than the size recorded by
-the folder walk and rejects a file whose size differs; it does not compare
-content with an earlier digest there. Before a static file is actually
-uploaded, the deploy opens it from the project root without following links,
-reads it within 30 seconds, and checks its recorded size and SHA-256; only
-those verified bytes are sent, and that upload then has 5 seconds to connect
-and 120 seconds to finish. If a file disappears, becomes a link, or changes
-size or content after it was checked, that upload stops with `project-file`
-and no Version is sent; restore it as it was checked and run `vibe deploy`
-again. This check is made only for a file about to be uploaded: a digest the
-installation already holds and duplicate copies skipped by deduplication are
-not necessarily reopened, so not every change in the folder is detected.
+The initial hash during preparation reads at most the size recorded by the
+folder walk plus one byte, so it can detect a longer file without reading
+it whole, and accepts only a file whose length is exactly the recorded
+size; it does not compare content with an earlier digest there. Before a
+static file is actually uploaded, the deploy opens it from the project root
+without following links, reads it within 30 seconds, and checks its
+recorded size and SHA-256; only those verified bytes are sent, and that
+upload then has 5 seconds to connect and 120 seconds to finish. If a file
+disappears, becomes a link, or changes size or content after it was
+checked, that upload stops with `project-file` and no Version is sent;
+restore it as it was checked and run `vibe deploy` again. This check is
+made only for a file about to be uploaded: a digest the installation
+already holds and duplicate copies skipped by deduplication are not
+necessarily reopened, so not every change in the folder is detected.
 
 A load refusal from the installation is still reported when its
 source-position mapping cannot finish within 10 seconds: project positions
