@@ -428,6 +428,9 @@ pub(crate) enum ApiError {
     /// `409`: the Version's migrations do not continue the previous one's.
     #[error("the migrations diverge")]
     Diverged,
+    /// `422`: the shared migration deadline expired before commit.
+    #[error("the Version's migrations timed out")]
+    MigrationTimedOut { serving: Option<u64> },
     /// `422`: a migration failed in the database.
     #[error("a migration failed")]
     MigrationFailed {
@@ -602,6 +605,7 @@ impl ApiError {
             Sent::Sent(_) => Self::Internal,
             Sent::Denied(why) => Self::denied_edit(why, Contributing::SendVersion),
             Sent::Diverged => Self::Diverged,
+            Sent::MigrationTimedOut { serving } => Self::MigrationTimedOut { serving },
             Sent::MigrationFailed {
                 migration,
                 code,
@@ -689,6 +693,7 @@ impl ApiError {
             | Self::InvalidResourceName
             | Self::ReservedName => StatusCode::BAD_REQUEST,
             Self::MigrationFailed { .. }
+            | Self::MigrationTimedOut { .. }
             | Self::MigrationRefused { .. }
             | Self::NotLoaded(_)
             | Self::StaticRefused(_)
@@ -747,6 +752,7 @@ impl ApiError {
             Self::NameTaken(_) => RefusalReason::NameTaken,
             Self::Diverged => RefusalReason::MigrationsDiverged,
             Self::MigrationFailed { .. } => RefusalReason::MigrationFailed,
+            Self::MigrationTimedOut { .. } => RefusalReason::MigrationTimedOut,
             Self::MigrationRefused { .. } => RefusalReason::MigrationRefused,
             Self::NotLoaded(refusal) => crate::load::refusal_reason(refusal.reason()),
             Self::StaticRefused(_) => RefusalReason::StaticRefused,
@@ -846,6 +852,11 @@ impl ApiError {
                 "a Group of the platform with this name exists: choose another name".to_owned()
             }
             Self::Diverged => "the Version's migrations do not begin with exactly the previous Version's (the same names and texts, in the same order): send the Application's whole history of migrations, with new ones only at the end".to_owned(),
+            Self::MigrationTimedOut { serving } => format!(
+                "the Version's pending migrations exceeded their shared limit of {} seconds: nothing was applied{}; check for lock waits or slow statements and send the Version again",
+                crate::own_db::MIGRATION_TIMEOUT.as_secs(),
+                still_serves(*serving)
+            ),
             Self::MigrationFailed { migration, code, serving, .. } => format!(
                 "the migration {migration:?} failed in the database ({code}): nothing was applied{}; correct it and send the Version again",
                 still_serves(*serving)

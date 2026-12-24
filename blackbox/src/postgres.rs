@@ -33,7 +33,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{self, Cursor, Read};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -667,6 +667,7 @@ fn unique() -> String {
 /// The superuser's password: random per instance, and never printed by the
 /// harness (AGENTS.md, Rust rule 9). Tests read it with [`Password::expose`]
 /// to check that the program never prints it either.
+#[derive(Clone)]
 pub struct Password(String);
 
 impl Password {
@@ -1115,26 +1116,6 @@ pub fn shared_if_started() -> Option<&'static PrivatePostgres> {
     SHARED.get().and_then(|started| started.as_ref().ok())
 }
 
-/// The last `lines` lines of the shared instance's server log, or a note
-/// saying why there are none: for failure messages.
-pub fn shared_log_tail(lines: usize) -> String {
-    let Some(postgres) = shared_if_started() else {
-        return "(the test Postgres was not started)\n".to_owned();
-    };
-    let log = postgres.server_log();
-    let all: Vec<&str> = log.lines().collect();
-    let from = all.len().saturating_sub(lines);
-    let mut tail = String::new();
-    for line in all.get(from..).unwrap_or_default() {
-        tail.push_str(line);
-        tail.push('\n');
-    }
-    if tail.is_empty() {
-        tail.push_str("(empty)\n");
-    }
-    tail
-}
-
 /// A second loopback address that is not 127.0.0.1, if this machine has one
 /// (Linux routes all of 127.0.0.0/8 to loopback; macOS by default does not).
 /// The instance shared databases live on listens there too, so that their
@@ -1168,6 +1149,9 @@ pub struct Platform {
     name: String,
     url: String,
     role: String,
+    log_path: PathBuf,
+    superuser_password: Password,
+    limited_password: Option<Password>,
 }
 
 impl Platform {
@@ -1191,6 +1175,9 @@ impl Platform {
             name: name.to_owned(),
             url: postgres.url(name),
             role: SUPERUSER.to_owned(),
+            log_path: postgres.root.join("postgres.log"),
+            superuser_password: postgres.password().clone(),
+            limited_password: None,
         }
     }
 
@@ -1203,14 +1190,13 @@ impl Platform {
         address: std::net::SocketAddr,
     ) -> Self {
         Self {
-            name: name.to_owned(),
             url: format!(
                 "postgres://{SUPERUSER}:{}@{}:{}/{name}",
                 postgres.password().expose(),
                 address.ip(),
                 address.port()
             ),
-            role: SUPERUSER.to_owned(),
+            ..Self::on(postgres, name)
         }
     }
 
@@ -1232,8 +1218,47 @@ impl Platform {
         ));
         Self {
             url: shared().url_as(&role, &password, &fresh.name),
-            name: fresh.name,
+            limited_password: Some(Password(password)),
             role,
+            ..fresh
+        }
+    }
+
+    /// Read only the last 64 KiB, even if the file grows during the read.
+    /// Discard partial lines at both ends before parsing or masking.
+    pub(crate) fn log_tail(&self, lines: usize) -> io::Result<String> {
+        const BYTES: u64 = 64 * 1024;
+        let mut file = fs::File::open(&self.log_path)?;
+        let offset = file.metadata()?.len().saturating_sub(BYTES);
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = Vec::new();
+        file.take(BYTES).read_to_end(&mut bytes)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut complete = text.split_terminator('\n');
+        if offset != 0 {
+            complete.next();
+        }
+        if !text.ends_with('\n') {
+            complete.next_back();
+        }
+        let tail: Vec<_> = complete
+            .rev()
+            .filter_map(crate::server_log::diagnostic)
+            .take(lines)
+            .collect();
+        let mut result = String::new();
+        for line in tail.into_iter().rev() {
+            result.push_str(&line);
+            result.push('\n');
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn masked(&self, text: &str) -> String {
+        let text = text.replace(self.superuser_password.expose(), "<hidden>");
+        match &self.limited_password {
+            Some(password) => text.replace(password.expose(), "<hidden>"),
+            None => text,
         }
     }
 

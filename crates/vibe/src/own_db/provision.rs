@@ -1,6 +1,8 @@
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use tokio::time::Instant;
 use tokio_postgres::{Config, Row};
 
 use crate::application_name::ApplicationName;
@@ -8,9 +10,11 @@ use crate::calendar::{Interval, Timestamp};
 use crate::credentials::{
     NotServed, Password as WhichPassword, open_own_password, seal_own_password,
 };
+use crate::executor::{Repair, RuntimeLogin};
 use crate::log;
 use crate::platform_db::{
-    Client, Connection, DbError, FromRow, Ident, Literal, SearchPath, Verbatim, sql,
+    Client, Connection, DbError, FromRow, Ident, Literal, PlatformDatabase, SearchPath, Verbatim, sql,
+    statement_timeout,
 };
 
 use super::known::{FACTS, Facts, Known, Names, REPLACEMENT_EVERY, Secret};
@@ -41,7 +45,138 @@ impl FromRow for StoredPasswords {
     }
 }
 
+/// The pool can restore only its own role's password. Holding the platform
+/// pool and verifier permits directly avoids a cycle through OwnDatabases.
+pub(super) struct RestoreLogin {
+    pub(super) platform: Arc<PlatformDatabase>,
+    pub(super) deriving: Arc<tokio::sync::Semaphore>,
+    pub(super) known: Arc<Known>,
+    pub(super) role: Ident,
+}
+
+impl RuntimeLogin for RestoreLogin {
+    fn at_open(&self, deadline: Instant) -> Pin<Box<dyn Future<Output = Repair> + Send + '_>> {
+        // A slow refusal must see the result of a repair that finished
+        // while its login was in flight. Only later opens get a new cell.
+        let generation = Arc::clone(&self.known.repair.lock());
+        Box::pin(async move {
+            // Cancellation releases initialization to another waiter.
+            // No lock or background task owns the database transaction.
+            *generation
+                .get_or_init(|| async {
+                    let result = match self.restore(deadline).await {
+                        Ok(()) => Repair::Restored,
+                        Err(_) => Repair::Failed,
+                    };
+                    *self.known.repair.lock() = Arc::default();
+                    result
+                })
+                .await
+        })
+    }
+}
+
+impl RestoreLogin {
+    async fn restore(&self, deadline: Instant) -> Result<(), Problem> {
+        let [verifier] =
+            OwnDatabases::verifiers(&self.deriving, [&self.known.runtime_password]).await?;
+        self.platform
+            .pool()
+            .run(async |client: &mut Client| {
+                let transaction = client.transaction().await?;
+                // A dropped connection may leave Postgres waiting on the
+                // role lock. Bound that wait on the server too. Zero would
+                // turn both timeouts off.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.as_millis() == 0 {
+                    return Err(DbError::timed_out("restoring the runtime login", remaining));
+                }
+                transaction
+                    .batch_execute(statement_timeout(remaining).sql())
+                    .await?;
+                transaction
+                    .batch_execute(
+                        sql!(
+                            "ALTER ROLE {role} PASSWORD {verifier}",
+                            role = self.role,
+                            verifier = Literal::quote(verifier.as_str())
+                        )
+                        .sql(),
+                    )
+                    .await?;
+                transaction.commit().await.map_err(DbError::from)
+            })
+            .await
+            .map_err(|e| Problem::unavailable(steps::PASSWORDS_REPLACED, &e))
+    }
+}
+
+struct EarlyApplication {
+    number: i64,
+    name: ApplicationName,
+}
+
+impl FromRow for EarlyApplication {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            number: row.try_get("id")?,
+            name: row.try_get("name")?,
+        })
+    }
+}
+
 impl OwnDatabases {
+    /// Step 3 introduced own databases. Only a complete Version history
+    /// from before that step can establish that an empty database is safe.
+    /// A non-ready row holds the passwords of an interrupted attempt.
+    pub(super) async fn provision_early_applications(&self) -> Result<(), DbError> {
+        // One Application at a time, releasing the platform connection
+        // before provisioning. Advance even on failure; retry at next start.
+        let mut after = 0_i64;
+        loop {
+            let next = self
+                .platform
+                .pool()
+                .run(async |client: &mut Client| {
+                    let row = client
+                        .query_opt(
+                            "SELECT a.id, a.name
+                             FROM applications a
+                             JOIN structure_steps s ON s.number = 3
+                             WHERE a.id > $1
+                               AND NOT EXISTS (SELECT 1 FROM own_databases o
+                                               WHERE o.application_id = a.id AND o.ready)
+                               AND EXISTS (SELECT 1 FROM versions v WHERE v.application_id = a.id)
+                               AND NOT EXISTS (SELECT 1 FROM versions v
+                                               WHERE v.application_id = a.id
+                                                 AND (v.created_at >= s.applied_at
+                                                      OR v.migrations <> '[]'::jsonb))
+                             ORDER BY a.id LIMIT 1",
+                            &[&after],
+                        )
+                        .await?;
+                    row.as_ref().map(EarlyApplication::from_row).transpose()
+                })
+                .await?;
+            let Some(EarlyApplication { number, name }) = next else {
+                return Ok(());
+            };
+            after = number;
+            let work = self.provision(number, &name);
+            let result = Problem::within(steps::SET_UP, SETUP_TIMEOUT, work)
+                .await
+                .and_then(|result| result);
+            if let Err(problem) = result {
+                log::report(&super::OwnDatabaseNotInForm {
+                    application: name.as_str(),
+                    problem: problem.step(),
+                });
+            }
+        }
+    }
+
     /// An own database that is not served, at its next use — a request that
     /// uses it, or a Version sent to it: without the key it stays so
     /// (`unavailable`, nothing sent, nothing recorded); with a password that
@@ -154,9 +289,8 @@ impl OwnDatabases {
         platform_password: &Secret,
         runtime_password: &Secret,
     ) -> Result<(), Problem> {
-        let [platform_verifier, runtime_verifier] = self
-            .verifiers([platform_password, runtime_password])
-            .await?;
+        let [platform_verifier, runtime_verifier] =
+            Self::verifiers(&self.deriving, [platform_password, runtime_password]).await?;
         self.platform
             .pool()
             .run(async |client: &mut Client| {
@@ -371,9 +505,11 @@ impl OwnDatabases {
     /// migration role's rights (to put the capture on its tables) and may
     /// not become it.
     async fn roles(&self, names: &Names, known: &Known) -> Result<(), Problem> {
-        let [platform_verifier, runtime_verifier] = self
-            .verifiers([&known.platform_password, &known.runtime_password])
-            .await?;
+        let [platform_verifier, runtime_verifier] = Self::verifiers(
+            &self.deriving,
+            [&known.platform_password, &known.runtime_password],
+        )
+        .await?;
         let number = known.number;
         self.platform
             .pool()
@@ -749,7 +885,7 @@ impl OwnDatabases {
     /// changed) reset; answers the password, which is kept nowhere else.
     pub(super) async fn open_owner(&self, names: &Names) -> Result<Secret, Problem> {
         let fresh = Secret::generate().map_err(|_| Problem::internal(steps::PASSWORDS))?;
-        let [verifier] = self.verifiers([&fresh]).await?;
+        let [verifier] = Self::verifiers(&self.deriving, [&fresh]).await?;
         self.platform
             .pool()
             .run(async |client: &mut Client| {

@@ -194,6 +194,7 @@ An answer that is not a success is:
 | 409 | A Version's migrations do not continue the Application's earlier ones | `migrations-diverged` |
 | 413 | A body larger than 16 MiB (exactly 16 MiB is accepted) | `too-large` |
 | 422 | A Version's migration failed in the database | `migration-failed` |
+| 422 | The Version's migrations exhausted their shared time limit before commit | `migration-timed-out` |
 | 422 | A Version's migration breaks a rule of the platform's | `migration-refused` |
 | 408 | The body did not arrive in time | `timed-out` |
 | 503 | The platform database cannot be reached or did not answer in time | `unavailable` |
@@ -456,7 +457,9 @@ For an Application the platform numbers `n`, with `<p>` the platform database's 
 - The schema `vm` in an own database is the platform's: it may hold the platform's own tables and functions, which the runtime role cannot change. Everything the Application's migrations make is its own, by default in `public`.
 - Their passwords are the platform's own and never appear in an answer, a log record or an error message.
 - The platform needs only what `VIBE_DATABASE_URL`'s role was promised: creating databases and roles. It does not need a superuser.
-- What this does not close, because a role without superuser cannot close it or because it is the Application's own affair: every role of a Postgres instance may connect to `postgres` and `template1` unless the instance's owner revokes that; a role may change its own settings (`ALTER ROLE ... SET`) and create large objects; and a migration is the Contributors' own code, so one that creates a function running with its owner's rights gives the Application whatever that function does. The platform does not defend an Application's own database against its own Contributors.
+- Postgres may allow connections to `postgres` and `template1` until the instance owner revokes them. A password the runtime role sets for itself is useful only to someone who can reach the Postgres instance. Restrict that access to the platform and trusted operators.
+- Only when opening a new runtime connection to an own database, an authentication failure with SQLSTATE `28P01` triggers restoration of the runtime role's stored password. Concurrent opens share the repair. Retry login at most once, before any Application statement. The original connection deadline (5 seconds, or less when the caller stops earlier) covers both attempts and repair. A stopped caller stops waiting. A failed repair leaves the operation unavailable and a later open can recover. No other login error, statement failure or shared database triggers restoration. Never replay a statement or COMMIT. Neither the password nor its verifier appears in the program's log or answers.
+- The statement check refuses direct `ALTER ROLE` and large-object creation calls. Postgres still lets a role change its own settings and create large objects, including through functions running with the caller's rights. The platform has no superuser rights to revoke built-in privileges granted to `PUBLIC` by Postgres. The Operation log records the enclosing operation; Change history covers table rows and does not separately track role settings or large objects. The checks under “What a migration leaves behind” refuse migration-owned `SECURITY DEFINER` functions and check structure before runtime writes commit.
 - If an Application's first Version fails in a migration, the own database may already exist, empty. A sequence a failed migration advanced stays advanced, as in any Postgres transaction.
 
 ### Operations on the own database
@@ -475,6 +478,8 @@ env.VM.invoke("query",   { resource: "devops", sql, params })          // as bef
 - Everything else is as on a shared database: `query` runs in a read-only transaction and `execute` in a read-write one, as the runtime role; one statement; the statement check; the limits; the answers and errors; a connection returned only clean.
 - The identity label has a fourth setting, `vm.actor`: `user` or `application`. `vm.user` is the User in flight for both actors. It stays a label here too; what cannot be forged is `vm.identity()` ("Identity and Change history in the own database").
 - Before an Application's first Version there is no own database; there is also no Version to serve, so no operation can reach that state.
+- At startup with the installation key, provision an empty own database for an Application whose Versions all predate platform structure step 3 (which introduced own databases), with empty migration lists and no existing own database record. Preserve its Versions and serving selection. Resume an interrupted provisioning at the next start. Never infer an empty database from a missing record for a later Version or one with migrations.
+- If `vibe serve` fails before listening in the test rig, include a bounded tail of the server log from the Postgres instance selected for that platform database, including a private fixture. Mask credentials and omit SQL statements and parameters from this diagnostic.
 
 ### The operation `sql`
 
@@ -5635,6 +5640,8 @@ A running request keeps its Version's declaration across a deploy. A later call 
 ### Preparing a migration commit
 
 Before any migration runs, validate the entire pending suffix of the Version's list. A plan belongs to that list. Recheck the recorded prefix under the migration lock before using the plan. A competing deployment cannot silently select a different migration with the same position. Each run has a single transaction owner and observes the migration deadline, including waits for locks. A learning run rolls back before a new run starts.
+
+After provisioning, all pending migrations of one Version share **45 seconds** (existing bound, refusal chosen by the agent). This includes waiting for the migration turn, validation, lock waits, learning runs and checks. Expiry before sending COMMIT cancels the work and answers `422 migration-timed-out` with a message naming the 45-second limit. No pending migration or Version is committed, the previous Version still serves and the next number remains available. Cleanup has separate bounds. Once COMMIT has been sent, the lost-reply rule below applies.
 
 A run can request commit only after applying and checking each migration, checking the record read back, preserving the pending structure and disabling the migration role's password in the transaction. Errors and cancellation keep the existing bounded cleanup, refusal text, Change history and previous serving Version guarantees. The separate timeout for closing the role still applies.
 

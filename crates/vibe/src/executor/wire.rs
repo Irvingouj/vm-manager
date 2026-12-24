@@ -27,6 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::shares::Holding;
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout, timeout_at};
+use tokio_postgres::error::SqlState;
 
 use super::oid;
 use super::{Cancelled, GRACE};
@@ -67,6 +68,8 @@ pub(super) enum WireError {
     TimedOut,
     /// The server sent what the protocol does not allow here.
     Protocol,
+    /// SQLSTATE 28P01 before AuthenticationOk.
+    InvalidPassword,
     /// The server refused the role or its password, or the role may not
     /// connect to the database (SQLSTATE class 28, and 42501).
     Refused,
@@ -86,7 +89,9 @@ impl WireError {
             Self::Io => "the connection failed or was closed",
             Self::TimedOut => "the shared database did not answer in time",
             Self::Protocol => "the shared database sent something unexpected",
-            Self::Refused => "the shared database refused the Resource's login",
+            Self::Refused | Self::InvalidPassword => {
+                "the shared database refused the Resource's login"
+            }
             Self::NotNow => "the shared database did not take the connection now",
             Self::NoSuchDatabase => "the shared database has no database of that name",
             Self::Unsupported => {
@@ -282,7 +287,8 @@ impl Connection {
             .map_err(|_| WireError::TimedOut)?
     }
 
-    async fn open_now(target: &Target) -> Result<Self, WireError> {
+    /// The pool supplies the outer deadline when a login can be repaired.
+    pub(super) async fn open_now(target: &Target) -> Result<Self, WireError> {
         let stream = TcpStream::connect((target.host.as_str(), target.port))
             .await
             .map_err(io)?;
@@ -313,14 +319,14 @@ impl Connection {
         connection.send(&mut out).await?;
         let password = target.password.expose().as_bytes();
         let mut scram: Option<ScramSha256> = None;
+        let mut authenticated = false;
         loop {
             let Incoming::Message(message) = connection.receive(0).await? else {
                 return Err(WireError::Protocol);
             };
             match message {
-                Message::AuthenticationOk
-                | Message::ParameterStatus(_)
-                | Message::NoticeResponse(_) => {}
+                Message::AuthenticationOk => authenticated = true,
+                Message::ParameterStatus(_) | Message::NoticeResponse(_) => {}
                 Message::AuthenticationCleartextPassword => {
                     frontend::password_message(password, &mut out).map_err(protocol)?;
                     connection.send(&mut out).await?;
@@ -362,14 +368,15 @@ impl Connection {
                 }
                 Message::ReadyForQuery(_) => return Ok(connection),
                 Message::ErrorResponse(body) => {
-                    return Err(match error_code(&body).as_deref() {
-                        Some("3D000") => WireError::NoSuchDatabase,
-                        // invalid_authorization_specification and
-                        // invalid_password; insufficient_privilege is a
-                        // role without CONNECT on the database.
-                        Some(code) if code.starts_with("28") || code == "42501" => {
-                            WireError::Refused
+                    let state = error_code(&body).as_deref().map(SqlState::from_code);
+                    return Err(match state {
+                        Some(SqlState::INVALID_CATALOG_NAME) => WireError::NoSuchDatabase,
+                        Some(SqlState::INVALID_PASSWORD) if !authenticated => {
+                            WireError::InvalidPassword
                         }
+                        // A role without CONNECT or any class 28 refusal.
+                        Some(SqlState::INSUFFICIENT_PRIVILEGE) => WireError::Refused,
+                        Some(code) if code.code().starts_with("28") => WireError::Refused,
                         _ => WireError::NotNow,
                     });
                 }

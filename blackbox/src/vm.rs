@@ -663,11 +663,26 @@ impl Vm {
                         format!("exited ({status}) before writing it")
                     }
                 };
+                let postgres = platform
+                    .log_tail(POSTGRES_LOG_LINES_SHOWN)
+                    .unwrap_or_else(|_| "(server log unavailable)\n".to_owned());
                 let message = format!(
                     "expected `vibe serve` to write a `listening` record, but it {why}.\ncommand: {command_line}\nits standard error:\n{}\nthe last {POSTGRES_LOG_LINES_SHOWN} lines of the test Postgres's server log:\n{}",
-                    options.masked(&log.tail(LOG_LINES_SHOWN)),
-                    crate::postgres::shared_log_tail(POSTGRES_LOG_LINES_SHOWN)
+                    log.tail(LOG_LINES_SHOWN),
+                    postgres
                 );
+                let mut message = options.masked(&platform.masked(&message));
+                for secret in [
+                    options.secret_key_value(),
+                    options.env_value("VIBE_OIDC_CLIENT_SECRET"),
+                    options.env_value("VIBE_SETUP_CREDENTIAL"),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|value| !value.is_empty())
+                {
+                    message = message.replace(secret, "<hidden>");
+                }
                 // End the process before the log reader is joined, so that
                 // the reader sees the end of the stream at once.
                 drop(process);

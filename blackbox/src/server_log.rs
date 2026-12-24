@@ -82,6 +82,36 @@ pub fn parse(log: &str) -> Vec<Entry> {
     entries
 }
 
+/// Only primary messages with their own prefix. Continuations, DETAIL
+/// (parameters), STATEMENT, QUERY and CONTEXT can all contain SQL.
+pub(crate) fn diagnostic(line: &str) -> Option<String> {
+    let entry = parse_prefixed(line)?;
+    let (severity, message) = entry.text.split_once(':')?;
+    if !matches!(severity, "LOG" | "WARNING" | "ERROR" | "FATAL" | "PANIC") {
+        return None;
+    }
+    let message = message.trim_start().to_ascii_lowercase();
+    // Extended protocol statements may also follow a duration.
+    if [
+        "statement:",
+        "execute ",
+        "parse ",
+        "bind ",
+        "duration:",
+        "parameters:",
+        "scram-sha-256$",
+        "password",
+        "postgres://",
+        "postgresql://",
+    ]
+    .iter()
+    .any(|part| message.contains(part))
+    {
+        return None;
+    }
+    Some(entry.text)
+}
+
 fn parse_prefixed(line: &str) -> Option<Entry> {
     if !line.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return None;

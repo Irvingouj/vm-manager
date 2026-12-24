@@ -3,9 +3,9 @@
 //! its migration role participate. Each run writes one row, creates one
 //! table and runs one capped program at a time.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use blackbox::changed_outside::capture_checks;
+use blackbox::changed_outside::{capture_checks, stop};
 use blackbox::history::{APP, Change, SHIPPED_WITHIN, assert_change, history_tables};
 use blackbox::lost_answer::HeldPostgres;
 use blackbox::out_of_reach::version_request;
@@ -73,15 +73,63 @@ fn deployed(postgres: &PrivatePostgres) -> (Own, Sql, String) {
     (own, state, db)
 }
 
-fn deploy(scenario: Scenario) {
+#[test]
+fn two_pending_migrations_share_one_45_second_limit() {
+    let postgres = PrivatePostgres::start().unwrap();
+    let (own, _state, db) = deployed(&postgres);
+    let app = Sql::connect(&postgres.url(&db)).unwrap();
+    let record = || app.batch("SELECT m::text FROM vm.migrations m ORDER BY 1");
+    let before = record();
+    // Even if the deadline is missing, the sleeps total only 21 + 28 seconds.
+    let pause = "SELECT pg_sleep(7);";
+    let create = "CREATE TABLE added (id integer PRIMARY KEY);";
+    let update = "UPDATE parents SET name = 'changed' WHERE id = 1;";
+    let list = [
+        history_tables(),
+        Migration::new(NAME, &[create, pause, pause, pause]),
+        Migration::new("0002_update", &[update, pause, pause, pause, pause]),
+    ];
+    let request = version_request(&own, APP, &list, Duration::from_secs(75));
+    let started = Instant::now();
+    let reply = request.send();
+    let elapsed = started.elapsed();
+    assert_api_error(&reply, 422, "migration-timed-out");
+    assert!(elapsed >= Duration::from_secs(45), "ended after {elapsed:?}");
+    let error = &reply.json()["error"];
+    assert!(
+        error["message"].as_str().is_some_and(|m| m.contains("45")),
+        "{error}"
+    );
+    assert_eq!(record(), before);
+    assert_eq!(app.value("SELECT to_regclass('public.added')::text"), None);
+    assert_eq!(
+        app.value("SELECT name FROM parents WHERE id=1").as_deref(),
+        Some("made by 0000")
+    );
+    assert_eq!(own.version_numbers(APP), [1]);
+    assert_eq!(own.serving(&alice(), APP), 1);
+    let retry = [
+        history_tables(),
+        Migration::new(NAME, &[create]),
+        Migration::new("0002_update", &[update]),
+    ];
+    assert_eq!(own.send_ok(APP, &retry)["number"], 2);
+    assert_eq!(own.serving(&alice(), APP), 2);
+    assert_eq!(record().len(), 3);
+}
+
+fn held_postgres() -> HeldPostgres {
     let postgres = HeldPostgres::start();
     // HeldPostgres normally holds platform writes too. Restore the rig's
     // asynchronous default before the platform opens any connection.
     postgres
         .superuser()
         .batch("ALTER ROLE CURRENT_USER RESET synchronous_commit");
-    let (own, state, db) = deployed(postgres.postgres());
-    let list = [
+    postgres
+}
+
+fn migrations() -> [Migration; 2] {
+    [
         history_tables(),
         Migration::new(
             NAME,
@@ -91,7 +139,68 @@ fn deploy(scenario: Scenario) {
                 "UPDATE parents SET name = 'committed once' WHERE id = 1;",
             ],
         ),
-    ];
+    ]
+}
+
+fn held_commit<T>(
+    state: &Sql,
+    db: &str,
+    sender: &std::thread::ScopedJoinHandle<'_, T>,
+) -> Option<String> {
+    wait::poll_until(
+        Duration::from_secs(8),
+        POLL,
+        || {
+            state.value(&format!(
+                "SELECT pid::text FROM pg_stat_activity
+                 WHERE datname='{db}' AND usename='{db}_owner'
+                 AND wait_event='SyncRep' AND query ILIKE 'COMMIT%'"
+            ))
+        },
+        |pid| pid.is_some() || sender.is_finished(),
+    )
+}
+
+#[test]
+fn stopping_after_local_commit_then_resending_records_the_version_once() {
+    let postgres = held_postgres();
+    let (own, state, db) = deployed(postgres.postgres());
+    let list = migrations();
+    let request = version_request(&own, APP, &list, Duration::from_secs(45));
+    postgres.hold();
+    let stopped = std::thread::scope(|scope| {
+        let sender = scope.spawn(move || request.try_send());
+        let waiting = held_commit(&state, &db, &sender);
+        let stopped = stop(own);
+        postgres.let_through();
+        assert!(waiting.is_some(), "no held migration COMMIT");
+        assert!(
+            sender.join().unwrap().is_err(),
+            "unexpected deployment reply"
+        );
+        stopped
+    });
+    let app = Sql::connect(&postgres.postgres().url(&db)).unwrap();
+    let record = || app.batch("SELECT m::text FROM vm.migrations m ORDER BY 1");
+    assert!(wait::eventually_every(Duration::from_secs(8), POLL, || {
+        record().len() == 2
+    }));
+    let committed = record();
+    let own = stopped.start();
+    assert_eq!(own.version_numbers(APP), [1]);
+    assert_eq!(own.serving(&alice(), APP), 1);
+    assert_eq!(own.send_ok(APP, &list)["number"], 2);
+    assert_eq!(own.version_numbers(APP), [1, 2]);
+    assert_eq!(own.serving(&alice(), APP), 2);
+    assert_eq!(record(), committed);
+    assert!(capture_checks(&own, APP).is_empty());
+    assert_history(&app, &state);
+}
+
+fn deploy(scenario: Scenario) {
+    let postgres = held_postgres();
+    let (own, state, db) = deployed(postgres.postgres());
+    let list = migrations();
     let request = version_request(&own, APP, &list, Duration::from_secs(45));
     let (reply, pending) = interrupt(&postgres, &state, &db, request, scenario);
     let app = Sql::connect(&postgres.postgres().url(&db)).unwrap();
@@ -170,18 +279,7 @@ fn interrupt(
     };
     let answer = std::thread::scope(|scope| {
         let sender = scope.spawn(move || request.try_send());
-        let waiting = wait::poll_until(
-            Duration::from_secs(8),
-            POLL,
-            || {
-                state.value(&format!(
-                    "SELECT pid::text FROM pg_stat_activity
-                WHERE datname='{db}' AND usename='{db}_owner'
-                AND wait_event='SyncRep' AND query ILIKE 'COMMIT%'"
-                ))
-            },
-            |pid| pid.is_some() || sender.is_finished(),
-        );
+        let waiting = held_commit(state, db, &sender);
         if let Some(pid) = waiting.as_ref() {
             assert!(pending(), "the pending structure must precede COMMIT");
             if scenario == Scenario::Disconnected {

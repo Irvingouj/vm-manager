@@ -653,6 +653,8 @@ pub enum Sent {
     Denied(Denied),
     /// Its migrations do not continue the previous Version's.
     Diverged,
+    /// The shared migration deadline expired before commit.
+    MigrationTimedOut { serving: Option<u64> },
     /// A migration failed in the database; nothing was applied or recorded.
     MigrationFailed {
         migration: String,
