@@ -1,9 +1,7 @@
 //! Included columns are payload, outside the primary key.
 
-use std::time::Duration;
-
 use blackbox::INSTALLER;
-use blackbox::changed_outside::{Stopped, stop};
+use blackbox::changed_outside::stop_and_drain;
 use blackbox::history::{
     APP, Change, assert_change, history, history_where, platform_sql, send_later_ok,
 };
@@ -11,7 +9,6 @@ use blackbox::history_reading::{public, read_ok, write};
 use blackbox::own_database::{Migration, Own, OwnDatabase};
 use blackbox::people::alice;
 use blackbox::sql::Sql;
-use blackbox::wait;
 use serde_json::{Value, json};
 
 fn change_keys(own: &Own) -> (OwnDatabase, String) {
@@ -279,27 +276,6 @@ fn reads(sql: &Sql) -> IndexReads {
         key_entries: count(1),
         all_entries: count(2),
     }
-}
-
-fn stop_and_drain(own: Own, sql: &Sql) -> Stopped {
-    // pg_stat_force_next_flush affects only the loader. Other backends can
-    // still owe statistics for building indexes on the empty table or for
-    // reading a key. Stop the program so it cannot open more connections,
-    // then wait for all its backends to publish on exit. Each poll and the
-    // subsequent sample run in separate transactions on the observer.
-    let stopped = stop(own);
-    assert!(
-        wait::eventually(Duration::from_secs(5), || {
-            sql.value(
-                "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
-                 AND backend_type='client backend' AND pid<>pg_backend_pid()",
-            )
-            .as_deref()
-                == Some("0")
-        }),
-        "the program's platform database sessions did not exit"
-    );
-    stopped
 }
 
 fn indexed_lookup(definition: &str) {
