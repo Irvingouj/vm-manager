@@ -1153,6 +1153,45 @@ The same program, run on a Builder's machine by their Coding agent (ADR 0006, AD
 - A command whose standard output is closed before it has written (`vibe resources | head -0`) ends without a crash: with the exit code it would have had, or `1`, and nothing but an ordinary message, if anything, on standard error. A closed standard error is no crash either.
 - The messages for `not-signed-in` and `sign-in-expired` say to run `vibe sign-in`, and `sign-in-expired` gives the whole command with the installation it was signed in to.
 
+### Offline Builder reference (`vibe docs`, #180)
+
+```
+vibe docs [<topic> | --search <text>] [--project <directory>] [--json]
+```
+
+Chosen by the agent. Works outside a project, without sign-in, network,
+Node or npm. Reads only bundled documentation and optionally the installed
+SDK package metadata in the given project (default current directory).
+Never executes project code, updates a project or contacts an installation.
+
+- With no topic list the complete index, by topic id. `--search` matches a
+  nonblank literal substring, ignoring ASCII case, in id, title, summary or
+  Markdown body. No matches is a successful empty list. A topic is an
+  exact id, never a filename. An unknown topic is exit 1 `topic-not-found`
+  with guidance to run `vibe docs`. Combining a topic and search or giving
+  a blank search is usage (2).
+- JSON success: `{ "tool_version", "sdk_version", "project_sdk_version",
+  "warnings", "topics" }`. Versions are strings as in `vibe --version`
+  (version only) and the SDK bundled by `vibe new`. The project's installed
+  `@vm/sdk` version is null when not known. `warnings` is an array of
+  strings, empty unless the installed SDK is known to differ, then naming
+  both SDK versions and `vibe sdk update`. Use the same build and workspace
+  comparison as `vibe check`; do not order hashes. No claim about a remote
+  installation's version. Human output gives the versions, warnings and
+  topic ids with titles and summaries; a detail also prints the body.
+- Each entry has string `id`, `title`, `summary`, and, only for an exact
+  lookup, `body` (Markdown). Include at least `database`, `deployment`,
+  `frontend`, `jobs`, `storage` and `testing`, with practical code or
+  command examples and prerequisites. Cover private and shared Storage,
+  testing allowed and denied Users, the build-free and Vite paths, and
+  verification before deployment. All `vibe docs <id>` references resolve.
+- Both new starters' `AGENTS.md` keep the essential access, confirmation,
+  destructive change and verification rules and a short topic index.
+  Move extended explanations to the reference: at most 16 KiB per starter
+  guide, in addition to the existing line limit. Each starter's index
+  contains a `vibe docs <id>` command for every topic in the catalogue.
+  Keep existing projects intact.
+
 ### Signing in
 
 ```
