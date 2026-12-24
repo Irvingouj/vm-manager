@@ -56,6 +56,9 @@ use crate::user::{User, UserId};
 const APPLICATION: &str = "shop";
 const RESOURCE: &str = "devops";
 
+#[cfg(test)]
+mod deadline;
+
 /// What a moment may take to follow the one that causes it, at most: far
 /// below the statement's 10 seconds and the transaction's cap, so that a
 /// moment seen within it was not caused by any timer of the program.

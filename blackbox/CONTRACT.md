@@ -5558,6 +5558,10 @@ A disable and the ordinary end of a request keep their existing effects on unfin
 
 Logs and Gateway operations work independently of how the Request runner drives the engine. A call retains the original User, Application, Version, declaration and request id through completion. The Gateway borrows the facts and holds the resources it needs for the call. It has no access to the Application's printed lines or to the engine. Ending a request still cancels unfinished calls and rolls back open transactions. The host continues to report Limits, Logs and Operation log entries under the same request id, including when the request ends before a call.
 
+The Request runner measures the request time limit from the moment it takes the request. Starting an engine process, loading a Version and submitting again all spend that time. After `NotLoaded`, only the remaining time goes to the engine, in the existing wire format. For a warm or retried request, the runner waits until that original deadline plus one second for the engine to report the end (chosen by the agent to preserve the existing delivery grace). This second gives no extra time to Application code. If the end is missing, the runner cancels once and reports the time Limit.
+
+At a tie the runner reads a ready engine event first, then handles a stop before the watchdog. A stop cancels once and replaces the watchdog with a wait of up to 500 ms from handling the stop for the engine to finish. The request keeps its place throughout either wait and releases it on completion.
+
 ### Gateway admission and accounting
 
 A host call has one operation kind throughout admission, body reservation, dispatch and accounting. The Gateway takes a typed command at its boundary. An unknown word retains its original spelling for the existing refusal. A call to the outbound binding keeps its own protocol and destination rules.
