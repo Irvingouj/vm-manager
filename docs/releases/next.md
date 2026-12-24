@@ -10,6 +10,8 @@ Use `vibe new hello --template vite` with the new tool to start a browser projec
 
 After `npm ci`, run `vibe dev --vite` in a trusted Vite starter project. Open the printed Application address and choose a test User. Vite updates the page as you edit `browser/`; `/api/hello` still runs locally as that User. Ctrl+C stops both. Plain `vibe dev` still serves built files.
 
+Browser modules and module workers can now import installed npm libraries by name, including with literal `import()` calls. Use public JavaScript entries of direct registry `dependencies`. Commit both npm manifests, run `npm ci` and restart `vibe dev --vite` after dependency changes. Live development serves generated modules on the Application origin without exposing `node_modules`.
+
 ## Build static files from a commit
 
 `vibe deploy --build-static` builds the Vite starter on the Builder's machine from committed sources and the lockfile. It reports the source commit and a SHA-256 of the generated file inventory. Ordinary deployments still send the declared directory as it stands.

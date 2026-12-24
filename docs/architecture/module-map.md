@@ -181,7 +181,7 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | Waiting for a thing outside the program (a look, a pause, a look) | `wait` |
 | The tool's exit codes by name | `tool::Exit` |
 | The beginning `vibe request` and `vibe local reset` share | `tool::local::open_alone` |
-| The optional Vite process, private socket and browser request policy | `tool::local::frontend` and its embedded `frontend.mjs` |
+| The optional Vite process, private socket, browser request policy and locked library optimizer boundary | `tool::local::frontend` and its embedded `frontend.mjs` |
 | Driving a hyper client connection beside its answer | `http_drive::until_answered` |
 | An HTTP/1.1 client call's handshake, TLS and bounded body | `client` |
 | Postgres's identifier limit, 63 bytes | `vibe_protocol::identifier::IDENTIFIER_BYTES`, re-exported as `platform_db::IDENTIFIER_BYTES` |

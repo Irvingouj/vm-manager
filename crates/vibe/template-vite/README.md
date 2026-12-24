@@ -20,8 +20,17 @@ update. No build or `public/` is needed. Keep API routes under `/api/`.
 The live server uses the starter's browser files, not a custom Vite config,
 `.env` files or arbitrary filesystem imports. Use relative imports within
 `browser/` and simple file names (letters, digits, `_`, `-` and `.`).
-For a page that needs other Vite features or package resolution, preview
-the production build with plain `vibe dev`.
+
+For a browser library, stop the server and run, for example,
+`npm install --save-exact nanoid@5.1.5`. Commit `package.json` and
+`package-lock.json` together. After a dependency change, run `npm ci`
+and restart `vibe dev --vite`. It never installs packages for you.
+In a browser module or module worker you can now use
+`import { nanoid } from "nanoid"` or `await import("nanoid/non-secure")`.
+Use direct `dependencies` from the npm registry and their public JavaScript
+entries (subpaths must be in `exports`). Do not link to `node_modules`
+or import package files by path. For other Vite features, preview the
+production build with plain `vibe dev`.
 
 Vite follows `import("./message")` and
 `new Worker(new URL("./worker.ts", import.meta.url), …)` to build separate
