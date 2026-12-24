@@ -87,6 +87,14 @@ loopback installation as a Builder. `deploy --json` must exit 1 with
 `git-missing`. The Builder must still get 404 for the Application.
 The test gives no approval to upload source or discard data.
 
+The Linux test also substitutes a script for the installed executable
+to observe arguments, environment and signals. Its `#!./.probe-node`
+interpreter is a symlink in the disposable project. Run the stand-in
+from that directory: Linux resolves the interpreter relative to the
+working directory. This keeps spaces and long Node paths out of the
+interpreter line and lets the probe start even with an empty environment.
+See [how to repeat the path checks](../../docs/research/portable-tool-gaps.md#linux-stand-in-interpreter-paths).
+
 ## Check deployment permissions through MCP (Linux)
 
 The same test restores Git on the MCP process's `PATH`, commits the
