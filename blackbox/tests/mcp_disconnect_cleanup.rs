@@ -42,6 +42,8 @@ mod cleanup;
 mod process;
 #[path = "mcp_disconnect_cleanup/readiness.rs"]
 mod readiness;
+#[path = "mcp_disconnect_cleanup/supervisor_control.rs"]
+mod supervisor_control;
 
 use std::fs;
 use std::fs::File;
