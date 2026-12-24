@@ -204,8 +204,11 @@ enum CacheMiss {
 
 /// Discover an existing installation without populating the shared result
 /// or creating the download cache.
-pub fn offline_binaries() -> Result<Binaries, String> {
-    find_binaries(CacheMiss::Fail)
+pub fn offline_binaries() -> Binaries {
+    match find_binaries(CacheMiss::Fail) {
+        Ok(binaries) => binaries,
+        Err(problem) => panic!("cannot get Postgres binaries offline for the tests: {problem}"),
+    }
 }
 
 fn find_binaries(miss: CacheMiss) -> Result<Binaries, String> {

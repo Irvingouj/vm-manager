@@ -7,7 +7,6 @@ use std::{process::Command, time::Duration};
 
 fn offline_postgres_bin() -> String {
     postgres::offline_binaries()
-        .expect("offline Postgres discovery failed")
         .bin
         .canonicalize()
         .unwrap()
