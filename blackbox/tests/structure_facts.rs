@@ -20,8 +20,7 @@
 //! - The declarations of the globals (`sdk/globals.d.ts`) and what the SDK's
 //!   tooling makes of TypeScript's library files.
 //!
-//! Files only: nothing is built or started, but node once, for the SDK's
-//! tooling to make the declarations again.
+//! Node reads the SDK's TypeScript declarations and regenerates its globals.
 #![expect(
     clippy::string_slice,
     reason = "source text is sliced at positions found in that same text"
@@ -425,78 +424,77 @@ fn the_sdk_package_ships_its_code_and_not_its_own_checks() {
     );
 }
 
-/// The number written right after `mark` in `text` (spaces skipped), or a
-/// failing test that says what it looked for and where.
-fn number_after(path: &str, text: &str, mark: &str) -> u64 {
-    let at = text
-        .find(mark)
-        .unwrap_or_else(|| panic!("{path}: no {mark:?}: the fact this test holds has moved"));
-    let digits: String = text[at + mark.len()..]
-        .trim_start()
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits
-        .parse()
-        .unwrap_or_else(|_| panic!("{path}: no number after {mark:?}"))
+// Read whole initializers. An unfamiliar expression must never silently
+// contribute just its first literal.
+fn quantity(expr: &syn::Expr) -> Option<u64> {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Int(n),
+            ..
+        }) => n.base10_parse().ok(),
+        syn::Expr::Paren(p) => quantity(&p.expr),
+        syn::Expr::Binary(b) => {
+            let left = quantity(&b.left)?;
+            let right = quantity(&b.right)?;
+            match b.op {
+                syn::BinOp::Mul(_) => left.checked_mul(right),
+                syn::BinOp::Shl(_) => left.checked_mul(1_u64.checked_shl(right.try_into().ok()?)?),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn host_limit(file: &syn::File, path: &str, name: &str) -> u64 {
+    let mut found = file.items.iter().filter_map(|item| match item {
+        syn::Item::Const(c) if c.ident == name => Some(&c.expr),
+        _ => None,
+    });
+    let expr = found
+        .next()
+        .unwrap_or_else(|| panic!("{path}: missing {name}"));
+    assert!(found.next().is_none(), "{path}: ambiguous {name}");
+    quantity(expr).unwrap_or_else(|| panic!("{path}: unsupported {name} initializer"))
 }
 
 #[test]
-fn the_sdk_and_the_host_bound_a_history_and_a_page_by_the_same_numbers() {
-    // The host decides every bound (an SDK call is checked before anything
-    // is sent only so that its error is clear), so each number the SDK
-    // states is the host's. Three pairs: what the most changes one `history`
-    // answers, how many when `limit` is not given, and the same for a
-    // Storage list's page.
-    let history_sdk = "sdk/src/history.ts";
-    let history_host = "crates/vibe/src/gateway/args.rs";
-    let page_host = "crates/vibe/src/storage/mod.rs";
-    let types_sdk = "sdk/src/types.ts";
-    let sdk = read(history_sdk);
-    let host = read(history_host);
-    let page = read(page_host);
-    let types = read(types_sdk);
-    assert_eq!(
-        number_after(history_sdk, &sdk, "const MAX_LIMIT ="),
-        number_after(history_host, &host, "const HISTORY_LIMIT: i64 ="),
-        "the most changes one history answers: {history_sdk} and {history_host} differ"
-    );
-    assert_eq!(
-        number_after(history_sdk, &sdk, "const DEFAULT_LIMIT ="),
-        number_after(history_host, &host, "const HISTORY_DEFAULT_LIMIT: i64 ="),
-        "the changes a history answers when `limit` is not given: {history_sdk} and {history_host} differ"
-    );
-    // The same numbers are written in the types, for the Coding agent.
-    assert_eq!(
-        number_after(
-            types_sdk,
-            &types,
-            "How many changes at most: an integer from 1 to"
+fn chunk_size_uses_the_whole_byte_count() {
+    for source in ["64 * 1024", "(1_024 * 64)", "65_536", "64 << 10"] {
+        assert_eq!(quantity(&syn::parse_str(source).unwrap()), Some(65536));
+    }
+    assert_eq!(quantity(&syn::parse_quote!(64 * 1000)), Some(64000));
+    assert_eq!(quantity(&syn::parse_quote!(65536 + unknown)), None);
+}
+
+#[test]
+fn the_sdk_and_host_agree_on_history_and_storage_limits() {
+    let mut limits = BTreeMap::new();
+    for (path, names) in [
+        (
+            "crates/vibe/src/gateway/args.rs",
+            &["HISTORY_LIMIT", "HISTORY_DEFAULT_LIMIT"][..],
         ),
-        number_after(history_host, &host, "const HISTORY_LIMIT: i64 =")
-    );
-    assert_eq!(
-        number_after(
-            types_sdk,
-            &types,
-            "The most files and folders a page holds: 1 to"
+        (
+            "crates/vibe/src/storage/mod.rs",
+            &["PAGE", "DEFAULT_PAGE", "CHUNK", "CONTENT_TYPE_BYTES"][..],
         ),
-        number_after(page_host, &page, "pub const PAGE: usize =")
-    );
-    let default_of = |after: &str| {
-        // "...; 100 when left out" / "...; 100 without it"
-        let at = types
-            .find(after)
-            .unwrap_or_else(|| panic!("{types_sdk}: no {after:?}"));
-        number_after(types_sdk, &types[at..], "; ")
-    };
+    ] {
+        let file = syn::parse_file(&read(path)).unwrap();
+        for &name in names {
+            limits.insert(name, host_limit(&file, path, name));
+        }
+    }
+    let checked = blackbox::sdk::node(&[
+        "blackbox/tests/support/sdk_limits.test.mjs",
+        &serde_json::to_string(&limits).unwrap(),
+    ]);
     assert_eq!(
-        default_of("How many changes at most:"),
-        number_after(history_host, &host, "const HISTORY_DEFAULT_LIMIT: i64 =")
-    );
-    assert_eq!(
-        default_of("The most files and folders a page holds:"),
-        number_after(page_host, &page, "pub const DEFAULT_PAGE: usize =")
+        checked.code,
+        Some(0),
+        "{}\n{}",
+        checked.stdout,
+        checked.stderr
     );
 }
 
@@ -574,35 +572,6 @@ fn the_sdk_sends_only_operations_the_gateway_dispatches() {
     assert!(
         unknown.is_empty(),
         "the SDK sends {unknown:?}, which no word of `HostCall` (boundary.rs) names"
-    );
-}
-
-#[test]
-fn the_sdk_types_say_the_hosts_storage_bounds() {
-    // The types tell a Coding agent two bounds of Storage in words: the
-    // chunks a body is fed in, and the longest content type. The host's
-    // constants decide.
-    let types = read("sdk/src/types.ts");
-    let storage = read("crates/vibe/src/storage/mod.rs");
-    // `pub const CHUNK: usize = 64 * 1024;`: the first number is the KiB.
-    let chunk = number_after("storage/mod.rs", &storage, "pub const CHUNK: usize =");
-    assert!(
-        read("crates/vibe/src/storage/mod.rs").contains("pub const CHUNK: usize = 64 * 1024;"),
-        "storage/mod.rs: CHUNK is no longer written `64 * 1024`: read it here"
-    );
-    assert_eq!(
-        number_after("sdk/src/types.ts", &types, "in chunks of at most"),
-        chunk,
-        "the chunk a file's body is fed in (KiB): sdk/src/types.ts and storage/mod.rs differ"
-    );
-    assert_eq!(
-        number_after("sdk/src/types.ts", &types, "/** 1 to"),
-        number_after(
-            "storage/mod.rs",
-            &storage,
-            "pub const CONTENT_TYPE_BYTES: usize ="
-        ),
-        "the longest content type: sdk/src/types.ts and storage/mod.rs differ"
     );
 }
 
@@ -1161,11 +1130,6 @@ fn the_projects_the_rig_writes_have_the_templates_lib_and_types() {
 
 #[test]
 fn the_declarations_of_the_globals_are_what_the_tooling_makes_again() {
-    // Red now: the SDK has no `globals.d.ts` and its tooling no `globals`
-    // command (CONTRACT.md, "A project is type-checked against what the
-    // platform serves: Where the declarations come from": "a test makes them
-    // again and fails when the file in the repository differs"). This runs
-    // node once (a second); the rest of this file reads files only.
     let made = blackbox::sdk::node(&["sdk/tooling/main.js", "globals", "--declarations"]);
     assert_eq!(
         made.code,
