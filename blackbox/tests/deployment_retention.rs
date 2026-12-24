@@ -9,7 +9,9 @@ use std::time::Duration;
 use blackbox::admin::{self, expire_board, platform_sql};
 use blackbox::api::{assert_served_by, marked_bundle};
 use blackbox::outbound_surface::DbProxy;
-use blackbox::own_database::{Migration, OwnDatabase, version_body_with_migrations};
+use blackbox::own_database::{
+    Migration, OwnDatabase, migrations_json, version_body_with_migrations,
+};
 use blackbox::people::{administrator, alice, bob, carol, wanda};
 use blackbox::postgres::{Platform, shared};
 use blackbox::sharing::{add, assert_cannot_open, remove, user};
@@ -46,6 +48,220 @@ fn version(marker: &str, migrations: &[Migration]) -> Value {
 fn served(vm: &Vm, marker: &str, number: u64) {
     let response = vm.get_as(&alice(), "board", "/");
     assert_served_by(vm, &response, "board", marker, number);
+}
+
+// Reuse the retention suite's Version body and migration helpers without
+// depending on tests in another file.
+fn static_version(marker: &str, migrations: &[Migration], file: &File) -> Value {
+    let mut body = version_with(
+        &marked_bundle(marker),
+        &static_member("handler", std::slice::from_ref(file)),
+    );
+    body["migrations"] = migrations_json(migrations);
+    body
+}
+
+#[test]
+fn initial_version_lookup_refuses_the_expired_identity_regardless_of_replacement_files() {
+    // Collect both answers before checking the refusal. A static-file error
+    // in one case and an identity refusal in the other disclose inventory.
+    let absent = delayed_inventory_lookup(Inventory::ControlOnly);
+    let present = delayed_inventory_lookup(Inventory::WithRequestedFile);
+    assert_eq!(
+        (absent.status, absent.json()),
+        (present.status, present.json()),
+        "the old Version exposed a difference in the replacement's inventory"
+    );
+    for answer in [&absent, &present] {
+        blackbox::assert_api_error(answer, 404, "not-found");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Inventory {
+    ControlOnly,
+    WithRequestedFile,
+}
+
+// The proxy outlives the scope. Release during unwinding too, before the
+// scope tries to join the HTTP client waiting for this database request.
+struct HeldInventory<'a>(&'a DbProxy);
+
+impl Drop for HeldInventory<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+fn delayed_inventory_lookup(inventory: Inventory) -> blackbox::Response {
+    // DbProxy disarms on the first matching chunk. Use a new one per case.
+    let proxy = DbProxy::start(target());
+    let vm = start(proxy.address());
+    let api = vm.api_as(&alice());
+    let sql = platform_sql(&vm);
+    let identity = || {
+        sql.value("SELECT id FROM applications WHERE name='board' AND expires_at IS NULL")
+            .unwrap()
+    };
+    let original = identity();
+    let file = File::new("old.txt", "the digest in the pending Version");
+    let control = File::new("control.txt", "held by both replacements");
+    put_file(&api, "board", &file.bytes).expect_status(201);
+    // Retention may keep retired rows under a different name. Observe only
+    // board, without refreshing sent_at or sending a digest to the proxy.
+    let snapshot = || {
+        sql.batch(
+            "SELECT sha256, sent_at::text, xmin::text FROM static_files
+             WHERE application_name='board' ORDER BY sha256 LIMIT 3",
+        )
+    };
+    let staged = snapshot();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0][0], Some(file.sha256()));
+    let unprovisioned = || {
+        assert!(
+            sql.batch("SELECT application_id FROM own_databases")
+                .is_empty()
+        );
+        assert!(blackbox::own_database::own_databases_of(vm.platform()).is_empty());
+    };
+    unprovisioned();
+
+    // The legacy Version has no wire id. Admission must retain the identity
+    // selected for Alice, including at the first read of the static files.
+    let stale = Migration::new("0000_stale", &["CREATE TABLE stale (id integer);"]);
+    let body = static_version("stale", std::slice::from_ref(&stale), &file);
+    assert!(body.get("application_id").is_none());
+    let request = api
+        .request("/v1/applications/board/versions")
+        .method("POST")
+        .json(&body)
+        .timeout(Duration::from_secs(40));
+    // Only this Version can send the digest now. The client-to-Postgres
+    // chunk is held before forwarding; backend replies are never paused.
+    proxy.arm(&file.sha256());
+    let answer = thread::scope(|scope| {
+        let pending = scope.spawn(|| request.send());
+        let held = HeldInventory(&proxy);
+        assert!(
+            wait::eventually_every(Duration::from_secs(5), Duration::from_millis(5), || {
+                proxy.held() == 1
+            }),
+            "the initial digest request never reached the proxy"
+        );
+        assert!(!pending.is_finished());
+        unprovisioned();
+        expire_board(&vm, &sql);
+        assert!(snapshot().is_empty(), "the original file survived expiry");
+        api.create_application("board").expect_status(201);
+        let replacement = identity();
+        assert_ne!(original, replacement);
+        put_file(&api, "board", &control.bytes).expect_status(201);
+        let mut expected = vec![control.sha256()];
+        if matches!(inventory, Inventory::WithRequestedFile) {
+            put_file(&api, "board", &file.bytes).expect_status(201);
+            expected.push(file.sha256());
+        }
+        expected.sort();
+        let before = snapshot();
+        // At most two digests are expected. The third row in the query
+        // makes an extra file fail the count instead of going unnoticed.
+        assert_eq!(before.len(), expected.len());
+        for (row, digest) in before.iter().zip(&expected) {
+            assert_eq!(row[0].as_ref(), Some(digest));
+            assert!(row[1].as_ref().is_some_and(|sent| !sent.is_empty()));
+        }
+        assert!(api.versions("board").is_empty());
+        unprovisioned();
+        assert_eq!(proxy.held(), 1);
+        assert!(!pending.is_finished(), "old Version ended before release");
+        drop(held);
+        let answer = pending.join().unwrap();
+
+        // Include xmin to catch a rewrite even if sent_at was preserved.
+        // Unchanged rows alone cannot rule out a read of another identity.
+        assert_eq!(snapshot(), before, "old Version changed static inventory");
+        assert_eq!(identity(), replacement);
+        assert!(api.versions("board").is_empty());
+        assert!(sql.batch("SELECT number FROM versions").is_empty());
+        unprovisioned();
+        vm.records_of(&answer).assert_no_application_code_ran();
+        inactive(&vm);
+        answer
+    });
+
+    // The same Contributor can publish the replacement's first Version,
+    // using its control file and starting its own migration history at zero.
+    let fresh = Migration::new("0000_fresh", &["CREATE TABLE fresh (id integer);"]);
+    let body = static_version("fresh", std::slice::from_ref(&fresh), &control);
+    api.send_version("board", &body).expect_status(201);
+    let db = OwnDatabase::find(vm.platform(), "board").unwrap();
+    assert!(db.has_table("fresh"));
+    assert!(!db.has_table("stale"));
+    assert_eq!(api.versions("board").len(), 1);
+    served(&vm, "fresh", 1);
+    let response = vm.get_as(&alice(), "board", "/control.txt");
+    assert_eq!(response.expect_status(200).body(), control.bytes.as_slice());
+    answer
+}
+
+#[test]
+fn restoring_the_original_identity_after_the_version_lookup_waits_can_finish() {
+    let proxy = DbProxy::start(target());
+    let vm = start(proxy.address());
+    let api = vm.api_as(&alice());
+    let sql = platform_sql(&vm);
+    let original = sql
+        .value("SELECT id FROM applications WHERE name='board' AND expires_at IS NULL")
+        .unwrap();
+    let file = File::new("old.txt", "kept through deletion and restoration");
+    put_file(&api, "board", &file.bytes).expect_status(201);
+    let migration = Migration::new("0000_restored", &["CREATE TABLE restored (id integer);"]);
+    let body = static_version("restored", std::slice::from_ref(&migration), &file);
+    let request = api
+        .request("/v1/applications/board/versions")
+        .method("POST")
+        .json(&body)
+        .timeout(Duration::from_secs(40));
+    proxy.arm(&file.sha256());
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| request.send());
+        let held = HeldInventory(&proxy);
+        assert!(
+            wait::eventually_every(Duration::from_secs(5), Duration::from_millis(5), || {
+                proxy.held() == 1
+            }),
+            "the initial digest request never reached the proxy"
+        );
+        assert!(!pending.is_finished());
+        admin::delete(&api, "board");
+        admin::restore(&vm, "board");
+        assert_eq!(
+            sql.value("SELECT id FROM applications WHERE name='board' AND expires_at IS NULL"),
+            Some(original.clone())
+        );
+        assert_eq!(
+            sql.value(&format!(
+                "SELECT count(*) FROM static_files
+                  WHERE application_name='board' AND sha256='{}'",
+                file.sha256()
+            )),
+            Some("1".to_owned())
+        );
+        drop(held);
+        let answer = pending.join().unwrap().expect_status(201).json();
+        assert_eq!(answer["number"], 1);
+        assert_eq!(
+            sql.value("SELECT id FROM applications WHERE name='board' AND expires_at IS NULL"),
+            Some(original)
+        );
+        let db = OwnDatabase::find(vm.platform(), "board").unwrap();
+        assert!(db.has_table("restored"));
+        assert_eq!(api.versions("board").len(), 1);
+        served(&vm, "restored", 1);
+        let response = vm.get_as(&alice(), "board", "/old.txt");
+        assert_eq!(response.expect_status(200).body(), file.bytes.as_slice());
+    });
 }
 
 #[test]

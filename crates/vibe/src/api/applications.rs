@@ -394,9 +394,23 @@ impl Api {
         name: &ApplicationName,
         user: &User,
     ) -> Result<i64, ApiError> {
+        self.check_versions_reader_at(name, user, None).await
+    }
+
+    /// Check reading `name` as `user`, and when `expected` is given require
+    /// that it is still the same Application.
+    pub(super) async fn check_versions_reader_at(
+        &self,
+        name: &ApplicationName,
+        user: &User,
+        expected: Option<i64>,
+    ) -> Result<i64, ApiError> {
         let Some(found) = self.registry.admission(name, user).await? else {
             return Err(ApiError::NoApplication);
         };
+        if expected.is_some_and(|id| found.id != id) {
+            return Err(ApiError::NoApplication);
+        }
         if !self.may_read(found.standing, user)? {
             return Err(ApiError::NotAContributor(Contributing::ReadVersions));
         }

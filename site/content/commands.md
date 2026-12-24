@@ -534,17 +534,27 @@ Options:
 ### `vibe delete`
 
 ```text
-Delete an Application. Ask the Builder first. Only with their explicit agreement, confirm the exact name with --confirm. Serving stops immediately; after 30 days the Versions and own database are permanently lost
+Delete an Application. Ask the Builder first.
+
+For every invocation, ask the Builder first and get explicit agreement for that deletion before repeating the exact name with --confirm. Serving stops immediately and the Application disappears from lists.
+
+Only a Platform administrator can restore it with vibe admin restore <application> before the 30-day retention period ends; restoration is unavailable through MCP. After 30 days, cleanup permanently removes the own database, Versions, static files and staged pieces, and the local hosted Git repository and its push records, including platform records of external Git pushes. External Git repositories themselves are untouched. Backups may still contain copies made before removal.
 
 Usage: vibe delete [OPTIONS] <APPLICATION>
 
 Arguments:
-  <APPLICATION>  The Application whose name the Builder must confirm
+  <APPLICATION>
+          The Application whose name the Builder must confirm
 
 Options:
-      --confirm <APPLICATION>  Repeat the exact Application name after asking the Builder
-      --json                   Print exactly one JSON object on standard output
-  -h, --help                   Print help
+      --confirm <APPLICATION>
+          Repeat the exact Application name after asking the Builder on this invocation
+
+      --json
+          Print exactly one JSON object on standard output
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 
@@ -1676,7 +1686,7 @@ Commands:
   pushes         List the latest 50 signed-in pushes, newest first
   versions       The Application's Versions: each one's commit, when and by whom it was deployed, and which one serves
   drift          Compare the serving Version with the last pull of each shared database
-  delete         Delete an Application. Ask the Builder first. Only with their explicit agreement, confirm the exact name with --confirm. Serving stops immediately; after 30 days the Versions and own database are permanently lost
+  delete         Delete an Application. Ask the Builder first
   go-back        Serve an earlier Version again, at once: the one before the serving Version, or --to <number>. Migrations are not undone
   logs           What the Application printed and the errors it did not catch, request by request; --follow prints new entries as they come
   request        Run the project on this machine, beside a private Postgres with an empty stand-in of each pulled Resource, and send it one request as a test User of vibe.dev.json (--as builder, --as outsider, ...)

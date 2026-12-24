@@ -1753,24 +1753,26 @@ async fn send(
     let id = match &application {
         Some(made) => {
             let id = made.application_id.ok_or_else(source::unavailable)?;
-            let target = match source::expected(kept, &ready.name, Some(id)).await {
-                Ok(target) => target,
-                Err(ending) => {
-                    if created == Origin::Created {
-                        progress.creation.set(Creation::CreatedOffName);
-                    }
-                    return Err(ending);
-                }
-            };
-            if target.destination.is_some() {
-                if created == Origin::Created {
-                    progress.creation.set(Creation::CreatedOffName);
-                }
+            // Cancellation during this check also leaves the current identity unknown.
+            progress.creation.set(Creation::CreatedOffName);
+            let target = source::expected(kept, &ready.name, Some(id)).await?;
+            if target.id != Some(id) || target.destination.is_some() {
+                return Err(source::unavailable());
+            }
+            progress.creation.set(Creation::Created);
+            id
+        }
+        None => {
+            let id = ready.target.id.ok_or_else(source::unavailable)?;
+            if ready
+                .existing
+                .as_ref()
+                .is_some_and(|existing| existing.id != id)
+            {
                 return Err(source::unavailable());
             }
             id
         }
-        None => ready.target.id.ok_or_else(source::unavailable)?,
     };
     let upload = packed.bind(id, &ready.target);
     let published = source::publish(kept, &ready.name, &upload, recovery).await?;
@@ -1790,7 +1792,7 @@ async fn send(
     // The files before the Version: the installation is asked which it
     // lacks, and each of those is sent, one at a time.
     let sent_static = match &ready.statics {
-        Some(statics) => Some(send_files(ready, statics).await?),
+        Some(statics) => Some(send_files(ready, id, statics).await?),
         None => None,
     };
     let application = match (&application, &ready.existing) {
@@ -1921,7 +1923,7 @@ async fn send(
 
 /// The files the installation lacks for the Application's name, asked after
 /// and sent, one at a time and each in the time of a Version's send.
-async fn send_files(ready: &Ready, statics: &Statics) -> Result<StaticOutput, Ending> {
+async fn send_files(ready: &Ready, id: i64, statics: &Statics) -> Result<StaticOutput, Ending> {
     let kept = &ready.kept;
     // Each digest once, in the listing's order: files with the same bytes
     // are one file.
@@ -1952,7 +1954,11 @@ async fn send_files(ready: &Ready, statics: &Statics) -> Result<StaticOutput, En
         let answer = call(
             kept,
             Method::POST,
-            &ApiPath::StaticMissing(&ready.name).target(),
+            &ApiPath::StaticMissingById {
+                application: &ready.name,
+                id,
+            }
+            .target(),
             Some(Bytes::from(body)),
             &[StatusCode::OK],
         )
@@ -1981,8 +1987,9 @@ async fn send_files(ready: &Ready, statics: &Statics) -> Result<StaticOutput, En
         let reply = client::send_waiting(
             &kept.at(),
             Method::PUT,
-            &ApiPath::StaticFile {
+            &ApiPath::StaticFileById {
                 application: &ready.name,
+                id,
                 sha256: file.digest.as_str(),
             }
             .target(),

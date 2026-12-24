@@ -3888,6 +3888,8 @@ A Version's files are sent before the Version, each once for an Application's na
   previous Application can supply files to the next one. Recheck the
   destination and Contributor standing before accepting a completed upload,
   including a duplicate. A fresh upload to a released name works.
+- Expiry removes the retired Application's completed unused files and all
+  staged pieces; they are not kept hidden for the ordinary one-hour sweep.
 
 **The Version.** `POST /v1/applications/<name>/versions` takes one more member, optional (absent or `null` is no static files):
 
@@ -3916,6 +3918,7 @@ A Version's files are sent before the Version, each once for an Application's na
 
 A `GET` or `HEAD` to an Application whose serving Version has static files is looked at **after everything Ingress decides for any request to that Application, in the order of "Serving", "Responses the program itself gives", "Opening an Application" and "What Platform administrators see and stop"**: the address and its `Host`, the sign-in (the `401` or the sign-in page), sharing (`403`), a disabled Application (`503`), a Version that is not there (`404`), the `413` of a stated length over the bound. Each of these is answered exactly as for a request to the handler: **a person who is not signed in, or not shared with, never gets a file and never learns whether a file is there** (the answer to a path with a file and the answer to one with none are the same, byte for byte but for `x-vm-request-id`).
 
+- **One Application for the file's whole answer.** Every piece read for a response belongs to the Application id chosen when that request was admitted; matching another live Application with the same name is never enough, including after expiry and name reuse. A deleted or replaced Application's response is still ended by its stop signal, while Range, conditional requests, HEAD, multiple pieces and the local run keep their existing answers. Equal digests are equal bytes, so this is identity and availability, not a cross-user byte disclosure.
 Then, for a file of the serving Version:
 
 - **Matching.** The request's path (without the query), percent-decoded once, is compared to the files' paths exactly (case-sensitive), after the leading `/`. A path that ends in `/`, the root `/` included, is that path followed by `index.html` (`/docs/` is `docs/index.html`). There is no other rewriting: no `.html` is added, there is no redirect to or from a trailing slash (`/docs` is not `docs/index.html`), and a query is ignored. A path that, decoded once, has an empty segment (`//a`, `/a//b`), a `.` or `..` segment (written or as `%2e`, `%2E`, `%2e%2e`, `..%2f`), a byte that is not UTF-8 (`%ff`), or a NUL (`%00`) names no file. A `%2f` decodes to a `/` and so names the file whose path has it (`/docs%2Findex.html` is `docs/index.html`); a `%25` decodes to a `%` that is not decoded again (`/%252e%252e/x` names no file).
@@ -5937,6 +5940,7 @@ Choices made by the agent for this ticket:
   Application's Versions, including Group Contributors. Sharing alone gives
   no access. Both commands accept `--json` (the API answer) and otherwise
   describe the same findings in words, including breaking changes and gaps.
+- A named Application report binds its first authorization, findings, details and final permission recheck to one live Application id. A same-name replacement never contributes findings, even when the asker may read the replacement; the original request then gets `404 not-found`. Current permission loss on the same id refuses the response, and restoring permission lets a fresh request read it. Platform administrators keep the global and named reports, and paging and refusal order are unchanged.
 - A successful shared database pull by any User records the visible structure
   durably, including a deploy's pull. Compare the last successful observation
   with the fingerprint recorded for each declared Postgres Resource of the
@@ -6099,8 +6103,11 @@ Choices made by the agent for this ticket:
   before creating an Application or publishing anything. Ask the Builder
   to approve sending the whole repository history reachable from the
   selected commit, including deleted files and files outside a project
-  subdirectory. Identify the destination installation, Application and
-  audience (Contributors for hosted source). Send no other refs or objects.
+  subdirectory. One approval covers passing both flags for that upload;
+  `--confirm-source` is the confirmation value returned by the preview,
+  not an additional approval request. Identify the destination
+  installation, Application and audience (Contributors for hosted source).
+  Send no other refs or objects.
   This applies at the repository root too. Neither `--allow-data-loss` nor
   `--allow-source-upload` answers the other question.
 - `vibe deploy` keeps the existing local checks, including the data-loss
@@ -6142,6 +6149,80 @@ Choices made by the agent for this ticket:
   assertion is insufficient. This says nothing about how the bundle was
   built. An external destination requires explicit per-Application binding
   to an administrator-approved target and separate Git authentication.
+
+#### Source v2 static files and Version lookup (chosen by the agent)
+
+- After a successful Source publication, `vibe deploy` uses the same
+  positive immutable Application id for every static request and the
+  Version. For an existing Application this is the first id checked by
+  the tool. For creation it comes from the tool's own successful `201`.
+  The publication must confirm that id. Never refresh the id by name to
+  finish an operation. MCP deployment uses the same flow.
+- Use these routes for every batch and every file, keeping the original
+  request and response bodies, limits, authentication, Contributor checks
+  and digest checks:
+  `POST /v1/applications/{name}/static/{application_id}/missing` and
+  `PUT /v1/applications/{name}/static/{application_id}/files/{sha256}`.
+  `missing` answers 200 and reports only missing digests. A new upload
+  answers 201. An upload of a held file still checks the bytes and answers
+  200. A matching digest alone grants no authority. Neither route creates
+  an Application or reserves a name.
+- An authenticated request for a missing, deleted or replaced identity
+  answers 404 without redirecting, disclosing file presence, refreshing
+  `sent_at`, claiming a file or accepting a new one. Treat the id as a
+  canonical positive decimal bigint; invalid values cannot select a
+  name-only route. For a matching active identity a non-Contributor
+  receives the usual 403. Restoring that same identity permits an
+  otherwise authorized operation to continue.
+- Check identity and current authority before querying held files or
+  consuming the upload. The `missing` lookup and its timestamp update
+  must refer to that checked identity in one transaction. Carry that
+  identity through streaming. Recheck at finalization, including duplicate
+  and already-held results. Coordinate the final check and publication
+  with deletion using the existing retention locks. Do not hold a database
+  lock over client streaming. Discard this upload's uncommitted pieces on
+  refusal; never let a replacement claim them.
+- If the identity route refuses, is unavailable or returns an unexpected
+  answer, stop. Never fall back to the name route, switch id, recreate,
+  republish Source or submit a Version. A successful Source push can remain
+  in the original history. The final Version check still applies if the
+  identity changes after the last successful PUT.
+- Keep `POST .../{name}/static/missing` and
+  `PUT .../{name}/static/files/{sha256}` available to legacy clients. In
+  particular a signed-in User may upload for a genuinely free name without
+  creating it, and the original claiming rules still apply. Only those
+  routes can select the free-name behavior. A stale identity request at a
+  free name must leave nothing for a subsequent creation to claim.
+- Carry the Application id established at Version admission through
+  `registry/versions.rs::static_refusal` to the initial `static_held`
+  lookup. This also applies when a legacy Version omits the wire id: use
+  the identity selected by the authenticated Editor. Preserve the existing
+  no-files and oversized-list short circuits.
+- Qualify the inventory read by the active Application's name and expected
+  id in one statement or the same database snapshot, or lock the matching
+  Application only in the statement that reads its inventory. Distinguish
+  a missing identity from an active identity holding zero requested files;
+  an empty inventory result is not an identity refusal. If the identity is
+  gone, refuse with no Application before loading the bundle or running
+  migrations. Neither the answer nor a decision to proceed may depend on
+  the replacement's digests or sizes. Do not refresh `sent_at` or claim
+  files during Version admission. Keep this lookup read-only;
+  `static_missing` refreshes timestamps and cannot substitute for
+  `static_held`. Do not acquire a row lock in a separate statement before
+  the inventory query: waiting for that query must not block deletion or
+  restoration of the same identity. Release any initial lock before bundle
+  loading or migration work.
+- Keep the independent final `held_digests` check under the checked
+  Application lock in the Version recording transaction, including
+  `FOR KEY SHARE` on the file rows. Preserve the final Contributor,
+  migration continuity and Source receipt checks.
+- A deploy whose creation `201` was confirmed still reports `"created": true`
+  in its error when a later request fails because the same name now belongs
+  to another identity, because that creation happened. The tool must not
+  create another Application or submit files or a Version to the
+  replacement. Its message must not claim that the current same-name
+  Application has no Version, still exists, or that the next deploy will
+  submit its first Version.
 
 ### Native Git Smart HTTP (paths and ref policy chosen by the agent)
 
@@ -6194,6 +6275,27 @@ files or between ref updates. A lost commit reply never authorizes
 removing the only durable copy. All earlier pushed tips remain fetchable
 after multiple updates and restarts.
 
+Once an Application's hosted repository has been registered and has a
+committed hosted push, an ordinary hosted Git operation -- smart
+discovery, upload or receive transfer, source checkout, or a new hosted
+publication -- fails closed with `503` `unavailable` for every request,
+including after a restart, when that repository is missing, its `HEAD`
+is missing, the installation's bound store is an empty volume, or its
+root or namespace marker is missing, invalid or belongs to another
+installation. A valid identity
+marker is the expected zero-byte regular file. A repeat of a hosted
+publication whose `request_id` already has a committed result is an
+idempotent lookup of that result, not a new publication: it still returns
+the committed result without reading or changing the store. The failure
+of a new operation creates no repository, `HEAD`, identity marker, ref,
+pack, push record or Version, and leaves the existing repository, its
+history and its push audit unchanged. Restoring the original root,
+namespace and repository makes discovery, transfer, source checkout and
+publication continue from the prior tips with its history unchanged.
+Binding the installation does not mean every Application has a repository:
+a new Application's first repository creation, and an initialization
+interrupted before its first committed push, remain retryable.
+
 ### Hosted Git upgrades and retention
 
 - A fresh installation applies steps 1 through 30. From step 28 apply
@@ -6215,8 +6317,11 @@ after multiple updates and restarts.
   valid store must be distinguishable from a completed removal whose SQL
   acknowledgement was lost. Never infer success from absence alone.
   Recovery must work across restarts between bounded batches of Versions,
-  hosted files and push records, even for one Application exceeding all
-  three batch sizes. Back up and restore the root identity with the store.
+  hosted files, push records, static file records and static pieces, even
+  for one Application exceeding every batch size. An interrupted cleanup
+  keeps the name reserved; once every batch is done the hosted directory,
+  push records, Versions and static records are gone and the name is free.
+  Back up and restore the root identity with the store.
 
 ### External Git (development default for #201, details chosen by the agent)
 
@@ -6363,11 +6468,22 @@ The interface below was chosen by the agent. As in #51, removing the
 address from service immediately (ADR 0016) leaves the name reserved.
 
 - `vibe delete [--json] <application> [--confirm <application>]` is a
-  Builder command. Its help and its refusal tell the Coding agent to ask
-  the Builder first and supply the matching name only with their explicit
-  agreement. Missing or different confirmation leaves everything intact
-  (exit 3, `confirmation-required`, naming the Application, immediate
-  stop and permanent loss after retention). Never infer consent.
+  Builder command. Its long help, shared with the MCP delete tool, and its
+  refusal tell the Coding agent to ask the Builder first and supply the
+  exact matching name with --confirm only after explicit agreement for that
+  invocation; the existing first sentence "Delete an Application. Ask the
+  Builder first." stays, followed by the every-invocation requirement.
+  Missing or different confirmation leaves everything intact (exit 3,
+  `confirmation-required`, naming the Application, immediate stop and
+  permanent loss after retention). Never infer consent. The shared help
+  also says only a Platform administrator can restore the Application with
+  `vibe admin restore <application>` before the 30-day retention period
+  ends, that restoration is unavailable through MCP, and that after 30
+  days cleanup permanently removes the own database, Versions, static files
+  and staged pieces, and the local hosted Git repository and its push
+  records, including platform records of external Git pushes. External Git
+  repositories themselves are untouched. Backups may still contain copies
+  made before removal.
 - `POST /v1/applications/<name>/delete` takes `{"confirm":"<name>"}`.
   Check Contributor standing, including current Group membership, before
   revealing confirmation errors and again under the write lock. Administrator
@@ -6396,6 +6512,16 @@ address from service immediately (ADR 0016) leaves the name reserved.
 - The deadline survives a restart. Once reached, restore is forbidden
   even if cleanup is delayed. Retry interrupted cleanup in bounded work,
   releasing the name only after the own database and Versions are gone.
+  Before releasing the name of an expired Application, cleanup removes
+  its `static_file_pieces` and `static_files` rows in bounded batches.
+  This happens only after every Version of that retiring Application, and
+  the `version_static_files` rows referencing its files, are gone. It
+  includes completed files no Version lists and unfinished uploads still
+  staged; neither is left behind under the original name or moved to the
+  quarantined name. A failed or interrupted batch keeps the name reserved
+  and is retried. Cleanup removes only rows belonging to that retiring
+  Application and never touches another Application or rows already under
+  a quarantined `:<id>:<name>` name.
   A replacement starts empty, with no inherited access, data, private
   files in either scope, Secrets, Jobs or sessions. Keep Operation log
   entries readable by administrators across deletion, expiry and reuse.
@@ -6505,6 +6631,14 @@ In an empty disposable project (including spaces and non-ASCII characters),
 one offline npm install of both local archives with scripts disabled gives
 a working `node_modules/.bin/vibe`. Forward arguments literally, inherit
 standard streams and working directory and preserve the exit status.
+On POSIX the native program also inherits the launcher's environment.
+Preserve Unicode text, empty values (distinct from absent variables) and
+embedded `=` characters. Check only dedicated test variables, including
+on Node 22.15.0 and 23.11.0, without printing the caller's environment.
+The Linux test must reach the same checks when the Node executable's
+path contains spaces or exceeds the kernel's script interpreter line
+limit. Its native stand-in must report missing variables even without
+`PATH`. Run it from the disposable project, including refusal checks.
 Select only the host package at the wrapper's version. A missing or
 mismatched package or unsupported host fails clearly without trying a
 global `vibe` or downloading anything.

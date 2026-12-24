@@ -8,7 +8,9 @@ use blackbox::deploy::{
     BUILDERS, Deployed, READS_INCIDENTS_TS, commit_all, deploy_approved, init_repository, signed_in,
 };
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE};
+use blackbox::outbound_surface::DbProxy;
 use blackbox::people::{administrator, alice, rita};
+use blackbox::postgres::{Platform, shared};
 use blackbox::scenario::{READERS, RESOURCE, Scenario};
 use blackbox::sql::Sql;
 use blackbox::structure::{pull, pull_into};
@@ -879,4 +881,137 @@ fn the_summary_counts_all_changes_even_when_only_fifty_fit() {
     expected["breaking"] = json!(true);
     expected["more"] = json!(6);
     assert_eq!(actual, page(json!([expected])));
+}
+
+fn proxy_scenario() -> (DbProxy, Scenario) {
+    let target = format!("{}:{}", shared().host(), shared().port())
+        .parse()
+        .unwrap();
+    let proxy = DbProxy::start(target);
+    let platform = Platform::on_address(shared(), Platform::fresh().name(), proxy.address());
+    let scenario = Scenario::start_with(&VmOptions::new().platform(&platform));
+    (proxy, scenario)
+}
+
+fn add_rita(api: &Api<'_>) {
+    api.change_contributors("shop", &json!({"add":[{"user":rita().id}]}))
+        .expect_status(200);
+}
+
+fn retire_shop(vm: &Vm, sql: &Sql) {
+    vm.api_as(&alice())
+        .post("/v1/applications/shop/delete", &json!({"confirm":"shop"}))
+        .expect_status(200);
+    assert_eq!(
+        sql.batch(
+            "UPDATE applications SET expires_at = now() - interval '1 day'
+              WHERE name='shop' AND expires_at > now() RETURNING 1"
+        )
+        .len(),
+        1
+    );
+    wait::until(
+        "release of shop",
+        Duration::from_secs(30),
+        Duration::from_millis(20),
+        || sql.value("SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE name='shop')"),
+    );
+}
+
+#[test]
+fn a_named_drift_report_does_not_switch_to_a_same_name_replacement() {
+    let (proxy, s) = proxy_scenario();
+    s.register(RESOURCE);
+    s.grant(RESOURCE, READERS, "structure");
+    let built = observe(&s, RESOURCE);
+    publish(&s, "shop", &built, 1);
+    let owner = s.vm.api_as(&alice());
+    add_rita(&owner);
+    s.db.superuser()
+        .batch("ALTER TABLE incidents ADD COLUMN old_only text");
+    let _old_current = observe(&s, RESOURCE);
+    let request = s.vm.api_as(&rita().in_groups(&[READERS])).request(SHOP);
+    proxy.arm("latest_pulls p");
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(|| request.send());
+        wait::until(
+            "drift query waits before Postgres",
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            || (proxy.held() > 0).then_some(()),
+        );
+        let platform = blackbox::admin::platform_sql(&s.vm);
+        retire_shop(&s.vm, &platform);
+        s.db.superuser()
+            .batch("ALTER TABLE incidents ADD COLUMN replacement_only text");
+        let replacement_built = observe(&s, RESOURCE);
+        publish(&s, "shop", &replacement_built, 1);
+        add_rita(&owner);
+        s.db.superuser()
+            .batch("ALTER TABLE incidents ADD COLUMN newest_only text");
+        let replacement_current = observe(&s, RESOURCE);
+        proxy.release();
+        let answer = pending.join().unwrap();
+        assert_api_error(&answer, 404, "not-found");
+        let expected = page(json!([finding(
+            "shop",
+            &replacement_built,
+            &replacement_current,
+            &[change("incidents", Some("newest_only"), "added")]
+        )]));
+        assert_eq!(
+            report(&s.vm.api_as(&rita().in_groups(&[READERS])), SHOP),
+            expected
+        );
+        assert_eq!(report(&s.admin(), ADMIN), expected);
+        assert_eq!(report(&s.admin(), SHOP), expected);
+    });
+}
+
+#[test]
+fn a_named_drift_report_rechecks_permission_on_the_same_application() {
+    let (proxy, s) = proxy_scenario();
+    s.register(RESOURCE);
+    s.grant(RESOURCE, READERS, "structure");
+    let built = observe(&s, RESOURCE);
+    publish(&s, "shop", &built, 1);
+    let owner = s.vm.api_as(&alice());
+    add_rita(&owner);
+    s.db.superuser()
+        .batch("ALTER TABLE incidents ADD COLUMN revoked_only text");
+    let current = observe(&s, RESOURCE);
+    let request = s.vm.api_as(&rita().in_groups(&[READERS])).request(SHOP);
+    proxy.arm("latest_pulls p");
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(|| request.send());
+        wait::until(
+            "drift query waits before Postgres",
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            || (proxy.held() > 0).then_some(()),
+        );
+        owner
+            .change_contributors("shop", &json!({"remove":[{"user":rita().id}]}))
+            .expect_status(200);
+        proxy.release();
+        let answer = pending.join().unwrap();
+        assert_api_error(&answer, 403, "not-a-contributor");
+        let reader = rita().in_groups(&[READERS]);
+        let api = s.vm.api_as(&reader);
+        assert_api_error(
+            &api.get(&format!("{SHOP}?after=bad")),
+            403,
+            "not-a-contributor",
+        );
+        add_rita(&owner);
+        assert_eq!(
+            report(&api, SHOP),
+            page(json!([finding(
+                "shop",
+                &built,
+                &current,
+                &[change("incidents", Some("revoked_only"), "added")]
+            )]))
+        );
+    });
 }

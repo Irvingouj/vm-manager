@@ -1,7 +1,7 @@
 //! Native Git Smart HTTP against a disposable installation. No Git identity
 //! or repository on the machine participates in these exchanges.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -10,6 +10,7 @@ use std::process::Command;
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
 
+use base64::Engine as _;
 use blackbox::deploy::{
     AUTHOR, AUTHOR_EMAIL, BUILDERS, DEPLOY_TIMEOUT, commit_all, deploy, deploy_project, git_binary,
     signed_in, tool_path,
@@ -19,6 +20,7 @@ use blackbox::people::{alice, dana};
 use blackbox::program::{Finished, run_to_exit};
 use blackbox::sharing::{add, contributors_ok, remove, share_ok, user};
 use blackbox::sql::Sql;
+use blackbox::static_files::{File, put_file, seed_many_static, static_member, version_with};
 use blackbox::tool::{Machine, windows_in};
 use blackbox::vm::vm;
 use blackbox::{Vm, admin, assert_api_error, wait};
@@ -500,6 +502,25 @@ impl Client {
         self.ok(&["rev-parse", "HEAD"])
     }
 
+    fn source_pack(&self, tip: &str) -> String {
+        let name = format!("source-pack-{tip}");
+        let prefix = self.machine.root().join(&name);
+        let hash = self.ok(&[
+            "pack-objects",
+            "--all",
+            "--window=0",
+            "--no-reuse-object",
+            "--no-reuse-delta",
+            prefix.to_str().unwrap(),
+        ]);
+        assert_eq!(hash.len(), 40, "pack hash: {hash:?}");
+        let path = self.machine.root().join(format!("{name}-{hash}.pack"));
+        let bytes = fs::read(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+        assert!(bytes.starts_with(b"PACK"), "{}", path.display());
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
     fn tip(&self, vm: &Vm, expected: &str) {
         let refs = self.ok(&[
             "ls-remote",
@@ -894,6 +915,274 @@ fn assert_reclaimed(vm: &Vm, db: &Sql, repo: &Path) {
     audit(vm, &[]);
 }
 
+#[derive(Clone, Copy)]
+enum BoundStoreFault {
+    Repository,
+    Head,
+    Empty,
+    Foreign,
+}
+
+struct ForeignFixture {
+    root: PathBuf,
+    repository: PathBuf,
+    tip: String,
+    stopped: blackbox::storage::Stopped,
+}
+
+fn store_state(dir: &Path) -> (Vec<String>, BTreeMap<PathBuf, Vec<u8>>) {
+    let layout = blackbox::storage::tree(dir);
+    let contents = files(dir)
+        .into_iter()
+        .map(|path| {
+            let bytes = fs::read(&path).unwrap();
+            let relative = path.strip_prefix(dir).unwrap().to_path_buf();
+            (relative, bytes)
+        })
+        .collect();
+    (layout, contents)
+}
+
+fn source_upload(vm: &Vm, client: &Client, expected: &str, tip: &str) -> Value {
+    let application_id = vm.api_as(&dana()).application(APP)["application_id"]
+        .as_i64()
+        .unwrap();
+    let request_id: String = tip.chars().take(32).collect();
+    assert_eq!(request_id.len(), 32);
+    serde_json::json!({
+        "application_id": application_id,
+        "expected": expected,
+        "git_commit": tip,
+        "pack": client.source_pack(tip),
+        "request_id": request_id,
+    })
+}
+
+#[test]
+fn missing_bound_repository_fails_closed_until_store_restored() {
+    bound_store_unavailable(BoundStoreFault::Repository);
+}
+
+#[test]
+fn missing_bound_head_fails_closed_until_store_restored() {
+    bound_store_unavailable(BoundStoreFault::Head);
+}
+
+#[test]
+fn empty_bound_store_fails_closed_until_store_restored() {
+    bound_store_unavailable(BoundStoreFault::Empty);
+}
+
+#[test]
+fn foreign_bound_store_fails_closed_until_store_restored() {
+    bound_store_unavailable(BoundStoreFault::Foreign);
+}
+
+fn bound_store_unavailable(fault: BoundStoreFault) {
+    let vm = installation();
+    let (client, first) = seeded(&vm);
+    let second = client.commit("second");
+    client.ok(&["push", &client.remote(&vm), MAIN]);
+    client.tip(&vm, &second);
+
+    let history = [(second.as_str(), "dana"), (first.as_str(), "dana")];
+    let before_audit = audit(&vm, &history);
+    let db = admin::platform_sql(&vm);
+    let pushes = push_count(&db);
+    assert_eq!(pushes, "2");
+    let before_versions = vm.api_as(&dana()).versions(APP);
+    assert!(before_versions.is_empty());
+
+    let repo = repository(&vm);
+    let namespace = repo.parent().unwrap().to_path_buf();
+    let root = namespace.parent().unwrap().to_path_buf();
+    let home = vm.platform().data_home().canonicalize().unwrap();
+    assert_eq!(root, home.join("vibe/git"));
+    let before_root = store_state(&root);
+
+    let api = vm.api_as(&dana());
+    let source = format!("/v1/applications/{APP}/source");
+    let checkout = api.get(&format!("{source}?commit={second}"));
+    checkout.expect_status(200);
+    let checked = checkout.json();
+    assert_eq!(checked["git_commit"], second);
+    assert!(
+        checked["pack"]
+            .as_str()
+            .is_some_and(|pack| !pack.is_empty())
+    );
+
+    let reader = Client::new(&vm, Some(&dana()));
+    reader.init();
+    let upload = capture(&vm, &reader, "git-upload-pack");
+    let next = client.commit("next");
+    let receive = capture(&vm, &client, "git-receive-pack");
+    let publication = source_upload(&vm, &client, &second, &next);
+
+    let options = vm.options().clone().platform(vm.platform());
+    drop(vm);
+
+    let saved = home.join("saved-store");
+    let mut foreign: Option<ForeignFixture> = None;
+    match fault {
+        BoundStoreFault::Repository => fs::rename(&repo, &saved).unwrap(),
+        BoundStoreFault::Head => fs::rename(repo.join("HEAD"), &saved).unwrap(),
+        BoundStoreFault::Empty => {
+            fs::rename(&root, &saved).unwrap();
+            fs::create_dir(&root).unwrap();
+        }
+        BoundStoreFault::Foreign => {
+            let other = installation();
+            let (_other_client, tip) = seeded(&other);
+            let other_repo = repository(&other);
+            let other_root = other_repo.parent().unwrap().parent().unwrap().to_path_buf();
+            let other_home = other.platform().data_home().canonicalize().unwrap();
+            assert_eq!(other_root, other_home.join("vibe/git"));
+            let repository = other_repo.strip_prefix(&other_root).unwrap().to_path_buf();
+            let stopped = blackbox::storage::kill(other);
+            fs::rename(&root, &saved).unwrap();
+            fs::rename(&other_root, &root).unwrap();
+            foreign = Some(ForeignFixture {
+                root: other_root,
+                repository,
+                tip,
+                stopped,
+            });
+        }
+    }
+    let damaged = store_state(&root);
+
+    let check = |vm: &Vm| {
+        let api = vm.api_as(&dana());
+        for service in ["git-upload-pack", "git-receive-pack"] {
+            let answer = api.get(&format!("{}/info/refs?service={service}", client.path));
+            assert_api_error(&answer, 503, "unavailable");
+        }
+        for (rpc, who) in [(&upload, &reader), (&receive, &client)] {
+            let answer = rpc.request(vm, who).send();
+            assert_api_error(&answer, 503, "unavailable");
+        }
+        let checkout = api.get(&format!("/v1/applications/{APP}/source?commit={second}"));
+        assert_api_error(&checkout, 503, "unavailable");
+        let published = api.post(&format!("/v1/applications/{APP}/source"), &publication);
+        assert_api_error(&published, 503, "unavailable");
+        assert_eq!(
+            store_state(&root),
+            damaged,
+            "the bound store changed while it was unavailable"
+        );
+        assert_eq!(
+            audit(vm, &history),
+            before_audit,
+            "push audit changed while the bound store was unavailable"
+        );
+        assert_eq!(
+            push_count(&db),
+            pushes,
+            "push rows changed while the bound store was unavailable"
+        );
+        assert_eq!(
+            api.versions(APP),
+            before_versions,
+            "Versions changed while the bound store was unavailable"
+        );
+        match fault {
+            BoundStoreFault::Repository => assert!(
+                !repo.try_exists().unwrap(),
+                "the missing repository came back while the store was unavailable"
+            ),
+            BoundStoreFault::Head => assert!(
+                !repo.join("HEAD").try_exists().unwrap(),
+                "the missing HEAD came back while the store was unavailable"
+            ),
+            BoundStoreFault::Empty => assert!(
+                blackbox::storage::tree(&root).is_empty(),
+                "the empty store gained entries while it was unavailable"
+            ),
+            BoundStoreFault::Foreign => assert!(
+                !namespace.try_exists().unwrap(),
+                "this installation's namespace appeared in another installation's store"
+            ),
+        }
+    };
+
+    let vm = Vm::start(&options);
+    check(&vm);
+    let vm = vm.restart();
+    check(&vm);
+    drop(vm);
+
+    match fault {
+        BoundStoreFault::Repository => fs::rename(&saved, &repo).unwrap(),
+        BoundStoreFault::Head => fs::rename(&saved, repo.join("HEAD")).unwrap(),
+        BoundStoreFault::Empty => {
+            fs::remove_dir(&root).unwrap();
+            fs::rename(&saved, &root).unwrap();
+        }
+        BoundStoreFault::Foreign => {
+            let ForeignFixture {
+                root: other_root,
+                repository: relative,
+                tip: sha,
+                stopped: _stopped,
+            } = foreign.take().unwrap();
+            fs::rename(&root, &other_root).unwrap();
+            fs::rename(&saved, &root).unwrap();
+            assert_eq!(
+                fs::read_to_string(other_root.join(&relative).join("refs/heads/main"))
+                    .unwrap()
+                    .trim(),
+                sha,
+                "another installation's repository changed while it was unavailable"
+            );
+            assert_eq!(
+                store_state(&other_root),
+                damaged,
+                "another installation's store changed while it was unavailable"
+            );
+        }
+    }
+    assert_eq!(store_state(&root), before_root);
+
+    let vm = Vm::start(&options);
+    assert_eq!(store_state(&root), before_root);
+    let api = vm.api_as(&dana());
+    client.tip(&vm, &second);
+    fetch_from_scratch(&vm, &first, "first");
+    fetch_from_scratch(&vm, &second, "second");
+    upload.request(&vm, &reader).send().expect_status(200);
+    let old = api.get(&format!("/v1/applications/{APP}/source?commit={second}"));
+    old.expect_status(200);
+    let old = old.json();
+    assert_eq!(old["git_commit"], second);
+    assert!(old["pack"].as_str().is_some_and(|pack| !pack.is_empty()));
+
+    let answer = api.post(&format!("/v1/applications/{APP}/source"), &publication);
+    answer.expect_status(201);
+    let published = answer.json();
+    assert_eq!(published["application"], APP);
+    assert_eq!(published["application_id"], publication["application_id"]);
+    assert_eq!(published["git_commit"], next);
+    assert!(
+        published["receipt"]
+            .as_str()
+            .is_some_and(|receipt| !receipt.is_empty())
+    );
+    client.tip(&vm, &next);
+    fetch_from_scratch(&vm, &next, "next");
+    let expected = [
+        (next.as_str(), "dana"),
+        (second.as_str(), "dana"),
+        (first.as_str(), "dana"),
+    ];
+    audit(&vm, &expected);
+    assert_eq!(push_count(&db), "3");
+    assert_eq!(api.versions(APP), before_versions);
+    let new = api.get(&format!("/v1/applications/{APP}/source?commit={next}"));
+    new.expect_status(200);
+    assert_eq!(new.json()["git_commit"], next);
+}
+
 #[test]
 fn same_owner_restores_the_original_remote_but_recreation_needs_a_new_one() {
     let vm = with_application(admin::start());
@@ -1034,9 +1323,19 @@ fn repeated_restarts_finish_one_expiry_across_version_file_and_push_batches() {
     let repo = repository(&vm);
     let db = admin::platform_sql(&vm);
     let owner = vm.api_as(&dana());
-    let mut version = blackbox::api::version_body(&blackbox::api::marked_bundle("old"));
+    let file = File::new("handler.txt", "handler\n");
+    put_file(&owner, APP, &file.bytes).expect_status(201);
+    let mut version = version_with(
+        &blackbox::api::marked_bundle("old"),
+        &static_member("handler", std::slice::from_ref(&file)),
+    );
     version["git_commit"] = Value::String(sha);
     owner.send_version(APP, &version).expect_status(201);
+    assert_eq!(
+        db.value("SELECT count(*) FROM version_static_files")
+            .as_deref(),
+        Some("1")
+    );
     admin::delete(&owner, APP);
     let stopped = blackbox::storage::kill(vm);
     // Only one real pack. The extra entries are empty and the 32 additional
@@ -1049,6 +1348,10 @@ fn repeated_restarts_finish_one_expiry_across_version_file_and_push_batches() {
         SELECT (jsonb_populate_record(v,jsonb_build_object('number',n))).*
         FROM versions v CROSS JOIN generate_series(2,33) n",
     );
+    // Leave the static file's reference on the Version left after the first
+    // batch, so deleting that batch does not cascade the reference away.
+    db.batch("UPDATE version_static_files SET number=33 WHERE number=1");
+    seed_many_static(&db, APP, &dana().id);
     db.batch(
         "INSERT INTO hosted_git_pushes (application_id, pushed_by, git_commit, receipt)
          SELECT application_id, pushed_by, git_commit, lpad(to_hex(n), 64, '0')
@@ -1059,6 +1362,12 @@ fn repeated_restarts_finish_one_expiry_across_version_file_and_push_batches() {
         db.value("SELECT count(*) FROM versions").as_deref(),
         Some("33")
     );
+    let static_files_before = db.value("SELECT count(*) FROM static_files");
+    let static_file_pieces_before = db.value("SELECT count(*) FROM static_file_pieces");
+    let version_static_files_before = db.value("SELECT count(*) FROM version_static_files");
+    assert_eq!(static_files_before.as_deref(), Some("301"));
+    assert_eq!(static_file_pieces_before.as_deref(), Some("451"));
+    assert_eq!(version_static_files_before.as_deref(), Some("1"));
     // Let each table commit one nonempty batch, then stop its next one.
     // Neither the order of the tables nor the worker's pace matters.
     db.batch("CREATE TABLE checkpoints (relation text PRIMARY KEY, amount integer, released boolean DEFAULT false);
@@ -1076,10 +1385,15 @@ fn repeated_restarts_finish_one_expiry_across_version_file_and_push_batches() {
         CREATE TRIGGER pause_versions AFTER DELETE ON versions
           REFERENCING OLD TABLE AS previous FOR EACH STATEMENT EXECUTE FUNCTION checkpoint('32');
         CREATE TRIGGER pause_pushes AFTER DELETE ON hosted_git_pushes
+          REFERENCING OLD TABLE AS previous FOR EACH STATEMENT EXECUTE FUNCTION checkpoint('256');
+        CREATE TRIGGER pause_static_file_pieces AFTER DELETE ON static_file_pieces
+          REFERENCING OLD TABLE AS previous FOR EACH STATEMENT EXECUTE FUNCTION checkpoint('256');
+        CREATE TRIGGER pause_static_files AFTER DELETE ON static_files
           REFERENCING OLD TABLE AS previous FOR EACH STATEMENT EXECUTE FUNCTION checkpoint('256')");
     admin::expire(&db, APP);
     let mut vm = stopped.start();
-    for _ in 0..2 {
+    let mut seen = BTreeSet::new();
+    while seen.len() < 4 {
         let table = wait::until(
             "one committed cleanup batch",
             Duration::from_secs(30),
@@ -1090,28 +1404,75 @@ fn repeated_restarts_finish_one_expiry_across_version_file_and_push_batches() {
                 )
             },
         );
+        assert!(
+            seen.insert(table.clone()),
+            "cleanup checkpoint for {table} appeared twice"
+        );
         assert_api_error(
             &vm.api_as(&alice()).create_application(APP),
             409,
             "name-taken",
         );
+        if table == "versions" {
+            assert!(repo.try_exists().unwrap());
+        }
         let stopped = blackbox::storage::kill(vm);
         let remaining = match table.as_str() {
             "versions" => "SELECT count(*) BETWEEN 1 AND 32 FROM versions",
             "hosted_git_pushes" => "SELECT count(*) BETWEEN 1 AND 256 FROM hosted_git_pushes",
+            "static_file_pieces" => "SELECT count(*) BETWEEN 1 AND 256 FROM static_file_pieces",
+            "static_files" => "SELECT count(*) BETWEEN 1 AND 256 FROM static_files",
             _ => panic!("unexpected cleanup table"),
         };
         assert_eq!(db.value(remaining).as_deref(), Some("t"));
+        if table == "versions" {
+            assert_eq!(
+                db.value("SELECT count(*) FROM static_files"),
+                static_files_before
+            );
+            assert_eq!(
+                db.value("SELECT count(*) FROM static_file_pieces"),
+                static_file_pieces_before
+            );
+            assert_eq!(
+                db.value("SELECT count(*) FROM version_static_files"),
+                version_static_files_before
+            );
+        }
         db.batch(&format!(
             "UPDATE checkpoints SET released=true WHERE relation='{table}'"
         ));
         vm = stopped.start();
     }
-    assert_reclaimed(&vm, &db, &repo);
+    let expected: BTreeSet<String> = [
+        "versions",
+        "hosted_git_pushes",
+        "static_file_pieces",
+        "static_files",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(seen, expected);
     assert_eq!(
-        db.value("SELECT count(*) FROM versions").as_deref(),
-        Some("0")
+        db.value("SELECT count(*) FROM checkpoints").as_deref(),
+        Some("4")
     );
+    assert_reclaimed(&vm, &db, &repo);
+    for table in [
+        "versions",
+        "version_static_files",
+        "hosted_git_pushes",
+        "static_file_pieces",
+        "static_files",
+    ] {
+        assert_eq!(
+            db.value(&format!("SELECT count(*) FROM {table}"))
+                .as_deref(),
+            Some("0"),
+            "{table} rows remain after expiry"
+        );
+    }
 }
 
 #[test]

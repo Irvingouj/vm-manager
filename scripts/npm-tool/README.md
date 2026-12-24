@@ -11,6 +11,10 @@ platforms. Linux and macOS need `process.execve` (added in Node 22.15.0
 and 23.11.0) to preserve the launcher PID. Windows uses `spawnSync`
 and does not need `execve`. npm can treat `engines` as a warning, so
 the POSIX launcher also checks for the function at startup.
+The launcher passes `process.env` explicitly. On Node 22.15.0 and 23.11.0,
+omitting it starts the native tool with an empty environment. This can
+lose the Builder's `PATH` and `VIBE_LOCAL_POSTGRES_BIN` even when
+`vibe --version` works.
 
 On Linux x64 glibc the workspace gate includes `npm_tool`. Node 22.0–22.14
 and 23.0–23.10 cannot run the positive launch and signal checks. The test
@@ -83,6 +87,14 @@ loopback installation as a Builder. `deploy --json` must exit 1 with
 `git-missing`. The Builder must still get 404 for the Application.
 The test gives no approval to upload source or discard data.
 
+The Linux test also substitutes a script for the installed executable
+to observe arguments, environment and signals. Its `#!./.probe-node`
+interpreter is a symlink in the disposable project. Run the stand-in
+from that directory: Linux resolves the interpreter relative to the
+working directory. This keeps spaces and long Node paths out of the
+interpreter line and lets the probe start even with an empty environment.
+See [how to repeat the path checks](../../docs/research/portable-tool-gaps.md#linux-stand-in-interpreter-paths).
+
 ## Check deployment permissions through MCP (Linux)
 
 The same test restores Git on the MCP process's `PATH`, commits the
@@ -116,14 +128,22 @@ already available, run this from the repository root:
 
 ## Evidence and limits
 
+- **Verified on Linux x64 glibc:** before the fix the installed command
+  lost all three test variables on Node 22.15.0 and 23.11.0. The
+  [probe](../../blackbox/fixtures/npm_tool.mjs) checks Unicode text,
+  an empty value, an embedded `=` and a deliberately absent variable.
+  It reports only these test values. After the fix, both versions passed
+  `npm_tool` with npm 10.9.2, including the local trial with the restored
+  native tool and Postgres 18.6. See the [distribution checks and
+  results](../../docs/research/portable-tool-gaps.md#posix-launcher-environment-at-the-node-version-boundaries).
 - **Verified on Linux x64 glibc with Node 26.15.1 and npm 11.21.3:**
   the installed launcher declared the range above and the native package
   had no `engines` field. With `process.execve` masked in that same Node,
   the launcher exited 1, left stdout empty and printed one diagnostic.
   The native stand-in wrote a marker in the control run and none in the
   refusal case. Masking the API in the test driver separately produced
-  the gate prerequisite error. These are simulations of a missing API;
-  Node 22 and 23 were not run.
+  the gate prerequisite error. The separate checks on Node 22.14.0 and
+  23.10.0 observed the same launcher refusal with the real API absent.
 - **Verified locally on Linux x64 glibc:** `scripts/test-capped.sh npm_tool`
   runs the longer trial with a debug build and fixture notices. The rig
   checks `VIBE_TEST_PG_BIN`, then `PATH` and standard installation

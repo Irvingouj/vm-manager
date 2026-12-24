@@ -81,13 +81,29 @@ struct Upload {
 // is taken and released before the sender supplies the first byte.
 const FREE_MARKER: i32 = i32::MAX;
 
-/// A file held for a name: its digest and size.
+/// A file held for a name: its digest.
 struct HeldRow {
     sha256: String,
-    size: i64,
 }
 
 impl FromRow for HeldRow {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            sha256: column(row, "sha256")?,
+        })
+    }
+}
+
+/// A row of the active identity's inventory with its asked files: both
+/// members are none when the identity holds none that were asked.
+struct HeldMatch {
+    sha256: Option<String>,
+    size: Option<i64>,
+}
+
+impl FromRow for HeldMatch {
     type Error = DbError;
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
@@ -238,11 +254,15 @@ impl Registry {
     /// Look up the name only after creation has settled. An expired or
     /// deleted row still owns the name; contributor() refuses it and checks
     /// current Groups and standing under the Application lock for a live row.
+    /// An identity path passes `expected`; no row, another id or an inactive
+    /// row is missing before any permission check. Only the legacy path
+    /// (none) creates a free-name destination.
     async fn static_destination<'db>(
         &self,
         transaction: Transaction<'db>,
         name: &ApplicationName,
         user: &User,
+        expected: Option<i64>,
     ) -> Result<Decision<Destination<'db>>, DbError> {
         lock_name(&transaction, name).await?;
         let row = transaction
@@ -252,12 +272,19 @@ impl Registry {
             )
             .await?;
         let Some(row) = row else {
-            return Ok(Decision::Allowed(Destination {
-                transaction,
-                id: None,
-            }));
+            return Ok(if expected.is_some() {
+                Decision::Refused(Denied::Missing)
+            } else {
+                Decision::Allowed(Destination {
+                    transaction,
+                    id: None,
+                })
+            });
         };
         let id = column(&row, "id")?;
+        if expected.is_some_and(|expected| expected != id) {
+            return Ok(Decision::Refused(Denied::Missing));
+        }
         Ok(match self.contributor(transaction, name, user, id).await? {
             Decision::Allowed(checked) => Decision::Allowed(Destination {
                 transaction: checked.into_transaction(),
@@ -272,13 +299,14 @@ impl Registry {
         &self,
         name: &ApplicationName,
         user: &User,
+        expected: Option<i64>,
     ) -> Result<Decision<()>, DbError> {
         self.database
             .pool()
             .run(async |client: &mut Client| {
                 Ok(
                     match self
-                        .static_destination(client.transaction().await?, name, user)
+                        .static_destination(client.transaction().await?, name, user, expected)
                         .await?
                     {
                         Decision::Allowed(_) => Decision::Allowed(()),
@@ -295,6 +323,7 @@ impl Registry {
         &self,
         name: &ApplicationName,
         user: &User,
+        expected: Option<i64>,
         asked: &[Digest],
     ) -> Result<Decision<Vec<Digest>>, DbError> {
         self.sweep_static().await;
@@ -304,20 +333,37 @@ impl Registry {
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = match self
-                    .static_destination(client.transaction().await?, name, user)
+                    .static_destination(client.transaction().await?, name, user, expected)
                     .await?
                 {
                     Decision::Allowed(target) => target.transaction,
                     Decision::Refused(why) => return Ok(Decision::Refused(why)),
                 };
-                let rows = transaction
-                    .query(
-                        "UPDATE static_files SET sent_at = now()
-                          WHERE application_name = $1 AND sha256 = ANY ($2)
-                          RETURNING sha256, size",
-                        &[&name.as_str(), &texts],
-                    )
-                    .await?;
+                let rows = match expected {
+                    Some(id) => {
+                        transaction
+                            .query(
+                                "UPDATE static_files f SET sent_at = now()
+                                   FROM applications a
+                                  WHERE f.application_name = $1 AND f.sha256 = ANY ($2)
+                                    AND a.name = f.application_name AND a.id = $3
+                                    AND a.expires_at IS NULL
+                                  RETURNING f.sha256",
+                                &[&name.as_str(), &texts, &id],
+                            )
+                            .await?
+                    }
+                    None => {
+                        transaction
+                            .query(
+                                "UPDATE static_files SET sent_at = now()
+                                  WHERE application_name = $1 AND sha256 = ANY ($2)
+                                  RETURNING sha256",
+                                &[&name.as_str(), &texts],
+                            )
+                            .await?
+                    }
+                };
                 transaction.commit().await?;
                 Ok(Decision::Allowed(rows))
             })
@@ -340,12 +386,15 @@ impl Registry {
         ))
     }
 
-    /// The sizes of those of `asked` held for `name`.
+    /// The sizes of those of `asked` held for the active Application `id`
+    /// named `name`, from one read-only table snapshot; `None` when that
+    /// active identity is gone or another id holds the name now.
     pub(super) async fn static_held(
         &self,
         name: &ApplicationName,
+        expected: i64,
         asked: &[Digest],
-    ) -> Result<HashMap<Digest, u64>, DbError> {
+    ) -> Result<Option<HashMap<Digest, u64>>, DbError> {
         let texts: Vec<&str> = asked.iter().map(Digest::as_str).collect();
         let rows = self
             .database
@@ -353,21 +402,29 @@ impl Registry {
             .run(async |client: &mut Client| {
                 client
                     .query(
-                        "SELECT sha256, size FROM static_files
-                          WHERE application_name = $1 AND sha256 = ANY ($2)",
-                        &[&name.as_str(), &texts],
+                        "SELECT f.sha256, f.size FROM applications a
+                           LEFT JOIN static_files f
+                             ON f.application_name = a.name AND f.sha256 = ANY ($3)
+                          WHERE a.name = $1 AND a.id = $2 AND a.expires_at IS NULL",
+                        &[&name.as_str(), &expected, &texts],
                     )
                     .await
                     .map_err(DbError::from)
             })
             .await?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
         let mut held = HashMap::with_capacity(rows.len());
         for row in &rows {
-            let HeldRow { sha256, size } = HeldRow::from_row(row)?;
+            let HeldMatch { sha256, size } = HeldMatch::from_row(row)?;
+            let (Some(sha256), Some(size)) = (sha256, size) else {
+                continue;
+            };
             let file = file_of(&sha256, size)?;
             held.insert(file.digest, file.size);
         }
-        Ok(held)
+        Ok(Some(held))
     }
 
     /// Receives the file `claimed` for `name` from `body` as it arrives and
@@ -376,6 +433,7 @@ impl Registry {
     pub(crate) async fn receive_static<B>(
         &self,
         name: &ApplicationName,
+        expected: Option<i64>,
         claimed: &Digest,
         user: &User,
         body: &mut Chunks<B>,
@@ -385,7 +443,7 @@ impl Registry {
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         self.sweep_static().await;
-        let owner = match self.upload_owner(name, claimed, user).await? {
+        let owner = match self.upload_owner(name, expected, claimed, user).await? {
             Decision::Allowed(owner) => owner,
             Decision::Refused(why) => return Ok(Decision::Refused(why)),
         };
@@ -466,6 +524,7 @@ impl Registry {
     async fn upload_owner(
         &self,
         name: &ApplicationName,
+        expected: Option<i64>,
         digest: &Digest,
         user: &User,
     ) -> Result<Decision<Upload>, DbError> {
@@ -473,7 +532,7 @@ impl Registry {
             .pool()
             .run(async |client: &mut Client| {
                 let target = self
-                    .static_destination(client.transaction().await?, name, user)
+                    .static_destination(client.transaction().await?, name, user, expected)
                     .await?;
                 let Destination { transaction, id } = match target {
                     Decision::Allowed(target) => target,
@@ -574,7 +633,11 @@ impl Registry {
         self.database
             .pool()
             .run(async |client: &mut Client| {
-                let target = self.static_destination(client.transaction().await?, name, user).await?;
+                // The confirmed id is the identity finalization expects; a free
+                // legacy upload has none. Recheck before held or new files.
+                let target = self
+                    .static_destination(client.transaction().await?, name, user, owner.id)
+                    .await?;
                 let Destination { transaction, id } = match target {
                     Decision::Allowed(target) => target,
                     Decision::Refused(why) => return Ok(Decision::Refused(why)),
@@ -644,6 +707,7 @@ impl Registry {
     pub async fn static_piece(
         &self,
         name: &ApplicationName,
+        application_id: i64,
         digest: &Digest,
         piece: i32,
     ) -> Result<Option<Bytes>, DbError> {
@@ -654,9 +718,10 @@ impl Registry {
                 client
                     .query_opt(
                         "SELECT bytes FROM static_file_pieces
-                          WHERE application_name = $1 AND sha256 = $2 AND upload = 0 AND piece = $3
-                            AND EXISTS (SELECT FROM applications WHERE name=$1 AND expires_at IS NULL)",
-                        &[&name.as_str(), &digest.as_str(), &piece],
+                          WHERE application_name = $1 AND sha256 = $3 AND upload = 0 AND piece = $4
+                            AND EXISTS (SELECT FROM applications
+                                         WHERE id = $2 AND name = $1 AND expires_at IS NULL)",
+                        &[&name.as_str(), &application_id, &digest.as_str(), &piece],
                     )
                     .await
                     .map_err(DbError::from)

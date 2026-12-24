@@ -3,11 +3,12 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use blackbox::admin::{self, platform_sql};
@@ -16,15 +17,16 @@ use blackbox::deploy::{
     signed_in, tool_path,
 };
 use blackbox::groups::{add_users, create_ok, members_path};
-use blackbox::http::{Acceptor, Request, read_head_lossy};
+use blackbox::http::{Acceptor, Request, Response, read_head_lossy};
 use blackbox::outbound::{Origin, Reply, Seen, Wire};
 use blackbox::own_database::{Migration, OwnDatabase};
 use blackbox::people::{administrator, alice, dana};
 use blackbox::program::run_with_input;
 use blackbox::sharing::{add, contributors_ok, platform_group, remove, user};
+use blackbox::static_files::{self, File, STATIC_PUBLIC, static_project};
 use blackbox::tls::{Authority, Files, Front, requests};
 use blackbox::tool::{Machine, Run, refs, set_mode, sign_in_args, signed_in_as};
-use blackbox::{Vm, VmOptions};
+use blackbox::{Api, Vm, VmOptions};
 use serde_json::{Value, json};
 
 const APP: &str = "board";
@@ -272,6 +274,7 @@ struct Recovery {
 }
 
 enum Relay {
+    Static(StaticRelay),
     CaptureVersion,
     Hosted,
     ChangeId(&'static str, Arc<std::sync::atomic::AtomicBool>),
@@ -303,10 +306,15 @@ fn write_synthetic(client: &mut impl Write, external_ref_update: Option<&str>) {
 // CLI uses. For direct push, observe every source exchange and withhold
 // the first successful answer after the installation has finished the write.
 fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
-    let address = vm.address();
+    let mut address = vm.address();
     let host = vm.api_host();
-    let (tx, rx) = sync_channel(3);
+    let (tx, rx) = sync_channel(if matches!(mode, Relay::Static(_)) {
+        16
+    } else {
+        3
+    });
     let mut lost = false;
+    let mut static_intercepted = false;
     let proxy = Acceptor::start(move |mut client| {
         client.set_read_timeout(Some(WAIT)).unwrap();
         client.set_write_timeout(Some(WAIT)).unwrap();
@@ -316,6 +324,17 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
         let mut words = incoming.line.split_whitespace();
         let method = words.next().unwrap();
         let path = words.next().unwrap();
+        if let Relay::Static(trace) = &mode
+            && let Some(expected) = trace.authorization.get()
+            && method != "GET"
+        {
+            let mut auth = incoming
+                .headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+            assert!(auth.next().is_some_and(|(_, value)| value == expected));
+            assert!(auth.next().is_none());
+        }
         let mut upstream = Request::new(address, path, &host)
             .method(method)
             .timeout(WAIT);
@@ -369,6 +388,24 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
             change.send().expect_status(200);
         }
         let answer = upstream.body(&body).send();
+        if let Relay::Static(trace) = &mode
+            && trace.authorization.get().is_some()
+            && (method != "GET" || path.contains("/static/"))
+        {
+            let event = static_exchange(method, path, &body, &answer);
+            tx.try_send(event).unwrap();
+            if !static_intercepted
+                && trace.pause.here(method, path)
+                && (200..300).contains(&answer.status)
+            {
+                static_intercepted = true;
+                // The old answer is already complete. Only the next connection
+                // goes to the new port. Neither the body nor the headers change.
+                trace.paused.try_send(()).unwrap();
+                address = trace.resume.recv_timeout(DEPLOY_TIMEOUT).unwrap();
+                assert!(address.ip().is_loopback());
+            }
+        }
         if source && matches!(mode, Relay::ObserveSource { .. }) {
             tx.try_send(json!({"status":answer.status,"body":answer.json()}))
                 .unwrap();
@@ -377,26 +414,12 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
             tx.try_send(serde_json::from_slice(&body).unwrap()).unwrap();
             tx.try_send(answer.json()).unwrap();
         }
-        if let Relay::LoseFirstReply(route) = mode
-            && method == "POST"
-            && path == route
-        {
-            let upload: Value = serde_json::from_slice(&body).unwrap();
-            tx.try_send(json!({
-                "request_id":upload.get("request_id").cloned().unwrap_or(Value::Null),
-                "status":answer.status,
-                "publication":answer.json()
-            }))
-            .unwrap();
-            if !lost && (200..300).contains(&answer.status) {
-                lost = true;
-                return;
-            }
-        }
-        if let Relay::Recovery(recovery) = &mode
-            && method == "POST"
-            && recovery.lose_reply.is_some_and(|route| route == path)
-        {
+        let lose_reply = match &mode {
+            Relay::LoseFirstReply(route) => Some(*route),
+            Relay::Recovery(recovery) => recovery.lose_reply,
+            _ => None,
+        };
+        if method == "POST" && lose_reply.is_some_and(|route| route == path) {
             let upload: Value = serde_json::from_slice(&body).unwrap();
             tx.try_send(json!({
                 "request_id":upload.get("request_id").cloned().unwrap_or(Value::Null),
@@ -411,7 +434,10 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
         }
         if method == "POST"
             && path == VERSIONS
-            && !matches!(&mode, Relay::LoseFirstReply(_) | Relay::Recovery(_))
+            && !matches!(
+                &mode,
+                Relay::LoseFirstReply(_) | Relay::Recovery(_) | Relay::Static(_)
+            )
         {
             tx.try_send(serde_json::from_slice(&body).unwrap()).unwrap();
         }
@@ -487,6 +513,519 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
 const SOURCE: &str = "/v1/applications/board/source";
 const PUSHES: &str = "/v1/applications/board/pushes";
 const VERSIONS: &str = "/v1/applications/board/versions";
+
+const STATIC: &str = "/v1/applications/board/static";
+const APPLICATIONS: &str = "/v1/applications";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pause {
+    Never,
+    Source,
+    Missing,
+    Uploaded,
+}
+
+impl Pause {
+    // Match the legacy spelling too: even the old CLI must reach the race.
+    fn here(self, method: &str, path: &str) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Source => method == "POST" && path == SOURCE,
+            Self::Missing => method == "POST" && path.ends_with("/missing"),
+            Self::Uploaded => method == "PUT" && path.starts_with(STATIC),
+        }
+    }
+}
+
+struct StaticRelay {
+    authorization: Arc<OnceLock<String>>,
+    pause: Pause,
+    paused: SyncSender<()>,
+    resume: Receiver<SocketAddr>,
+}
+
+// Keep only the facts under test. In particular do not put credentials, a
+// project pack, a Version bundle or the file bytes in a failure diagnostic.
+fn static_exchange(method: &str, path: &str, body: &[u8], answer: &Response) -> Value {
+    let mut event = json!({"method":method,"path":path,"status":answer.status});
+    if path == SOURCE || path == VERSIONS {
+        let request: Value = serde_json::from_slice(body).unwrap();
+        event["id"] = request["application_id"].clone();
+    }
+    if method == "POST" && path.ends_with("/missing") {
+        event["query"] = serde_json::from_slice(body).unwrap();
+    }
+    if method == "PUT" {
+        event["digest"] = json!(static_files::sha256_hex(body));
+    }
+    if (200..300).contains(&answer.status) {
+        match path {
+            APPLICATIONS | SOURCE => event["confirmed"] = answer.json()["application_id"].clone(),
+            VERSIONS => event["confirmed"] = answer.json()["source"]["application_id"].clone(),
+            _ if path.starts_with(STATIC) => event["reply"] = answer.json(),
+            _ => (),
+        }
+    }
+    event
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    Create,
+    CreateReplace,
+    Existing,
+    Restore,
+    Replace,
+}
+
+#[test]
+fn deploy_uses_its_create_response_for_static_requests_and_version() {
+    static_deployment(Lifecycle::Create, Pause::Never);
+}
+
+#[test]
+fn deploy_skips_held_files_and_uploads_only_missing_files_for_the_approved_id() {
+    static_deployment(Lifecycle::Existing, Pause::Never);
+}
+
+#[test]
+fn restoring_the_approved_identity_allows_static_transfer_to_finish() {
+    static_deployment(Lifecycle::Restore, Pause::Source);
+}
+
+#[test]
+fn a_replacement_after_source_refuses_the_old_missing_request() {
+    static_deployment(Lifecycle::Replace, Pause::Source);
+}
+
+#[test]
+fn a_replacement_after_missing_refuses_the_old_put() {
+    static_deployment(Lifecycle::Replace, Pause::Missing);
+}
+
+#[test]
+fn a_replacement_after_static_upload_refuses_the_old_version() {
+    // The last PUT has committed, but the CLI has not sent the Version yet.
+    // This cannot observe a replacement inside Version handling, a read of
+    // the replacement's inventory, or a refresh of its held files' sent_at.
+    static_deployment(Lifecycle::Replace, Pause::Uploaded);
+}
+
+#[test]
+fn a_created_deploy_replaced_after_source_keeps_created_without_claiming_a_survivor() {
+    static_deployment(Lifecycle::CreateReplace, Pause::Source);
+}
+
+#[test]
+fn a_created_deploy_replaced_after_missing_keeps_created_without_writing_to_the_replacement() {
+    static_deployment(Lifecycle::CreateReplace, Pause::Missing);
+}
+
+fn static_deployment(lifecycle: Lifecycle, pause: Pause) {
+    let vm = admin::start();
+    let held = File::new("already.txt", "already here\n");
+    let fresh = File::new("fresh.txt", "for the approved Application only\n");
+    let mut files = vec![fresh.clone()];
+    let original = if matches!(lifecycle, Lifecycle::Create | Lifecycle::CreateReplace) {
+        None
+    } else {
+        let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+        let created = owner.create_application(APP).expect_status(201).json();
+        if lifecycle != Lifecycle::Replace {
+            static_files::put_file(&owner, APP, &held.bytes).expect_status(201);
+            files.push(held);
+        }
+        Some(created["application_id"].as_i64().unwrap())
+    };
+    let project = static_project("static-identity", APP, Some(STATIC_PUBLIC), &files);
+    let authorization = Arc::new(OnceLock::new());
+    let (paused, reached) = sync_channel(1);
+    let (release, resume) = sync_channel(1);
+    let trace = StaticRelay {
+        authorization: Arc::clone(&authorization),
+        pause,
+        paused,
+        resume,
+    };
+    let (proxy, machine, captured) = relay(&vm, Relay::Static(trace));
+    let consent = blackbox::deploy::source_target(&machine, &project.dir, None, &[]);
+    if matches!(lifecycle, Lifecycle::Create | Lifecycle::CreateReplace) {
+        assert!(consent.starts_with("create-"));
+    }
+    let credential = machine.kept_credential(&vm);
+    assert!(authorization.set(format!("Bearer {credential}")).is_ok());
+    let dir = &project.dir;
+    let (vm, run) = std::thread::scope(move |scope| {
+        let cli = scope.spawn(move || {
+            let run = deploy(&machine, dir, &approved(&consent));
+            // Disconnect the pause channel if the command stopped early.
+            drop(proxy);
+            run
+        });
+        let vm = if pause == Pause::Never {
+            vm
+        } else {
+            reached
+                .recv_timeout(DEPLOY_TIMEOUT)
+                .expect("no successful reply to hold");
+            let original = match original {
+                Some(id) => id,
+                None => {
+                    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+                    owner.application(APP)["application_id"].as_i64().unwrap()
+                }
+            };
+            let current = change_during_deploy(vm, lifecycle, original, &credential);
+            release.try_send(current.address()).unwrap();
+            current
+        };
+        (vm, cli.join().unwrap())
+    });
+    // The relay has joined. The bounded queue contains the whole sequence,
+    // including any fallback, new creation, republication or stray Version.
+    let events: Vec<_> = captured.try_iter().collect();
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let active = owner.application(APP)["application_id"].as_i64().unwrap();
+    let id = original.unwrap_or_else(|| {
+        if lifecycle == Lifecycle::CreateReplace {
+            events
+                .iter()
+                .find(|event| {
+                    event["method"] == "POST"
+                        && event["path"] == APPLICATIONS
+                        && event["status"] == 201
+                })
+                .and_then(|event| event["confirmed"].as_i64())
+                .expect("the deploy did not record its successful creation")
+        } else {
+            active
+        }
+    });
+    assert!(id > 0);
+    let replacing = matches!(lifecycle, Lifecycle::Replace | Lifecycle::CreateReplace);
+    let created_then_replaced = lifecycle == Lifecycle::CreateReplace;
+    assert_eq!(active != id, replacing);
+    let pushes = owner.get(PUSHES).expect_status(200).json();
+    let versions = owner.versions(APP);
+    let absent = static_files::missing_of(&owner, APP, &files);
+    if replacing {
+        assert_eq!(absent, [fresh.sha256()], "{events:?}");
+        assert_eq!(pushes["pushes"], json!([]), "{events:?}");
+        assert!(versions.is_empty(), "{events:?}");
+        let failure = denied(&run);
+        if created_then_replaced {
+            assert_eq!(failure["created"], json!(true), "{failure}");
+            assert_created_replacement_failure(&failure);
+        }
+        // A server that just returns 404 on every identity route cannot pass.
+        let current = missing_at(&owner, &active.to_string(), &absent);
+        assert_eq!(current.expect_status(200).json(), json!({"missing":absent}));
+    } else {
+        let summary = run.ok_json();
+        assert_eq!(summary["static"]["sent"], 1);
+        assert!(absent.is_empty());
+        assert_eq!(pushes["pushes"].as_array().unwrap().len(), 1);
+        assert_eq!(pushes["pushes"][0]["git_commit"], head(dir));
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0]["source"]["application_id"], id);
+        let listed = owner
+            .get(&format!("{VERSIONS}/1/static"))
+            .expect_status(200)
+            .json();
+        let entries = listed["files"].as_array().unwrap();
+        assert_eq!(entries.len(), files.len());
+        for file in &files {
+            assert!(entries.contains(&file.entry()));
+        }
+    }
+    let mut writes = events.iter();
+    let mut next = |method: &str, path: &str| {
+        let event = writes
+            .next()
+            .unwrap_or_else(|| panic!("missing {method} {path}: {events:?}"));
+        assert_eq!(event["method"], method, "{events:?}");
+        assert_eq!(event["path"], path, "{events:?}");
+        event
+    };
+    if matches!(lifecycle, Lifecycle::Create | Lifecycle::CreateReplace) {
+        let created = next("POST", APPLICATIONS);
+        assert_eq!(created["status"], 201);
+        assert_eq!(created["confirmed"], id);
+    }
+    let source = next("POST", SOURCE);
+    assert_eq!(source["status"], 201);
+    assert_eq!(source["id"], id);
+    assert_eq!(source["confirmed"], id);
+    let missing = next("POST", &format!("{STATIC}/{id}/missing"));
+    let mut expected = files.iter().map(File::sha256).collect::<Vec<_>>();
+    let mut asked: Vec<String> =
+        serde_json::from_value(missing["query"]["sha256"].clone()).unwrap();
+    expected.sort();
+    asked.sort();
+    assert_eq!(asked, expected);
+    let digest = fresh.sha256();
+    if replacing && pause == Pause::Source {
+        assert_eq!(missing["status"], 404);
+    } else {
+        assert_eq!(missing["status"], 200);
+        assert_eq!(missing["reply"], json!({"missing":[digest]}));
+        let upload = next("PUT", &format!("{STATIC}/{id}/files/{digest}"));
+        assert_eq!(upload["digest"], digest);
+        if replacing && pause == Pause::Missing {
+            assert_eq!(upload["status"], 404);
+        } else {
+            assert_eq!(upload["status"], 201);
+            assert_eq!(
+                upload["reply"],
+                json!({"sha256":digest,"size":fresh.bytes.len()})
+            );
+            let version = next("POST", VERSIONS);
+            assert_eq!(version["id"], id);
+            if replacing {
+                assert!((400..500).contains(&version["status"].as_u64().unwrap()));
+            } else {
+                assert_eq!(version["status"], 201);
+                assert_eq!(version["confirmed"], id);
+            }
+        }
+    }
+    assert!(writes.next().is_none(), "unexpected request: {events:?}");
+}
+
+// A deploy that created the original Application only knows that its own
+// creation happened. Once that identity is no longer the active one, its
+// failure must not promise that the current same-name Application has no
+// Version, survives, or receives the next deploy as its first Version.
+fn assert_created_replacement_failure(failure: &Value) {
+    let message = failure["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    for claim in [
+        "which stays",
+        "still exists",
+        "now exists",
+        "with no version",
+        "nothing is at its address",
+        "first version",
+    ] {
+        assert!(
+            !message.contains(claim),
+            "created deploy claimed `{claim}` after replacement: {message}"
+        );
+    }
+}
+
+fn change_during_deploy(vm: Vm, lifecycle: Lifecycle, id: i64, credential: &str) -> Vm {
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let published = owner.get(PUSHES).expect_status(200).json();
+    assert_eq!(published["application_id"], id);
+    assert_eq!(published["pushes"].as_array().unwrap().len(), 1);
+    assert!(owner.versions(APP).is_empty());
+    admin::delete(&owner, APP);
+    let vm = match lifecycle {
+        Lifecycle::Restore => {
+            admin::restore(&vm, APP);
+            vm
+        }
+        Lifecycle::Replace | Lifecycle::CreateReplace => {
+            let current = admin::restart_after_expiry(vm, APP);
+            let owner = current.api_as(&dana().in_groups(&[BUILDERS]));
+            admin::create_when_free(|| owner.create_application(APP));
+            current
+        }
+        Lifecycle::Create | Lifecycle::Existing => unreachable!(),
+    };
+    // This is the CLI's original credential, used directly at the live
+    // listener. A stale connection or a lost sign-in cannot satisfy a 404.
+    let history = blackbox::tool::bearer(&vm, PUSHES, credential)
+        .send()
+        .expect_status(200)
+        .json();
+    let active = history["application_id"].as_i64().unwrap();
+    if lifecycle == Lifecycle::Restore {
+        assert_eq!(history, published);
+    } else {
+        assert_ne!(active, id);
+        assert_eq!(history["pushes"], json!([]));
+    }
+    vm
+}
+
+fn missing_at(api: &Api<'_>, id: &str, digests: &[String]) -> Response {
+    api.post(
+        &format!("{STATIC}/{id}/missing"),
+        &json!({"sha256":digests}),
+    )
+}
+
+fn put_at(api: &Api<'_>, id: &str, digest: &str, bytes: &[u8]) -> Response {
+    api.request(&format!("{STATIC}/{id}/files/{digest}"))
+        .method("PUT")
+        .header("content-type", "application/octet-stream")
+        .body(bytes)
+        .timeout(WAIT)
+        .send()
+}
+
+fn unavailable_identity(api: &Api<'_>, id: &str, files: &[File]) {
+    for file in files {
+        let digest = file.sha256();
+        let query = missing_at(api, id, std::slice::from_ref(&digest));
+        let upload = put_at(api, id, &digest, &file.bytes);
+        for answer in [query, upload] {
+            answer.expect_status(404);
+            assert!(answer.header("location").is_none());
+            assert!(answer.json().get("missing").is_none());
+        }
+    }
+}
+
+#[test]
+fn a_current_identity_checks_authority_and_the_bytes_even_for_a_held_digest() {
+    let vm = admin::start();
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let created = owner.create_application(APP).expect_status(201).json();
+    let id = created["application_id"].as_i64().unwrap().to_string();
+    let held = File::new("held.txt", "held");
+    let fresh = File::new("fresh.txt", "pending");
+    let digests = [held.sha256(), fresh.sha256()];
+    assert_eq!(
+        missing_at(&owner, &id, &digests).expect_status(200).json(),
+        json!({"missing":digests})
+    );
+    for status in [201, 200] {
+        let answer = put_at(&owner, &id, &digests[0], &held.bytes);
+        assert_eq!(
+            answer.expect_status(status).json(),
+            json!({"sha256":digests[0],"size":held.bytes.len()})
+        );
+    }
+    blackbox::assert_api_error(
+        &put_at(&owner, &id, &digests[0], b"fake"),
+        422,
+        "sha256-mismatch",
+    );
+    let other = vm.api_as(&alice());
+    for answer in [
+        missing_at(&other, &id, &digests),
+        put_at(&other, &id, &digests[0], &held.bytes),
+        put_at(&other, &id, &digests[1], &fresh.bytes),
+    ] {
+        blackbox::assert_api_error(&answer, 403, "not-a-contributor");
+    }
+    for invalid in [
+        format!("0{id}"),
+        format!("+{id}"),
+        format!("-{id}"),
+        "0".into(),
+        "9223372036854775808".into(),
+        "invalid".into(),
+        String::new(),
+    ] {
+        for response in [
+            missing_at(&owner, &invalid, &digests),
+            put_at(&owner, &invalid, &digests[1], &fresh.bytes),
+        ] {
+            assert!(
+                matches!(response.status, 400 | 404),
+                "id {invalid:?}: {}",
+                response.describe()
+            );
+        }
+    }
+    assert_eq!(
+        missing_at(&owner, &id, &digests).expect_status(200).json(),
+        json!({"missing":[digests[1]]})
+    );
+    assert_eq!(
+        static_files::missing_of(&owner, APP, &[held, fresh]),
+        [digests[1].clone()]
+    );
+    assert!(owner.versions(APP).is_empty());
+}
+
+#[test]
+fn only_the_legacy_routes_can_stage_files_before_creation() {
+    let vm = admin::start();
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let files = [
+        File::new("legacy.txt", "staged by the future owner"),
+        File::new("stale.txt", "must not be claimed"),
+    ];
+    let digests = files.each_ref().map(File::sha256);
+    unavailable_identity(&owner, "1", &files);
+    assert_eq!(static_files::missing_of(&owner, APP, &files), digests);
+    static_files::put_file(&owner, APP, &files[0].bytes).expect_status(201);
+    unavailable_identity(&owner, "1", &files);
+    owner.get_application(APP).expect_status(404);
+    let created = owner.create_application(APP).expect_status(201).json();
+    let id = created["application_id"].as_i64().unwrap().to_string();
+    assert_eq!(
+        missing_at(&owner, &id, &digests).expect_status(200).json(),
+        json!({"missing":[digests[1]]})
+    );
+    put_at(&owner, &id, &digests[0], &files[0].bytes).expect_status(200);
+    assert_eq!(
+        static_files::missing_of(&owner, APP, &files),
+        [digests[1].clone()]
+    );
+    assert!(owner.versions(APP).is_empty());
+}
+
+#[test]
+fn stale_static_requests_cannot_claim_a_free_name_or_use_a_replacements_held_file() {
+    let vm = admin::start();
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let created = owner.create_application(APP).expect_status(201).json();
+    let old = created["application_id"].as_i64().unwrap().to_string();
+    let files = [
+        File::new("held.txt", "held for the original"),
+        File::new("new.txt", "not yet uploaded"),
+    ];
+    let digests = files.each_ref().map(File::sha256);
+    put_at(&owner, &old, &digests[0], &files[0].bytes).expect_status(201);
+    admin::delete(&owner, APP);
+    unavailable_identity(&owner, &old, &files);
+    admin::restore(&vm, APP);
+    assert_eq!(
+        missing_at(&owner, &old, &digests).expect_status(200).json(),
+        json!({"missing":[digests[1]]})
+    );
+    put_at(&owner, &old, &digests[0], &files[0].bytes).expect_status(200);
+    admin::delete(&owner, APP);
+    let vm = admin::restart_after_expiry(vm, APP);
+    // An API 404 alone also describes a retained name. Wait for release
+    // without using creation as the probe: both stale calls must run first.
+    let sql = platform_sql(&vm);
+    blackbox::wait::until(
+        "the expired board name is free for static staging",
+        Duration::from_secs(30),
+        Duration::from_millis(150),
+        || {
+            (sql.value("SELECT count(*) FROM applications WHERE name='board'")
+                .as_deref()
+                == Some("0"))
+            .then_some(())
+        },
+    );
+    let current = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    unavailable_identity(&current, &old, &files);
+    current.get_application(APP).expect_status(404);
+    let replacement = current.create_application(APP).expect_status(201).json();
+    let new = replacement["application_id"].as_i64().unwrap().to_string();
+    assert_ne!(old, new);
+    assert_eq!(static_files::missing_of(&current, APP, &files), digests);
+    put_at(&current, &new, &digests[0], &files[0].bytes).expect_status(201);
+    unavailable_identity(&current, &old, &files);
+    assert_eq!(
+        missing_at(&current, &new, &digests)
+            .expect_status(200)
+            .json(),
+        json!({"missing":[digests[1]]})
+    );
+    assert!(current.versions(APP).is_empty());
+}
 
 #[test]
 fn deploy_never_adopts_a_different_id_during_publication() {
