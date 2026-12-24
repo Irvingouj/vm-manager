@@ -25,19 +25,23 @@ pub(crate) struct Locked {
     _exclusive: std::fs::File,
 }
 
+pub(super) fn location(namespace: &str, id: i64) -> Result<PathBuf, Problem> {
+    if namespace.len() != 32 || !namespace.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Problem::Invalid);
+    }
+    let data = crate::config::settings()
+        .data_folder()
+        .ok_or(Problem::Busy)?;
+    Ok(data
+        .join("vibe")
+        .join("git")
+        .join(namespace)
+        .join(format!("{id}.git")))
+}
+
 impl Locked {
     pub(crate) async fn acquire(namespace: &str, id: i64) -> Result<Self, Problem> {
-        if namespace.len() != 32 || !namespace.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(Problem::Invalid);
-        }
-        let data = crate::config::settings()
-            .data_folder()
-            .ok_or(Problem::Busy)?;
-        let bare = data
-            .join("vibe")
-            .join("git")
-            .join(namespace)
-            .join(format!("{id}.git"));
+        let bare = location(namespace, id)?;
         crate::disk::private_tree(&bare).await?;
         let exclusive = fs::File::open(&bare).await?.into_std().await;
         exclusive.try_lock().map_err(|_| Problem::Busy)?;

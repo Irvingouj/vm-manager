@@ -4,8 +4,11 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox::admin::{self, platform_sql};
-use blackbox::api::{assert_served_by, marked_bundle, parse_rfc3339, state_of};
+use blackbox::admin::{
+    self, check_deadline, create_when_free, delete, deletion, expire_and_restart, platform_sql,
+    restart_after_expiry, restoration, restore, thirty_days_from_now,
+};
+use blackbox::api::{assert_served_by, marked_bundle, state_of};
 use blackbox::dashboard::Dashboard;
 use blackbox::history::{self, APP};
 use blackbox::history_op::{changes_of, history_call};
@@ -22,50 +25,8 @@ use blackbox::sharing::{add, group, user};
 use blackbox::static_files::{File, send_site};
 use blackbox::storage::{Storage, kill, tree, version_body_with_kinds};
 use blackbox::tool::signed_in_as;
-use blackbox::{Api, Response, Vm, assert_api_error, fixture_bundle, sdk, wait};
+use blackbox::{Vm, assert_api_error, fixture_bundle, sdk, wait};
 use serde_json::{Value, json};
-
-fn deletion(name: &str) -> String {
-    format!("/v1/applications/{name}/delete")
-}
-
-fn restoration(name: &str) -> String {
-    format!("/v1/admin/applications/{name}/restore")
-}
-
-fn thirty_days_from_now() -> i64 {
-    blackbox::clock::unix_seconds() + 30 * 86_400
-}
-
-fn check_deadline(answer: &Value, name: &str, earliest: i64) {
-    let expires = answer["expires_at"].as_str().unwrap();
-    assert_eq!(answer, &json!({"application":name,"expires_at":expires}));
-    let seconds = parse_rfc3339(expires).unwrap();
-    assert!(
-        (earliest..=thirty_days_from_now()).contains(&seconds),
-        "{answer}"
-    );
-}
-
-fn delete(api: &Api<'_>, name: &str) -> Value {
-    let earliest = thirty_days_from_now();
-    let answer = api
-        .post(&deletion(name), &json!({"confirm":name}))
-        .expect_status(200)
-        .json();
-    check_deadline(&answer, name, earliest);
-    answer
-}
-
-fn restore(vm: &Vm, name: &str) {
-    let response = vm
-        .api_as(&administrator())
-        .post(&restoration(name), &json!({}));
-    assert_eq!(
-        response.expect_status(200).json(),
-        json!({"application":name})
-    );
-}
 
 #[test]
 fn only_a_current_contributor_can_confirm_and_only_an_administrator_can_restore() {
@@ -286,58 +247,6 @@ fn deletion_interrupts_a_request_already_running_application_code() {
         assert!(matches!(answer.status, 404 | 503), "{}", answer.describe());
     });
     vm.get_as(&bob(), APP, "/").expect_status(404);
-}
-
-fn expire_and_restart(vm: Vm, name: &str) -> Vm {
-    let sql = platform_sql(&vm);
-    let stopped = kill(vm);
-    // A schema keeping both instants may enforce their order or distance.
-    let deletion_time = if sql
-        .value(
-            "SELECT 1 FROM information_schema.columns
-        WHERE table_name='applications' AND column_name='deleted_at'",
-        )
-        .is_some()
-    {
-        "deleted_at = now() - interval '31 days',"
-    } else {
-        ""
-    };
-    let changed = sql.batch(&format!(
-        "UPDATE applications SET {deletion_time}
-         expires_at = now() - interval '1 day'
-         WHERE name={} AND expires_at > now() RETURNING 1",
-        literal(name)
-    ));
-    assert_eq!(changed.len(), 1);
-    stopped.start()
-}
-
-fn restart_after_expiry(vm: Vm, name: &str) -> Vm {
-    let vm = expire_and_restart(vm, name);
-    let admin = vm.api_as(&administrator());
-    assert_api_error(
-        &admin.post(&restoration(name), &json!({})),
-        404,
-        "not-found",
-    );
-    vm
-}
-
-fn create_when_free(create: impl Fn() -> Response) {
-    wait::until(
-        "expired Application name released",
-        Duration::from_secs(30),
-        Duration::from_millis(150),
-        || {
-            let created = create();
-            if created.status == 201 {
-                return Some(());
-            }
-            assert_api_error(&created, 409, "name-taken");
-            None
-        },
-    );
 }
 
 fn replace(vm: &Vm, name: &str) {

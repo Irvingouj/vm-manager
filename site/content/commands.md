@@ -354,6 +354,58 @@ Options:
 ```
 
 
+## Hosted Git
+
+### `vibe clone`
+
+```text
+Check out an Application's hosted Git history in a new directory
+
+Usage: vibe clone [OPTIONS] <APPLICATION> <DIRECTORY>
+
+Arguments:
+  <APPLICATION>
+  <DIRECTORY>
+
+Options:
+      --commit <COMMIT>  Retrieve a previous pushed commit by its full SHA-1
+      --json             Print exactly one JSON object on standard output
+  -h, --help             Print help
+```
+
+### `vibe push`
+
+```text
+Publish committed HEAD for Contributors without deploying
+
+Usage: vibe push [OPTIONS] <APPLICATION>
+
+Arguments:
+  <APPLICATION>
+
+Options:
+      --project <PROJECT>
+      --allow-source-upload  Only after asking the Builder to approve this upload of the whole repository history, including deleted files, to all Contributors
+      --json                 Print exactly one JSON object on standard output
+  -h, --help                 Print help
+```
+
+### `vibe pushes`
+
+```text
+List the latest 50 signed-in pushes, newest first
+
+Usage: vibe pushes [OPTIONS] <APPLICATION>
+
+Arguments:
+  <APPLICATION>
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+
 ## Deploying
 
 ### `vibe deploy`
@@ -364,12 +416,13 @@ Deploy the project: build it on this machine from its last commit, check it, and
 Usage: vibe deploy [OPTIONS]
 
 Options:
-      --project <PROJECT>  The project to deploy; without it, the current directory
-      --allow-data-loss    Deploy although a migration this Version adds destroys data while the Application already has a Version. Only when the Builder has clearly said that this data may be lost
-      --build-static       Run the trusted commit's npm build locally and deploy its fresh public/ files. Commit package.json, package-lock.json and browser/ sources. Ignore /public/ in .gitignore and untrack previous output with git rm -r --cached public
-      --timeout <TIMEOUT>  The longest the deploy may take on this machine, in seconds (1 to 3600; 300 without it). Sending the Version has its own end
-      --json               Print exactly one JSON object on standard output
-  -h, --help               Print help
+      --allow-source-upload  Only after asking the Builder to approve this upload of the whole repository history, including deleted files, to all Contributors
+      --project <PROJECT>    The project to deploy; without it, the current directory
+      --allow-data-loss      Deploy although a migration this Version adds destroys data while the Application already has a Version. Only when the Builder has clearly said that this data may be lost
+      --build-static         Run the trusted commit's npm build locally and deploy its fresh public/ files. Commit package.json, package-lock.json and browser/ sources. Ignore /public/ in .gitignore and untrack previous output with git rm -r --cached public
+      --timeout <TIMEOUT>    The longest the deploy may take on this machine, in seconds (1 to 3600; 300 without it). Sending the Version has its own end
+      --json                 Print exactly one JSON object on standard output
+  -h, --help                 Print help
 ```
 
 ### `vibe versions`
@@ -752,12 +805,12 @@ Options:
 
       --tool-credential-lifetime <TOOL_CREDENTIAL_LIFETIME>
           How long a tool credential lives from its sign-in, in seconds
-          
+
           [default: 2592000]
 
       --public-scheme <PUBLIC_SCHEME>
           How a browser reaches the installation: https (the default) or http
-          
+
           [default: https]
           [possible values: https, http]
 
@@ -766,12 +819,12 @@ Options:
 
       --session-renewal <SESSION_RENEWAL>
           How long the Groups read at sign-in are used before the identity provider is asked again, in seconds
-          
+
           [default: 600]
 
       --session-lifetime <SESSION_LIFETIME>
           How long a session lives from its sign-in, in seconds
-          
+
           [default: 43200]
 
       --storage-root <STORAGE_ROOT>
@@ -1254,7 +1307,7 @@ Register a Resource, its logins checked first. A database's passwords come from 
 Usage: vibe admin resource register [OPTIONS] --kind <KIND> --description <DESCRIPTION> --owner <OWNER> --contact <CONTACT> <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --kind <KIND>                      postgres or storage
@@ -1282,7 +1335,7 @@ Replace a Resource's logins: each member optional, `--no-write` and `--no-struct
 Usage: vibe admin resource logins [OPTIONS] <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --host <HOST>                      The new host (an address change connects every login)
@@ -1307,7 +1360,7 @@ Change a Resource's description, owner or contact
 Usage: vibe admin resource edit [OPTIONS] <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --description <DESCRIPTION>  The new description
@@ -1325,7 +1378,7 @@ Change a Storage Resource's directory: files are not moved, and the old director
 Usage: vibe admin resource location [OPTIONS] --directory <DIRECTORY> <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --directory <DIRECTORY>  The new directory, beneath the storage root
@@ -1341,7 +1394,7 @@ Remove a Resource, with its Grants: `--yes` is needed
 Usage: vibe admin resource remove [OPTIONS] <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --yes...  Remove it: without this, nothing is asked
@@ -1357,7 +1410,7 @@ Give a person, a Group or everyone signed in access to a Resource, or change its
 Usage: vibe admin grant [OPTIONS] --access <ACCESS> <--group <GROUP>|--platform-group <NAME>|--user <ID>|--email <ADDRESS>|--everyone> <RESOURCE>
 
 Arguments:
-  <RESOURCE>  
+  <RESOURCE>
 
 Options:
       --group <GROUP>          A Group, exactly as the company's directory names it
@@ -1378,7 +1431,7 @@ Take a person's, a Group's or everyone's access to a Resource away
 Usage: vibe admin revoke [OPTIONS] <--group <GROUP>|--platform-group <NAME>|--user <ID>|--email <ADDRESS>|--everyone> <RESOURCE>
 
 Arguments:
-  <RESOURCE>  
+  <RESOURCE>
 
 Options:
       --group <GROUP>          A Group, exactly as the company's directory names it
@@ -1451,7 +1504,7 @@ A Group of the platform: its description, its members, and every entry that name
 Usage: vibe admin group show [OPTIONS] <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --json  Print exactly one JSON object on standard output
@@ -1466,7 +1519,7 @@ Change a Group of the platform's description
 Usage: vibe admin group describe [OPTIONS] --description <DESCRIPTION> <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --description <DESCRIPTION>  What it is for: at most 1,024 bytes; empty for none
@@ -1498,7 +1551,7 @@ Remove a Group of the platform, and with it every Grant, sharing, Contributors' 
 Usage: vibe admin group remove [OPTIONS] <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --yes...  Remove it: without this, nothing is asked
@@ -1514,7 +1567,7 @@ Add people to the Group
 Usage: vibe admin group members add [OPTIONS] <--user <ID>|--email <ADDRESS>> <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --user <ID>        A person, by their user id (vibe whoami shows it)
@@ -1531,7 +1584,7 @@ Take people out of the Group
 Usage: vibe admin group members remove [OPTIONS] <--user <ID>|--email <ADDRESS>> <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --user <ID>        A person, by their user id (vibe whoami shows it)
@@ -1586,6 +1639,9 @@ Commands:
   generate      Generate the next migration from src/db/schema.ts into migrations/, stopping before one that destroys data
   docs          Browse or search the offline Builder reference bundled with this tool
   deploy        Deploy the project: build it on this machine from its last commit, check it, and send it as the Application's new Version, which goes live at its address
+  clone         Check out an Application's hosted Git history in a new directory
+  push          Publish committed HEAD for Contributors without deploying
+  pushes        List the latest 50 signed-in pushes, newest first
   versions      The Application's Versions: each one's commit, when and by whom it was deployed, and which one serves
   drift         Compare the serving Version with the last pull of each shared database
   delete        Delete an Application. Ask the Builder first. Only with their explicit agreement, confirm the exact name with --confirm. Serving stops immediately; after 30 days the Versions and own database are permanently lost

@@ -153,6 +153,13 @@ pub use types::{
 };
 pub(crate) use visibility::{Summary, Viewing};
 
+async fn git_namespace(db: &impl crate::platform_db::Prepared) -> Result<Option<String>, DbError> {
+    db.query_opt("SELECT namespace FROM hosted_git_store", &[])
+        .await?
+        .map(|row| crate::platform_db::column(&row, "namespace"))
+        .transpose()
+}
+
 pub struct Registry {
     git: crate::hosted_git::Repositories,
     issuer: crate::serving::Issuer,

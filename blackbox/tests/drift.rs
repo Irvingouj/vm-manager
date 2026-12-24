@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use blackbox::admin;
 use blackbox::api::{marked_bundle, version_body_declaring};
 use blackbox::deploy::{
     BUILDERS, Deployed, READS_INCIDENTS_TS, commit_all, deploy, init_repository, signed_in,
@@ -63,13 +64,86 @@ fn assert_startup(vm: &Vm, applied: &[u64]) {
         .collect();
     assert_eq!(starts.len(), 1, "{starts:?}");
     assert_eq!(starts[0]["steps_applied"], json!(applied));
-    assert_eq!(starts[0]["structure_step"], 29);
+    assert_eq!(starts[0]["structure_step"], 30);
+}
+
+#[test]
+fn upgrading_step_28_preserves_live_source_metadata_and_drift() {
+    upgrade_to_hosted_git(28);
+}
+
+#[test]
+fn upgrading_step_29_preserves_retention_and_drift() {
+    upgrade_to_hosted_git(29);
+}
+
+fn upgrade_to_hosted_git(from: u64) {
+    let mut s = Scenario::ready();
+    let built = observe(&s, RESOURCE);
+    publish(&s, "shop", &built, 1);
+    s.db.superuser()
+        .batch("ALTER TABLE incidents ADD COLUMN area text");
+    let current = observe(&s, RESOURCE);
+    assert_ne!(built, current);
+    let drift = report(&s.admin(), ADMIN);
+    assert_eq!(drift["entries"][0]["application"], "shop");
+    let owner = s.vm.api_as(&alice());
+    let versions = owner.versions("shop");
+    assert_eq!(versions[0]["source"]["status"], "unverified");
+    let db = admin::platform_sql(&s.vm);
+    let deadline = if from == 29 {
+        owner.create_application("reserved").expect_status(201);
+        admin::delete(&owner, "reserved");
+        Some(
+            db.value("SELECT expires_at FROM applications WHERE name='reserved'")
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let options = s.vm.options().clone().platform(s.vm.platform());
+    drop(s.vm);
+    if from == 28 {
+        blackbox::admin::revert_retention_step(&db);
+    } else {
+        blackbox::admin::revert_hosted_git_step(&db);
+    }
+    s.vm = Vm::start(&options);
+    assert_startup(&s.vm, &((from + 1)..=30).collect::<Vec<_>>());
+    for restart in [false, true] {
+        if restart {
+            s.vm = s.vm.restart();
+            assert_startup(&s.vm, &[]);
+        }
+        let owner = s.vm.api_as(&alice());
+        assert_eq!(owner.versions("shop"), versions);
+        owner.get("/v1/applications/shop/pushes").expect_status(200);
+        assert_eq!(report(&s.admin(), ADMIN), drift);
+        if let Some(expected) = &deadline {
+            assert_eq!(
+                &db.value("SELECT expires_at FROM applications WHERE name='reserved'")
+                    .unwrap(),
+                expected
+            );
+            assert_api_error(
+                &owner.get("/v1/applications/reserved/pushes"),
+                404,
+                "not-found",
+            );
+        }
+    }
+    if deadline.is_some() {
+        admin::restore(&s.vm, "reserved");
+        s.vm.api_as(&alice())
+            .get("/v1/applications/reserved/pushes")
+            .expect_status(200);
+    }
 }
 
 #[test]
 fn upgrading_step_27_preserves_versions_until_new_pulls_supply_evidence() {
     let mut s = Scenario::ready();
-    assert_startup(&s.vm, &(1..=29).collect::<Vec<_>>());
+    assert_startup(&s.vm, &(1..=30).collect::<Vec<_>>());
     let built = observe(&s, RESOURCE);
     publish(&s, "shop", &built, 1);
     // board's Version was sent without structures. Keep both Versions, their
@@ -97,7 +171,7 @@ fn upgrading_step_27_preserves_versions_until_new_pulls_supply_evidence() {
         .batch("ALTER TABLE incidents ADD COLUMN area text");
     let before = s.db.statements();
     s.vm = Vm::start(&options);
-    assert_startup(&s.vm, &[28, 29]);
+    assert_startup(&s.vm, &[28, 29, 30]);
     assert_eq!(
         db.value(
             "SELECT (SELECT count(*) FROM latest_pulls) + (SELECT count(*) FROM pulled_structures)"

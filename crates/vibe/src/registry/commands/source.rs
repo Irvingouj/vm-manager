@@ -8,7 +8,7 @@ use super::{Decision, Editor};
 use crate::calendar::Timestamp;
 use crate::hosted_git::{Locked, Outcome, Problem, Request, Snapshot, Tip};
 use crate::platform_db::{Client, DbError, FromRow, column};
-use crate::registry::contributor::Contributor;
+use crate::registry::{contributor::Contributor, git_namespace};
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Push {
@@ -148,11 +148,8 @@ impl Editor<'_> {
 }
 
 async fn namespace(client: &mut Client) -> Result<String, DbError> {
-    if let Some(row) = client
-        .query_opt("SELECT namespace FROM hosted_git_store", &[])
-        .await?
-    {
-        return column(&row, "namespace");
+    if let Some(existing) = git_namespace(client).await? {
+        return Ok(existing);
     }
     let candidate = crate::random::hex::<16>()
         .map_err(|_| DbError::unexpected("no randomness for Git storage"))?;
@@ -162,10 +159,9 @@ async fn namespace(client: &mut Client) -> Result<String, DbError> {
             &[&candidate],
         )
         .await?;
-    let namespace = client
-        .query_one("SELECT namespace FROM hosted_git_store", &[])
-        .await?;
-    column(&namespace, "namespace")
+    git_namespace(client)
+        .await?
+        .ok_or_else(|| DbError::unexpected("missing Git namespace"))
 }
 
 async fn snapshot(

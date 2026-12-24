@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::api::{assert_api_error, assert_json_content_type, assert_recent_rfc3339};
+use crate::api::{
+    Api, assert_api_error, assert_json_content_type, assert_recent_rfc3339, parse_rfc3339,
+};
 use crate::http::{Response, User};
 use crate::logs::encode;
 use crate::people::administrator;
@@ -323,9 +325,122 @@ pub fn platform_sql(vm: &Vm) -> Sql {
     })
 }
 
+/// Retention routes and clock for disposable installations.
+pub fn deletion(name: &str) -> String {
+    format!("/v1/applications/{name}/delete")
+}
+
+pub fn restoration(name: &str) -> String {
+    format!("/v1/admin/applications/{name}/restore")
+}
+
+pub fn thirty_days_from_now() -> i64 {
+    crate::clock::unix_seconds() + 30 * 86_400
+}
+
+pub fn check_deadline(answer: &Value, name: &str, earliest: i64) {
+    let expires = answer["expires_at"].as_str().unwrap();
+    assert_eq!(answer, &json!({"application":name,"expires_at":expires}));
+    let seconds = parse_rfc3339(expires).unwrap();
+    assert!(
+        (earliest..=thirty_days_from_now()).contains(&seconds),
+        "{answer}"
+    );
+}
+
+pub fn delete(api: &Api<'_>, name: &str) -> Value {
+    let earliest = thirty_days_from_now();
+    let answer = api
+        .post(&deletion(name), &json!({"confirm":name}))
+        .expect_status(200)
+        .json();
+    check_deadline(&answer, name, earliest);
+    answer
+}
+
+pub fn restore(vm: &Vm, name: &str) {
+    let response = vm
+        .api_as(&administrator())
+        .post(&restoration(name), &json!({}));
+    assert_eq!(
+        response.expect_status(200).json(),
+        json!({"application":name})
+    );
+}
+
+pub fn expire_and_restart(vm: Vm, name: &str) -> Vm {
+    let sql = platform_sql(&vm);
+    let stopped = crate::storage::kill(vm);
+    // A schema keeping both instants may enforce their order or distance.
+    let deletion_time = if sql
+        .value(
+            "SELECT 1 FROM information_schema.columns
+        WHERE table_name='applications' AND column_name='deleted_at'",
+        )
+        .is_some()
+    {
+        "deleted_at = now() - interval '31 days',"
+    } else {
+        ""
+    };
+    let changed = sql.batch(&format!(
+        "UPDATE applications SET {deletion_time}
+         expires_at = now() - interval '1 day'
+         WHERE name={} AND expires_at > now() RETURNING 1",
+        literal(name)
+    ));
+    assert_eq!(changed.len(), 1);
+    stopped.start()
+}
+
+pub fn restart_after_expiry(vm: Vm, name: &str) -> Vm {
+    let vm = expire_and_restart(vm, name);
+    let admin = vm.api_as(&administrator());
+    assert_api_error(
+        &admin.post(&restoration(name), &json!({})),
+        404,
+        "not-found",
+    );
+    vm
+}
+
+pub fn create_when_free(create: impl Fn() -> Response) {
+    crate::wait::until(
+        "expired Application name released",
+        Duration::from_secs(30),
+        Duration::from_millis(150),
+        || {
+            let created = create();
+            if created.status == 201 {
+                return Some(());
+            }
+            assert_api_error(&created, 409, "name-taken");
+            None
+        },
+    );
+}
+
+/// Undo hosted Git on a stopped, disposable installation with no pushes.
+pub fn revert_hosted_git_step(sql: &Sql) {
+    sql.batch(
+        "BEGIN;
+         ALTER TABLE versions DROP COLUMN hosted_receipt;
+         DROP TABLE hosted_git_pushes;
+         DROP TABLE hosted_git_store;
+         DELETE FROM structure_steps WHERE number=30;
+         COMMIT",
+    );
+    assert_eq!(
+        sql.value("SELECT max(number) FROM structure_steps")
+            .as_deref(),
+        Some("29")
+    );
+}
+
 /// Return a stopped, disposable installation with no deleted Applications
 /// to the schema before retention. Both upgrade fixtures start from here.
 pub fn revert_retention_step(sql: &Sql) {
+    revert_hosted_git_step(sql);
     sql.batch(
         "BEGIN;
          DROP INDEX application_sessions_by_name;

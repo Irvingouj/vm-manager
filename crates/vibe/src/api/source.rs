@@ -19,7 +19,7 @@ use crate::registry::{Decision, Editor};
 use hyper::{HeaderMap, header};
 
 impl Sends for Upload {
-    const FORM: &'static str = r#"{ "expected": "<previous commit or null>", "git_commit": "<commit>", "pack": "<base64 Git pack>", "receipt": "<32 hex digits>" }"#;
+    const FORM: &'static str = r#"{ "expected": "previous commit or null", "git_commit": "commit", "pack": "base64 Git pack", "receipt": "32 hex digits" }"#;
 }
 
 fn allowed<T>(decision: Decision<T>) -> Result<T, ApiError> {

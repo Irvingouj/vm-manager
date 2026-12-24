@@ -7,6 +7,7 @@ use std::time::Duration;
 use super::{ApplicationName, Decision, Registry};
 use crate::administrators::Approval;
 use crate::calendar::{Interval, Timestamp};
+use crate::hosted_git::Cleanup;
 use crate::job_id::State;
 use crate::log;
 use crate::platform_db::{Client, DbError, FromRow, PendingWrite, Transaction, column};
@@ -143,11 +144,12 @@ impl Registry {
         let registry = Arc::clone(self);
         OwnedTask::spawn(async move {
             let mut cursor = Cursor::default();
+            let mut cleanup = Cleanup::default();
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                let outcome = registry.retire_next(&mut cursor).await;
+                let outcome = registry.retire_next(&mut cursor, &mut cleanup).await;
                 if let Err(error) = outcome {
                     log::report(&crate::platform_db::PlatformDatabaseFailed {
                         error: error.to_string(),
@@ -157,7 +159,7 @@ impl Registry {
         })
     }
 
-    async fn retire_next(&self, cursor: &mut Cursor) -> Result<(), DbError> {
+    async fn retire_next(&self, cursor: &mut Cursor, cleanup: &mut Cleanup) -> Result<(), DbError> {
         let next = self
             .database
             .pool()
@@ -202,13 +204,13 @@ impl Registry {
         if expired.provisioned {
             self.own.retire(&expired.name, expired.id).await?;
         }
-        self.quarantine(&expired).await
+        self.quarantine(&expired, cleanup).await
     }
 
     /// Keep linked records under a spelling no Application can have. Each
     /// full batch commits separately. The name is released only in the last
     /// transaction, after the database and the last Version are gone.
-    async fn quarantine(&self, expired: &Expired) -> Result<(), DbError> {
+    async fn quarantine(&self, expired: &Expired, cleanup: &mut Cleanup) -> Result<(), DbError> {
         self.database
             .pool()
             .run(async |client: &mut Client| {
@@ -223,7 +225,13 @@ impl Registry {
                 if locked.is_none() {
                     return Ok(());
                 }
-                if expired.remove_versions(&tx).await? == Batch::Full {
+                // Commit even the last Version deletion before touching
+                // files: a rollback cannot bring back a Version's receipt
+                // after its repository has been removed.
+                if expired.remove_versions(&tx).await? != 0 {
+                    return tx.commit().await.map_err(DbError::from);
+                }
+                if expired.remove_git(&tx, cleanup).await? == Batch::Full {
                     return tx.commit().await.map_err(DbError::from);
                 }
                 let retired = quarantined(expired.id, &expired.name);
@@ -249,17 +257,42 @@ enum Batch {
 }
 
 impl Expired {
-    async fn remove_versions(&self, tx: &Transaction<'_>) -> Result<Batch, DbError> {
-        let removed = tx
-            .execute(
-                "DELETE FROM versions WHERE application_id = $1 AND number IN (
+    async fn remove_versions(&self, tx: &Transaction<'_>) -> Result<u64, DbError> {
+        tx.execute(
+            "DELETE FROM versions WHERE application_id = $1 AND number IN (
                     SELECT v.number FROM versions v WHERE v.application_id = $1
                     ORDER BY v.number LIMIT 32
                 )",
+            &[&self.id],
+        )
+        .await
+        .map_err(DbError::from)
+    }
+
+    async fn remove_git(
+        &self,
+        tx: &Transaction<'_>,
+        cleanup: &mut Cleanup,
+    ) -> Result<Batch, DbError> {
+        // Even a failed first push can leave a directory without a record.
+        if let Some(namespace) = super::git_namespace(tx).await?
+            && !cleanup
+                .remove(&namespace, self.id)
+                .await
+                .map_err(|_| DbError::unexpected("could not retire hosted Git repository"))?
+        {
+            return Ok(Batch::Full);
+        }
+        let removed = tx
+            .execute(
+                "DELETE FROM hosted_git_pushes WHERE application_id=$1 AND seq IN (
+                SELECT h.seq FROM hosted_git_pushes h WHERE h.application_id=$1
+                ORDER BY h.seq LIMIT 256
+            )",
                 &[&self.id],
             )
             .await?;
-        Ok(if removed == 32 {
+        Ok(if removed == 256 {
             Batch::Full
         } else {
             Batch::Drained
@@ -303,6 +336,7 @@ impl Expired {
             .execute(
                 "UPDATE applications a SET name=$2 WHERE a.id=$1
                    AND NOT EXISTS (SELECT FROM versions v WHERE v.application_id=a.id)
+                   AND NOT EXISTS (SELECT FROM hosted_git_pushes g WHERE g.application_id=a.id)
                    AND NOT EXISTS (SELECT FROM jobs j WHERE j.application=a.name)
                    AND NOT EXISTS (SELECT FROM change_history h WHERE h.application=a.name)
                    AND NOT EXISTS (SELECT FROM application_usage u WHERE u.application=a.name)

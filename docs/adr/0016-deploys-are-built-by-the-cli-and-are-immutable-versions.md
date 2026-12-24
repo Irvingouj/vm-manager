@@ -41,3 +41,25 @@ under `:<id>:<name>`, outside the Application name grammar, before making
 the original name available. These records and private files can continue
 to consume space. Neither a shared Resource nor an external repository is
 a cleanup target.
+
+## Hosted Git expiry (#52)
+
+Step 30 stores the installation's Git namespace and the push records
+referenced by Versions. Restoration preserves both. The following order
+and bounds were chosen by the agent. Commit removal of the last Version
+before reclaiming hosted source. Under the retiring Application's row
+lock, use the installation namespace and immutable id to find the bare
+repository, including work left before a first push committed. Open each
+directory component without following links. Take the same exclusive
+directory lock as a Git worker, since that worker can outlive its SQL
+session. Unlink a symlink at the repository name or inside the tree
+without visiting its target. An unsafe parent or unexpected depth keeps
+the name reserved for retry.
+
+Visit at most 256 entries and descend at most 16 levels per turn. Wait
+up to two seconds for one filesystem task; a timeout keeps its slot
+occupied until the task exits. Restart from the remaining tree and
+accept an already absent directory. Once the directory is gone, delete
+up to 256 push records for the id per turn. Check again for remaining
+records in the name release statement. A lost database reply or a
+restart at any step leaves the same id available for retry until release.

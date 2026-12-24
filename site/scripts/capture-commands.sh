@@ -9,7 +9,7 @@ OUT="$(cd "$(dirname "$0")/.." && pwd)/content/commands.md"
 sec() { printf '\n## %s\n\n' "$1"; if [ -n "${2:-}" ]; then printf '%s\n\n' "$2"; fi; }
 cmd() {
   printf '### `vibe %s`\n\n```text\n' "$*"
-  "$B" "$@" --help
+  "$B" "$@" --help | sed 's/ *$//'
   printf '```\n\n'
 }
 
@@ -28,6 +28,8 @@ cmd() {
   sec "Running it on your computer"
   cmd dev; cmd request; cmd local
   for c in operation-log change-history reset; do cmd local "$c"; done
+  sec "Hosted Git"
+  for c in clone push pushes; do cmd "$c"; done
   sec "Deploying"
   for c in deploy versions drift go-back logs delete; do cmd "$c"; done
   sec "Scheduled and background work"

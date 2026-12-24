@@ -11,7 +11,9 @@ use tokio::task::JoinSet;
 use crate::child::{self, Kept};
 use bytes::Bytes;
 
+mod cleanup;
 mod repository;
+pub(crate) use cleanup::Cleanup;
 pub(crate) use repository::Locked;
 use repository::Repository;
 

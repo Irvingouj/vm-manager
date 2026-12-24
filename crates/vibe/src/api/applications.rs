@@ -36,7 +36,7 @@ use crate::user::User;
 use crate::version_number::VersionNumber;
 
 impl Sends for super::wire::DeleteBody {
-    const FORM: &'static str = r#"{ "confirm": "<application>" }"#;
+    const FORM: &'static str = r#"{ "confirm": "application name" }"#;
 }
 
 pub(super) async fn delete<H: ApiHost>(

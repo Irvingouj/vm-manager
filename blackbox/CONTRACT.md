@@ -6024,6 +6024,61 @@ files or between ref updates. A lost commit reply never authorizes
 removing the only durable copy. All earlier pushed tips remain fetchable
 after multiple updates and restarts.
 
+### Hosted Git upgrades and retention
+
+- A fresh installation applies steps 1 through 30. From step 28 apply
+  retention (29), then hosted Git (30); from step 29 apply only 30.
+  Restart applies neither again. Preserve Versions as unverified legacy
+  commits, Contributor access, drift evidence and stored deletion deadlines.
+  A retained Application remains inaccessible until restoration.
+- Deletion blocks Git discovery, both RPCs, tool source access and push
+  history. Restore within retention reopens the same repository and audit.
+  At expiry reclaim the hosted directory and push records by immutable
+  Application id, retry after interruption, and never follow links outside
+  the installation or remove external Git data. A replacement Application
+  with the same name starts with an empty repository and audit.
+
+### External Git (development default for #201, details chosen by the agent)
+
+- At startup the installer may set `VIBE_GIT_BINDINGS` to the absolute
+  path of a private JSON file containing
+  `{"bindings":[{"application":"board","application_id":42,
+  "repository":"https://git.example.org/team/board.git",
+  "credential_file":"/run/secrets/board-git"}]}`. Use the immutable id
+  of an existing Application. The separate file holds a single external
+  Bearer token. Reject malformed, duplicate or ambiguous bindings, URL
+  userinfo, query, fragment, HTTP and invalid credentials without printing
+  secrets. Never follow redirects. Loopback HTTPS is reserved for explicit
+  isolated stand-in tests. The installer controls the complete target.
+- Persist the binding by immutable id. Reconfiguration requires a restart.
+  If a configured destination disappears, refuse publication for that id;
+  never fall back to hosted source. A stale entry for a retired id cannot
+  bind a new Application. Leave previously hosted history readable under
+  the usual gate. Reject hosted writes while externally bound.
+- For a bound Application, `vibe deploy` and `vibe push` first give exit 3
+  `source-upload-confirmation-required` with `error.confirmation` and
+  a message naming the repository, Application, selected commit, complete
+  reachable history including deleted files and other projects, and the
+  external host's control of readership. Ask the Builder. Only after that
+  approval retry with `--allow-source-upload --confirm-source <confirmation>`.
+  Require the exact destination, Application id and commit again at the
+  server. An old external confirmation must never approve a hosted upload.
+  Keep data-loss consent independent in CLI and MCP.
+- Send only the selected history over authenticated Smart HTTPS, creating
+  `refs/heads/vibe/<40 lowercase hex commit>` without overwriting another
+  ref. Re-read the advertised ref before accepting a push, including after
+  a lost reply. A retry can reuse that exact remote ref. A mismatch,
+  refusal or unverifiable outcome stops deployment without a new Version.
+  Explain that the remote may have changed when a reply is lost and that
+  a successful external push cannot be rolled back by a later deployment
+  failure. Never pass the platform credential or expose the external token
+  in arguments, Git configuration, errors, logs, Version data or tool output.
+- Record the signed-in pusher. Verify the push receipt for the current
+  binding, User, Application and commit before deployment. The Version API's
+  `source` has `status: "external"`, `repository` and `ref` identifying
+  the verified commit. Preserve the historical destination on reconfiguration.
+  Deletion, restoration and expiry never contact or modify the remote.
+
 ## Delete an Application, and restore it within the retention period (#51)
 
 The interface below was chosen by the agent. As in #51, removing the

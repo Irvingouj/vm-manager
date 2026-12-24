@@ -10,8 +10,10 @@ use std::process::Command;
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
 
-use blackbox::Vm;
-use blackbox::deploy::{AUTHOR, AUTHOR_EMAIL, BUILDERS, git_binary};
+use blackbox::deploy::{
+    AUTHOR, AUTHOR_EMAIL, BUILDERS, DEPLOY_TIMEOUT, commit_all, deploy, deploy_project, git_binary,
+    signed_in, tool_path,
+};
 use blackbox::http::{Acceptor, Request, User, read_head_lossy};
 use blackbox::people::{alice, dana};
 use blackbox::program::{Finished, run_to_exit};
@@ -19,6 +21,7 @@ use blackbox::sharing::{add, contributors_ok, remove, share_ok, user};
 use blackbox::sql::Sql;
 use blackbox::tool::{Machine, windows_in};
 use blackbox::vm::vm;
+use blackbox::{Vm, admin, assert_api_error, wait};
 use serde_json::Value;
 
 const APP: &str = "native-board";
@@ -26,7 +29,10 @@ const MAIN: &str = "HEAD:refs/heads/main";
 const LIMIT: Duration = Duration::from_secs(15);
 
 fn installation() -> Vm {
-    let vm = vm();
+    with_application(vm())
+}
+
+fn with_application(vm: Vm) -> Vm {
     vm.api_as(&dana().in_groups(&[BUILDERS]))
         .create_application(APP)
         .expect_status(201);
@@ -545,6 +551,255 @@ fn seeded(vm: &Vm) -> (Client, String) {
     client.ok(&["push", &url(vm.address()), MAIN]);
     client.tip(vm, &first);
     (client, first)
+}
+
+#[test]
+fn deletion_revokes_discovery_and_already_negotiated_transfers_until_restore() {
+    let vm = admin::start();
+    let owner = vm.api_as(&dana());
+    owner.create_application(APP).expect_status(201);
+    let (writer, first) = seeded(&vm);
+    let repo = repository(&vm);
+    writer.ok(&["switch", "--orphan", "new-root"]);
+    let last = writer.commit("last");
+    writer.ok(&["push", "--force", &url(vm.address()), MAIN]);
+    let expected = [(last.as_str(), "dana"), (first.as_str(), "dana")];
+    let before = audit(&vm, &expected);
+    writer.commit("never published");
+    let reader = Client::new(&vm, Some(&dana()));
+    reader.init();
+    let calls = [
+        (capture(&vm, &writer, "git-receive-pack"), &writer),
+        (capture(&vm, &reader, "git-upload-pack"), &reader),
+    ];
+    admin::delete(&owner, APP);
+    let hidden = |vm: &Vm| {
+        for (rpc, client) in &calls {
+            vm.api_request(&endpoint(&format!("info/refs?service={}", rpc.service)))
+                .bearer(client.credential.as_deref().unwrap())
+                .send()
+                .expect_status(404);
+            rpc.request(vm, client).send().expect_status(404);
+        }
+        assert_api_error(
+            &vm.api_as(&dana())
+                .get(&format!("/v1/applications/{APP}/pushes")),
+            404,
+            "not-found",
+        );
+    };
+    hidden(&vm);
+    let vm = vm.restart();
+    hidden(&vm);
+    admin::restore(&vm, APP);
+    let vm = vm.restart();
+    assert_eq!(repository(&vm), repo);
+    writer.tip(&vm, &last);
+    assert_eq!(audit(&vm, &expected), before);
+    fetch_from_scratch(&vm, &first, "first");
+    fetch_from_scratch(&vm, &last, "last");
+    writer.ok(&["push", &url(vm.address()), MAIN]);
+}
+
+#[test]
+fn deletion_blocks_tool_source_commands_and_restore_keeps_verified_versions() {
+    let vm = admin::start();
+    let machine = signed_in(&vm);
+    let project = deploy_project("retained-source", APP);
+    let release = || deploy(&machine, &project.dir, &["--allow-source-upload"]).ok_json();
+    let first = release();
+    project.write("note.txt", "second");
+    commit_all(&project.dir, "second");
+    let second = release();
+    let api = vm.api_as(&dana());
+    let versions = api.versions(APP);
+    assert_eq!(versions.len(), 2);
+    for (version, result) in versions.iter().zip([&first, &second]) {
+        assert_eq!(version["source"]["status"], "hosted");
+        assert!(version["source"]["receipt"].is_string());
+        assert_eq!(version["git_commit"], result["git_commit"]);
+    }
+    let before = audit(
+        &vm,
+        &[
+            (second["git_commit"].as_str().unwrap(), "dana"),
+            (first["git_commit"].as_str().unwrap(), "dana"),
+        ],
+    );
+    project.write("note.txt", "withheld");
+    commit_all(&project.dir, "withheld");
+    admin::delete(&api, APP);
+    let path = tool_path(&machine);
+    for args in [
+        &["clone", APP, "hidden", "--json"][..],
+        &["pushes", APP, "--json"],
+        &[
+            "push",
+            APP,
+            "--project",
+            project.dir.to_str().unwrap(),
+            "--allow-source-upload",
+            "--json",
+        ],
+    ] {
+        machine
+            .run_into_files(args, &[("PATH", &path)], DEPLOY_TIMEOUT)
+            .json_error(3, "not-found");
+    }
+    assert!(!machine.cwd().join("hidden/.git").exists());
+    let vm = vm.restart();
+    admin::restore(&vm, APP);
+    let vm = vm.restart();
+    assert_eq!(vm.api_as(&dana()).versions(APP), versions);
+    let fresh = signed_in(&vm);
+    assert_eq!(fresh.run(&["pushes", APP, "--json"]).ok_json(), before);
+    let path = tool_path(&fresh);
+    let cloned = fresh
+        .run_into_files(
+            &["clone", APP, "restored", "--json"],
+            &[("PATH", &path)],
+            DEPLOY_TIMEOUT,
+        )
+        .ok_json();
+    assert_eq!(cloned["git_commit"], second["git_commit"]);
+    assert_eq!(
+        fs::read_to_string(fresh.cwd().join("restored/note.txt")).unwrap(),
+        "second"
+    );
+}
+
+fn application_id(db: &Sql) -> String {
+    db.value(&format!("SELECT id FROM applications WHERE name='{APP}'"))
+        .unwrap()
+}
+
+fn push_count(db: &Sql) -> String {
+    db.value("SELECT count(*) FROM hosted_git_pushes").unwrap()
+}
+
+#[test]
+fn expiry_reclaims_only_the_deleted_id_and_reuse_cannot_fetch_its_objects() {
+    let vm = with_application(admin::start());
+    let (old, sha) = seeded(&vm);
+    let db = admin::platform_sql(&vm);
+    let id = application_id(&db);
+    let repo = repository(&vm);
+    assert_eq!(repo.file_stem().unwrap().to_str().unwrap(), id);
+    let owner = vm.api_as(&dana());
+    owner.create_application("sibling").expect_status(201);
+    let sibling = |vm: &Vm| url(vm.address()).replace(APP, "sibling");
+    let live = Client::new(&vm, Some(&dana()));
+    live.init();
+    let kept = live.commit("unrelated");
+    live.ok(&["push", &sibling(&vm), MAIN]);
+    let history = |vm: &Vm| {
+        vm.api_as(&dana())
+            .get("/v1/applications/sibling/pushes")
+            .expect_status(200)
+            .json()
+    };
+    let untouched = history(&vm);
+    assert_eq!(untouched["pushes"][0]["git_commit"], kept);
+    assert_eq!(push_count(&db), "2");
+    admin::delete(&owner, APP);
+    let vm = admin::restart_after_expiry(vm, APP);
+    let new = vm.api_as(&alice());
+    admin::create_when_free(|| new.create_application(APP));
+    assert_ne!(application_id(&db), id);
+    assert!(new.versions(APP).is_empty());
+    let replacement = Client::new(&vm, Some(&alice()));
+    replacement.init();
+    assert!(
+        replacement
+            .ok(&["ls-remote", &url(vm.address())])
+            .is_empty()
+    );
+    assert_eq!(
+        new.get(&format!("/v1/applications/{APP}/pushes"))
+            .expect_status(200)
+            .json()["pushes"],
+        serde_json::json!([])
+    );
+    replacement.denied(&["fetch", &url(vm.address()), &sha]);
+    old.denied(&["push", &url(vm.address()), MAIN]);
+    let current = replacement.commit("replacement");
+    replacement.ok(&["push", &url(vm.address()), MAIN]);
+    let vm = vm.restart();
+    replacement.tip(&vm, &current);
+    assert_eq!(
+        vm.api_as(&alice())
+            .get(&format!("/v1/applications/{APP}/pushes"))
+            .expect_status(200)
+            .json()["pushes"][0]["git_commit"],
+        current
+    );
+    assert_eq!(history(&vm), untouched);
+    assert!(live.ok(&["ls-remote", &sibling(&vm)]).contains(&kept));
+    assert_eq!(push_count(&db), "2");
+    assert_eq!(
+        fs::symlink_metadata(repo).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn expiry_removes_the_hosted_directory_without_following_links_to_external_git() {
+    let vm = with_application(admin::start());
+    let (old, sha) = seeded(&vm);
+    let repo = repository(&vm);
+    admin::delete(&vm.api_as(&dana()), APP);
+    // Only the hosted bare repository belongs to the installation. The
+    // target is the test's independent disposable working checkout.
+    std::os::unix::fs::symlink(old.repo(), repo.join("external")).unwrap();
+    let vm = admin::restart_after_expiry(vm, APP);
+    admin::create_when_free(|| vm.api_as(&alice()).create_application(APP));
+    assert_eq!(old.ok(&["rev-parse", "HEAD"]), sha);
+    old.ok(&["fsck", "--full"]);
+    assert_eq!(
+        fs::read_to_string(old.repo().join("file")).unwrap(),
+        "first"
+    );
+    assert_eq!(
+        fs::symlink_metadata(repo).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn interrupted_push_removal_retries_after_restart() {
+    let vm = with_application(admin::start());
+    let (_client, _first) = seeded(&vm);
+    let repo = repository(&vm);
+    let db = admin::platform_sql(&vm);
+    admin::delete(&vm.api_as(&dana()), APP);
+    // Sequence advances survive rollback. Kill only after seeing a real
+    // attempt to remove this repository's last durable push record.
+    db.batch(
+        "CREATE SEQUENCE cleanup_attempts;
+        CREATE FUNCTION interrupt_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM nextval('cleanup_attempts'); RAISE EXCEPTION 'fixture interruption'; END $$;
+        CREATE TRIGGER interrupt_cleanup BEFORE DELETE ON hosted_git_pushes
+        FOR EACH ROW EXECUTE FUNCTION interrupt_cleanup()",
+    );
+    let vm = admin::restart_after_expiry(vm, APP);
+    wait::until(
+        "attempt to reclaim hosted pushes",
+        LIMIT,
+        Duration::from_millis(100),
+        || db.value("SELECT last_value FROM cleanup_attempts WHERE is_called"),
+    );
+    let stopped = blackbox::storage::kill(vm);
+    assert_eq!(push_count(&db), "1");
+    db.batch("DROP FUNCTION interrupt_cleanup() CASCADE");
+    let vm = stopped.start();
+    admin::create_when_free(|| vm.api_as(&dana()).create_application(APP));
+    wait::until(
+        "retry hosted cleanup",
+        LIMIT,
+        Duration::from_millis(100),
+        || (push_count(&db) == "0" && !repo.try_exists().unwrap()).then_some(()),
+    );
+    audit(&vm, &[]);
 }
 
 #[test]
