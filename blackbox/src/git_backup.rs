@@ -353,6 +353,7 @@ pub fn assert_hosted_refused(vm: &Vm, forbidden_sha: &str) {
         format!("{base}/info/refs?service=git-upload-pack"),
         format!("{base}/info/refs?service=git-receive-pack"),
         format!("/v1/applications/{APP}/source"),
+        format!("/v1/applications/{APP}/source?commit={forbidden_sha}"),
     ] {
         let response = vm.api_request(&target).as_user(&builder).send();
         assert_api_error(&response, 503, "unavailable");

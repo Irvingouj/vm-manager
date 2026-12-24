@@ -6252,9 +6252,15 @@ unchanged on refusal. It permits all normal interrupted recovery: the
 latest committed pack may still be only in `pending`, the hidden latest
 tip may be absent, `main` may be absent or older than the latest committed
 tip, and a leftover `update-ref` `.lock` file beside a legitimate ref is
-ignored and never causes refusal. A mismatch refuses hosted Git discovery,
-transfer, publication and checkout with the usual unavailable response
-instead of serving unregistered history. The check uses bounded memory and
+ignored and never causes refusal. An existing `HEAD` must be a symbolic
+reference to `refs/heads/main`: a detached `HEAD` or one pointing at another
+branch is refused because Git advertises it separately from the checked
+refs. With committed pushes, `HEAD` must exist and have that symbolic
+value. Before the first push, an absent `HEAD` is allowed so first
+initialization can be retried after an interrupted attempt; a present
+`HEAD` must still name `refs/heads/main`. A mismatch refuses hosted Git
+discovery, transfer, publication and checkout with the usual unavailable
+response instead of serving unregistered history. The check uses bounded memory and
 batched database checks (one statement per bounded group of refs) rather
 than one query per ref. It checks ref registration, not object media, and
 does not claim to detect every database/volume mismatch. A repeated

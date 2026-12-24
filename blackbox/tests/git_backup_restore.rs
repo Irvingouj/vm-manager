@@ -9,9 +9,9 @@ use blackbox::Vm;
 use blackbox::deploy::BUILDERS;
 use blackbox::git_backup::{
     GitClient, MAIN, add_abandoned_pending_pair, assert_every_hosted_path_refused,
-    assert_hidden_markers, assert_start_refused_and_unchanged, assert_tree_unchanged, audit,
-    clone_platform, installation, installed_packs, repository, restore_store, save_store, snapshot,
-    strip_publishable_refs, volume_root,
+    assert_hidden_markers, assert_hosted_refused, assert_start_refused_and_unchanged,
+    assert_tree_unchanged, audit, clone_platform, installation, installed_packs, repository,
+    restore_store, save_store, snapshot, strip_publishable_refs, volume_root,
 };
 use blackbox::people::dana;
 use blackbox::tool::Machine;
@@ -111,6 +111,116 @@ fn first_push_database_snapshot_with_later_git_volume_is_refused_and_preserved()
     )
     .unwrap();
     assert_start_refused_and_unchanged(&earlier_options, &earlier, &first);
+}
+
+#[test]
+fn head_must_name_main_and_mismatches_refuse_without_changing_the_store() {
+    let vm = installation();
+    let client = GitClient::new(&vm, Some(&dana().in_groups(&[BUILDERS])));
+    client.init();
+    let first = client.commit("first");
+    client.ok(&["push", &client.remote(&vm), MAIN]);
+    client.tip(&vm, &first);
+
+    let platform = vm.platform().clone();
+    let options = vm.options().clone().platform(&platform);
+    drop(vm);
+    let earlier = clone_platform(&platform);
+    let earlier_options = options.clone().platform(&earlier);
+
+    // The matching installation records a second tip and keeps its objects.
+    let vm = Vm::start(&options);
+    let second = client.commit("second");
+    client.ok(&["push", &client.remote(&vm), MAIN]);
+    client.tip(&vm, &second);
+    let expected_audit = audit(&vm, &[(&second, "dana"), (&first, "dana")]);
+    drop(vm);
+
+    let scratch = Machine::new();
+    let two_pushes = scratch.root().join("after-second-push");
+    save_store(&platform, &two_pushes);
+
+    // The one-push database with the two-push store, but only refs the old
+    // database knows are published. A detached HEAD names the unregistered
+    // second commit while all publishable refs pass the registration check.
+    restore_store(&two_pushes, &earlier);
+    let earlier_repo = repository(&earlier);
+    fs::remove_file(earlier_repo.join("refs/vibe/tips").join(&second)).unwrap();
+    fs::write(earlier_repo.join("refs/heads/main"), format!("{first}\n")).unwrap();
+    fs::write(earlier_repo.join("HEAD"), format!("{second}\n")).unwrap();
+    add_abandoned_pending_pair(&earlier_repo);
+    let store = volume_root(&earlier);
+    let before = snapshot(&store);
+    assert_hidden_markers(&before);
+    assert_eq!(
+        fs::read_to_string(earlier_repo.join("HEAD"))
+            .unwrap()
+            .trim(),
+        second
+    );
+
+    let vm = Vm::start(&earlier_options);
+    assert_every_hosted_path_refused(&vm, &second);
+    drop(vm);
+    assert_tree_unchanged(
+        &before,
+        &snapshot(&store),
+        "a detached HEAD naming an unregistered commit",
+    );
+    assert_eq!(
+        fs::read_to_string(earlier_repo.join("HEAD"))
+            .unwrap()
+            .trim(),
+        second
+    );
+
+    // The matching newer database must also refuse an existing detached HEAD
+    // rather than advertising it through Git.
+    restore_store(&store, &platform);
+    let matched_repo = repository(&platform);
+    let matched_before = snapshot(&volume_root(&platform));
+    let vm = Vm::start(&options);
+    assert_hosted_refused(&vm, &second);
+    drop(vm);
+    assert_tree_unchanged(
+        &matched_before,
+        &snapshot(&volume_root(&platform)),
+        "a detached HEAD on the matching database",
+    );
+
+    // Repairing HEAD to the symbolic main reference lets the matching
+    // database recover its committed latest refs and serve both tips.
+    fs::write(matched_repo.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let vm = Vm::start(&options);
+    client.tip(&vm, &second);
+    assert_eq!(
+        fs::read_to_string(matched_repo.join("refs/heads/main"))
+            .unwrap()
+            .trim(),
+        second
+    );
+    assert_eq!(
+        fs::read_to_string(matched_repo.join("refs/vibe/tips").join(&second))
+            .unwrap()
+            .trim(),
+        second
+    );
+    let builder = dana().in_groups(&[BUILDERS]);
+    GitClient::fetch_from_scratch(&vm, &builder, &first, "first");
+    GitClient::fetch_from_scratch(&vm, &builder, &second, "second");
+    assert_eq!(
+        audit(&vm, &[(&second, "dana"), (&first, "dana")]),
+        expected_audit
+    );
+    drop(vm);
+
+    // A symbolic HEAD pointing at another branch is refused as well.
+    restore_store(&two_pushes, &earlier);
+    let earlier_repo = repository(&earlier);
+    fs::remove_file(earlier_repo.join("refs/vibe/tips").join(&second)).unwrap();
+    fs::write(earlier_repo.join("refs/heads/main"), format!("{first}\n")).unwrap();
+    fs::write(earlier_repo.join("HEAD"), "ref: refs/heads/other\n").unwrap();
+    assert_start_refused_and_unchanged(&earlier_options, &earlier, &second);
 }
 
 #[test]
