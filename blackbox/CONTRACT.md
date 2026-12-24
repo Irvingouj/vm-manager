@@ -3028,6 +3028,41 @@ A second kind of Resource: a named place of files (ADR 0019). A Platform adminis
 
 This section builds on "Serving", "The platform's API", "Resources and Grants", "Who is allowed", "The Operation log", "The SDK", "The tool", "Pulling a Resource's structure", "A project", "Deploying", the two sections of the local loop, "The Dashboard", "What Platform administrators see and stop" and "Installing".
 
+### Private files (Application and User Storage, #178)
+
+The product owner chose both scopes. As with `ownDb()`, the SDK exposes
+`ctx.app().ownStorage()` and `ctx.user().ownStorage()` without arguments.
+Both return the writable Storage interface (`put`, `head`, `get`, `serve`,
+`list`, `delete`) described below. No Manifest Resource, pull, registration
+or Grant is needed. Existing shared calls and their refusals do not change.
+
+- Application files belong to one Application across Versions. Its code
+  decides which Users may use them. User files belong to the pair of that
+  Application and the current User, not their session or Group. The host
+  selects both identities from the live request or authorized Job, never
+  from a guest-supplied owner, path or Resource. An Application handle
+  cannot enumerate or address the User namespaces. There is no fallback.
+  The same key in two scopes, two Applications, two Users and a shared
+  Resource is independent. List cursors are bound to the namespace.
+- Reuse the streaming, key, metadata, conditional and ranged read rules,
+  atomic replacement, file and operation limits, cancellations and disk
+  quota errors below. Account for all scopes on the configured filesystem;
+  the 5 GiB bound is per file, not a reservation or a separate disk per User.
+  Write the usual Operation log entry before file access, with the actual
+  User, Application, `actor` (`application` or `user`), `storage.*` operation,
+  null Resource and `own_database` false. No file contents or host paths.
+- Provision private namespaces automatically inside a reserved subtree of
+  the storage root, outside all registrable directories. No links, traversal
+  or collisions with existing Resources. An absent or unusable installation
+  root fails the file call (`unavailable`), never silently switches
+  to shared Storage or affects unrelated calls. Local runs need no pulls
+  and use only project-local state. Do not register private files as Resources.
+- A delete removes only that key in that namespace. Disabling, deploying,
+  going back and restarting do not delete files. Local reset clears the
+  project's private files along with local data, never installed data.
+  Back up and restore the whole storage root, including hidden entries and
+  extended attributes, together with the databases and installation key.
+
 ### The storage root
 
 ```
