@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::http::Response;
 use crate::local::{BUILDER, Local, OUTSIDER, Requested};
 use crate::program::manifest_dir;
 use crate::project::new_project_in_repository;
@@ -81,9 +82,25 @@ const REFERENCE_OWNED: [&str; 13] = [
     README,
 ];
 
+/// The reference-owned files that are sources rather than the output of
+/// `vibe pull` and `vibe generate`: copied into a project made by `vibe new`
+/// before the real pull and generate run, so that the walk performs those
+/// commands rather than copying their results.
+const REFERENCE_SOURCES: [&str; 5] = [MANIFEST_TS, SCHEMA_TS, INDEX_TS, SHARED_ROWS, OWN_ROWS];
+
 /// The fixed allowlist of the committed reference overlay, sorted.
 pub fn reference_owned_files() -> Vec<String> {
     let mut files: Vec<String> = REFERENCE_OWNED
+        .iter()
+        .map(|file| (*file).to_owned())
+        .collect();
+    files.sort();
+    files
+}
+
+/// The fixed allowlist of reference sources, sorted.
+pub fn reference_source_files() -> Vec<String> {
+    let mut files: Vec<String> = REFERENCE_SOURCES
         .iter()
         .map(|file| (*file).to_owned())
         .collect();
@@ -123,9 +140,23 @@ pub fn read_fixture(relative: &str) -> String {
 /// `project_dir`, creating their parent folders. `project_dir` is a project
 /// already made by the real `vibe new incident-board`.
 pub fn copy_reference_overlay(project_dir: &Path) {
+    copy_reference_files(project_dir, &REFERENCE_OWNED);
+}
+
+/// Copies only the reference Application's sources and local test rows into
+/// `project_dir`, a project already made by the real `vibe new incident-board`.
+/// The pulled Resource output, `vibe.dev.json` and the generated migration are
+/// left for the real `vibe pull` and `vibe generate` commands to write.
+pub fn copy_reference_sources(project_dir: &Path) {
+    copy_reference_files(project_dir, &REFERENCE_SOURCES);
+}
+
+fn copy_reference_files(project_dir: &Path, files: &[&str]) {
     let fixture = require_fixture();
-    for relative in reference_owned_files() {
-        let from = fixture.join(&relative);
+    let mut sorted = files.to_vec();
+    sorted.sort_unstable();
+    for relative in sorted {
+        let from = fixture.join(relative);
         let meta = fs::symlink_metadata(&from).unwrap_or_else(|e| {
             panic!("expected the reference-owned file {}: {e}", from.display())
         });
@@ -134,7 +165,7 @@ pub fn copy_reference_overlay(project_dir: &Path) {
             "expected the reference-owned {relative} to be a regular file, got {}",
             from.display()
         );
-        let to = project_dir.join(&relative);
+        let to = project_dir.join(relative);
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)
                 .unwrap_or_else(|e| panic!("cannot make {}: {e}", parent.display()));
@@ -158,6 +189,135 @@ pub fn materialize(machine: &Machine) -> TempProject {
     let project = new_project_in_repository(machine, APPLICATION);
     copy_reference_overlay(&project.dir);
     project
+}
+
+/// Fails unless the pulled Resource output and `vibe.dev.json` in `project_dir`
+/// are byte for byte what the committed fixture holds, as the real `vibe pull
+/// devops` wrote them.
+pub fn assert_pulled_matches_fixture(project_dir: &Path) {
+    let fixture = require_fixture();
+    for relative in [PULLED_SCHEMA, PULLED_INDEX, PULLED_STANDIN, DEV_JSON] {
+        let expected = fs::read(fixture.join(relative)).unwrap_or_else(|e| {
+            panic!(
+                "cannot read {} of the reference fixture: {e}",
+                fixture.join(relative).display()
+            )
+        });
+        let path = project_dir.join(relative);
+        let made = fs::read(&path)
+            .unwrap_or_else(|e| panic!("cannot read {} of the project: {e}", path.display()));
+        assert_eq!(
+            made, expected,
+            "expected {relative} of the project to be what the real `vibe pull {RESOURCE}` wrote, as the committed fixture holds it"
+        );
+    }
+}
+
+/// Fails unless the generated migration, snapshot and journal in `project_dir`
+/// are what `vibe generate --name notes` wrote, as the committed fixture holds
+/// them; only drizzle-kit's random snapshot id and journal `when` are normalised.
+pub fn assert_generated_migration_matches_fixture(project_dir: &Path) {
+    let fixture = require_fixture();
+    let fixture_sql = fs::read(fixture.join(MIGRATION_SQL)).unwrap_or_else(|e| {
+        panic!(
+            "cannot read {} of the reference fixture: {e}",
+            MIGRATION_SQL
+        )
+    });
+    let project_sql = fs::read(project_dir.join(MIGRATION_SQL))
+        .unwrap_or_else(|e| panic!("cannot read {} of the project: {e}", MIGRATION_SQL));
+    assert_eq!(
+        project_sql, fixture_sql,
+        "expected {MIGRATION_SQL} of the project to be what `vibe generate --name {MIGRATION_NAME}` wrote, as the committed fixture holds it"
+    );
+    let (fixture_snapshot, fixture_id) = normalized_snapshot(&fixture.join(MIGRATION_SNAPSHOT));
+    let (project_snapshot, project_id) = normalized_snapshot(&project_dir.join(MIGRATION_SNAPSHOT));
+    assert_eq!(
+        fixture_snapshot["prevId"],
+        json!("00000000-0000-0000-0000-000000000000"),
+        "the harness's own check: expected the fixture's first snapshot prevId"
+    );
+    assert_ne!(
+        fixture_id, project_id,
+        "expected drizzle-kit to make a fresh random snapshot id on each generation"
+    );
+    assert_eq!(
+        project_snapshot, fixture_snapshot,
+        "expected {MIGRATION_SNAPSHOT} of the project to be what `vibe generate` wrote, as the committed fixture holds it"
+    );
+    assert_eq!(
+        normalized_journal(&project_dir.join(MIGRATION_JOURNAL)),
+        normalized_journal(&fixture.join(MIGRATION_JOURNAL)),
+        "expected {MIGRATION_JOURNAL} of the project to be what `vibe generate` wrote, as the committed fixture holds it"
+    );
+}
+
+fn assert_uuid(text: &str, context: &str) {
+    let bytes = text.as_bytes();
+    assert_eq!(bytes.len(), 36, "{context}: expected a UUID, got {text:?}");
+    for (index, byte) in bytes.iter().enumerate() {
+        if [8, 13, 18, 23].contains(&index) {
+            assert_eq!(*byte, b'-', "{context}: expected a UUID, got {text:?}");
+        } else {
+            assert!(
+                byte.is_ascii_hexdigit(),
+                "{context}: expected a UUID, got {text:?}"
+            );
+        }
+    }
+}
+
+fn normalized_snapshot(path: &Path) -> (Value, String) {
+    let text =
+        fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    let mut value: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("{} is not JSON: {e}", path.display()));
+    let object = value
+        .as_object_mut()
+        .unwrap_or_else(|| panic!("{} is not a JSON object", path.display()));
+    let id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("{} has no snapshot `id` string", path.display()))
+        .to_owned();
+    assert_uuid(&id, &format!("{} snapshot `id`", path.display()));
+    let prev_id = object
+        .get("prevId")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("{} has no snapshot `prevId` string", path.display()));
+    assert_uuid(prev_id, &format!("{} snapshot `prevId`", path.display()));
+    object.remove("id");
+    (value, id)
+}
+
+fn normalized_journal(path: &Path) -> Value {
+    let text =
+        fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    let mut value: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("{} is not JSON: {e}", path.display()));
+    let entries = value["entries"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("{} has no journal `entries` array", path.display()));
+    for entry in entries {
+        let object = entry
+            .as_object_mut()
+            .unwrap_or_else(|| panic!("{} journal entry is not an object", path.display()));
+        let when = object
+            .remove("when")
+            .unwrap_or_else(|| panic!("{} journal entry has no `when` field", path.display()));
+        let millis = when.as_u64().unwrap_or_else(|| {
+            panic!(
+                "{} journal `when` is not whole Unix milliseconds: {when}",
+                path.display()
+            )
+        });
+        assert!(
+            (1_000_000_000_000..10_000_000_000_000).contains(&millis),
+            "{} journal `when` is not a Unix millisecond timestamp: {millis}",
+            path.display()
+        );
+    }
+    value
 }
 
 /// What `node sdk/tooling/main.js manifest <project>` prints: the Manifest
@@ -323,6 +483,33 @@ pub fn assert_json_response(requested: &Requested, status: u64, context: &str) {
         "{context}: expected a JSON content type, got {content_type:?}\n{}",
         requested.describe()
     );
+}
+
+/// Fails unless `response` has this status and a JSON content type.
+pub fn assert_http_json_response(response: &Response, status: u16, context: &str) {
+    assert_eq!(
+        response.status,
+        status,
+        "{context}: expected status {status}\n{}",
+        response.describe()
+    );
+    let content_type = response.headers_named("content-type");
+    let json = content_type
+        .iter()
+        .any(|value| value.to_ascii_lowercase().starts_with("application/json"));
+    assert!(
+        json,
+        "{context}: expected a JSON content type, got {content_type:?}\n{}",
+        response.describe()
+    );
+}
+
+/// Fails unless `response` has this status, a JSON content type and a body
+/// that is `{ "incidents": [ ... ] }`; returns the incidents.
+pub fn assert_http_incidents(response: &Response, status: u16, context: &str) -> Vec<Value> {
+    assert_http_json_response(response, status, context);
+    let body = response.json();
+    assert_incidents_body(&body, context).to_vec()
 }
 
 /// Fails unless `body` is `{ "incidents": [ ... ] }` with each incident an
@@ -507,6 +694,34 @@ pub fn assert_note_history(body: &Value, user: &str, original: &str, updated: &s
     assert!(
         changed.iter().any(|column| column.as_str() == Some("body")),
         "{context}: expected the update's changed list to name body, got {update}"
+    );
+}
+
+/// As [`assert_note_history`], and also fails unless the insert and update
+/// changes carry the exact originating request ids that created and updated
+/// the note.
+pub fn assert_note_history_with_requests(
+    body: &Value,
+    user: &str,
+    original: &str,
+    updated: &str,
+    insert_request: &str,
+    update_request: &str,
+    context: &str,
+) {
+    assert_note_history(body, user, original, updated, context);
+    let changes = body.as_array().unwrap_or_else(|| {
+        panic!("{context}: expected the SDK's Change history as a JSON array, got {body}")
+    });
+    assert_eq!(
+        changes[1]["request"].as_str(),
+        Some(insert_request),
+        "{context}: expected the insert change's request to be the create response's request id {insert_request:?}, got {changes:#?}"
+    );
+    assert_eq!(
+        changes[0]["request"].as_str(),
+        Some(update_request),
+        "{context}: expected the update change's request to be the update response's request id {update_request:?}, got {changes:#?}"
     );
 }
 

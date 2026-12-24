@@ -98,6 +98,119 @@ pub fn words_run(machine: &Machine, args: &[&str]) -> Run {
     admin_run(machine, args, Printed::Words)
 }
 
+/// One page of the Operation log through the signed-in tool as a Platform
+/// administrator: `vibe admin operation-log <filters> --limit <limit>
+/// [--before <before>] --json`. Fails the test unless the tool ends with `0`
+/// and answers exactly `{ "entries": [ ... ], "earlier": <id> | null }`;
+/// returns the page.
+pub fn tool_operation_log_page(
+    machine: &Machine,
+    filters: &[&str],
+    before: Option<u64>,
+    limit: u32,
+) -> Value {
+    let mut args = vec!["operation-log"];
+    args.extend_from_slice(filters);
+    args.push("--limit");
+    let limit_text = limit.to_string();
+    args.push(&limit_text);
+    let before_text = before.map(|id| id.to_string());
+    if let Some(text) = &before_text {
+        args.push("--before");
+        args.push(text);
+    }
+    let run = json_run(machine, &args);
+    let body = run.ok_json();
+    let mut keys: Vec<&str> = body
+        .as_object()
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["earlier", "entries"],
+        "expected one page of the Operation log, got\n{}",
+        run.describe()
+    );
+    let entries = body["entries"].as_array().unwrap_or_else(|| {
+        panic!(
+            "expected `entries` an array from `vibe admin operation-log`\n{}",
+            run.describe()
+        )
+    });
+    for entry in entries {
+        assert!(
+            entry["id"].is_u64(),
+            "expected each Operation log entry to have a numeric `id`, got {entry}\n{}",
+            run.describe()
+        );
+    }
+    assert!(
+        body["earlier"].is_null() || body["earlier"].as_u64().is_some_and(|earlier| earlier > 0),
+        "expected `earlier` a positive id or null, got {}\n{}",
+        body["earlier"],
+        run.describe()
+    );
+    body
+}
+
+/// Every Operation log entry the signed-in machine can read through `vibe
+/// admin operation-log <filters> --json`, paged by `--before` in pages of at
+/// most `limit` (1 to 1000), as the API answers them: oldest first. Bounded to
+/// 100,000 entries (at most 100 pages of 1000; more is a test failure).
+pub fn tool_operation_log(machine: &Machine, filters: &[&str], limit: u32) -> Vec<Value> {
+    assert!(
+        (1..=1000).contains(&limit),
+        "the Operation log limit must be 1 to 1000, got {limit}"
+    );
+    let max_pages = usize::try_from(100_000 / limit).unwrap_or(100);
+    let mut pages: Vec<Vec<Value>> = Vec::new();
+    let mut before = None;
+    for _ in 0..max_pages {
+        let page = tool_operation_log_page(machine, filters, before, limit);
+        let entries: Vec<Value> = page["entries"].as_array().cloned().unwrap_or_default();
+        let ids: Vec<u64> = entries
+            .iter()
+            .map(|entry| entry["id"].as_u64().unwrap_or_default())
+            .collect();
+        assert!(
+            ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "expected each page of the Operation log oldest first by increasing id, got {ids:?}"
+        );
+        let earlier = page["earlier"].as_u64();
+        if let Some(earlier) = earlier {
+            assert!(
+                !entries.is_empty(),
+                "the Operation log answered `earlier` {earlier} with no entries"
+            );
+            assert!(
+                earlier <= ids.first().copied().unwrap_or(u64::MAX),
+                "expected `earlier` {earlier} to be the first answered id or older, got {ids:?}"
+            );
+        }
+        pages.push(entries);
+        before = earlier;
+        if before.is_none() {
+            break;
+        }
+    }
+    assert!(
+        before.is_none(),
+        "expected at most {max_pages} pages of {limit} Operation log entries to reach the oldest"
+    );
+    pages.reverse();
+    let all: Vec<Value> = pages.into_iter().flatten().collect();
+    let ids: Vec<u64> = all
+        .iter()
+        .map(|entry| entry["id"].as_u64().unwrap_or_default())
+        .collect();
+    assert!(
+        ids.windows(2).all(|pair| pair[0] < pair[1]),
+        "expected the pages oldest first to give every Operation log entry once in increasing id order, got {ids:?}"
+    );
+    all
+}
+
 /// How long the contract gives a counted request to show in `usage`.
 pub const USAGE_PROMISED: Duration = Duration::from_secs(15);
 
