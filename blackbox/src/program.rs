@@ -137,9 +137,18 @@ where
 
 /// Runs `command` with no input until it exits, at most `timeout`, keeping
 /// a bounded amount of its output.
-pub fn run_to_exit(mut command: Command, timeout: Duration) -> Result<Finished, String> {
+pub fn run_to_exit(command: Command, timeout: Duration) -> Result<Finished, String> {
+    run_with_input(command, Stdio::null(), timeout)
+}
+
+/// As `run_to_exit`, with a fixture file as standard input.
+pub fn run_with_input(
+    mut command: Command,
+    input: Stdio,
+    timeout: Duration,
+) -> Result<Finished, String> {
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

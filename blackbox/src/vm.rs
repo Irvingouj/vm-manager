@@ -100,6 +100,7 @@ pub struct VmOptions {
     extra_args: Vec<String>,
     /// Environment variables the program is started with.
     env: Vec<EnvVar>,
+    clear_environment: bool,
     /// The program is started with no `VIBE_SECRET_KEY` at all, not even
     /// [`TEST_SECRET_KEY`].
     no_secret_key: bool,
@@ -167,6 +168,7 @@ impl Default for VmOptions {
             listen: None,
             extra_args: Vec::new(),
             env: Vec::new(),
+            clear_environment: false,
             no_secret_key: false,
             memory_cap_mib: None,
             own_process_group: false,
@@ -177,6 +179,13 @@ impl Default for VmOptions {
 }
 
 impl VmOptions {
+    /// Inherit no ambient configuration (including Git helpers and proxies).
+    #[must_use]
+    pub fn clear_environment(mut self) -> Self {
+        self.clear_environment = true;
+        self
+    }
+
     /// A fresh platform database, no Applications, the stand-in sign-in off.
     pub fn new() -> Self {
         Self::default()
@@ -616,6 +625,18 @@ impl Vm {
             args.join(" ")
         );
         let mut command = Command::new(vm_binary());
+        if options.clear_environment {
+            command.env_clear();
+        }
+        // A mount-loss test can select another existing directory, but it
+        // must still belong to this disposable platform.
+        if let Some(other) = options.env_value("XDG_DATA_HOME") {
+            assert!(
+                std::fs::canonicalize(other)
+                    .unwrap()
+                    .starts_with(platform.data_home().canonicalize().unwrap())
+            );
+        }
         command
             .args(&args)
             .env("VIBE_DATABASE_URL", platform.url())
@@ -623,8 +644,8 @@ impl Vm {
             .env_remove("VIBE_SECRET_KEY")
             .env_remove("VIBE_SETUP_CREDENTIAL")
             .envs(options.secret_key_value().map(|key| (SECRET_KEY_NAME, key)))
-            .envs(options.env.iter().map(|e| (&e.name, &e.value)))
             .env("XDG_DATA_HOME", platform.data_home())
+            .envs(options.env.iter().map(|e| (&e.name, &e.value)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());

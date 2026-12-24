@@ -67,6 +67,8 @@ Local stand-ins start empty with the real structure. Keep test SQL in `test-rows
 
 Run `vibe check`, fix errors, explain warnings and commit everything needed. Confirm the tool version before `vibe sdk update`. **Ask the Builder before `vibe deploy`**: it publishes the commit immediately.
 
+Before each `vibe deploy` or `vibe push`, show the Builder the installation, Application and commit. Ask for explicit approval to upload the entire reachable Git history, including deleted files and files outside the project directory. All Contributors can read hosted source. Only after approval add `--allow-source-upload`. For external Git, show the exact repository first: the external host controls access and a push can survive a failed deployment. After approval for that repository and commit, also pass `--confirm-source` with the returned confirmation. Ask separately for `--allow-data-loss`; neither approval covers the other.
+
 ## Visibility and recovery
 
 A new Application is visible to Contributors only until shared. Confirm recipients before `vibe share <name>`; always ask the Builder before sharing with everyone. `vibe unshare <name>` revokes sharing. `vibe contributors add <name>` grants deployment and sharing rights; get explicit approval.

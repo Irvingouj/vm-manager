@@ -22,6 +22,14 @@ For contribution to be real, the source has to be somewhere every Contributor's 
 
 ## Hosted source implementation (2026-12-24, chosen by the agent)
 
+Probe `git --no-lazy-fetch` under the same limits as a push. This global
+option is absent in [Git 2.44](https://github.com/git/git/blob/v2.44.0/git.c)
+and parsed in [Git 2.45](https://github.com/git/git/blob/v2.45.0/git.c).
+The image build checks the installed Debian Git package and the actual
+option. The CLI checks the installation separately: `Vibe-Source: 1` on
+the signed-in Resource list must be present before deployment can create
+an Application. Release numbers alone do not establish this capability.
+
 The tool uses its signed-in API connection to send a self-contained Git
 pack. Git receives no platform credential. The tool selects one committed
 HEAD, even for a project below the repository root. It asks for the
@@ -42,14 +50,27 @@ Keep one private bare repository per immutable Application id under
 `$XDG_DATA_HOME/vibe/git/<installation namespace>/<id>.git` (default
 `$HOME/.local/share/vibe/git/...`). Postgres keeps the random namespace.
 All servers for one installation must share the same durable filesystem
-with locks, hard links and directory sync. Back it up together with the
-database while writers are stopped. Missing storage for a recorded history
-fails closed. Do not write refs or run maintenance outside the platform.
+with locks, hard links and directory sync. Stop writers and back up the
+whole `vibe/git` tree together with Postgres. Include the hidden identity
+files in the root, namespace and each bare repository. Restore that same
+snapshot as a unit. If a mount disappears or the data home changes, restore
+the original store before retrying. Never manufacture replacement markers,
+write refs or run maintenance outside the platform.
 
 ### Concurrency and recovery
 
 1. Commit the installation namespace separately before touching the
-   filesystem. Even a rolled-back first push will reuse that directory.
+   filesystem. The binding protocol chosen by the agent uses scope zero
+   in `hosted_git_store` for the installation and a positive immutable
+   Application id for each repository. On first use, sync empty regular
+   files named `.vibe-root-<namespace>`, `.vibe-namespace-<namespace>`
+   and `.vibe-owner-<namespace>-<id>` in their respective directories.
+   Commit the binding before starting Git. Even a rolled-back first push
+   will reuse that directory. Open each component without following links
+   and verify all three identities before each repository operation.
+   Never create a bound directory or marker again. The storage is private
+   to the platform; the markers detect misplaced mounts and directories,
+   and assume the installer protects them from deliberate rewriting.
    Lock the Application row, recheck standing and take an exclusive
    filesystem lock before reading the latest push in a fresh statement.
    If the SQL connection was lost before acquiring the filesystem lock,
@@ -127,3 +148,54 @@ each have a 15 second timeout, subject to the shorter database deadline.
 On Linux `prlimit` also caps address space at
 512 MiB, single files at 64 MiB and CPU time at 10 seconds per process.
 The Linux installation needs Git and `/usr/bin/prlimit`.
+
+## External Git publication (2026-12-24, details chosen by the agent)
+
+The installer can select one existing Application by immutable id and name.
+Supply `VIBE_GIT_BINDINGS` as the absolute path of an installer-owned JSON
+file mounted read-only for the server. For example:
+
+```json
+{"bindings":[{"application":"board","application_id":42,
+  "repository":"https://git.example.org/team/board.git",
+  "credential_file":"/run/secrets/board-git"}]}
+```
+
+Look up the id in the installation database with
+`SELECT id FROM applications WHERE name = 'board' AND expires_at IS NULL`.
+Use a distinct repository per Application. Give the installation a separate,
+repository-scoped Bearer token that can advertise and create refs. Put it
+alone on one line in the absolute `credential_file`. Keep both regular files
+private (0400 or 0600), outside projects, with no symlink at either leaf.
+Use the same files on every server. Stop writers and restart all servers to
+change settings or rotate the token. The platform reads at most 1 MiB of
+JSON, 256 bindings and 8 KiB per token, with one extra byte to detect overflow.
+
+Use a canonical HTTPS URL (up to 2048 bytes, lowercase host and a path of
+nonempty segments containing ASCII letters, digits, `-._~`). No userinfo,
+query, fragment, redirects, proxy settings or Git credential helpers. Trust
+comes from the installation's HTTPS roots, including `VIBE_CA_FILE`. Only
+isolated stand-in tests can use loopback, and those tests are restricted to
+loopback. Use a server supporting Smart HTTP v0, SHA-1 and `report-status`.
+Protect `refs/heads/vibe/*` against changes and deletion on the external
+host. Its administrators control readership, retention and backups.
+
+Startup serializes binding changes with publication under the Application
+lock. Removing a destination disables publication. Reinstating it or changing
+its URL creates a fresh generation. The confirmation covers this generation,
+the URL, Application id, User and commit. It identifies the approved upload;
+Contributor authorization is checked separately. An external publication
+requires a fresh offline verification and repack in a temporary repository.
+The installation sends only this pack, using a dedicated HTTPS connection
+per call. Each call has a three-second deadline and a 1 MiB response limit.
+A create-only update of `refs/heads/vibe/<commit>` is followed by a fresh
+advertisement even after a lost reply. A retry can reuse a matching ref.
+A conflicting ref, refusal or uncertain readback stops deployment.
+
+The push records its repository and generation alongside its receipt. Check
+that generation before migrations and under the Version write lock. Historical
+Versions still identify their original destination. A successful remote write
+can survive a lost reply, a local rollback, a permission change or a later
+migration failure. Retention only removes local data. Original hosted history
+remains available to Contributors until expiry; native hosted writes stop
+once a binding exists. A replacement Application starts with hosted Git.

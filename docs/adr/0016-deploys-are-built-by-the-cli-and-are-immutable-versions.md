@@ -52,14 +52,22 @@ lock, use the installation namespace and immutable id to find the bare
 repository, including work left before a first push committed. Open each
 directory component without following links. Take the same exclusive
 directory lock as a Git worker, since that worker can outlive its SQL
-session. Unlink a symlink at the repository name or inside the tree
-without visiting its target. An unsafe parent or unexpected depth keeps
-the name reserved for retry.
+session. Check the root, namespace and repository identities from
+[ADR 0007](0007-applications-belong-to-the-company.md). A symlink in
+place of a directory or marker fails this check. Unlink links inside
+the repository without visiting their targets. A missing or substituted
+store, an unrecognized repository or unexpected depth keeps the name
+and push records reserved for retry. Applications with neither a hosted
+binding nor a hosted push can expire without the mount.
 
 Visit at most 256 entries and descend at most 16 levels per turn. Wait
 up to two seconds for one filesystem task; a timeout keeps its slot
-occupied until the task exits. Restart from the remaining tree and
-accept an already absent directory. Once the directory is gone, delete
-up to 256 push records for the id per turn. Check again for remaining
+occupied until the task exits. Keep the ownership marker across batches.
+When only that marker remains, sync the directory and commit `drained`
+in the Application's storage row. Only a later turn with that evidence
+can unlink the marker and remove the empty directory, or accept its
+absence after an interruption. Sync the namespace before deleting up
+to 256 push records for the id per turn. Verify the store again on each
+retry and remove the binding with the last batch. Check again for remaining
 records in the name release statement. A lost database reply or a
 restart at any step leaves the same id available for retry until release.

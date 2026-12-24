@@ -371,6 +371,12 @@ pub fn restore(vm: &Vm, name: &str) {
 pub fn expire_and_restart(vm: Vm, name: &str) -> Vm {
     let sql = platform_sql(&vm);
     let stopped = crate::storage::kill(vm);
+    expire(&sql, name);
+    stopped.start()
+}
+
+/// Move just this Application's deadline while its disposable VM is stopped.
+pub fn expire(sql: &Sql, name: &str) {
     // A schema keeping both instants may enforce their order or distance.
     let deletion_time = if sql
         .value(
@@ -390,7 +396,6 @@ pub fn expire_and_restart(vm: Vm, name: &str) -> Vm {
         literal(name)
     ));
     assert_eq!(changed.len(), 1);
-    stopped.start()
 }
 
 pub fn restart_after_expiry(vm: Vm, name: &str) -> Vm {
@@ -425,6 +430,7 @@ pub fn revert_hosted_git_step(sql: &Sql) {
     sql.batch(
         "BEGIN;
          ALTER TABLE versions DROP COLUMN hosted_receipt;
+         DROP TABLE external_git_bindings;
          DROP TABLE hosted_git_pushes;
          DROP TABLE hosted_git_store;
          DELETE FROM structure_steps WHERE number=30;

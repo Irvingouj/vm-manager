@@ -6037,6 +6037,16 @@ after multiple updates and restarts.
   Application id, retry after interruption, and never follow links outside
   the installation or remove external Git data. A replacement Application
   with the same name starts with an empty repository and audit.
+- Persist an installation-specific identity on the hosted storage root
+  and in Postgres. A missing, substituted or unrecognized root (including
+  after changing `XDG_DATA_HOME`) cannot be treated as completed cleanup.
+  Preserve the reserved name and push records. Resume only when the
+  original store is available again. A missing repository on an otherwise
+  valid store must be distinguishable from a completed removal whose SQL
+  acknowledgement was lost. Never infer success from absence alone.
+  Recovery must work across restarts between bounded batches of Versions,
+  hosted files and push records, even for one Application exceeding all
+  three batch sizes. Back up and restore the root identity with the store.
 
 ### External Git (development default for #201, details chosen by the agent)
 
@@ -6078,6 +6088,46 @@ after multiple updates and restarts.
   `source` has `status: "external"`, `repository` and `ref` identifying
   the verified commit. Preserve the historical destination on reconfiguration.
   Deletion, restoration and expiry never contact or modify the remote.
+
+### Installing hosted Git (chosen by the agent)
+
+- Keep the numeric non-root user, read-only root filesystem, dropped
+  capabilities and `no-new-privileges`. The runtime image includes Git,
+  its required local helpers and libraries, and `/usr/bin/prlimit`.
+  No shell, remote helper or package manager is required at runtime.
+- Superseding the previous mount counts and no-tmpfs rule, Compose adds
+  the persistent named volume `git-data` at `/var/lib/vibe/git-data`,
+  writable by 65532:65532 and set as `XDG_DATA_HOME`. Keep this volume
+  with either Postgres choice and either HTTPS configuration. Keep the
+  Storage Resource mount separate. Mount `/tmp` as a 256 MiB tmpfs for
+  `TMPDIR`, with `noexec,nosuid,nodev` and private writable access for
+  the image user. Never put durable objects or the journal on tmpfs.
+- Back up the whole Git volume with all writers stopped and Postgres
+  backed up at the same point. Preserve hidden identity files, ownership,
+  permissions, refs including historical tips, packs, indexes, hard links
+  and `pending`. Restore both stores together before starting the program.
+  Exercise recovery of a committed pending pack and retrieval of earlier
+  tips after restoring a disposable backup. External repositories remain
+  under the external administrator's backup policy.
+
+### Git compatibility and deployment limits (chosen by the agent)
+
+- Advertise `Vibe-Source: 1` on signed-in `GET /v1/resources`. Before
+  creating an Application or sending source, `vibe deploy` requires that
+  capability. Without it, exit 1 `source-unavailable`, tell the Builder
+  to upgrade the installation and leave no empty Application. Never infer
+  the capability from the release version. A legacy SHA-only Version on
+  hosted Git has `source.status` `unverified` in the Version API.
+- Git must support `--no-lazy-fetch` (upstream Git 2.45 or later).
+  Check the actual option. Distinguish `git-missing`, `git-too-old` and
+  on Linux `prlimit-missing` (exit 1). The tool needs `/usr/bin/prlimit`
+  on Linux; do not run Git without resource limits if it is missing.
+  Local development without deployment keeps its existing dependencies.
+- The self-contained pack limit is inclusive at 5 MiB; reject an oversized
+  history before creating an Application or publishing any source. The
+  ordinary committed starter must deploy after explicit source approval.
+  Explain the scope, target and audience, and distinguish source approval
+  from data-loss approval in the starter and command documentation.
 
 ## Delete an Application, and restore it within the retention period (#51)
 

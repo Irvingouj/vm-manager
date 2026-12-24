@@ -22,7 +22,7 @@ For the Builder's computer:
 
 - Linux on `x86-64` with glibc 2.35 or later (Ubuntu 22.04, Debian 12 and later), or macOS on Apple silicon;
 - Node.js 22 or later, with `npm`;
-- `git`.
+- For deployment, pushes and clones: Git 2.45 or later with `--no-lazy-fetch` support, plus `/usr/bin/prlimit` (util-linux) on Linux.
 
 ## 1. Install the platform
 
@@ -263,6 +263,18 @@ git add --all
 git commit -m "The first version"
 vibe deploy
 ```
+
+Show the Builder the installation, Application and commit. Ask for approval
+to upload all Git history reachable from that commit, including deleted
+files and files outside the project directory. On hosted Git, all
+Contributors can read it. Only after approval, repeat with
+`vibe deploy --allow-source-upload`. For an existing Application with
+[external Git](adr/0007-applications-belong-to-the-company.md#external-git-publication-2026-12-24-details-chosen-by-the-agent),
+the external host controls access. Show the repository and commit to the
+Builder and include `--confirm-source` with the returned confirmation
+after approval. A push can remain even if the deployment fails.
+Ask separately before using `--allow-data-loss`: explain which data the
+migration would destroy. Neither approval covers the other.
 
 Open the URL printed by `vibe deploy` in your browser (`https://hello.vibe.example.com/` in this example). You can open the Application because you are its Contributor.
 

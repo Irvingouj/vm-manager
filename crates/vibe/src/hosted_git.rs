@@ -12,10 +12,13 @@ use crate::child::{self, Kept};
 use bytes::Bytes;
 
 mod cleanup;
+pub(crate) mod external;
 mod repository;
-pub(crate) use cleanup::Cleanup;
+mod store;
+pub(crate) use cleanup::{Cleanup, Removal};
 pub(crate) use repository::Locked;
 use repository::Repository;
+pub(crate) use store::Access;
 
 words! {
     Service {
@@ -61,6 +64,10 @@ const EXPANDED: u64 = 64 * 1024 * 1024;
 pub(crate) enum Problem {
     #[error("Git rejected the history or it exceeds the hosted source limits")]
     Invalid,
+    #[error("external Git publication failed")]
+    External,
+    #[error("external Git reply lost")]
+    Lost,
     #[error("the expected Git tip is stale")]
     Stale,
     #[error("this commit has not been pushed")]
@@ -79,6 +86,14 @@ pub(crate) fn commit(text: &str) -> bool {
 }
 
 pub(crate) fn command(directory: &Path) -> Command {
+    let mut command = limited_git(directory);
+    command.arg("--no-lazy-fetch");
+    command
+}
+
+/// Only the tool's repository-independent version probe may omit
+/// --no-lazy-fetch, to distinguish an older Git from a missing executable.
+fn limited_git(directory: &Path) -> Command {
     // Apply resource limits before Git sees an untrusted pack. prlimit
     // execs in place, so the process group stays owned by the caller.
     #[cfg(target_os = "linux")]
@@ -154,6 +169,11 @@ pub(crate) fn command(directory: &Path) -> Command {
     command
 }
 
+pub(crate) async fn probe(directory: &Path) -> Result<(), Problem> {
+    run(limited_git(directory).arg("--version"), None, 1024).await?;
+    Ok(())
+}
+
 pub(crate) async fn run(
     command: &mut Command,
     input: Option<Bytes>,
@@ -176,6 +196,16 @@ pub(crate) async fn run(
 #[derive(Default)]
 pub(crate) struct Repositories(Mutex<JoinSet<()>>);
 
+pub(crate) enum Work {
+    Hosted {
+        snapshot: Snapshot,
+        request: Request,
+    },
+    Verify {
+        tip: String,
+        pack: Bytes,
+    },
+}
 impl Repositories {
     /// HTTP admission has stopped and all request receivers have gone.
     /// Give cancelled workers time to finish deleting their staging trees.
@@ -187,11 +217,7 @@ impl Repositories {
         }
     }
 
-    pub(crate) async fn perform(
-        &self,
-        snapshot: Snapshot,
-        request: Request,
-    ) -> Result<Outcome, Problem> {
+    pub(crate) async fn perform(&self, work: Work) -> Result<Outcome, Problem> {
         let (mut done, answer) = oneshot::channel();
         {
             let mut jobs = self.0.lock();
@@ -200,7 +226,7 @@ impl Repositories {
                 return Err(Problem::Busy);
             }
             jobs.spawn(async move {
-                let result = check(snapshot, request, &mut done).await;
+                let result = check(work, &mut done).await;
                 done.send(result).ok();
             });
         }
@@ -212,13 +238,18 @@ impl Repositories {
 }
 
 async fn check(
-    snapshot: Snapshot,
-    request: Request,
+    work: Work,
     done: &mut oneshot::Sender<Result<Outcome, Problem>>,
 ) -> Result<Outcome, Problem> {
     // Recovery owns the filesystem lock through deletion of the abandoned
     // journal. Dropping the SQL caller must not race a later index-pack.
-    let repository = Repository::recover(snapshot).await?;
+    let operation = match work {
+        Work::Hosted { snapshot, request } => WorkReady::Hosted {
+            repository: Repository::recover(snapshot).await?,
+            request,
+        },
+        Work::Verify { tip, pack } => WorkReady::Verify { tip, pack },
+    };
     let suffix = crate::random::hex::<16>().map_err(|_| Problem::Busy)?;
     let dir = crate::config::settings()
         .temp_dir
@@ -227,10 +258,40 @@ async fn check(
     let result = tokio::select! {
         biased;
         () = done.closed() => Err(Problem::Busy),
-        result = repository.serve(&dir, request) => result,
+        result = operation.run(&dir) => result,
     };
     tokio::fs::remove_dir_all(dir).await?;
     result
+}
+
+enum WorkReady {
+    Hosted {
+        repository: Repository,
+        request: Request,
+    },
+    Verify {
+        tip: String,
+        pack: Bytes,
+    },
+}
+impl WorkReady {
+    async fn run(self, dir: &Path) -> Result<Outcome, Problem> {
+        match self {
+            Self::Hosted {
+                repository,
+                request,
+            } => repository.serve(dir, request).await,
+            Self::Verify { tip, pack } => {
+                import(dir, &tip, pack).await?;
+                // Regenerate from the selected tip: never forward arbitrary input bytes.
+                let pack = repository::checkout_pack(command(dir), &tip).await?;
+                Ok(Outcome::Checkout {
+                    git_commit: tip,
+                    pack: Bytes::from(pack),
+                })
+            }
+        }
+    }
 }
 
 /// The directory is empty and private. index-pack checks object integrity,
@@ -323,4 +384,16 @@ fn check_sizes(bytes: &[u8]) -> Result<(), Problem> {
         }
     }
     Ok(())
+}
+
+/// One v0 data packet. Flush packets are handled by the surrounding protocol.
+fn packet<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (high, low) = input.get(..4)?.split_at(2);
+    let len = usize::from(u16::from_be_bytes([
+        crate::hex::byte(high)?,
+        crate::hex::byte(low)?,
+    ]));
+    let line = input.get(4..len)?;
+    *input = input.get(len..)?;
+    Some(line)
 }

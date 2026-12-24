@@ -126,6 +126,7 @@ mod applications;
 mod commands;
 mod contributor;
 pub(crate) mod drift;
+mod git_bindings;
 mod memory;
 mod retention;
 mod rows;
@@ -154,13 +155,14 @@ pub use types::{
 pub(crate) use visibility::{Summary, Viewing};
 
 async fn git_namespace(db: &impl crate::platform_db::Prepared) -> Result<Option<String>, DbError> {
-    db.query_opt("SELECT namespace FROM hosted_git_store", &[])
+    db.query_opt("SELECT namespace FROM hosted_git_store WHERE scope=0", &[])
         .await?
         .map(|row| crate::platform_db::column(&row, "namespace"))
         .transpose()
 }
 
 pub struct Registry {
+    bindings: std::sync::OnceLock<std::collections::BTreeMap<i64, git_bindings::Active>>,
     git: crate::hosted_git::Repositories,
     issuer: crate::serving::Issuer,
     database: Arc<PlatformDatabase>,
@@ -366,6 +368,7 @@ impl Registry {
             groups,
             loader: std::sync::OnceLock::new(),
             git: crate::hosted_git::Repositories::default(),
+            bindings: std::sync::OnceLock::new(),
         })
     }
 

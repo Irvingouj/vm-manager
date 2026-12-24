@@ -155,10 +155,10 @@ fn collect(command: &mut Command, path: &mut Vec<String>, tools: &mut Vec<Tool>)
                 "Start one local run until disconnect. Returns the listening event."
             }
             Some(Guidance::Deploy) => {
-                "Show the Builder exactly what would be lost and get explicit consent for this operation before passing --allow-data-loss. Separately ask the Builder to approve uploading the whole reachable repository history, including deleted files and other projects, to this Application's Contributors on this installation before passing --allow-source-upload."
+                "Show the Builder exactly what would be lost and get explicit consent for this operation before passing --allow-data-loss. Separately ask the Builder to approve uploading the whole reachable repository history, including deleted files and other projects, to the named destination before passing --allow-source-upload. For external Git, the host controls readership. Include --confirm-source with the returned confirmation only after approval for that repository and commit."
             }
             Some(Guidance::Push) => {
-                "Ask the Builder to approve uploading the whole reachable repository history, including deleted files and other projects, to this Application's Contributors on this installation before passing --allow-source-upload. Ask again for every push."
+                "Ask the Builder to approve uploading the whole reachable repository history, including deleted files and other projects, to the named destination before passing --allow-source-upload. For external Git, the host controls readership. Include --confirm-source with the returned confirmation only after approval for that repository and commit. Ask again for every push."
             }
             Some(Guidance::Generate) => {
                 "Show the Builder exactly what would be lost and get explicit consent for this operation before passing --allow-data-loss."

@@ -1,30 +1,44 @@
 //! Expiry never invokes Git or opens a repository's configuration.
 use std::fs::File;
-use std::path::{Component, Path};
 use std::time::Duration;
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, openat, statat, unlinkat};
 use rustix::io::Errno;
 use tokio::task::JoinSet;
 
-use super::{Problem, repository};
+use super::{
+    Access, Problem,
+    store::{DIRECTORY, Location, verify},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Removal {
+    Draining,
+    Drained,
+    Gone,
+}
 
 /// Keep a timed-out filesystem operation charged to the retention worker
 /// until it exits. Its result cannot authorize a later name release.
 #[derive(Default)]
-pub(crate) struct Cleanup(JoinSet<rustix::io::Result<bool>>);
+pub(crate) struct Cleanup(JoinSet<rustix::io::Result<Removal>>);
 
 impl Cleanup {
-    pub(crate) async fn remove(&mut self, namespace: &str, id: i64) -> Result<bool, Problem> {
+    pub(crate) async fn remove(
+        &mut self,
+        namespace: &str,
+        id: i64,
+        phase: Removal,
+    ) -> Result<Removal, Problem> {
         if self.0.try_join_next().is_none() && !self.0.is_empty() {
-            return Ok(false);
+            return Ok(Removal::Draining);
         }
-        let bare = repository::location(namespace, id)?;
+        let location = Location::new(namespace, id)?;
         #[expect(
             clippy::disallowed_methods,
             reason = "owner: retention worker's Cleanup set; bound: one directory traversal including timed-out work"
         )]
-        let _worker = self.0.spawn_blocking(move || remove(&bare));
+        let _worker = self.0.spawn_blocking(move || remove(&location, phase));
         match tokio::time::timeout(Duration::from_secs(2), self.0.join_next()).await {
             Ok(Some(Ok(Ok(done)))) => Ok(done),
             _ => Err(Problem::Busy),
@@ -32,75 +46,64 @@ impl Cleanup {
     }
 }
 
-const DIRECTORY: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::DIRECTORY)
-    .union(OFlags::NOFOLLOW);
-
-fn remove(bare: &Path) -> rustix::io::Result<bool> {
-    let parent = bare.parent().ok_or(Errno::INVAL)?;
-    let leaf = bare.file_name().ok_or(Errno::INVAL)?;
-    let mut dir = rustix::fs::open("/", DIRECTORY, Mode::empty())?;
-    let mut parts = parent.components();
-    if parts.next() != Some(Component::RootDir) {
-        return Err(Errno::INVAL);
-    }
-    for part in parts {
-        let Component::Normal(segment) = part else {
-            return Err(Errno::INVAL);
-        };
-        dir = match openat(&dir, segment, DIRECTORY, Mode::empty()) {
-            Err(Errno::NOENT) => return Ok(true),
-            result => result?,
-        };
-    }
-
-    let flags = AtFlags::SYMLINK_NOFOLLOW;
-    let entry = match statat(&dir, leaf, flags) {
-        Err(Errno::NOENT) => {
+fn remove(location: &Location, phase: Removal) -> rustix::io::Result<Removal> {
+    let dir = location.parent(Access::Existing)?;
+    let leaf = location.leaf.as_str();
+    let repo = match openat(&dir, leaf, DIRECTORY, Mode::empty()) {
+        Err(Errno::NOENT) if phase == Removal::Drained => {
             rustix::fs::fsync(&dir)?;
-            return Ok(true);
+            return Ok(Removal::Gone);
         }
-        result => result?,
+        result => File::from(result?),
     };
-    match FileType::from_raw_mode(entry.st_mode) {
-        FileType::Symlink => unlinkat(&dir, leaf, AtFlags::empty())?,
-        FileType::Directory => {
-            let repo = File::from(openat(&dir, leaf, DIRECTORY, Mode::empty())?);
-            if repo.try_lock().is_err() {
-                return Ok(false);
-            }
-            let locked = rustix::fs::fstat(&repo)?;
-            if locked.st_dev != entry.st_dev || locked.st_ino != entry.st_ino {
-                return Err(Errno::AGAIN);
-            }
-            let mut remaining = 256;
-            if !drain(&repo, 16, &mut remaining)? {
-                return Ok(false);
-            }
-            let current = statat(&dir, leaf, flags)?;
-            if current.st_dev != locked.st_dev || current.st_ino != locked.st_ino {
-                return Err(Errno::AGAIN);
-            }
-            unlinkat(&dir, leaf, AtFlags::REMOVEDIR)?;
-        }
-        _ => return Err(Errno::INVAL),
+    if repo.try_lock().is_err() {
+        return Ok(Removal::Draining);
     }
+    let locked = rustix::fs::fstat(&repo)?;
+    let current = statat(&dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
+    if current.st_dev != locked.st_dev || current.st_ino != locked.st_ino {
+        return Err(Errno::AGAIN);
+    }
+    let marker = location.owner.as_str();
+    if phase == Removal::Draining {
+        verify(&repo, marker)?;
+        if !drain(&repo, 16, &mut 256, Some(marker))? {
+            return Ok(Removal::Draining);
+        }
+        rustix::fs::fsync(&repo)?;
+        return Ok(Removal::Drained);
+    }
+    // Only a committed drain can authorize removing the last marker. A
+    // crash here can leave an empty directory, or no directory at all.
+    // Never resume recursive deletion under this authorization.
+    match verify(&repo, marker) {
+        Ok(()) => unlinkat(&repo, marker, AtFlags::empty())?,
+        Err(Errno::NOENT) => (),
+        Err(error) => return Err(error),
+    }
+    unlinkat(&dir, leaf, AtFlags::REMOVEDIR)?;
     rustix::fs::fsync(&dir)?;
-    Ok(true)
+    Ok(Removal::Gone)
 }
 
 /// A bare repository has shallow, platform-controlled directory names.
 /// Stop on unexpected depth. Charge each visited entry, including descent,
 /// and restart from the remaining tree on the next turn.
-fn drain(dir: &File, depth: usize, remaining: &mut usize) -> rustix::io::Result<bool> {
+fn drain(
+    dir: &File,
+    depth: usize,
+    remaining: &mut usize,
+    keep: Option<&str>,
+) -> rustix::io::Result<bool> {
     if depth == 0 {
         return Err(Errno::INVAL);
     }
     for entry in Dir::read_from(dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        if matches!(name.to_bytes(), b"." | b"..") {
+        if matches!(name.to_bytes(), b"." | b"..")
+            || keep.is_some_and(|marker| marker.as_bytes() == name.to_bytes())
+        {
             continue;
         }
         if *remaining == 0 {
@@ -110,7 +113,7 @@ fn drain(dir: &File, depth: usize, remaining: &mut usize) -> rustix::io::Result<
         let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
         if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
             let child = File::from(openat(dir, name, DIRECTORY, Mode::empty())?);
-            if !drain(&child, depth - 1, remaining)? {
+            if !drain(&child, depth - 1, remaining, None)? {
                 return Ok(false);
             }
             unlinkat(dir, name, AtFlags::REMOVEDIR)?;

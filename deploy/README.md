@@ -233,7 +233,7 @@ echo "VIBE_DATABASE_URL=postgres://vibe:<the password>@db.example.com:5432/vibe"
 docker compose -f compose.yaml -f compose.own-postgres.yaml up -d
 ```
 
-There is no `postgres` container and no volume then, and `POSTGRES_PASSWORD` is not needed. The two other files can be given together: `docker compose -f compose.yaml -f compose.own-proxy.yaml -f compose.own-postgres.yaml up -d`. Every later `docker compose` command takes the same `-f` files.
+The `postgres` container and `postgres-data` volume are omitted. Keep `git-data`. `POSTGRES_PASSWORD` is not needed. The two other files can be given together: `docker compose -f compose.yaml -f compose.own-proxy.yaml -f compose.own-postgres.yaml up -d`. Every later `docker compose` command takes the same `-f` files.
 
 ## Your company's own certificate authority
 
@@ -247,6 +247,60 @@ docker compose up -d
 ```
 
 It is trusted beside the public authorities built into the program, read when the program starts. The tool takes the same variable: when the installation's own certificate is issued by such an authority, set `VIBE_CA_FILE=/path/to/company-ca.pem` in the tool's environment on each computer that uses it.
+
+## Hosted Git
+
+Compose sets `XDG_DATA_HOME` to `/var/lib/vibe/git-data` on a private
+named volume, `git-data`. Docker populates a new volume from the image,
+including its empty `vibe/` directory (owner `65532:65532`, mode `0700`).
+Keep copy-up enabled. Use a local filesystem supporting hard links and
+directory locks. Monitor its free space and keep it separate from Storage
+Resources. Git objects and the recovery journal persist here. Only scratch
+work goes to `TMPDIR=/tmp`, a private 256 MiB tmpfs.
+
+The image includes Debian 13 Git and `prlimit`. The build checks for Git
+2.45 or later and `--no-lazy-fetch` support. Local pack operations need
+no shell or network transport helper. Debian notices are under
+`/usr/share/doc/<package>/copyright` and `/usr/share/common-licenses/`.
+
+### Optional external Git (development setting)
+
+The installer can bind an existing Application to one HTTPS repository.
+For an isolated test installation, get the immutable id from the platform
+database, for example `SELECT id FROM applications WHERE name = 'board'
+AND expires_at IS NULL`. A replacement Application must get its own
+binding. Put the following in `git-bindings/bindings.json`, substituting
+the actual id and approved URL:
+
+```json
+{"bindings":[{"application":"board","application_id":42,
+  "repository":"https://git.example.org/team/board.git",
+  "credential_file":"/etc/vibe/git-bindings/board-token"}]}
+```
+
+Put the repository's separate Bearer token alone on one line in
+`git-bindings/board-token`. Never supply a platform credential. Give both
+files to uid 65532 with mode `0400` and the directory with mode `0700`.
+Keep this directory out of source control. Mount it with an additional
+private Compose override:
+
+```yaml
+services:
+  vibe:
+    environment:
+      VIBE_GIT_BINDINGS: /etc/vibe/git-bindings/bindings.json
+    volumes:
+      - ./git-bindings:/etc/vibe/git-bindings:ro
+```
+
+Stop writers and restart every server with the same configuration.
+Removing a binding disables publication for that Application. Protect
+`refs/heads/vibe/*` against rewrites and deletion at the Git host.
+The host controls readership and backups; verify its access policy before
+asking a Builder to approve the complete history. A remote push can
+survive a lost response or a failed deployment. Check the commit's ref
+before retrying. Never clean up external refs as part of Application
+retention. See ADR 0007 for the transport limits and recovery rules.
 
 ## Storage
 
@@ -281,7 +335,7 @@ A Platform administrator registers the folder as `/var/lib/vibe/storage/marketin
 
 Until the folder is made and given to the image's user, a Storage registration is refused: `directory-missing` when the folder is not there, and `directory-not-writable` while `storage/` is the wrong user's (root's with mode `0755`, made by a plain `mkdir`, for example). The installation comes up all the same, and its log says `storage-root-unusable` when `storage/` itself is not there (`docker compose logs vibe`).
 
-The Storage folder is the one place the `vibe` process can write. A process that escaped the Application sandbox (a risk the platform accepts) could read, change and remove the files of every Storage Resource without a Grant, because the Grants are enforced by that same process, and could fill the file system the folder is on. So name a folder used for nothing but Storage (never a parent such as `/srv` or a home directory: `vibe` gets the whole tree read-write), put it on a file system or under a quota of its own where filling it cannot stop Postgres or the host, and treat what is in it as untrusted when you handle it as root: `tar` keeps a link as a link, and a recursive copy or a `chown -R` over the folder acts on whatever is there.
+The `vibe` process can write Storage, hosted Git and scratch files. A process that escaped the Application sandbox (a risk the platform accepts) could read, change and remove the files of every Storage Resource without a Grant, because the Grants are enforced by that same process, and could fill the file system the folder is on. So name a folder used for nothing but Storage (never a parent such as `/srv` or a home directory: `vibe` gets the whole tree read-write), put it on a file system or under a quota of its own where filling it cannot stop Postgres or the host, and treat what is in it as untrusted when you handle it as root: `tar` keeps a link as a link, and a recursive copy or a `chown -R` over the folder acts on whatever is there.
 
 Shared files are at `storage/marketing/<key>` on the host, under the key the Application gave each one. Use the host's tools to [back up the entire Storage folder with the databases](#backing-up-and-restoring).
 
@@ -304,7 +358,8 @@ docker inspect --format '{{json .State.Health.Log}}' $(docker compose ps --quiet
 
 Its output says `the first start of this Postgres did not finish`. Meanwhile you can look inside as the superuser: `docker compose exec postgres psql -U postgres`.
 
-Nothing is in it yet, since `vibe` never started on it: remove it and start again.
+Only on a brand-new installation where `vibe` has never started and both
+volumes are disposable, remove them and start again. This deletes `git-data` too.
 
 ```sh
 docker compose down --volumes
@@ -398,16 +453,17 @@ backup policy.
 Keep one stopped installation as a set:
 
 - The entire Postgres 18 cluster: roles, the platform database (Applications, Versions, static files, Grants, sessions and sealed credentials) and every Application's own database.
+- The whole `git-data` volume at the same point as Postgres. Keep hidden root, namespace and repository identity files, all refs including historical tips, objects, packs, indexes, hard links and the `pending` journal. A committed push may still depend on files in `pending`. Preserve numeric ownership and permissions. A clone misses recovery data. External repositories remain under the external Git administrator's backup policy.
 - The installation directory, including `compose.yaml`, overrides, `.env` (the original `VIBE_SECRET_KEY` opens the sealed values), `certs/`, `ca/` and `storage/`. Back up independently managed database Resources separately.
 
 Review [Application retention](#application-retention) before starting a
 restored copy. Keep the original backup untouched during verification.
 
-**Tried on Linux:** a cold copy of the bundled volume and site restored into a fresh Compose project on the same host. A fresh OIDC sign-in opened the deployed Application and returned its saved own database row, Storage file and static file. A different host and external Postgres were not tested.
+**Previously tried on Linux, before hosted Git:** a cold copy of the bundled Postgres volume and site restored into a fresh Compose project on the same host. A fresh OIDC sign-in opened the deployed Application and returned its saved own database row, Storage file and static file. A different host and external Postgres were not tested.
 
 ### Take a cold backup
 
-Run as the installer in `/opt/vibe`, with the original project name and **all** the original `-f` files on every Compose command. Record these and the running image versions for recovery. Block traffic, drain requests and stop other writers to Storage and Postgres. Keep them stopped through both copies. Use a new directory on private encrypted storage outside the installation; keep an encrypted copy off-host. Never print `.env`, trace commands or log expanded Compose configuration.
+Run as the installer in `/opt/vibe`, with the original project name and **all** the original `-f` files on every Compose command. Record these and the running image versions for recovery. Block traffic, drain requests and stop all writers to Git, Storage and Postgres. Keep them stopped through every copy. Use a new directory on private encrypted storage outside the installation; keep an encrypted copy off-host. Never print `.env`, trace commands or log expanded Compose configuration.
 
 ```sh
 set -eu
@@ -418,7 +474,19 @@ docker compose stop -t 120
 docker compose ps -a
 ```
 
-Confirm all services stopped cleanly. Stop on any error; never use a partial set. Choose **one** cluster procedure:
+Confirm all services stopped cleanly. Stop on any error; never use a partial set. For either Postgres choice, archive Git in one pass with GNU tar from the Postgres image. Keep the leading `.` so hidden files and the directory itself are included.
+
+```sh
+vm=$(docker compose ps -aq vibe)
+test "$(docker inspect -f '{{.State.Status}}' "$vm")" = exited
+gitvol=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/vibe/git-data"}}{{.Name}}{{end}}{{end}}' "$vm")
+docker volume inspect "${gitvol:?}" >/dev/null
+docker run --rm --network none --mount "type=volume,src=$gitvol,dst=/data,readonly,volume-nocopy" \
+  postgres:18 tar --numeric-owner -C /data -cf - . > "$b/git-data.tar"
+test -s "$b/git-data.tar"
+```
+
+Choose **one** cluster procedure:
 
 **Bundled.** Use the stopped container's actual volume, including its project prefix. The helper uses the Postgres image only for `tar`.
 
@@ -469,13 +537,25 @@ export COMPOSE_PROJECT_NAME=vibe-recovery
 
 Restore any separate Storage archive into a new directory (`sudo mkdir /srv/vibe-recovery-storage` then `sudo tar --numeric-owner --xattrs --xattrs-include='user.*' -C /srv/vibe-recovery-storage -xpf - < "$b/storage.tar"`). Set `VIBE_STORAGE_DIR` in the restored `.env` to that copy. Check every bind mount, including absolute paths, and restore outside configuration. Preserve modes and ownership, especially `65532` for writable Storage folders and the private key. Keep the original key, domain and credentials.
 
-**Bundled.** With the supplied volume naming, refuse an existing project or volume. Create the container without starting it; check the actual mount and require an empty volume:
+**Both configurations.** Restore Git and Postgres together before starting `vibe`. With the supplied volume naming, refuse an existing project or volume. Create containers without starting them. Remove only the empty seed directory; refuse any other contents. Use the same Compose overrides throughout, including `-f compose.yaml -f compose.own-postgres.yaml` for external Postgres.
 
 ```sh
 containers=$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")
-volumes=$(docker volume ls -q --filter "name=^${COMPOSE_PROJECT_NAME}_postgres-data$")
+volumes=$(docker volume ls -q --filter "name=^${COMPOSE_PROJECT_NAME}_(postgres-data|git-data)$")
 test -z "$containers$volumes"
-docker compose create postgres
+docker compose create
+vm=$(docker compose ps -aq vibe)
+gitvol=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/vibe/git-data"}}{{.Name}}{{end}}{{end}}' "$vm")
+test "$gitvol" = "${COMPOSE_PROJECT_NAME}_git-data"
+docker run --rm -i --network none --mount "type=volume,src=$gitvol,dst=/data,volume-nocopy" \
+  postgres:18 sh -ec 'cd /data; rmdir vibe; entries=$(ls -A); test -z "$entries"
+    tar --numeric-owner --same-owner -xpf -
+    test "$(stat -c %u:%g:%a .)" = 65532:65532:700' < "$b/git-data.tar"
+```
+
+**Bundled.** Check the Postgres mount and require an empty volume:
+
+```sh
 pg=$(docker compose ps -aq postgres)
 vol=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql"}}{{.Name}}{{end}}{{end}}' "$pg")
 test "$vol" = "${COMPOSE_PROJECT_NAME}_postgres-data"
@@ -496,6 +576,21 @@ sudo -u postgres tar -C "$d" -xpf - < /secure/cluster.tar
 Check the restored server's paths, network access and archive settings point only to recovery resources. Run `sudo -u postgres pg_ctl -D "$d" start -w`. Change only the database endpoint in the restored `VIBE_DATABASE_URL` to reach that server. Start with `docker compose -f compose.yaml -f compose.own-postgres.yaml up -d`.
 
 ### Verify before admitting traffic
+
+On a disposable restored installation, sign in as a Contributor. Include
+a recovery drill with a backup taken after Postgres committed a push while
+its pack was still in `pending`. Leave the journal intact for the program
+to recover. Compare `vibe pushes` with the saved push records. Check the
+latest commit and an earlier tip replaced by a forced push, using the
+recorded full SHA-1s. Run these commands in a fresh directory after startup:
+
+```sh
+vibe pushes portal
+vibe clone portal latest
+test "$(git -C latest rev-parse HEAD)" = "${latest_sha:?}"
+vibe clone portal earlier --commit "${earlier_sha:?}"
+test "$(git -C earlier rev-parse HEAD)" = "$earlier_sha"
+```
 
 Start the bundled installation with `docker compose up -d`. For either installation, check `docker compose ps`, `docker compose logs --tail 100 vibe` and `curl -fsS https://api.vibe.example.com/v1/installation` through private DNS pointing at the target. Expect the original domain and sign-in method. Sign in from a fresh browser, check Applications and Grants, and compare known own database rows, Storage contents and static files with the originals. On failure stop the target and investigate. Route traffic only after these checks, with the old installation stopped.
 
@@ -541,11 +636,11 @@ stops and removes the containers and keeps the data; `docker compose up -d` brin
 docker compose down --volumes
 ```
 
-removes the bundled Postgres's data, every Application's included, for good. Neither command touches the Storage folder (see [Storage](#storage)): it is the host's, and only `rm` on the host removes it.
+removes `git-data` even with external Postgres, and the bundled Postgres's data, every Application's included, for good. Neither command touches the Storage folder (see [Storage](#storage)): it is the host's, and only `rm` on the host removes it.
 
 ## How it is hardened
 
-- `vibe` runs with a read-only root filesystem, every capability dropped, `no-new-privileges`, as the image's user `65532` (not root), and no tmpfs. Its mounts are `ca/`, read-only, at `/etc/vibe/ca`, and the Storage folder, read-write, at `/var/lib/vibe/storage` (with `compose.own-tls.yaml`, `certs/` too, read-only, at `/etc/vibe/certs`); the Storage folder is the one place it writes. The installation's key and the database's address are in its environment, in no command line.
+- `vibe` runs with a read-only root filesystem, every capability dropped, `no-new-privileges`, as `65532:65532`. Its writable mounts are Storage, `git-data` and a private 256 MiB `/tmp` tmpfs (`0700`, `noexec,nosuid,nodev`). `ca/` at `/etc/vibe/ca` and, with `compose.own-tls.yaml`, `certs/` at `/etc/vibe/certs` are read-only. The installation's key and the database's address are in its environment, in no command line.
 - `vibe` may open 65,536 files (`ulimits: nofile`, soft and hard), whatever the Docker daemon's default, so that it never runs out of files before its own bound of 1,024 connections at once; started elsewhere, the program raises its own soft limit towards the hard one and logs `open-files-limit-low` when even the hard limit is below 4,096.
 - `postgres` runs as its image's user `999` and `proxy` as `65532`, neither as root, each with every capability dropped and `no-new-privileges`.
 - Not possible: a read-only root filesystem for `postgres` and `proxy`. Each takes a file of `compose.yaml`'s `configs` (Postgres's first-start script, the proxy's configuration), and Compose cannot place such a file into a read-only container.

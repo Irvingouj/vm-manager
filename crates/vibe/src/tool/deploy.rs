@@ -226,6 +226,15 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
     };
     drop(own);
     sent.map_err(|ending| {
+        let ending = if ready.target.destination.is_some() {
+            ending.amended(
+                "The external Git push may remain. A later deployment failure cannot undo it.",
+                "external_push_may_remain",
+                &true,
+            )
+        } else {
+            ending
+        };
         if created.get() == Origin::Created {
             created_stays(ending, &ready.name)
         } else {
@@ -304,6 +313,7 @@ struct Ready {
     /// The request's body, at most [`MAX_VERSION_BYTES`].
     body: Bytes,
     upload: Upload,
+    target: source::Target,
     git_commit: String,
     added: Vec<String>,
     structures: BTreeMap<String, Fingerprint>,
@@ -408,7 +418,11 @@ async fn prepared(
     args: &DeployArgs,
     stage: &Cell<Stage>,
 ) -> Result<Ready, Ending> {
-    let check::SignedIn { kept, registry } = check::signed_in().await?;
+    let check::SignedIn {
+        kept,
+        registry,
+        supports_source,
+    } = check::signed_in().await?;
     let cx = Cx::new(project, own, &WHO);
     stage.set(Stage::Git);
     let repo = Repository::open(project, own).await?;
@@ -484,13 +498,20 @@ async fn prepared(
     }
     let applied = latest.map_or(0, Vec::len);
     let name = manifest_name(&manifest)?;
-    args.consent.require(&kept, &name)?;
+
+    if !supports_source {
+        return Err(Ending::new(
+            Exit::Failed,
+            "source-unavailable",
+            "Ask the installer to upgrade the installation to support Git source uploads before deploying.".to_owned(),
+        ));
+    }
     stage.set(Stage::Git);
     let expected = match existing {
         Some(_) => source::expected(&kept, &name).await?,
-        None => None,
+        None => source::Target::default(),
     };
-    let upload = repo.upload(expected).await?;
+    let upload = repo.upload(&kept, &name, &expected, &args.consent).await?;
     let body = body(
         &built.bundle,
         &manifest,
@@ -512,6 +533,7 @@ async fn prepared(
         // Refused already by `application`, step 4, when it is no name.
         name,
         upload,
+        target: expected,
         description: manifest.description,
         existing,
         body,
@@ -1580,15 +1602,31 @@ async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
         .and_then(|body| body.to_object::<SentVersion>().ok())
         .filter(|sent| {
             sent.git_commit == ready.git_commit
-                && matches!(&sent.source, crate::api::wire::VersionSource::Hosted { receipt }
-                    if receipt == &ready.upload.receipt)
+                && match (&sent.source, &ready.target.destination) {
+                    (crate::api::wire::VersionSource::Hosted { receipt }, None) => {
+                        receipt == &ready.upload.receipt
+                    }
+                    (
+                        crate::api::wire::VersionSource::External {
+                            receipt,
+                            repository,
+                            r#ref,
+                        },
+                        Some(destination),
+                    ) => {
+                        receipt == &ready.upload.receipt
+                            && repository == &destination.repository
+                            && *r#ref == crate::hosted_git::external::reference(&ready.git_commit)
+                    }
+                    _ => false,
+                }
         })
     else {
         return Err(Ending::new(
             Exit::Failed,
             "unexpected",
             format!(
-                "the Version was taken and went live, but the installation did not confirm its number and hosted source: look with vibe versions {}, and tell the Builder",
+                "the Version was taken and went live, but the installation did not confirm its number and Git source: look with vibe versions {}, and tell the Builder",
                 ready.name
             ),
         ));

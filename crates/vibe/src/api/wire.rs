@@ -443,7 +443,14 @@ pub(crate) struct VersionsView<'a> {
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub(crate) enum VersionSource<'a> {
     Unverified,
-    Hosted { receipt: Cow<'a, str> },
+    Hosted {
+        receipt: Cow<'a, str>,
+    },
+    External {
+        receipt: Cow<'a, str>,
+        repository: Cow<'a, str>,
+        r#ref: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -455,11 +462,16 @@ pub(crate) struct VersionWithSource<'a> {
 
 impl<'a> VersionWithSource<'a> {
     pub(super) fn of(version: &'a VersionRecord) -> Self {
-        let source = match &version.hosted_receipt {
-            Some(receipt) => VersionSource::Hosted {
+        let source = match (&version.hosted_receipt, &version.external_repository) {
+            (Some(receipt), Some(repository)) => VersionSource::External {
+                receipt: Cow::Borrowed(receipt),
+                repository: Cow::Borrowed(repository),
+                r#ref: crate::hosted_git::external::reference(&version.git_commit),
+            },
+            (Some(receipt), None) => VersionSource::Hosted {
                 receipt: Cow::Borrowed(receipt),
             },
-            None => VersionSource::Unverified,
+            (None, _) => VersionSource::Unverified,
         };
         Self {
             version: VersionView::of(version),
@@ -476,6 +488,8 @@ pub(crate) struct VersionHistory<'a> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Upload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<String>,
     pub expected: Option<String>,
     pub git_commit: String,
     pub pack: String,
@@ -496,6 +510,8 @@ pub(crate) struct Published {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Pushes {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<crate::hosted_git::external::Publication>,
     pub application: ApplicationName,
     pub pushes: Vec<crate::registry::Push>,
 }
@@ -629,6 +645,8 @@ pub(crate) struct ResourceRead<'a> {
 
 /// Installation facts carried separately so older clients see the same list.
 pub(crate) const RELEASE: &str = "vibe-version";
+pub(crate) const SOURCE: &str = "vibe-source";
+pub(crate) const SOURCE_PROTOCOL: &str = "1";
 pub(crate) const FILE_LIMIT: &str = "vibe-file-bytes";
 pub(crate) const REQUEST_LIMIT: &str = "vibe-request-body-bytes";
 pub(crate) const PRIVATE_STORAGE: &str = "vibe-private-storage";

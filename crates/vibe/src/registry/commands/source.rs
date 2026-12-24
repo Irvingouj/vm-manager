@@ -1,14 +1,22 @@
 //! All hosted reads and writes use the Application lock and a fresh
 //! Contributor decision. Hold that lock across the bounded repository
 //! operation so recovery and the expected-tip comparison see one state.
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio_postgres::Row;
 
 use super::{Decision, Editor};
 use crate::calendar::Timestamp;
-use crate::hosted_git::{Locked, Outcome, Problem, Request, Snapshot, Tip};
+use crate::hosted_git::{
+    Access, Locked, Outcome, Problem, Request, Service, Snapshot, Tip, Work, external::Publication,
+};
 use crate::platform_db::{Client, DbError, FromRow, column};
-use crate::registry::{contributor::Contributor, git_namespace};
+use crate::registry::{contributor::Contributor, git_bindings::Target, git_namespace};
+
+pub(crate) struct History {
+    pub pushes: Vec<Push>,
+    pub destination: Option<Publication>,
+}
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Push {
@@ -77,6 +85,68 @@ impl Editor<'_> {
             .await
     }
 
+    pub(crate) async fn external(
+        &self,
+        tip: String,
+        pack: Bytes,
+        receipt: String,
+        confirmation: String,
+    ) -> Result<Decision<Result<Outcome, Problem>>, DbError> {
+        // Finish offline validation before acquiring the publication lock and
+        // taking the current Group membership. A disconnect ends the worker.
+        let verified = self.registry.git.perform(Work::Verify { tip, pack }).await;
+        self.source(async move |editor| {
+            let (git_commit, pack) = match verified {
+                Ok(Outcome::Checkout { git_commit, pack }) => (git_commit, pack),
+                Err(problem) => return Ok(Err(problem)),
+                _ => return Ok(Err(Problem::Invalid)),
+            };
+            let tx = editor.transaction();
+            let Target::External(active) = self.registry.target(tx, editor.id()).await? else {
+                return Ok(Err(Problem::External));
+            };
+            let destination = active.destination(editor.id(), editor.actor());
+            if destination.confirmation(&git_commit) != confirmation {
+                return Ok(Err(Problem::External));
+            }
+            let remote = active.remote();
+            match remote.advertised(&git_commit).await {
+                Err(problem) => return Ok(Err(problem)),
+                Ok(true) => (),
+                Ok(false) => {
+                    if !self.registry.still_contributes(editor).await? {
+                        return Ok(Err(Problem::External));
+                    }
+                    if let Err(problem) = remote.create(&git_commit, pack).await {
+                        return Ok(Err(problem));
+                    }
+                }
+            }
+            tx.execute(
+                "INSERT INTO hosted_git_pushes (application_id, git_commit, pushed_by, receipt,
+                                               external_repository, external_generation)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                &[
+                    &editor.id(),
+                    &git_commit,
+                    &editor.actor(),
+                    &receipt,
+                    &destination.repository,
+                    &destination.generation,
+                ],
+            )
+            .await?;
+            Ok(Ok(Outcome::Published {
+                tip: Tip {
+                    git_commit,
+                    new_pack: None,
+                },
+                reply: Bytes::new(),
+            }))
+        })
+        .await
+    }
+
     pub(crate) async fn git(
         self,
         request: Request,
@@ -85,6 +155,13 @@ impl Editor<'_> {
         // Autocommit the namespace before any filesystem effect. Retrying
         // even a rolled-back first push finds the same private directory.
         let namespace = self.registry.database.pool().run(namespace).await?;
+        // Commit ownership before Git can write even its first HEAD. The
+        // actual operation takes fresh locks and checks standing again.
+        match self.bind_repository(&namespace, &request).await? {
+            Decision::Allowed(Ok(())) => (),
+            Decision::Allowed(Err(problem)) => return Ok(Decision::Allowed(Err(problem))),
+            Decision::Refused(why) => return Ok(Decision::Refused(why)),
+        }
         let result = self.operation(&namespace, request, receipt).await?;
         if matches!(&result, Decision::Allowed(Ok(Outcome::Published { .. }))) {
             // The SQL commit is final. A failed eager installation (including
@@ -92,6 +169,57 @@ impl Editor<'_> {
             let _recovery = self.operation(&namespace, Request::Reconcile, None).await;
         }
         Ok(result)
+    }
+
+    async fn bind_repository(
+        &self,
+        namespace: &str,
+        request: &Request,
+    ) -> Result<Decision<Result<(), Problem>>, DbError> {
+        self.source(async |editor| {
+            let tx = editor.transaction();
+            if registered(editor, namespace).await? {
+                return Ok(Ok(()));
+            }
+            if matches!(
+                request,
+                Request::Publish { .. } | Request::Receive(_) | Request::Discover(Service::Receive)
+            ) && !matches!(self.registry.target(tx, editor.id()).await?, Target::Hosted)
+            {
+                return Ok(Err(Problem::External));
+            }
+            let root = tx
+                .query_one(
+                    "SELECT bound FROM hosted_git_store WHERE scope=0 AND namespace=$1 FOR UPDATE",
+                    &[&namespace],
+                )
+                .await?;
+            let access = if column::<bool>(&root, "bound")? {
+                Access::FirstRepository
+            } else {
+                Access::FirstStore
+            };
+            let _locked = match self
+                .registry
+                .git
+                .acquire(namespace, editor.id(), access)
+                .await
+            {
+                Ok(locked) => locked,
+                Err(problem) => return Ok(Err(problem)),
+            };
+            if access == Access::FirstStore {
+                tx.execute("UPDATE hosted_git_store SET bound=true WHERE scope=0", &[])
+                    .await?;
+            }
+            tx.execute(
+                "INSERT INTO hosted_git_store (scope, namespace, bound) VALUES ($1,$2,true)",
+                &[&editor.id(), &namespace],
+            )
+            .await?;
+            Ok(Ok(()))
+        })
+        .await
     }
 
     async fn operation(
@@ -102,10 +230,18 @@ impl Editor<'_> {
     ) -> Result<Decision<Result<Outcome, Problem>>, DbError> {
         let repositories = &self.registry.git;
         self.source(async move |editor| {
+            if matches!(request, Request::Publish { .. } | Request::Receive(_) | Request::Discover(Service::Receive))
+                && !matches!(self.registry.target(editor.transaction(), editor.id()).await?, Target::Hosted)
+            {
+                return Ok(Err(Problem::External));
+            }
             // A lost SQL session may release its row lock while the worker
             // is queued. Read the authoritative state only *after* taking
             // the filesystem lock, then transfer that lock to the worker.
-            let locked = match Locked::acquire(namespace, editor.id()).await {
+            if !registered(editor, namespace).await? {
+                return Ok(Err(Problem::Busy));
+            }
+            let locked = match repositories.acquire(namespace, editor.id(), Access::Existing).await {
                 Ok(locked) => locked,
                 Err(problem) => return Ok(Err(problem)),
             };
@@ -113,7 +249,7 @@ impl Editor<'_> {
                 Ok(snapshot) => snapshot,
                 Err(problem) => return Ok(Err(problem)),
             };
-            let result = repositories.perform(snapshot, request).await;
+            let result = repositories.perform(Work::Hosted { snapshot, request }).await;
             if let Ok(Outcome::Published { tip, .. }) = &result {
                 let Some(receipt) = receipt else {
                     return Ok(Err(Problem::Invalid));
@@ -129,9 +265,20 @@ impl Editor<'_> {
         .await
     }
 
-    pub(crate) async fn pushes(self) -> Result<Decision<Vec<Push>>, DbError> {
+    pub(crate) async fn pushes(self) -> Result<Decision<History>, DbError> {
         self.source(async |editor| {
-            editor
+            let destination = match self
+                .registry
+                .target(editor.transaction(), editor.id())
+                .await?
+            {
+                Target::External(active) => Some(Publication::External(
+                    active.destination(editor.id(), editor.actor()),
+                )),
+                Target::Disabled => Some(Publication::Disabled),
+                Target::Hosted => None,
+            };
+            let pushes = editor
                 .transaction()
                 .query(
                     "SELECT git_commit, pushed_by, pushed_at FROM hosted_git_pushes h
@@ -141,10 +288,21 @@ impl Editor<'_> {
                 .await?
                 .iter()
                 .map(Push::from_row)
-                .collect()
+                .collect::<Result<_, _>>()?;
+            Ok(History {
+                pushes,
+                destination,
+            })
         })
         .await
     }
+}
+
+async fn registered(editor: &Contributor<'_, '_>, namespace: &str) -> Result<bool, DbError> {
+    Ok(editor.transaction().query_opt(
+        "SELECT 1 FROM hosted_git_store WHERE scope=$1 AND namespace=$2 AND bound AND NOT drained",
+        &[&editor.id(), &namespace],
+    ).await?.is_some())
 }
 
 async fn namespace(client: &mut Client) -> Result<String, DbError> {
@@ -177,7 +335,7 @@ async fn snapshot(
         let page = tx
             .query(
                 "SELECT seq, git_commit, new_pack FROM hosted_git_pushes h
-             WHERE h.application_id = $1 AND h.seq <= $2 ORDER BY h.seq DESC LIMIT 128",
+             WHERE h.application_id = $1 AND h.external_repository IS NULL AND h.seq <= $2 ORDER BY h.seq DESC LIMIT 128",
                 &[&editor.id(), &ceiling],
             )
             .await?;

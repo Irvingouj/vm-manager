@@ -175,24 +175,22 @@ impl Registry {
         }
         // Reject a false receipt before migrations. The composite foreign
         // key enforces the same binding again at Version insertion.
-        if let Some(receipt) = &version.hosted_receipt {
-            let found = self
-                .database
-                .pool()
-                .run(async |client: &mut Client| {
-                    Ok(client
-                        .query_opt(
-                            "SELECT seq FROM hosted_git_pushes WHERE application_id = $1
-                     AND git_commit = $2 AND pushed_by = $3 AND receipt = $4",
-                            &[&id, &version.git_commit, &sender.id.as_str(), receipt],
-                        )
-                        .await?
-                        .is_some())
-                })
-                .await?;
-            if !found {
-                return Ok(Sent::SourceMissing);
-            }
+        if !self
+            .database
+            .pool()
+            .run(async |client: &mut Client| {
+                self.verified_source(
+                    client,
+                    id,
+                    &version.git_commit,
+                    sender.id.as_str(),
+                    version.hosted_receipt.as_deref(),
+                )
+                .await
+            })
+            .await?
+        {
+            return Ok(Sent::SourceMissing);
         }
         if !continues(&previous, &version.migrations) {
             return Ok(Sent::Diverged);
@@ -313,6 +311,11 @@ impl Registry {
                 let actor = writer.actor();
                 let name = writer.name();
                 let transaction = writer.transaction();
+                if !self.verified_source(
+                    transaction, id, &git_commit, actor, version.hosted_receipt.as_deref(),
+                ).await? {
+                    return Ok(Recording::SourceMissing);
+                }
                 let row = transaction
                     .query_one(
                         "WITH sent AS (
@@ -335,6 +338,7 @@ impl Registry {
                             SELECT (SELECT a.name FROM applications a WHERE a.id = $1)
                                      AS application,
                                    number, declared_access, git_commit, hosted_receipt, bundle_sha256, migrations,
+                                   (SELECT h.external_repository FROM hosted_git_pushes h WHERE h.receipt=sent.hosted_receipt) AS external_repository,
                                    created_by, created_at, structures, not_found,
                                    0::bigint AS static_files, 0::bigint AS static_bytes,
                              (SELECT serving_generation FROM serving) AS serving_generation FROM sent",
@@ -405,6 +409,7 @@ impl Registry {
             })
             .await;
         match pending.answer(sent)? {
+            Recording::SourceMissing => Ok(Sent::SourceMissing),
             Recording::Recorded(record) => Ok(Sent::Sent(*record)),
             Recording::Refused(reason) => Ok(Sent::Denied(reason)),
             Recording::Diverged => Ok(Sent::Diverged),
@@ -526,6 +531,7 @@ impl Registry {
                 client
                     .query(
                         "SELECT a.name AS application, v.number, v.declared_access, v.git_commit, v.hosted_receipt,
+                                    (SELECT h.external_repository FROM hosted_git_pushes h WHERE h.receipt=v.hosted_receipt) AS external_repository,
                                     v.bundle_sha256, v.created_by, v.created_at, v.migrations, v.structures,
                                     v.not_found,
                                     (SELECT count(*) FROM version_static_files f
@@ -575,6 +581,7 @@ impl Registry {
                 client
                     .query_opt(
                         "SELECT a.name AS application, v.number, v.declared_access, v.git_commit, v.hosted_receipt,
+                                    (SELECT h.external_repository FROM hosted_git_pushes h WHERE h.receipt=v.hosted_receipt) AS external_repository,
                                     v.bundle_sha256, v.created_by, v.created_at, v.migrations, v.structures,
                                     v.not_found,
                                     (SELECT count(*) FROM version_static_files f
@@ -606,6 +613,7 @@ struct RecordedRef<'a> {
 
 /// What recording a Version came to.
 enum Recording {
+    SourceMissing,
     Refused(Denied),
     Recorded(Box<VersionRecord>),
     /// A Version recorded meanwhile has migrations this one does not continue.

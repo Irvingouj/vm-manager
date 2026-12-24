@@ -19,13 +19,24 @@ Get the Builder's approval: the first deploy creates the Application,
 and each deploy normally changes the serving Version immediately.
 Each deploy also publishes the whole Git history reachable from the selected
 commit, including deleted files and files outside the project subdirectory.
-Identify the installation and Application and ask the Builder to approve
+For hosted Git, identify the installation and Application and ask the Builder to approve
 sharing that history with all Contributors for this invocation. Only after
 approval, for a project with committed assets (or no static build), run:
 
 ```sh
 vibe deploy --allow-source-upload
 ```
+
+For external Git, run `vibe deploy --json` or `vibe push <name> --json`
+first. Show the Builder the repository, Application and commit from the
+refusal. Ask them to approve uploading the complete reachable history,
+including deleted files and other projects. The external host controls who
+can read it. Only after approval repeat that invocation with
+`--allow-source-upload --confirm-source <error.confirmation>`. In MCP pass
+both flags in `args` with the confirmation as a separate argument. Ask
+again for each operation. Keep `--allow-data-loss` approval separate.
+A lost reply may leave the remote updated. Retry the same approved commit
+to verify the ref. A later deployment failure cannot undo a push.
 
 `vibe deploy` sends the project as it is in its last commit, so a deploy needs everything committed: it refuses uncommitted changes and names the files; commit them (or add what is not part of the Application to `.gitignore`) and deploy again. It pulls every declared Resource again: when a shared structure changed, it updates `resources/<name>/` and builds against it (commit those files after), and it fails only if the code no longer type-checks against it. It then makes the checks of `vibe check`, and stops on any problem as the check does.
 
@@ -34,13 +45,13 @@ A migration that destroys data is asked about again at deploy when the Applicati
 Source approval and data loss approval are separate. A successful source
 push stays available even when the subsequent deployment fails. Use
 `vibe pushes <name>` to see the last 50 pushes and their signed-in Users.
-`vibe clone <name> <directory>` checks out the latest push in a new
+`vibe clone <name> <directory>` checks out the latest hosted push in a new
 directory. Add `--commit <full-sha>` to retrieve an earlier push. Install
 dependencies before building a clone. To publish committed HEAD without
 deploying, ask for the same approval again and run
 `vibe push <name> --allow-source-upload`.
 
-Standard Git clients can also clone, fetch and push to
+For hosted Git, standard Git clients can also clone, fetch and push to
 `https://api.<domain>/v1/applications/<name>/git` using the same API
 authorization on discovery and each request. Only `refs/heads/main` can
 be updated. Fetch an earlier pushed tip by its full SHA-1. Never put a

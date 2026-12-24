@@ -66,7 +66,7 @@ struct Resource {
 }
 
 // Reject ambiguous headers as a whole, independently for each fact.
-fn single<'a>(headers: &'a HeaderMap, field: &'static str) -> Option<&'a str> {
+pub(super) fn single<'a>(headers: &'a HeaderMap, field: &'static str) -> Option<&'a str> {
     let mut values = headers.get_all(field).iter();
     let value = values.next()?.to_str().ok()?;
     values.next().is_none().then_some(value)

@@ -155,34 +155,16 @@ impl Registry {
             return Ok(Decision::Refused(Denied::Missing));
         };
         let locked = Locked::from_row(&found)?;
-        let recording = match purpose {
-            Purpose::Edit => false,
-            Purpose::Record(expected) if locked.id == expected => true,
-            Purpose::Record(_) => return Ok(Decision::Refused(Denied::Missing)),
-        };
+        if let Purpose::Record(expected) = purpose
+            && locked.id != expected
+        {
+            return Ok(Decision::Refused(Denied::Missing));
+        }
         // The signed-in directory Groups stay with this User. Take their
         // platform Groups from memory only after the wait. An unknown
         // membership still lets a direct or directory entry decide.
-        let platform = self.membership().groups_of(user.id.as_str());
-        let row = transaction
-            .query_one(
-                concat!(
-                    "SELECT ",
-                    is_contributor!("$1", "$2", "$3", "$4"),
-                    " AS is_contributor,
-                        CASE WHEN $5 THEN (
-                            SELECT v.migrations FROM versions v WHERE v.application_id = $1
-                            ORDER BY v.number DESC LIMIT 1
-                        ) END AS migrations"
-                ),
-                &[
-                    &locked.id,
-                    &user.id.as_str(),
-                    &user.groups,
-                    &platform,
-                    &recording,
-                ],
-            )
+        let row = self
+            .current_standing(&transaction, locked.id, user, purpose)
             .await?;
         if let Some(why) = Standing::from_row(&row)?.edit_refusal() {
             return Ok(Decision::Refused(why));
@@ -196,5 +178,53 @@ impl Registry {
             },
             previous: recorded_of(column(&row, "migrations")?),
         }))
+    }
+
+    async fn current_standing(
+        &self,
+        transaction: &Transaction<'_>,
+        id: i64,
+        user: &User,
+        purpose: Purpose,
+    ) -> Result<Row, DbError> {
+        let platform = self.membership().groups_of(user.id.as_str());
+        let row = transaction
+            .query_one(
+                concat!(
+                    "SELECT ",
+                    is_contributor!("$1", "$2", "$3", "$4"),
+                    " AS is_contributor,
+                        CASE WHEN $5 THEN (
+                            SELECT v.migrations FROM versions v WHERE v.application_id = $1
+                            ORDER BY v.number DESC LIMIT 1
+                        ) END AS migrations"
+                ),
+                &[
+                    &id,
+                    &user.id.as_str(),
+                    &user.groups,
+                    &platform,
+                    &matches!(purpose, Purpose::Record(_)),
+                ],
+            )
+            .await?;
+        Ok(row)
+    }
+
+    /// Discovery may take seconds. Confirm that the transaction is still
+    /// alive and the User still contributes before sending source bytes.
+    pub(super) async fn still_contributes(
+        &self,
+        editor: &Contributor<'_, '_>,
+    ) -> Result<bool, DbError> {
+        let row = self
+            .current_standing(
+                editor.transaction(),
+                editor.id(),
+                editor.user,
+                Purpose::Edit,
+            )
+            .await?;
+        Ok(Standing::from_row(&row)?.edit_refusal().is_none())
     }
 }

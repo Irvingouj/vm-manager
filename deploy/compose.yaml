@@ -73,6 +73,8 @@ services:
       # an empty password.
       VIBE_DATABASE_URL: ${VIBE_DATABASE_URL:-postgres://vibe:${POSTGRES_PASSWORD:-}@postgres:5432/vibe}
       VIBE_CA_FILE: ${VIBE_CA_FILE:-}
+      XDG_DATA_HOME: /var/lib/vibe/git-data
+      TMPDIR: /tmp
     volumes:
       # Your company's own certificate authority, if any (VIBE_CA_FILE).
       - type: bind
@@ -86,10 +88,11 @@ services:
         source: ${VIBE_STORAGE_DIR:-./storage}
         target: /var/lib/vibe/storage
         read_only: false
-    # Hardened: a read-only root filesystem, no capability, no privilege to
-    # gain, the image's user (not root). Its one writable place is the
-    # Storage folder mounted above. The program writes its log to standard
-    # error.
+      # Docker copies the private directory from the image on first use.
+      - git-data:/var/lib/vibe/git-data
+    # Scratch only. Repositories and their journal stay on git-data.
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=256m,uid=65532,gid=65532,mode=0700
     read_only: true
     cap_drop:
       - ALL
@@ -180,6 +183,7 @@ services:
     restart: unless-stopped
 
 volumes:
+  git-data:
   postgres-data:
 
 configs:

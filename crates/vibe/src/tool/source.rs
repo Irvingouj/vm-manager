@@ -61,14 +61,42 @@ pub struct PushArgs {
 #[derive(clap::Args)]
 pub(super) struct Consent {
     /// Only after asking the Builder to approve this upload of the whole
-    /// repository history, including deleted files, to all Contributors.
+    /// repository history, including deleted files, to the named destination.
     #[arg(long)]
     allow_source_upload: bool,
+    /// External Git only: the confirmation returned for this repository and commit.
+    #[arg(long)]
+    confirm_source: Option<String>,
 }
 
 impl Consent {
-    pub(super) fn require(&self, kept: &Kept, application: &ApplicationName) -> Result<(), Ending> {
-        if self.allow_source_upload {
+    fn require(
+        &self,
+        kept: &Kept,
+        application: &ApplicationName,
+        tip: &str,
+        target: &Target,
+    ) -> Result<(), Ending> {
+        if let Some(destination) = &target.destination {
+            let confirmation = destination.confirmation(tip);
+            if self.allow_source_upload && self.confirm_source.as_ref() == Some(&confirmation) {
+                return Ok(());
+            }
+            let message = format!(
+                "Ask the Builder before uploading commit {tip} of {application} and its entire reachable history, including deleted files and other projects, to {}. The external Git host controls who can read it.",
+                Theirs::from(destination.repository.as_str())
+            );
+            let retry = format!(
+                "Only with explicit approval retry with --allow-source-upload --confirm-source {confirmation}."
+            );
+            return Err(Ending::new(
+                Exit::Refused,
+                "source-upload-confirmation-required",
+                message,
+            )
+            .amended(&retry, "confirmation", &confirmation));
+        }
+        if self.allow_source_upload && self.confirm_source.is_none() {
             return Ok(());
         }
         Err(Ending::new(
@@ -98,17 +126,36 @@ pub(super) struct Repository {
     pub tip: String,
 }
 
+async fn require_git(own: &Path) -> Result<(), Ending> {
+    // A failed exec of prlimit is a spawn error. A missing Git inside
+    // prlimit instead makes the wrapper exit unsuccessfully.
+    match run(command(own).arg("--version"), None, 1024).await {
+        Ok(_) => Ok(()),
+        #[cfg(target_os = "linux")]
+        Err(Problem::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(Ending::new(
+                Exit::Failed,
+                "prlimit-missing",
+                "Install /usr/bin/prlimit (util-linux) to run Git with resource limits.".to_owned(),
+            ))
+        }
+        Err(Problem::Invalid) if git::probe(own).await.is_ok() => Err(Ending::new(
+            Exit::Failed,
+            "git-too-old",
+            "Install Git 2.45 or later with support for --no-lazy-fetch.".to_owned(),
+        )),
+        Err(Problem::Invalid | Problem::Io(_)) => Err(Ending::new(
+            Exit::Failed,
+            "git-missing",
+            "Install git and put it on the PATH, then try again.".to_owned(),
+        )),
+        Err(problem) => Err(failed(problem)),
+    }
+}
+
 impl Repository {
     pub(super) async fn open(project: &Path, own: &Path) -> Result<Self, Ending> {
-        run(command(own).arg("--version"), None, 1024)
-            .await
-            .map_err(|_| {
-                Ending::new(
-                    Exit::Failed,
-                    "git-missing",
-                    "Install git and put it on the PATH, then try again.".to_owned(),
-                )
-            })?;
+        require_git(own).await?;
         let root = project
             .ancestors()
             .find(|p| p.join(".git").exists())
@@ -184,7 +231,14 @@ impl Repository {
         cmd
     }
 
-    pub(super) async fn upload(self, expected: Option<String>) -> Result<Upload, Ending> {
+    pub(super) async fn upload(
+        self,
+        kept: &Kept,
+        application: &ApplicationName,
+        target: &Target,
+        consent: &Consent,
+    ) -> Result<Upload, Ending> {
+        consent.require(kept, application, &self.tip, target)?;
         let input = format!("{}\n", self.tip);
         let pack = run(
             self.command(&self.root).args([
@@ -209,7 +263,8 @@ impl Repository {
             .await
             .map_err(failed)?;
         Ok(Upload {
-            expected,
+            expected: target.expected.clone(),
+            confirmation: consent.confirm_source.clone(),
             git_commit: self.tip,
             pack: STANDARD.encode(pack),
             receipt: crate::random::hex::<16>().map_err(|_| failed(Problem::Busy))?,
@@ -243,15 +298,36 @@ pub(super) async fn publish(
     Ok(published)
 }
 
-pub(super) async fn expected(
-    kept: &Kept,
-    application: &ApplicationName,
-) -> Result<Option<String>, Ending> {
+#[derive(Default)]
+pub(super) struct Target {
+    expected: Option<String>,
+    pub destination: Option<crate::hosted_git::external::Destination>,
+}
+
+pub(super) async fn expected(kept: &Kept, application: &ApplicationName) -> Result<Target, Ending> {
     let history: Pushes = shaped(
         kept.at(),
         get_signed_in(kept, &ApiPath::Pushes(application).target()).await?,
     )?;
-    Ok(history.pushes.into_iter().next().map(|row| row.git_commit))
+    if &history.application != application {
+        return Err(failed(Problem::Invalid));
+    }
+    use crate::hosted_git::external::Publication;
+    let destination =
+        match history.destination {
+            None => None,
+            Some(Publication::External(destination)) => Some(destination),
+            Some(Publication::Disabled) => return Err(Ending::new(
+                Exit::Refused,
+                "source-unavailable",
+                "External Git publication is disabled. Ask the installer to restore the binding."
+                    .to_owned(),
+            )),
+        };
+    Ok(Target {
+        destination,
+        expected: history.pushes.into_iter().next().map(|row| row.git_commit),
+    })
 }
 
 pub(super) async fn push(args: &PushArgs) -> Result<Done, Ending> {
@@ -260,12 +336,14 @@ pub(super) async fn push(args: &PushArgs) -> Result<Done, Ending> {
     // Check expiry and standing before reading local history. Publication
     // checks both again; this preflight never authorizes a later write.
     let expected = expected(&kept, application).await?;
-    args.consent.require(&kept, application)?;
+
     let project = super::check::project(args.project.as_deref(), &WHO)?;
     let own = Scratch::make(&WHO).map_err(|e| own_folder_failed(&e, &WHO))?;
     bounded(&WHO, async {
         let repo = Repository::open(&project, &own.path).await?;
-        let upload = repo.upload(expected).await?;
+        let upload = repo
+            .upload(&kept, application, &expected, &args.consent)
+            .await?;
         let published = publish(&kept, application, &upload).await?;
         Ok(Done::of(
             &published,
@@ -328,6 +406,7 @@ pub(super) async fn checkout(args: &CloneArgs) -> Result<Done, Ending> {
     bounded(&who, async {
         let parent = args.directory.parent().unwrap_or_else(|| Path::new("."));
         let staging = Scratch::under(&who, parent).map_err(cannot_create)?;
+        require_git(&staging.path).await?;
         let dir = staging.path.join("checkout");
         crate::disk::create_private_folder(&dir).map_err(cannot_create)?;
         git::import(&dir, &checkout.git_commit, Bytes::from(pack))

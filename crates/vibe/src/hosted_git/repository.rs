@@ -20,37 +20,12 @@ const ADVERTISEMENT: usize = 64 * 1024;
 const RPC_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) struct Locked {
-    bare: PathBuf,
+    pub(super) bare: PathBuf,
     // Also exclude a worker still unwinding after its SQL session was lost.
-    _exclusive: std::fs::File,
-}
-
-pub(super) fn location(namespace: &str, id: i64) -> Result<PathBuf, Problem> {
-    if namespace.len() != 32 || !namespace.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(Problem::Invalid);
-    }
-    let data = crate::config::settings()
-        .data_folder()
-        .ok_or(Problem::Busy)?;
-    Ok(data
-        .join("vibe")
-        .join("git")
-        .join(namespace)
-        .join(format!("{id}.git")))
+    pub(super) _exclusive: std::fs::File,
 }
 
 impl Locked {
-    pub(crate) async fn acquire(namespace: &str, id: i64) -> Result<Self, Problem> {
-        let bare = location(namespace, id)?;
-        crate::disk::private_tree(&bare).await?;
-        let exclusive = fs::File::open(&bare).await?.into_std().await;
-        exclusive.try_lock().map_err(|_| Problem::Busy)?;
-        Ok(Self {
-            bare,
-            _exclusive: exclusive,
-        })
-    }
-
     /// Only the latest transaction can still be waiting for installation.
     /// Check even packs unreachable from the present main after a force push.
     pub(crate) async fn check_installed(&self, hash: &str) -> Result<(), Problem> {
@@ -384,7 +359,7 @@ impl Repository {
     }
 }
 
-async fn checkout_pack(mut git: Command, tip: &str) -> Result<Vec<u8>, Problem> {
+pub(super) async fn checkout_pack(mut git: Command, tip: &str) -> Result<Vec<u8>, Problem> {
     run(
         git.args([
             "pack-objects",
@@ -433,16 +408,11 @@ async fn sync(path: &Path) -> Result<(), Problem> {
 /// A single v0 update command followed by the command-list flush.
 /// Refuse extra commands before handing any part of the request to Git.
 fn update(bytes: &[u8], expected: &str) -> Result<String, Problem> {
-    let digits = bytes.get(..4).ok_or(Problem::Invalid)?;
-    let (high, low) = digits.split_at(2);
-    let len = usize::from(u16::from_be_bytes([
-        crate::hex::byte(high).ok_or(Problem::Invalid)?,
-        crate::hex::byte(low).ok_or(Problem::Invalid)?,
-    ]));
-    let line = bytes
-        .get(4..len)
-        .filter(|_| bytes.get(len..len + 4) == Some(b"0000"))
-        .ok_or(Problem::Invalid)?;
+    let mut input = bytes;
+    let line = super::packet(&mut input).ok_or(Problem::Invalid)?;
+    if !input.starts_with(b"0000") {
+        return Err(Problem::Invalid);
+    }
     let fields = line.split(|b| *b == 0).next().ok_or(Problem::Invalid)?;
     let text = std::str::from_utf8(fields).map_err(|_| Problem::Invalid)?;
     let mut fields = text.trim_end_matches('\n').split(' ');

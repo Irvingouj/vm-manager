@@ -677,6 +677,138 @@ fn push_count(db: &Sql) -> String {
     db.value("SELECT count(*) FROM hosted_git_pushes").unwrap()
 }
 
+#[derive(Clone, Copy)]
+enum MissingStore {
+    DataHome,
+    Namespace,
+    EmptyStore,
+    ForeignStore,
+    Repository,
+}
+
+#[test]
+fn changing_xdg_data_home_cannot_acknowledge_hosted_cleanup() {
+    unavailable_store(MissingStore::DataHome);
+}
+
+#[test]
+fn a_missing_namespace_cannot_acknowledge_hosted_cleanup() {
+    unavailable_store(MissingStore::Namespace);
+}
+
+#[test]
+fn an_empty_replacement_store_cannot_acknowledge_hosted_cleanup() {
+    unavailable_store(MissingStore::EmptyStore);
+}
+
+#[test]
+fn another_installations_store_cannot_authorize_cleanup_of_the_same_numeric_id() {
+    unavailable_store(MissingStore::ForeignStore);
+}
+
+#[test]
+fn a_missing_repository_without_cleanup_evidence_keeps_the_reservation() {
+    unavailable_store(MissingStore::Repository);
+}
+
+fn unavailable_store(fault: MissingStore) {
+    let vm = with_application(admin::start());
+    let (_client, _sha) = seeded(&vm);
+    let db = admin::platform_sql(&vm);
+    let id = application_id(&db);
+    let home = vm.platform().data_home().canonicalize().unwrap();
+    let repo = repository(&vm);
+    let namespace = repo.parent().unwrap();
+    let root = namespace.parent().unwrap();
+    assert_eq!(root, home.join("vibe/git"));
+    let original = vm.options().clone().platform(vm.platform());
+    admin::delete(&vm.api_as(&dana()), APP);
+    drop(vm);
+    admin::expire(&db, APP);
+    let saved = home.join("unmounted");
+    let mut options = original.clone();
+    let moved = match fault {
+        MissingStore::DataHome => {
+            let alternate = home.join("other-data");
+            fs::create_dir(&alternate).unwrap();
+            options = options.env("XDG_DATA_HOME", alternate.to_str().unwrap());
+            None
+        }
+        MissingStore::Namespace => Some(namespace),
+        MissingStore::EmptyStore | MissingStore::ForeignStore => Some(root),
+        MissingStore::Repository => Some(repo.as_path()),
+    };
+    let mut foreign = None;
+    if let Some(path) = moved {
+        fs::rename(path, &saved).unwrap();
+        if matches!(fault, MissingStore::EmptyStore) {
+            fs::create_dir_all(namespace).unwrap();
+        }
+        if matches!(fault, MissingStore::ForeignStore) {
+            // Both platforms belong to this test. Put an unrelated real
+            // repository at the exact relative path cleanup would remove.
+            let other = installation();
+            let (_writer, sha) = seeded(&other);
+            let other_repo = repository(&other);
+            assert_eq!(other_repo.file_name(), repo.file_name());
+            let other_namespace = other_repo.parent().unwrap();
+            let other_root = other_namespace.parent().unwrap();
+            let other_options = blackbox::storage::kill(other);
+            fs::rename(other_root, root).unwrap();
+            let relocated = root.join(other_namespace.file_name().unwrap());
+            if relocated != namespace {
+                fs::rename(relocated, namespace).unwrap();
+            }
+            foreign = Some((other_options, sha));
+        }
+    }
+    let vm = Vm::start(&options);
+    // Observe a cleanup claim before checking that retries keep the name.
+    wait::until(
+        "expired Application claimed or released",
+        LIMIT,
+        Duration::from_millis(50),
+        || db.value("SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE NOT retiring)"),
+    );
+    wait::rounds(6, Duration::from_millis(250), |_| {
+        if let Some((_, sha)) = &foreign {
+            assert_eq!(
+                fs::read_to_string(repo.join("refs/heads/main"))
+                    .expect("cleanup removed a different installation's repository")
+                    .trim(),
+                sha
+            );
+        }
+        assert_eq!(push_count(&db), "1", "pushes lost with store unavailable");
+        assert_eq!(application_id(&db), id);
+        assert_api_error(
+            &vm.api_as(&alice()).create_application(APP),
+            409,
+            "name-taken",
+        );
+    });
+    drop(vm);
+    if let Some(path) = moved {
+        if fs::symlink_metadata(path).is_ok() {
+            fs::rename(path, home.join("substitute")).unwrap();
+        }
+        fs::rename(&saved, path).unwrap();
+    }
+    assert!(repo.join("HEAD").is_file());
+    let vm = Vm::start(&original);
+    assert_reclaimed(&vm, &db, &repo);
+}
+
+fn assert_reclaimed(vm: &Vm, db: &Sql, repo: &Path) {
+    admin::create_when_free(|| vm.api_as(&dana()).create_application(APP));
+    assert_eq!(push_count(db), "0");
+    assert_eq!(
+        fs::symlink_metadata(repo).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    audit(vm, &[]);
+}
+
 #[test]
 fn expiry_reclaims_only_the_deleted_id_and_reuse_cannot_fetch_its_objects() {
     let vm = with_application(admin::start());
@@ -766,6 +898,143 @@ fn expiry_removes_the_hosted_directory_without_following_links_to_external_git()
 }
 
 #[test]
+fn repeated_restarts_finish_one_expiry_across_version_file_and_push_batches() {
+    let vm = with_application(admin::start());
+    let (_client, sha) = seeded(&vm);
+    let repo = repository(&vm);
+    let db = admin::platform_sql(&vm);
+    let owner = vm.api_as(&dana());
+    let mut version = blackbox::api::version_body(&blackbox::api::marked_bundle("old"));
+    version["git_commit"] = Value::String(sha);
+    owner.send_version(APP, &version).expect_status(201);
+    admin::delete(&owner, APP);
+    let stopped = blackbox::storage::kill(vm);
+    // Only one real pack. The extra entries are empty and the 32 additional
+    // Versions and 256 pushes copy this VM's own small disposable records.
+    for n in 0..257 {
+        fs::write(repo.join(format!("fixture-{n}")), []).unwrap();
+    }
+    db.batch(
+        "INSERT INTO versions
+        SELECT (jsonb_populate_record(v,jsonb_build_object('number',n))).*
+        FROM versions v CROSS JOIN generate_series(2,33) n",
+    );
+    db.batch(
+        "INSERT INTO hosted_git_pushes (application_id, pushed_by, git_commit, receipt)
+         SELECT application_id, pushed_by, git_commit, lpad(to_hex(n), 64, '0')
+         FROM hosted_git_pushes CROSS JOIN generate_series(1,256) n",
+    );
+    assert_eq!(push_count(&db), "257");
+    assert_eq!(
+        db.value("SELECT count(*) FROM versions").as_deref(),
+        Some("33")
+    );
+    // Let each table commit one nonempty batch, then stop its next one.
+    // Neither the order of the tables nor the worker's pace matters.
+    db.batch("CREATE TABLE checkpoints (relation text PRIMARY KEY, amount integer, released boolean DEFAULT false);
+        CREATE FUNCTION checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE removed integer := (SELECT count(*) FROM previous);
+        BEGIN
+          IF removed > TG_ARGV[0]::integer THEN RAISE EXCEPTION 'oversized cleanup'; END IF;
+          IF removed = 0 THEN RETURN NULL; END IF;
+          IF EXISTS (SELECT FROM checkpoints WHERE relation=TG_TABLE_NAME AND NOT released)
+          THEN RAISE EXCEPTION 'fixture interruption'; END IF;
+          INSERT INTO checkpoints(relation,amount) VALUES (TG_TABLE_NAME, removed)
+            ON CONFLICT DO NOTHING;
+          RETURN NULL;
+        END $$;
+        CREATE TRIGGER pause_versions AFTER DELETE ON versions
+          REFERENCING OLD TABLE AS previous FOR EACH STATEMENT EXECUTE FUNCTION checkpoint('32');
+        CREATE TRIGGER pause_pushes AFTER DELETE ON hosted_git_pushes
+          REFERENCING OLD TABLE AS previous FOR EACH STATEMENT EXECUTE FUNCTION checkpoint('256')");
+    admin::expire(&db, APP);
+    let mut vm = stopped.start();
+    for _ in 0..2 {
+        let table = wait::until(
+            "one committed cleanup batch",
+            Duration::from_secs(30),
+            Duration::from_millis(50),
+            || {
+                db.value(
+                    "SELECT relation FROM checkpoints WHERE NOT released ORDER BY relation LIMIT 1",
+                )
+            },
+        );
+        assert_api_error(
+            &vm.api_as(&alice()).create_application(APP),
+            409,
+            "name-taken",
+        );
+        let stopped = blackbox::storage::kill(vm);
+        let remaining = match table.as_str() {
+            "versions" => "SELECT count(*) BETWEEN 1 AND 32 FROM versions",
+            "hosted_git_pushes" => "SELECT count(*) BETWEEN 1 AND 256 FROM hosted_git_pushes",
+            _ => panic!("unexpected cleanup table"),
+        };
+        assert_eq!(db.value(remaining).as_deref(), Some("t"));
+        db.batch(&format!(
+            "UPDATE checkpoints SET released=true WHERE relation='{table}'"
+        ));
+        vm = stopped.start();
+    }
+    assert_reclaimed(&vm, &db, &repo);
+    assert_eq!(
+        db.value("SELECT count(*) FROM versions").as_deref(),
+        Some("0")
+    );
+}
+
+#[test]
+fn a_lost_sql_reply_after_removing_hosted_files_survives_restart() {
+    // This test alone owns this Postgres and its simulated standby.
+    let held = blackbox::lost_answer::HeldPostgres::start();
+    let platform = held.platform("git_retirement");
+    let vm = with_application(Vm::start(&admin::options().platform(&platform)));
+    let (_client, _sha) = seeded(&vm);
+    let repo = repository(&vm);
+    let db = admin::platform_sql(&vm);
+    admin::delete(&vm.api_as(&dana()), APP);
+    // Hold this particular acknowledgement before COMMIT. A real COMMIT
+    // then waits on synchronous replication until after the VM is killed.
+    db.batch(
+        "SELECT pg_advisory_lock(52030);
+        CREATE FUNCTION pause_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_advisory_xact_lock(52030); RETURN OLD; END $$;
+        CREATE TRIGGER pause_ack AFTER DELETE ON hosted_git_pushes
+        FOR EACH ROW EXECUTE FUNCTION pause_ack()",
+    );
+    let vm = admin::restart_after_expiry(vm, APP);
+    let pid = wait::until(
+        "push acknowledgement blocked",
+        LIMIT,
+        Duration::from_millis(20),
+        || {
+            db.value("SELECT pid FROM pg_locks WHERE locktype='advisory' AND objid=52030 AND NOT granted")
+        },
+    );
+    assert!(!repo.try_exists().unwrap());
+    held.hold();
+    db.batch("SELECT pg_advisory_unlock(52030)");
+    wait::until(
+        "hosted cleanup COMMIT waiting for its reply",
+        LIMIT,
+        Duration::from_millis(20),
+        || {
+            db.value(&format!(
+                "SELECT 1 FROM pg_stat_activity WHERE pid={pid} AND wait_event='SyncRep'"
+            ))
+        },
+    );
+    let stopped = blackbox::storage::kill(vm);
+    held.let_through();
+    held.wait_until_none_waiting("hosted cleanup");
+    assert_eq!(push_count(&db), "0");
+    db.batch("DROP FUNCTION pause_ack() CASCADE");
+    let vm = stopped.start();
+    assert_reclaimed(&vm, &db, &repo);
+}
+
+#[test]
 fn interrupted_push_removal_retries_after_restart() {
     let vm = with_application(admin::start());
     let (_client, _first) = seeded(&vm);
@@ -790,6 +1059,10 @@ fn interrupted_push_removal_retries_after_restart() {
     );
     let stopped = blackbox::storage::kill(vm);
     assert_eq!(push_count(&db), "1");
+    assert!(
+        !repo.try_exists().unwrap(),
+        "fixture must interrupt SQL after file removal"
+    );
     db.batch("DROP FUNCTION interrupt_cleanup() CASCADE");
     let vm = stopped.start();
     admin::create_when_free(|| vm.api_as(&dana()).create_application(APP));
@@ -1109,5 +1382,103 @@ fn discovery_requires_a_smart_service_and_never_redirects_to_dumb_git() {
             answer.status
         );
         assert!(answer.header("location").is_none());
+    }
+}
+
+#[test]
+fn cold_restore_recovers_a_committed_pending_pack_and_displaced_tips() {
+    use std::os::unix::fs::MetadataExt;
+
+    let vm = installation();
+    let (client, first) = seeded(&vm);
+    let middle = client.commit("middle");
+    client.ok(&["push", &url(vm.address()), MAIN]);
+    let repo = repository(&vm);
+    let prior = installed(&repo);
+    let refs = files(&repo.join("refs"));
+    client.ok(&["switch", "--orphan", "replacement"]);
+    let latest = client.commit("latest");
+    client.ok(&["push", "--force", &url(vm.address()), MAIN]);
+    let expected = [
+        (latest.as_str(), "dana"),
+        (middle.as_str(), "dana"),
+        (first.as_str(), "dana"),
+    ];
+    let committed = audit(&vm, &expected);
+    let options = vm.options().clone().platform(vm.platform());
+    drop(client);
+    drop(vm);
+
+    // Keep this disposable platform's matching SQL frozen. Reconstruct a
+    // stop after commit with only the pack linked into objects, before refs.
+    let pair: Vec<_> = installed(&repo).difference(&prior).cloned().collect();
+    assert_eq!(pair.len(), 2);
+    let pending = repo.join("pending/pack");
+    fs::create_dir_all(&pending).unwrap();
+    for file in &pair {
+        let saved = pending.join(file.file_name().unwrap());
+        if !saved.exists() {
+            fs::hard_link(file, saved).unwrap();
+        }
+        if file.extension().unwrap() == "idx" {
+            fs::remove_file(file).unwrap();
+        }
+    }
+    let retained: Vec<_> = files(&repo.join("refs"))
+        .difference(&refs)
+        .cloned()
+        .collect();
+    assert_eq!(retained.len(), 1);
+    fs::remove_file(&retained[0]).unwrap();
+    fs::write(repo.join("refs/heads/main"), format!("{middle}\n")).unwrap();
+
+    let root = repo.parent().unwrap().parent().unwrap();
+    let before = files(root);
+    assert!(
+        before.iter().any(|p| !p.starts_with(&repo)
+            && p.file_name().unwrap().as_encoded_bytes().starts_with(b".")),
+        "include the hidden installation identity"
+    );
+    let backup = Machine::new();
+    let copy = backup.root().join("git-backup");
+    let archive = |from: &Path, to: &Path| {
+        let mut cp = Command::new("/usr/bin/cp");
+        cp.env_clear().args(["-a", "--"]).arg(from).arg(to);
+        let result = run_to_exit(cp, LIMIT).unwrap();
+        assert!(
+            result.status.is_some_and(|s| s.success()),
+            "{}",
+            result.stderr
+        );
+    };
+    archive(root, &copy);
+    fs::remove_dir_all(root).unwrap();
+    archive(&copy, root);
+    assert_eq!(files(root), before);
+    for restored in &before {
+        let saved = copy.join(restored.strip_prefix(root).unwrap());
+        let original = fs::metadata(&saved).unwrap();
+        let current = fs::metadata(restored).unwrap();
+        assert_eq!(original.uid(), current.uid());
+        assert_eq!(original.gid(), current.gid());
+        assert_eq!(original.mode(), current.mode());
+        assert!(fs::read(&saved).unwrap() == fs::read(restored).unwrap());
+    }
+    let pack = pair
+        .iter()
+        .find(|p| p.extension().unwrap() == "pack")
+        .unwrap();
+    let linked = pending.join(pack.file_name().unwrap());
+    assert_eq!(
+        fs::metadata(pack).unwrap().ino(),
+        fs::metadata(linked).unwrap().ino()
+    );
+    let vm = Vm::start(&options);
+    Client::new(&vm, Some(&dana())).tip(&vm, &latest);
+    assert_eq!(audit(&vm, &expected), committed);
+    assert!(pair.iter().all(|p| p.is_file()));
+    assert_eq!(fs::read_to_string(&retained[0]).unwrap().trim(), latest);
+    for (sha, text) in [(&first, "first"), (&middle, "middle"), (&latest, "latest")] {
+        fetch_from_scratch(&vm, sha, text);
     }
 }

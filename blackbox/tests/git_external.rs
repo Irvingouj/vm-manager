@@ -1,0 +1,777 @@
+//! External Git (#201). Only disposable repositories and loopback listeners.
+//! Git itself unpacks and checks the objects; the proxy controls reply loss.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use blackbox::admin::{self, create_when_free, delete, expire_and_restart, platform_sql, restore};
+use blackbox::deploy::{
+    BUILDERS, DEPLOY_TIMEOUT, DataLossAtDeploy, commit_all, deploy_project, git, git_binary,
+    git_ok, hand_written, head, notes_project, signed_in, versions_of,
+};
+use blackbox::outbound::{Origin, Reply, Seen, Wire};
+use blackbox::people::{alice, dana};
+use blackbox::program::{run_to_exit, run_with_input};
+use blackbox::sdk::TempProject;
+use blackbox::sharing::{add, contributors_ok, remove, share_ok, user};
+use blackbox::tls::{Authority, Files, Front};
+use blackbox::tool::{Machine, Run, set_mode, signed_in_as};
+use blackbox::{Vm, VmOptions};
+use serde_json::{Value, json};
+
+const APP: &str = "board";
+const TOKEN: &str = "external-test-only-3cfM19jWVx7Bq2";
+const BINDINGS: &str = "VIBE_GIT_BINDINGS";
+const UPLOAD: &str = "--allow-source-upload";
+const LOSS: &str = "--allow-data-loss";
+const WAIT: Duration = Duration::from_secs(15);
+const REPO: &str = "team/board.git";
+
+fn reference(sha: &str) -> String {
+    format!("refs/heads/vibe/{sha}")
+}
+
+#[derive(Clone, Copy)]
+enum Answer {
+    Normal,
+    Reject,
+    DisconnectBefore,
+    DisconnectAfter,
+    HideAfter,
+}
+
+// Only these fixed CGI routes can reach Git. No request header, credential,
+// URL component or client-supplied path becomes a process argument.
+fn backend(root: &Path, request: &Seen) -> Reply {
+    let (path, query) = match (request.method.as_str(), request.target.as_str()) {
+        ("GET", "/team/board.git/info/refs?service=git-receive-pack") => {
+            ("/team/board.git/info/refs", "service=git-receive-pack")
+        }
+        ("GET", "/team/board.git/info/refs?service=git-upload-pack") => {
+            ("/team/board.git/info/refs", "service=git-upload-pack")
+        }
+        ("POST", "/team/board.git/git-receive-pack")
+            if request.header("content-type") == Some("application/x-git-receive-pack-request") =>
+        {
+            ("/team/board.git/git-receive-pack", "")
+        }
+        _ => return Reply::new(404),
+    };
+    if !request.body_complete || request.body_len != u64::try_from(request.body_head.len()).unwrap()
+    {
+        return Reply::new(413);
+    }
+    // The script lock serializes this one scratch file. Origin keeps at most
+    // 1 MiB per body. Only advertisements and receive status (ASCII pkt-lines,
+    // including NUL) come back through the rig's bounded process reader.
+    let input = root.join("rpc");
+    fs::write(&input, &request.body_head).unwrap();
+    let mut cgi = Command::new(git_binary());
+    cgi.env_clear()
+        .current_dir(root)
+        .args(["-c", "core.hooksPath=/dev/null", "http-backend"])
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_PROJECT_ROOT", root)
+        .env("GIT_HTTP_EXPORT_ALL", "1")
+        .env("REMOTE_USER", "fixture")
+        .env("REMOTE_ADDR", "127.0.0.1")
+        .env("REQUEST_METHOD", &request.method)
+        .env("PATH_INFO", path)
+        .env("QUERY_STRING", query)
+        .env(
+            "CONTENT_TYPE",
+            request.header("content-type").unwrap_or_default(),
+        )
+        .env("CONTENT_LENGTH", request.body_len.to_string());
+    let result = run_with_input(cgi, fs::File::open(input).unwrap().into(), WAIT).unwrap();
+    assert!(
+        result.status.is_some_and(|s| s.success()),
+        "{}",
+        result.stderr
+    );
+    let (headers, body) = result.stdout.split_once("\r\n\r\n").unwrap();
+    let mime = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("Content-Type: "))
+        .unwrap();
+    Reply::ok(body.as_bytes()).header("content-type", mime)
+}
+
+struct Remote {
+    front: Front,
+    origin: Origin,
+    files: Files,
+    url: String,
+    bare: PathBuf,
+}
+
+impl Remote {
+    fn new() -> Self {
+        let files = Files::new();
+        set_mode(files.dir(), 0o700);
+        let ca = Authority::new("External Git test CA");
+        files.authorities("ca.pem", &[&ca]);
+        set_mode(&files.write("bearer", TOKEN.as_bytes()), 0o600);
+        let origin = Origin::start_at([127, 0, 0, 1].into(), Wire::BehindFront);
+        let front = Front::tls(
+            &ca.issue(&["localhost"]),
+            ([127, 0, 0, 1], origin.port()).into(),
+        );
+        let url = format!("https://localhost:{}/{REPO}", front.port());
+        let bare = files.dir().join(REPO);
+        git_ok(
+            files.dir(),
+            &["init", "--bare", "--template=", "-b", "main", REPO],
+        );
+        git_ok(&bare, &["config", "core.hooksPath", "/dev/null"]);
+        let remote = Self {
+            front,
+            origin,
+            files,
+            url,
+            bare,
+        };
+        remote.answer(Answer::Normal);
+        remote
+    }
+
+    fn answer(&self, mode: Answer) {
+        let root = self.files.dir().to_owned();
+        let hidden = Mutex::new(false);
+        self.origin.script(move |request| {
+            let mut unavailable = hidden.lock().unwrap();
+            if request.header_all("authorization") != [format!("Bearer {TOKEN}")] {
+                return Reply::new(401);
+            }
+            if *unavailable {
+                return Reply::new(503);
+            }
+            if request.method != "POST" {
+                return backend(&root, request);
+            }
+            match mode {
+                Answer::Reject => Reply::new(403).body(TOKEN.as_bytes()),
+                Answer::DisconnectBefore => Reply::closes(),
+                Answer::DisconnectAfter => {
+                    let _reply = backend(&root, request);
+                    Reply::closes()
+                }
+                Answer::HideAfter => {
+                    let reply = backend(&root, request);
+                    *unavailable = true;
+                    reply
+                }
+                Answer::Normal => backend(&root, request),
+            }
+        });
+    }
+
+    fn binding(&self, id: i64) -> Value {
+        json!({"application":APP,"application_id":id,"repository":self.url,
+            "credential_file":self.files.dir().join("bearer")})
+    }
+
+    fn configure(&self, vm: &Vm, bindings: &Value) -> VmOptions {
+        let path = self.files.write(
+            "bindings.json",
+            json!({"bindings":bindings}).to_string().as_bytes(),
+        );
+        set_mode(&path, 0o600);
+        vm.options()
+            .clone()
+            .platform(vm.platform())
+            .env(BINDINGS, path.to_str().unwrap())
+            .env(
+                "VIBE_CA_FILE",
+                self.files.dir().join("ca.pem").to_str().unwrap(),
+            )
+    }
+
+    fn bind(&self, vm: Vm) -> Vm {
+        let options = self.configure(&vm, &json!([self.binding(id_of(&vm))]));
+        drop(vm);
+        Vm::start(&options)
+    }
+
+    fn refs(&self) -> String {
+        git_ok(
+            &self.bare,
+            &["for-each-ref", "--format=%(objectname) %(refname)"],
+        )
+    }
+
+    fn only(&self, sha: &str) {
+        assert_eq!(self.refs(), format!("{sha} {}\n", reference(sha)));
+        git_ok(&self.bare, &["fsck", "--strict"]);
+    }
+
+    fn posts(&self) -> usize {
+        self.origin
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST")
+            .count()
+    }
+
+    fn verified(&self) {
+        let requests = self.origin.requests();
+        let post = requests
+            .iter()
+            .rposition(|r| r.method == "POST")
+            .expect("no receive-pack");
+        assert!(
+            requests[post + 1..]
+                .iter()
+                .any(|r| r.method == "GET" && r.path() == "/team/board.git/info/refs"),
+            "no fresh advertisement after receive-pack"
+        );
+    }
+
+    fn check_credentials(&self, vm: &Vm, machine: &Machine, dir: &Path, run: &Run) {
+        let platform = machine.kept_credential(vm);
+        for connection in self.front.connections() {
+            assert_eq!(connection.received_bytes, connection.received.len());
+            assert!(!String::from_utf8_lossy(&connection.received).contains(&platform));
+        }
+        for request in self.origin.requests() {
+            assert!(request.header_all("authorization") == [format!("Bearer {TOKEN}")]);
+            assert!(request.header("cookie").is_none());
+        }
+        for text in [
+            &run.stdout,
+            &run.stderr,
+            &format!("{:?}", vm.lines()),
+            &git_ok(dir, &["config", "--local", "--list"]),
+            &git_ok(&self.bare, &["config", "--local", "--list"]),
+            &fs::read_to_string(Path::new(vm.options().env_value("HOME").unwrap()).join("args"))
+                .unwrap_or_default(),
+        ] {
+            assert!(
+                !text.contains(TOKEN) && !text.contains(&platform),
+                "credential leaked"
+            );
+        }
+    }
+
+    fn installation(&self) -> Vm {
+        // Record short-lived Git arguments on both sides. No inherited
+        // installation settings, helper configuration or proxy variables.
+        let shim = self.files.write(
+            "git",
+            b"#!/bin/sh\n(ulimit -f 1024; printf '%s\\n' \"$@\" >> \"${0%/*}/args\") || exit 1\nexec \"${0%/*}/real\" \"$@\"\n",
+        );
+        set_mode(&shim, 0o700);
+        std::os::unix::fs::symlink(git_binary(), self.files.dir().join("real")).unwrap();
+        let path = format!("{}:/usr/bin:/bin", self.files.dir().display());
+        let vm = Vm::start(
+            &admin::options()
+                .clear_environment()
+                .env("HOME", self.files.dir().to_str().unwrap())
+                .env("PATH", &path)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null"),
+        );
+        vm.api_as(&dana().in_groups(&[BUILDERS]))
+            .create_application(APP)
+            .expect_status(201);
+        vm
+    }
+}
+
+fn id_of(vm: &Vm) -> i64 {
+    platform_sql(vm)
+        .value("SELECT id FROM applications WHERE name='board'")
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+struct Builder<'a> {
+    vm: &'a Vm,
+    remote: &'a Remote,
+    machine: Machine,
+    dir: &'a Path,
+}
+
+impl<'a> Builder<'a> {
+    fn new(vm: &'a Vm, remote: &'a Remote, project: &'a TempProject) -> Self {
+        Self {
+            vm,
+            remote,
+            machine: signed_in(vm),
+            dir: &project.dir,
+        }
+    }
+
+    fn run(&self, verb: &str, extra: &[&str]) -> Run {
+        let mut args = vec![verb];
+        if verb == "push" {
+            args.push(APP);
+        }
+        args.extend(["--project", self.dir.to_str().unwrap(), "--json"]);
+        args.extend_from_slice(extra);
+        let run = self.machine.run_into_files(
+            &args,
+            &[
+                ("PATH", self.vm.options().env_value("PATH").unwrap()),
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+            ],
+            DEPLOY_TIMEOUT,
+        );
+        self.remote
+            .check_credentials(self.vm, &self.machine, self.dir, &run);
+        run
+    }
+
+    fn ask(&self, verb: &str, flags: &[&str]) -> String {
+        let before = self.remote.front.accepted();
+        let run = self.run(verb, flags);
+        let message = run.json_error(3, "source-upload-confirmation-required");
+        assert!(
+            message.contains(&self.remote.url) && message.contains(&head(self.dir)),
+            "{message}"
+        );
+        let words = message.to_lowercase();
+        for word in [APP, "histor", "delet", "project", "read", "builder", "ask"] {
+            assert!(words.contains(word), "missing {word}: {message}");
+        }
+        let confirmation = run.json()["error"]["confirmation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!confirmation.is_empty());
+        assert_eq!(self.remote.front.accepted(), before);
+        confirmation
+    }
+
+    fn approved(&self, verb: &str, confirmation: &str) -> Run {
+        self.run(verb, &[UPLOAD, "--confirm-source", confirmation])
+    }
+
+    fn pushes(&self) -> Value {
+        let run = self.machine.run(&["pushes", APP, "--json"]);
+        self.remote
+            .check_credentials(self.vm, &self.machine, self.dir, &run);
+        run.ok_json()["pushes"].clone()
+    }
+}
+
+fn refused(run: &Run) -> String {
+    assert!(matches!(run.code, Some(1..=3)), "{}", run.describe());
+    let message = run.json()["error"]["message"].as_str().unwrap().to_owned();
+    assert!(!message.is_empty());
+    message
+}
+
+#[test]
+fn invalid_bindings_stop_startup_without_exposing_the_credential() {
+    let remote = Remote::new();
+    let vm = remote.installation();
+    let id = id_of(&vm);
+    let binding = remote.binding(id);
+    let options = remote.configure(&vm, &json!([binding]));
+    drop(vm);
+    let reject = |entries: Value| {
+        remote.files.write(
+            "bindings.json",
+            json!({"bindings":entries}).to_string().as_bytes(),
+        );
+        let diagnostic = Vm::try_start(&options, WAIT)
+            .err()
+            .expect("invalid external binding was accepted");
+        assert!(!diagnostic.contains(TOKEN));
+        assert!(
+            diagnostic.contains("exited (exit status:") && !diagnostic.contains("exit status: 0)"),
+            "{diagnostic}"
+        );
+    };
+    for url in [
+        remote.url.replace("https:", "http:"),
+        remote
+            .url
+            .replace("localhost", &format!("builder:{TOKEN}@localhost")),
+        format!("{}?secret={TOKEN}", remote.url),
+        format!("{}#{TOKEN}", remote.url),
+    ] {
+        let mut bad = binding.clone();
+        bad["repository"] = json!(url);
+        reject(json!([bad]));
+    }
+    reject(json!([binding, binding]));
+    let mut wrong = binding.clone();
+    wrong["application"] = json!("different");
+    reject(json!([wrong]));
+    reject(json!([{"application":APP}]));
+    remote
+        .files
+        .write("bearer", format!("{TOKEN}\nsecond").as_bytes());
+    reject(json!([binding]));
+    assert_eq!(remote.front.accepted(), 0);
+}
+
+#[test]
+fn only_the_approved_history_is_pushed_and_the_version_keeps_its_destination() {
+    let remote = Remote::new();
+    let vm = remote.bind(remote.installation());
+    let project = deploy_project("external-history", APP);
+    project.write("deleted", "earlier");
+    let parent = commit_all(&project.dir, "earlier");
+    fs::remove_file(project.path("deleted")).unwrap();
+    let selected = commit_all(&project.dir, "selected");
+    git_ok(&project.dir, &["switch", "--orphan", "elsewhere"]);
+    project.write("other", "unrelated");
+    let other = commit_all(&project.dir, "other");
+    git_ok(&project.dir, &["switch", "main"]);
+    let builder = Builder::new(&vm, &remote, &project);
+    let approval = builder.ask("deploy", &[]);
+    builder.ask("deploy", &[UPLOAD]);
+    refused(&builder.run("deploy", &["--confirm-source", &approval]));
+    assert_eq!(remote.front.accepted(), 0);
+    let deployed = builder.approved("deploy", &approval).ok_json();
+    assert_eq!(deployed["git_commit"], selected);
+    remote.verified();
+    remote.only(&selected);
+    assert_eq!(
+        git_ok(&remote.bare, &["show", &format!("{parent}:deleted")]),
+        "earlier"
+    );
+    assert_ne!(git(&remote.bare, &["cat-file", "-e", &other]).code, Some(0));
+    let rows = builder.pushes();
+    assert_eq!(rows[0]["git_commit"], selected);
+    assert_eq!(rows[0]["pushed_by"], "dana");
+    assert!(remote.files.dir().join("args").metadata().unwrap().len() > 0);
+    let check_version = |vm: &Vm| {
+        let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
+        let version = api.get_version(APP, 1).expect_status(200).json();
+        assert!(!version.to_string().contains(TOKEN));
+        assert_eq!(version["git_commit"], selected);
+        let source = &version["source"];
+        assert_eq!(source["status"], "external");
+        assert_eq!(source["repository"], remote.url);
+        assert_eq!(source["ref"], reference(&selected));
+        assert_eq!(api.versions(APP)[0]["source"], *source);
+    };
+    check_version(&vm);
+    let second = Remote::new();
+    let vm = second.bind(vm);
+    check_version(&vm);
+    let builder = Builder::new(&vm, &second, &project);
+    refused(&builder.approved("deploy", &approval));
+    assert_eq!(second.front.accepted(), 0);
+    assert_eq!(versions_of(&vm, APP).0, 1);
+    let fresh = builder.ask("push", &[]);
+    assert_eq!(
+        builder.approved("push", &fresh).ok_json()["git_commit"],
+        selected
+    );
+    second.only(&selected);
+}
+
+#[test]
+fn consent_does_not_survive_a_commit_change_or_authorize_another_user() {
+    let remote = Remote::new();
+    let vm = remote.bind(remote.installation());
+    let project = deploy_project("external-access", APP);
+    let builder = Builder::new(&vm, &remote, &project);
+    let stale = builder.ask("push", &[UPLOAD]);
+    commit_all(&project.dir, "new tip");
+    refused(&builder.approved("push", &stale));
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let member = [user("alice")];
+    share_ok(&owner, &vm, APP, &add(&member));
+    let other = Builder {
+        machine: signed_in_as(&vm, &alice().in_groups(&[BUILDERS])),
+        ..Builder::new(&vm, &remote, &project)
+    };
+    let approval = builder.ask("push", &[]);
+    other
+        .approved("push", &approval)
+        .json_error(3, "not-a-contributor");
+    contributors_ok(&owner, &vm, APP, &add(&member));
+    let own = other.ask("push", &[]);
+    contributors_ok(&owner, &vm, APP, &remove(&member));
+    other
+        .approved("push", &own)
+        .json_error(3, "not-a-contributor");
+    assert_eq!(remote.front.accepted(), 0);
+    assert_eq!(builder.pushes(), json!([]));
+}
+
+#[test]
+fn redirects_refusals_and_loss_before_update_leave_no_version_or_push() {
+    let remote = Remote::new();
+    let vm = remote.bind(remote.installation());
+    let project = deploy_project("external-failure", APP);
+    let builder = Builder::new(&vm, &remote, &project);
+    let approval = builder.ask("deploy", &[]);
+    let trap = Front::tls(
+        &Authority::new("trap").issue(&["localhost"]),
+        remote.front.address(),
+    );
+    remote.origin.always(Reply::redirect(
+        307,
+        &format!("https://localhost:{}/trap", trap.port()),
+    ));
+    refused(&builder.approved("deploy", &approval));
+    assert!(remote.front.accepted() > 0);
+    assert_eq!(trap.accepted(), 0);
+    for answer in [Answer::Reject, Answer::DisconnectBefore] {
+        remote.answer(answer);
+        let before = remote.posts();
+        let message = refused(&builder.approved("deploy", &approval)).to_lowercase();
+        assert!(remote.posts() > before);
+        if matches!(answer, Answer::DisconnectBefore) {
+            assert!(
+                message.contains("may") || message.contains("might"),
+                "{message}"
+            );
+            remote.verified();
+        }
+        assert_eq!(versions_of(&vm, APP).0, 0);
+        assert_eq!(builder.pushes(), json!([]));
+        assert!(remote.refs().is_empty());
+    }
+    remote.answer(Answer::Normal);
+    builder.approved("deploy", &approval).ok_json();
+    remote.only(&head(&project.dir));
+    assert_eq!(versions_of(&vm, APP).0, 1);
+}
+
+#[test]
+fn lost_success_is_verified_and_a_conflicting_ref_is_never_overwritten() {
+    let remote = Remote::new();
+    let vm = remote.bind(remote.installation());
+    let project = deploy_project("external-disconnect", APP);
+    let builder = Builder::new(&vm, &remote, &project);
+    let first = head(&project.dir);
+    let approval = builder.ask("deploy", &[]);
+    remote.answer(Answer::DisconnectAfter);
+    builder.approved("deploy", &approval).ok_json();
+    remote.verified();
+    remote.only(&first);
+    assert_eq!(versions_of(&vm, APP).0, 1);
+    remote.answer(Answer::Normal);
+    let next = commit_all(&project.dir, "later");
+    let target = reference(&next);
+    git_ok(&remote.bare, &["update-ref", &target, &first]);
+    let before = remote.refs();
+    let approval = builder.ask("deploy", &[]);
+    refused(&builder.approved("deploy", &approval));
+    assert_eq!(remote.refs(), before);
+    assert_eq!(versions_of(&vm, APP).0, 1);
+    assert_eq!(builder.pushes().as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn even_a_successful_rpc_requires_readback_and_retry_reuses_the_exact_ref() {
+    let remote = Remote::new();
+    let vm = remote.bind(remote.installation());
+    let project = deploy_project("external-readback", APP);
+    let builder = Builder::new(&vm, &remote, &project);
+    let sha = head(&project.dir);
+    let approval = builder.ask("deploy", &[]);
+    remote.answer(Answer::HideAfter);
+    refused(&builder.approved("deploy", &approval));
+    remote.only(&sha);
+    remote.verified();
+    assert_eq!(versions_of(&vm, APP).0, 0);
+    assert_eq!(builder.pushes(), json!([]));
+    remote.answer(Answer::Normal);
+    let before = remote.posts();
+    builder.approved("deploy", &approval).ok_json();
+    assert_eq!(remote.posts(), before);
+    assert_eq!(versions_of(&vm, APP).0, 1);
+    assert_eq!(builder.pushes()[0]["git_commit"], sha);
+    remote.only(&sha);
+}
+
+#[test]
+fn removed_binding_fails_closed_and_preexisting_hosted_source_remains_readable() {
+    let remote = Remote::new();
+    let vm = remote.installation();
+    let project = deploy_project("external-removed", APP);
+    let original = head(&project.dir);
+    assert!(native_push(&vm, &project.dir));
+    let vm = remote.bind(vm);
+    commit_all(&project.dir, "not hosted");
+    let builder = Builder::new(&vm, &remote, &project);
+    let approval = builder.ask("push", &[]);
+    assert!(!native_push(&vm, &project.dir));
+    let options = vm
+        .options()
+        .clone()
+        .platform(vm.platform())
+        .without_env(BINDINGS);
+    drop(vm);
+    let vm = Vm::start(&options);
+    let builder = Builder::new(&vm, &remote, &project);
+    refused(&builder.approved("push", &approval));
+    refused(&builder.run("push", &[UPLOAD]));
+    refused(&builder.run("deploy", &[UPLOAD]));
+    assert!(!native_push(&vm, &project.dir));
+    assert_eq!(builder.pushes().as_array().unwrap().len(), 1);
+    let checkout = builder.machine.root().join("original");
+    builder
+        .machine
+        .run(&["clone", APP, checkout.to_str().unwrap(), "--json"])
+        .ok_json();
+    assert_eq!(head(&checkout), original);
+    assert_eq!(remote.front.accepted(), 0);
+    assert_eq!(versions_of(&vm, APP).0, 0);
+}
+
+#[test]
+fn deletion_restore_and_name_reuse_never_touch_the_external_repository() {
+    let remote = Remote::new();
+    let vm = remote.bind(remote.installation());
+    let id = id_of(&vm);
+    let project = deploy_project("external-retention", APP);
+    let sha = head(&project.dir);
+    let builder = Builder::new(&vm, &remote, &project);
+    let approval = builder.ask("push", &[]);
+    builder.approved("push", &approval).ok_json();
+    let rows = builder.pushes();
+    let before = remote.front.accepted();
+    let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    delete(&api, APP);
+    refused(&builder.approved("push", &approval));
+    refused(&builder.machine.run(&["pushes", APP, "--json"]));
+    restore(&vm, APP);
+    assert_eq!(id_of(&vm), id);
+    assert_eq!(builder.pushes(), rows);
+    builder.ask("push", &[]);
+    delete(&api, APP);
+    let vm = expire_and_restart(vm, APP);
+    let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    create_when_free(|| api.create_application(APP));
+    assert_ne!(id_of(&vm), id);
+    let replacement = Builder::new(&vm, &remote, &project);
+    refused(&replacement.approved("push", &approval));
+    assert_eq!(replacement.pushes(), json!([]));
+    replacement.run("push", &[UPLOAD]).ok_json();
+    assert_eq!(remote.front.accepted(), before);
+    remote.only(&sha);
+    // Same URL and commit, newly bound id. Only a new confirmation can work.
+    let vm = remote.bind(vm);
+    let replacement = Builder::new(&vm, &remote, &project);
+    refused(&replacement.approved("push", &approval));
+    assert_eq!(remote.front.accepted(), before);
+    let fresh = replacement.ask("push", &[]);
+    replacement.approved("push", &fresh).ok_json();
+    assert!(remote.front.accepted() > before);
+    remote.only(&sha);
+}
+
+#[test]
+fn later_migration_failure_cannot_undo_the_external_push() {
+    let remote = Remote::new();
+    let vm = remote.bind(remote.installation());
+    let project = notes_project(&signed_in(&vm), "external-loss", APP);
+    let builder = Builder::new(&vm, &remote, &project);
+    let initial = builder.ask("deploy", &[]);
+    builder.approved("deploy", &initial).ok_json();
+    let first = head(&project.dir);
+    hand_written(
+        &builder.machine,
+        &project,
+        "empty_notes",
+        "TRUNCATE \"notes\";\n",
+    );
+    let next = commit_all(&project.dir, "truncate");
+    let before = remote.front.accepted();
+    DataLossAtDeploy::of(&builder.run("deploy", &[UPLOAD]));
+    let approval = builder.ask("deploy", &[LOSS]);
+    DataLossAtDeploy::of(&builder.approved("deploy", &approval));
+    assert_eq!(remote.front.accepted(), before);
+    let failed = builder.run("deploy", &[LOSS, UPLOAD, "--confirm-source", &approval]);
+    failed.json_error(1, "migration-failed");
+    let words = failed.stdout.to_lowercase();
+    assert!(
+        words.contains("push")
+            && (words.contains("remain") || words.contains("roll") || words.contains("undo")),
+        "{words}"
+    );
+    assert_eq!(versions_of(&vm, APP).0, 1);
+    assert_eq!(builder.pushes()[0]["git_commit"], next);
+    for sha in [first, next] {
+        assert_eq!(
+            git_ok(&remote.bare, &["rev-parse", &reference(&sha)]).trim(),
+            sha
+        );
+    }
+}
+
+fn git_client(dir: &Path) -> Command {
+    let mut command = Command::new(git_binary());
+    command
+        .env_clear()
+        .current_dir(dir)
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "http.lowSpeedLimit=1",
+            "-c",
+            "http.lowSpeedTime=5",
+            "--config-env=http.extraHeader=FIXTURE_HEADER",
+        ]);
+    command
+}
+
+fn native_push(vm: &Vm, dir: &Path) -> bool {
+    assert!(vm.address().ip().is_loopback());
+    let credential = vm
+        .api_as(&dana().in_groups(&[BUILDERS]))
+        .tool_credential()
+        .0;
+    let mut command = git_client(dir);
+    command
+        .env(
+            "FIXTURE_HEADER",
+            format!("Authorization: Bearer {credential}"),
+        )
+        .env("GIT_ALLOW_PROTOCOL", "http")
+        .args([
+            "-c",
+            &format!("http.extraHeader=Host: {}", vm.api_host()),
+            "push",
+            &format!("http://{}/v1/applications/{APP}/git", vm.address()),
+            "HEAD:refs/heads/main",
+        ]);
+    let result = run_to_exit(command, WAIT).unwrap_or_else(|_| panic!("cannot start Git"));
+    assert!(!result.stderr.contains(&credential) && !result.stdout.contains(&credential));
+    result.status.expect("Git timed out").success()
+}
+
+// Exercise the fixture independently even while the product lacks bindings.
+#[test]
+fn fixture_accepts_a_real_smart_https_pack() {
+    let remote = Remote::new();
+    let project = deploy_project("external-smoke", APP);
+    let sha = head(&project.dir);
+    let mut command = git_client(&project.dir);
+    command
+        .env("GIT_ALLOW_PROTOCOL", "https")
+        .env("GIT_SSL_CAINFO", remote.files.dir().join("ca.pem"))
+        .env("FIXTURE_HEADER", format!("Authorization: Bearer {TOKEN}"))
+        .args(["push", &remote.url, &format!("HEAD:{}", reference(&sha))]);
+    let result = run_to_exit(command, WAIT).unwrap();
+    assert!(
+        result.status.is_some_and(|s| s.success()),
+        "{}",
+        result.stderr
+    );
+    remote.only(&sha);
+}

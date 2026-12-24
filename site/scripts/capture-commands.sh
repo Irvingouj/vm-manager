@@ -30,7 +30,7 @@ cmd() {
   for c in operation-log change-history reset; do cmd local "$c"; done
   sec "Hosted Git"
   for c in clone push pushes; do cmd "$c"; done
-  sec "Deploying"
+  sec "Deploying" 'Before each `vibe deploy` or `vibe push`, show the Builder the installation, Application and commit. Ask for approval to upload the entire reachable Git history, including deleted files and files outside the project directory. All Contributors can read hosted source. Only after approval add `--allow-source-upload`. For external Git, show the exact repository and explain that the external host controls access. A push can survive a failed deployment. After approval for that repository and commit, also pass `--confirm-source` with the returned confirmation. Approval for `--allow-data-loss` is separate.'
   for c in deploy versions drift go-back logs delete; do cmd "$c"; done
   sec "Scheduled and background work"
   cmd jobs

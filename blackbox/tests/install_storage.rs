@@ -13,7 +13,7 @@
 //!   it is not there), and `vibe` is started with `--storage-root
 //!   /var/lib/vibe/storage`. Everything else of `vibe`'s hardening is as
 //!   before: read-only root filesystem, no capability, `no-new-privileges`,
-//!   the image's user `65532:65532`, no tmpfs. (What the files say as text
+//!   the image's user `65532:65532`, private /tmp tmpfs. (What the files say as text
 //!   is pinned in `storage_deploy_files.rs`; this file pins what Compose
 //!   and Docker do with them.)
 //! - a folder holding nothing but `compose.yaml`, `.env` and `certs/`
@@ -27,7 +27,7 @@
 //!   allows beside the files, so that a Platform administrator can sign in
 //!   and be refused.)
 //! - what the install tests show, besides what "What the install tests
-//!   show" says: the `docker inspect` line becomes *no mount but
+//!   show" says: the `docker inspect` line becomes *alongside Git, only
 //!   `/etc/vibe/ca` read-only and `/var/lib/vibe/storage` read-write*;
 //!   with `storage/` owned by `65532:65532` and `storage/marketing/` made
 //!   in it, a Platform administrator registers `marketing` over HTTPS, a
@@ -290,10 +290,10 @@ fn administrator_signed_in(at: &mut Installed) -> (Machine, String) {
 
 /// What `docker inspect` says of the running `vibe` container (CONTRACT.md,
 /// "Storage: Installing"): the line of "What the install tests show"
-/// becomes *no mount but `/etc/vibe/ca` read-only and
+/// becomes *alongside Git, only `/etc/vibe/ca` read-only and
 /// `/var/lib/vibe/storage` read-write*, and everything else of `vibe`'s
 /// hardening is as before: read-only root filesystem, no capability,
-/// `no-new-privileges`, the image's user `65532:65532`, no tmpfs, with
+/// `no-new-privileges`, the image's user `65532:65532`, private /tmp tmpfs, with
 /// `--storage-root /var/lib/vibe/storage` on its command line.
 fn assert_mounted_storage(at: &Installed, host_folder: &Path) {
     let install = &at.install;
@@ -352,21 +352,15 @@ fn assert_mounted_storage(at: &Installed, host_folder: &Path) {
         "expected the image's user {IMAGE_USER}: {}",
         context()
     );
-    assert!(
-        host["Tmpfs"]
-            .as_object()
-            .is_none_or(serde_json::Map::is_empty),
-        "expected no tmpfs: {}",
-        context()
-    );
+    blackbox::install::assert_git_mounts(&vibe);
 
-    // No mount but /etc/vibe/ca read-only and /var/lib/vibe/storage
+    // Alongside Git, only /etc/vibe/ca read-only and /var/lib/vibe/storage
     // read-write.
     let mounts = vibe["Mounts"].as_array().cloned().unwrap_or_default();
     assert_eq!(
         mounts.len(),
-        2,
-        "expected two mounts of vibe's, /etc/vibe/ca read-only and {STORAGE_ROOT} read-write: {}",
+        3,
+        "expected three mounts including Git of vibe's, /etc/vibe/ca read-only and {STORAGE_ROOT} read-write: {}",
         context()
     );
     let by_destination = |destination: &str| {
@@ -583,7 +577,7 @@ fn storage_mounted_read_write_the_file_a_request_puts_is_on_the_host_and_answere
         "expected the installation to answer before OIDC is connected"
     );
 
-    // The `docker inspect` line: no mount but `/etc/vibe/ca` read-only and
+    // The `docker inspect` line: alongside Git, only `/etc/vibe/ca` read-only and
     // `/var/lib/vibe/storage` read-write, the hardening as before, the
     // image's user `65532:65532`, `--storage-root` on the command line.
     assert_mounted_storage(&at, &storage);
@@ -882,10 +876,10 @@ export default defineApp(manifest, {
 
 /// Resolve the actual named volume, including the Compose project prefix,
 /// without starting Postgres on the destination.
-fn offline_volume(install: &Install) -> String {
-    let postgres = install.inspect(&install.container("postgres"));
-    assert_eq!(postgres["State"]["Running"], false);
-    let mut volumes = postgres["Mounts"]
+fn offline_volume(install: &Install, service: &str) -> String {
+    let container = install.inspect(&install.container(service));
+    assert_eq!(container["State"]["Running"], false);
+    let mut volumes = container["Mounts"]
         .as_array()
         .unwrap()
         .iter()
@@ -936,10 +930,11 @@ fn cold_backup_restores_sign_in_own_rows_storage_and_static_files_in_a_fresh_pro
     let check = at.reach.url("recovery", "/check.txt");
     assert_eq!(browser.open(&check).response.body(), asset.as_bytes());
 
-    // Both archives come from the same stopped installation. Keep the
+    // All archives come from the same stopped installation. Keep the
     // tar files out of the harness's text output and away from other users.
     at.install.compose_ok(&["stop"], DOCKER_WAIT);
-    let old = offline_volume(&at.install);
+    let old = offline_volume(&at.install, "postgres");
+    let old_git = offline_volume(&at.install, "vibe");
     let backup = at.install.dir().join("backup");
     fs::DirBuilder::new().mode(0o700).create(&backup).unwrap();
     let archive = |install: &Install, mount: &str, mode: &str, file: &str, paths: &[&str]| {
@@ -975,6 +970,14 @@ fn cold_backup_restores_sign_in_own_rows_storage_and_static_files_in_a_fresh_pro
         cluster,
         &["."],
     );
+    let git = "/backup/git.tar";
+    archive(
+        &at.install,
+        &format!("{old_git}:/data:ro"),
+        "-cf",
+        git,
+        &["."],
+    );
     at.install.take_down_now();
     drop(source_guard);
     fs::remove_dir_all(&storage).unwrap();
@@ -994,8 +997,11 @@ fn cold_backup_restores_sign_in_own_rows_storage_and_static_files_in_a_fresh_pro
         site,
         &[],
     );
-    restored.compose_ok(&["create", "postgres"], DOCKER_WAIT);
-    let new = offline_volume(&restored);
+    restored.compose_ok(&["create", "postgres", "vibe"], DOCKER_WAIT);
+    let new = offline_volume(&restored, "postgres");
+    let new_git = offline_volume(&restored, "vibe");
+    assert_ne!(old_git, new_git);
+    archive(&restored, &format!("{new_git}:/data"), "-xf", git, &[]);
     assert_ne!(old, new);
     archive(&restored, &format!("{new}:/data"), "-xf", cluster, &[]);
 

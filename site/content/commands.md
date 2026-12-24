@@ -385,9 +385,15 @@ Arguments:
 
 Options:
       --project <PROJECT>
-      --allow-source-upload  Only after asking the Builder to approve this upload of the whole repository history, including deleted files, to all Contributors
-      --json                 Print exactly one JSON object on standard output
-  -h, --help                 Print help
+
+      --allow-source-upload
+          Only after asking the Builder to approve this upload of the whole repository history, including deleted files, to the named destination
+      --confirm-source <CONFIRM_SOURCE>
+          External Git only: the confirmation returned for this repository and commit
+      --json
+          Print exactly one JSON object on standard output
+  -h, --help
+          Print help
 ```
 
 ### `vibe pushes`
@@ -408,6 +414,8 @@ Options:
 
 ## Deploying
 
+Before each `vibe deploy` or `vibe push`, show the Builder the installation, Application and commit. Ask for approval to upload the entire reachable Git history, including deleted files and files outside the project directory. All Contributors can read hosted source. Only after approval add `--allow-source-upload`. For external Git, show the exact repository and explain that the external host controls access. A push can survive a failed deployment. After approval for that repository and commit, also pass `--confirm-source` with the returned confirmation. Approval for `--allow-data-loss` is separate.
+
 ### `vibe deploy`
 
 ```text
@@ -416,13 +424,22 @@ Deploy the project: build it on this machine from its last commit, check it, and
 Usage: vibe deploy [OPTIONS]
 
 Options:
-      --allow-source-upload  Only after asking the Builder to approve this upload of the whole repository history, including deleted files, to all Contributors
-      --project <PROJECT>    The project to deploy; without it, the current directory
-      --allow-data-loss      Deploy although a migration this Version adds destroys data while the Application already has a Version. Only when the Builder has clearly said that this data may be lost
-      --build-static         Run the trusted commit's npm build locally and deploy its fresh public/ files. Commit package.json, package-lock.json and browser/ sources. Ignore /public/ in .gitignore and untrack previous output with git rm -r --cached public
-      --timeout <TIMEOUT>    The longest the deploy may take on this machine, in seconds (1 to 3600; 300 without it). Sending the Version has its own end
-      --json                 Print exactly one JSON object on standard output
-  -h, --help                 Print help
+      --allow-source-upload
+          Only after asking the Builder to approve this upload of the whole repository history, including deleted files, to the named destination
+      --confirm-source <CONFIRM_SOURCE>
+          External Git only: the confirmation returned for this repository and commit
+      --project <PROJECT>
+          The project to deploy; without it, the current directory
+      --allow-data-loss
+          Deploy although a migration this Version adds destroys data while the Application already has a Version. Only when the Builder has clearly said that this data may be lost
+      --build-static
+          Run the trusted commit's npm build locally and deploy its fresh public/ files. Commit package.json, package-lock.json and browser/ sources. Ignore /public/ in .gitignore and untrack previous output with git rm -r --cached public
+      --timeout <TIMEOUT>
+          The longest the deploy may take on this machine, in seconds (1 to 3600; 300 without it). Sending the Version has its own end
+      --json
+          Print exactly one JSON object on standard output
+  -h, --help
+          Print help
 ```
 
 ### `vibe versions`

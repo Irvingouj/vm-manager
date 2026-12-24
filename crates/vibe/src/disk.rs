@@ -43,6 +43,9 @@ pub const PRIVATE_EXECUTABLE: u32 = 0o700;
 /// folder, the data folder of the local Postgres.
 pub const PRIVATE_FOLDER: u32 = 0o700;
 
+/// [`PRIVATE_FOLDER`] for descriptor-relative directory creation.
+pub const PRIVATE_FOLDER_RAW: RawMode = 0o700;
+
 /// [`PRIVATE_FILE`] as the raw mode `rustix` takes (a probe file).
 pub const PRIVATE_FILE_RAW: RawMode = 0o600;
 

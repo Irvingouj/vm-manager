@@ -47,6 +47,10 @@ pub enum StartError {
     StandInNotOnLoopback(SocketAddr),
     #[error("the platform database did not answer in time")]
     DatabaseLate,
+    #[error(
+        "Cannot load VIBE_GIT_BINDINGS: check private files, HTTPS destinations and Application ids"
+    )]
+    GitBindings,
     #[error("the OIDC connection cannot be read: {0}")]
     ConnectionUnread(platform_db::DbError),
     #[error(

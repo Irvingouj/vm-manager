@@ -1149,6 +1149,14 @@ async fn call(
     )
     .await
     .map_err(|f| failed(kept.at(), f))?;
+    accepted_reply(kept, reply, accepted)
+}
+
+fn accepted_reply(
+    kept: &Kept,
+    reply: Reply,
+    accepted: &[StatusCode],
+) -> Result<Result<Open, Reply>, Ending> {
     if accepted.contains(&reply.status) {
         json_of(kept.at(), reply.json).map(Ok)
     } else if reply.status == StatusCode::UNAUTHORIZED {

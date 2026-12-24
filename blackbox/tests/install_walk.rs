@@ -100,20 +100,14 @@ fn assert_hardened_and_published_on_loopback_only(at: &Installed) {
         "expected a user given as a number that is not 0: {}",
         context()
     );
-    assert!(
-        host["Tmpfs"]
-            .as_object()
-            .is_none_or(serde_json::Map::is_empty),
-        "expected no tmpfs: {}",
-        context()
-    );
-    // No mount but /etc/vibe/ca read-only and /var/lib/vibe/storage
+    blackbox::install::assert_git_mounts(&vibe);
+    // Alongside Git, only /etc/vibe/ca read-only and /var/lib/vibe/storage
     // read-write (CONTRACT.md, "Storage: Installing").
     let mounts = vibe["Mounts"].as_array().cloned().unwrap_or_default();
     assert_eq!(
         mounts.len(),
-        2,
-        "expected two mounts, /etc/vibe/ca read-only and /var/lib/vibe/storage read-write: {}",
+        3,
+        "expected three mounts including Git, /etc/vibe/ca read-only and /var/lib/vibe/storage read-write: {}",
         context()
     );
     let mounted = |destination: &str| {

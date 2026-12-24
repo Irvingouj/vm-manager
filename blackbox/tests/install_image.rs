@@ -713,3 +713,42 @@ fn the_images_notices_are_what_third_party_licenses_sh_writes_for_its_target() {
         "expected the image's {LICENSES} to be what `scripts/third-party-licenses.sh --target {target}` writes (CONTRACT.md, \"The first release: The scripts that make it\")"
     );
 }
+
+#[test]
+#[ignore = "needs Docker and a built image: scripts/install-gate.sh"]
+fn prlimit_can_run_git_as_the_image_user_with_only_private_scratch_and_git_data() {
+    let image = image();
+    assert_eq!(inspect_image(&image)["Config"]["User"], "65532:65532");
+    // Anonymous volume populated from the image and removed with the
+    // container. No shell, network, host configuration or host repository.
+    for args in [
+        &[
+            "init",
+            "--bare",
+            "--template=",
+            "/var/lib/vibe/git-data/probe.git",
+        ][..],
+        &["init", "--bare", "--template=", "/tmp/probe.git"],
+        &["hash-object", "--stdin"],
+    ] {
+        let mut run = vec![
+            "run",
+            "--rm",
+            "--pull",
+            "never",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--volume=/var/lib/vibe/git-data",
+            "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=256m,uid=65532,gid=65532,mode=0700",
+            "--entrypoint=/usr/bin/prlimit",
+            &image,
+            "--core=0",
+            "--",
+            "git",
+        ];
+        run.extend_from_slice(args);
+        docker_ok(&run, DOCKER_WAIT);
+    }
+}

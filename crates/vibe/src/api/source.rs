@@ -19,7 +19,7 @@ use crate::registry::{Decision, Editor};
 use hyper::{HeaderMap, header};
 
 impl Sends for Upload {
-    const FORM: &'static str = r#"{ "expected": "previous commit or null", "git_commit": "commit", "pack": "base64 Git pack", "receipt": "32 hex digits" }"#;
+    const FORM: &'static str = r#"{ "expected": "previous commit or null", "git_commit": "commit", "pack": "base64 Git pack", "receipt": "32 hex digits", "confirmation": "external Git confirmation or null" }"#;
 }
 
 fn allowed<T>(decision: Decision<T>) -> Result<T, ApiError> {
@@ -43,7 +43,14 @@ async fn perform(
     request: Request,
     receipt: Option<String>,
 ) -> Result<Outcome, ApiError> {
-    allowed(editor.git(request, receipt).await?)?.map_err(|why| match why {
+    outcome(allowed(editor.git(request, receipt).await?)?)
+}
+
+fn outcome(result: Result<Outcome, Problem>) -> Result<Outcome, ApiError> {
+    result.map_err(|why| match why {
+        Problem::External | Problem::Lost => ApiError::BadQuery(
+            "External Git publication could not be verified. The remote may have changed. Check the binding and retry with fresh approval.".to_owned(),
+        ),
         Problem::Invalid => invalid(),
         Problem::Missing => ApiError::NoSource,
         Problem::Stale => {
@@ -65,6 +72,7 @@ pub(super) async fn publish<H: ApiHost>(
         .await?;
     let Upload {
         expected,
+        confirmation,
         git_commit,
         pack,
         receipt,
@@ -76,12 +84,25 @@ pub(super) async fn publish<H: ApiHost>(
         return Err(invalid());
     }
     let bytes = STANDARD.decode(pack).map_err(|_| invalid())?;
-    let request = Request::Publish {
-        expected,
-        tip: git_commit,
-        pack: Bytes::from(bytes),
+    let pack = Bytes::from(bytes);
+    let result = match confirmation {
+        Some(value) => outcome(allowed(
+            editor.external(git_commit, pack, receipt, value).await?,
+        )?)?,
+        None => {
+            perform(
+                editor,
+                Request::Publish {
+                    expected,
+                    tip: git_commit,
+                    pack,
+                },
+                Some(receipt),
+            )
+            .await?
+        }
     };
-    let Outcome::Published { tip, .. } = perform(editor, request, Some(receipt)).await? else {
+    let Outcome::Published { tip, .. } = result else {
         return Err(ApiError::Internal);
     };
     Ok(Answer::json(
@@ -249,12 +270,13 @@ pub(super) async fn pushes<H: ApiHost>(
         .api()
         .editor(&name, &signed.user, Contributing::Source)
         .await?;
-    let pushes = allowed(editor.pushes().await?)?;
+    let history = allowed(editor.pushes().await?)?;
     Ok(Answer::json(
         StatusCode::OK,
         &Pushes {
             application: name,
-            pushes,
+            pushes: history.pushes,
+            destination: history.destination,
         },
     ))
 }

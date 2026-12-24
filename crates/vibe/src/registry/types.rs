@@ -434,6 +434,7 @@ pub struct VersionRecord {
     pub declared_access: Open,
     pub git_commit: String,
     pub hosted_receipt: Option<String>,
+    pub external_repository: Option<String>,
     pub bundle_sha256: String,
     /// `[ { name, sha256 } ]`, in order.
     pub migrations: Open,

@@ -82,11 +82,11 @@ use super::pull::INDEX_FIRST_LINE;
 use super::theirs::Theirs;
 use super::wire::{Declarations, NoteReason, Notice};
 use super::{
-    Done, Ending, Exit, Output, get_signed_in, project_of, read_kept, resource_folder,
-    resources_folder, shaped,
+    Done, Ending, Exit, Output, client, project_of, read_kept, resource_folder, resources_folder,
+    shaped,
 };
 use crate::answer::{ErrorWords, NoExtras};
-use crate::api::wire::{ResourceRead, ResourcesView};
+use crate::api::wire::{ResourceRead, ResourcesView, SOURCE, SOURCE_PROTOCOL};
 use crate::api_path::ApiPath;
 use crate::open::{Member, ObjectOnly, Open, lenient};
 use crate::resources::{ResourceKind, ResourceName};
@@ -260,16 +260,30 @@ impl Registry {
 pub(super) struct SignedIn {
     pub kept: super::credential_file::Kept,
     pub registry: Registry,
+    pub supports_source: bool,
 }
 
 pub(super) async fn signed_in() -> Result<SignedIn, Ending> {
     let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
-    let registry = shaped(
-        kept.at(),
-        get_signed_in(&kept, &ApiPath::Resources.target()).await?,
-    )?;
-    Ok(SignedIn { kept, registry })
+    let client::WithHeaders { reply, headers } = client::with_headers(
+        &kept.at(),
+        hyper::Method::GET,
+        &ApiPath::Resources.target(),
+        client::Sign::Credential(&kept.credential),
+        None,
+        client::ANSWER_TIMEOUT,
+    )
+    .await
+    .map_err(|f| super::failed(kept.at(), f))?;
+    let json = super::accepted_reply(&kept, reply, &[hyper::StatusCode::OK])?
+        .map_err(|reply| super::not_success(kept.at(), &reply))?;
+    let registry = shaped(kept.at(), json)?;
+    Ok(SignedIn {
+        kept,
+        registry,
+        supports_source: super::capabilities::single(&headers, SOURCE) == Some(SOURCE_PROTOCOL),
+    })
 }
 
 /// The project's packages, as Node resolves them.
