@@ -877,6 +877,15 @@ A cast of the `json-cast` kind followed by a change of a captured table in the s
 - A row of a table with a column named `t`, `vm_row`, `vm_new` or `vm_old`, of any type, is recorded whole, like any row.
 - What is recorded does not depend on the writer's session settings: with `extra_float_digits`, `TimeZone`, `IntervalStyle`, `DateStyle` or `bytea_output` set otherwise in the transaction that writes (a migration can set them; the runtime role can through its own role settings), the history row holds every digit, and times with the offset `+00:00`.
 - While a cast of the `json-cast` kind exists, every change of a captured table fails with `VM003`, whoever makes it. (A migration that makes one is refused, so this is seen only if one was made otherwise.)
+- Form 7 (chosen by the agent) reduces the cost of this check when there
+  is no candidate cast. Check at every existing capture point. A previous
+  successful write gives no assurance about the next one. A permitted
+  cast must not hide a refused cast. After the refused cast is dropped,
+  writes resume. Refused changes leave neither changed rows nor Change
+  history. Bring a ready form 6 own database to form 7 at startup before
+  serving, preserving existing data and Change history, including keys
+  with `INCLUDE` payload excluded. Check the cost separately from the
+  correctness tests with paired database and HTTP timings.
 - A virtual generated column (Postgres 18) is recorded as null: it holds no data of its own, and the capture computes nothing. Postgres itself refuses one that calls a function of the Application's.
 
 ### The migration role's password
