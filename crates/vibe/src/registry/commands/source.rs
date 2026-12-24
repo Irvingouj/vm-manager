@@ -1,6 +1,8 @@
 //! All hosted reads and writes use the Application lock and a fresh
 //! Contributor decision. Hold that lock across the bounded repository
 //! operation so recovery and the expected-tip comparison see one state.
+use std::collections::HashSet;
+
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio_postgres::Row;
@@ -377,6 +379,7 @@ async fn snapshot(
     let tx = editor.transaction();
     let mut current = None;
     let mut ceiling = i64::MAX;
+    let mut push_rows = 0usize;
     // Walk the (application_id, seq) index in descending order, one
     // bounded page at a time within the pool's operation deadline.
     loop {
@@ -387,6 +390,10 @@ async fn snapshot(
                 &[&editor.id(), &ceiling],
             )
             .await?;
+        push_rows = match push_rows.checked_add(page.len()) {
+            Some(count) => count,
+            None => return Ok(Err(Problem::Busy)),
+        };
         for row in &page {
             let Entry { seq, tip } = Entry::from_row(row)?;
             ceiling = seq
@@ -401,7 +408,43 @@ async fn snapshot(
             }
         }
         if page.len() < 128 {
-            return Ok(Ok(Snapshot { locked, current }));
+            break;
         }
     }
+    let mut refs = match locked.ref_scan(push_rows).await {
+        Ok(refs) => refs,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    loop {
+        let batch = match refs.next_batch().await {
+            Ok(Some(batch)) => batch,
+            Ok(None) => break,
+            Err(problem) => return Ok(Err(problem)),
+        };
+        if !check_ref_batch(editor, batch.as_slice()).await? {
+            return Ok(Err(Problem::Busy));
+        }
+    }
+    drop(refs);
+    Ok(Ok(Snapshot { locked, current }))
+}
+
+async fn check_ref_batch(
+    editor: &Contributor<'_, '_>,
+    commits: &[String],
+) -> Result<bool, DbError> {
+    let rows = editor
+        .transaction()
+        .query(
+            "SELECT DISTINCT h.git_commit AS git_commit FROM hosted_git_pushes h
+              WHERE h.application_id = $1 AND h.external_repository IS NULL
+                AND h.git_commit = ANY ($2)",
+            &[&editor.id(), &commits],
+        )
+        .await?;
+    let mut registered = HashSet::with_capacity(rows.len());
+    for row in &rows {
+        registered.insert(column::<String>(row, "git_commit")?);
+    }
+    Ok(commits.iter().all(|commit| registered.contains(commit)))
 }

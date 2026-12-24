@@ -2,6 +2,8 @@
 //! Only install packs named by a committed push. A receive-pack always
 //! runs in a disposable bare repository, never against the published refs.
 
+mod refs;
+
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -9,6 +11,7 @@ use bytes::Bytes;
 use tokio::fs;
 use tokio::process::Command;
 
+use self::refs::RefScan;
 use super::{
     OBJECTS, Outcome, PACK_BYTES, Problem, Request, Service, Snapshot, Tip, check_sizes, command,
     commit, import, run,
@@ -26,6 +29,12 @@ pub(crate) struct Locked {
 }
 
 impl Locked {
+    /// Read-only ref registration check before recovery writes anything.
+    /// The returned scan borrows this lock's path until it is dropped.
+    pub(crate) async fn ref_scan(&self, push_rows: usize) -> Result<RefScan<'_>, Problem> {
+        RefScan::open(&self.bare, push_rows).await
+    }
+
     /// Only the latest transaction can still be waiting for installation.
     /// Check even packs unreachable from the present main after a force push.
     pub(crate) async fn check_installed(&self, hash: &str) -> Result<(), Problem> {

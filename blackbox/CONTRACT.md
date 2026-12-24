@@ -6279,6 +6279,37 @@ files or between ref updates. A lost commit reply never authorizes
 removing the only durable copy. All earlier pushed tips remain fetchable
 after multiple updates and restarts.
 
+Before initializing, reconciling or deleting abandoned `pending` work for
+a registered repository, check under its Application row lock and
+repository file lock that every publishable ref on disk belongs to
+committed hosted pushes. With no hosted push for that Application, there
+must be no publishable ref: `refs/heads/main` is absent, `refs/vibe/tips/`
+holds no tip ref (an empty directory is allowed), and no other head or
+nonempty `packed-refs` exists. With pushes, `refs/heads/main`, when
+present, and each `refs/vibe/tips/<commit>` must name a commit recorded in
+`hosted_git_pushes` for that Application; a hidden tip's file content must
+equal `<commit>`, and any other publishable ref or nonempty `packed-refs`
+is refused. This check is read-only and leaves the entire Git store
+unchanged on refusal. It permits all normal interrupted recovery: the
+latest committed pack may still be only in `pending`, the hidden latest
+tip may be absent, `main` may be absent or older than the latest committed
+tip, and a leftover `update-ref` `.lock` file beside a legitimate ref is
+ignored and never causes refusal. An existing `HEAD` must be a symbolic
+reference to `refs/heads/main`: a detached `HEAD` or one pointing at another
+branch is refused because Git advertises it separately from the checked
+refs. With committed pushes, `HEAD` must exist and have that symbolic
+value. Before the first push, an absent `HEAD` is allowed so first
+initialization can be retried after an interrupted attempt; a present
+`HEAD` must still name `refs/heads/main`. A mismatch refuses hosted Git
+discovery, transfer, publication and checkout with the usual unavailable
+response instead of serving unregistered history. The check uses bounded memory and
+batched database checks (one statement per bounded group of refs) rather
+than one query per ref. It checks ref registration, not object media, and
+does not claim to detect every database/volume mismatch. A repeated
+publication whose `request_id` already has a committed receipt keeps
+returning that prior receipt without reading the repository. Restoring the
+matching Postgres and Git backups from the same point remains required.
+
 Once an Application's hosted repository has been registered and has a
 committed hosted push, an ordinary hosted Git operation -- smart
 discovery, upload or receive transfer, source checkout, or a new hosted

@@ -216,6 +216,7 @@ pub mod engine_process;
 pub mod expect;
 pub mod firefox;
 pub mod generate;
+pub mod git_backup;
 pub mod groups;
 pub mod history;
 pub mod history_earlier;
