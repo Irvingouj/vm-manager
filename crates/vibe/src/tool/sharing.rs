@@ -457,6 +457,7 @@ async fn change(change: Change, args: &Changed) -> Result<Done, Ending> {
     let after: ChangedView<'static> = shaped(kept.at(), after)?;
     let ChangedView {
         application,
+        application_id: _,
         added,
         removed,
     } = &after;

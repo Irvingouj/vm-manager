@@ -439,14 +439,19 @@ impl Api {
                 application,
                 added,
                 removed,
-            } => Ok(Answer::json(
-                StatusCode::OK,
-                &ChangedView {
-                    application: self.after_change(&application, user)?,
-                    added: added.iter().map(EntryView::of).collect(),
-                    removed: removed.iter().map(EntryView::of).collect(),
-                },
-            )),
+            } => {
+                let view = self.after_change(&application, user)?;
+                let application_id = view.contributor.then_some(application.id);
+                Ok(Answer::json(
+                    StatusCode::OK,
+                    &ChangedView {
+                        application: view,
+                        application_id,
+                        added: added.iter().map(EntryView::of).collect(),
+                        removed: removed.iter().map(EntryView::of).collect(),
+                    },
+                ))
+            }
             refused => Err(ApiError::of_change(refused, list)),
         }
     }

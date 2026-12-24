@@ -384,6 +384,9 @@ impl ApplicationView<'static> {
 pub(crate) struct ChangedView<'a> {
     #[serde(flatten)]
     pub application: ApplicationView<'a>,
+    /// The same id a Contributor reads with the Application after the change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application_id: Option<i64>,
     pub added: Vec<EntryView<'a>>,
     pub removed: Vec<EntryView<'a>>,
 }
@@ -1616,11 +1619,13 @@ mod view_tests {
     fn a_change_and_a_switch_are_the_application_with_their_own_members_after_it() {
         let changed = ChangedView {
             application: application(),
+            application_id: Some(42),
             added: vec![entry()],
             removed: vec![],
         };
         let mut wire = application_wire();
         if let Some(object) = wire.as_object_mut() {
+            object.insert("application_id".into(), json!(42));
             object.insert("added".into(), json!([entry_wire()]));
             object.insert("removed".into(), json!([]));
         }
