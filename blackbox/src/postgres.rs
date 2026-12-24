@@ -190,13 +190,25 @@ fn has_all_three(bin: &Path) -> bool {
 /// The Postgres binaries, found or downloaded once per test binary.
 pub fn binaries() -> &'static Binaries {
     static BINARIES: OnceLock<Result<Binaries, String>> = OnceLock::new();
-    match BINARIES.get_or_init(find_binaries) {
+    match BINARIES.get_or_init(|| find_binaries(CacheMiss::Download)) {
         Ok(binaries) => binaries,
         Err(problem) => panic!("cannot get Postgres binaries for the tests: {problem}"),
     }
 }
 
-fn find_binaries() -> Result<Binaries, String> {
+#[derive(Clone, Copy)]
+enum CacheMiss {
+    Download,
+    Fail,
+}
+
+/// Discover an existing installation without populating the shared result
+/// or creating the download cache.
+pub fn offline_binaries() -> Result<Binaries, String> {
+    find_binaries(CacheMiss::Fail)
+}
+
+fn find_binaries(miss: CacheMiss) -> Result<Binaries, String> {
     if let Some(dir) = std::env::var_os("VIBE_TEST_PG_BIN") {
         let bin = PathBuf::from(dir);
         if !has_all_three(&bin) {
@@ -226,7 +238,7 @@ fn find_binaries() -> Result<Binaries, String> {
             origin: Origin::OnTheMachine,
         });
     }
-    let bin = downloaded(MAJOR)?;
+    let bin = cached_binaries(MAJOR, miss)?;
     Ok(Binaries {
         bin,
         origin: Origin::Cache,
@@ -240,7 +252,7 @@ fn find_binaries() -> Result<Binaries, String> {
 pub fn other_binaries() -> &'static Binaries {
     static OTHER: OnceLock<Result<Binaries, String>> = OnceLock::new();
     match OTHER.get_or_init(|| {
-        downloaded(OTHER_MAJOR).map(|bin| Binaries {
+        cached_binaries(OTHER_MAJOR, CacheMiss::Download).map(|bin| Binaries {
             bin,
             origin: Origin::Cache,
         })
@@ -323,10 +335,8 @@ pub fn cache_dir() -> Result<PathBuf, String> {
     Ok(base.join("vm-blackbox"))
 }
 
-/// zonky's binaries of this major version for this platform, downloaded
-/// and unpacked into the cache unless they are there already. Returns their
-/// `bin` directory.
-fn downloaded(major: u32) -> Result<PathBuf, String> {
+/// The unpacked `bin` directory for this platform, downloading only when permitted.
+fn cached_binaries(major: u32, miss: CacheMiss) -> Result<PathBuf, String> {
     let (zonky_version, platform, sha256) = ARCHIVES
         .iter()
         .find(|(m, _, os, arch, _, _)| {
@@ -346,6 +356,11 @@ fn downloaded(major: u32) -> Result<PathBuf, String> {
     // so if it is there, it is whole.
     if has_all_three(&home.join("bin")) {
         return Ok(home.join("bin"));
+    }
+    if let CacheMiss::Fail = miss {
+        return Err(format!(
+            "no local or cached Postgres {major} available offline; set VIBE_TEST_PG_BIN to its bin directory"
+        ));
     }
     fs::create_dir_all(&cache)
         .map_err(|e| format!("cannot create the cache {}: {e}", cache.display()))?;
