@@ -296,3 +296,20 @@ the same tip and a deploy can create another Version. A matching external
 ref needs no second update. Only a hosted Version omitting both
 `application_id` and `hosted_receipt` can be unverified. Null, partial or
 mismatched claims are refused. This preserves legacy SHA-only submissions.
+
+### Static files and Version admission carry the immutable id (chosen by the agent)
+
+Static transfer uses `POST /v1/applications/<name>/static/<application_id>/missing`
+and `PUT /v1/applications/<name>/static/<application_id>/files/<sha256>`
+under the same canonical positive id parser as Git; the name-only paths
+remain for legacy clients and their free-name claiming. `vibe deploy` and
+MCP pass the id confirmed for the existing Application or from its own
+`201` creation, never a later name lookup, and stop on any refusal.
+
+Version admission's initial `static_held` lookup joins the active
+Application by name and expected id with its matching `static_files` rows
+in one read-only statement. No row is a missing identity (`404`, before
+bundle load or migrations); an active row with no matching files is an
+ordinary empty inventory. The separate final check keeps `FOR KEY SHARE`
+under the recording transaction's Application lock; no initial lock or
+timestamp refresh is held across bundle loading or migrations.

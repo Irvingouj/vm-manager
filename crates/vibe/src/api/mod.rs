@@ -520,6 +520,19 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
             .finish(),
     );
     table.register(
+        ApiPattern::StaticMissingById,
+        &route()
+            .post(Users, static_files::missing_by_id::<H>)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::StaticFileById,
+        &route()
+            .streamed()
+            .put(Users, static_files::send_file_by_id::<H>)
+            .finish(),
+    );
+    table.register(
         ApiPattern::GoBack,
         &route()
             .post(Users, applications::go_back::<H>)

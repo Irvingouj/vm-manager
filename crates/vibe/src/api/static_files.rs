@@ -13,7 +13,7 @@ use hyper::{HeaderMap, StatusCode};
 
 use super::error::{ApiError, Bound, Contributing};
 use super::extract::{ApiJson, Sends, Signed, StreamedBody};
-use super::inputs::{AppName, DigestPath, Named, VersionPath};
+use super::inputs::{AppName, DigestPath, GitId, Named, VersionPath};
 use super::wire::{
     StaticAskedIn, StaticFileView, StaticListedView, StaticMissingView, VersionStaticView,
 };
@@ -39,7 +39,22 @@ pub(super) async fn missing<H: ApiHost>(
     Named(AppName(name)): Named<AppName>,
     body: ApiJson<StaticAskedIn>,
 ) -> Result<Answer, ApiError> {
-    host.api().static_missing(&signed.user, &name, body).await
+    host.api()
+        .static_missing(&signed.user, &name, None, body)
+        .await
+}
+
+/// `POST /v1/applications/<name>/static/<application_id>/missing`.
+pub(super) async fn missing_by_id<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    Named(AppName(name)): Named<AppName>,
+    Named(GitId(id)): Named<GitId>,
+    body: ApiJson<StaticAskedIn>,
+) -> Result<Answer, ApiError> {
+    host.api()
+        .static_missing(&signed.user, &name, Some(id), body)
+        .await
 }
 
 /// `PUT /v1/applications/<name>/static/files/<sha256>`.
@@ -55,6 +70,29 @@ pub(super) async fn send_file<H: ApiHost>(
         .static_send(
             &signed.user,
             &name,
+            None,
+            digest.map(|digest| digest.0.0),
+            &headers,
+            body,
+        )
+        .await
+}
+
+/// `PUT /v1/applications/<name>/static/<application_id>/files/<sha256>`.
+pub(super) async fn send_file_by_id<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    Named(AppName(name)): Named<AppName>,
+    Named(GitId(id)): Named<GitId>,
+    digest: Result<Named<DigestPath>, ApiError>,
+    headers: HeaderMap,
+    body: StreamedBody,
+) -> Result<Answer, ApiError> {
+    host.api()
+        .static_send(
+            &signed.user,
+            &name,
+            Some(id),
             digest.map(|digest| digest.0.0),
             &headers,
             body,
@@ -81,10 +119,11 @@ impl Api {
         &self,
         name: &ApplicationName,
         user: &User,
+        expected: Option<i64>,
         input: Result<T, ApiError>,
     ) -> Result<T, ApiError> {
         if input.is_err() {
-            permitted(self.registry.static_access(name, user).await?)?;
+            permitted(self.registry.static_access(name, user, expected).await?)?;
         }
         input
     }
@@ -93,10 +132,17 @@ impl Api {
         &self,
         user: &User,
         name: &ApplicationName,
+        expected: Option<i64>,
         body: ApiJson<StaticAskedIn>,
     ) -> Result<Answer, ApiError> {
-        let digests = self.static_input(name, user, asked_digests(body)).await?;
-        let lacking = permitted(self.registry.static_missing(name, user, &digests).await?)?;
+        let digests = self
+            .static_input(name, user, expected, asked_digests(body))
+            .await?;
+        let lacking = permitted(
+            self.registry
+                .static_missing(name, user, expected, &digests)
+                .await?,
+        )?;
         Ok(Answer::json(
             StatusCode::OK,
             &StaticMissingView {
@@ -114,6 +160,7 @@ impl Api {
         &self,
         user: &User,
         name: &ApplicationName,
+        expected: Option<i64>,
         digest: Result<Digest, ApiError>,
         headers: &HeaderMap,
         body: StreamedBody,
@@ -130,11 +177,11 @@ impl Api {
                 Ok(digest)
             }
         });
-        let digest = self.static_input(name, user, digest).await?;
+        let digest = self.static_input(name, user, expected, digest).await?;
         let mut chunks = Chunks::new(body.0, MAX_FILE_BYTES, STALLED_AFTER);
         match self
             .registry
-            .receive_static(name, &digest, user, &mut chunks)
+            .receive_static(name, expected, &digest, user, &mut chunks)
             .await
         {
             Ok(result) => match permitted(result)? {

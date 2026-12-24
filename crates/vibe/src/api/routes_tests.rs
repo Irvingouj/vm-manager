@@ -325,7 +325,7 @@ struct Policy {
     others: Who,
 }
 
-const POLICY: [Policy; 53] = {
+const POLICY: [Policy; 55] = {
     use Who::{Admin, Anyone, SetupOrAdmin, User};
     [
         Policy {
@@ -409,6 +409,18 @@ const POLICY: [Policy; 53] = {
         Policy {
             uri: "/v1/applications/a/static/files/00",
             pattern: "/v1/applications/{name}/static/files/{sha256}",
+            taken: &[("PUT", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/static/1/missing",
+            pattern: "/v1/applications/{name}/static/{application_id}/missing",
+            taken: &[("POST", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/static/1/files/00",
+            pattern: "/v1/applications/{name}/static/{application_id}/files/{sha256}",
             taken: &[("PUT", User)],
             others: User,
         },

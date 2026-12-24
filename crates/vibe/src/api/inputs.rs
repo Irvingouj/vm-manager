@@ -192,6 +192,23 @@ impl PathName for VersionPath {
     }
 }
 
+/// An Application's immutable id in a path, `{application_id}`: canonical
+/// positive decimal bigint (`1`, never `01`, `+1`, `0` or out of range).
+pub(crate) struct GitId(pub(crate) i64);
+
+impl PathName for GitId {
+    const CAPTURE: &'static str = "application_id";
+
+    fn read(text: &str) -> Option<Self> {
+        let id = text.parse::<i64>().ok()?;
+        (id > 0 && id.to_string() == text).then_some(Self(id))
+    }
+
+    fn missing() -> ApiError {
+        ApiError::NoApplication
+    }
+}
+
 /// A static file's SHA-256 in a path, `{sha256}`: 64 lower-case hex digits.
 pub(crate) struct DigestPath(pub(crate) crate::static_site::Digest);
 
