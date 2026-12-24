@@ -322,6 +322,7 @@ Usage: vibe deploy [OPTIONS]
 Options:
       --project <PROJECT>  The project to deploy; without it, the current directory
       --allow-data-loss    Deploy although a migration this Version adds destroys data while the Application already has a Version. Only when the Builder has clearly said that this data may be lost
+      --build-static       Run the trusted commit's npm build locally and deploy its fresh public/ files. Commit package.json, package-lock.json and browser/ sources. Ignore /public/ in .gitignore and untrack previous output with git rm -r --cached public
       --timeout <TIMEOUT>  The longest the deploy may take on this machine, in seconds (1 to 3600; 300 without it). Sending the Version has its own end
       --json               Print exactly one JSON object on standard output
   -h, --help               Print help
