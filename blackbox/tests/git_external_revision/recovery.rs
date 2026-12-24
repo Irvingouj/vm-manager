@@ -1,4 +1,6 @@
+use std::io::Write;
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::SyncSender;
 
 use blackbox::deploy::{deploy_in_words, source_target};
 use blackbox::mcp::Client;
@@ -11,6 +13,135 @@ struct Fixture {
     machine: Machine,
     captured: Receiver<Value>,
     seen: Arc<Mutex<Vec<String>>>,
+}
+
+pub(super) enum RecoveryReply {
+    Create(CreateReply),
+    Hold(HoldReply),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CreateReply {
+    MalformedJson,
+    Truncated,
+    MissingId,
+    NonPositiveId(i64),
+    WrongName,
+    ContributorFalse,
+}
+
+pub(super) struct HoldReply {
+    route: &'static str,
+    reached: std::sync::mpsc::SyncSender<Value>,
+    release: Receiver<()>,
+}
+
+impl CreateReply {
+    fn label(self) -> &'static str {
+        match self {
+            Self::MalformedJson => "malformed-json",
+            Self::Truncated => "truncated",
+            Self::MissingId => "missing-application-id",
+            Self::NonPositiveId(_) => "non-positive-application-id",
+            Self::WrongName => "wrong-name",
+            Self::ContributorFalse => "contributor-false",
+        }
+    }
+}
+
+pub(super) fn handle_reply(
+    reply: &RecoveryReply,
+    method: &str,
+    path: &str,
+    answer: &blackbox::http::Response,
+    body: &[u8],
+    client: &mut impl Write,
+    captured: &std::sync::mpsc::SyncSender<Value>,
+) -> bool {
+    match reply {
+        RecoveryReply::Create(kind) if method == "POST" && path == CREATE => {
+            captured
+                .try_send(json!({
+                    "request_id": Value::Null,
+                    "status": answer.status,
+                    "rewritten": kind.label()
+                }))
+                .unwrap();
+            assert_eq!(
+                answer.status, 201,
+                "create reply rewrite expected upstream 201"
+            );
+            match kind {
+                CreateReply::MalformedJson => {
+                    write_json_bytes(client, 201, b"{\"application\": ", None);
+                }
+                CreateReply::Truncated => {
+                    let full = serde_json::to_vec(&answer.json()).unwrap();
+                    let cut = full.len() / 2;
+                    write_json_bytes(client, 201, &full[..cut], Some(full.len()));
+                }
+                CreateReply::MissingId => {
+                    let mut reply = answer.json();
+                    reply.as_object_mut().unwrap().remove("application_id");
+                    let payload = serde_json::to_vec(&reply).unwrap();
+                    write_json_bytes(client, 201, &payload, None);
+                }
+                CreateReply::NonPositiveId(id) => {
+                    let mut reply = answer.json();
+                    reply["application_id"] = json!(id);
+                    let payload = serde_json::to_vec(&reply).unwrap();
+                    write_json_bytes(client, 201, &payload, None);
+                }
+                CreateReply::WrongName => {
+                    let mut reply = answer.json();
+                    reply["name"] = json!("other-board");
+                    let payload = serde_json::to_vec(&reply).unwrap();
+                    write_json_bytes(client, 201, &payload, None);
+                }
+                CreateReply::ContributorFalse => {
+                    let mut reply = answer.json();
+                    reply["contributor"] = json!(false);
+                    let payload = serde_json::to_vec(&reply).unwrap();
+                    write_json_bytes(client, 201, &payload, None);
+                }
+            }
+            true
+        }
+        RecoveryReply::Hold(hold) if method == "POST" && path == hold.route => {
+            let upload: Value = serde_json::from_slice(body).unwrap();
+            hold.reached
+                .try_send(json!({
+                    "request_id": upload.get("request_id").cloned().unwrap_or(Value::Null),
+                    "status": answer.status,
+                    "publication": answer.json()
+                }))
+                .unwrap();
+            assert!(
+                (200..300).contains(&answer.status),
+                "held reply after upstream {} for {}",
+                answer.status,
+                hold.route
+            );
+            hold.release.recv_timeout(WAIT).unwrap();
+            true
+        }
+        _ => false,
+    }
+}
+
+fn write_json_bytes(
+    client: &mut impl Write,
+    status: u16,
+    payload: &[u8],
+    declared_length: Option<usize>,
+) {
+    let length = declared_length.unwrap_or(payload.len());
+    write!(
+        client,
+        "HTTP/1.1 {status} Created\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n"
+    )
+    .unwrap();
+    client.write_all(payload).unwrap();
 }
 
 fn recovery_fixture(
@@ -27,6 +158,7 @@ fn recovery_fixture(
             lose_reply,
             synthetic,
             before,
+            reply: None,
         }),
     );
     Fixture {
@@ -35,6 +167,106 @@ fn recovery_fixture(
         captured,
         seen,
     }
+}
+
+fn recovery_reply_fixture(vm: &Vm, reply: RecoveryReply) -> Fixture {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (proxy, machine, captured) = relay(
+        vm,
+        Relay::Recovery(Recovery {
+            seen: Arc::clone(&seen),
+            lose_reply: None,
+            synthetic: None,
+            before: Vec::new(),
+            reply: Some(reply),
+        }),
+    );
+    Fixture {
+        _proxy: proxy,
+        machine,
+        captured,
+        seen,
+    }
+}
+
+struct HeldFixture {
+    _proxy: Acceptor,
+    machine: Machine,
+    reached: Receiver<Value>,
+    release: SyncSender<()>,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+fn recovery_held_fixture(vm: &Vm, route: &'static str) -> HeldFixture {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (reached_tx, reached_rx) = sync_channel(1);
+    let (release_tx, release_rx) = sync_channel(1);
+    let (proxy, machine, _captured) = relay(
+        vm,
+        Relay::Recovery(Recovery {
+            seen: Arc::clone(&seen),
+            lose_reply: None,
+            synthetic: None,
+            before: Vec::new(),
+            reply: Some(RecoveryReply::Hold(HoldReply {
+                route,
+                reached: reached_tx,
+                release: release_rx,
+            })),
+        }),
+    );
+    HeldFixture {
+        _proxy: proxy,
+        machine,
+        reached: reached_rx,
+        release: release_tx,
+        seen,
+    }
+}
+
+fn recovery_release_held(held: &HeldFixture) {
+    // Releasing is best effort: the held connection may already be gone.
+    let _released = held.release.try_send(());
+}
+
+fn recovery_spawn_deploy(machine: &Machine, dir: &Path, extra: &[&str]) -> blackbox::tool::Running {
+    let path = tool_path(machine);
+    let args = blackbox::deploy::deploy_args(dir.to_str().unwrap(), extra);
+    machine.spawn_into_files(&machine.cwd(), &args, &[("PATH", &path)])
+}
+
+fn recovery_mcp_create_deploy(
+    fixture: &Fixture,
+    vm: &Vm,
+    project: &blackbox::sdk::TempProject,
+    context: &str,
+) -> (Client, Value) {
+    let mut client = Client::ready(&fixture.machine);
+    client.secret = Some(fixture.machine.kept_credential(vm));
+    let preflight = client.refused("vibe_deploy", &["--project", project.dir.to_str().unwrap()]);
+    assert_eq!(
+        preflight["error"]["reason"], "source-upload-confirmation-required",
+        "{context}: {preflight}"
+    );
+    let consent = preflight["error"]["confirmation"]
+        .as_str()
+        .expect("create confirmation")
+        .to_owned();
+    assert!(consent.starts_with("create-"), "{context}: {consent:?}");
+    private(&consent);
+    let mcp_run = client.refused(
+        "vibe_deploy",
+        &[
+            "--project",
+            project.dir.to_str().unwrap(),
+            UPLOAD,
+            "--confirm-source",
+            &consent,
+        ],
+    );
+    let error = mcp_run["error"].clone();
+    private(&mcp_run.to_string());
+    (client, error)
 }
 
 fn is_publication_write(request: &str) -> bool {
@@ -140,6 +372,16 @@ fn assert_uncertain_creation(failure: &Value, context: &str) {
     assert_uncertain_creation_message(failure["message"].as_str().unwrap(), context);
 }
 
+fn assert_uncertain_creation_not_confirmed(failure: &Value, context: &str) {
+    assert_ne!(
+        failure.get("created"),
+        Some(&json!(true)),
+        "{context}: unknown creation must not set created:true, got {failure}"
+    );
+    assert_no_external_marker(failure, context);
+    assert_uncertain_creation_message(failure["message"].as_str().unwrap(), context);
+}
+
 fn assert_version_uncertain_message(message: &str, context: &str) {
     let words = lower_words(message);
     assert!(
@@ -213,6 +455,10 @@ fn assert_lost_create_state(fixture: &Fixture, vm: &Vm, context: &str) {
         fixture.captured.try_recv().is_err(),
         "{context}: more than one mutation captured"
     );
+    assert_create_state_without_follow_up(&fixture.seen, vm, context);
+}
+
+fn assert_create_state_without_follow_up(seen: &Arc<Mutex<Vec<String>>>, vm: &Vm, context: &str) {
     let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
     let application = owner.application(APP);
     assert!(
@@ -227,7 +473,7 @@ fn assert_lost_create_state(fixture: &Fixture, vm: &Vm, context: &str) {
         "{context}"
     );
     assert!(owner.versions(APP).is_empty(), "{context}");
-    let requests = fixture.seen.lock().unwrap().clone();
+    let requests = seen.lock().unwrap().clone();
     let at = requests
         .iter()
         .position(|request| request == "POST /v1/applications")
@@ -241,7 +487,7 @@ fn assert_lost_create_state(fixture: &Fixture, vm: &Vm, context: &str) {
                 && !request.contains("/versions")
                 && !request.contains("/pushes")
         }),
-        "{context}: follow-up after lost create: {follow_up:?}"
+        "{context}: follow-up after uncertain create: {follow_up:?}"
     );
 }
 
@@ -370,6 +616,222 @@ fn lost_create_reply_cli_text_is_not_confirmation() {
     assert_uncertain_creation_message(&message, "C1 CLI text");
     assert_lost_create_state(&fixture, &vm, "C1 CLI text");
     assert_no_push_or_version(&vm, "C1 CLI text");
+}
+
+fn create_rewrite_is_unknown_creation(label: &str, reply: CreateReply) {
+    let vm = admin::start();
+    let project = deploy_project(label, APP);
+    let fixture = recovery_reply_fixture(&vm, RecoveryReply::Create(reply));
+    let consent = approval(&deploy(&fixture.machine, &project.dir, &[]));
+    assert!(consent.starts_with("create-"));
+    let secret = fixture.machine.kept_credential(&vm);
+    let run = deploy(&fixture.machine, &project.dir, &approved(&consent));
+    assert_private_run(&run, &secret);
+    let error = failed(&run);
+    assert_uncertain_creation(&error, label);
+    assert_lost_create_state(&fixture, &vm, label);
+    assert_no_push_or_version(&vm, label);
+}
+
+#[test]
+fn malformed_json_create_reply_is_unknown_creation() {
+    create_rewrite_is_unknown_creation("recovery-c3-malformed-json", CreateReply::MalformedJson);
+}
+
+#[test]
+fn truncated_create_reply_is_unknown_creation() {
+    create_rewrite_is_unknown_creation("recovery-c3-truncated", CreateReply::Truncated);
+}
+
+#[test]
+fn missing_application_id_create_reply_is_unknown_creation() {
+    create_rewrite_is_unknown_creation("recovery-c3-missing-id", CreateReply::MissingId);
+}
+
+#[test]
+fn non_positive_application_id_create_reply_is_unknown_creation() {
+    for id in [0, -1] {
+        let label = format!("recovery-c3-non-positive-id-{id}");
+        create_rewrite_is_unknown_creation(&label, CreateReply::NonPositiveId(id));
+    }
+}
+
+#[test]
+fn wrong_name_create_reply_is_unknown_creation() {
+    create_rewrite_is_unknown_creation("recovery-c3-wrong-name", CreateReply::WrongName);
+}
+
+#[test]
+fn contributor_false_create_reply_is_unknown_creation() {
+    create_rewrite_is_unknown_creation(
+        "recovery-c3-contributor-false",
+        CreateReply::ContributorFalse,
+    );
+}
+
+#[test]
+fn create_503_after_forward_is_unknown_creation_in_cli_and_mcp() {
+    let project = deploy_project("recovery-c3-create-503", APP);
+
+    let cli_vm = admin::start();
+    let cli_fixture = recovery_fixture(
+        &cli_vm,
+        None,
+        Some(Synthetic {
+            route: CREATE,
+            when: SyntheticWhen::AfterForward,
+            external_ref_update: None,
+        }),
+        Vec::new(),
+    );
+    let consent = approval(&deploy(&cli_fixture.machine, &project.dir, &[]));
+    assert!(consent.starts_with("create-"));
+    let secret = cli_fixture.machine.kept_credential(&cli_vm);
+    let run = deploy(&cli_fixture.machine, &project.dir, &approved(&consent));
+    assert_private_run(&run, &secret);
+    let cli_error = failed(&run);
+    assert_eq!(
+        cli_error["reason"],
+        json!("unavailable"),
+        "create 503 CLI JSON: {cli_error}"
+    );
+    assert_uncertain_creation_not_confirmed(&cli_error, "create 503 CLI JSON");
+    assert_lost_create_state(&cli_fixture, &cli_vm, "create 503 CLI JSON");
+    assert_no_push_or_version(&cli_vm, "create 503 CLI JSON");
+
+    let text_vm = admin::start();
+    let text_fixture = recovery_fixture(
+        &text_vm,
+        None,
+        Some(Synthetic {
+            route: CREATE,
+            when: SyntheticWhen::AfterForward,
+            external_ref_update: None,
+        }),
+        Vec::new(),
+    );
+    let consent = approval(&deploy(&text_fixture.machine, &project.dir, &[]));
+    assert!(consent.starts_with("create-"));
+    let secret = text_fixture.machine.kept_credential(&text_vm);
+    let run = deploy_in_words(&text_fixture.machine, &project.dir, &approved(&consent));
+    assert_private_run(&run, &secret);
+    let message = run.text_error(1);
+    assert_uncertain_creation_message(&message, "create 503 CLI text");
+    assert_lost_create_state(&text_fixture, &text_vm, "create 503 CLI text");
+    assert_no_push_or_version(&text_vm, "create 503 CLI text");
+
+    let mcp_vm = admin::start();
+    let mcp_fixture = recovery_fixture(
+        &mcp_vm,
+        None,
+        Some(Synthetic {
+            route: CREATE,
+            when: SyntheticWhen::AfterForward,
+            external_ref_update: None,
+        }),
+        Vec::new(),
+    );
+    let (mut client, mcp_error) =
+        recovery_mcp_create_deploy(&mcp_fixture, &mcp_vm, &project, "create 503 MCP");
+    assert_eq!(
+        mcp_error["reason"],
+        json!("unavailable"),
+        "create 503 MCP: {mcp_error}"
+    );
+    assert_uncertain_creation_not_confirmed(&mcp_error, "create 503 MCP");
+    compare_cli_and_mcp(&cli_error, &mcp_error, "create 503");
+    assert_lost_create_state(&mcp_fixture, &mcp_vm, "create 503 MCP");
+    assert_no_push_or_version(&mcp_vm, "create 503 MCP");
+    client.ping();
+    client.ok("vibe_applications", &[]);
+    client.finish();
+}
+
+#[test]
+fn abnormal_create_201_is_unknown_creation_in_mcp_matching_cli() {
+    for (label, reply) in [
+        ("recovery-c3-mcp-malformed", CreateReply::MalformedJson),
+        (
+            "recovery-c3-mcp-non-positive",
+            CreateReply::NonPositiveId(0),
+        ),
+    ] {
+        let project = deploy_project(label, APP);
+        let cli_vm = admin::start();
+        let cli_fixture = recovery_reply_fixture(&cli_vm, RecoveryReply::Create(reply));
+        let consent = approval(&deploy(&cli_fixture.machine, &project.dir, &[]));
+        assert!(consent.starts_with("create-"));
+        let secret = cli_fixture.machine.kept_credential(&cli_vm);
+        let run = deploy(&cli_fixture.machine, &project.dir, &approved(&consent));
+        assert_private_run(&run, &secret);
+        let cli_error = failed(&run);
+        assert_uncertain_creation(&cli_error, label);
+        assert_lost_create_state(&cli_fixture, &cli_vm, label);
+        assert_no_push_or_version(&cli_vm, label);
+
+        let mcp_vm = admin::start();
+        let mcp_fixture = recovery_reply_fixture(&mcp_vm, RecoveryReply::Create(reply));
+        let (mut client, mcp_error) =
+            recovery_mcp_create_deploy(&mcp_fixture, &mcp_vm, &project, label);
+        assert_uncertain_creation(&mcp_error, label);
+        compare_cli_and_mcp(&cli_error, &mcp_error, label);
+        assert_lost_create_state(&mcp_fixture, &mcp_vm, label);
+        assert_no_push_or_version(&mcp_vm, label);
+        client.ping();
+        client.ok("vibe_applications", &[]);
+        client.finish();
+    }
+}
+
+#[test]
+fn cli_sigint_after_create_forwarded_is_unknown_creation() {
+    let vm = admin::start();
+    let project = deploy_project("recovery-sigint-create", APP);
+    let held = recovery_held_fixture(&vm, CREATE);
+    let consent = approval(&deploy(&held.machine, &project.dir, &[]));
+    assert!(consent.starts_with("create-"));
+    let secret = held.machine.kept_credential(&vm);
+    let running = recovery_spawn_deploy(&held.machine, &project.dir, &approved(&consent));
+    let reached = held.reached.recv_timeout(WAIT).unwrap();
+    running.signal("INT");
+    let run = running.wait(Duration::from_secs(10));
+    recovery_release_held(&held);
+    assert_eq!(reached["status"], json!(201), "{reached}");
+    assert!(reached["request_id"].is_null(), "{reached}");
+    assert_private_run(&run, &secret);
+    let failure = failed(&run);
+    assert_eq!(
+        failure["reason"],
+        json!("interrupted"),
+        "SIGINT after create: {failure}"
+    );
+    assert_uncertain_creation(&failure, "SIGINT after create");
+    assert_create_state_without_follow_up(&held.seen, &vm, "SIGINT after create");
+}
+
+#[test]
+fn cli_sigint_after_version_forwarded_is_unknown_version_outcome() {
+    let vm = admin::start();
+    let project = deploy_project("recovery-sigint-version", APP);
+    let held = recovery_held_fixture(&vm, VERSIONS);
+    let consent = approval(&deploy(&held.machine, &project.dir, &[]));
+    assert!(consent.starts_with("create-"));
+    let secret = held.machine.kept_credential(&vm);
+    let running = recovery_spawn_deploy(&held.machine, &project.dir, &approved(&consent));
+    let reached = held.reached.recv_timeout(WAIT).unwrap();
+    running.signal("INT");
+    let run = running.wait(Duration::from_secs(10));
+    recovery_release_held(&held);
+    assert_eq!(reached["status"], json!(201), "{reached}");
+    assert_private_run(&run, &secret);
+    let failure = failed(&run);
+    assert_eq!(
+        failure["reason"],
+        json!("interrupted"),
+        "SIGINT after Version: {failure}"
+    );
+    assert_created_version_uncertain(&failure, "SIGINT after Version");
+    assert_one_push_and_version(&vm, "SIGINT after Version");
 }
 
 #[test]
