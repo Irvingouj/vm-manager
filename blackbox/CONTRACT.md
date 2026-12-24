@@ -3886,6 +3886,8 @@ A Version's files are sent before the Version, each once for an Application's na
   previous Application can supply files to the next one. Recheck the
   destination and Contributor standing before accepting a completed upload,
   including a duplicate. A fresh upload to a released name works.
+- Expiry removes the retired Application's completed unused files and all
+  staged pieces; they are not kept hidden for the ordinary one-hour sweep.
 
 **The Version.** `POST /v1/applications/<name>/versions` takes one more member, optional (absent or `null` is no static files):
 
@@ -3914,6 +3916,7 @@ A Version's files are sent before the Version, each once for an Application's na
 
 A `GET` or `HEAD` to an Application whose serving Version has static files is looked at **after everything Ingress decides for any request to that Application, in the order of "Serving", "Responses the program itself gives", "Opening an Application" and "What Platform administrators see and stop"**: the address and its `Host`, the sign-in (the `401` or the sign-in page), sharing (`403`), a disabled Application (`503`), a Version that is not there (`404`), the `413` of a stated length over the bound. Each of these is answered exactly as for a request to the handler: **a person who is not signed in, or not shared with, never gets a file and never learns whether a file is there** (the answer to a path with a file and the answer to one with none are the same, byte for byte but for `x-vm-request-id`).
 
+- **One Application for the file's whole answer.** Every piece read for a response belongs to the Application id chosen when that request was admitted; matching another live Application with the same name is never enough, including after expiry and name reuse. A deleted or replaced Application's response is still ended by its stop signal, while Range, conditional requests, HEAD, multiple pieces and the local run keep their existing answers. Equal digests are equal bytes, so this is identity and availability, not a cross-user byte disclosure.
 Then, for a file of the serving Version:
 
 - **Matching.** The request's path (without the query), percent-decoded once, is compared to the files' paths exactly (case-sensitive), after the leading `/`. A path that ends in `/`, the root `/` included, is that path followed by `index.html` (`/docs/` is `docs/index.html`). There is no other rewriting: no `.html` is added, there is no redirect to or from a trailing slash (`/docs` is not `docs/index.html`), and a query is ignored. A path that, decoded once, has an empty segment (`//a`, `/a//b`), a `.` or `..` segment (written or as `%2e`, `%2E`, `%2e%2e`, `..%2f`), a byte that is not UTF-8 (`%ff`), or a NUL (`%00`) names no file. A `%2f` decodes to a `/` and so names the file whose path has it (`/docs%2Findex.html` is `docs/index.html`); a `%25` decodes to a `%` that is not decoded again (`/%252e%252e/x` names no file).
@@ -5935,6 +5938,7 @@ Choices made by the agent for this ticket:
   Application's Versions, including Group Contributors. Sharing alone gives
   no access. Both commands accept `--json` (the API answer) and otherwise
   describe the same findings in words, including breaking changes and gaps.
+- A named Application report binds its first authorization, findings, details and final permission recheck to one live Application id. A same-name replacement never contributes findings, even when the asker may read the replacement; the original request then gets `404 not-found`. Current permission loss on the same id refuses the response, and restoring permission lets a fresh request read it. Platform administrators keep the global and named reports, and paging and refusal order are unchanged.
 - A successful shared database pull by any User records the visible structure
   durably, including a deploy's pull. Compare the last successful observation
   with the fingerprint recorded for each declared Postgres Resource of the
@@ -6438,6 +6442,16 @@ address from service immediately (ADR 0016) leaves the name reserved.
 - The deadline survives a restart. Once reached, restore is forbidden
   even if cleanup is delayed. Retry interrupted cleanup in bounded work,
   releasing the name only after the own database and Versions are gone.
+  Before releasing the name of an expired Application, cleanup removes
+  its `static_file_pieces` and `static_files` rows in bounded batches.
+  This happens only after every Version of that retiring Application, and
+  the `version_static_files` rows referencing its files, are gone. It
+  includes completed files no Version lists and unfinished uploads still
+  staged; neither is left behind under the original name or moved to the
+  quarantined name. A failed or interrupted batch keeps the name reserved
+  and is retried. Cleanup removes only rows belonging to that retiring
+  Application and never touches another Application or rows already under
+  a quarantined `:<id>:<name>` name.
   A replacement starts empty, with no inherited access, data, private
   files in either scope, Secrets, Jobs or sessions. Keep Operation log
   entries readable by administrators across deletion, expiry and reuse.
@@ -6547,6 +6561,14 @@ In an empty disposable project (including spaces and non-ASCII characters),
 one offline npm install of both local archives with scripts disabled gives
 a working `node_modules/.bin/vibe`. Forward arguments literally, inherit
 standard streams and working directory and preserve the exit status.
+On POSIX the native program also inherits the launcher's environment.
+Preserve Unicode text, empty values (distinct from absent variables) and
+embedded `=` characters. Check only dedicated test variables, including
+on Node 22.15.0 and 23.11.0, without printing the caller's environment.
+The Linux test must reach the same checks when the Node executable's
+path contains spaces or exceeds the kernel's script interpreter line
+limit. Its native stand-in must report missing variables even without
+`PATH`. Run it from the disposable project, including refusal checks.
 Select only the host package at the wrapper's version. A missing or
 mismatched package or unsupported host fails clearly without trying a
 global `vibe` or downloading anything.

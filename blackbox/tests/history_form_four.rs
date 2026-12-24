@@ -2,9 +2,7 @@
 
 use std::time::Duration;
 
-use blackbox::changed_outside::{
-    assert_capture_check_entry, capture_checks, capture_checks_eventually, capture_shape, stop,
-};
+use blackbox::changed_outside::{assert_capture_check_entry, capture_checks, capture_shape, stop};
 use blackbox::history::{
     APP, Change, assert_change, history, platform_sql, row_json, send_later, ship,
 };
@@ -17,6 +15,7 @@ use blackbox::out_of_reach::{
 };
 use blackbox::own_database::{Migration, Own, OwnDatabase, ident};
 use blackbox::people::alice;
+use blackbox::sql::Sql;
 use blackbox::vm::{Vm, VmOptions};
 use serde_json::{Value, json};
 
@@ -42,8 +41,84 @@ fn row_capture(triggers: &[CaptureTrigger]) -> &CaptureTrigger {
     pair
 }
 
+fn assert_items_capture(own: &Sql) {
+    // Check the functions, not trigger names: an Application trigger can
+    // occupy a usual name. Keep disabled, filtered or extra triggers visible.
+    let triggers = own.batch(
+        "SELECT format('%s %s %s %s %s %s', t.tgtype, t.tgfoid::regprocedure,
+                       coalesce(t.tgoldtable::text, '-'), coalesce(t.tgnewtable::text, '-'),
+                       t.tgenabled, CASE WHEN t.tgqual IS NULL AND t.tgattr=''::int2vector
+                            AND t.tgnargs=0 AND NOT t.tgisinternal THEN 'all' ELSE 'restricted' END)
+         FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
+         WHERE t.tgrelid='public.items'::regclass AND p.pronamespace='vm'::regnamespace
+         ORDER BY t.tgtype",
+    );
+    let expected = [
+        "4 vm.capture() - vm_new O all",
+        "8 vm.capture() vm_old - O all",
+        "16 vm.capture() vm_old vm_new O all",
+        "17 vm.capture_pair() - - O all",
+        "34 vm.capture_truncate() - - O all",
+    ];
+    assert_eq!(triggers, expected.map(|s| vec![Some(s.to_owned())]));
+}
+
+fn published_tables(admin: &Sql, form: i32) -> Value {
+    let rows = admin.batch(&format!(
+        "SELECT s.tables::text FROM own_database_states s
+         JOIN own_databases d USING (application_id)
+         JOIN applications a ON a.id=d.application_id
+         WHERE a.name='{APP}' AND d.ready AND d.form={form}
+           AND s.pending IS NULL AND s.pending_record IS NULL"
+    ));
+    assert_eq!(
+        rows.len(),
+        1,
+        "expected one settled baseline for {APP} at form {form}"
+    );
+    let tables: Value = serde_json::from_str(rows[0][0].as_deref().unwrap()).unwrap();
+    assert!(
+        tables["public.items"]
+            .as_str()
+            .is_some_and(|digest| !digest.is_empty())
+    );
+    tables
+}
+
+fn audit_rows(admin: &Sql) -> Vec<Value> {
+    // Use the API field names for the shared contract assertion. Include
+    // the durable id so a second report cannot replace the first unnoticed.
+    admin.batch(
+        "SELECT to_jsonb(entry)::text FROM (
+           SELECT id, operation, statement, outcome, error, application, own_database,
+                  actor, user_id AS \"user\", request, resource, transaction_id AS \"transaction\", rows
+           FROM operation_log WHERE operation='capture-check'
+         ) entry ORDER BY entry.id",
+    ).into_iter().map(|row| {
+        let entry = serde_json::from_str(row[0].as_deref().unwrap()).unwrap();
+        assert_capture_check_entry(&entry, APP);
+        entry
+    }).collect()
+}
+
+// No host call: the first use could repair capture and change the baseline.
+fn inspect_publication(db: &OwnDatabase) -> Vec<Value> {
+    let own = db.superuser();
+    let admin = platform_sql(db);
+    assert_items_capture(&own);
+    let observed = own
+        .value("SELECT jsonb_object_agg(table_name,digest)::text FROM vm.structure_state()")
+        .unwrap();
+    assert_eq!(
+        published_tables(&admin, CURRENT_FORM),
+        serde_json::from_str::<Value>(&observed).unwrap()
+    );
+    audit_rows(&admin)
+}
+
 fn interrupt_publication(db: &OwnDatabase, options: &VmOptions, old: i32) {
     let admin = platform_sql(db);
+    let original = published_tables(&admin, old);
     // nextval survives rollback, so a different startup failure cannot
     // masquerade as reaching the fault. Only this disposable platform is affected.
     admin.batch(&format!(
@@ -67,12 +142,8 @@ fn interrupt_publication(db: &OwnDatabase, options: &VmOptions, old: i32) {
         Some("t")
     );
     assert_form(db, old);
-    assert_eq!(
-        admin
-            .value("SELECT count(*) FROM operation_log WHERE operation='capture-check'")
-            .as_deref(),
-        Some("0")
-    );
+    assert_eq!(published_tables(&admin, old), original);
+    assert!(audit_rows(&admin).is_empty());
     row_capture(&capture_triggers(db));
     admin.batch(
         "DROP TRIGGER reject_form ON own_databases;
@@ -166,13 +237,25 @@ impl Fixture {
         }
         let own = stopped.start();
         assert_form(&db, CURRENT_FORM);
-        // First use is a read. A write that discovers drift could itself be refused.
-        ship(&own, &alice(), APP, "public", "items");
+        let audit = inspect_publication(&db);
         let outside = matches!(self, Self::DisabledInsert) || self.has_extra();
-        if !outside {
-            assert_eq!(history(&db), before);
+        let count = audit.len();
+        if matches!(self, Self::LostBaseline) {
+            assert!(count <= 1);
+        } else {
+            assert_eq!(count, usize::from(outside), "capture-check at startup");
+        }
+        if count == 1 {
+            let record = own.vm.wait_for_record("changed items", outside_record);
+            assert_eq!(record["tables"], json!(["public.items"]));
+            assert_eq!(record["uncaptured"], json!([]));
         }
         let triggers = capture_triggers(&db);
+        // First use is a read. A write that discovers drift could itself be refused.
+        ship(&own, &alice(), APP, "public", "items");
+        assert_eq!(audit_rows(&platform_sql(&db)), audit);
+        assert_eq!(capture_triggers(&db), triggers);
+        assert_eq!(history(&db), before);
         if matches!(self, Self::ApplicationTrigger) {
             assert_eq!(
                 db.column(
@@ -228,7 +311,7 @@ impl Fixture {
         let updated = row_json(&db, "items", "id=3");
         let rows = history(&db);
         if outside {
-            let checks = capture_checks_eventually(&own, APP);
+            let checks = capture_checks(&own, APP);
             let enabled = db.column(
                 "SELECT t.tgname FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
                  WHERE t.tgrelid='items'::regclass AND p.pronamespace='vm'::regnamespace
@@ -254,9 +337,6 @@ impl Fixture {
                 })
             );
             assert_capture_check_entry(&checks[0], APP);
-            let record = own.vm.wait_for_record("changed items", outside_record);
-            assert_eq!(record["tables"], json!(["public.items"]));
-            assert_eq!(record["uncaptured"], json!([]));
         }
         assert!(capture_shape(&db).iter().all(|s| s.ends_with("enabled=O")));
         assert_eq!(updated, image(3, v));
@@ -282,14 +362,10 @@ impl Fixture {
             "update after upgrade",
         );
         row_capture(&triggers);
-        let count = if matches!(self, Self::LostBaseline) {
+        if matches!(self, Self::LostBaseline) {
             assert_eq!(row_json(&db, "items", "id=9"), json!({"id":9,"v":90}));
-            let count = capture_checks(&own, APP).len();
-            assert!(count <= 1);
-            count
-        } else {
-            usize::from(outside)
-        };
+        }
+        assert_eq!(audit_rows(&platform_sql(&db)), audit);
         assert_eq!(capture_checks(&own, APP).len(), count);
         assert_eq!(
             own.vm
@@ -301,7 +377,10 @@ impl Fixture {
         );
         let restarted = stop(own).start();
         assert_form(&db, CURRENT_FORM);
+        assert_eq!(inspect_publication(&db), audit);
+        assert_eq!(capture_triggers(&db), triggers);
         ship(&restarted, &alice(), APP, "public", "items");
+        assert_eq!(audit_rows(&platform_sql(&db)), audit);
         assert_eq!(capture_triggers(&db), triggers);
         assert_eq!(capture_checks(&restarted, APP).len(), count);
         assert!(!restarted.vm.records().iter().any(outside_record));

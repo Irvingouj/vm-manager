@@ -3,7 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync,
-  statSync, unlinkSync, watch, writeFileSync,
+  statSync, symlinkSync, unlinkSync, watch, writeFileSync,
 } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -39,8 +39,8 @@ function success(file, args, options) {
   return result.stdout;
 }
 
-function executable(path, source) {
-  writeFileSync(path, `#!/usr/bin/env node\n${source}`, { mode: 0o755 });
+function executable(path, source, interpreter = "/usr/bin/env node") {
+  writeFileSync(path, `#!${interpreter}\n${source}`, { mode: 0o755 });
 }
 
 const banner = success(binary, ["--version"]);
@@ -117,6 +117,47 @@ for (const name of ["LICENSE", "THIRD-PARTY-LICENSES"]) {
   assert.equal(readFileSync(join(native, file), "utf8"), `fixture: ${name}`);
 }
 assert.equal(success(command, ["--version"], { cwd: project }), banner);
+
+const program = files.find(file => statSync(join(native, file)).size === statSync(binary).size);
+assert.ok(program, "native package contains the tool");
+const marker = join(project, "native-called");
+const args = ["", "--", "two words", "é", "'quoted'", "$HOME", "*", "; exit 1"];
+
+// Linux resolves the stand-in's short interpreter from the project cwd.
+// This works without PATH even when Node's path contains spaces or is long.
+symlinkSync(process.execPath, join(project, ".probe-node"));
+
+// Check forwarding before the longer trial needs the inherited environment.
+installStandIn();
+const probeEnv = {
+  ...process.env,
+  VIBE_PROBE_UNICODE: "équipe 東京",
+  VIBE_PROBE_EMPTY: "",
+  VIBE_PROBE_EQUALS: "one=two=three",
+};
+delete probeEnv.VIBE_PROBE_ABSENT;
+const result = run(command, args, { cwd: project, input: "stdin\n", env: probeEnv });
+assert.equal(result.status, 37, result.stderr);
+assert.equal(result.stderr, "native stderr\n");
+const [cwd, argv, stdin, inherited] = JSON.parse(result.stdout);
+assert.deepEqual([cwd, argv, stdin], [project, args, "stdin\n"]);
+assert.deepEqual(inherited, {
+  unicode: probeEnv.VIBE_PROBE_UNICODE,
+  empty: probeEnv.VIBE_PROBE_EMPTY,
+  equals: probeEnv.VIBE_PROBE_EQUALS,
+  absent: true,
+}, "installed vibe must preserve the native environment");
+assert.equal(readFileSync(marker, "utf8"), "called");
+unlinkSync(marker);
+
+// A launcher that drops the environment must still reach the probe.
+const emptyEnv = run(join(native, program), args, { cwd: project, env: {}, input: "stdin\n" });
+assert.equal(emptyEnv.status, 37, emptyEnv.stderr);
+assert.equal(emptyEnv.stderr, "native stderr\n");
+assert.deepEqual(JSON.parse(emptyEnv.stdout), [project, args, "stdin\n", { absent: true }]);
+assert.equal(readFileSync(marker, "utf8"), "called");
+unlinkSync(marker);
+renameSync("installed", join(native, program));
 
 success(process.execPath, [
   join(import.meta.dirname, "npm_tool_install.mjs"), output, version,
@@ -252,54 +293,60 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
 
 // Replace only the installed copy so argument boundaries and both streams
 // are observable even for arguments the real tool would reject.
-const program = files.find(file => statSync(join(native, file)).size === statSync(binary).size);
-assert.ok(program, "native package contains the tool");
-renameSync(join(native, program), "installed");
-const marker = join(project, "native-called");
-executable(join(native, program), `
+function installStandIn() {
+  renameSync(join(native, program), "installed");
+  executable(join(native, program), `
   process.getBuiltinModule("fs").writeFileSync(${JSON.stringify(marker)}, "called");
   if (process.argv[2] === "dev") {
     process.stdin.resume();
     console.log("dev ready");
   } else {
     const { readFileSync } = process.getBuiltinModule("fs");
-    console.log(JSON.stringify([process.cwd(), process.argv.slice(2), readFileSync(0, "utf8")]));
+    console.log(JSON.stringify([process.cwd(), process.argv.slice(2), readFileSync(0, "utf8"), {
+      unicode: process.env.VIBE_PROBE_UNICODE,
+      empty: process.env.VIBE_PROBE_EMPTY,
+      equals: process.env.VIBE_PROBE_EQUALS,
+      absent: !Object.hasOwn(process.env, "VIBE_PROBE_ABSENT"),
+    }]));
     console.error("native stderr");
     process.exitCode = 37;
   }
-`);
-const args = ["", "--", "two words", "é", "'quoted'", "$HOME", "*", "; exit 1"];
-const result = run(command, args, { cwd: project, input: "stdin\n" });
-assert.equal(result.status, 37, result.stderr);
-assert.equal(result.stderr, "native stderr\n");
-assert.deepEqual(JSON.parse(result.stdout), [project, args, "stdin\n"]);
-assert.equal(readFileSync(marker, "utf8"), "called");
-unlinkSync(marker);
+`, "./.probe-node");
+}
 
+installStandIn();
+const fallback = join(project, "fallback");
+executable(join(project, "vibe"),
+  `process.getBuiltinModule("fs").writeFileSync(${JSON.stringify(fallback)}, "called")`);
+const env = { ...process.env, PATH: project + delimiter + process.env.PATH };
 writeFileSync(join(project, "no-execve.cjs"),
   `Object.defineProperty(process, "execve", { value: undefined })`);
 const missingApi = run(command, args, {
   cwd: project, input: "stdin\n",
-  env: { ...process.env, NODE_OPTIONS: "--require=./no-execve.cjs" },
+  env: { ...env, NODE_OPTIONS: "--require=./no-execve.cjs" },
 });
 assert.ok(!existsSync(marker), "ran native tool without process.execve");
+assert.ok(!existsSync(fallback), "ran global vibe without process.execve");
 assert.equal(missingApi.status, 1, missingApi.stderr);
 assert.equal(missingApi.stdout, "");
 assert.equal(missingApi.stderr, `vibe: Node.js ${nodeRange} with process.execve is required on POSIX\n`);
 
-for (const signal of ["SIGINT", "SIGTERM"]) await interrupt("dev", signal);
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  await interrupt("dev", signal);
+  assert.equal(readFileSync(marker, "utf8"), "called");
+  unlinkSync(marker);
+}
 
-executable("vibe", `process.getBuiltinModule("fs").writeFileSync("fallback", "called")`);
-const env = { ...process.env, PATH: process.cwd() + delimiter + process.env.PATH };
 function unavailable(reason, environment = env) {
-  const result = run(command, [], { env: environment });
-  assert.ok(!existsSync("fallback"), "ran global vibe");
+  const result = run(command, [], { cwd: project, env: environment });
+  assert.ok(!existsSync(marker), "ran native tool");
+  assert.ok(!existsSync(fallback), "ran global vibe");
   assert.notEqual(result.status, 0);
   assert.notEqual(result.status, 37, "ran incompatible tool");
   assert.match(result.stderr, reason);
 }
 
-writeFileSync("unsupported.cjs", `Object.defineProperty(process, "arch", {value:"s390x"})`);
+writeFileSync(join(project, "unsupported.cjs"), `Object.defineProperty(process, "arch", {value:"s390x"})`);
 unavailable(/unsupported|s390x/i, { ...env, NODE_OPTIONS: "--require=./unsupported.cjs" });
 const nativeManifest = join(native, "package.json");
 renameSync(nativeManifest, "installed-manifest");

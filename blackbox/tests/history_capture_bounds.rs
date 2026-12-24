@@ -4,13 +4,58 @@
 use std::time::{Duration, Instant};
 
 use blackbox::history::{APP, NO_IDENTITY, history, platform_sql, send_later};
-use blackbox::history_earlier::{CURRENT_FORM, assert_form};
+use blackbox::history_earlier::{CURRENT_FORM, Earlier, assert_form, with_programs};
 use blackbox::limits;
-use blackbox::out_of_reach::{assert_answer, failed};
+use blackbox::out_of_reach::{assert_answer, failed, start};
 use blackbox::own_database::{Migration, Own, assert_ok, own_query};
 use blackbox::people::alice;
 use blackbox::scenario::assert_limit;
 use blackbox::vm::VmOptions;
+
+#[test]
+fn startup_installs_capture_on_a_real_pre_capture_database_without_migrations() {
+    const BEFORE_CAPTURE: Earlier = Earlier {
+        commit: "68c44ae63ee6d9558ae88dda0cc59df9edde0092",
+        package: "vm",
+    };
+    with_programs(
+        "startup_installs_capture_on_a_real_pre_capture_database_without_migrations",
+        &BEFORE_CAPTURE,
+        |programs| {
+            programs.use_earlier();
+            let earlier = start();
+            let db = earlier.install(APP, &[]);
+            let admin = platform_sql(&db);
+            assert_eq!(
+                admin.batch(
+                    "SELECT a.name FROM applications a JOIN own_databases d
+                     ON d.application_id=a.id WHERE d.ready",
+                ),
+                [vec![Some(APP.to_owned())]]
+            );
+            let sql = db.superuser();
+            let schema_count = || sql.value("SELECT count(*) FROM pg_namespace WHERE nspname='vm'");
+            assert_eq!(schema_count().as_deref(), Some("0"));
+            let platform = earlier.vm.platform().clone();
+            drop(earlier);
+
+            // Check the same database through the existing observer before
+            // any request can initialize capture on first use.
+            programs.use_current();
+            let _current = Own::start_with(&VmOptions::new().platform(&platform));
+            assert_eq!(schema_count().as_deref(), Some("1"));
+            assert_eq!(
+                sql.value(
+                    "SELECT count(*) FROM pg_proc WHERE oid=to_regprocedure('vm.capture()')
+                     AND prorettype='trigger'::regtype",
+                )
+                .as_deref(),
+                Some("1")
+            );
+            assert_form(&db, CURRENT_FORM);
+        },
+    );
+}
 
 #[test]
 fn a_ready_database_without_vm_has_capture_as_soon_as_the_program_listens() {

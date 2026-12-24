@@ -84,13 +84,18 @@ impl Api {
         &self,
         user: &User,
         application: Option<&ApplicationName>,
-    ) -> Result<(), ApiError> {
+        expected: Option<i64>,
+    ) -> Result<Option<i64>, ApiError> {
         if let Some(name) = application {
-            self.check_versions_reader(name, user).await?;
-        } else if !self.is_administrator(user) {
-            return Err(ApiError::NotAnAdministrator);
+            Ok(Some(
+                self.check_versions_reader_at(name, user, expected).await?,
+            ))
+        } else {
+            if !self.is_administrator(user) {
+                return Err(ApiError::NotAnAdministrator);
+            }
+            Ok(None)
         }
-        Ok(())
     }
 
     async fn report_drift(
@@ -100,11 +105,11 @@ impl Api {
         query: Query,
     ) -> Result<Answer, ApiError> {
         tokio::time::timeout(ADMIN_READ_TIME, async {
-            self.check_report(user, application).await?;
+            let expected = self.check_report(user, application, None).await?;
             let after = query?.0.after.as_deref().map(cursor).transpose()?;
             let mut findings = self
                 .registry
-                .drift(application, after.as_ref(), ADMIN_READ_TIME)
+                .drift(application, expected, after.as_ref(), ADMIN_READ_TIME)
                 .await?;
             let continued = findings.len() > PAGE;
             findings.truncate(PAGE);
@@ -113,7 +118,7 @@ impl Api {
                 .filter(|_| continued)
                 .map(|last| format!("{}:{}", last.application, last.resource));
             let details = self.drift_details(user, &findings).await?;
-            self.check_report(user, application).await?;
+            self.check_report(user, application, expected).await?;
             let administrator = self.is_administrator(user);
             let entries = findings
                 .into_iter()
