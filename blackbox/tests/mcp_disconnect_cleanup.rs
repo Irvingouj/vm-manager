@@ -40,6 +40,10 @@ mod chain;
 mod cleanup;
 #[path = "mcp_disconnect_cleanup/process.rs"]
 mod process;
+#[path = "mcp_disconnect_cleanup/push.rs"]
+mod push;
+#[path = "mcp_disconnect_cleanup/push_chain.rs"]
+mod push_chain;
 #[path = "mcp_disconnect_cleanup/readiness.rs"]
 mod readiness;
 #[path = "mcp_disconnect_cleanup/supervisor_control.rs"]
@@ -111,6 +115,11 @@ const SIGTERM_PENDING_BIT: u64 = 1 << 14;
 // ---------------------------------------------------------------------------
 // Scenario tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn eof_during_local_git_pack_verification_of_an_approved_push_cancels_before_transmission() {
+    push::run();
+}
 
 #[test]
 fn eof_ends_a_stopped_checks_nested_process_group_and_spares_another_session() {
