@@ -79,6 +79,7 @@ LABEL org.opencontainers.image.source="https://github.com/Irvingouj/vm-manager" 
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.title="vibe" \
       org.opencontainers.image.description="The platform program: vibe serve"
+ENV MALLOC_MMAP_THRESHOLD_=32768
 COPY --from=build /out/vibe /usr/local/bin/vibe
 # THIRD-PARTY-LICENSES, and LICENSE when the repository has one.
 COPY --from=build /out/doc/ /usr/share/doc/vibe/

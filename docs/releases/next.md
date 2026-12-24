@@ -45,3 +45,7 @@ Before deploying, check code that handles these values:
 - Relational queries using `with` preserve all digits in `numeric()` strings
   and `bigint({ mode: "bigint" })` values. Keep those types through calculations
   and convert `BigInt` to decimal text before sending JSON.
+
+## Storage memory use
+
+The `vibe` image now sets glibc's memory mapping threshold to 32 KiB to help release memory after large Storage puts. See [manual launch and performance trade-offs](../../deploy/README.md#memory-after-large-storage-puts).

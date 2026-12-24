@@ -85,6 +85,18 @@ curl https://api.vibe.example.com/v1/installation
 
 The answer is `{"domain":"vibe.example.com","sign_in":"none","sign_in_address":null}`: no sign-in is connected yet. The program's log is the `vibe` container's: `docker compose logs vibe`.
 
+### Memory after large Storage puts
+
+The `vibe` runtime image sets `MALLOC_MMAP_THRESHOLD_=32768` by default so glibc can return more memory to the operating system after large Storage puts. This applies to commands run in the image. The program clears the environment when starting engine processes, so they do not inherit the setting.
+
+For a manual launch with glibc only, keep your usual environment and arguments and prefix the command as shown:
+
+```sh
+MALLOC_MMAP_THRESHOLD_=32768 vibe serve
+```
+
+CPU use may rise and throughput may fall. The [serial trials](../docs/research/allocator-89/README.md) did not repeat the earlier concurrent burst. This setting puts no bound on resident memory. Measure peak and idle memory under your own workload before sizing the installation.
+
 ## Resources
 
 A Platform administrator registers the company's shared databases and Storage folders with the tool, signed in as a Platform administrator:
