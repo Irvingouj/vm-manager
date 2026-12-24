@@ -88,14 +88,21 @@ pub(super) struct Operations {
     /// Reap finished tasks on each new start. Resource work holds a
     /// program place. Transactions and outbound calls have their own bounds.
     tasks: Mutex<JoinSet<()>>,
-    permits: Arc<Semaphore>,
+    admission: Arc<Admission>,
+    // History needs an owner before it can take either operation place.
+    // Bound those owners separately, including their final log writes.
+    histories: Arc<Semaphore>,
     transactions: Arc<Semaphore>,
+}
+
+/// Shared without retaining the task set from inside one of its tasks.
+pub(super) struct Admission {
+    permits: Arc<Semaphore>,
     /// Each Application's share of the permits, asked for before them.
     shares: Places,
 }
 
-/// Every entry needs a program place. Only work that may reach a Resource
-/// also holds a place of its Application's share.
+/// History takes these places after shipment. Refusals need only the program place.
 pub(super) struct OperationPlace {
     _program: tokio::sync::OwnedSemaphorePermit,
     _share: OperationShare,
@@ -117,9 +124,12 @@ impl Operations {
         Self {
             runtime,
             tasks: Mutex::new(JoinSet::new()),
-            permits: Arc::new(Semaphore::new(OPERATIONS_AT_ONCE)),
+            admission: Arc::new(Admission {
+                permits: Arc::new(Semaphore::new(OPERATIONS_AT_ONCE)),
+                shares: Places::shared(OPERATIONS_SHARE, mentions, crate::shares::Kind::Operations),
+            }),
+            histories: Arc::new(Semaphore::new(OPERATIONS_AT_ONCE)),
             transactions: Arc::new(Semaphore::new(TRANSACTIONS_AT_ONCE)),
-            shares: Places::shared(OPERATIONS_SHARE, mentions, crate::shares::Kind::Operations),
         }
     }
 
@@ -130,10 +140,10 @@ impl Operations {
     /// A Job needs both places immediately. A refusal outside a request
     /// tries only the program place for its audit.
     pub(super) fn try_place(&self, purpose: Immediate<'_>) -> Option<OperationPlace> {
-        let program = Arc::clone(&self.permits).try_acquire_owned().ok();
+        let program = Arc::clone(&self.admission.permits).try_acquire_owned().ok();
         let share = match purpose {
             Immediate::Job(application) => OperationShare::Authorized {
-                _place: self.shares.try_place(application)?,
+                _place: self.admission.shares.try_place(application)?,
             },
             Immediate::AuditOnly => OperationShare::AuditOnly,
         };
@@ -150,7 +160,16 @@ impl Operations {
     }
 }
 
-impl Operations {
+impl Admission {
+    pub(super) async fn after_shipment(
+        &self,
+        work: &Authorized,
+    ) -> Result<OperationPlace, crate::executor::Failure> {
+        self.place(work)
+            .await
+            .map_err(|_| crate::executor::Failure::Unavailable)
+    }
+
     async fn place(&self, work: &impl Dispatched) -> Result<OperationPlace, Said> {
         let permits = Arc::clone(&self.permits);
         let deadline = tokio::time::Instant::now() + PERMIT_WAIT;
@@ -194,6 +213,31 @@ impl Operations {
             _share: share,
         })
     }
+}
+
+impl Operations {
+    /// Acquire the owner before spawning. From begin through finish the
+    /// task survives the caller dropping its reply, even during shipment.
+    pub(super) fn history<Fut>(
+        &self,
+        work: Authorized,
+        task: impl FnOnce(Authorized, Arc<Admission>) -> Fut + Send + 'static,
+    ) -> Decision
+    where
+        Fut: Future<Output = Said> + Send + 'static,
+    {
+        let Ok(owner) = Arc::clone(&self.histories).try_acquire_owned() else {
+            return Decision::answered(None, work.busy());
+        };
+        let admission = Arc::clone(&self.admission);
+        let (reply, answer) = oneshot::channel();
+        self.spawn(async move {
+            let _owner = owner;
+            reply.send(task(work, admission).await).ok();
+        });
+        Decision::pending(None, operation_answer(answer))
+    }
+
     /// Waits, up to `limit`, for every operation's task under way to end
     /// (its Operation log entry written): for a caller that reads the log
     /// right after its request (the local run). Answers whether all ended;
@@ -316,6 +360,9 @@ impl Audit {
 pub(super) struct Authorized(Audit);
 
 impl Authorized {
+    pub(super) fn audit(&self) -> &Audit {
+        &self.0
+    }
     pub(super) fn into_audit(self) -> Audit {
         self.0
     }
@@ -454,7 +501,7 @@ impl ResourceCalls {
             _ => None,
         };
         let answer = async move {
-            let placed = operations.place(&work).await;
+            let placed = operations.admission.place(&work).await;
             let permit = match placed {
                 Ok(permit) => permit,
                 Err(said) => return said,
@@ -470,12 +517,16 @@ impl ResourceCalls {
                 }
                 drop(permit);
             });
-            match tokio::time::timeout(ANSWER_WAIT, answer).await {
-                Ok(Ok(answer)) => answer,
-                Ok(Err(_)) | Err(_) => Failed::unavailable().into(),
-            }
+            operation_answer(answer).await
         };
         Decision::pending(refused, answer)
+    }
+}
+
+async fn operation_answer(answer: oneshot::Receiver<Said>) -> Said {
+    match tokio::time::timeout(ANSWER_WAIT, answer).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(_)) | Err(_) => Failed::unavailable().into(),
     }
 }
 

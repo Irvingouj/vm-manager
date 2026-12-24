@@ -76,6 +76,9 @@ pub struct RequestContext {
     /// Stream manager for body streaming
     pub stream_manager: Arc<StreamManager>,
 
+    /// The request's one table of timers (vendor/VENDORED.md, patch 60)
+    pub timers: Arc<crate::runtime::timer_table::TimerTable>,
+
     /// Event loop task handle — automatically aborted on drop
     pub event_loop_handle: AbortOnDropHandle<()>,
 
@@ -105,6 +108,7 @@ impl RequestContext {
         next_callback_id: Rc<RefCell<CallbackId>>,
         fetch_response_tx: Rc<RefCell<Option<tokio::sync::oneshot::Sender<String>>>>,
         stream_manager: Arc<StreamManager>,
+        timers: Arc<crate::runtime::timer_table::TimerTable>,
         event_loop_handle: tokio::task::JoinHandle<()>,
         cancel: CancellationToken,
         #[cfg(feature = "invoke")] inline_calls: Rc<std::cell::Cell<u32>>,
@@ -127,6 +131,7 @@ impl RequestContext {
             next_callback_id,
             fetch_response_tx,
             stream_manager,
+            timers,
             event_loop_handle: AbortOnDropHandle::new(event_loop_handle),
             aborted: Arc::new(AtomicBool::new(false)),
             _cancel_guard: cancel.drop_guard(),

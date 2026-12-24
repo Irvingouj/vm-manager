@@ -41,6 +41,7 @@ pub mod execution_helpers;
 pub mod gc;
 pub mod icudata;
 pub mod locker_managed_isolate;
+pub mod memory;
 pub mod platform;
 pub mod pool_common;
 mod pool_policy;

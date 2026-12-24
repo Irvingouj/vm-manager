@@ -113,6 +113,124 @@ pub fn copy_bound(scope: &mut v8::PinScope) -> usize {
 /// the allocation": "a name ... at most 1 KiB").
 pub const MAX_NAME_BYTES: usize = 1024;
 
+/// The most bytes of a line the code prints that leave the isolate: the
+/// engine's `boundary::PRINTED_BYTES` (blackbox/CONTRACT.md, "One line of the
+/// program's log is bounded"), which the engine holds equal to this at
+/// compile time (vendor/VENDORED.md, patch 63).
+pub const PRINTED_TEXT_BYTES: usize = 65_536;
+
+/// The most bytes of an error's text (its message and its stack together)
+/// that leave the isolate: the engine's `boundary::UNCAUGHT_BYTES`
+/// (blackbox/CONTRACT.md, "an `uncaught` record"), held equal to this by the
+/// engine at compile time (vendor/VENDORED.md, patch 63).
+pub const ERROR_TEXT_BYTES: usize = 16_384;
+
+/// What the runtime puts after the text of an error a script's load threw
+/// when that text, its stack, was longer than [`ERROR_TEXT_BYTES`]
+/// (vendor/VENDORED.md, patch 63): the frames of the stack come after its
+/// message, so a long message puts them past what was read. After this mark
+/// come the lines of the stack's last [`ERROR_TEXT_BYTES`] UTF-16 units that
+/// are frames (read by [`read_tail`], which flattens nothing), then a frame
+/// of where V8's message object says it was thrown, one line each.
+pub const FRAMES_PAST_BOUND: &str = "\n\u{1}frames past the bound:";
+
+/// The last `units` UTF-16 units of `text`, without the line they begin
+/// inside of (when they are not the whole text), copied from the string's
+/// parts as they are (`String::Write`, which flattens nothing).
+pub fn read_tail(scope: &v8::Isolate, text: v8::Local<v8::String>, units: usize) -> String {
+    let length = text.length();
+    let start = length.saturating_sub(units);
+    let Ok(offset) = u32::try_from(start) else {
+        return String::new();
+    };
+    let mut buffer = vec![0u16; length.saturating_sub(start)];
+    text.write_v2(scope, offset, &mut buffer, v8::WriteFlags::empty());
+    let tail = String::from_utf16_lossy(&buffer);
+    match (start, tail.split_once('\n')) {
+        (0, _) => tail,
+        (_, Some((_, whole_lines))) => whole_lines.to_string(),
+        (_, None) => String::new(),
+    }
+}
+
+/// A text read out of the isolate by [`read_to`]: never more than its bound
+/// and one character.
+pub struct BoundedText {
+    /// What was read: the whole text when it is within the bound; otherwise
+    /// the longest run of whole characters within the bound and the one
+    /// character after it, so that a caller that cuts at the bound itself
+    /// (the engine's `boundary::cut_line`) sees that there was more.
+    pub text: String,
+    /// Whether the text in the isolate is longer than the bound.
+    pub past: bool,
+}
+
+impl BoundedText {
+    /// The text cut at the bound, at a character's boundary.
+    pub fn within(mut self, bound: usize) -> String {
+        if self.text.len() > bound {
+            self.text.truncate(self.text.floor_char_boundary(bound));
+            self.text.shrink_to_fit();
+        }
+        self.text
+    }
+}
+
+/// Reads `text` out of the isolate as UTF-8, to `bound` bytes: the one
+/// reader of a text of the code's that the host keeps only a bound of (a
+/// printed line, an error's message and stack, a stream's error, a name).
+/// It copies no more than `bound` and two UTF-16 units of the text, whatever
+/// its length, and never flattens it: `String::Write` (`write_v2`) copies a
+/// range of a string kept as a rope (a concatenation) out of its parts as
+/// they are (`WriteToFlat`), where `write_utf8_v2` first makes the whole
+/// string flat, a copy of all of it in the request's heap (vendor/VENDORED.md,
+/// patch 63). A UTF-16 unit is at least one byte of UTF-8, so `bound + 2`
+/// units hold more than `bound` bytes of any text longer than that, a pair
+/// cut at the end included. A lone surrogate is U+FFFD, as
+/// `to_rust_string_lossy` makes it.
+pub fn read_to(scope: &v8::Isolate, text: v8::Local<v8::String>, bound: usize) -> BoundedText {
+    let length = text.length();
+    let mut units = vec![0u16; length.min(bound.saturating_add(2))];
+    text.write_v2(scope, 0, &mut units, v8::WriteFlags::empty());
+    let cut_short = units.len() < length;
+    // A first half of a pair at the end of a range cut short is the start of
+    // a character not read, not a lone surrogate.
+    if cut_short && units.last().is_some_and(|unit| (0xD800..0xDC00).contains(unit)) {
+        units.pop();
+    }
+    let mut read = String::with_capacity(units.len().min(bound.saturating_add(4)));
+    for c in char::decode_utf16(units.iter().copied()) {
+        if read.len() > bound {
+            break;
+        }
+        read.push(c.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+    drop(units);
+    let past = read.len() > bound;
+    if past {
+        // The longest run within the bound, and the character after it.
+        let end = read.floor_char_boundary(bound);
+        let after = read
+            .get(end..)
+            .and_then(|rest| rest.chars().next())
+            .map_or(end, |c| end.saturating_add(c.len_utf8()));
+        read.truncate(after);
+    }
+    read.shrink_to_fit();
+    BoundedText { text: read, past }
+}
+
+/// [`read_to`] of any value that is a string, or `None` when it is not one.
+pub fn read_value_to(
+    scope: &v8::Isolate,
+    value: v8::Local<v8::Value>,
+    bound: usize,
+) -> Option<BoundedText> {
+    v8::Local::<v8::String>::try_from(value)
+        .ok()
+        .map(|text| read_to(scope, text, bound))
+}
+
 /// The name at argument `index`, or `None` with the `TypeError` thrown. The
 /// value must already be a string: the glue or the shared surface above the
 /// native has made the standard's conversion, so a typed array (a 65 MiB view
@@ -132,19 +250,19 @@ pub fn name_arg(
         return None;
     };
 
-    let len = name.utf8_length(scope);
+    // Read to the bound (patch 63): a longer name is refused having copied
+    // no more than the bound and a character.
+    let read = read_to(scope, name, MAX_NAME_BYTES);
 
-    if len > MAX_NAME_BYTES {
+    if read.past {
         throw_type_error(
             scope,
-            &format!(
-                "a name is at most {MAX_NAME_BYTES} bytes; argument {index} is {len}"
-            ),
+            &format!("a name is at most {MAX_NAME_BYTES} bytes; argument {index} is longer"),
         );
         return None;
     }
 
-    Some(name.to_rust_string_lossy(scope))
+    Some(read.text)
 }
 
 /// The text at argument `index`, converted as the standard converts it (a

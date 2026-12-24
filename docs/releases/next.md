@@ -2,6 +2,23 @@
 
 These are the notes of changes on `main` that no release has shipped yet. When the next release is made, they move into `docs/releases/v<version>.md` (which `scripts/release-check.sh` requires) and this file is left with this heading and paragraph only (`docs/releasing.md`, step 3).
 
+## Request limits and Change history
+
+A request can have 10,000 pending timers and 16,384 unanswered host calls.
+Exceeding either bound raises `RangeError`. Clearing a timer frees its place
+immediately. A stream accepts one read at a time and ends once.
+Binding names and commands longer than 1 KiB raise `TypeError`.
+
+The engine limits copies of console lines to 64 KiB and error text to
+16 KiB, marking truncated log records. On Linux with glibc it returns
+freed memory to the system after requests end. WebAssembly memory and
+compiled WebAssembly still count against the Application's 2 GiB engine
+process limit and can end other requests of that Application.
+
+Change history reads waiting for shipment leave operation places free for
+queries and writes. The Operation log shows one entry from the start of
+the wait through the query. Both share the same ten-second deadline.
+
 ## Builder commands through MCP
 
 Coding agents can now start `vibe mcp` over standard input and output.
