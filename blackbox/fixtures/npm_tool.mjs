@@ -3,10 +3,17 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync,
-  statSync, watch, writeFileSync,
+  statSync, unlinkSync, watch, writeFileSync,
 } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+
+const nodeRange = "^22.15.0 || >=23.11.0";
+if (typeof process.execve !== "function") {
+  console.error(`npm_tool: Node.js ${process.version} lacks process.execve. ` +
+    `Put Node.js ${nodeRange} and npm first on PATH for the installed launcher test.`);
+  process.exit(1);
+}
 
 const [, , pack, binary, version, modulesDir] = process.argv;
 const input = resolve("native entrée");
@@ -91,12 +98,14 @@ function manifest(name) {
 }
 
 const wrapper = manifest("@vibe-local/tool");
+assert.equal(wrapper.engines?.node, nodeRange);
 assert.deepEqual(wrapper.optionalDependencies, {
   [host]: version,
   "@vibe-local/tool-darwin-arm64": version,
   "@vibe-local/tool-win32-x64": version,
 });
 const pkg = manifest(host);
+assert.equal(pkg.engines, undefined);
 assert.deepEqual(pkg.os, ["linux"]);
 assert.deepEqual(pkg.cpu, ["x64"]);
 assert.deepEqual(pkg.libc, ["glibc"]);
@@ -246,7 +255,9 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
 const program = files.find(file => statSync(join(native, file)).size === statSync(binary).size);
 assert.ok(program, "native package contains the tool");
 renameSync(join(native, program), "installed");
+const marker = join(project, "native-called");
 executable(join(native, program), `
+  process.getBuiltinModule("fs").writeFileSync(${JSON.stringify(marker)}, "called");
   if (process.argv[2] === "dev") {
     process.stdin.resume();
     console.log("dev ready");
@@ -257,12 +268,26 @@ executable(join(native, program), `
     process.exitCode = 37;
   }
 `);
-for (const signal of ["SIGINT", "SIGTERM"]) await interrupt("dev", signal);
 const args = ["", "--", "two words", "é", "'quoted'", "$HOME", "*", "; exit 1"];
 const result = run(command, args, { cwd: project, input: "stdin\n" });
 assert.equal(result.status, 37, result.stderr);
 assert.equal(result.stderr, "native stderr\n");
 assert.deepEqual(JSON.parse(result.stdout), [project, args, "stdin\n"]);
+assert.equal(readFileSync(marker, "utf8"), "called");
+unlinkSync(marker);
+
+writeFileSync(join(project, "no-execve.cjs"),
+  `Object.defineProperty(process, "execve", { value: undefined })`);
+const missingApi = run(command, args, {
+  cwd: project, input: "stdin\n",
+  env: { ...process.env, NODE_OPTIONS: "--require=./no-execve.cjs" },
+});
+assert.ok(!existsSync(marker), "ran native tool without process.execve");
+assert.equal(missingApi.status, 1, missingApi.stderr);
+assert.equal(missingApi.stdout, "");
+assert.equal(missingApi.stderr, `vibe: Node.js ${nodeRange} with process.execve is required on POSIX\n`);
+
+for (const signal of ["SIGINT", "SIGTERM"]) await interrupt("dev", signal);
 
 executable("vibe", `process.getBuiltinModule("fs").writeFileSync("fallback", "called")`);
 const env = { ...process.env, PATH: process.cwd() + delimiter + process.env.PATH };

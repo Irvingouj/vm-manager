@@ -32,6 +32,12 @@ npm ci && npm test
 cargo test --workspace
 ```
 
+The project and SDK require Node.js 22 or later. On Linux x64 glibc,
+`cargo test --workspace` also runs the [private npm launcher trial](scripts/npm-tool/README.md).
+For that test, put Node.js `^22.15.0 || >=23.11.0` and npm first on
+`PATH`. Node 22.0–22.14 and 23.0–23.10 lack `process.execve`; the
+trial fails explicitly on those runtimes.
+
 The install tests, which need Docker with Compose, are `scripts/install-gate.sh`. How a release is made is in [docs/releasing.md](docs/releasing.md).
 
 - `crates/vibe`: the platform program, one binary named `vibe` (ADR 0015).

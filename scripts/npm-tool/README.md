@@ -4,8 +4,18 @@ Use a trusted, unpacked tool for the current machine. The input directory
 must contain `vibe` (`vibe.exe` on Windows), `LICENSE` and
 `THIRD-PARTY-LICENSES`. Packing executes the program to check its version.
 Use a fresh output path and a temporary filesystem that permits execution.
-The POSIX launcher needs Node with `process.execve` (added in 22.15.0 and
-23.11.0). The Linux check ran with Node 26.15.1 and npm on `PATH`.
+
+Only the private launcher package declares `engines.node`:
+`^22.15.0 || >=23.11.0`. This is a conservative range shared across
+platforms. Linux and macOS need `process.execve` (added in Node 22.15.0
+and 23.11.0) to preserve the launcher PID. Windows uses `spawnSync`
+and does not need `execve`. npm can treat `engines` as a warning, so
+the POSIX launcher also checks for the function at startup.
+
+On Linux x64 glibc the workspace gate includes `npm_tool`. Node 22.0–22.14
+and 23.0–23.10 cannot run the positive launch and signal checks. The test
+fails with a prerequisite diagnostic; put a supported Node and npm first
+on `PATH` for the gate. The project and SDK still require Node 22 or later.
 
 From the repository root, with `input`, `output` and `version` set to the
 unpacked directory, new directory and expected version without `v`:
@@ -106,6 +116,14 @@ already available, run this from the repository root:
 
 ## Evidence and limits
 
+- **Verified on Linux x64 glibc with Node 26.15.1 and npm 11.21.3:**
+  the installed launcher declared the range above and the native package
+  had no `engines` field. With `process.execve` masked in that same Node,
+  the launcher exited 1, left stdout empty and printed one diagnostic.
+  The native stand-in wrote a marker in the control run and none in the
+  refusal case. Masking the API in the test driver separately produced
+  the gate prerequisite error. These are simulations of a missing API;
+  Node 22 and 23 were not run.
 - **Verified locally on Linux x64 glibc:** `scripts/test-capped.sh npm_tool`
   runs the longer trial with a debug build and fixture notices. The rig
   checks `VIBE_TEST_PG_BIN`, then `PATH` and standard installation
