@@ -80,12 +80,18 @@ listening, non-Unix or non-stream socket exits nonzero without reading or
 writing input, changing its flags, spawning the CLI or emitting a record.
 Only after validation does the supervisor duplicate the input with
 close-on-exec (`F_DUPFD_CLOEXEC`) and set nonblocking on that validated
-duplicate; the control socket stays out of the CLI, guard, tools and
-Postgres. Control bytes are read directly from a Tokio `UnixStream` read half
-(no blocking stdin thread), the fixed terminal record is written through its
+duplicate; `O_NONBLOCK` is shared through the duplicated open file
+description with fd 0, and invalid inputs never reach duplication or a flag
+change. The control socket stays out of the CLI, guard, tools and Postgres.
+Control bytes are read directly from a Tokio `UnixStream` read half (no
+blocking stdin thread), the fixed terminal record is written through its
 write half with an explicit bounded timeout, and the write half is closed
-after the send. A send timeout or error exits failure and never confirms
-cleanup.
+after the send. The private control socket is normally empty when the record
+is sent, so the bounded write normally completes immediately. The child-side
+send timeout is a standalone backstop: the parent's stop deadline
+(`stop_limit`, including `REPORT_MARGIN`) remains authoritative and may
+force-stop the supervisor without extending its wait. A send timeout or
+error exits failure and never confirms cleanup.
 
 The supervisor enables `PR_SET_CHILD_SUBREAPER` for itself, reaps every
 child with `waitpid(-1, WNOHANG)` in bounded rounds on `SIGCHLD` (including

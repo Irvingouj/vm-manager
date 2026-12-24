@@ -15,6 +15,13 @@ use super::super::within;
 use super::control::{self, ControlRead};
 use super::{CLEANUP_WAIT, SUPERVISED_CHILD_ARGUMENT, SUPERVISED_PARENT_ARGUMENT};
 
+/// Shared early-start-failure record: the CLI never started and cleanup is
+/// already confirmed. Its send still follows the same bounded terminal path.
+const START_FAILED_RECORD: TerminalRecord = TerminalRecord {
+    cli: CliCompletion::StartFailed,
+    cleanup: CleanupCompletion::Confirmed,
+};
+
 /// Installs the kernel parent-death signal for a CLI started by the hidden
 /// supervisor child flag. The supervisor passed its expected pid as a
 /// comparison-only hidden argument (never a signal target). The CLI rejects
@@ -214,51 +221,23 @@ async fn supervise(
 
     let (mut control_read, mut control_write) = control.into_split();
     if command.is_empty() {
-        return finish_supervisor(
-            &mut control_write,
-            TerminalRecord {
-                cli: CliCompletion::StartFailed,
-                cleanup: CleanupCompletion::Confirmed,
-            },
-        )
-        .await;
+        return finish_supervisor(&mut control_write, START_FAILED_RECORD).await;
     }
     if set_child_subreaper(Some(Pid::INIT)).is_err()
         || rustix::process::child_subreaper().ok().flatten() != Some(Pid::INIT)
     {
-        return finish_supervisor(
-            &mut control_write,
-            TerminalRecord {
-                cli: CliCompletion::StartFailed,
-                cleanup: CleanupCompletion::Confirmed,
-            },
-        )
-        .await;
+        return finish_supervisor(&mut control_write, START_FAILED_RECORD).await;
     }
     let mut child_events = match signal(SignalKind::child()) {
         Ok(events) => events,
         Err(_) => {
-            return finish_supervisor(
-                &mut control_write,
-                TerminalRecord {
-                    cli: CliCompletion::StartFailed,
-                    cleanup: CleanupCompletion::Confirmed,
-                },
-            )
-            .await;
+            return finish_supervisor(&mut control_write, START_FAILED_RECORD).await;
         }
     };
     let cli_pid = match spawn_cli(&command) {
         Ok(pid) => pid,
         Err(_) => {
-            return finish_supervisor(
-                &mut control_write,
-                TerminalRecord {
-                    cli: CliCompletion::StartFailed,
-                    cleanup: CleanupCompletion::Confirmed,
-                },
-            )
-            .await;
+            return finish_supervisor(&mut control_write, START_FAILED_RECORD).await;
         }
     };
     let mut tree = SupervisedTree::new(cli_pid);

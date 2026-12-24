@@ -14,9 +14,12 @@ pub(crate) const SUPERVISED_PARENT_ARGUMENT: &str = "--vibe-supervised-parent";
 
 /// The supervisor's cleanup bound after the CLI is reaped or forced.
 pub(crate) const CLEANUP_WAIT: Duration = Duration::from_secs(10);
-/// Extra time the MCP gives the supervisor to report and exit.
+/// Extra time the parent MCP gives the supervisor to report and exit. The
+/// parent deadline including this margin is authoritative over the child-side
+/// bounded record send, which is only a standalone backstop.
 pub(crate) const REPORT_MARGIN: Duration = Duration::from_secs(2);
-/// Bound for collecting a terminal record after the output pipe closed.
+/// Parent-side bound for collecting a terminal record after the output pipe
+/// closed; authoritative over the child-side bounded record send backstop.
 pub(crate) const FINISH_WAIT: Duration = Duration::from_secs(5);
 /// Bound for forcing and reaping a failed supervisor process.
 pub(crate) const FORCE_REAP_WAIT: Duration = Duration::from_secs(2);

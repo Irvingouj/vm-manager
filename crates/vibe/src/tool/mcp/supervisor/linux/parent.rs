@@ -23,7 +23,10 @@ use super::{
 };
 
 /// The completion bound for one stop request: the CLI's grace, the
-/// supervisor's cleanup bound, and time for its terminal record and exit.
+/// supervisor's cleanup bound, and `REPORT_MARGIN` for its terminal record and
+/// exit. This parent deadline is authoritative: at this bound it may force-stop
+/// the supervisor without extending its wait, while the child's bounded
+/// terminal send is only a standalone backstop.
 pub(crate) fn stop_limit(grace: Duration) -> Duration {
     grace + CLEANUP_WAIT + REPORT_MARGIN
 }
@@ -145,13 +148,16 @@ impl Supervised {
         self.child.stdout.take()
     }
 
-    /// Waits for the terminal record and reaping after output closed.
+    /// Waits for the terminal record and reaping after output closed, within
+    /// the parent's authoritative `FINISH_WAIT` deadline.
     pub(crate) async fn finish(&mut self) -> Result<TerminalRecord, CleanupFailure> {
         self.drive(StopMode::Finish, FINISH_WAIT).await
     }
 
     /// Sends the one stop request if needed, then waits for the terminal
-    /// record, cleanup confirmation and reaping within one persistent bound.
+    /// record, cleanup confirmation and reaping within one persistent parent
+    /// deadline. This deadline remains authoritative and may force-stop the
+    /// supervisor without extending its wait for the child-side send backstop.
     pub(crate) async fn stop(&mut self, limit: Duration) -> Result<(), CleanupFailure> {
         self.drive(StopMode::Stop, limit).await.map(drop)
     }

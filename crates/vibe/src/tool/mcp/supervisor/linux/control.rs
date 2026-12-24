@@ -15,9 +15,12 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use super::super::record::{STOP_BYTE, TerminalRecord};
 
-/// Bound for sending the one fixed 11-byte terminal record after cleanup.
-/// MCP always reads the record; a stalled send is an explicit failure rather
-/// than an unbounded wait or a false confirmation.
+/// Child-side standalone backstop for sending the one fixed 11-byte terminal
+/// record after cleanup. The normal private control socket is empty when the
+/// record is sent, so the bounded `write_all` normally completes immediately.
+/// The parent MCP's stop deadline (`stop_limit`, including `REPORT_MARGIN`)
+/// remains authoritative and may force-stop the supervisor without extending
+/// its wait; a send timeout or error never confirms success.
 const SEND_RECORD_WAIT: Duration = Duration::from_secs(5);
 
 /// What the one control read returned.
@@ -36,16 +39,18 @@ fn invalid_control() -> io::Error {
 }
 
 /// Validates stdin as a connected Unix stream socket without reading, writing,
-/// or changing its flags, then duplicates it atomically with close-on-exec and
-/// sets nonblocking only on that validated duplicate. Pipes, regular files,
-/// terminals, and unconnected/listening/non-Unix/non-stream sockets fail here
-/// before the supervisor has any side effect.
+/// or changing its flags, then duplicates it atomically with close-on-exec.
+/// Only after that validation succeeds is `set_nonblocking(true)` called on
+/// the validated duplicate; `O_NONBLOCK` is shared through the duplicated open
+/// file description with fd 0, and invalid inputs never reach dup or a flag
+/// change. Pipes, regular files, terminals, and unconnected/listening/non-Unix/
+/// non-stream sockets fail here before the supervisor has any side effect.
 pub(super) fn validated_control_stdin() -> io::Result<StdUnixStream> {
     let stdin = std::io::stdin();
     let fd = stdin.as_fd();
     if socket_type(fd).map_err(io::Error::from)? != SocketType::STREAM
         || socket_domain(fd).map_err(io::Error::from)? != AddressFamily::UNIX
-        || !getpeername(fd).map_err(io::Error::from)?.is_some()
+        || getpeername(fd).map_err(io::Error::from)?.is_none()
     {
         return Err(invalid_control());
     }
@@ -70,9 +75,12 @@ pub(super) async fn read_control(reader: &mut OwnedReadHalf) -> ControlRead {
     }
 }
 
-/// Sends the fixed terminal record within `SEND_RECORD_WAIT`. Any timeout or
-/// write error returns false, so the supervisor exits nonzero and MCP sees a
-/// missing/incomplete record rather than a confirmed cleanup.
+/// Sends the fixed terminal record within `SEND_RECORD_WAIT`. The private
+/// control socket is normally empty, so `write_all` completes immediately;
+/// the parent's stop deadline remains authoritative and may force-stop this
+/// process without extending its wait. Any timeout or write error returns
+/// false, so the supervisor exits nonzero and MCP sees a missing/incomplete
+/// record rather than a confirmed cleanup.
 pub(super) async fn send_terminal(writer: &mut OwnedWriteHalf, record: TerminalRecord) -> bool {
     let bytes = record.encode();
     matches!(
