@@ -1174,11 +1174,13 @@ fn shaped<'a, T: for<'de> Deserialize<'de>>(
         .map_err(|_| unexpected(at, "its answer does not have the fields asked for"))
 }
 
-/// What `POST /v1/tool-credentials` answers.
+/// What either credential endpoint answers.
 #[derive(Deserialize)]
 struct Made {
     credential: HiddenText,
     user: Theirs,
+    #[serde(flatten)]
+    person: crate::who::PersonShown,
     groups: Vec<Theirs>,
     platform_administrator: bool,
     expires_at: Theirs,
@@ -1218,6 +1220,8 @@ struct WhoAmI<'a> {
 #[derive(Deserialize)]
 struct Me {
     user: Theirs,
+    #[serde(flatten)]
+    person: crate::who::PersonShown,
     groups: Vec<Theirs>,
     /// How the person's Groups were read at their last sign-in; none from
     /// an installation that does not say it.
@@ -1276,7 +1280,17 @@ enum Standing {
     PlatformAdministrator,
 }
 
-fn who_in_words(domain: &str, user: &Theirs, groups: &[Theirs], standing: Standing) -> String {
+fn who_in_words(
+    domain: &str,
+    id: &Theirs,
+    person: &crate::who::PersonShown,
+    groups: &[Theirs],
+    standing: Standing,
+) -> String {
+    let detail = |value: &str| (!value.trim().is_empty()).then(|| Theirs::from(value));
+    let name = person.name.as_deref().and_then(detail);
+    let email = person.email.as_deref().and_then(detail);
+    let user = sharing::person_words(id, name, email).unwrap_or_else(|| id.to_string());
     let mut text = format!("Signed in to {domain} as {user}");
     if groups.is_empty() {
         text.push_str(", in no Group.\n");
@@ -1397,6 +1411,7 @@ async fn sign_in(args: &SignInArgs) -> Result<Done, Ending> {
     let mut text = who_in_words(
         &kept.domain,
         &kept.user,
+        &made.person,
         &kept.groups,
         if made.platform_administrator {
             Standing::PlatformAdministrator
@@ -1530,6 +1545,7 @@ async fn whoami() -> Result<Done, Ending> {
     let mut text = who_in_words(
         &kept.domain,
         &me.user,
+        &me.person,
         &shown,
         if me.platform_administrator {
             Standing::PlatformAdministrator

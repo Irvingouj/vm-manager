@@ -702,15 +702,28 @@ impl Installation {
     /// `POST /v1/tool-sign-ins`, not signed in, with this verifier and
     /// grant.
     pub fn post_tool_sign_in(&self, verifier: &str, grant: Option<&str>) -> Response {
+        self.post_tool_sign_in_with_headers(verifier, grant, &[])
+    }
+
+    fn post_tool_sign_in_with_headers(
+        &self,
+        verifier: &str,
+        grant: Option<&str>,
+        headers: &[(&str, &str)],
+    ) -> Response {
         let mut body = serde_json::json!({ "verifier": verifier });
         if let Some(grant) = grant {
             body["grant"] = serde_json::json!(grant);
         }
-        self.vm
+        let mut request = self
+            .vm
             .api_request("/v1/tool-sign-ins")
             .method("POST")
-            .json(&body)
-            .send()
+            .json(&body);
+        for &(name, value) in headers {
+            request = request.header(name, value);
+        }
+        request.send()
     }
 
     /// A tool credential for this person, made the way the tool makes one
@@ -725,6 +738,15 @@ impl Installation {
 
     /// As [`Installation::tool_credential_for`], with the answer's JSON.
     pub fn tool_sign_in_for(&self, sub: &str) -> (String, Value) {
+        self.tool_sign_in_with_headers(sub, &[])
+    }
+
+    /// Send extra headers only on the final credential exchange.
+    pub fn tool_sign_in_with_headers(
+        &self,
+        sub: &str,
+        headers: &[(&str, &str)],
+    ) -> (String, Value) {
         let challenge = Challenge::fresh();
         let port =
             crate::postgres::free_port().unwrap_or_else(|e| panic!("cannot find a free port: {e}"));
@@ -734,7 +756,8 @@ impl Installation {
         let page = steps.last().unwrap_or_else(|| panic!("no steps"));
         let confirmed = self.answer_tool_page(&mut browser, page, Decision::Confirm, None);
         let grant = self.grant_of(&confirmed, port);
-        let answer = self.post_tool_sign_in(challenge.verifier(), Some(&grant));
+        let answer =
+            self.post_tool_sign_in_with_headers(challenge.verifier(), Some(&grant), headers);
         if answer.status != 201 {
             self.vm.fail(&format!(
                 "expected 201 from POST /v1/tool-sign-ins for a confirmed sign-in with its grant, got\n{}",
@@ -818,6 +841,22 @@ impl Installation {
         args: &[String],
         env: &[(&str, &str)],
     ) -> Value {
+        self.run_tool_sign_in(machine, sub, args, env).json()
+    }
+
+    /// Complete the same browser flow with human-readable output.
+    pub fn sign_in_tool_words(&self, machine: &Machine, sub: &str) -> String {
+        self.run_tool_sign_in(machine, sub, &self.sign_in_args(&[]), &[])
+            .ok_text()
+    }
+
+    fn run_tool_sign_in(
+        &self,
+        machine: &Machine,
+        sub: &str,
+        args: &[String],
+        env: &[(&str, &str)],
+    ) -> Run {
         let opener = BrowserCommand::on(machine);
         let (name, value) = opener.env();
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -862,7 +901,7 @@ impl Installation {
                 run.describe()
             ));
         }
-        run.json()
+        run
     }
 
     /// Fails if any of these values appears in any line of the program's

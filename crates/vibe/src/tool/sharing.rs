@@ -500,6 +500,20 @@ async fn change(change: Change, args: &Changed) -> Result<Done, Ending> {
     )?)
 }
 
+/// The caller chooses what to say when neither detail is known.
+pub(super) fn person_words(
+    id: &Theirs,
+    name: Option<Theirs>,
+    email: Option<Theirs>,
+) -> Option<String> {
+    match (name, email) {
+        (Some(name), Some(email)) => Some(format!("{name} <{email}> ({id})")),
+        (Some(name), None) => Some(format!("{name} ({id})")),
+        (None, Some(email)) => Some(format!("<{email}> ({id})")),
+        (None, None) => None,
+    }
+}
+
 /// One entry in words: a person by their name and email when known, and
 /// their id; a Group as a Group; everyone as everyone who can sign in to
 /// the installation; a pending address as pending until the person's first
@@ -510,18 +524,15 @@ pub(super) fn entry_words(kept: &Kept, entry: &EntryView<'_>) -> String {
     let entry = &entry.holder;
     let text = |text: Option<&Cow<'_, str>>| text.map(|text| Theirs::from(&**text));
     if let Some(id) = entry.named.user.as_ref().map(|id| Theirs::from(&**id)) {
-        let (name, email) = (
-            text(entry.name.as_ref().and_then(Option::as_ref)),
-            text(entry.email.as_ref().and_then(Option::as_ref)),
-        );
-        return match (name, email) {
-            (Some(name), Some(email)) => format!("{name} <{email}> ({id})"),
-            (Some(name), None) => format!("{name} ({id})"),
-            (None, Some(email)) => format!("<{email}> ({id})"),
-            (None, None) if kept.through_browser => {
-                format!("{id} (not seen signing in here yet: check the id)")
-            }
-            (None, None) => id.to_string(),
+        let name = text(entry.name.as_ref().and_then(Option::as_ref));
+        let email = text(entry.email.as_ref().and_then(Option::as_ref));
+        if let Some(person) = person_words(&id, name, email) {
+            return person;
+        }
+        return if kept.through_browser {
+            format!("{id} (not seen signing in here yet: check the id)")
+        } else {
+            id.to_string()
         };
     }
     if let Some(group) = entry.named.group.as_ref() {

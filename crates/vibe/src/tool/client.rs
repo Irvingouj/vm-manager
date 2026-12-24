@@ -33,7 +33,8 @@ use hyper::{Method, Request, StatusCode};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
-use crate::api_path::ApiTarget;
+use crate::api::wire::{SHOW_IDENTITY, SHOW_IDENTITY_VALUE};
+use crate::api_path::{ApiPattern, ApiTarget};
 use crate::open::Open;
 use crate::origin::HTTPS_PORT;
 
@@ -312,10 +313,13 @@ fn request(
     body: Option<Bytes>,
 ) -> Result<Request<Full<Bytes>>, NotWritten> {
     let host = HeaderValue::try_from(installation.host()).map_err(|_| NotWritten)?;
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(path.as_str())
-        .header(HOST, host);
+    let mut builder = Request::builder().uri(path.as_str()).header(HOST, host);
+    if (method == Method::GET && path.as_str() == ApiPattern::Me.word())
+        || (method == Method::POST && path.as_str() == ApiPattern::ToolSignIns.word())
+    {
+        builder = builder.header(SHOW_IDENTITY, SHOW_IDENTITY_VALUE);
+    }
+    builder = builder.method(method);
     match sign {
         Sign::Anyone => {}
         Sign::Credential(secret) => {

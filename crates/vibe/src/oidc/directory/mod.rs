@@ -651,31 +651,53 @@ impl crate::platform_db::FromRow for NamedGroup {
     }
 }
 
-/// `groups` (a person's, at most 1,000) each with its name, in their
-/// order: one statement, none for no Groups.
+#[derive(Default)]
+pub struct Names {
+    pub person: crate::who::PersonShown,
+    pub groups: Vec<NamedGroup>,
+}
+
+/// One statement for the signed-in person and their Groups (at most 1,000).
+/// Return the person once, even with no Groups or no matching User.
 pub async fn named(
     database: &PlatformDatabase,
+    subject: Option<&crate::user::UserId>,
     groups: &[String],
-) -> Result<Vec<NamedGroup>, DbError> {
-    if groups.is_empty() {
-        return Ok(Vec::new());
+) -> Result<Names, DbError> {
+    use crate::platform_db::FromRow;
+
+    if subject.is_none() && groups.is_empty() {
+        return Ok(Names::default());
     }
+    let id = subject.map(crate::user::UserId::as_str);
     let rows = database
         .pool()
         .run(async |client: &mut DbClient| {
             client
                 .query(
-                    "SELECT g.id AS group_id, d.display_name
-                     FROM unnest($1::text[]) WITH ORDINALITY AS g (id, n)
-                     LEFT JOIN directory_groups d ON d.group_id = g.id
-                     ORDER BY g.n",
-                    &[&groups],
+                    "SELECT names.name, names.email, names.group_id, names.display_name
+                     FROM (
+                         SELECT 0 AS n, u.name, u.email, NULL AS group_id, NULL AS display_name
+                         FROM (VALUES ($2::text)) AS subject(id)
+                         LEFT JOIN users u ON u.id = subject.id
+                         UNION ALL
+                         SELECT g.n, NULL, NULL, g.id, d.display_name
+                         FROM unnest($1::text[]) WITH ORDINALITY AS g (id, n)
+                         LEFT JOIN directory_groups d ON d.group_id = g.id
+                     ) AS names ORDER BY names.n",
+                    &[&groups, &id],
                 )
                 .await
                 .map_err(DbError::from)
         })
         .await?;
-    crate::platform_db::all(&rows)
+    let (person, groups) = rows
+        .split_first()
+        .ok_or(DbError::unexpected("missing signed-in person"))?;
+    Ok(Names {
+        person: crate::who::PersonShown::from_row(person)?,
+        groups: crate::platform_db::all(groups)?,
+    })
 }
 
 /// What `GET /v1/directory-groups` answers: the Groups seen, and whether

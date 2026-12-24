@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{FromRequestParts, State};
+use axum::http::request::Parts;
 use bytes::Bytes;
 use hyper::StatusCode;
 use serde::Serialize;
@@ -9,6 +10,7 @@ use super::error::{ApiError, Sealing, Unavailable};
 use super::extract::{
     Administrator, ApiJson, ApiJsonOrEmpty, Connecting, NoMembers, Sends, Signed,
 };
+use super::wire::{SHOW_IDENTITY, SHOW_IDENTITY_VALUE};
 use super::{Api, ApiHost, SignedInWith};
 use crate::answer::Answer;
 use crate::log;
@@ -20,12 +22,29 @@ use crate::oidc::tool::TakeBody;
 use crate::platform_db::DbError;
 use crate::setup;
 use crate::sign_in::SignInWay;
-use crate::tool_credentials::{MadeView, MakeError};
+use crate::tool_credentials::{IdentityDetails, MadeView, MakeError};
+
+impl<S: Send + Sync> FromRequestParts<S> for IdentityDetails {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        // A repeated or combined header is ambiguous. Only one exact value opts in.
+        let mut values = parts.headers.get_all(SHOW_IDENTITY).iter();
+        Ok(match (values.next(), values.next()) {
+            (Some(value), None) if value.as_bytes() == SHOW_IDENTITY_VALUE.as_bytes() => {
+                Self::NameAndEmail
+            }
+            _ => Self::IdOnly,
+        })
+    }
+}
 
 /// `GET /v1/me`.
 #[derive(Serialize)]
 struct MeView<'a> {
     user: &'a crate::user::UserId,
+    #[serde(flatten)]
+    person: crate::who::PersonShown,
     groups: &'a [String],
     groups_read: crate::user::GroupsRead,
     /// The Groups of the platform the User is a member of now, by name.
@@ -59,6 +78,7 @@ impl Sends for TakeBody {
 pub(super) async fn me<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
+    details: IdentityDetails,
 ) -> Result<Answer, ApiError> {
     // Never said on a guess: while memory does not know the Groups of the
     // platform, the answer is their own `503`.
@@ -68,16 +88,23 @@ pub(super) async fn me<H: ApiHost>(
         .membership()
         .groups_of(signed.user.id.as_str())
         .ok_or(ApiError::Unavailable(Unavailable::GroupsUnknown))?;
-    let directory_groups =
-        crate::oidc::directory::named(&host.api().signing.database, &signed.user.groups).await?;
+    // A stand-in can state any id. Never resolve it to a directory profile.
+    let signing = &host.api().signing;
+    let subject = match details {
+        IdentityDetails::IdOnly => None,
+        IdentityDetails::NameAndEmail => signing.method.oidc().map(|_| &signed.user.id),
+    };
+    let names =
+        crate::oidc::directory::named(&signing.database, subject, &signed.user.groups).await?;
     Ok(Answer::json(
         StatusCode::OK,
         &MeView {
             user: &signed.user.id,
+            person: names.person,
             groups: &signed.user.groups,
             groups_read: signed.user.groups_read,
             platform_groups,
-            directory_groups,
+            directory_groups: names.groups,
             platform_administrator: host.is_administrator(&signed.user),
         },
     ))
@@ -98,10 +125,11 @@ pub(super) async fn installation<H: ApiHost>(
 /// is known to sign in through the browser.
 pub(super) async fn tool_sign_ins<H: ApiHost>(
     State(host): State<Arc<H>>,
+    details: IdentityDetails,
     body: ApiJson<TakeBody>,
 ) -> Result<Answer, ApiError> {
     match host.api().signing.method.oidc() {
-        Some(oidc) => Ok(oidc.take_tool_sign_in(body.read()?).await),
+        Some(oidc) => Ok(oidc.take_tool_sign_in(body.read()?, details).await),
         None => Err(ApiError::SignInNotConfirmed),
     }
 }
@@ -132,6 +160,7 @@ pub(super) async fn make_credential<H: ApiHost>(
         &MadeView {
             credential: made.credential.hidden(),
             user: &signed.user.id,
+            person: crate::who::PersonShown::default(),
             groups: &signed.user.groups,
             platform_administrator: host.is_administrator(&signed.user),
             expires_at: made.expires_at,
