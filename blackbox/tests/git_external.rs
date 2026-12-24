@@ -176,12 +176,17 @@ impl Remote {
             "credential_file":self.files.dir().join("bearer")})
     }
 
-    fn configure(&self, vm: &Vm, bindings: &Value) -> VmOptions {
+    fn snapshot(&self, revision: i64, bindings: &Value) -> PathBuf {
         let path = self.files.write(
             "bindings.json",
-            json!({"bindings":bindings}).to_string().as_bytes(),
+            &serde_json::to_vec(&json!({"revision":revision,"bindings":bindings})).unwrap(),
         );
         set_mode(&path, 0o600);
+        path
+    }
+
+    fn configure(&self, vm: &Vm, revision: i64, bindings: &Value) -> VmOptions {
+        let path = self.snapshot(revision, bindings);
         vm.options()
             .clone()
             .platform(vm.platform())
@@ -192,8 +197,8 @@ impl Remote {
             )
     }
 
-    fn bind(&self, vm: Vm) -> Vm {
-        let options = self.configure(&vm, &json!([self.binding(id_of(&vm))]));
+    fn bind(&self, vm: Vm, revision: i64) -> Vm {
+        let options = self.configure(&vm, revision, &json!([self.binding(id_of(&vm))]));
         drop(vm);
         Vm::start(&options)
     }
@@ -375,13 +380,10 @@ fn invalid_bindings_stop_startup_without_exposing_the_credential() {
     let vm = remote.installation();
     let id = id_of(&vm);
     let binding = remote.binding(id);
-    let options = remote.configure(&vm, &json!([binding]));
+    let options = remote.configure(&vm, 1, &json!([binding]));
     drop(vm);
     let reject = |entries: Value| {
-        remote.files.write(
-            "bindings.json",
-            json!({"bindings":entries}).to_string().as_bytes(),
-        );
+        remote.snapshot(1, &entries);
         let diagnostic = Vm::try_start(&options, WAIT)
             .err()
             .expect("invalid external binding was accepted");
@@ -418,7 +420,7 @@ fn invalid_bindings_stop_startup_without_exposing_the_credential() {
 #[test]
 fn only_the_approved_history_is_pushed_and_the_version_keeps_its_destination() {
     let remote = Remote::new();
-    let vm = remote.bind(remote.installation());
+    let vm = remote.bind(remote.installation(), 1);
     let project = deploy_project("external-history", APP);
     project.write("deleted", "earlier");
     let parent = commit_all(&project.dir, "earlier");
@@ -456,13 +458,16 @@ fn only_the_approved_history_is_pushed_and_the_version_keeps_its_destination() {
         assert_eq!(source["repository"], remote.url);
         assert_eq!(source["ref"], reference(&selected));
         assert_eq!(api.versions(APP)[0]["source"], *source);
+        source.clone()
     };
-    check_version(&vm);
+    let original = check_version(&vm);
+    let before = remote.front.accepted();
     let second = Remote::new();
-    let vm = second.bind(vm);
-    check_version(&vm);
+    let vm = second.bind(vm, 2);
+    assert_eq!(check_version(&vm), original);
     let builder = Builder::new(&vm, &second, &project);
     refused(&builder.approved("deploy", &approval));
+    assert_eq!(remote.front.accepted(), before);
     assert_eq!(second.front.accepted(), 0);
     assert_eq!(versions_of(&vm, APP).0, 1);
     let fresh = builder.ask("push", &[]);
@@ -476,7 +481,7 @@ fn only_the_approved_history_is_pushed_and_the_version_keeps_its_destination() {
 #[test]
 fn consent_does_not_survive_a_commit_change_or_authorize_another_user() {
     let remote = Remote::new();
-    let vm = remote.bind(remote.installation());
+    let vm = remote.bind(remote.installation(), 1);
     let project = deploy_project("external-access", APP);
     let builder = Builder::new(&vm, &remote, &project);
     let stale = builder.ask("push", &[UPLOAD]);
@@ -506,7 +511,7 @@ fn consent_does_not_survive_a_commit_change_or_authorize_another_user() {
 #[test]
 fn redirects_refusals_and_loss_before_update_leave_no_version_or_push() {
     let remote = Remote::new();
-    let vm = remote.bind(remote.installation());
+    let vm = remote.bind(remote.installation(), 1);
     let project = deploy_project("external-failure", APP);
     let builder = Builder::new(&vm, &remote, &project);
     let approval = builder.ask("deploy", &[]);
@@ -546,7 +551,7 @@ fn redirects_refusals_and_loss_before_update_leave_no_version_or_push() {
 #[test]
 fn lost_success_is_verified_and_a_conflicting_ref_is_never_overwritten() {
     let remote = Remote::new();
-    let vm = remote.bind(remote.installation());
+    let vm = remote.bind(remote.installation(), 1);
     let project = deploy_project("external-disconnect", APP);
     let builder = Builder::new(&vm, &remote, &project);
     let first = head(&project.dir);
@@ -571,7 +576,7 @@ fn lost_success_is_verified_and_a_conflicting_ref_is_never_overwritten() {
 #[test]
 fn even_a_successful_rpc_requires_readback_and_retry_reuses_the_exact_ref() {
     let remote = Remote::new();
-    let vm = remote.bind(remote.installation());
+    let vm = remote.bind(remote.installation(), 1);
     let project = deploy_project("external-readback", APP);
     let builder = Builder::new(&vm, &remote, &project);
     let sha = head(&project.dir);
@@ -598,38 +603,44 @@ fn removed_binding_fails_closed_and_preexisting_hosted_source_remains_readable()
     let project = deploy_project("external-removed", APP);
     let original = head(&project.dir);
     assert!(native_push(&vm, &project.dir));
-    let vm = remote.bind(vm);
+    let vm = remote.bind(vm, 1);
     commit_all(&project.dir, "not hosted");
     let builder = Builder::new(&vm, &remote, &project);
     let approval = builder.ask("push", &[]);
     assert!(!native_push(&vm, &project.dir));
-    let options = vm
+    let unconfigured = vm
         .options()
         .clone()
         .platform(vm.platform())
         .without_env(BINDINGS);
+    let read_only = |instance: &Vm| {
+        let reader = Builder::new(instance, &remote, &project);
+        refused(&reader.approved("push", &approval));
+        refused(&reader.run("push", &[UPLOAD]));
+        refused(&reader.run("deploy", &[UPLOAD]));
+        assert!(!native_push(instance, &project.dir));
+        assert_eq!(reader.pushes().as_array().unwrap().len(), 1);
+        let checkout = reader.machine.root().join("original");
+        reader
+            .machine
+            .run(&["clone", APP, checkout.to_str().unwrap(), "--json"])
+            .ok_json();
+        assert_eq!(head(&checkout), original);
+        assert_eq!(remote.front.accepted(), 0);
+        assert_eq!(versions_of(instance, APP).0, 0);
+    };
+    // An unconfigured peer has no authority to remove the active binding.
+    read_only(&Vm::start(&unconfigured));
+    builder.ask("push", &[]);
+    let removed = remote.configure(&vm, 2, &json!([]));
     drop(vm);
-    let vm = Vm::start(&options);
-    let builder = Builder::new(&vm, &remote, &project);
-    refused(&builder.approved("push", &approval));
-    refused(&builder.run("push", &[UPLOAD]));
-    refused(&builder.run("deploy", &[UPLOAD]));
-    assert!(!native_push(&vm, &project.dir));
-    assert_eq!(builder.pushes().as_array().unwrap().len(), 1);
-    let checkout = builder.machine.root().join("original");
-    builder
-        .machine
-        .run(&["clone", APP, checkout.to_str().unwrap(), "--json"])
-        .ok_json();
-    assert_eq!(head(&checkout), original);
-    assert_eq!(remote.front.accepted(), 0);
-    assert_eq!(versions_of(&vm, APP).0, 0);
+    read_only(&Vm::start(&removed));
 }
 
 #[test]
 fn deletion_restore_and_name_reuse_never_touch_the_external_repository() {
     let remote = Remote::new();
-    let vm = remote.bind(remote.installation());
+    let vm = remote.bind(remote.installation(), 1);
     let id = id_of(&vm);
     let project = deploy_project("external-retention", APP);
     let sha = head(&project.dir);
@@ -647,6 +658,8 @@ fn deletion_restore_and_name_reuse_never_touch_the_external_repository() {
     assert_eq!(builder.pushes(), rows);
     builder.ask("push", &[]);
     delete(&api, APP);
+    // Restart with revision 1 unchanged: the file still names the retired
+    // id. The new Application must be hosted until explicitly bound.
     let vm = expire_and_restart(vm, APP);
     let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
     create_when_free(|| api.create_application(APP));
@@ -658,7 +671,7 @@ fn deletion_restore_and_name_reuse_never_touch_the_external_repository() {
     assert_eq!(remote.front.accepted(), before);
     remote.only(&sha);
     // Same URL and commit, newly bound id. Only a new confirmation can work.
-    let vm = remote.bind(vm);
+    let vm = remote.bind(vm, 2);
     let replacement = Builder::new(&vm, &remote, &project);
     refused(&replacement.approved("push", &approval));
     assert_eq!(remote.front.accepted(), before);
@@ -671,7 +684,7 @@ fn deletion_restore_and_name_reuse_never_touch_the_external_repository() {
 #[test]
 fn later_migration_failure_cannot_undo_the_external_push() {
     let remote = Remote::new();
-    let vm = remote.bind(remote.installation());
+    let vm = remote.bind(remote.installation(), 1);
     let project = notes_project(&signed_in(&vm), "external-loss", APP);
     let builder = Builder::new(&vm, &remote, &project);
     let initial = builder.ask("deploy", &[]);

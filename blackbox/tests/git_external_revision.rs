@@ -33,13 +33,18 @@ const WAIT: Duration = Duration::from_secs(20);
 const CONFIG: &str = "VIBE_GIT_BINDINGS";
 const UPLOAD: &str = "--allow-source-upload";
 
-// Use Git's stateless RPC plumbing directly. Only the fixed service names
-// below enter argv. The input is serialized by the Origin script's mutex.
+// Use Git's stateless RPC plumbing directly. Only fixed repository and service
+// names enter argv. The input is serialized by the Origin script's mutex.
 fn rpc(root: &Path, request: &Seen, receives: &AtomicUsize) -> Reply {
-    let (service, advertise) = match (request.method.as_str(), request.target.as_str()) {
-        ("GET", "/board.git/info/refs?service=git-receive-pack") => ("receive-pack", true),
-        ("GET", "/board.git/info/refs?service=git-upload-pack") => ("upload-pack", true),
-        ("POST", "/board.git/git-receive-pack") => ("receive-pack", false),
+    let (repository, route) = match request.target.split_once(".git/") {
+        Some(("/board", route)) => ("board.git", route),
+        Some(("/moved", route)) => ("moved.git", route),
+        _ => return Reply::new(404),
+    };
+    let (service, advertise) = match (request.method.as_str(), route) {
+        ("GET", "info/refs?service=git-receive-pack") => ("receive-pack", true),
+        ("GET", "info/refs?service=git-upload-pack") => ("upload-pack", true),
+        ("POST", "git-receive-pack") => ("receive-pack", false),
         _ => return Reply::new(404),
     };
     if !request.body_complete || request.body_len != u64::try_from(request.body_head.len()).unwrap()
@@ -60,7 +65,7 @@ fn rpc(root: &Path, request: &Seen, receives: &AtomicUsize) -> Reply {
     } else {
         receives.fetch_add(1, Ordering::SeqCst);
     }
-    git.arg("board.git");
+    git.arg(repository);
     // Only ASCII advertisements and receive status go through the rig's
     // bounded text reader. The submitted pack is binary, at most 1 MiB.
     let result = run_with_input(git, fs::File::open(input).unwrap().into(), WAIT).unwrap();
@@ -157,20 +162,20 @@ impl Installation {
         });
     }
 
-    fn options(&self, snapshot: Value) -> VmOptions {
+    fn options(&self, snapshot: &Value) -> VmOptions {
         self.snapshot("snapshot.json", snapshot)
     }
 
-    fn snapshot(&self, name: &str, snapshot: Value) -> VmOptions {
+    fn snapshot(&self, name: &str, snapshot: &Value) -> VmOptions {
         let path = self
             .files
-            .write(name, &serde_json::to_vec(&snapshot).unwrap());
+            .write(name, &serde_json::to_vec(snapshot).unwrap());
         set_mode(&path, 0o600);
         self.base.clone().env(CONFIG, path.to_str().unwrap())
     }
 
     fn bound(&self, revision: i64) -> Vm {
-        Vm::start(&self.options(json!({"revision":revision,"bindings":[self.binding]})))
+        Vm::start(&self.options(&json!({"revision":revision,"bindings":[self.binding]})))
     }
 
     fn reject(&self, options: &VmOptions) {
@@ -221,7 +226,7 @@ fn push(machine: &Machine, dir: &Path, extra: &[&str]) -> Run {
     run
 }
 
-fn approval(run: Run) -> String {
+fn approval(run: &Run) -> String {
     run.json_error(3, "source-upload-confirmation-required");
     let value = run.json();
     assert_ne!(value["error"]["external_push_may_remain"], true);
@@ -235,7 +240,7 @@ fn approved(confirmation: &str) -> [&str; 3] {
     [UPLOAD, "--confirm-source", confirmation]
 }
 
-fn denied(run: Run) -> Value {
+fn denied(run: &Run) -> Value {
     assert!(matches!(run.code, Some(1..=3)), "{}", run.describe());
     let error = run.json()["error"].clone();
     assert!(error["message"].as_str().is_some_and(|s| !s.is_empty()));
@@ -327,7 +332,7 @@ struct Published {
 impl Published {
     fn deploy_first(site: &Installation, vm: &Vm, dir: &Path) -> Self {
         let (_proxy, machine, captured) = relay(vm, Relay::CaptureVersion);
-        let consent = approval(deploy(&machine, dir, &[]));
+        let consent = approval(&deploy(&machine, dir, &[]));
         deploy(&machine, dir, &approved(&consent)).ok_json();
         let submission = captured.recv_timeout(WAIT).unwrap();
         let source = vm.api_as(&dana().in_groups(&[BUILDERS])).versions(APP)[0]["source"].clone();
@@ -376,6 +381,38 @@ impl Published {
 }
 
 #[test]
+fn changing_only_the_repository_invalidates_the_receipt_but_preserves_version_history() {
+    let site = Installation::new();
+    let old = site.bound(1);
+    let project = deploy_project("moved-repository", APP);
+    let dir = &project.dir;
+    let published = Published::deploy_first(&site, &old, dir);
+    let before = site.contacts();
+    drop(old);
+
+    git_ok(
+        site.files.dir(),
+        &["init", "--bare", "--template=", "-b", "main", "moved.git"],
+    );
+    let mut moved = site.binding.clone();
+    moved["repository"] = json!(format!("https://localhost:{}/moved.git", site.front.port()));
+    let current = Vm::start(&site.options(&json!({"revision":2,"bindings":[moved]})));
+    published.reject_write(&current);
+    assert_eq!(site.contacts(), before);
+
+    let machine = signed_in(&current);
+    let consent = approval(&deploy(&machine, dir, &[]));
+    deploy(&machine, dir, &approved(&consent)).ok_json();
+    published.history(&current, 2);
+    let api = current.api_as(&dana().in_groups(&[BUILDERS]));
+    let version = api.get_version(APP, 2).expect_status(200).json();
+    assert_eq!(version["source"]["repository"], moved["repository"]);
+    assert_eq!(version["source"]["ref"], published.source["ref"]);
+    assert_ne!(version["source"]["receipt"], published.source["receipt"]);
+    assert_eq!(site.updates(), 2);
+}
+
+#[test]
 fn token_rotation_invalidates_existing_receipts_before_migrations() {
     let site = Installation::new();
     let old = site.bound(1);
@@ -398,21 +435,21 @@ fn token_rotation_fences_the_live_process_and_old_approval() {
     let published = Published::deploy_first(&site, &old, dir);
     let machine = signed_in(&old);
     let sha = commit_all(dir, "not on the remote yet");
-    let stale = approval(push(&machine, dir, &[]));
+    let stale = approval(&push(&machine, dir, &[]));
     let before = site.contacts();
     site.rotate(SECOND);
     let current = site.bound(2);
     let fresh = signed_in(&current);
-    denied(push(&machine, dir, &approved(&stale)));
+    denied(&push(&machine, dir, &approved(&stale)));
     assert_eq!(site.contacts(), before, "stale instance contacted Git");
-    denied(push(&fresh, dir, &approved(&stale)));
-    let consent = approval(push(&fresh, dir, &[]));
-    denied(push(&machine, dir, &approved(&consent)));
+    denied(&push(&fresh, dir, &approved(&stale)));
+    let consent = approval(&push(&fresh, dir, &[]));
+    denied(&push(&machine, dir, &approved(&consent)));
     assert_eq!(site.contacts(), before);
     // A late starter presents the entire previously valid snapshot while
     // both instances are still serving. It must not revive the old binding.
     site.rotate(FIRST);
-    site.reject(&site.options(json!({"revision":1,"bindings":[site.binding]})));
+    site.reject(&site.options(&json!({"revision":1,"bindings":[site.binding]})));
     site.rotate(SECOND);
     assert_eq!(site.contacts(), before);
     assert_eq!(
@@ -430,17 +467,17 @@ fn simultaneous_starts_leave_only_the_highest_revision_writable() {
     let project = deploy_project("competing-revisions", APP);
     let dir = &project.dir;
     let earlier = signed_in(&old);
-    let stale = approval(push(&earlier, dir, &[]));
+    let stale = approval(&push(&earlier, dir, &[]));
 
     // Revision 2 preserves the original binding. Its instance, if it starts,
     // would be able to use the original approval until revision 3 commits.
     // Neither file nor either credential changes during the race.
-    let low = site.snapshot("low.json", json!({"revision":2,"bindings":[site.binding]}));
+    let low = site.snapshot("low.json", &json!({"revision":2,"bindings":[site.binding]}));
     let next = site.files.write("next-bearer", SECOND.as_bytes());
     set_mode(&next, 0o600);
     let mut replacement = site.binding.clone();
     replacement["credential_file"] = json!(next);
-    let high = site.snapshot("high.json", json!({"revision":3,"bindings":[replacement]}));
+    let high = site.snapshot("high.json", &json!({"revision":3,"bindings":[replacement]}));
     site.require_bearer(SECOND);
 
     // Both participants reach the gate before either starts. Every receive
@@ -461,14 +498,14 @@ fn simultaneous_starts_leave_only_the_highest_revision_writable() {
         (result.recv_timeout(WAIT).unwrap(), higher)
     });
     let winner = signed_in(&higher);
-    let fresh = approval(push(&winner, dir, &[]));
-    denied(push(&earlier, dir, &approved(&stale)));
-    denied(push(&winner, dir, &approved(&stale)));
+    let fresh = approval(&push(&winner, dir, &[]));
+    denied(&push(&earlier, dir, &approved(&stale)));
+    denied(&push(&winner, dir, &approved(&stale)));
     match lower {
         Ok(vm) => {
             let losing = signed_in(&vm);
-            denied(push(&losing, dir, &approved(&stale)));
-            denied(push(&losing, dir, &approved(&fresh)));
+            denied(&push(&losing, dir, &approved(&stale)));
+            denied(&push(&losing, dir, &approved(&fresh)));
         }
         Err(diagnostic) => startup_refused(&diagnostic),
     }
@@ -492,22 +529,22 @@ fn missing_or_different_vault_key_cannot_replace_or_reset_an_accepted_binding() 
     let site = Installation::new();
     let original = site.snapshot(
         "original.json",
-        json!({"revision":5,"bindings":[site.binding]}),
+        &json!({"revision":5,"bindings":[site.binding]}),
     );
     let vm = Vm::start(&original);
     let project = deploy_project("vault-recovery", APP);
     let dir = &project.dir;
-    let consent = approval(push(&signed_in(&vm), dir, &[]));
+    let consent = approval(&push(&signed_in(&vm), dir, &[]));
     drop(vm);
 
     let wrong = blackbox::sealed::another_key();
     let older = site.snapshot(
         "older.json",
-        json!({"revision":4,"bindings":[site.binding]}),
+        &json!({"revision":4,"bindings":[site.binding]}),
     );
     let proposed = site.snapshot(
         "proposed.json",
-        json!({"revision":6,"bindings":[site.binding]}),
+        &json!({"revision":6,"bindings":[site.binding]}),
     );
     for (options, token) in [
         (original.clone().without_secret_key(), FIRST),
@@ -527,10 +564,10 @@ fn missing_or_different_vault_key_cannot_replace_or_reset_an_accepted_binding() 
             Ok(peer) => {
                 // A serving instance must fail closed for this Application.
                 let machine = signed_in(&peer);
-                denied(push(&machine, dir, &approved(&consent)));
-                let error = denied(push(&machine, dir, &[UPLOAD]));
+                denied(&push(&machine, dir, &approved(&consent)));
+                let error = denied(&push(&machine, dir, &[UPLOAD]));
                 if let Some(offered) = error["confirmation"].as_str() {
-                    denied(push(&machine, dir, &approved(offered)));
+                    denied(&push(&machine, dir, &approved(offered)));
                 }
                 private(&format!("{:?}", peer.lines()));
             }
@@ -554,23 +591,23 @@ fn failed_starts_leave_the_snapshot_intact_and_unchanged_revisions_preserve_auth
     let project = deploy_project("stable-revision", APP);
     let dir = &project.dir;
     let published = Published::deploy_first(&site, &vm, dir);
-    let consent = approval(push(&signed_in(&vm), dir, &[]));
+    let consent = approval(&push(&signed_in(&vm), dir, &[]));
     drop(vm);
     let before = site.contacts();
     site.rotate(SECOND);
-    site.reject(&site.options(json!({"revision":7,"bindings":[site.binding]})));
+    site.reject(&site.options(&json!({"revision":7,"bindings":[site.binding]})));
     site.rotate(FIRST);
     let mut moved = site.binding.clone();
     moved["repository"] = json!(format!("https://localhost:{}/other.git", site.front.port()));
-    site.reject(&site.options(json!({"revision":7,"bindings":[moved]})));
+    site.reject(&site.options(&json!({"revision":7,"bindings":[moved]})));
     let alternate = site.files.write("alternate", FIRST.as_bytes());
     set_mode(&alternate, 0o600);
     let mut changed_path = site.binding.clone();
     changed_path["credential_file"] = json!(alternate);
-    site.reject(&site.options(json!({"revision":7,"bindings":[changed_path]})));
-    site.reject(&site.options(json!({"revision":6,"bindings":[site.binding]})));
-    site.reject(&site.options(json!({"revision":7,"bindings":[]})));
-    site.reject(&site.options(json!({"bindings":[site.binding]})));
+    site.reject(&site.options(&json!({"revision":7,"bindings":[changed_path]})));
+    site.reject(&site.options(&json!({"revision":6,"bindings":[site.binding]})));
+    site.reject(&site.options(&json!({"revision":7,"bindings":[]})));
+    site.reject(&site.options(&json!({"bindings":[site.binding]})));
     for invalid in [
         json!(0),
         json!(-1),
@@ -578,7 +615,7 @@ fn failed_starts_leave_the_snapshot_intact_and_unchanged_revisions_preserve_auth
         json!(1.5),
         json!(9223372036854775808_u64),
     ] {
-        site.reject(&site.options(json!({"revision":invalid,"bindings":[site.binding]})));
+        site.reject(&site.options(&json!({"revision":invalid,"bindings":[site.binding]})));
     }
     let absent = site.files.dir().join("absent");
     site.reject(&site.base.clone().env(CONFIG, absent.to_str().unwrap()));
@@ -586,7 +623,7 @@ fn failed_starts_leave_the_snapshot_intact_and_unchanged_revisions_preserve_auth
     site.rotate(&format!("{FIRST}\n"));
     for (revision, count) in [(7, 2), (8, 3)] {
         let snapshot = json!({"revision":revision,"bindings":[site.binding]});
-        let options = site.options(snapshot.clone());
+        let options = site.options(&snapshot);
         site.files.write(
             "snapshot.json",
             &serde_json::to_vec_pretty(&snapshot).unwrap(),
@@ -599,7 +636,7 @@ fn failed_starts_leave_the_snapshot_intact_and_unchanged_revisions_preserve_auth
         push(&signed_in(&vm), dir, &approved(&consent)).ok_json();
         assert_eq!(site.updates(), 1);
     }
-    site.reject(&site.options(json!({"revision":7,"bindings":[site.binding]})));
+    site.reject(&site.options(&json!({"revision":7,"bindings":[site.binding]})));
 }
 
 #[test]
@@ -609,25 +646,25 @@ fn removing_the_last_binding_keeps_the_revision_and_reenablement_needs_fresh_aut
     let project = deploy_project("removed-revision", APP);
     let dir = &project.dir;
     let published = Published::deploy_first(&site, &vm, dir);
-    let old = approval(push(&signed_in(&vm), dir, &[]));
+    let old = approval(&push(&signed_in(&vm), dir, &[]));
     drop(vm);
     let before = site.contacts();
-    let empty = site.options(json!({"revision":2,"bindings":[]}));
+    let empty = site.options(&json!({"revision":2,"bindings":[]}));
     let removed = Vm::start(&empty).restart();
     let machine = signed_in(&removed);
-    denied(push(&machine, dir, &[UPLOAD]));
-    denied(push(&machine, dir, &approved(&old)));
+    denied(&push(&machine, dir, &[UPLOAD]));
+    denied(&push(&machine, dir, &approved(&old)));
     published.reject_write(&removed);
     drop(removed);
     for revision in [1, 2] {
-        site.reject(&site.options(json!({"revision":revision,"bindings":[site.binding]})));
+        site.reject(&site.options(&json!({"revision":revision,"bindings":[site.binding]})));
     }
     let enabled = site.bound(3);
     published.reject_write(&enabled);
     let current = signed_in(&enabled);
-    denied(push(&current, dir, &approved(&old)));
+    denied(&push(&current, dir, &approved(&old)));
     assert_eq!(site.contacts(), before);
-    let fresh = approval(deploy(&current, dir, &[]));
+    let fresh = approval(&deploy(&current, dir, &[]));
     deploy(&current, dir, &approved(&fresh)).ok_json();
     published.history(&enabled, 2);
     assert_eq!(site.updates(), 1);
@@ -644,7 +681,7 @@ fn an_unconfigured_peer_reads_history_without_revoking_the_current_binding() {
     let published = Published::deploy_first(&site, &active, dir);
     let builder = signed_in(&active);
     commit_all(dir, "approved on the configured instance");
-    let valid = approval(push(&builder, dir, &[]));
+    let valid = approval(&push(&builder, dir, &[]));
     let before = site.contacts();
     let peer = Vm::start(&site.base);
     published.reject_write(&peer);
@@ -657,9 +694,9 @@ fn an_unconfigured_peer_reads_history_without_revoking_the_current_binding() {
         unverified.describe()
     );
     let other = signed_in(&peer);
-    denied(push(&other, dir, &[UPLOAD]));
-    denied(push(&other, dir, &approved(&valid)));
-    denied(deploy(&other, dir, &[UPLOAD]));
+    denied(&push(&other, dir, &[UPLOAD]));
+    denied(&push(&other, dir, &approved(&valid)));
+    denied(&deploy(&other, dir, &[UPLOAD]));
     assert_eq!(site.contacts(), before);
     active
         .api_as(&dana().in_groups(&[BUILDERS]))
@@ -680,10 +717,10 @@ fn two_current_contributors_cannot_trade_confirmations() {
     let second = signed_in_as(&vm, &alice().in_groups(&[BUILDERS]));
     let project = deploy_project("trade-confirmations", APP);
     let dir = &project.dir;
-    let a = approval(push(&first, dir, &[]));
-    let b = approval(push(&second, dir, &[]));
-    denied(push(&first, dir, &approved(&b)));
-    denied(push(&second, dir, &approved(&a)));
+    let a = approval(&push(&first, dir, &[]));
+    let b = approval(&push(&second, dir, &[]));
+    denied(&push(&first, dir, &approved(&b)));
+    denied(&push(&second, dir, &approved(&a)));
     assert_eq!(site.contacts(), (0, 0));
     push(&first, dir, &approved(&a)).ok_json();
     push(&second, dir, &approved(&b)).ok_json();
@@ -697,13 +734,13 @@ fn direct_push_loses_the_installations_answer_and_retries_without_another_update
     let (_proxy, machine, lost) = relay(&vm, Relay::LosePush(Arc::clone(&site.receives)));
     let project = deploy_project("lost-cli-reply", APP);
     let dir = &project.dir;
-    let preflight = denied(push(&machine, &dir.join("absent"), &[UPLOAD]));
+    let preflight = denied(&push(&machine, &dir.join("absent"), &[UPLOAD]));
     assert_ne!(preflight["external_push_may_remain"], true);
     let local = preflight["message"].as_str().unwrap().to_lowercase();
     assert!(!local.contains("may have changed") && !local.contains("might have changed"));
-    let consent = approval(push(&machine, dir, &[]));
+    let consent = approval(&push(&machine, dir, &[]));
     assert_eq!(site.contacts(), (0, 0));
-    let failure = denied(push(&machine, dir, &approved(&consent)));
+    let failure = denied(&push(&machine, dir, &approved(&consent)));
     let status = lost.recv_timeout(WAIT).unwrap()["status"].as_u64().unwrap();
     assert!((200..300).contains(&status));
     assert_eq!(failure["external_push_may_remain"], true);
@@ -784,7 +821,7 @@ fn every_stored_object_and_only_those_reachable_through_both_merge_parents_arriv
     };
     assert!(stored().is_empty());
     let machine = signed_in(&vm);
-    let consent = approval(push(&machine, dir, &[]));
+    let consent = approval(&push(&machine, dir, &[]));
     assert_eq!(
         push(&machine, dir, &approved(&consent)).ok_json()["git_commit"],
         selected
