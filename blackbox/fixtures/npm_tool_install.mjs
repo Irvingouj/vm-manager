@@ -55,6 +55,9 @@ async function checkLocalLoop(install, env) {
   const scratch = join(env.HOME, "scratch");
   mkdirSync(scratch);
   const trial = { ...env, TMPDIR: scratch, TEMP: scratch, TMP: scratch };
+  if (process.env.VIBE_TEST_NODE_ONLY_PATH !== undefined) {
+    trial.VIBE_TEST_NODE_ONLY_PATH = process.env.VIBE_TEST_NODE_ONLY_PATH;
+  }
   const invoke = (bin, deps, timeout) => run(process.execPath, [script, install, bin, deps], {
     cwd: env.HOME, env: trial, timeout, killSignal: "SIGKILL",
   });
@@ -76,6 +79,11 @@ async function checkLocalLoop(install, env) {
     const preload = join(env.HOME, "observe.cjs");
     writeFileSync(preload, `
       if (process.argv[1] === ${JSON.stringify(shim)}) {
+        const expectedPath = ${JSON.stringify(process.env.VIBE_TEST_NODE_ONLY_PATH)};
+        if (expectedPath !== undefined && process.env.PATH !== expectedPath) {
+          require("node:fs").appendFileSync(${JSON.stringify(trace)}, "path-mismatch\\n");
+          throw new Error("installed command must have exactly the Node-only PATH");
+        }
         const [, , command, ...args] = process.argv;
         const label = ["new", "request", "local"].includes(command) ? command : "unknown";
         const paths = command === "request"

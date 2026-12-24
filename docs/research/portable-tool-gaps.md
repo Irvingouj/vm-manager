@@ -220,3 +220,25 @@ directory set in `VIBE_TEST_PG_BIN`:
 CARGO_BUILD_JOBS=2 VIBE_TEST_THREADS=1 CARGO_NET_OFFLINE=true \
   nice -n 19 scripts/test-capped.sh npm_tool structure_rig limits_local
 ```
+
+## Git availability in the installed tool
+
+**Read from source.** The [deployment test](../../blackbox/tests/deploy_git.rs)
+restricts `PATH` for the directly built program. The [npm test](../../blackbox/tests/npm_tool.rs)
+uses the same `path_without_git` helper for the installed launcher. It
+checks the path at the npm entry point and in the running Linux development
+server. The host still supplies npm and archive tools for trial setup.
+The [cold-cache instructions](../../scripts/npm-tool/README.md) keep
+Postgres available to the rig while the local commands receive its
+absolute directory separately.
+
+**Verified on Linux x64 glibc only, following `2e3cbb32`.** With
+`VIBE_TEST_PG_BIN` unset, Postgres 18.6 on the rig's `PATH` and an empty
+XDG cache, the eight calls and the single `dev` session above passed
+with only Node 26.15.1 on the installed tool's `PATH`. The rig created
+no `vm-blackbox` cache. After `dev` stopped, the same installed tool
+signed in to a disposable loopback installation and tried to deploy
+the same project without any approval flags. It exited 1 with
+`git-missing`. The signed-in Builder's API lookup returned 404.
+This checks Git discovery on the Builder's machine. Hosted Git, upload
+confirmation and the server's Git dependencies were not exercised.
