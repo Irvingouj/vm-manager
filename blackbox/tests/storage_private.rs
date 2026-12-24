@@ -11,7 +11,7 @@ use blackbox::local::{
 };
 use blackbox::logs::{from_to, go_back};
 use blackbox::people::{alice, bob, installer};
-use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, install, version_body_of};
+use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, version_body_of};
 use blackbox::storage::{
     CHUNK_BOUND, FILE_BOUND, FILE_WRITERS, MARKETING, Place, Storage, kill, tree,
     version_body_with_kinds,
@@ -22,6 +22,15 @@ use serde_json::{Value, json};
 const APP: &str = "private-files";
 const OTHER: &str = "other-files";
 const SCOPES: [&str; 2] = ["application", "user"];
+
+// The bundle can ask for marketing, but only Version 2 declares it to the host.
+fn install_private(s: &Storage, app: &str) {
+    let api = s.vm.api_as(&installer());
+    api.create_application(app).expect_status(201);
+    api.share_with_everyone(app);
+    api.send_version(app, &version_body_with_kinds(&built(APP).bundle, &[]))
+        .expect_status(201);
+}
 
 fn request(s: &Storage, app: &str, user: &User, path: &str) -> Request {
     s.vm.request(app, path)
@@ -132,7 +141,7 @@ fn round_trip(scope: &str, build: impl Fn(&str) -> Request, log: impl Fn(&Respon
 #[test]
 fn installed_streams_audit_limits_and_reserved_tree() {
     let s = Storage::start();
-    install(&s.vm, &built(APP));
+    install_private(&s, APP);
     let call = |path: &str| request(&s, APP, &alice(), path);
     for scope in SCOPES {
         round_trip(scope, call, |r, op, outcome| {
@@ -213,12 +222,9 @@ fn installed_streams_audit_limits_and_reserved_tree() {
 fn same_key_across_users_applications_versions_and_shared_storage() {
     let project = built(APP);
     let s = Storage::start();
-    install(&s.vm, &project);
+    install_private(&s, APP);
+    install_private(&s, OTHER);
     let api = s.vm.api_as(&installer());
-    api.create_application(OTHER).expect_status(201);
-    api.share_with_everyone(OTHER);
-    api.send_version(OTHER, &version_body_of(&project))
-        .expect_status(201);
     for app in [APP, OTHER] {
         let a = |path: &str| request(&s, app, &alice(), path);
         let b = |path: &str| request(&s, app, &bob(), path);
@@ -303,7 +309,7 @@ fn same_key_across_users_applications_versions_and_shared_storage() {
         shared(&writer, "head").send().expect_status(200).json()["code"],
         "not-declared"
     );
-    let second = version_body_with_kinds(&project.bundle, &[(MARKETING, "storage", "write")]);
+    let second = version_body_of(&project);
     api.send_version(APP, &second).expect_status(201);
     assert_eq!(upload(shared(&writer, "put"), b"shared").json()["size"], 6);
     check_bytes(
@@ -378,7 +384,7 @@ fn no_root_or_missing_root_fails_only_the_file_call() {
             configured.then_some(missing.as_path()),
             &VmOptions::new(),
         );
-        install(&s.vm, &built(APP));
+        install_private(&s, APP);
         for scope in SCOPES {
             let req = |action: &str| request(&s, APP, &alice(), &format!("/{scope}/{action}"));
             for response in [upload(req("put"), b"no fallback"), req("head").send()] {
@@ -398,7 +404,11 @@ fn local_files_without_pulls_survive_dev_and_are_cleared_by_reset() {
     let project = local_project(&local.machine, APP, &[]);
     project.write(
         "src/index.ts",
-        include_str!("../fixtures/sdk/private-files/src/index.ts"),
+        include_str!("../fixtures/sdk/private-files/src/local.ts"),
+    );
+    project.write(
+        "src/files.ts",
+        include_str!("../fixtures/sdk/private-files/src/files.ts"),
     );
     let mut users = dev_json(&project.dir);
     users["users"].as_array_mut().unwrap().push(builder_user());
