@@ -35,8 +35,10 @@ can read it. Only after approval repeat that invocation with
 `--allow-source-upload --confirm-source <error.confirmation>`. In MCP pass
 both flags in `args` with the confirmation as a separate argument. Ask
 again for each operation. Keep `--allow-data-loss` approval separate.
-A lost reply may leave the remote updated. Retry the same approved commit
-to verify the ref. A later deployment failure cannot undo a push.
+A lost reply, timeout or interruption may leave the remote updated.
+If `error.external_push_may_remain` is true, check `refs/heads/vibe/<commit>`
+at the external host before retrying with approval. A retry reuses a matching
+ref. A later deployment failure cannot undo a push.
 
 `vibe deploy` sends the project as it is in its last commit, so a deploy needs everything committed: it refuses uncommitted changes and names the files; commit them (or add what is not part of the Application to `.gitignore`) and deploy again. It pulls every declared Resource again: when a shared structure changed, it updates `resources/<name>/` and builds against it (commit those files after), and it fails only if the code no longer type-checks against it. It then makes the checks of `vibe check`, and stops on any problem as the check does.
 

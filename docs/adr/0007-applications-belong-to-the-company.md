@@ -156,7 +156,7 @@ Supply `VIBE_GIT_BINDINGS` as the absolute path of an installer-owned JSON
 file mounted read-only for the server. For example:
 
 ```json
-{"bindings":[{"application":"board","application_id":42,
+{"revision":1,"bindings":[{"application":"board","application_id":42,
   "repository":"https://git.example.org/team/board.git",
   "credential_file":"/run/secrets/board-git"}]}
 ```
@@ -180,9 +180,29 @@ loopback. Use a server supporting Smart HTTP v0, SHA-1 and `report-status`.
 Protect `refs/heads/vibe/*` against changes and deletion on the external
 host. Its administrators control readership, retention and backups.
 
-Startup serializes binding changes with publication under the Application
-lock. Removing a destination disables publication. Reinstating it or changing
-its URL creates a fresh generation. The confirmation covers this generation,
+Each file describes the whole installation. Use a positive signed 64-bit
+revision. Startup serializes snapshots with a transaction advisory lock and
+takes the Application locks used by publication. In that transaction it
+rejects older revisions and conflicting copies of the same revision, then
+commits the snapshot and binding generations together. Scope zero of
+`hosted_git_store` keeps the revision even after the last removal. Creating
+that row leaves the hosted volume unbound until its first use.
+
+The Vault seals the ordered list of SHA-256 comparisons with a dedicated
+HKDF purpose, authenticating the namespace and revision. Each comparison
+covers the immutable Application id, name, canonical URL, credential path
+and Bearer value without its optional final newline. Entries sort by id.
+Only ciphertext goes to Postgres. Startup with a file requires the Vault
+and must open any prior snapshot, even for an empty replacement. Comparing
+the opened values preserves unchanged generations across resealing and
+revision increases. Formatting and binding order have no effect.
+
+Remove entries with a higher revision. An absent environment variable
+leaves durable state alone. On that instance previously bound Applications
+allow history reads but refuse publication and new Versions. Reinstatement,
+URL changes, path changes and token rotations each require a fresh random
+generation. A stale instance cannot publish with a superseded generation.
+The confirmation covers this generation,
 the URL, Application id, User and commit. It identifies the approved upload;
 Contributor authorization is checked separately. An external publication
 requires a fresh offline verification and repack in a temporary repository.

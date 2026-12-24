@@ -201,7 +201,9 @@ impl<'a> LoadedSite<'a> {
         };
         tokio::time::timeout(
             DATABASE_START_TIMEOUT,
-            loaded.registry.configure_git(network),
+            loaded
+                .registry
+                .configure_git(network, loaded.vault.as_deref()),
         )
         .await
         .map_err(|_| StartError::DatabaseLate)?

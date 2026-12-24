@@ -5,10 +5,13 @@ CREATE TABLE hosted_git_store (
     scope bigint PRIMARY KEY DEFAULT 0 CHECK (scope >= 0),
     bound boolean NOT NULL DEFAULT false,
     drained boolean NOT NULL DEFAULT false CHECK (NOT drained OR (scope > 0 AND bound)),
-    namespace text NOT NULL CHECK (namespace ~ '^[0-9a-f]{32}$')
+    namespace text NOT NULL CHECK (namespace ~ '^[0-9a-f]{32}$'),
+    external_revision bigint CHECK (scope = 0 AND external_revision > 0 OR external_revision IS NULL),
+    external_snapshot bytea,
+    CHECK ((external_revision IS NULL) = (external_snapshot IS NULL))
 );
 
--- A missing configuration leaves a disabled row. Only an Application
+-- An explicit removal leaves a disabled row. Only an Application
 -- which has never been bound can accept hosted writes.
 CREATE TABLE external_git_bindings (
     application_id bigint PRIMARY KEY REFERENCES applications(id) ON DELETE CASCADE,

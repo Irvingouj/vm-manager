@@ -13,7 +13,7 @@ use super::credential_file::Kept;
 use super::project_tools::{Bounded, Scratch, Signals, Who, own_folder_failed};
 use super::theirs::Theirs;
 use super::{
-    Done, Ending, Exit, Output, call, get_signed_in, not_success, shaped, unwritten, versions,
+    Done, Ending, Exit, Output, client, get_signed_in, not_success, shaped, unwritten, versions,
 };
 use crate::api::wire::{Checkout, Published, Pushes, Upload};
 use crate::api_path::{ApiPath, shape::SourceQuery};
@@ -280,17 +280,22 @@ pub(super) async fn publish(
     kept: &Kept,
     application: &ApplicationName,
     upload: &Upload,
+    sending: impl FnOnce(),
 ) -> Result<Published, Ending> {
     let bytes = serde_json::to_vec(upload).map_err(unwritten)?;
-    let json = call(
-        kept,
+    let response = client::observed(
+        &kept.at(),
         Method::POST,
         &ApiPath::Source(application).target(),
+        client::Sign::Credential(&kept.credential),
         Some(Bytes::from(bytes)),
-        &[StatusCode::CREATED],
+        client::ANSWER_TIMEOUT,
+        sending,
     )
-    .await?
-    .map_err(|reply| not_success(kept.at(), &reply))?;
+    .await
+    .map_err(|error| super::failed(kept.at(), error))?;
+    let json = super::accepted_reply(kept, response.reply, &[StatusCode::CREATED])?
+        .map_err(|reply| not_success(kept.at(), &reply))?;
     let published: Published = shaped(kept.at(), json)?;
     if &published.application != application || published.git_commit != upload.git_commit {
         return Err(failed(Problem::Invalid));
@@ -339,18 +344,31 @@ pub(super) async fn push(args: &PushArgs) -> Result<Done, Ending> {
 
     let project = super::check::project(args.project.as_deref(), &WHO)?;
     let own = Scratch::make(&WHO).map_err(|e| own_folder_failed(&e, &WHO))?;
+    let mut external_commit = None;
     bounded(&WHO, async {
         let repo = Repository::open(&project, &own.path).await?;
         let upload = repo
             .upload(&kept, application, &expected, &args.consent)
             .await?;
-        let published = publish(&kept, application, &upload).await?;
+        let published = publish(&kept, application, &upload, || {
+            if expected.destination.is_some() {
+                external_commit = Some(upload.git_commit.clone());
+            }
+        }).await?;
         Ok(Done::of(
             &published,
             format!("Pushed {} to {application}.\n", published.git_commit),
         )?)
     })
     .await
+    .map_err(|ending| match external_commit {
+        Some(commit) => ending.amended(
+            &format!("The external Git remote may have changed. Check {} before retrying with the Builder's approval.", git::external::reference(&commit)),
+            "external_push_may_remain",
+            &true,
+        ),
+        None => ending,
+    })
 }
 
 async fn bounded(

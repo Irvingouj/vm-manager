@@ -273,7 +273,7 @@ binding. Put the following in `git-bindings/bindings.json`, substituting
 the actual id and approved URL:
 
 ```json
-{"bindings":[{"application":"board","application_id":42,
+{"revision":1,"bindings":[{"application":"board","application_id":42,
   "repository":"https://git.example.org/team/board.git",
   "credential_file":"/etc/vibe/git-bindings/board-token"}]}
 ```
@@ -294,12 +294,29 @@ services:
 ```
 
 Stop writers and restart every server with the same configuration.
-Removing a binding disables publication for that Application. Protect
+Keep the installation's `VIBE_SECRET_KEY` with your secure backups. If the
+Vault cannot open the saved snapshot, restore the original key and matching
+database. A higher revision cannot bypass this check.
+
+Use a complete file and a positive integer revision up to 9223372036854775807.
+Increase it for every change, including rotating a token in place, moving
+its file, removing an entry or restoring earlier settings. Older revisions
+and changes at the same revision fail startup. Unchanged entries retain
+their confirmations and receipts. To remove all entries after revision 1,
+deploy `{"revision":2,"bindings":[]}`. Keep the latest revision even when
+empty. To re-enable publication, increase it again and obtain fresh approval.
+Check the accepted revision with
+`SELECT external_revision FROM hosted_git_store WHERE scope = 0`.
+
+Removing a binding disables publication and new Versions for that
+Application. Unsetting `VIBE_GIT_BINDINGS` makes previously bound
+Applications read-only for source and Version submissions on that server
+alone. Authorized history reads still work in both cases. Protect
 `refs/heads/vibe/*` against rewrites and deletion at the Git host.
 The host controls readership and backups; verify its access policy before
 asking a Builder to approve the complete history. A remote push can
 survive a lost response or a failed deployment. Check the commit's ref
-before retrying. Never clean up external refs as part of Application
+before retrying with approval. Never clean up external refs as part of Application
 retention. See ADR 0007 for the transport limits and recovery rules.
 
 ## Storage

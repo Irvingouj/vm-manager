@@ -1550,7 +1550,7 @@ async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
         None => (Some(create(ready).await?), Origin::Created),
     };
     creating.set(created);
-    source::publish(kept, &ready.name, &ready.upload).await?;
+    source::publish(kept, &ready.name, &ready.upload, || {}).await?;
     // The files before the Version: the installation is asked which it
     // lacks, and each of those is sent, one at a time.
     let sent_static = match &ready.statics {

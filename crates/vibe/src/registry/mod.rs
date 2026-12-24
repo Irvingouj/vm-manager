@@ -161,6 +161,25 @@ async fn git_namespace(db: &impl crate::platform_db::Prepared) -> Result<Option<
         .transpose()
 }
 
+async fn ensure_git_namespace(
+    client: &impl crate::platform_db::Prepared,
+) -> Result<String, DbError> {
+    if let Some(existing) = git_namespace(client).await? {
+        return Ok(existing);
+    }
+    let candidate = crate::random::hex::<16>()
+        .map_err(|_| DbError::unexpected("no randomness for Git storage"))?;
+    client
+        .execute(
+            "INSERT INTO hosted_git_store (namespace) VALUES ($1) ON CONFLICT DO NOTHING",
+            &[&candidate],
+        )
+        .await?;
+    git_namespace(client)
+        .await?
+        .ok_or_else(|| DbError::unexpected("missing Git namespace"))
+}
+
 pub struct Registry {
     bindings: std::sync::OnceLock<std::collections::BTreeMap<i64, git_bindings::Active>>,
     git: crate::hosted_git::Repositories,

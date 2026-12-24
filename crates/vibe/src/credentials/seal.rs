@@ -91,6 +91,10 @@ impl Sealer {
         Self::derive(key, b"vm: an Application Secret for an outbound call")
     }
 
+    pub(super) fn git_snapshot(key: &InstallationKey) -> Result<Self, KeyProblem> {
+        Self::derive(key, b"vm: external Git binding comparisons")
+    }
+
     fn derive(key: &InstallationKey, salt: &[u8]) -> Result<Self, KeyProblem> {
         let prk = Salt::new(HKDF_SHA256, salt).extract(key.expose());
         let okm = prk

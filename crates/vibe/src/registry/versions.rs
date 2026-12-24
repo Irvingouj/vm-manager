@@ -173,23 +173,23 @@ impl Registry {
         if let Some(why) = contributor.edit_refusal() {
             return Ok(Sent::Denied(why));
         }
-        // Reject a false receipt before migrations. The composite foreign
-        // key enforces the same binding again at Version insertion.
-        if !self
-            .database
-            .pool()
-            .run(async |client: &mut Client| {
-                self.verified_source(
-                    client,
-                    id,
-                    &version.git_commit,
-                    sender.id.as_str(),
-                    version.hosted_receipt.as_deref(),
-                )
+        // Reject invalid receipts before executing any submitted code.
+        let source_is_current = async || {
+            self.database
+                .pool()
+                .run(async |client: &mut Client| {
+                    self.verified_source(
+                        client,
+                        id,
+                        &version.git_commit,
+                        sender.id.as_str(),
+                        version.hosted_receipt.as_deref(),
+                    )
+                    .await
+                })
                 .await
-            })
-            .await?
-        {
+        };
+        if !source_is_current().await? {
             return Ok(Sent::SourceMissing);
         }
         if !continues(&previous, &version.migrations) {
@@ -214,6 +214,11 @@ impl Registry {
             Loading::Loaded => {}
             Loading::Refused(refusal) => return Ok(Sent::NotLoaded(refusal)),
             Loading::Unavailable => return Ok(Sent::LoadUnavailable),
+        }
+        // A new binding may have committed during static checks or load.
+        // Recording checks again under the Application lock.
+        if !source_is_current().await? {
+            return Ok(Sent::SourceMissing);
         }
         match self
             .own

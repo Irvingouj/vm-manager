@@ -11,7 +11,7 @@ use crate::hosted_git::{
     Access, Locked, Outcome, Problem, Request, Service, Snapshot, Tip, Work, external::Publication,
 };
 use crate::platform_db::{Client, DbError, FromRow, column};
-use crate::registry::{contributor::Contributor, git_bindings::Target, git_namespace};
+use crate::registry::{contributor::Contributor, ensure_git_namespace, git_bindings::Target};
 
 pub(crate) struct History {
     pub pushes: Vec<Push>,
@@ -154,7 +154,12 @@ impl Editor<'_> {
     ) -> Result<Decision<Result<Outcome, Problem>>, DbError> {
         // Autocommit the namespace before any filesystem effect. Retrying
         // even a rolled-back first push finds the same private directory.
-        let namespace = self.registry.database.pool().run(namespace).await?;
+        let namespace = self
+            .registry
+            .database
+            .pool()
+            .run(async |client: &mut Client| ensure_git_namespace(client).await)
+            .await?;
         // Commit ownership before Git can write even its first HEAD. The
         // actual operation takes fresh locks and checks standing again.
         match self.bind_repository(&namespace, &request).await? {
@@ -303,23 +308,6 @@ async fn registered(editor: &Contributor<'_, '_>, namespace: &str) -> Result<boo
         "SELECT 1 FROM hosted_git_store WHERE scope=$1 AND namespace=$2 AND bound AND NOT drained",
         &[&editor.id(), &namespace],
     ).await?.is_some())
-}
-
-async fn namespace(client: &mut Client) -> Result<String, DbError> {
-    if let Some(existing) = git_namespace(client).await? {
-        return Ok(existing);
-    }
-    let candidate = crate::random::hex::<16>()
-        .map_err(|_| DbError::unexpected("no randomness for Git storage"))?;
-    client
-        .execute(
-            "INSERT INTO hosted_git_store (namespace) VALUES ($1) ON CONFLICT DO NOTHING",
-            &[&candidate],
-        )
-        .await?;
-    git_namespace(client)
-        .await?
-        .ok_or_else(|| DbError::unexpected("missing Git namespace"))
 }
 
 async fn snapshot(

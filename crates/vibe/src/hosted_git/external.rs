@@ -23,6 +23,7 @@ use crate::{client, trust};
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
+    revision: i64,
     bindings: Vec<Entry>,
 }
 
@@ -44,11 +45,15 @@ pub(crate) enum Network {
 pub(crate) struct Remote {
     pub application: ApplicationName,
     url: Url,
+    credential_file: PathBuf,
     credential: HiddenText,
     network: Network,
 }
 
-pub(crate) type Bindings = BTreeMap<i64, Remote>;
+pub(crate) struct Bindings {
+    pub revision: i64,
+    pub remotes: BTreeMap<i64, Remote>,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "kebab-case", deny_unknown_fields)]
@@ -101,16 +106,16 @@ async fn private(path: &Path, limit: u64) -> Result<Zeroizing<String>, Problem> 
     Ok(data)
 }
 
-pub(crate) async fn load(network: Network) -> Result<Bindings, Problem> {
-    let mut remotes = Bindings::new();
+pub(crate) async fn load(network: Network) -> Result<Option<Bindings>, Problem> {
+    let mut remotes = BTreeMap::new();
     let Some(path) = &crate::config::settings().git_bindings else {
-        return Ok(remotes);
+        return Ok(None);
     };
     let data = private(path, 1024 * 1024).await?;
     let file: File = crate::open::read_str(&data).map_err(|_| Problem::Invalid)?;
     let mut names = HashSet::new();
     let mut urls = HashSet::new();
-    if file.bindings.len() > 256 {
+    if file.revision <= 0 || file.bindings.len() > 256 {
         return Err(Problem::Invalid);
     }
     for entry in file.bindings {
@@ -136,13 +141,17 @@ pub(crate) async fn load(network: Network) -> Result<Bindings, Problem> {
             entry.application_id,
             Remote {
                 application: entry.application,
+                credential_file: entry.credential_file,
                 url,
                 credential: HiddenText::new(text.to_owned()),
                 network,
             },
         );
     }
-    Ok(remotes)
+    Ok(Some(Bindings {
+        revision: file.revision,
+        remotes,
+    }))
 }
 
 fn endpoint(text: &str, network: Network) -> Result<Url, Problem> {
@@ -182,6 +191,24 @@ pub(crate) fn reference(tip: &str) -> String {
 }
 
 impl Remote {
+    /// Private, stored only inside the Vault's sealed snapshot. No field
+    /// permits NUL (the path has already been opened by the OS).
+    pub(crate) fn comparison(&self, id: i64) -> HiddenText {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(id.to_be_bytes());
+        for field in [
+            self.application.as_str().as_bytes(),
+            self.repository().as_bytes(),
+            self.credential_file.as_os_str().as_encoded_bytes(),
+            self.credential.as_str().as_bytes(),
+        ] {
+            hash.update(field);
+            hash.update([0]);
+        }
+        HiddenText::new(crate::hex::encode(&hash.finalize()))
+    }
+
     pub(crate) fn repository(&self) -> &str {
         self.url.as_str()
     }

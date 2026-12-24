@@ -6,7 +6,8 @@
 //!
 //! [`Vault`] holds keys derived from the installation's key, one for each use
 //! (crate::credentials::seal). The vault holds [`Use::ResourceConnection`],
-//! [`Use::OwnDatabasePassword`] and the private Application Secret key.
+//! [`Use::OwnDatabasePassword`] and private keys for Application Secrets
+//! and external Git snapshot comparisons.
 //! A connection, a password and the key have no `Display`. Their `Debug`
 //! shows `<hidden>` or nothing.
 //!
@@ -49,6 +50,7 @@ use base64::engine::general_purpose::STANDARD;
 use tokio::time::Instant;
 use tokio_postgres::error::SqlState;
 
+use crate::hidden::HiddenText;
 use crate::log;
 use crate::platform_db::{DbError, FromRow, Ident, PlatformDatabase, column, sql};
 use key::{InstallationKey, KeyProblem};
@@ -96,12 +98,13 @@ const ROW_LOCK_WAIT: &str = "SET LOCAL lock_timeout = '1s'";
 /// not.
 pub const OWN_FORM_PREFIX: &str = "vm-sealed-1:";
 
-/// The keys for database logins and Application Secrets.
+/// The keys for database logins, Application Secrets and Git comparisons.
 /// Never printed; no `Debug`, no `Display`.
 pub struct Vault {
     resources: Sealer,
     own_databases: Sealer,
     application_secrets: Sealer,
+    git_snapshot: Sealer,
 }
 
 impl Vault {
@@ -112,7 +115,45 @@ impl Vault {
             resources: Sealer::new(key, Use::ResourceConnection)?,
             own_databases: Sealer::new(key, Use::OwnDatabasePassword)?,
             application_secrets: Sealer::application_secret(key)?,
+            git_snapshot: Sealer::git_snapshot(key)?,
         })
+    }
+
+    pub(crate) fn seal_git_snapshot(
+        &self,
+        namespace: &str,
+        revision: i64,
+        comparisons: &[HiddenText],
+    ) -> Option<Vec<u8>> {
+        // One SHA-256 in hex per Application, ordered by id. An empty
+        // snapshot still has a Vault tag bound to the revision.
+        let mut bytes = Vec::with_capacity(comparisons.len() * 64);
+        for comparison in comparisons {
+            bytes.extend_from_slice(comparison.as_str().as_bytes());
+        }
+        self.git_snapshot
+            .seal_bytes(bytes, &git_bound(namespace, revision))
+    }
+
+    pub(crate) fn open_git_snapshot(
+        &self,
+        namespace: &str,
+        revision: i64,
+        stored: &[u8],
+    ) -> Option<Vec<HiddenText>> {
+        let bytes = zeroize::Zeroizing::new(
+            self.git_snapshot
+                .open_bytes(stored, &git_bound(namespace, revision))?,
+        );
+        bytes
+            .chunks(64)
+            .map(|entry| {
+                if entry.len() != 64 || !entry.iter().all(u8::is_ascii_hexdigit) {
+                    return None;
+                }
+                Some(HiddenText::new(std::str::from_utf8(entry).ok()?.to_owned()))
+            })
+            .collect()
     }
 
     /// The key a Resource's connection is sealed with.
@@ -594,6 +635,12 @@ impl Password {
 pub fn resource_connection_bound(id: i64, name: &str) -> [u8; 32] {
     digest(&format!(
         "vm: a database Resource's connection\n{id}\n{name}"
+    ))
+}
+
+fn git_bound(namespace: &str, revision: i64) -> [u8; 32] {
+    digest(&format!(
+        "vm: external Git snapshot\n{namespace}\n{revision}"
     ))
 }
 
