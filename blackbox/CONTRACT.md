@@ -5722,6 +5722,17 @@ Every first-party submission to a blocking worker has an owner. Cancellation sto
 
 Certificate and key paths may be symbolic links to regular files. A non-regular target, including a FIFO with no writer, fails startup within the existing startup bound. On reload it leaves the current certificate serving; replacing it with a valid pair restores reload within the usual ten seconds. At most one look runs at a time. Neither server nor tool shutdown waits indefinitely for an operating-system call in the blocking pool. Existing process and file worker shutdown bounds still apply.
 
+## Header reflow
+
+At 320 CSS pixels, the website, documentation and local run's test-User
+chooser fit without horizontal page scrolling at normal and double text
+size (chosen by the agent: set the root font size to 200% without changing
+the viewport). The brand and location stay visible. Header links and
+controls remain keyboard reachable with visible focus, as do the chooser's
+bookmark and User buttons. Documentation search results fit the viewport
+and long code samples scroll horizontally within their own blocks. Keep
+normal sizing and check both colour schemes at 320, 768 and 1280 CSS pixels.
+
 ## Public documentation search
 
 On `/docs/` under either `/` or `/vm-manager/`, `/` focuses search. Clearing
