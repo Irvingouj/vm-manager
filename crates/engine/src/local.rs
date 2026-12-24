@@ -686,10 +686,16 @@ impl ThreadEngine {
                 )
                 .of_bundle(bundle),
             );
+            let wall = whole_millis(host.remaining());
+            if wall == 0 {
+                // Zero disables V8's watchdog. With less than one tick
+                // left, let the outer deadline fire without entering V8.
+                return std::future::pending().await;
+            }
             let limits = RuntimeLimits {
                 heap_max_mb: head.limits.memory_mib,
                 max_cpu_time_ms: whole_millis(head.limits.cpu),
-                max_wall_clock_time_ms: whole_millis(head.limits.deadline),
+                max_wall_clock_time_ms: wall,
                 ..RuntimeLimits::default()
             };
             let ops: OperationsHandle = Arc::clone(&host) as OperationsHandle;
@@ -844,29 +850,40 @@ impl ThreadEngine {
                 }
             }
         };
-        let outcome = tokio::select! {
+        // Given and every host exchange spend this same budget. Poll the
+        // stop and clock first: timeout() would poll the worker first and
+        // let a callback woken by the deadline run another turn of JS.
+        let finished = tokio::select! {
             biased;
-            _ = stopped.changed() => {
-                EngineEnd::Stopped { given: true }
-            }
-            result = tokio::time::timeout(deadline, run) => match result {
-                Ok(ended) => ended,
-                Err(_) if load => EngineEnd::Loaded(LoadEnd::NotLoaded(
-                    vibe_protocol::boundary::NotLoaded::NotFinished(
-                        vibe_protocol::boundary::LoadLimit::Time,
+            _ = stopped.changed() => Some(EngineEnd::Stopped { given: true }),
+            () = tokio::time::sleep_until(ends) => None,
+            ended = run => Some(ended),
+        };
+        // A synchronous turn can cross the deadline within a single poll.
+        // Preserve failures already reported by the runtime, including its
+        // own watchdog's uncaught record.
+        let late_success = matches!(
+            finished,
+            Some(EngineEnd::Answered(_) | EngineEnd::Loaded(LoadEnd::Loaded))
+        ) && tokio::time::Instant::now() >= ends;
+        let outcome = match finished {
+            _ if *stopped.borrow() == Run::Stopped => EngineEnd::Stopped { given: true },
+            Some(ended) if !late_success => ended,
+            _ if load => EngineEnd::Loaded(LoadEnd::NotLoaded(
+                vibe_protocol::boundary::NotLoaded::NotFinished(
+                    vibe_protocol::boundary::LoadLimit::Time,
+                ),
+            )),
+            _ => {
+                uncaught(
+                    &events,
+                    &format!(
+                        "the request did not finish within {} ms",
+                        deadline.as_millis()
                     ),
-                )),
-                Err(_) => {
-                    uncaught(
-                        &events,
-                        &format!(
-                            "the request did not finish within {} ms",
-                            deadline.as_millis()
-                        ),
-                    )
-                    .await;
-                    EngineEnd::Limit(EndLimit::Time)
-                }
+                )
+                .await;
+                EngineEnd::Limit(EndLimit::Time)
             }
         };
         program.end_puts().await;
