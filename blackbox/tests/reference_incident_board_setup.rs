@@ -10,11 +10,10 @@ use std::fs;
 use std::path::Path;
 
 use blackbox::deploy::BUILDERS;
-use blackbox::generate::{Generated, generate, journal_tags, number_of};
+use blackbox::generate::{Generated, generate};
 use blackbox::people::dana;
 use blackbox::project::{
-    PACKAGES, Report, Tree, check, new_project_in_repository, sdk_version, tarball_path,
-    template_files,
+    PACKAGES, Report, Tree, check, new_project_in_repository, sdk_version, template_files,
 };
 use blackbox::reference;
 use blackbox::scenario::Scenario;
@@ -34,14 +33,6 @@ fn sorted(mut files: Vec<String>) -> Vec<String> {
 fn the_reference_fixture_holds_only_its_overlay_and_materializes_onto_the_real_template() {
     let fixture = reference::require_fixture();
     let owned = reference::reference_owned_files();
-    for relative in &owned {
-        let path = fixture.join(relative);
-        assert!(
-            path.is_file(),
-            "expected the committed reference Application to hold the reference-owned {relative} at {}",
-            path.display()
-        );
-    }
     assert_eq!(
         sorted(Tree::of(&fixture).files()),
         owned,
@@ -69,11 +60,41 @@ fn the_reference_fixture_holds_only_its_overlay_and_materializes_onto_the_real_t
             "expected the local test rows {relative} to hold INSERT statements for the local run:\n{text}"
         );
     }
+    assert!(
+        !reference::read_fixture(reference::MIGRATION_SQL)
+            .trim()
+            .is_empty(),
+        "expected the generated migration file {} not to be empty",
+        reference::MIGRATION_SQL
+    );
+    let journal: Value =
+        serde_json::from_str(&reference::read_fixture(reference::MIGRATION_JOURNAL))
+            .expect("the migration journal is JSON");
+    let entries = journal["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected journal entries an array, got {journal}"));
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected one generated migration in the reference journal, got {journal}"
+    );
+    assert_eq!(
+        entries[0]["tag"],
+        json!(reference::MIGRATION_TAG),
+        "expected the generated migration named {} in the reference journal, got {journal}",
+        reference::MIGRATION_TAG
+    );
+    let snapshot: Value =
+        serde_json::from_str(&reference::read_fixture(reference::MIGRATION_SNAPSHOT))
+            .expect("the migration snapshot is JSON");
+    assert!(
+        snapshot["tables"].is_object(),
+        "expected a drizzle-kit snapshot with tables, got {snapshot}"
+    );
 
     let manifest = reference::manifest(&fixture);
     reference::assert_reference_manifest(&manifest, "the committed reference Manifest");
-    reference::assert_outsider_without_grant(&fixture);
-    let _granted = reference::granted_user(&fixture);
+    reference::assert_reference_dev_users(&fixture);
 
     // A fresh real template, and a materialized project that adds only the
     // reference-owned overlay to it.
@@ -91,30 +112,6 @@ fn the_reference_fixture_holds_only_its_overlay_and_materializes_onto_the_real_t
         sorted(expected_files),
         "expected the materialized reference project to be the real template plus the reference-owned overlay"
     );
-    for relative in &template {
-        let materialized_file = materialized.path(relative);
-        assert!(
-            materialized_file.is_file(),
-            "expected the materialized reference project to hold the template file {relative}"
-        );
-        assert!(
-            fresh.path(relative).is_file(),
-            "expected the fresh real template project to hold {relative}"
-        );
-        if owned.contains(relative) {
-            assert_eq!(
-                read(&materialized_file),
-                read(&fixture.join(relative)),
-                "expected {relative} of the materialized project to be the reference-owned overlay file"
-            );
-        } else {
-            assert_eq!(
-                read(&materialized_file),
-                read(&fresh.path(relative)),
-                "expected {relative} of the materialized project to be the real `vibe new incident-board` output"
-            );
-        }
-    }
     for relative in &owned {
         assert_eq!(
             read(&materialized.path(relative)),
@@ -122,16 +119,17 @@ fn the_reference_fixture_holds_only_its_overlay_and_materializes_onto_the_real_t
             "expected the materialized project to hold the reference-owned {relative} as the fixture does"
         );
     }
+    for relative in &template {
+        if !owned.contains(relative) {
+            assert_eq!(
+                read(&materialized.path(relative)),
+                read(&fresh.path(relative)),
+                "expected {relative} of the materialized project to be the real `vibe new incident-board` output"
+            );
+        }
+    }
 
-    // The SDK's tarball is the real template's, from the current program, and
-    // the fixture commits no copy of it.
     let version = sdk_version();
-    let tarball = tarball_path(&version);
-    assert_eq!(
-        read(&materialized.path(&tarball)),
-        read(&fresh.path(&tarball)),
-        "expected {tarball} of the materialized project to be the SDK tarball this program carries"
-    );
     let packages: Vec<String> = sorted(
         fs::read_dir(materialized.path(PACKAGES))
             .unwrap_or_else(|e| panic!("cannot read {PACKAGES} of the materialized project: {e}"))
@@ -154,37 +152,6 @@ fn the_reference_fixture_holds_only_its_overlay_and_materializes_onto_the_real_t
             "\"@vm/sdk\": \"file:.vibe/packages/vm-sdk-{version}.tgz\""
         )),
         "expected package.json to name the current SDK tarball:\n{package}"
-    );
-
-    // One generated own migration, with its snapshot and journal.
-    let tags = journal_tags(&fixture);
-    assert_eq!(
-        tags.len(),
-        1,
-        "expected the reference Application to have one generated own migration, got {tags:?}"
-    );
-    let tag = &tags[0];
-    let number = number_of(tag).unwrap_or_else(|| panic!("expected a migration tag, got {tag:?}"));
-    for relative in [
-        format!("migrations/{tag}.sql"),
-        format!("migrations/meta/{number}_snapshot.json"),
-        "migrations/meta/_journal.json".to_owned(),
-    ] {
-        let path = fixture.join(&relative);
-        assert!(
-            path.is_file(),
-            "expected the generated migration file {relative} at {}",
-            path.display()
-        );
-    }
-    let snapshot = serde_json::from_str::<Value>(
-        &fs::read_to_string(fixture.join(format!("migrations/meta/{number}_snapshot.json")))
-            .unwrap(),
-    )
-    .expect("the migration snapshot is JSON");
-    assert!(
-        snapshot["tables"].is_object(),
-        "expected a drizzle-kit snapshot with tables, got {snapshot}"
     );
 }
 
@@ -302,35 +269,43 @@ fn pulling_devops_generating_the_own_migration_and_checking_match_the_real_comma
         fresh.path(reference::SCHEMA_TS),
     )
     .unwrap_or_else(|e| panic!("cannot copy the reference schema: {e}"));
-    let tags = journal_tags(&fixture);
-    let tag = tags
-        .first()
-        .unwrap_or_else(|| panic!("expected a generated migration in the reference Application"));
-    let (_, suffix) = tag
-        .split_once('_')
-        .unwrap_or_else(|| panic!("expected a migration tag <number>_<name>, got {tag:?}"));
     let made = Generated::made(
-        &generate(&machine, &fresh.dir, &["--name", suffix]),
+        &generate(&machine, &fresh.dir, &["--name", reference::MIGRATION_NAME]),
         &fresh.dir,
     );
-    assert_eq!(made.name, *tag);
-    let fixture_sql = read(&fixture.join(format!("migrations/{tag}.sql")));
+    assert_eq!(made.name, reference::MIGRATION_TAG);
+    assert_eq!(made.file, reference::MIGRATION_SQL);
+    let fixture_sql = read(&fixture.join(reference::MIGRATION_SQL));
     let fresh_sql = read(&fresh.path(&made.file));
     assert_eq!(
-        fixture_sql, fresh_sql,
-        "expected migrations/{tag}.sql of the reference Application to be what `vibe generate --name {suffix}` writes"
+        fixture_sql,
+        fresh_sql,
+        "expected {} of the reference Application to be what `vibe generate --name {}` writes",
+        reference::MIGRATION_SQL,
+        reference::MIGRATION_NAME
     );
-    let number = number_of(tag).unwrap_or_else(|| panic!("expected a migration tag, got {tag:?}"));
-    let snapshot_name = format!("migrations/meta/{number}_snapshot.json");
-    let expected_snapshot = normalized_snapshot(&fixture.join(&snapshot_name));
-    let generated_snapshot = normalized_snapshot(&fresh.path(&snapshot_name));
+    let (expected_snapshot, expected_id) =
+        normalized_snapshot(&fixture.join(reference::MIGRATION_SNAPSHOT));
+    let (generated_snapshot, generated_id) =
+        normalized_snapshot(&fresh.path(reference::MIGRATION_SNAPSHOT));
     assert_eq!(
-        generated_snapshot, expected_snapshot,
-        "expected {snapshot_name} of the reference Application to be the real drizzle-kit snapshot"
+        expected_snapshot["prevId"],
+        json!("00000000-0000-0000-0000-000000000000"),
+        "expected the first migration snapshot's prevId"
+    );
+    assert_ne!(
+        expected_id, generated_id,
+        "expected drizzle-kit to make a fresh random snapshot id on each generation"
     );
     assert_eq!(
-        normalized_journal(&fixture.join("migrations/meta/_journal.json")),
-        normalized_journal(&fresh.path("migrations/meta/_journal.json")),
+        generated_snapshot,
+        expected_snapshot,
+        "expected {} of the reference Application to be the real drizzle-kit snapshot",
+        reference::MIGRATION_SNAPSHOT
+    );
+    assert_eq!(
+        normalized_journal(&fixture.join(reference::MIGRATION_JOURNAL)),
+        normalized_journal(&fresh.path(reference::MIGRATION_JOURNAL)),
         "expected the reference journal to be the real drizzle-kit journal"
     );
     Generated::nothing(&generate(&machine, &fresh.dir, &[]));
@@ -349,17 +324,44 @@ fn pulling_devops_generating_the_own_migration_and_checking_match_the_real_comma
     );
 }
 
-fn normalized_snapshot(path: &Path) -> Value {
+fn assert_uuid(text: &str, context: &str) {
+    let bytes = text.as_bytes();
+    assert_eq!(bytes.len(), 36, "{context}: expected a UUID, got {text:?}");
+    for (index, byte) in bytes.iter().enumerate() {
+        if [8, 13, 18, 23].contains(&index) {
+            assert_eq!(*byte, b'-', "{context}: expected a UUID, got {text:?}");
+        } else {
+            assert!(
+                byte.is_ascii_hexdigit(),
+                "{context}: expected a UUID, got {text:?}"
+            );
+        }
+    }
+}
+
+fn normalized_snapshot(path: &Path) -> (Value, String) {
     let text =
         fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
     let mut value: Value = serde_json::from_str(&text)
         .unwrap_or_else(|e| panic!("{} is not JSON: {e}", path.display()));
-    if let Some(object) = value.as_object_mut() {
-        // drizzle-kit makes a fresh random id and previous id for each run.
-        object.remove("id");
-        object.remove("prevId");
-    }
-    value
+    let object = value
+        .as_object_mut()
+        .unwrap_or_else(|| panic!("{} is not a JSON object", path.display()));
+    let id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("{} has no snapshot `id` string", path.display()))
+        .to_owned();
+    assert_uuid(&id, &format!("{} snapshot `id`", path.display()));
+    let prev_id = object
+        .get("prevId")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("{} has no snapshot `prevId` string", path.display()));
+    assert_uuid(prev_id, &format!("{} snapshot `prevId`", path.display()));
+    // Only the random snapshot id is normalized; prevId and all other
+    // fields are compared exactly.
+    object.remove("id");
+    (value, id)
 }
 
 fn normalized_journal(path: &Path) -> Value {
@@ -367,13 +369,27 @@ fn normalized_journal(path: &Path) -> Value {
         fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
     let mut value: Value = serde_json::from_str(&text)
         .unwrap_or_else(|e| panic!("{} is not JSON: {e}", path.display()));
-    if let Some(entries) = value["entries"].as_array_mut() {
-        for entry in entries {
-            if let Some(object) = entry.as_object_mut() {
-                // drizzle-kit records the time of generation.
-                object.remove("when");
-            }
-        }
+    let entries = value["entries"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("{} has no journal `entries` array", path.display()));
+    for entry in entries {
+        let object = entry
+            .as_object_mut()
+            .unwrap_or_else(|| panic!("{} journal entry is not an object", path.display()));
+        let when = object
+            .remove("when")
+            .unwrap_or_else(|| panic!("{} journal entry has no `when` field", path.display()));
+        let millis = when.as_u64().unwrap_or_else(|| {
+            panic!(
+                "{} journal `when` is not whole Unix milliseconds: {when}",
+                path.display()
+            )
+        });
+        assert!(
+            (1_000_000_000_000..10_000_000_000_000).contains(&millis),
+            "{} journal `when` is not a Unix millisecond timestamp: {millis}",
+            path.display()
+        );
     }
     value
 }

@@ -13,9 +13,8 @@
 //!   resolve from the root's `node_modules`;
 //! - the Manifest the SDK's tooling reads ([`manifest`],
 //!   [`assert_reference_manifest`]);
-//! - the test Users of the project: the User whose Groups hold a Grant on
-//!   `devops` ([`granted_user`]) and the outsider, who holds none
-//!   ([`assert_outsider_without_grant`], [`user_access`]);
+//! - the pulled `vibe.dev.json` test Users (`builder` with its read Grant,
+//!   `outsider` in no Group and with no Grant; [`assert_reference_dev_users`]);
 //! - a local run of the reference project with `vibe request`
 //!   ([`LocalApp`]: [`LocalApp::get`], [`LocalApp::post_json`],
 //!   [`LocalApp::send_json`]);
@@ -29,8 +28,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::generate::{journal_tags, number_of};
-use crate::local::{Local, OUTSIDER, Requested};
+use crate::local::{BUILDER, Local, OUTSIDER, Requested};
 use crate::program::manifest_dir;
 use crate::project::new_project_in_repository;
 use crate::sdk::{TempProject, run_tooling};
@@ -55,9 +53,19 @@ pub const OWN_ROWS: &str = "test-rows/own-database.sql";
 pub const PULLED_SCHEMA: &str = "resources/devops/schema.ts";
 pub const PULLED_INDEX: &str = "resources/devops/index.ts";
 pub const PULLED_STANDIN: &str = "resources/devops/standin.sql";
+pub const MIGRATION_TAG: &str = "0000_notes";
+pub const MIGRATION_NAME: &str = "notes";
+pub const MIGRATION_NUMBER: &str = "0000";
+pub const MIGRATION_SQL: &str = "migrations/0000_notes.sql";
+pub const MIGRATION_SNAPSHOT: &str = "migrations/meta/0000_snapshot.json";
+pub const MIGRATION_JOURNAL: &str = "migrations/meta/_journal.json";
 pub const README: &str = "README.md";
 
-const REFERENCE_OWNED: [&str; 10] = [
+/// The fixed, allowlisted files of the committed reference overlay: the
+/// Application's sources, local test rows, `vibe.dev.json`, README, pulled
+/// Resource output and the one generated migration. Template-owned files and
+/// SDK tarballs are never part of it.
+const REFERENCE_OWNED: [&str; 13] = [
     MANIFEST_TS,
     SCHEMA_TS,
     INDEX_TS,
@@ -67,26 +75,18 @@ const REFERENCE_OWNED: [&str; 10] = [
     PULLED_SCHEMA,
     PULLED_INDEX,
     PULLED_STANDIN,
+    MIGRATION_SQL,
+    MIGRATION_SNAPSHOT,
+    MIGRATION_JOURNAL,
     README,
 ];
 
-/// The allowlisted files of the committed reference overlay, sorted: the
-/// Application's sources, local test rows, `vibe.dev.json`, README, pulled
-/// Resource output and the migration files the journal names. Template-owned
-/// files and SDK tarballs are never part of it.
+/// The fixed allowlist of the committed reference overlay, sorted.
 pub fn reference_owned_files() -> Vec<String> {
-    let fixture = require_fixture();
     let mut files: Vec<String> = REFERENCE_OWNED
         .iter()
         .map(|file| (*file).to_owned())
         .collect();
-    for tag in journal_tags(&fixture) {
-        files.push(format!("migrations/{tag}.sql"));
-        if let Some(number) = number_of(&tag) {
-            files.push(format!("migrations/meta/{number}_snapshot.json"));
-        }
-    }
-    files.push("migrations/meta/_journal.json".to_owned());
     files.sort();
     files
 }
@@ -200,135 +200,76 @@ pub fn assert_reference_manifest(manifest: &Value, context: &str) {
     );
 }
 
-fn access_rank(access: &str) -> Option<u8> {
-    match access {
-        "structure" => Some(1),
-        "read" => Some(2),
-        "write" => Some(3),
-        _ => None,
-    }
-}
-
-/// The highest Access level `user_id`'s Groups hold on [`RESOURCE`] in the
-/// project's `vibe.dev.json`, or `None` when they hold none.
-pub fn user_access(dir: &Path, user_id: &str) -> Option<String> {
-    let file = crate::local::dev_json(dir);
-    access_in(&file, user_id)
-}
-
-fn access_in(file: &Value, user_id: &str) -> Option<String> {
-    let user = file["users"]
-        .as_array()?
-        .iter()
-        .find(|user| user["id"].as_str() == Some(user_id))?;
-    let groups: Vec<&str> = user["groups"]
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    let mut best: Option<(u8, String)> = None;
-    for grant in file["grants"].as_array().into_iter().flatten() {
-        if grant["resource"].as_str() != Some(RESOURCE) {
-            continue;
-        }
-        let Some(group) = grant["group"].as_str() else {
-            continue;
-        };
-        if !groups.contains(&group) {
-            continue;
-        }
-        let Some(access) = grant["access"].as_str() else {
-            continue;
-        };
-        let Some(rank) = access_rank(access) else {
-            continue;
-        };
-        if best.as_ref().is_none_or(|(held, _)| rank > *held) {
-            best = Some((rank, access.to_owned()));
-        }
-    }
-    best.map(|(_, access)| access)
-}
-
-/// The test User of the project's `vibe.dev.json` whose Groups hold a read
-/// or write Grant on [`RESOURCE`] (from `vibe pull devops`). Fails the test
-/// when there is none.
-pub fn granted_user(dir: &Path) -> String {
+/// Fails unless `vibe.dev.json` is the test Users file that `vibe pull
+/// devops` writes into a project made by `vibe new incident-board`:
+/// `outsider` in no Group and with no Grant, `builder` in its `builder`
+/// Group, and the read Grant on `devops` for that Group.
+pub fn assert_reference_dev_users(dir: &Path) {
     let file = crate::local::dev_json(dir);
     let users = file["users"]
         .as_array()
         .unwrap_or_else(|| panic!("expected `users` an array in vibe.dev.json: {file}"));
-    for user in users {
-        let Some(id) = user["id"].as_str() else {
-            continue;
-        };
-        if id == OUTSIDER {
-            continue;
-        }
-        if matches!(access_in(&file, id).as_deref(), Some("read" | "write")) {
-            return id.to_owned();
-        }
-    }
-    panic!(
-        "expected vibe.dev.json of the reference Application to hold a test User with a read or write Grant on `{RESOURCE}` (copied by `vibe pull {RESOURCE}`), got {file}"
+    let outsider = users
+        .iter()
+        .find(|user| user["id"].as_str() == Some(OUTSIDER))
+        .unwrap_or_else(|| {
+            panic!("expected vibe.dev.json to hold the test User `{OUTSIDER}`, got {file}")
+        });
+    assert_eq!(
+        outsider["groups"],
+        json!([]),
+        "expected `{OUTSIDER}` to be in no Group, got {file}"
     );
-}
-
-/// Fails unless `vibe.dev.json` holds `outsider` and its Groups hold no
-/// Grant on [`RESOURCE`].
-pub fn assert_outsider_without_grant(dir: &Path) {
-    let file = crate::local::dev_json(dir);
-    let has_outsider = file["users"].as_array().is_some_and(|users| {
-        users
-            .iter()
-            .any(|user| user["id"].as_str() == Some(OUTSIDER))
+    let builder = users
+        .iter()
+        .find(|user| user["id"].as_str() == Some(BUILDER))
+        .unwrap_or_else(|| {
+            panic!("expected vibe.dev.json to hold the test User `{BUILDER}`, got {file}")
+        });
+    assert_eq!(
+        builder["groups"],
+        json!([BUILDER]),
+        "expected `{BUILDER}` in its `{BUILDER}` Group, got {file}"
+    );
+    let grants = file["grants"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected `grants` an array in vibe.dev.json: {file}"));
+    let pulled_grant = json!({
+        "group": BUILDER,
+        "resource": RESOURCE,
+        "access": "read"
     });
     assert!(
-        has_outsider,
-        "expected vibe.dev.json to hold the test User `{OUTSIDER}`, got {file}"
+        grants.iter().any(|grant| grant == &pulled_grant),
+        "expected the pulled read Grant {pulled_grant} for `{BUILDER}` on `{RESOURCE}`, got {file}"
     );
-    assert_eq!(
-        access_in(&file, OUTSIDER),
-        None,
-        "expected `{OUTSIDER}` to hold no Grant on `{RESOURCE}`, got {file}"
+    assert!(
+        grants
+            .iter()
+            .all(|grant| grant["group"].as_str() != Some(OUTSIDER)),
+        "expected `{OUTSIDER}` to hold no Grant, got {file}"
     );
 }
 
-/// The reference Application run locally by `vibe request`, with the
-/// project's granted test User read from `vibe.dev.json`.
+/// The reference Application run locally by `vibe request`.
 pub struct LocalApp {
     pub local: Local,
     pub project: TempProject,
-    granted: String,
 }
 
 impl LocalApp {
     /// A freshly materialized reference project and a local machine for it.
-    /// Fails unless the project has an outsider with no Grant and a granted
-    /// test User.
-    pub fn new(_label: &str) -> Self {
+    /// Fails unless `vibe.dev.json` is the pulled test Users file with
+    /// `builder` holding its read Grant and `outsider` holding none.
+    pub fn new() -> Self {
         let local = Local::new();
         let project = materialize(&local.machine);
-        assert_outsider_without_grant(&project.dir);
-        let granted = granted_user(&project.dir);
-        assert_ne!(
-            granted, OUTSIDER,
-            "the reference project's granted test User must not be the outsider"
-        );
-        Self {
-            local,
-            project,
-            granted,
-        }
+        assert_reference_dev_users(&project.dir);
+        Self { local, project }
     }
 
     pub fn dir(&self) -> &Path {
         &self.project.dir
-    }
-
-    /// The test User whose Groups hold a Grant on `devops`.
-    pub fn granted(&self) -> &str {
-        &self.granted
     }
 
     /// `GET <path>` as `user`, ending with exit code `0`.
@@ -354,6 +295,12 @@ impl LocalApp {
     /// content type, ending with exit code `0`.
     pub fn post_json(&self, path: &str, user: &str, body: &str) -> Requested {
         self.send_json("POST", path, user, body)
+    }
+}
+
+impl Default for LocalApp {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

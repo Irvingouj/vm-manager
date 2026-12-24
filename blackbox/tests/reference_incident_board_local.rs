@@ -7,7 +7,7 @@
 
 use std::fs;
 
-use blackbox::local::{OUTSIDER, Requested};
+use blackbox::local::{BUILDER, OUTSIDER, Requested};
 use blackbox::reference::{self, LocalApp};
 use serde_json::{Value, json};
 
@@ -17,12 +17,11 @@ const OPEN_ONE: u64 = 101;
 const CLOSED_ONE: u64 = 102;
 const OPEN_TWO: u64 = 103;
 
-/// A local copy of the reference Application whose `devops` stand-in has
-/// these distinct test rows (one closed among the open ones) and, if the
-/// fixture ships own-database rows, whose own database starts empty so the
-/// tests know every note they see.
-fn controlled_app(label: &str) -> LocalApp {
-    let app = LocalApp::new(label);
+/// A materialized local reference Application whose `devops` stand-in has
+/// these distinct test rows (one closed among the open ones) and whose own
+/// database starts empty so the tests know every note they see.
+fn controlled_app() -> LocalApp {
+    let app = LocalApp::new();
     app.project.write(reference::SHARED_ROWS, CONTROLLED_ROWS);
     let own_rows = app.project.path(reference::OWN_ROWS);
     if own_rows.exists() {
@@ -57,10 +56,9 @@ fn incident_by_id(incidents: &[Value], id: u64) -> Option<&Value> {
 
 #[test]
 fn the_local_run_uses_the_fixtures_test_rows_a_granted_user_and_outsider() {
-    let app = LocalApp::new("reference-fixture-rows");
-    reference::assert_outsider_without_grant(app.dir());
-    let granted = app.granted().to_owned();
-    let root = app.get("/", &granted);
+    let app = LocalApp::new();
+    let granted = BUILDER;
+    let root = app.get("/", granted);
     reference::assert_json_response(&root, 200, "GET / with the fixture's test rows");
     let body = root.json();
     let incidents = reference::assert_incidents_body(&body, "GET / with the fixture's test rows");
@@ -114,9 +112,9 @@ fn the_local_run_uses_the_fixtures_test_rows_a_granted_user_and_outsider() {
 
 #[test]
 fn root_and_incidents_answer_the_same_json_of_open_incidents_only() {
-    let app = controlled_app("reference-open-only");
-    let granted = app.granted().to_owned();
-    let root = app.get("/", &granted);
+    let app = controlled_app();
+    let granted = BUILDER;
+    let root = app.get("/", granted);
     reference::assert_json_response(&root, 200, "GET /");
     let body = root.json();
     let incidents = reference::assert_incidents_body(&body, "GET /");
@@ -141,7 +139,7 @@ fn root_and_incidents_answer_the_same_json_of_open_incidents_only() {
         "expected the closed incident to be absent, got {body}"
     );
 
-    let listed = app.get("/incidents", &granted);
+    let listed = app.get("/incidents", granted);
     reference::assert_json_response(&listed, 200, "GET /incidents");
     assert_eq!(
         listed.json(),
@@ -152,20 +150,20 @@ fn root_and_incidents_answer_the_same_json_of_open_incidents_only() {
 
 #[test]
 fn a_note_is_created_and_updated_on_its_incident_and_its_history_names_the_user() {
-    let app = controlled_app("reference-notes");
-    let granted = app.granted().to_owned();
-    let before = incidents_of(&app.get("/incidents", &granted), "before creating notes");
+    let app = controlled_app();
+    let granted = BUILDER;
+    let before = incidents_of(&app.get("/incidents", granted), "before creating notes");
 
     let created = app.post_json(
         "/notes",
-        &granted,
+        granted,
         &json!({ "incidentId": OPEN_ONE, "body": "Check the printer queue" }).to_string(),
     );
     reference::assert_json_response(&created, 201, "POST /notes");
     let first_id =
         reference::assert_returned_note(&created.json(), "Check the printer queue", "POST /notes");
 
-    let after_create = incidents_of(&app.get("/", &granted), "after creating the first note");
+    let after_create = incidents_of(&app.get("/", granted), "after creating the first note");
     let first = incident_by_id(&after_create, OPEN_ONE).unwrap();
     let second = incident_by_id(&after_create, OPEN_TWO).unwrap();
     assert_eq!(
@@ -181,7 +179,7 @@ fn a_note_is_created_and_updated_on_its_incident_and_its_history_names_the_user(
 
     let other = app.post_json(
         "/notes",
-        &granted,
+        granted,
         &json!({ "incidentId": OPEN_TWO, "body": "Other incident note" }).to_string(),
     );
     reference::assert_json_response(&other, 201, "POST /notes on the other incident");
@@ -194,7 +192,7 @@ fn a_note_is_created_and_updated_on_its_incident_and_its_history_names_the_user(
 
     let updated = app.post_json(
         &format!("/notes/{first_id}"),
-        &granted,
+        granted,
         &json!({ "body": "Check the printer queue and paper" }).to_string(),
     );
     reference::assert_json_response(&updated, 200, "POST /notes/<id>");
@@ -206,7 +204,7 @@ fn a_note_is_created_and_updated_on_its_incident_and_its_history_names_the_user(
         "{updated_body}"
     );
 
-    let after = incidents_of(&app.get("/incidents", &granted), "after updating the note");
+    let after = incidents_of(&app.get("/incidents", granted), "after updating the note");
     let first = incident_by_id(&after, OPEN_ONE).unwrap();
     let second = incident_by_id(&after, OPEN_TWO).unwrap();
     assert_eq!(
@@ -220,11 +218,11 @@ fn a_note_is_created_and_updated_on_its_incident_and_its_history_names_the_user(
         "expected the other incident's note unchanged, got {second}"
     );
 
-    let history = app.get(&format!("/notes/{first_id}/history"), &granted);
+    let history = app.get(&format!("/notes/{first_id}/history"), granted);
     reference::assert_json_response(&history, 200, "GET /notes/<id>/history");
     reference::assert_note_history(
         &history.json(),
-        &granted,
+        granted,
         "Check the printer queue",
         "Check the printer queue and paper",
         "GET /notes/<id>/history",
@@ -289,11 +287,11 @@ fn a_note_is_created_and_updated_on_its_incident_and_its_history_names_the_user(
 
 #[test]
 fn without_a_grant_every_route_is_refused_and_nothing_is_written_or_disclosed() {
-    let app = controlled_app("reference-refusal");
-    let granted = app.granted().to_owned();
+    let app = controlled_app();
+    let granted = BUILDER;
     let created = app.post_json(
         "/notes",
-        &granted,
+        granted,
         &json!({ "incidentId": OPEN_ONE, "body": "Secret existing note" }).to_string(),
     );
     reference::assert_json_response(&created, 201, "POST /notes as the granted User");
@@ -302,7 +300,7 @@ fn without_a_grant_every_route_is_refused_and_nothing_is_written_or_disclosed() 
         "Secret existing note",
         "POST /notes as the granted User",
     );
-    let before = app.get("/incidents", &granted).json();
+    let before = app.get("/incidents", granted).json();
 
     let paths = [
         ("GET /", app.get("/", OUTSIDER)),
@@ -359,13 +357,13 @@ fn without_a_grant_every_route_is_refused_and_nothing_is_written_or_disclosed() 
         );
     }
 
-    let after = app.get("/incidents", &granted).json();
+    let after = app.get("/incidents", granted).json();
     assert_eq!(
         after, before,
         "expected refused requests to write nothing and change no incident or note"
     );
     let history = app
-        .get(&format!("/notes/{existing_id}/history"), &granted)
+        .get(&format!("/notes/{existing_id}/history"), granted)
         .json();
     let changes = history
         .as_array()
@@ -379,13 +377,13 @@ fn without_a_grant_every_route_is_refused_and_nothing_is_written_or_disclosed() 
 
 #[test]
 fn an_authorized_user_gets_404_for_missing_or_closed_incidents_and_unavailable_notes() {
-    let app = controlled_app("reference-not-found");
-    let granted = app.granted().to_owned();
-    let before = app.get("/incidents", &granted).json();
+    let app = controlled_app();
+    let granted = BUILDER;
+    let before = app.get("/incidents", granted).json();
 
     let closed = app.post_json(
         "/notes",
-        &granted,
+        granted,
         &json!({ "incidentId": CLOSED_ONE, "body": "Not for a closed incident" }).to_string(),
     );
     assert_eq!(
@@ -396,7 +394,7 @@ fn an_authorized_user_gets_404_for_missing_or_closed_incidents_and_unavailable_n
     );
     let missing_incident = app.post_json(
         "/notes",
-        &granted,
+        granted,
         &json!({ "incidentId": 999, "body": "Not for a missing incident" }).to_string(),
     );
     assert_eq!(
@@ -407,7 +405,7 @@ fn an_authorized_user_gets_404_for_missing_or_closed_incidents_and_unavailable_n
     );
     let missing_note = app.post_json(
         "/notes/999999",
-        &granted,
+        granted,
         &json!({ "body": "Not an existing note" }).to_string(),
     );
     assert_eq!(
@@ -416,7 +414,7 @@ fn an_authorized_user_gets_404_for_missing_or_closed_incidents_and_unavailable_n
         "expected 404 updating an unavailable note\n{}",
         missing_note.describe()
     );
-    let missing_history = app.get("/notes/999999/history", &granted);
+    let missing_history = app.get("/notes/999999/history", granted);
     assert_eq!(
         missing_history.status(),
         404,
@@ -424,7 +422,7 @@ fn an_authorized_user_gets_404_for_missing_or_closed_incidents_and_unavailable_n
         missing_history.describe()
     );
 
-    let after = app.get("/incidents", &granted).json();
+    let after = app.get("/incidents", granted).json();
     assert_eq!(
         after, before,
         "expected 404 requests to leave every incident and note unchanged"
@@ -433,9 +431,9 @@ fn an_authorized_user_gets_404_for_missing_or_closed_incidents_and_unavailable_n
 
 #[test]
 fn an_authorized_user_gets_400_for_malformed_input_and_notes_stay_unchanged() {
-    let app = controlled_app("reference-bad-input");
-    let granted = app.granted().to_owned();
-    let before_create = app.get("/incidents", &granted).json();
+    let app = controlled_app();
+    let granted = BUILDER;
+    let before_create = app.get("/incidents", granted).json();
 
     let create_cases = [
         "{".to_owned(),
@@ -456,7 +454,7 @@ fn an_authorized_user_gets_400_for_malformed_input_and_notes_stay_unchanged() {
         json!({ "incidentId": OPEN_ONE, "body": ["text"] }).to_string(),
     ];
     for body in create_cases {
-        let response = app.post_json("/notes", &granted, &body);
+        let response = app.post_json("/notes", granted, &body);
         assert_eq!(
             response.status(),
             400,
@@ -464,7 +462,7 @@ fn an_authorized_user_gets_400_for_malformed_input_and_notes_stay_unchanged() {
             response.describe()
         );
     }
-    let after_create = app.get("/incidents", &granted).json();
+    let after_create = app.get("/incidents", granted).json();
     assert_eq!(
         after_create, before_create,
         "expected malformed creates to leave the notes unchanged"
@@ -472,12 +470,12 @@ fn an_authorized_user_gets_400_for_malformed_input_and_notes_stay_unchanged() {
 
     let created = app.post_json(
         "/notes",
-        &granted,
+        granted,
         &json!({ "incidentId": OPEN_ONE, "body": "Kept note" }).to_string(),
     );
     reference::assert_json_response(&created, 201, "POST /notes as the granted User");
     let note_id = reference::assert_returned_note(&created.json(), "Kept note", "POST /notes");
-    let before_update = app.get("/incidents", &granted).json();
+    let before_update = app.get("/incidents", granted).json();
 
     let update_cases = [
         "{".to_owned(),
@@ -491,7 +489,7 @@ fn an_authorized_user_gets_400_for_malformed_input_and_notes_stay_unchanged() {
         json!({ "body": ["text"] }).to_string(),
     ];
     for body in update_cases {
-        let response = app.post_json(&format!("/notes/{note_id}"), &granted, &body);
+        let response = app.post_json(&format!("/notes/{note_id}"), granted, &body);
         assert_eq!(
             response.status(),
             400,
@@ -499,13 +497,13 @@ fn an_authorized_user_gets_400_for_malformed_input_and_notes_stay_unchanged() {
             response.describe()
         );
     }
-    let after_update = app.get("/incidents", &granted).json();
+    let after_update = app.get("/incidents", granted).json();
     assert_eq!(
         after_update, before_update,
         "expected malformed updates to leave the notes unchanged"
     );
     let history = app
-        .get(&format!("/notes/{note_id}/history"), &granted)
+        .get(&format!("/notes/{note_id}/history"), granted)
         .json();
     let changes = history
         .as_array()
@@ -519,23 +517,23 @@ fn an_authorized_user_gets_400_for_malformed_input_and_notes_stay_unchanged() {
 
 #[test]
 fn an_authorized_user_gets_404_for_a_note_id_above_the_int4_range() {
-    let app = controlled_app("reference-large-note-id");
-    let granted = app.granted().to_owned();
+    let app = controlled_app();
+    let granted = BUILDER;
     let created = app.post_json(
         "/notes",
-        &granted,
+        granted,
         &json!({ "incidentId": OPEN_ONE, "body": "Existing note" }).to_string(),
     );
     reference::assert_json_response(&created, 201, "POST /notes");
     let existing_id =
         reference::assert_returned_note(&created.json(), "Existing note", "POST /notes");
-    let before = app.get("/incidents", &granted).json();
+    let before = app.get("/incidents", granted).json();
     let before_changes = app.local.change_history(app.dir(), &[]).ok_json()["changes"].clone();
 
     let large_id: u64 = 2_147_483_648;
     let update = app.post_json(
         &format!("/notes/{large_id}"),
-        &granted,
+        granted,
         &json!({ "body": "Too large for the note id" }).to_string(),
     );
     assert_eq!(
@@ -544,7 +542,7 @@ fn an_authorized_user_gets_404_for_a_note_id_above_the_int4_range() {
         "expected 404 for POST /notes/{large_id}, not a database range error\n{}",
         update.describe()
     );
-    let history = app.get(&format!("/notes/{large_id}/history"), &granted);
+    let history = app.get(&format!("/notes/{large_id}/history"), granted);
     assert_eq!(
         history.status(),
         404,
@@ -553,7 +551,7 @@ fn an_authorized_user_gets_404_for_a_note_id_above_the_int4_range() {
     );
 
     assert_eq!(
-        app.get("/incidents", &granted).json(),
+        app.get("/incidents", granted).json(),
         before,
         "expected the oversized note id requests to leave the incidents and notes unchanged"
     );
@@ -563,7 +561,7 @@ fn an_authorized_user_gets_404_for_a_note_id_above_the_int4_range() {
         "expected the oversized note id requests to leave the Change history unchanged"
     );
     let existing_history = app
-        .get(&format!("/notes/{existing_id}/history"), &granted)
+        .get(&format!("/notes/{existing_id}/history"), granted)
         .json();
     let changes = existing_history
         .as_array()
@@ -577,13 +575,13 @@ fn an_authorized_user_gets_404_for_a_note_id_above_the_int4_range() {
 
 #[test]
 fn a_note_on_a_closed_incident_is_hidden_and_not_found() {
-    let app = controlled_app("reference-closed-note");
+    let app = controlled_app();
     app.project.write(
         reference::OWN_ROWS,
         "INSERT INTO notes (id, incident_id, body) VALUES (7001, 102, 'Hidden note on a closed incident');\n",
     );
-    let granted = app.granted().to_owned();
-    let root = app.get("/", &granted);
+    let granted = BUILDER;
+    let root = app.get("/", granted);
     reference::assert_json_response(&root, 200, "GET / with a note on a closed incident");
     let body = root.json();
     let incidents =
@@ -601,7 +599,7 @@ fn a_note_on_a_closed_incident_is_hidden_and_not_found() {
             "expected GET / not to disclose {hidden:?} from the closed incident, got {text}"
         );
     }
-    let listed = app.get("/incidents", &granted);
+    let listed = app.get("/incidents", granted);
     reference::assert_json_response(
         &listed,
         200,
@@ -616,7 +614,7 @@ fn a_note_on_a_closed_incident_is_hidden_and_not_found() {
     let before_changes = app.local.change_history(app.dir(), &[]).ok_json()["changes"].clone();
     let update = app.post_json(
         "/notes/7001",
-        &granted,
+        granted,
         &json!({ "body": "Trying to edit a note on a closed incident" }).to_string(),
     );
     assert_eq!(
@@ -630,7 +628,7 @@ fn a_note_on_a_closed_incident_is_hidden_and_not_found() {
         "expected the refusal not to disclose the note, got\n{}",
         update.describe()
     );
-    let history = app.get("/notes/7001/history", &granted);
+    let history = app.get("/notes/7001/history", granted);
     assert_eq!(
         history.status(),
         404,
@@ -643,7 +641,7 @@ fn a_note_on_a_closed_incident_is_hidden_and_not_found() {
         history.describe()
     );
 
-    let after = app.get("/incidents", &granted).json();
+    let after = app.get("/incidents", granted).json();
     assert_eq!(
         after, body,
         "expected the refused requests to leave the open incidents and notes unchanged"
