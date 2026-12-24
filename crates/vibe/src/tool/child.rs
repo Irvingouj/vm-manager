@@ -149,13 +149,13 @@ pub struct Ran<O, E> {
 }
 
 /// A process group to stop: the one a tool leads.
-struct Group {
+pub(super) struct Group {
     leader: Option<Pid>,
     stopped: bool,
 }
 
 impl Group {
-    fn led_by(id: Option<u32>) -> Self {
+    pub(super) fn led_by(id: Option<u32>) -> Self {
         Self {
             leader: id
                 .and_then(|id| i32::try_from(id).ok())
@@ -184,6 +184,35 @@ impl Group {
             if let Some(leader) = self.leader {
                 kill_process_group(leader, Signal::KILL).ok();
             }
+        }
+    }
+
+    /// Project commands catch TERM and clean up their own nested groups.
+    pub(super) fn interrupt(&self) {
+        if !self.stopped
+            && let Some(leader) = self.leader
+        {
+            rustix::process::kill_process(leader, Signal::TERM).ok();
+        }
+    }
+
+    /// After sign-in the browser belongs to the person who opened it.
+    /// Disarm only after waiting for the command itself.
+    pub(super) fn release_browser(&mut self) {
+        self.stopped = true;
+    }
+
+    pub(super) async fn wait(
+        &mut self,
+        child: &mut tokio::process::Child,
+    ) -> io::Result<ExitStatus> {
+        if exited(self.leader).await {
+            self.stop();
+            child.wait().await
+        } else {
+            let status = child.wait().await;
+            self.stop();
+            status
         }
     }
 }
@@ -254,20 +283,7 @@ pub(super) async fn run_command<O: Sink, E: Sink>(
     let mut group = Group::led_by(child.id());
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let leader = group.leader;
-    let waited = async {
-        // The tool has ended: what it started ends too, and the pipes
-        // that those held close. Before the leader is reaped where that
-        // can be known (see `Group::stop`), else just after.
-        if exited(leader).await {
-            group.stop();
-            child.wait().await
-        } else {
-            let status = child.wait().await;
-            group.stop();
-            status
-        }
-    };
+    let waited = group.wait(&mut child);
     let (status, out, err) = tokio::join!(waited, drain(stdout, out), drain(stderr, err));
     Ok(Ran {
         status: status?,

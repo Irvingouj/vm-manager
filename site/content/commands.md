@@ -59,6 +59,20 @@ Options:
 ```
 
 
+## The agent interface
+
+### `vibe mcp`
+
+```text
+Serve the Builder's commands over MCP on standard input and output
+
+Usage: vibe mcp
+
+Options:
+  -h, --help  Print help
+```
+
+
 ## Making an Application
 
 ### `vibe new`
@@ -1471,6 +1485,7 @@ Usage: vibe [COMMAND]
 Commands:
   serve         Serve Applications, each on <name>.<domain>, and the platform's API on api.<domain>. The platform database is named by VIBE_DATABASE_URL, the installation's key is VIBE_SECRET_KEY
   setup         Print the setup credential, good for 24 hours for connecting OIDC once (vibe admin connect-oidc). The platform database is named by VIBE_DATABASE_URL
+  mcp           Serve the Builder's commands over MCP on standard input and output
   admin         Commands for Platform administrators: connect OIDC, see and disable Applications, read the Operation log, and keep the outbound hosts, the Resources and their Grants
   sign-in       Sign the tool in to an installation, and keep its credential in your own configuration folder
   sign-out      End the tool's credential at the installation and remove it from this machine

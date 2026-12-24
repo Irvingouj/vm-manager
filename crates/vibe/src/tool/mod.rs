@@ -57,6 +57,7 @@ mod limits;
 mod load;
 mod local;
 mod logs;
+pub mod mcp;
 mod new;
 mod outbound;
 mod project_tools;
