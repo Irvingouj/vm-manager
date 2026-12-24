@@ -12,8 +12,8 @@
 //! no `vibe new` and no `vibe request`; and `HOME`, `XDG_CONFIG_HOME` and
 //! `XDG_DATA_HOME`, folders of the test's own, stay empty (no download, no
 //! credential). "Nothing left behind" is held to: the test's `TMPDIR` is
-//! empty afterwards, `/tmp` holds no new entry but the harness's own
-//! (`vm-blackbox-...`), and the archive's folder holds the archive alone.
+//! empty afterwards, the work folder recorded by this run's `mktemp` is
+//! gone, and the archive's folder holds the archive alone.
 //!
 //! Readiness uses stand-ins and a simulated monotonic clock. The whole
 //! run (a download of Postgres, `npm install` from the registry)
@@ -23,7 +23,6 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use blackbox::program::write_program;
@@ -65,6 +64,21 @@ impl Machine {
 
     fn dir(&self, name: &str) -> PathBuf {
         self.folder.path().join(name)
+    }
+
+    /// The script uses a short path outside TMPDIR. Observe its allocation
+    /// without changing the path or inspecting other runs in shared /tmp.
+    fn record_work(&self) {
+        write_program(
+            &self.dir("bin/mktemp"),
+            br#"#!/bin/sh
+set -eu
+work=$(/usr/bin/mktemp "$@")
+printf '%s\n' "$work" >> "$TRACE/work"
+printf '%s\n' "$work"
+"#,
+        )
+        .unwrap();
     }
 
     /// A program standing for `vibe` that records each call's arguments
@@ -141,12 +155,7 @@ impl Machine {
     }
 }
 
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-
 fn readiness(case: &str, failure: Option<&str>) {
-    let _one = ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let machine = Machine::new();
     let (folder, name) = names();
     fs::write(machine.dir("calls/ms"), "0\n").unwrap();
@@ -291,34 +300,14 @@ fn final_retry_delay_stays_within_the_deadline() {
     );
 }
 
-/// The entries of `/tmp` but the harness's own.
-fn tmp_entries() -> BTreeSet<String> {
-    let mut found = BTreeSet::new();
-    for dir in [PathBuf::from("/tmp"), std::env::temp_dir()] {
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if !name.starts_with("vm-blackbox-") {
-                    found.insert(format!("{}/{name}", dir.display()));
-                }
-            }
-        }
-    }
-    found
-}
-
 /// Runs the script on `archive` and fails unless it refused, saying why
 /// (each of `words` in what it said), before anything was started, leaving
 /// nothing behind.
 fn assert_refused(machine: &Machine, archive: &Path, words: &[&str]) {
-    // One run at a time in this test binary: a run of another test, in
-    // the middle of its own, would show in /tmp as this one's.
-    let _one = ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let before = tmp_entries();
+    // A missing archive is refused before the script calls mktemp.
+    let expects_work = archive.is_file();
+    machine.record_work();
     let ran = machine.try_tool(archive);
-    let after = tmp_entries();
     assert!(
         ran.code.is_some_and(|c| c != 0),
         "expected try-tool.sh to refuse (an exit code other than 0) within {REFUSAL_TIMEOUT:?}\n{}",
@@ -360,12 +349,21 @@ fn assert_refused(machine: &Machine, archive: &Path, words: &[&str]) {
             ran.describe()
         );
     }
-    let new: Vec<&String> = after.difference(&before).collect();
+    let folders = machine.calls("work");
     assert!(
-        new.is_empty(),
-        "expected a refused run to leave nothing of its own in /tmp, found {new:?}\n{}",
+        !expects_work || !folders.is_empty(),
+        "mktemp recorded no work folder for an existing archive\n{}",
         ran.describe()
     );
+    for folder in folders {
+        assert!(
+            Path::new(&folder).is_absolute()
+                && fs::symlink_metadata(&folder)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "expected the refused run's work folder to be gone: {folder:?}\n{}",
+            ran.describe()
+        );
+    }
     if let Some(parent) = archive.parent().filter(|p| p.is_dir()) {
         let beside: Vec<String> = names_in(parent);
         let expected: Vec<String> = archive
@@ -462,4 +460,103 @@ fn an_archive_whose_vibe_says_another_version_is_refused_before_anything_is_star
         };
         assert_refused(&machine, &archive, words);
     }
+}
+
+/// The stand-in or rm shim records the one folder it leaves for inspection.
+/// Check ownership again on unwind before removing anything in shared /tmp.
+struct LeftBehind<'a>(&'a Machine);
+
+impl LeftBehind<'_> {
+    fn path(&self) -> Option<PathBuf> {
+        let trace = self.0.dir("calls");
+        let recorded = fs::read_to_string(trace.join("left")).ok()?;
+        let path = PathBuf::from(recorded.trim_end());
+        let suffix = path.to_str()?.strip_prefix("/tmp/vibe-try.")?;
+        if suffix.len() != 6 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        (fs::read_link(path.join("fixture")).ok()? == trace).then_some(path)
+    }
+}
+
+impl Drop for LeftBehind<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.path()
+            && let Err(error) = fs::remove_dir_all(&path)
+            && !std::thread::panicking()
+        {
+            panic!("failed to remove {}: {error}", path.display());
+        }
+    }
+}
+
+fn wrong_version_archive(machine: &Machine, during_version: &str) -> PathBuf {
+    let (folder, name) = names();
+    let program = machine.dir("made/vibe");
+    let body = format!(
+        r#"#!/bin/sh
+set -eu
+echo "vibe $*" >> "$TRACE/vibe"
+{during_version}
+echo 'vibe 9.9.9'
+"#
+    );
+    write_program(&program, body.as_bytes()).unwrap();
+    machine.pack(&name, &[(&format!("{folder}/vibe"), &program)])
+}
+
+#[test]
+fn a_refusal_ignores_an_unrelated_folder_created_during_the_version_check() {
+    let machine = Machine::new();
+    let unrelated = LeftBehind(&machine);
+    // Bypass PATH so a recorder of the script's mktemp calls cannot see ours.
+    let archive = wrong_version_archive(
+        &machine,
+        r#"other=$(/usr/bin/mktemp -d /tmp/vibe-try.XXXXXX)
+ln -s "$TRACE" "$other/fixture"
+echo "$other" > "$TRACE/left""#,
+    );
+    assert_refused(&machine, &archive, &["9.9.9"]);
+    assert!(
+        unrelated.path().is_some(),
+        "the unrelated folder must survive"
+    );
+}
+
+#[test]
+fn a_refusal_reports_the_exact_work_folder_left_outside_tmpdir() {
+    let machine = Machine::new();
+    let retained = LeftBehind(&machine);
+    let archive = wrong_version_archive(
+        &machine,
+        r#"case "$0" in
+    /*) echo "$0" ;;
+    *) echo "$PWD/$0" ;;
+esac > "$TRACE/executable""#,
+    );
+    write_program(
+        &machine.dir("bin/rm"),
+        br#"#!/bin/sh
+set -eu
+for arg do
+    case "$arg" in
+        /tmp/vibe-try.??????)
+            ln -s "$TRACE" "$arg/fixture"
+            echo "$arg" > "$TRACE/left"
+            exit 0 ;;
+    esac
+done
+exec /bin/rm "$@"
+"#,
+    )
+    .unwrap();
+    let result = std::panic::catch_unwind(|| assert_refused(&machine, &archive, &["9.9.9"]));
+    let work = retained.path().expect("rm must retain the work folder");
+    let executable = PathBuf::from(&machine.calls("executable")[0]);
+    assert!(executable.starts_with(&work) && executable.is_file());
+    let panic = result.expect_err("the cleanup assertion missed the retained work folder");
+    let message = panic
+        .downcast_ref::<String>()
+        .expect("expected a diagnostic");
+    assert!(message.contains(work.to_str().unwrap()), "{message}");
 }
