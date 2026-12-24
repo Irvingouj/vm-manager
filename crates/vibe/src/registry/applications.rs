@@ -20,6 +20,22 @@ use super::types::{
 };
 use crate::who::{Asked, Resolved, resolved_to_add, unknown_group};
 
+pub(super) struct Admission {
+    pub(super) id: i64,
+    pub(super) standing: Standing,
+}
+
+impl FromRow for Admission {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            id: column(row, "id")?,
+            standing: Standing::from_row(row)?,
+        })
+    }
+}
+
 impl FromRow for ListedApplication {
     type Error = DbError;
 
@@ -122,7 +138,10 @@ impl Registry {
                     )
                     .await?;
                 let Some(made) = made else { return Ok(None) };
-                record_of(client, Key::Id(column(&made, "application_id")?)).await
+                let id = column(&made, "application_id")?;
+                Ok(record_of(client, Key::Id(id))
+                    .await?
+                    .map(|record| (id, record)))
             })
             .await;
         let created = match created {
@@ -134,8 +153,8 @@ impl Registry {
             }
         };
         Ok(match created {
-            Some(application) => {
-                self.install_lists(name, Lists::of(&application), ListsWrittenBy::Creation);
+            Some((id, application)) => {
+                self.install_lists(name, Lists::of(&application), ListsWrittenBy::Creation(id));
                 Created::Created(Box::new(application))
             }
             None => Created::NameTaken,
@@ -301,6 +320,17 @@ impl Registry {
         name: &ApplicationName,
         user: &User,
     ) -> Result<Option<Standing>, DbError> {
+        Ok(self
+            .admission(name, user)
+            .await?
+            .map(|found| found.standing))
+    }
+
+    pub(super) async fn admission(
+        &self,
+        name: &ApplicationName,
+        user: &User,
+    ) -> Result<Option<Admission>, DbError> {
         let platform = self.membership().groups_of(user.id.as_str());
         let row = self
             .database
@@ -309,7 +339,7 @@ impl Registry {
                 client
                     .query_opt(
                         concat!(
-                            "SELECT ",
+                            "SELECT a.id, ",
                             is_contributor!("a.id", "$2", "$3", "$4"),
                             " AS is_contributor FROM applications a WHERE a.expires_at IS NULL AND a.name = $1"
                         ),
@@ -319,7 +349,7 @@ impl Registry {
                     .map_err(DbError::from)
             })
             .await?;
-        row.as_ref().map(Standing::from_row).transpose()
+        row.as_ref().map(Admission::from_row).transpose()
     }
 
     /// Lock any named platform Groups before the Application, then check
@@ -330,6 +360,7 @@ impl Registry {
         &self,
         name: &ApplicationName,
         by: &User,
+        expected: i64,
         change: Change,
     ) -> Result<Changed, DbError> {
         let list = change.list;
@@ -356,7 +387,7 @@ impl Registry {
                         }),
                 )
                 .await?;
-                let writer = match self.contributor(transaction, name, by).await? {
+                let writer = match self.contributor(transaction, name, by, expected).await? {
                     Decision::Allowed(writer) => writer,
                     Decision::Refused(reason) => return Ok(Changed::Denied(reason)),
                 };

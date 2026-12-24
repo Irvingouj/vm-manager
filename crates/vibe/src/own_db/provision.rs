@@ -211,13 +211,17 @@ impl OwnDatabases {
     pub(super) async fn replace_at_use(
         &self,
         application: &ApplicationName,
+        expected: Option<i64>,
     ) -> Result<Option<KnownOwn>, Problem> {
+        // Sample before either map. A concurrent retirement can remove
+        // both entries and a new Application can immediately take the name.
+        let generation = self.generation(application);
         let Some((name, held)) = self.unusable(application) else {
             return Ok(self.known(application));
         };
-        // The forgetting `forget` last did: a replacement began before it
-        // must not put the own database back.
-        let generation = self.generation(application);
+        if expected.is_some_and(|id| id != held.number) {
+            return Err(Problem::NotServed);
+        }
         held.mention(application, crate::log::Mention::OncePerMinute);
         if held.problem != NotServed::DoesNotOpen {
             return Err(Problem::NotServed);
@@ -228,6 +232,9 @@ impl OwnDatabases {
         // One at a time: two operations that meet it together choose once.
         let _turn = Problem::within(steps::TURN, SETUP_TIMEOUT, held.replacing.lock()).await?;
         if let Some(known) = self.known(application) {
+            if known.known.number != held.number {
+                return Err(Problem::NotServed);
+            }
             return Ok(Some(known));
         }
         if self.generation(application) != generation {
@@ -287,10 +294,18 @@ impl OwnDatabases {
         // Under the known map's lock, as `forget` takes it: an own database
         // it let go is not put back.
         let mut all = self.known.write();
-        if self.generation(application) != generation {
+        let mut unusable = self.unusable.write();
+        if self.generation(application) != generation
+            || !unusable
+                .get(application)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &held))
+            || all
+                .get(application)
+                .is_some_and(|entry| entry.number != held.number)
+        {
             return Err(Problem::NotServed);
         }
-        self.unusable.write().remove(application);
+        unusable.remove(application);
         let known = Arc::clone(all.entry(name).or_insert(known));
         Ok(Some(KnownOwn {
             name: Arc::new(application.clone()),
@@ -364,10 +379,10 @@ impl OwnDatabases {
         // must not put the own database back, its rows having been deleted.
         let generation = self.generation(name);
         let names = self.names(number)?;
-        let (known, ready) = self.passwords(number).await?;
+        let (known, ready) = self.passwords(number, name).await?;
         if !ready {
             self.roles(&names, &known).await?;
-            self.create_database(&names).await?;
+            self.create_database(&names, name).await?;
             self.give_database(&names).await?;
             self.set_up(&names, name, &known).await?;
             self.keep_found(&names, &known).await?;
@@ -391,15 +406,13 @@ impl OwnDatabases {
             });
         }
         let known = Arc::new(known);
-        // Under the known map's lock, as `forget` takes it: what it let go
-        // while this was under way is not put back, and this use is given
-        // what memory holds (or what it made, for this answer only).
+        // Never fall back to the current holder of a reused name.
         let mut all = self.known.write();
-        if self.generation(name) != generation {
-            return Ok(match all.get(name) {
-                Some(known) => Arc::clone(known),
-                None => known,
-            });
+        if self.generation(name) != generation
+            || all.get(name).is_some_and(|entry| entry.number != number)
+            || self.unusable.read().contains_key(name)
+        {
+            return Err(Problem::NotServed);
         }
         let known = all.entry(Arc::new(name.clone())).or_insert(known);
         Ok(Arc::clone(known))
@@ -408,7 +421,11 @@ impl OwnDatabases {
     /// The Application's passwords as stored, choosing and storing new ones
     /// first if it has none or they do not open (sealed for its row, before
     /// any statement carries them); and whether its own database is ready.
-    async fn passwords(&self, number: i64) -> Result<(Known, bool), Problem> {
+    async fn passwords(
+        &self,
+        number: i64,
+        name: &ApplicationName,
+    ) -> Result<(Known, bool), Problem> {
         // Without the key no own database is made. A first Version, which
         // makes one with or without migrations, is `409` `no-secret-key`
         // and nothing of it is kept; a Version to an own database that
@@ -454,7 +471,16 @@ impl OwnDatabases {
         self.platform
             .pool()
             .run(async |client: &mut Client| {
-                client
+                // Registration and the retirement claim take conflicting row
+                // locks. Check even an existing (possibly unfinished) row
+                // before reading or changing either sealed password.
+                let tx = client.transaction().await?;
+                tx.query_one(
+                    "SELECT id FROM applications WHERE id = $1 AND name = $2
+                       AND expires_at IS NULL AND NOT retiring FOR SHARE",
+                    &[&number, &name.as_str()],
+                ).await?;
+                tx
                     .execute(
                         "INSERT INTO own_databases (application_id, platform_password, runtime_password, form)
                          VALUES ($1, $2, $3, $4) ON CONFLICT (application_id) DO NOTHING",
@@ -463,7 +489,7 @@ impl OwnDatabases {
                     .await
                     ?;
                 // A row from before ADR 0017 has no platform password yet.
-                client
+                tx
                     .execute(
                         "UPDATE own_databases SET platform_password = $2
                          WHERE application_id = $1 AND platform_password IS NULL",
@@ -473,7 +499,7 @@ impl OwnDatabases {
                     ?;
                 // A statement of its own, so that it sees the row whichever
                 // of two attempts at once wrote it.
-                let row = client
+                let row = tx
                     .query_one(
                         "SELECT platform_password, runtime_password, ready
                          FROM own_databases WHERE application_id = $1",
@@ -496,7 +522,7 @@ impl OwnDatabases {
                     // before: this program chooses new ones, and the roles
                     // are given them next.
                     None => {
-                        client
+                        tx
                             .execute(
                                 "UPDATE own_databases
                                     SET platform_password = $2, runtime_password = $3
@@ -508,6 +534,7 @@ impl OwnDatabases {
                         (fresh_again.0, fresh_again.1)
                     }
                 };
+                tx.commit().await?;
                 Ok((
                     Known::new(number, platform_password, runtime_password),
                     ready,
@@ -607,7 +634,7 @@ impl OwnDatabases {
     /// `CREATE DATABASE`, from `template0` so that nothing is in it, owned
     /// by the platform's role of it; one an earlier attempt made is taken
     /// as it is.
-    async fn create_database(&self, names: &Names) -> Result<(), Problem> {
+    async fn create_database(&self, names: &Names, name: &ApplicationName) -> Result<(), Problem> {
         let statement = sql!(
             "CREATE DATABASE {database} OWNER {platform} TEMPLATE template0",
             database = Ident::quote(&names.database),
@@ -616,7 +643,24 @@ impl OwnDatabases {
         let created = self
             .platform
             .pool()
-            .run(async |client: &mut Client| {
+            .run_disposable(async |client: &mut Client| {
+                // CREATE DATABASE cannot run in a transaction. Share the
+                // retirement worker's session lock through creation so an
+                // old setup cannot recreate a database after DROP.
+                client
+                    .execute(
+                        "SELECT pg_catalog.pg_advisory_lock(
+                        pg_catalog.hashtextextended('vm own database ' || $1::bigint::text, 0))",
+                        &[&names.number],
+                    )
+                    .await?;
+                client
+                    .query_one(
+                        "SELECT id FROM applications WHERE id = $1 AND name = $2
+                       AND expires_at IS NULL AND NOT retiring",
+                        &[&names.number, &name.as_str()],
+                    )
+                    .await?;
                 client
                     .batch_execute(statement.sql())
                     .await

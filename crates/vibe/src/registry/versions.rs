@@ -111,6 +111,7 @@ impl Registry {
     pub(super) async fn send_version(
         self: &Arc<Self>,
         name: &ApplicationName,
+        expected: i64,
         version: NewVersion,
         sender: &User,
     ) -> Result<Sent, DbError> {
@@ -119,7 +120,11 @@ impl Registry {
         let name = name.clone();
         let sender = sender.clone();
         self.own
-            .to_the_end(async move { registry.send_version_here(&name, version, &sender).await })
+            .to_the_end(async move {
+                registry
+                    .send_version_here(&name, expected, version, &sender)
+                    .await
+            })
             .await
             .unwrap_or_else(|why| match why {
                 NotToTheEnd::Busy => Ok(Sent::Busy),
@@ -131,6 +136,7 @@ impl Registry {
     async fn send_version_here(
         &self,
         name: &ApplicationName,
+        expected: i64,
         version: NewVersion,
         sender: &User,
     ) -> Result<Sent, DbError> {
@@ -148,13 +154,14 @@ impl Registry {
                                 WHERE v.application_id = a.id
                                 ORDER BY v.number DESC LIMIT 1) AS migrations,
                                a.serving_version
-                             FROM applications a WHERE a.expires_at IS NULL AND a.name = $1"
+                             FROM applications a WHERE a.expires_at IS NULL AND a.name = $1 AND a.id = $5"
                         ),
                         &[
                             &name.as_str(),
                             &sender.id.as_str(),
                             &sender.groups,
                             &platform,
+                            &expected,
                         ],
                     )
                     .await
@@ -204,7 +211,7 @@ impl Registry {
             // What the migrations changed is shipped to the Change history:
             // asked for now, not waited for (blackbox/CONTRACT.md,
             // "Shipping: When").
-            Ok(()) => self.own.ship(name),
+            Ok(()) => self.own.ship_version(name, id),
             Err(Problem::Diverged) => return Ok(Sent::Diverged),
             Err(Problem::MigrationTimedOut) => return Ok(Sent::MigrationTimedOut { serving }),
             Err(Problem::Failed {
@@ -274,8 +281,9 @@ impl Registry {
             .static_files
             .as_ref()
             .map(|files| Arc::new(Site::new(files.not_found, files.files.iter().cloned())));
-        let mut pending =
-            PendingWrite::new(name, |name| self.after_lost(name, LostWrite::OfExisting));
+        let mut pending = PendingWrite::new(name, |name| {
+            self.after_lost(name, LostWrite::Serving(prepared_for))
+        });
         let sent = self
             .database
             .pool()
@@ -376,6 +384,7 @@ impl Registry {
                     declared: declared.bound(id, writer.private_files()),
                     site,
                 };
+                self.before_serving_commit(name, id);
                 pending.commit(writer.into_transaction(), |name| {
                     self.install_serving(name, serving, generation);
                 }).await?;
@@ -401,17 +410,19 @@ impl Registry {
         &self,
         name: &ApplicationName,
         user: &User,
+        expected: i64,
         back: GoBack,
     ) -> Result<WentBack, DbError> {
         let from = back.from();
-        let mut pending =
-            PendingWrite::new(name, |name| self.after_lost(name, LostWrite::OfExisting));
+        let mut pending = PendingWrite::new(name, |name| {
+            self.after_lost(name, LostWrite::Serving(expected))
+        });
         let switched = self
             .database
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
-                let writer = match self.contributor(transaction, name, user).await? {
+                let writer = match self.contributor(transaction, name, user, expected).await? {
                     Decision::Allowed(writer) => writer,
                     Decision::Refused(reason) => return Ok(WentBack::Denied(reason)),
                 };
@@ -475,6 +486,7 @@ impl Registry {
                     declared: declared.bound(id, writer.private_files()),
                     site: not_found.map(|not_found| Arc::new(Site::new(not_found, files))),
                 };
+                self.before_serving_commit(name, id);
                 pending
                     .commit(writer.into_transaction(), |name| {
                         self.install_serving(name, serving, generation);

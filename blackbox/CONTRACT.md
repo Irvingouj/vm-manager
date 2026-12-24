@@ -6002,6 +6002,13 @@ address from service immediately (ADR 0016) leaves the name reserved.
   when an engine still has the earlier Version loaded. The replacement's
   deployment load, HTTP requests and Jobs use its own engine process.
   A late reply or exit from the previous process cannot affect it.
+  Once a deployment resolves an Application id, its preparation, own
+  database provisioning, migrations and Version publication belong to
+  that id. If the name is reused while the deployment is in flight, it
+  cannot change the replacement's database, migration record, Versions
+  or serving code. A late commit reply for an earlier Application must
+  not replace the new serving Version, even when the old Version number
+  or generation was higher. A fresh deployment to the replacement works.
   A previous Job's lease settlement or retry deadline cannot schedule
   work on the replacement. The original owner cannot manage that Job
   through the reused name. New Jobs with the same declaration can run.

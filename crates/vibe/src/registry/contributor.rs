@@ -107,7 +107,7 @@ impl<'a, 'db> Checked<'a, 'db> {
 }
 
 enum Purpose {
-    Edit,
+    Edit(i64),
     Record(i64),
 }
 
@@ -117,9 +117,10 @@ impl Registry {
         transaction: Transaction<'db>,
         name: &'a ApplicationName,
         user: &'a User,
+        expected: i64,
     ) -> Result<Decision<Contributor<'a, 'db>>, DbError> {
         let checked = self
-            .check_write(transaction, name, user, Purpose::Edit)
+            .check_write(transaction, name, user, Purpose::Edit(expected))
             .await?;
         Ok(match checked {
             Decision::Allowed(checked) => Decision::Allowed(checked.contributor),
@@ -156,9 +157,9 @@ impl Registry {
         };
         let locked = Locked::from_row(&found)?;
         let recording = match purpose {
-            Purpose::Edit => false,
+            Purpose::Edit(expected) if locked.id == expected => false,
             Purpose::Record(expected) if locked.id == expected => true,
-            Purpose::Record(_) => return Ok(Decision::Refused(Denied::Missing)),
+            Purpose::Edit(_) | Purpose::Record(_) => return Ok(Decision::Refused(Denied::Missing)),
         };
         // The signed-in directory Groups stay with this User. Take their
         // platform Groups from memory only after the wait. An unknown

@@ -18,6 +18,7 @@ use crate::version_number::GoBack;
 use crate::who::HolderView;
 
 pub(crate) struct Editor<'a> {
+    id: i64,
     registry: &'a Arc<Registry>,
     name: &'a ApplicationName,
     user: &'a User,
@@ -29,13 +30,14 @@ impl Registry {
         name: &'a ApplicationName,
         user: &'a User,
     ) -> Result<Decision<Editor<'a>>, DbError> {
-        let Some(standing) = self.standing(name, user).await? else {
+        let Some(found) = self.admission(name, user).await? else {
             return Ok(Decision::Refused(Denied::Missing));
         };
-        if let Some(why) = standing.edit_refusal() {
+        if let Some(why) = found.standing.edit_refusal() {
             return Ok(Decision::Refused(why));
         }
         Ok(Decision::Allowed(Editor {
+            id: found.id,
             registry: self,
             name,
             user,
@@ -45,12 +47,15 @@ impl Registry {
 
 impl Editor<'_> {
     pub(crate) async fn delete(self) -> Result<Decision<Timestamp>, DbError> {
-        self.registry.delete(self.name, self.user).await
+        self.registry.delete(self.name, self.user, self.id).await
     }
 
     pub(crate) async fn change(self, change: Change) -> Result<Changed, DbError> {
         let list = change.list;
-        let made = self.registry.change(self.name, self.user, change).await?;
+        let made = self
+            .registry
+            .change(self.name, self.user, self.id, change)
+            .await?;
         if let Changed::Changed { added, removed, .. } = &made
             && (!added.is_empty() || !removed.is_empty())
         {
@@ -69,7 +74,10 @@ impl Editor<'_> {
     }
 
     pub(crate) async fn go_back(self, back: GoBack) -> Result<WentBack, DbError> {
-        let outcome = self.registry.go_back(self.name, self.user, back).await?;
+        let outcome = self
+            .registry
+            .go_back(self.name, self.user, self.id, back)
+            .await?;
         if let WentBack::WentBack { to, .. } = &outcome {
             log::report(&VersionWentBack {
                 application: self.name.as_str(),
@@ -84,7 +92,7 @@ impl Editor<'_> {
     pub(crate) async fn send(self, version: NewVersion) -> Result<Sent, DbError> {
         let outcome = self
             .registry
-            .send_version(self.name, version, self.user)
+            .send_version(self.name, self.id, version, self.user)
             .await?;
         // Only the step and SQLSTATE are safe to put in the request's log.
         if let Sent::OwnDatabaseUnavailable { step, cause } = &outcome {

@@ -251,8 +251,9 @@ impl Registry {
         let mut all = self.held.write();
         match all.get_mut(name) {
             None => {
-                let held = if by == ListsWrittenBy::Creation {
+                let held = if let ListsWrittenBy::Creation(id) = by {
                     Held::Known(Arc::new(Kept {
+                        id,
                         lists: Arc::new(lists),
                         serving: None,
                         serving_generation: 0,
@@ -281,30 +282,40 @@ impl Registry {
         }
     }
 
-    /// Puts into memory the Version a Version sent or a go-back made the
-    /// serving one, as of `generation`: over a lower generation; over a
-    /// forgotten Application it only raises `seen`. An Application memory
-    /// does not hold (its creation's answer was lost) is held as not known:
-    /// its lists are read back at a request.
+    /// A lost creation can leave memory empty. Establish the read-back
+    /// obligation while the writer still holds the Application row lock:
+    /// a late COMMIT reply alone must never reclaim a released name.
+    pub(super) fn before_serving_commit(&self, name: &ApplicationName, id: i64) {
+        let mut all = self.held.write();
+        let mut seen = match all.get(name) {
+            Some(Held::Known(_)) => return,
+            Some(Held::Unknown { seen, .. }) if seen.id.is_none_or(|at| at == id) => *seen,
+            _ => Seen::default(),
+        };
+        // A read that saw absence before creation must not remove this
+        // entry after the Version has committed.
+        seen.id = Some(id);
+        let epoch = self.forgotten.fetch_add(1, Ordering::Relaxed);
+        all.insert(Arc::new(name.clone()), Held::Unknown { seen, epoch });
+    }
+
+    /// Generations order writes only within one Application. A forgotten
+    /// entry can inherit a minimum generation only for the same id.
     pub(super) fn install_serving(
         &self,
         name: &ApplicationName,
         serving: Serving,
         generation: i64,
     ) {
+        let Some(id) = serving.declared.application_id else {
+            return;
+        };
         let mut all = self.held.write();
         match all.get_mut(name) {
-            None => {
-                let seen = Seen {
-                    serving: generation,
-                    ..Seen::default()
-                };
-                let epoch = self.forgotten.fetch_add(1, Ordering::Relaxed);
-                all.insert(Arc::new(name.clone()), Held::Unknown { seen, epoch });
-            }
             Some(Held::Known(kept)) => {
-                if kept.serving_generation < generation {
+                if id == kept.id && kept.serving_generation < generation {
                     *kept = Arc::new(Kept {
+                        id: kept.id,
                         lists: Arc::clone(&kept.lists),
                         serving: Some(Arc::new(serving)),
                         serving_generation: generation,
@@ -313,9 +324,10 @@ impl Registry {
                     });
                 }
             }
-            Some(Held::Unknown { seen, .. }) => {
+            Some(Held::Unknown { seen, .. }) if seen.id == Some(id) => {
                 seen.serving = seen.serving.max(generation);
             }
+            Some(Held::Unknown { .. }) | None => {}
         }
     }
 
@@ -341,6 +353,7 @@ impl Registry {
             Some(Held::Known(kept)) => {
                 if kept.disabled_generation < generation {
                     *kept = Arc::new(Kept {
+                        id: kept.id,
                         lists: Arc::clone(&kept.lists),
                         serving: kept.serving.as_ref().map(Arc::clone),
                         serving_generation: kept.serving_generation,
@@ -392,7 +405,7 @@ impl Registry {
                 if let (Held::Unknown { seen, epoch }, Began::Unknown(at)) = (&*held, began)
                     && *epoch == at
                     && seen.lists <= kept.lists.generation
-                    && seen.serving <= kept.serving_generation
+                    && (seen.id != Some(kept.id) || seen.serving <= kept.serving_generation)
                     && seen.disabled <= kept.disabled_generation
                 {
                     *held = Held::Known(Arc::new(kept));
@@ -409,13 +422,21 @@ impl Registry {
     /// known only when the database has the Application ([`LostWrite::OfExisting`]: it was
     /// found there before the write); a lost creation adds nothing.
     pub(super) fn after_lost(&self, name: &ApplicationName, lost: LostWrite) {
-        log::report(&super::ApplicationUnknown::of_one(name.as_str()));
-        let epoch = self.forgotten.fetch_add(1, Ordering::Relaxed);
         let mut all = self.held.write();
+        if let LostWrite::Serving(id) = lost {
+            match all.get(name) {
+                None => return,
+                Some(Held::Known(kept)) if kept.id != id => return,
+                Some(Held::Unknown { seen, .. }) if seen.id != Some(id) => return,
+                _ => {}
+            }
+        }
+        let epoch = self.forgotten.fetch_add(1, Ordering::Relaxed);
         match all.get_mut(name) {
             Some(held) => {
                 let seen = match held {
                     Held::Known(kept) => Seen {
+                        id: Some(kept.id),
                         lists: kept.lists.generation,
                         serving: kept.serving_generation,
                         disabled: kept.disabled_generation,
@@ -430,5 +451,7 @@ impl Registry {
             }
             None => {}
         }
+        drop(all);
+        log::report(&super::ApplicationUnknown::of_one(name.as_str()));
     }
 }

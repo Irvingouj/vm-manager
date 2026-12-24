@@ -232,7 +232,10 @@ impl ProjectVersions<'_> {
         builder: &crate::user::User,
         keep: u32,
     ) -> Result<Sent, DbError> {
-        let sent = self.0.send_version(name, version, builder).await?;
+        let sent = match self.0.edit(name, builder).await? {
+            Decision::Allowed(editor) => editor.send(version).await?,
+            Decision::Refused(why) => Sent::Denied(why),
+        };
         if matches!(sent, Sent::Sent(_)) {
             self.0.forget_versions(name, keep).await?;
         }

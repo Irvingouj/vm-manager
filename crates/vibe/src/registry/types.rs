@@ -107,6 +107,7 @@ impl Lists {
 /// read at. Replaced whole, never changed in place.
 #[derive(Debug)]
 pub struct Kept {
+    pub(super) id: i64,
     pub(super) lists: Arc<Lists>,
     pub(super) serving: Option<Arc<Serving>>,
     /// The Application's `serving_generation` `serving` is of.
@@ -149,6 +150,8 @@ impl Kept {
 /// least: the highest memory held or a write reported since.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Seen {
+    /// When known, serving generations belong only to this Application.
+    pub(super) id: Option<i64>,
     pub(super) lists: i64,
     pub(super) serving: i64,
     pub(super) disabled: i64,
@@ -335,7 +338,7 @@ pub struct ShownPerson {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ListsWrittenBy {
     /// The Application's creation.
-    Creation,
+    Creation(i64),
     /// A change of a list of an Application that existed.
     Change,
 }
@@ -345,6 +348,8 @@ pub(super) enum ListsWrittenBy {
 pub(super) enum LostWrite {
     /// An Application the database has.
     OfExisting,
+    /// A serving change already bound to this Application.
+    Serving(i64),
     /// A creation, or an Application the database does not have: adds
     /// nothing to memory.
     OfCreation,
