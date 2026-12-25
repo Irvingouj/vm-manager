@@ -705,14 +705,13 @@ fn assert_same_dir_refusal(
             local.reset(dir, &[]),
         ),
     };
-    let message = run.json_error(1, "local-state");
+    let message = assert_local_state_refusal(&run, context);
     assert!(
         message.contains(
             "a process is working in this project's Postgres data directory: wait for it to exit and try again"
         ),
         "{context}: expected the message to say a process is working in the data directory and to wait for it to exit, got {message:?}"
     );
-    assert_local_state_refusal(&run, context);
     assert!(
         fs::read(&pid_file).unwrap() == pid_bytes,
         "{context}: expected the postmaster.pid left with its exact bytes"
