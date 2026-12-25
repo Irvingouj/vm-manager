@@ -4,7 +4,7 @@ These are the notes of changes on `main` that no release has shipped yet. When t
 
 ## Change history and own database upgrades
 
-At startup the platform upgrades own databases to form 5. Take a
+At startup the platform upgrades own databases to form 7. Take a
 [cold backup](../../deploy/README.md#backing-up-and-restoring) before
 upgrading. Ordinary tables now pair each update's old and new values
 directly, even when every key changes. Bulk updates need temporary disk
