@@ -28,6 +28,9 @@ use std::time::Duration;
 use blackbox::program::write_program;
 use blackbox::release::{Folder, Ran, names_in, package_version, repository_root, run, script};
 
+#[path = "release_try_tool/npm.rs"]
+mod npm;
+
 /// How long a refusal may take: nothing is downloaded or installed first.
 const REFUSAL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -69,14 +72,21 @@ impl Machine {
     /// The script uses a short path outside TMPDIR. Observe its allocation
     /// without changing the path or inspecting other runs in shared /tmp.
     fn record_work(&self) {
+        self.record_mktemp("work");
+    }
+
+    fn record_mktemp(&self, trace_name: &str) {
         write_program(
             &self.dir("bin/mktemp"),
-            br#"#!/bin/sh
+            format!(
+                r#"#!/bin/sh
 set -eu
 work=$(/usr/bin/mktemp "$@")
-printf '%s\n' "$work" >> "$TRACE/work"
+printf '%s\n' "$work" >> "$TRACE/{trace_name}"
 printf '%s\n' "$work"
-"#,
+"#
+            )
+            .as_bytes(),
         )
         .unwrap();
     }
@@ -123,11 +133,23 @@ printf '%s\n' "$work"
     /// `scripts/try-tool.sh --archive <archive>` with this machine's
     /// folders, ended at [`REFUSAL_TIMEOUT`].
     fn try_tool(&self, archive: &Path) -> Ran {
+        self.try_tool_with(archive, &[], REFUSAL_TIMEOUT, &[])
+    }
+
+    fn try_tool_with(
+        &self,
+        archive: &Path,
+        extra_args: &[&str],
+        timeout: Duration,
+        env: &[(&str, String)],
+    ) -> Ran {
         let path = script(&repository_root(), "try-tool.sh");
         let mut command = Command::new(&path);
         command
+            .env_clear()
             .arg("--archive")
             .arg(archive)
+            .args(extra_args)
             .current_dir(repository_root());
         let search = format!(
             "{}:{}",
@@ -141,8 +163,16 @@ printf '%s\n' "$work"
             .env("HOME", self.dir("home"))
             .env("XDG_CONFIG_HOME", self.dir("config"))
             .env("XDG_DATA_HOME", self.dir("data"));
-        let mut ran = run(command, REFUSAL_TIMEOUT);
-        ran.command = format!("scripts/try-tool.sh --archive {}", archive.display());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let mut ran = run(command, timeout);
+        let mut shown = format!("scripts/try-tool.sh --archive {}", archive.display());
+        for arg in extra_args {
+            shown.push(' ');
+            shown.push_str(arg);
+        }
+        ran.command = shown;
         ran
     }
 
@@ -155,84 +185,170 @@ printf '%s\n' "$work"
     }
 }
 
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn rehearsal_program(version: &str, body: &str) -> String {
+    format!(
+        r#"#!/bin/bash
+VERSION={version}
+advance() {{
+    if [ ! -r "$TRACE/ms" ]; then
+        echo 'fixture: missing ms file' >&2
+        return 1
+    fi
+    read -r ms < "$TRACE/ms"
+    awk -v ms="$ms" -v secs="$1" 'BEGIN {{printf "%.0f\n", ms + secs * 1000}}' > "$TRACE/ms"
+}}
+{body}
+"#
+    )
+}
+
+fn write_rehearsal_program(machine: &Machine, version: &str, tool: &str, body: &str) {
+    write_program(
+        &machine.dir("bin").join(tool),
+        rehearsal_program(version, body).as_bytes(),
+    )
+    .unwrap();
+}
+
+const FAKE_PG_CTL: &str = r#"echo "$*" >> "$TRACE/pg"
+if [[ $* == *start* ]]; then
+    [[ $1 == -D && $2 == */pg ]] || exit 1
+    mkdir -p "$2"
+    touch "$2/postmaster.pid"
+    dirname "$2" > "$TRACE/work"
+fi"#;
+
+const FAKE_CURL: &str = r#"for i in {1..100}; do [[ -f $TRACE/started ]] && break; /bin/sleep .01; done
+[[ -f $TRACE/started ]] || exit 1
+if [ ! -r "$TRACE/case" ] || [ ! -r "$TRACE/ms" ]; then
+    echo 'curl fixture: missing case or ms file' >&2
+    exit 1
+fi
+echo probe >> "$TRACE/events"
+scenario=$(<"$TRACE/case")
+case "$scenario" in
+    ready) exit 0 ;;
+    slow) [ "$(grep -c probe "$TRACE/events")" -lt 3 ] || exit 0 ;;
+    exit) /bin/sleep .02; exit 1 ;;
+esac
+while (($#)) && [[ $1 != --max-time ]]; do shift; done
+# With 2s probes and 1s delays, two .75s responses leave .5s for the last delay.
+if [[ $scenario == delay && $(<"$TRACE/ms") -lt 2000 ]]; then advance .75
+elif [[ $(<"$TRACE/ms") == 0 ]]; then advance .375
+else advance "${2:-999}"; fi
+exit 28"#;
+
+fn write_rehearsal_tools(machine: &Machine, version: &str, case: &str) {
+    fs::write(machine.dir("calls/ms"), "0\n").unwrap();
+    fs::write(machine.dir("calls/case"), case).unwrap();
+    for (tool, body) in [
+        ("initdb", "exit 0"),
+        ("pg_ctl", FAKE_PG_CTL),
+        ("curl", FAKE_CURL),
+        ("sleep", r#"advance "$1""#),
+    ] {
+        write_rehearsal_program(machine, version, tool, body);
+    }
+}
+
+enum VibeTrace<'a> {
+    Inherited,
+    Embedded(&'a str),
+}
+
+fn fake_vibe_body(trace: &VibeTrace<'_>) -> String {
+    let trace_setup = match trace {
+        VibeTrace::Inherited => r#"trace="$TRACE""#.to_owned(),
+        VibeTrace::Embedded(path) => format!("trace={}", shell_quote(path)),
+    };
+    format!(
+        r#"{trace_setup}
+set -e
+self=$0
+case "$self" in
+    /*) ;;
+    *) self="$PWD/$self" ;;
+esac
+printf '%s\t%s\n' "$self" "$*" >> "$trace/native"
+case "${{1:-}}" in
+    --version)
+        case "$self" in
+            *node_modules/@vibe-local/*)
+                mismatch=no
+                if [ -r "$trace/mismatch" ]; then
+                    IFS= read -r mismatch < "$trace/mismatch" || mismatch=no
+                fi
+                if [ "$mismatch" = yes ]; then
+                    printf 'served\n' >> "$trace/mismatch_served"
+                    echo 'vibe 0.0.0-blackbox'
+                    exit 0
+                fi ;;
+        esac
+        echo "vibe $VERSION" ;;
+    new)
+        mkdir -p "$2"
+        : > "$2/.vibe-blackbox-project" ;;
+    request)
+        bin="$XDG_DATA_HOME/vibe/postgres/fake/bin"
+        mkdir -p "$bin"
+        cp "$trace/../bin/initdb" "$bin/"
+        cp "$trace/../bin/pg_ctl" "$bin/"
+        echo 'Hello, outsider!' ;;
+    serve)
+        echo $$ >> "$trace/pids"
+        trap 'echo stopped > "$trace/server"' EXIT
+        trap 'exit' TERM
+        echo server-diagnostic >&2
+        touch "$trace/started"
+        if [ ! -r "$trace/case" ]; then
+            echo 'vibe fixture: missing case file' >&2
+            exit 1
+        fi
+        case_mode=$(<"$trace/case")
+        [ "$case_mode" != exit ] || exit 1
+        for i in {{1..1500}}; do /bin/sleep .02; done ;;
+    sign-in|check) echo "$1" >> "$trace/events" ;;
+esac
+"#
+    )
+}
+
+fn write_fake_vibe(path: &Path, version: &str, trace: &VibeTrace<'_>) {
+    write_program(
+        path,
+        rehearsal_program(version, &fake_vibe_body(trace)).as_bytes(),
+    )
+    .unwrap();
+}
+
 fn readiness(case: &str, failure: Option<&str>) {
     let machine = Machine::new();
     let (folder, name) = names();
-    fs::write(machine.dir("calls/ms"), "0\n").unwrap();
-    fs::write(machine.dir("calls/case"), case).unwrap();
+    let version = package_version();
+    write_rehearsal_tools(&machine, &version, case);
     for (tool, body) in [
         ("npm", "exit 0"),
         (
             "node",
             r#"case "$*" in
-                *process.hrtime.bigint*) cat "$TRACE/ms" ;;
+                *process.hrtime.bigint*)
+                    if [ ! -r "$TRACE/ms" ]; then
+                        echo 'node fixture: missing ms file' >&2
+                        exit 1
+                    fi
+                    ms=$(<"$TRACE/ms")
+                    printf '%s\n' "$ms" ;;
                 *) echo port >> "$TRACE/ports"; echo $((32123 + $(wc -l < "$TRACE/ports"))) ;;
             esac"#,
         ),
-        (
-            "vibe",
-            r#"case "$1" in
-                --version) echo "vibe $VERSION" ;;
-                new) mkdir -p "$2" ;;
-                request)
-                    bin="$XDG_DATA_HOME/vibe/postgres/fake/bin"
-                    mkdir -p "$bin"
-                    cp "$TRACE/../bin/"{initdb,pg_ctl} "$bin/"
-                    echo 'Hello, outsider!' ;;
-                serve)
-                    trap 'echo stopped > "$TRACE/server"' EXIT
-                    trap 'exit' TERM
-                    echo server-diagnostic >&2
-                    touch "$TRACE/started"
-                    [ "$(cat "$TRACE/case")" != exit ] || exit 1
-                    for i in {1..1500}; do /bin/sleep .02; done ;;
-                sign-in|check) echo "$1" >> "$TRACE/events" ;;
-            esac"#,
-        ),
-        ("initdb", "exit 0"),
-        (
-            "pg_ctl",
-            r#"echo "$*" >> "$TRACE/pg"
-            if [[ $* == *start* ]]; then
-                [[ $1 == -D && $2 == */pg ]] || exit 1
-                mkdir -p "$2"
-                touch "$2/postmaster.pid"
-                dirname "$2" > "$TRACE/work"
-            fi"#,
-        ),
-        (
-            "curl",
-            r#"for i in {1..100}; do [[ -f $TRACE/started ]] && break; /bin/sleep .01; done
-            [[ -f $TRACE/started ]] || exit 1
-            echo probe >> "$TRACE/events"
-            scenario=$(cat "$TRACE/case")
-            case "$scenario" in
-                ready) exit 0 ;;
-                slow) [ "$(grep -c probe "$TRACE/events")" -lt 3 ] || exit 0 ;;
-                exit) /bin/sleep .02; exit 1 ;;
-            esac
-            while (($#)) && [[ $1 != --max-time ]]; do shift; done
-            # With 2s probes and 1s delays, two .75s responses leave .5s for the last delay.
-            if [[ $scenario == delay && $(<"$TRACE/ms") -lt 2000 ]]; then advance .75
-            elif [[ $(<"$TRACE/ms") == 0 ]]; then advance .375
-            else advance "${2:-999}"; fi
-            exit 28"#,
-        ),
-        ("sleep", r#"advance "$1""#),
     ] {
-        let program = format!(
-            r#"#!/bin/bash
-VERSION={}
-advance() {{
-    read -r ms < "$TRACE/ms"
-    awk -v ms="$ms" -v secs="$1" 'BEGIN {{printf "%.0f\n", ms + secs * 1000}}' > "$TRACE/ms"
-}}
-{body}
-"#,
-            package_version()
-        );
-        write_program(&machine.dir("bin").join(tool), program.as_bytes()).unwrap();
+        write_rehearsal_program(&machine, &version, tool, body);
     }
+    write_fake_vibe(&machine.dir("bin/vibe"), &version, &VibeTrace::Inherited);
     let archive = machine.pack(
         &name,
         &[(&format!("{folder}/vibe"), &machine.dir("bin/vibe"))],

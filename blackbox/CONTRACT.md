@@ -6717,6 +6717,22 @@ address from service immediately (ADR 0016) leaves the name reserved.
 
 ## The tool as a local npm package
 
+On Linux x64 glibc and Apple silicon macOS, `scripts/try-tool.sh
+--archive <file> --npm` rehearses a trusted host archive through the
+private launcher (local option chosen by the agent). Keep the ordinary
+archive checks first. Pack the unpacked tool with `scripts/npm-tool/pack.mjs`
+and install both local tarballs together into an empty private project.
+Use a disposable home, npm configuration and cache, no inherited npm
+credentials, offline mode and no lifecycle scripts for that installation.
+Check the installed `node_modules/.bin/vibe` version against the package,
+then use that launcher for every tool command in the existing rehearsal.
+Fail before project creation if packing, installation or that version
+check fails. Never fall back to the archive executable or a tool on PATH.
+Clean up on success and failure. Only the private tool installation is
+offline: the new Application still installs dependencies and the local
+run downloads Postgres as usual. The default invocation, release workflow
+and published files stay unchanged.
+
 Local rehearsal only, chosen by the agent for “The tool on Linux, macOS
 and Windows, installed as an npm package”. No release files change. From
 any directory, `node scripts/npm-tool/pack.mjs INPUT OUTPUT` takes a trusted

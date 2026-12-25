@@ -3,10 +3,14 @@
 # (blackbox/CONTRACT.md, "The first release: The workflow"): the release
 # workflow runs it on Linux and on macOS before anything is published.
 #
-#   scripts/try-tool.sh --archive <folder>/vibe-<v>-<target>.tar.gz
+#   scripts/try-tool.sh --archive <folder>/vibe-<v>-<target>.tar.gz [--npm]
 #
 # 1. unpacks the archive in a folder of its own with the system's tar, and
 #    the unpacked vibe must say `vibe <the package's version>` first;
+#    with --npm, packs it with scripts/npm-tool/pack.mjs, installs the two
+#    local tarballs offline in a private project with a disposable npm
+#    home/config/cache, and requires the installed launcher's version to
+#    match; every tool command below then uses that installed launcher;
 # 2. makes a project from the template (`vibe new`) and installs its
 #    packages (`npm install`; needs Node 22 or later and the npm registry);
 # 3. sends it one request on this machine (`vibe request --as outsider /`),
@@ -25,17 +29,22 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 usage() {
-  echo "usage: scripts/try-tool.sh --archive <vibe-<version>-<target>.tar.gz>" >&2
+  echo "usage: scripts/try-tool.sh --archive <vibe-<version>-<target>.tar.gz> [--npm]" >&2
   exit 2
 }
 
 archive=""
+npm_tool=no
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --archive)
       [ "$#" -ge 2 ] && [ -n "$2" ] || usage
       archive="$2"
       shift 2
+      ;;
+    --npm)
+      npm_tool=yes
+      shift
       ;;
     *) usage ;;
   esac
@@ -100,6 +109,62 @@ said="$("$vibe" --version 2>/dev/null)" || refuse "$folder/vibe --version failed
 first="${said%%$'\n'*}"
 echo "$first"
 [ "$first" = "vibe $package" ] || refuse "the unpacked vibe says \"$first\" first, not \"vibe $package\": nothing was tried"
+
+if [ "$npm_tool" = yes ]; then
+  # Everything npm writes stays under $work, and env -i passes only what the
+  # packer, npm and the launcher need: no inherited npm credentials, user or
+  # global config, cache, or arbitrary environment.
+  npm_env="$work/npm-env"
+  mkdir -p "$npm_env/home" "$npm_env/tmp" "$npm_env/cache"
+  : >"$npm_env/user.npmrc"
+  : >"$npm_env/global.npmrc"
+  pack_out="$work/npm-pack"
+
+  # The one explicit whitelist for the packer, private npm install and
+  # installed launcher version check: no inherited npm credentials, user or
+  # global config, cache, or arbitrary environment.
+  private_npm() {
+    env -i \
+      PATH="$PATH" \
+      HOME="$npm_env/home" \
+      TMPDIR="$npm_env/tmp" TMP="$npm_env/tmp" TEMP="$npm_env/tmp" \
+      npm_config_userconfig="$npm_env/user.npmrc" \
+      npm_config_globalconfig="$npm_env/global.npmrc" \
+      npm_config_cache="$npm_env/cache" \
+      npm_config_offline=true \
+      npm_config_ignore_scripts=true \
+      npm_config_update_notifier=false \
+      "$@"
+  }
+
+  step "pack the unpacked tool for npm"
+  if ! private_npm node scripts/npm-tool/pack.mjs "$work/unpacked/$folder" "$pack_out"; then
+    refuse "packing the unpacked tool for npm failed: nothing was tried"
+  fi
+
+  step "install the private npm tool"
+  install_dir="$work/npm-install"
+  mkdir -p "$install_dir"
+  printf '{"private":true}\n' >"$install_dir/package.json"
+  if ! (
+    cd "$install_dir" || exit 1
+    private_npm npm install --offline --ignore-scripts --no-audit --no-fund \
+      "$pack_out/tool.tgz" "$pack_out/native.tgz"
+  ); then
+    refuse "installing the private npm tool failed: nothing was tried"
+  fi
+
+  vibe="$install_dir/node_modules/.bin/vibe"
+  if [ ! -x "$vibe" ]; then
+    refuse "the private npm installation left no executable $vibe: nothing was tried"
+  fi
+  step "check the installed npm launcher's version"
+  said="$(private_npm "$vibe" --version 2>/dev/null)" \
+    || refuse "the installed npm vibe --version failed: nothing was tried"
+  first="${said%%$'\n'*}"
+  echo "$first"
+  [ "$first" = "vibe $package" ] || refuse "the installed npm vibe says \"$first\" first, not \"vibe $package\": nothing was tried"
+fi
 
 step "vibe new"
 cd "$work"
