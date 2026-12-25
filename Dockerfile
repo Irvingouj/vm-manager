@@ -47,7 +47,7 @@ awk '$2 == "=>" && $3 ~ /^\// && $1 != "libc.so.6" {print $3}' /dependencies | s
 while read -r lib; do
     install -D -m 0644 "$lib" "/runtime/usr/lib/$(basename "$(dirname "$lib")")/$(basename "$lib")"
 done < /libraries
-for pkg in git util-linux libpcre2-8-0 zlib1g; do
+for pkg in git util-linux libpcre2-8-0 zlib1g libsmartcols1; do
     install -D -m 0644 "/usr/share/doc/$pkg/copyright" "/runtime/usr/share/doc/$pkg/copyright"
 done
 cp -Lr /usr/share/common-licenses /runtime/usr/share/
