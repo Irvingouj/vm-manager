@@ -39,6 +39,23 @@ three targets. The check requires npm to fetch only the host archive
 and verifies the installed command's version. Both commands isolate
 npm's configuration and cache. Neither publishes anything.
 
+## Rehearse an archive through the launcher
+
+On Linux x64 glibc and Apple silicon macOS, with Node `^22.15.0 || >=23.11.0`
+and `process.execve`:
+
+```sh
+scripts/try-tool.sh --archive <archive> --npm
+```
+
+After the ordinary archive checks, it packs the unpacked tool with
+`pack.mjs` and installs `tool.tgz` and `native.tgz` offline into an empty
+private project with a disposable home, npm configuration and cache. It
+checks the installed launcher's version, then runs the ordinary rehearsal
+through `node_modules/.bin/vibe`; the new Application's npm install and the
+local Postgres download keep their normal network flow. Without `--npm`,
+`scripts/try-tool.sh` is unchanged.
+
 ## Try a local Application
 
 For the longer trial, supply an existing Postgres 18 `bin` directory
