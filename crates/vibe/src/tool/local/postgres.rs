@@ -1717,6 +1717,28 @@ mod tests {
         );
     }
 
+    /// A confirmed server that has not stopped may still use its files, so
+    /// its final `local-state` Ending keeps the usual removal advice out.
+    #[test]
+    fn a_confirmed_server_that_does_not_stop_omits_local_removal_advice() {
+        let problem = LocalProblem::DoesNotStop {
+            process: std::num::NonZeroI32::new(4242).expect("non-zero"),
+        };
+        let (code, done) = super::super::local_problem_failed(&problem, "vibe request").printed();
+        assert_eq!(code, 1, "expected exit code 1");
+        assert!(
+            done.text.contains("does not stop, even when killed")
+                && done.text.contains("run the command again in a moment"),
+            "expected the does-not-stop guidance, got {:?}",
+            done.text
+        );
+        assert!(
+            !done.text.to_lowercase().contains("remov"),
+            "expected the message to omit advice about removing .vibe/local/, got {:?}",
+            done.text
+        );
+    }
+
     /// The texts the hand-written `Display` gave (HEAD).
     #[test]
     fn unchecked_prints_what_it_printed() {
