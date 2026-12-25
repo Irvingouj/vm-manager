@@ -4,7 +4,7 @@
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
@@ -118,6 +118,15 @@ impl Finished {
     }
 }
 
+/// What a program run whose raw standard output was kept left behind.
+#[derive(Debug)]
+pub struct RawFinished {
+    /// `None` when it had to be killed at the timeout.
+    pub status: Option<ExitStatus>,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
 /// Runs `vibe` with these arguments until it exits by itself, killing it at
 /// [`EXIT_TIMEOUT`]. `VIBE_DATABASE_URL` is set to `database_url`, or unset
 /// when it is `None`, whatever the test's own environment holds.
@@ -143,32 +152,69 @@ pub fn run_to_exit(command: Command, timeout: Duration) -> Result<Finished, Stri
 
 /// As `run_to_exit`, with a fixture file as standard input.
 pub fn run_with_input(
-    mut command: Command,
+    command: Command,
     input: Stdio,
     timeout: Duration,
 ) -> Result<Finished, String> {
+    let (status, stdout, stderr) = run_with_drains(command, input, timeout, drain, drain)?;
+    Ok(Finished {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// As `run_with_input`, but keeps standard output as exact raw bytes and
+/// fails if it is larger than [`MAX_OUTPUT_BYTES`], draining the pipes to
+/// their ends and waiting for the child before returning.
+pub fn run_with_input_raw_stdout(
+    command: Command,
+    input: Stdio,
+    timeout: Duration,
+) -> Result<RawFinished, String> {
+    let (status, stdout, stderr) = run_with_drains(command, input, timeout, drain_raw, drain)?;
+    if stdout.exceeded {
+        return Err(format!(
+            "raw standard output exceeded the {MAX_OUTPUT_BYTES}-byte limit; refusing to truncate binary output"
+        ));
+    }
+    Ok(RawFinished {
+        status,
+        stdout: stdout.bytes,
+        stderr,
+    })
+}
+
+fn run_with_drains<O, E>(
+    mut command: Command,
+    input: Stdio,
+    timeout: Duration,
+    drain_stdout: impl FnOnce(ChildStdout) -> thread::JoinHandle<O>,
+    drain_stderr: impl FnOnce(ChildStderr) -> thread::JoinHandle<E>,
+) -> Result<(Option<ExitStatus>, O, E), String>
+where
+    O: Default + Send + 'static,
+    E: Default + Send + 'static,
+{
     let mut child = command
         .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot start {command:?}: {e}"))?;
-    let stdout = child.stdout.take().map(drain);
-    let stderr = child.stderr.take().map(drain);
+    let stdout = child.stdout.take().map(drain_stdout);
+    let stderr = child.stderr.take().map(drain_stderr);
     // The rig's memory cap, for as long as the program runs.
     let watch = crate::memory_cap::Watch::start(child.id());
     let status = wait_with_timeout(&mut child, timeout);
     drop(watch);
-    let collect = |reader: Option<thread::JoinHandle<String>>| {
-        reader
-            .map(|r| r.join().unwrap_or_default())
-            .unwrap_or_default()
-    };
-    Ok(Finished {
-        status,
-        stdout: collect(stdout),
-        stderr: collect(stderr),
-    })
+    let stdout = stdout
+        .map(|reader| reader.join().unwrap_or_default())
+        .unwrap_or_default();
+    let stderr = stderr
+        .map(|reader| reader.join().unwrap_or_default())
+        .unwrap_or_default();
+    Ok((status, stdout, stderr))
 }
 
 /// Waits for `child` to exit, at most `timeout`; kills it after that.
@@ -183,23 +229,49 @@ pub(crate) fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<
     ended.ok()
 }
 
-/// Reads a stream to its end on a thread, keeping at most
-/// [`MAX_OUTPUT_BYTES`] and discarding the rest so the writer never blocks.
-pub(crate) fn drain(mut stream: impl Read + Send + 'static) -> thread::JoinHandle<String> {
+#[derive(Default)]
+struct DrainedRaw {
+    bytes: Vec<u8>,
+    exceeded: bool,
+}
+
+/// Reads a stream to its end on a thread, keeping the first
+/// [`MAX_OUTPUT_BYTES`], noting whether more bytes followed, and discarding
+/// the rest so the writer never blocks.
+fn drain_with<T: Send + 'static>(
+    mut stream: impl Read + Send + 'static,
+    finish: impl FnOnce(Vec<u8>, bool) -> T + Send + 'static,
+) -> thread::JoinHandle<T> {
     thread::spawn(move || {
         let mut kept = Vec::new();
+        let mut exceeded = false;
         let mut chunk = [0_u8; 8192];
         loop {
             match stream.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let room = MAX_OUTPUT_BYTES.saturating_sub(kept.len());
+                    if n > room {
+                        exceeded = true;
+                    }
                     kept.extend_from_slice(chunk.get(..n.min(room)).unwrap_or_default());
                 }
             }
         }
+        finish(kept, exceeded)
+    })
+}
+
+/// Reads a stream to its end on a thread, keeping at most
+/// [`MAX_OUTPUT_BYTES`] and discarding the rest so the writer never blocks.
+pub(crate) fn drain(stream: impl Read + Send + 'static) -> thread::JoinHandle<String> {
+    drain_with(stream, |kept, _| {
         String::from_utf8_lossy(&kept).into_owned()
     })
+}
+
+fn drain_raw(stream: impl Read + Send + 'static) -> thread::JoinHandle<DrainedRaw> {
+    drain_with(stream, |bytes, exceeded| DrainedRaw { bytes, exceeded })
 }
 
 /// How long `cp` may take to write one program of the harness's.

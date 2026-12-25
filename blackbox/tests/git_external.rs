@@ -4,12 +4,11 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use blackbox::admin::{self, create_when_free, delete, expire_and_restart, platform_sql, restore};
-use blackbox::connection::masked;
 use blackbox::deploy::{
     BUILDERS, DEPLOY_TIMEOUT, DataLossAtDeploy, commit_all, deploy_project, git, git_binary,
     git_ok, hand_written, head, notes_project, signed_in, versions_of,
@@ -71,15 +70,12 @@ fn backend(root: &Path, request: &Seen) -> Reply {
     {
         return Reply::new(413);
     }
-    // The script lock serializes these scratch files. Origin keeps at most
-    // 1 MiB per body. Read Git's CGI output as raw bytes so binary pack data
-    // in an upload-pack response is never decoded as UTF-8.
+    // Origin keeps at most 1 MiB per body; a larger body is refused above.
+    // The script lock serializes this one scratch file. Read Git's CGI output
+    // through the harness's bounded raw-byte runner so binary pack data in an
+    // upload-pack response is never decoded as UTF-8 or truncated silently.
     let input = root.join("rpc");
     fs::write(&input, &request.body_head).unwrap();
-    let output = root.join("rpc.stdout");
-    let errors = root.join("rpc.stderr");
-    let stdout = fs::File::create(&output).unwrap();
-    let stderr = fs::File::create(&errors).unwrap();
     let mut cgi = Command::new(git_binary());
     cgi.env_clear()
         .current_dir(root)
@@ -98,32 +94,18 @@ fn backend(root: &Path, request: &Seen) -> Reply {
             "CONTENT_TYPE",
             request.header("content-type").unwrap_or_default(),
         )
-        .env("CONTENT_LENGTH", request.body_len.to_string())
-        .stdin(Stdio::from(fs::File::open(&input).unwrap()))
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr));
-    let mut child = cgi
-        .spawn()
-        .unwrap_or_else(|error| panic!("cannot start git http-backend: {error}"));
-    let watch = blackbox::memory_cap::Watch::start(child.id());
-    let status =
-        blackbox::wait::within(WAIT, Duration::from_millis(20), || match child.try_wait() {
-            Ok(Some(status)) => Ok(status),
-            Ok(None) => Err("git http-backend is still running".to_owned()),
-            Err(error) => Err(format!("cannot wait for git http-backend: {error}")),
-        });
-    let status = match status {
-        Ok(status) => status,
-        Err(seen) => {
-            let _killed = child.kill();
-            let _waited = child.wait();
-            panic!("git http-backend did not end within {WAIT:?}: {seen}");
-        }
-    };
-    drop(watch);
-    let stderr_text = String::from_utf8_lossy(&fs::read(&errors).unwrap()).into_owned();
-    assert!(status.success(), "{stderr_text}");
-    let stdout = fs::read(&output).unwrap();
+        .env("CONTENT_LENGTH", request.body_len.to_string());
+    let result = blackbox::program::run_with_input_raw_stdout(
+        cgi,
+        fs::File::open(&input).unwrap().into(),
+        WAIT,
+    )
+    .unwrap_or_else(|error| panic!("cannot run git http-backend: {error}"));
+    assert!(
+        result.status.is_some_and(|status| status.success()),
+        "git http-backend exited unsuccessfully"
+    );
+    let stdout = result.stdout;
     let split = stdout
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -135,6 +117,11 @@ fn backend(root: &Path, request: &Seen) -> Reply {
         .find_map(|line| line.strip_prefix("Content-Type: "))
         .unwrap();
     Reply::ok(body).header("content-type", mime)
+}
+
+struct CredentialOutput<'a> {
+    stdout: &'a str,
+    stderr: &'a str,
 }
 
 struct Remote {
@@ -272,83 +259,59 @@ impl Remote {
         );
     }
 
-    fn check_transport_credentials(&self, platform: &str) {
+    fn check_credentials(
+        &self,
+        vm: &Vm,
+        machine: &Machine,
+        repos: &[&Path],
+        outputs: &[CredentialOutput<'_>],
+        extra: &[&str],
+    ) {
+        let platform = machine.kept_credential(vm);
         for connection in self.front.connections() {
             assert_eq!(connection.received_bytes, connection.received.len());
-            assert!(!String::from_utf8_lossy(&connection.received).contains(platform));
+            assert!(
+                !String::from_utf8_lossy(&connection.received).contains(&platform),
+                "platform credential leaked in front TLS bytes"
+            );
         }
         for request in self.origin.requests() {
-            assert!(request.header_all("authorization") == [format!("Bearer {TOKEN}")]);
-            assert!(request.header("cookie").is_none());
+            assert!(
+                request.header_all("authorization") == [format!("Bearer {TOKEN}")],
+                "external request did not carry the fixture bearer"
+            );
+            assert!(
+                request.header("cookie").is_none(),
+                "external request carried a cookie"
+            );
             for (name, value) in &request.headers {
                 assert!(
-                    !value.contains(platform),
+                    !value.contains(&platform),
                     "platform credential leaked in external request header {name}"
                 );
             }
         }
-    }
-
-    fn check_no_credentials(&self, platform: &str, texts: &[&str]) {
+        let lines = format!("{:?}", vm.lines());
+        let recorded_args =
+            fs::read_to_string(Path::new(vm.options().env_value("HOME").unwrap()).join("args"))
+                .unwrap_or_default();
+        let configs: Vec<String> = repos
+            .iter()
+            .map(|dir| git_ok(dir, &["config", "--local", "--list"]))
+            .collect();
+        let mut texts: Vec<&str> = vec![&lines, &recorded_args];
+        texts.extend(configs.iter().map(String::as_str));
+        for output in outputs {
+            texts.push(output.stdout);
+            texts.push(output.stderr);
+        }
+        texts.extend_from_slice(extra);
         for text in texts {
             assert!(
-                !text.contains(TOKEN) && !text.contains(platform),
+                !text.contains(TOKEN) && !text.contains(&platform),
                 "credential leaked"
             );
         }
-    }
-
-    fn check_credentials(&self, vm: &Vm, machine: &Machine, dir: &Path, run: &Run) {
-        let platform = machine.kept_credential(vm);
-        self.check_transport_credentials(&platform);
-        let lines = format!("{:?}", vm.lines());
-        let dir_config = git_ok(dir, &["config", "--local", "--list"]);
-        let bare_config = git_ok(&self.bare, &["config", "--local", "--list"]);
-        let recorded_args =
-            fs::read_to_string(Path::new(vm.options().env_value("HOME").unwrap()).join("args"))
-                .unwrap_or_default();
-        self.check_no_credentials(
-            &platform,
-            &[
-                &run.stdout,
-                &run.stderr,
-                &lines,
-                &dir_config,
-                &bare_config,
-                &recorded_args,
-            ],
-        );
-    }
-
-    fn check_fetch_credentials(
-        &self,
-        vm: &Vm,
-        machine: &Machine,
-        fetch_dir: &Path,
-        result: &Finished,
-        argv: &[String],
-    ) {
-        let platform = machine.kept_credential(vm);
-        self.check_transport_credentials(&platform);
-        let lines = format!("{:?}", vm.lines());
-        let fetch_config = git_ok(fetch_dir, &["config", "--local", "--list"]);
-        let bare_config = git_ok(&self.bare, &["config", "--local", "--list"]);
-        let recorded_args =
-            fs::read_to_string(Path::new(vm.options().env_value("HOME").unwrap()).join("args"))
-                .unwrap_or_default();
-        let argv = argv.join("\n");
-        self.check_no_credentials(
-            &platform,
-            &[
-                &result.stdout,
-                &result.stderr,
-                &lines,
-                &fetch_config,
-                &bare_config,
-                &recorded_args,
-                &argv,
-            ],
-        );
     }
 
     fn installation(&self) -> Vm {
@@ -417,8 +380,16 @@ impl<'a> Builder<'a> {
             ],
             DEPLOY_TIMEOUT,
         );
-        self.remote
-            .check_credentials(self.vm, &self.machine, self.dir, &run);
+        self.remote.check_credentials(
+            self.vm,
+            &self.machine,
+            &[self.dir],
+            &[CredentialOutput {
+                stdout: &run.stdout,
+                stderr: &run.stderr,
+            }],
+            &[],
+        );
         run
     }
 
@@ -449,8 +420,16 @@ impl<'a> Builder<'a> {
 
     fn pushes(&self) -> Value {
         let run = self.machine.run(&["pushes", APP, "--json"]);
-        self.remote
-            .check_credentials(self.vm, &self.machine, self.dir, &run);
+        self.remote.check_credentials(
+            self.vm,
+            &self.machine,
+            &[self.dir],
+            &[CredentialOutput {
+                stdout: &run.stdout,
+                stderr: &run.stderr,
+            }],
+            &[],
+        );
         run.ok_json()["pushes"].clone()
     }
 }
@@ -460,6 +439,224 @@ fn refused(run: &Run) -> String {
     let message = run.json()["error"]["message"].as_str().unwrap().to_owned();
     assert!(!message.is_empty());
     message
+}
+
+fn object_ids(dir: &Path) -> BTreeSet<String> {
+    git_ok(
+        dir,
+        &[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname)",
+        ],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
+fn reachable_objects(dir: &Path, commit: &str) -> BTreeSet<String> {
+    git_ok(dir, &["rev-list", "--objects", "--no-object-names", commit])
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+struct VersionSource {
+    repository: String,
+    ref_name: String,
+}
+
+fn recorded_version_source(vm: &Vm, remote: &Remote, selected: &str) -> VersionSource {
+    let version = vm
+        .api_as(&dana().in_groups(&[BUILDERS]))
+        .get_version(APP, 1)
+        .expect_status(200)
+        .json();
+    assert_eq!(version["git_commit"], selected);
+    let source = &version["source"];
+    assert_eq!(source["status"], "external");
+    let repository = source["repository"]
+        .as_str()
+        .expect("expected the Version's recorded external repository")
+        .to_owned();
+    let ref_name = source["ref"]
+        .as_str()
+        .expect("expected the Version's recorded external ref")
+        .to_owned();
+    assert_eq!(repository, remote.url);
+    assert_eq!(ref_name, reference(selected));
+    VersionSource {
+        repository,
+        ref_name,
+    }
+}
+
+struct FetchOutcome {
+    dir: PathBuf,
+    result: Finished,
+    argv: Vec<String>,
+}
+
+fn fetch_recorded_source(
+    machine: &Machine,
+    vm: &Vm,
+    remote: &Remote,
+    source: &VersionSource,
+) -> FetchOutcome {
+    let fetch_dir = machine.root().join("recorded-source-fetch");
+    fs::create_dir_all(&fetch_dir)
+        .unwrap_or_else(|error| panic!("cannot make fetch repository folder: {error}"));
+    git_ok(&fetch_dir, &["init", "-q", "-b", "main"]);
+    assert_eq!(
+        git_ok(&fetch_dir, &["for-each-ref", "--format=%(refname)"]).trim(),
+        ""
+    );
+    assert!(object_ids(&fetch_dir).is_empty());
+
+    let platform = machine.kept_credential(vm);
+    let mut fetch = git_client(&fetch_dir);
+    fetch
+        .env("GIT_ALLOW_PROTOCOL", "https")
+        .env("GIT_SSL_CAINFO", remote.files.dir().join("ca.pem"))
+        .env("FIXTURE_HEADER", format!("Authorization: Bearer {TOKEN}"))
+        .args([
+            "fetch",
+            "--no-tags",
+            source.repository.as_str(),
+            source.ref_name.as_str(),
+        ]);
+    let argv: Vec<String> = fetch
+        .get_args()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        argv.iter().all(|argument| {
+            !argument.contains(TOKEN)
+                && !argument.contains(&platform)
+                && !argument.contains("Authorization")
+        }),
+        "expected no credential or Authorization header in fetch arguments"
+    );
+    assert!(
+        fetch
+            .get_envs()
+            .all(|(name, _)| !name.to_string_lossy().starts_with("VIBE_")),
+        "expected the fresh fetch Git process to carry no installation environment"
+    );
+    let result = run_to_exit(fetch, WAIT)
+        .unwrap_or_else(|problem| panic!("cannot start Git fetch: {problem}"));
+    assert!(
+        result.status.is_some_and(|status| status.success()),
+        "expected the fresh Smart HTTPS fetch of the recorded external source to succeed"
+    );
+    FetchOutcome {
+        dir: fetch_dir,
+        result,
+        argv,
+    }
+}
+
+fn verify_fetch_requests(remote: &Remote, from: usize) {
+    remote.origin.wait_settled(WAIT);
+    let requests = remote.origin.requests();
+    let fetched = &requests[from..];
+    let discovery = fetched
+        .iter()
+        .position(|request| {
+            request.method == "GET"
+                && request.target == "/team/board.git/info/refs?service=git-upload-pack"
+        })
+        .expect("expected upload-pack discovery during the fresh fetch");
+    let upload = fetched
+        .iter()
+        .position(|request| {
+            request.method == "POST" && request.target == "/team/board.git/git-upload-pack"
+        })
+        .expect("expected the fresh fetch to POST /team/board.git/git-upload-pack");
+    assert!(
+        discovery < upload,
+        "expected upload-pack discovery before the upload-pack POST"
+    );
+    assert!(
+        fetched[upload].header("content-type") == Some("application/x-git-upload-pack-request"),
+        "expected the fresh fetch upload-pack POST to carry the upload-pack content type"
+    );
+}
+
+fn validate_fetched_history(
+    fetch_dir: &Path,
+    project_dir: &Path,
+    selected: &str,
+    parent: &str,
+    other: &str,
+) {
+    let fetched_commit = git_ok(fetch_dir, &["rev-parse", "FETCH_HEAD^{commit}"])
+        .trim()
+        .to_owned();
+    assert_eq!(fetched_commit, selected);
+    let fetched_tree = git_ok(
+        fetch_dir,
+        &["rev-parse", &format!("{fetched_commit}^{{tree}}")],
+    )
+    .trim()
+    .to_owned();
+    let project_tree = git_ok(project_dir, &["rev-parse", &format!("{selected}^{{tree}}")])
+        .trim()
+        .to_owned();
+    assert_eq!(fetched_tree, project_tree);
+    assert_eq!(
+        git_ok(fetch_dir, &["rev-parse", &format!("{fetched_commit}^")]).trim(),
+        parent
+    );
+    assert_eq!(
+        git_ok(fetch_dir, &["show", &format!("{parent}:deleted")]),
+        "earlier"
+    );
+    git_ok(fetch_dir, &["fsck", "--full", "--strict"]);
+    let expected = reachable_objects(project_dir, selected);
+    assert!(
+        !expected.contains(other),
+        "expected the unrelated orphan commit not to be reachable from the approved commit"
+    );
+    let fetched = object_ids(fetch_dir);
+    assert_eq!(
+        fetched, expected,
+        "expected the fetched repository to hold exactly the objects reachable from the approved commit"
+    );
+}
+
+struct RemoteState {
+    refs: String,
+    objects: BTreeSet<String>,
+}
+
+impl RemoteState {
+    fn capture(remote: &Remote, selected: &str) -> Self {
+        let refs = remote.refs();
+        assert_eq!(
+            refs,
+            format!("{selected} {}\n", reference(selected)),
+            "expected only the approved ref before the fresh fetch"
+        );
+        Self {
+            refs,
+            objects: object_ids(&remote.bare),
+        }
+    }
+
+    fn assert_unchanged(&self, remote: &Remote) {
+        assert_eq!(
+            remote.refs(),
+            self.refs,
+            "expected the fresh fetch not to change the remote refs"
+        );
+        assert_eq!(
+            object_ids(&remote.bare),
+            self.objects,
+            "expected the fresh fetch not to change the remote objects"
+        );
+    }
 }
 
 #[test]
@@ -567,177 +764,30 @@ fn only_the_approved_history_is_pushed_and_the_version_keeps_its_destination() {
 
     // A fresh Git client authorized only by the external host fetches the
     // Version's recorded external source into an empty repository.
-    let version = vm
-        .api_as(&dana().in_groups(&[BUILDERS]))
-        .get_version(APP, 1)
-        .expect_status(200)
-        .json();
-    assert_eq!(version["git_commit"], selected);
-    let source = &version["source"];
-    assert_eq!(source["status"], "external");
-    let recorded_repository = source["repository"]
-        .as_str()
-        .expect("expected the Version's recorded external repository");
-    let recorded_ref = source["ref"]
-        .as_str()
-        .expect("expected the Version's recorded external ref");
-    assert_eq!(recorded_repository, remote.url);
-    assert_eq!(recorded_ref, reference(&selected));
-
-    let object_ids = |dir: &Path| -> BTreeSet<String> {
-        git_ok(
-            dir,
-            &[
-                "cat-file",
-                "--batch-all-objects",
-                "--batch-check=%(objectname)",
-            ],
-        )
-        .lines()
-        .map(str::to_owned)
-        .collect()
-    };
-    let expected_objects: BTreeSet<String> = git_ok(
-        &project.dir,
-        &["rev-list", "--objects", "--no-object-names", &selected],
-    )
-    .lines()
-    .map(str::to_owned)
-    .collect();
-    assert!(!expected_objects.contains(&other));
+    let source = recorded_version_source(&vm, &remote, &selected);
     remote.origin.wait_settled(WAIT);
-    let remote_refs_before = remote.refs();
-    assert_eq!(
-        remote_refs_before,
-        format!("{selected} {}\n", reference(&selected))
-    );
-    let remote_objects_before = object_ids(&remote.bare);
+    let remote_state = RemoteState::capture(&remote, &selected);
     let requests_before = remote.origin.requests().len();
     let accepted_before = remote.front.accepted();
-
-    let fetch_dir = builder.machine.root().join("recorded-source-fetch");
-    fs::create_dir_all(&fetch_dir)
-        .unwrap_or_else(|error| panic!("cannot make fetch repository folder: {error}"));
-    git_ok(&fetch_dir, &["init", "-q", "-b", "main"]);
-    assert_eq!(
-        git_ok(&fetch_dir, &["for-each-ref", "--format=%(refname)"]).trim(),
-        ""
-    );
-    assert!(object_ids(&fetch_dir).is_empty());
-
-    let platform = builder.machine.kept_credential(&vm);
-    let mut fetch = git_client(&fetch_dir);
-    fetch
-        .env("GIT_ALLOW_PROTOCOL", "https")
-        .env("GIT_SSL_CAINFO", remote.files.dir().join("ca.pem"))
-        .env("FIXTURE_HEADER", format!("Authorization: Bearer {TOKEN}"))
-        .args(["fetch", "--no-tags", recorded_repository, recorded_ref]);
-    let fetch_argv: Vec<String> = fetch
-        .get_args()
-        .map(|argument| argument.to_string_lossy().into_owned())
-        .collect();
+    let fetched = fetch_recorded_source(&builder.machine, &vm, &remote, &source);
     assert!(
-        fetch_argv.iter().all(|argument| {
-            !argument.contains(TOKEN)
-                && !argument.contains(&platform)
-                && !argument.contains("Authorization")
-        }),
-        "expected no credential or Authorization header in fetch arguments"
+        remote.front.accepted() > accepted_before,
+        "expected the fresh fetch to open a TLS connection to the external host"
     );
-    assert!(
-        fetch
-            .get_envs()
-            .all(|(name, _)| !name.to_string_lossy().starts_with("VIBE_")),
-        "expected the fresh fetch Git process to carry no installation environment"
-    );
-    let secrets = [TOKEN, platform.as_str()];
-    let fetch_result = run_to_exit(fetch, WAIT)
-        .unwrap_or_else(|problem| panic!("cannot start Git fetch: {problem}"));
-    assert!(
-        fetch_result.status.is_some_and(|status| status.success()),
-        "expected the fresh Smart HTTPS fetch of the recorded external source to succeed\nstdout:\n{}\nstderr:\n{}",
-        masked(&fetch_result.stdout, &secrets),
-        masked(&fetch_result.stderr, &secrets)
-    );
-    assert!(remote.front.accepted() > accepted_before);
-
-    remote.origin.wait_settled(WAIT);
-    let requests = remote.origin.requests();
-    let fetched_requests = &requests[requests_before..];
-    let discovery = fetched_requests
-        .iter()
-        .position(|request| {
-            request.method == "GET"
-                && request.target == "/team/board.git/info/refs?service=git-upload-pack"
-        })
-        .expect("expected upload-pack discovery during the fresh fetch");
-    let upload = fetched_requests
-        .iter()
-        .position(|request| {
-            request.method == "POST" && request.target == "/team/board.git/git-upload-pack"
-        })
-        .expect("expected the fresh fetch to POST /team/board.git/git-upload-pack");
-    assert!(discovery < upload);
-    assert_eq!(
-        fetched_requests[upload].header("content-type"),
-        Some("application/x-git-upload-pack-request")
-    );
-    for request in fetched_requests {
-        assert_eq!(
-            request.header_all("authorization"),
-            [format!("Bearer {TOKEN}")]
-        );
-        assert!(request.header("cookie").is_none());
-        for (name, value) in &request.headers {
-            assert!(
-                !value.contains(&platform),
-                "platform credential leaked in external fetch header {name}"
-            );
-        }
-    }
-    remote.check_fetch_credentials(
+    verify_fetch_requests(&remote, requests_before);
+    let fetch_argv = fetched.argv.join("\n");
+    remote.check_credentials(
         &vm,
         &builder.machine,
-        &fetch_dir,
-        &fetch_result,
-        &fetch_argv,
+        &[fetched.dir.as_path()],
+        &[CredentialOutput {
+            stdout: &fetched.result.stdout,
+            stderr: &fetched.result.stderr,
+        }],
+        &[&fetch_argv],
     );
-
-    let fetched_commit = git_ok(&fetch_dir, &["rev-parse", "FETCH_HEAD^{commit}"])
-        .trim()
-        .to_owned();
-    assert_eq!(fetched_commit, selected);
-    let fetched_tree = git_ok(
-        &fetch_dir,
-        &["rev-parse", &format!("{fetched_commit}^{{tree}}")],
-    )
-    .trim()
-    .to_owned();
-    let project_tree = git_ok(
-        &project.dir,
-        &["rev-parse", &format!("{selected}^{{tree}}")],
-    )
-    .trim()
-    .to_owned();
-    assert_eq!(fetched_tree, project_tree);
-    assert_eq!(
-        git_ok(&fetch_dir, &["rev-parse", &format!("{fetched_commit}^")]).trim(),
-        parent
-    );
-    assert_eq!(
-        git_ok(&fetch_dir, &["show", &format!("{parent}:deleted")]),
-        "earlier"
-    );
-    git_ok(&fetch_dir, &["fsck", "--full", "--strict"]);
-    let fetched_objects = object_ids(&fetch_dir);
-    assert_eq!(fetched_objects, expected_objects);
-    assert!(!fetched_objects.contains(&other));
-    assert_eq!(remote.refs(), remote_refs_before);
-    assert_eq!(object_ids(&remote.bare), remote_objects_before);
-    assert_eq!(
-        remote.refs(),
-        format!("{selected} {}\n", reference(&selected))
-    );
+    validate_fetched_history(&fetched.dir, &project.dir, &selected, &parent, &other);
+    remote_state.assert_unchanged(&remote);
 }
 
 #[test]
