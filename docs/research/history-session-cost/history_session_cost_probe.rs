@@ -323,29 +323,25 @@ impl Outputs {
         writeln!(self.product, "{}", cols.join(",")).unwrap();
     }
 
-    fn admin_row(
-        &mut self,
-        extra: usize,
-        target: AdminTarget,
-        mode: Mode,
-        round: i64,
-        pos: i64,
-        combo_index: usize,
-        admin_pid: &str,
-        call_index: i64,
-        calls_before: i64,
-        calls_after: i64,
-        time_before_ms: f64,
-        time_after_ms: f64,
-        dc: i64,
-        dt: f64,
-        call_us: f64,
-    ) {
+    fn admin_row(&mut self, block: &AdminBlock<'_>, call: &AdminCallObservation) {
         writeln!(
             self.admin,
-            "admin,{extra},{},{},{round},{pos},{combo_index},{admin_pid},{call_index},{calls_before},{calls_after},{time_before_ms:.6},{time_after_ms:.6},{dc},{dt:.6},{call_us:.4}",
-            target.name(),
-            mode.name()
+            "admin,{extra},{target},{mode},{round},{pos},{combo_index},{admin_pid},{call_index},{calls_before},{calls_after},{time_before_ms:.6},{time_after_ms:.6},{calls_delta},{time_delta_ms:.6},{call_us:.4}",
+            extra = block.extra,
+            target = block.target.name(),
+            mode = block.mode.name(),
+            round = block.round,
+            pos = block.pos,
+            combo_index = block.combo_index,
+            admin_pid = block.admin_pid,
+            call_index = call.call_index,
+            calls_before = call.calls_before,
+            calls_after = call.calls_after,
+            time_before_ms = call.time_before_ms,
+            time_after_ms = call.time_after_ms,
+            calls_delta = call.calls_delta,
+            time_delta_ms = call.time_delta_ms,
+            call_us = call.call_us,
         )
         .unwrap();
     }
@@ -515,6 +511,27 @@ impl Mode {
             Self::DiscardAll => "discard_all",
         }
     }
+}
+
+struct AdminBlock<'a> {
+    extra: usize,
+    target: AdminTarget,
+    mode: Mode,
+    round: i64,
+    pos: i64,
+    combo_index: usize,
+    admin_pid: &'a str,
+}
+
+struct AdminCallObservation {
+    call_index: i64,
+    calls_before: i64,
+    calls_after: i64,
+    time_before_ms: f64,
+    time_after_ms: f64,
+    calls_delta: i64,
+    time_delta_ms: f64,
+    call_us: f64,
 }
 
 struct AdminTally {
@@ -757,54 +774,42 @@ fn reset_after_commit(admin: &Sql, mode: Mode) {
     }
 }
 
-fn measure_admin_transaction(
-    out: &mut Outputs,
-    admin: &Sql,
-    extra: usize,
-    target: AdminTarget,
-    mode: Mode,
-    round: i64,
-    pos: i64,
-    combo_index: usize,
-    admin_pid: &str,
-) {
+fn measure_admin_transaction(out: &mut Outputs, admin: &Sql, block: &AdminBlock<'_>) {
     admin.batch("BEGIN");
-    let (mut prev_calls, mut prev_time) = target_stats(admin, target);
+    let (mut prev_calls, mut prev_time) = target_stats(admin, block.target);
     for call_index in 1i64..=3 {
-        call_target(admin, target);
-        let (calls, time) = target_stats(admin, target);
+        call_target(admin, block.target);
+        let (calls, time) = target_stats(admin, block.target);
         let dc = calls - prev_calls;
         let dt = time - prev_time;
         assert_eq!(
             dc, 1,
-            "admin {target:?} {mode:?} round {round} call {call_index}: calls delta {dc}"
+            "admin {:?} {:?} round {} call {call_index}: calls delta {dc}",
+            block.target, block.mode, block.round
         );
         assert!(
             dt.is_finite() && dt >= 0.0,
-            "admin {target:?} {mode:?} round {round} call {call_index}: invalid time delta {dt}"
+            "admin {:?} {:?} round {} call {call_index}: invalid time delta {dt}",
+            block.target,
+            block.mode,
+            block.round
         );
         let call_us = dt * 1000.0;
         assert!(
             call_us.is_finite() && call_us >= 0.0,
             "admin call_us must be finite and non-negative"
         );
-        out.admin_row(
-            extra,
-            target,
-            mode,
-            round,
-            pos,
-            combo_index,
-            admin_pid,
+        let call = AdminCallObservation {
             call_index,
-            prev_calls,
-            calls,
-            prev_time,
-            time,
-            dc,
-            dt,
+            calls_before: prev_calls,
+            calls_after: calls,
+            time_before_ms: prev_time,
+            time_after_ms: time,
+            calls_delta: dc,
+            time_delta_ms: dt,
             call_us,
-        );
+        };
+        out.admin_row(block, &call);
         prev_calls = calls;
         prev_time = time;
     }
@@ -843,9 +848,18 @@ fn run_admin_blocks(out: &mut Outputs, admin: &Sql, admin_pid: &str, extra: usiz
             .unwrap();
             previous_mode = mode.name();
 
-            warm_target(admin, target);
-            reset_after_commit(admin, mode);
-            if matches!(mode, Mode::DiscardAll) {
+            let block = AdminBlock {
+                extra,
+                target,
+                mode,
+                round,
+                pos,
+                combo_index,
+                admin_pid,
+            };
+            warm_target(admin, block.target);
+            reset_after_commit(admin, block.mode);
+            if matches!(block.mode, Mode::DiscardAll) {
                 tally.discard_all_blocks += 1;
             }
             tally.separate_after_commit += 1;
@@ -857,17 +871,7 @@ fn run_admin_blocks(out: &mut Outputs, admin: &Sql, admin_pid: &str, extra: usiz
             }
             assert_eq!(pid_after_mode, admin_pid, "admin backend pid changed");
 
-            measure_admin_transaction(
-                out,
-                admin,
-                extra,
-                target,
-                mode,
-                round,
-                pos,
-                combo_index,
-                admin_pid,
-            );
+            measure_admin_transaction(out, admin, &block);
             let pid_after = admin
                 .value("SELECT pg_catalog.pg_backend_pid()::text")
                 .unwrap();
