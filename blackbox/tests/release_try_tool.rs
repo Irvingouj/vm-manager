@@ -194,6 +194,10 @@ fn rehearsal_program(version: &str, body: &str) -> String {
         r#"#!/bin/bash
 VERSION={version}
 advance() {{
+    if [ ! -r "$TRACE/ms" ]; then
+        echo 'fixture: missing ms file' >&2
+        return 1
+    fi
     read -r ms < "$TRACE/ms"
     awk -v ms="$ms" -v secs="$1" 'BEGIN {{printf "%.0f\n", ms + secs * 1000}}' > "$TRACE/ms"
 }}
@@ -220,8 +224,12 @@ fi"#;
 
 const FAKE_CURL: &str = r#"for i in {1..100}; do [[ -f $TRACE/started ]] && break; /bin/sleep .01; done
 [[ -f $TRACE/started ]] || exit 1
+if [ ! -r "$TRACE/case" ] || [ ! -r "$TRACE/ms" ]; then
+    echo 'curl fixture: missing case or ms file' >&2
+    exit 1
+fi
 echo probe >> "$TRACE/events"
-scenario=$(cat "$TRACE/case")
+scenario=$(<"$TRACE/case")
 case "$scenario" in
     ready) exit 0 ;;
     slow) [ "$(grep -c probe "$TRACE/events")" -lt 3 ] || exit 0 ;;
@@ -270,7 +278,11 @@ case "${{1:-}}" in
     --version)
         case "$self" in
             *node_modules/@vibe-local/*)
-                if [ "$(/usr/bin/cat "$trace/mismatch" 2>/dev/null || echo no)" = yes ]; then
+                mismatch=no
+                if [ -r "$trace/mismatch" ]; then
+                    IFS= read -r mismatch < "$trace/mismatch" || mismatch=no
+                fi
+                if [ "$mismatch" = yes ]; then
                     printf 'served\n' >> "$trace/mismatch_served"
                     echo 'vibe 0.0.0-blackbox'
                     exit 0
@@ -292,7 +304,12 @@ case "${{1:-}}" in
         trap 'exit' TERM
         echo server-diagnostic >&2
         touch "$trace/started"
-        [ "$(/usr/bin/cat "$trace/case" 2>/dev/null)" != exit ] || exit 1
+        if [ ! -r "$trace/case" ]; then
+            echo 'vibe fixture: missing case file' >&2
+            exit 1
+        fi
+        case_mode=$(<"$trace/case")
+        [ "$case_mode" != exit ] || exit 1
         for i in {{1..1500}}; do /bin/sleep .02; done ;;
     sign-in|check) echo "$1" >> "$trace/events" ;;
 esac
@@ -318,7 +335,13 @@ fn readiness(case: &str, failure: Option<&str>) {
         (
             "node",
             r#"case "$*" in
-                *process.hrtime.bigint*) cat "$TRACE/ms" ;;
+                *process.hrtime.bigint*)
+                    if [ ! -r "$TRACE/ms" ]; then
+                        echo 'node fixture: missing ms file' >&2
+                        exit 1
+                    fi
+                    ms=$(<"$TRACE/ms")
+                    printf '%s\n' "$ms" ;;
                 *) echo port >> "$TRACE/ports"; echo $((32123 + $(wc -l < "$TRACE/ports"))) ;;
             esac"#,
         ),

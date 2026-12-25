@@ -23,6 +23,7 @@ const SENTINEL_NPMRC: &str = "registry=http://registry.example.invalid/\n//regis
 enum NpmScenario {
     Working,
     MissingLicences,
+    MissingMode,
     InstallFailure,
     VersionMismatch,
     InstallDirCdFailure,
@@ -184,12 +185,16 @@ fn write_npm_fixture(machine: &Machine, sentinels: &NpmSentinels, scenario: NpmS
         _ => "no\n",
     };
     fs::write(machine.dir("calls/mismatch"), mismatch).unwrap();
-    let npm_mode = match scenario {
-        NpmScenario::InstallFailure => "fail-install\n",
-        NpmScenario::InstallDirCdFailure => "cd-failure\n",
-        _ => "working\n",
-    };
-    fs::write(machine.dir("calls/npm_mode"), npm_mode).unwrap();
+    match scenario {
+        NpmScenario::MissingMode => {}
+        NpmScenario::InstallFailure => {
+            fs::write(machine.dir("calls/npm_mode"), "fail-install\n").unwrap()
+        }
+        NpmScenario::InstallDirCdFailure => {
+            fs::write(machine.dir("calls/npm_mode"), "cd-failure\n").unwrap()
+        }
+        _ => fs::write(machine.dir("calls/npm_mode"), "working\n").unwrap(),
+    }
     if matches!(scenario, NpmScenario::InstallDirCdFailure) {
         write_cd_failure_bash_env(machine);
     }
@@ -209,7 +214,19 @@ fn write_npm_fixture(machine: &Machine, sentinels: &NpmSentinels, scenario: NpmS
 set -u
 trace={trace}
 events="$trace/npm_events"
-mode=$(/usr/bin/cat "$trace/npm_mode" 2>/dev/null || echo working)
+if [ ! -r "$trace/npm_mode" ]; then
+    printf 'scenario-missing\n' >> "$events" 2>/dev/null || true
+    echo 'npm wrapper: missing scenario file' >&2
+    exit 27
+fi
+IFS= read -r mode < "$trace/npm_mode" || mode=""
+case "$mode" in
+    working|fail-install|cd-failure) ;;
+    *)
+        printf 'scenario-invalid\n' >> "$events" 2>/dev/null || true
+        echo 'npm wrapper: invalid scenario file' >&2
+        exit 27 ;;
+esac
 is_project=no
 dir="$PWD"
 while :; do
@@ -297,7 +314,12 @@ exec {real_npm} "$@"
         r#"#!/bin/bash
 trace={trace}
 if [ "$*" = '-p (process.hrtime.bigint() / 1000000n).toString()' ]; then
-    /usr/bin/cat "$trace/ms"
+    if [ ! -r "$trace/ms" ]; then
+        echo 'node fixture: missing ms file' >&2
+        exit 1
+    fi
+    ms=$(<"$trace/ms")
+    printf '%s\n' "$ms"
     exit 0
 fi
 if [ "$*" = '-e const s = require("net").createServer(); s.listen(0, "127.0.0.1", () => {{ console.log(s.address().port); s.close(); }});' ]; then
@@ -695,6 +717,23 @@ fn failed_private_install_directory_cd_does_not_run_npm_in_repository() {
         !npm_events.iter().any(|event| event == "isolation-failed"),
         "expected the packing step not to fail its isolation checks\n{}",
         case.ran.describe()
+    );
+
+    let missing = run_case(NpmScenario::MissingMode);
+    let missing_events = missing.machine.calls("npm_events");
+    assert!(
+        missing_events
+            .iter()
+            .any(|event| event == "scenario-missing"),
+        "expected a missing npm_mode file to fail explicitly, events were {missing_events:?}\n{}",
+        missing.ran.describe()
+    );
+    assert!(
+        missing_events
+            .iter()
+            .all(|event| event != "pack" && !event.starts_with("install")),
+        "expected a missing npm_mode file to stop before any real npm ran, events were {missing_events:?}\n{}",
+        missing.ran.describe()
     );
 }
 
