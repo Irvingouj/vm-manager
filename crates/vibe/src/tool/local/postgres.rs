@@ -762,12 +762,14 @@ impl Local {
     ///   and the run goes on. On other platforms invalid-text files are left
     ///   alone as before.
     /// - **Unauthenticated** (Linux): a live positive process working in this
-    ///   project's data folder whose server cannot be authenticated, or
-    ///   cannot be tried because the state is unreadable, the port is missing
-    ///   or later lines are not UTF-8. No network probe and no signal: the
-    ///   process, file, data and state are left as they are, and
-    ///   [`LocalProblem::RunningAndNotOurs`] refuses the run. A matching
-    ///   working folder is never authority to signal a process.
+    ///   project's data folder when the server cannot be authenticated. With
+    ///   a readable state and a valid port the existing attempt has already
+    ///   answered `Answer::NotOurs`; without readable state, a valid port or
+    ///   UTF-8 later lines it was not tried and no connection is opened.
+    ///   Nothing is signalled: the process, file, data and state are left as
+    ///   they are, and `LocalProblem::RunningAndNotOurs` refuses the run. A
+    ///   matching working folder says only where the process works, never
+    ///   that it is a Postgres or that it may be signalled.
     /// - **Confirmed**: only a readable state and valid port, whose server
     ///   answers `Answer::Ours`, take the existing stop and signal path.
     ///
@@ -832,9 +834,10 @@ impl Local {
             (Some(state), Some(port)) => (state, port),
             _ => {
                 // Unauthenticated: no readable state or no port from valid
-                // UTF-8 lines, so never open a connection. On Linux a live
-                // process working here refuses without a signal; one working
-                // elsewhere (or no live process) is stale.
+                // UTF-8 lines, so no connection is opened. On Linux a live
+                // process working in this data folder refuses without a
+                // signal; one working elsewhere (or no live process) is
+                // stale.
                 #[cfg(target_os = "linux")]
                 {
                     if test_kill_process(pid).is_ok() && self.works_in_data(pid) {
@@ -861,7 +864,9 @@ impl Local {
             Answer::NotOurs => {
                 // On Linux a process whose working folder is this data folder
                 // is refused, never signalled, when it does not answer as
-                // ours; one elsewhere is stale.
+                // ours; one elsewhere is stale. The authentication attempt
+                // has already answered `NotOurs`; a matching folder says only
+                // where the process works.
                 #[cfg(target_os = "linux")]
                 if self.works_in_data(pid) {
                     return Err(LocalProblem::RunningAndNotOurs);
@@ -892,9 +897,10 @@ impl Local {
     }
 
     /// On Linux, whether `pid`'s working folder is this project's Postgres
-    /// data folder. A matching working folder is evidence only for refusing
-    /// an unauthenticated leftover (`local-state`), never authority to
-    /// signal a process.
+    /// data folder. A matching working folder says only where the process
+    /// works: it never identifies the process as a Postgres, and is used only
+    /// to refuse a leftover (`local-state`), never authority to signal a
+    /// process.
     #[cfg(target_os = "linux")]
     fn works_in_data(&self, pid: Pid) -> bool {
         let cwd = fs::read_link(format!("/proc/{}/cwd", pid.as_raw_nonzero()))
@@ -1001,7 +1007,7 @@ enum Leftover {
     /// valid UTF-8 and names a valid port, the only shape that can attempt
     /// authentication with a readable state. On Linux a positive first-line
     /// id is kept even when later lines are not UTF-8 or lack a port, for
-    /// same-directory protection.
+    /// refusing a process working in the data folder.
     Positive { pid: Pid, port: Option<u16> },
 }
 
@@ -1108,8 +1114,9 @@ pub(super) enum LocalProblem {
     KeyNotText { path: PathBuf },
     #[error("{0}")]
     Key(crate::credentials::key::KeyProblem),
+    #[cfg(target_os = "linux")]
     #[error(
-        "a Postgres of this project's data is running and does not answer as this project's: wait for the command that started it to end and run it again, or stop it"
+        "a process is working in this project's Postgres data directory: wait for it to exit and try again"
     )]
     RunningAndNotOurs,
     #[error(
@@ -1133,6 +1140,20 @@ pub(super) enum LocalProblem {
     },
 }
 
+impl LocalProblem {
+    /// Whether this is one of the typed refusals whose process may still be
+    /// using the local files: the usual advice to start the local databases
+    /// and Storage over is left out for these.
+    pub(super) fn process_may_still_use_local_state(&self) -> bool {
+        match self {
+            Self::SingleUserRunning { .. } => true,
+            #[cfg(target_os = "linux")]
+            Self::RunningAndNotOurs => true,
+            _ => false,
+        }
+    }
+}
+
 /// Why the local state could not be had: `.vibe/local/` that cannot be used
 /// (`local-state`), or no randomness for a password or a secret (`failed`:
 /// removing `.vibe/local/` would not help).
@@ -1147,7 +1168,7 @@ pub(super) enum StateFailed {
 impl StateFailed {
     pub(super) fn ending(&self, command: &str) -> super::super::Ending {
         match self {
-            Self::State(why) => super::local_state_failed(why, command),
+            Self::State(why) => super::local_problem_failed(why, command),
             Self::NoRandomness(why) => super::super::Ending::new(
                 Exit::Failed,
                 "failed",
@@ -1177,7 +1198,7 @@ impl StartFailed {
     pub(super) fn ending(&self, command: &str) -> super::super::Ending {
         match self {
             Self::Pg(failed) => failed.ending(command),
-            Self::State(why) => super::local_state_failed(why, command),
+            Self::State(why) => super::local_problem_failed(why, command),
             Self::Own(why) => super::super::Ending::new(
                 Exit::Failed,
                 "failed",
