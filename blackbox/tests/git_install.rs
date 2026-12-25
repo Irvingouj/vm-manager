@@ -3,8 +3,11 @@ use std::collections::BTreeSet;
 
 use blackbox::release::read_repository_file;
 use yaml_rust2::Yaml;
+#[path = "support/debian_packages.rs"]
+mod debian_packages;
 #[path = "support/yaml.rs"]
 mod yaml;
+use debian_packages::{PACKAGES, runtime_copyright_path, source_copyright_path};
 use yaml::yaml_of;
 
 const ROOT: &str = "/var/lib/vibe/git-data";
@@ -108,135 +111,87 @@ fn runtime_supplies_git_and_prlimit_to_the_numeric_user() {
     }
 }
 
-fn for_loop_header(line: &str) -> Option<(&str, Vec<&str>)> {
-    let rest = line.strip_prefix("for ")?;
-    let (var, tail) = rest.split_once(" in ")?;
-    let items = tail.strip_suffix("; do")?.trim();
-    Some((var.trim(), items.split_whitespace().collect()))
-}
-
-fn copyright_pairs_in(line: &str, pairs: &mut BTreeSet<(String, String)>) {
-    for command in line.split(';') {
-        let words: Vec<&str> = command
-            .split_whitespace()
-            .map(|word| word.trim_matches(['"', '\'', ',', ';']))
-            .filter(|word| !word.is_empty())
-            .collect();
-        if !words
-            .iter()
-            .any(|word| matches!(*word, "install" | "cp" | "mv"))
-        {
-            continue;
-        }
-        let copyrights: Vec<&str> = words
-            .iter()
-            .copied()
-            .filter(|word| word.starts_with('/') && word.ends_with("/copyright"))
-            .collect();
-        let source = copyrights
-            .iter()
-            .copied()
-            .find(|word| !word.starts_with("/runtime/"));
-        let destination = copyrights
-            .iter()
-            .copied()
-            .find(|word| word.starts_with("/runtime/"));
-        if let (Some(source), Some(destination)) = (source, destination) {
-            pairs.insert((source.to_owned(), destination.to_owned()));
-        }
+fn expected_copyright_install(line: &str) -> bool {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return false;
     }
-}
-
-fn dockerfile_copyright_pairs(dockerfile: &str) -> BTreeSet<(String, String)> {
-    let lines: Vec<&str> = dockerfile.lines().map(str::trim).collect();
-    let mut pairs = BTreeSet::new();
-    let mut at = 0usize;
-    while at < lines.len() {
-        let line = lines[at];
-        if let Some((variable, items)) = for_loop_header(line) {
-            let mut depth = 1usize;
-            let mut body = Vec::new();
-            let mut end = at + 1;
-            while end < lines.len() {
-                let inner = lines[end];
-                if for_loop_header(inner).is_some() {
-                    depth += 1;
-                    body.push(inner);
-                } else if inner == "done" {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                    body.push(inner);
-                } else {
-                    body.push(inner);
-                }
-                end += 1;
-            }
-            for item in items {
-                for statement in &body {
-                    let substituted = statement
-                        .replace(&format!("${{{variable}}}"), item)
-                        .replace(&format!("${variable}"), item);
-                    copyright_pairs_in(&substituted, &mut pairs);
-                }
-            }
-            at = end.saturating_add(1);
-            continue;
-        }
-        if !line.starts_with('#') {
-            copyright_pairs_in(line, &mut pairs);
-        }
-        at += 1;
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if words.first().copied() != Some("install") {
+        return false;
     }
-    pairs
+    let paths: Vec<&str> = words
+        .iter()
+        .copied()
+        .map(|word| word.trim_matches(['"', '\'']))
+        .filter(|word| word.ends_with("/copyright"))
+        .collect();
+    if paths.len() != 2 {
+        return false;
+    }
+    let source = source_copyright_path("$pkg");
+    let braced_source = source_copyright_path("${pkg}");
+    let destination = runtime_copyright_path("$pkg");
+    let braced_destination = runtime_copyright_path("${pkg}");
+    (paths[0] == source || paths[0] == braced_source)
+        && (paths[1] == destination || paths[1] == braced_destination)
 }
 
 #[test]
 fn runtime_packages_each_added_debian_packages_own_copyright_file() {
     let dockerfile = read_repository_file("Dockerfile");
-    let pairs = dockerfile_copyright_pairs(&dockerfile);
-    let packages = [
-        "git",
-        "util-linux",
-        "libpcre2-8-0",
-        "zlib1g",
-        "libsmartcols1",
-    ];
-    let expected = |package: &str| -> (String, String) {
-        (
-            format!("/usr/share/doc/{package}/copyright"),
-            format!("/runtime/usr/share/doc/{package}/copyright"),
-        )
-    };
-    let wrong_sources: Vec<&(String, String)> = pairs
+    let lines: Vec<&str> = dockerfile.lines().map(str::trim).collect();
+    let header_at = lines
         .iter()
-        .filter(|(source, destination)| {
-            let Some(package) = packages
-                .iter()
-                .copied()
-                .find(|package| destination == &expected(package).1)
-            else {
-                return false;
-            };
-            source != &expected(package).0
-        })
+        .position(|line| line.starts_with("for pkg in ") && line.ends_with("; do"))
+        .expect("expected a `for pkg in ...; do` loop packaging Debian package copyright files");
+    let declared: BTreeSet<&str> = lines[header_at]
+        .strip_prefix("for pkg in ")
+        .and_then(|tail| tail.strip_suffix("; do"))
+        .expect("the `for pkg in ...; do` loop header")
+        .split_whitespace()
         .collect();
+    let expected: BTreeSet<&str> = PACKAGES.iter().copied().collect();
+    let missing: Vec<&str> = expected.difference(&declared).copied().collect();
+    let unexpected: Vec<&str> = declared.difference(&expected).copied().collect();
     assert!(
-        wrong_sources.is_empty(),
-        "expected each added Debian package's copyright to be packaged from its own /usr/share/doc/<package>/copyright, not another package's file; wrong-source pairs: {wrong_sources:?}; all packaged copyright pairs: {pairs:?}"
+        missing.is_empty() && unexpected.is_empty(),
+        "expected the Dockerfile's `for pkg in ...; do` package set to be exactly {PACKAGES:?}; missing: {missing:?}, unexpected: {unexpected:?}"
     );
-    let missing: Vec<&str> = packages
+
+    let body_start = header_at + 1;
+    let body_end = lines[body_start..]
+        .iter()
+        .position(|line| *line == "done")
+        .map(|offset| body_start + offset)
+        .expect("expected the `for pkg in ...; do` loop to end with `done`");
+    let commands: Vec<&str> = lines[body_start..body_end]
         .iter()
         .copied()
-        .filter(|package| {
-            let (source, destination) = expected(package);
-            !pairs.contains(&(source, destination))
-        })
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .collect();
+    assert_eq!(
+        commands.len(),
+        1,
+        "expected the `for pkg in ...; do` body to hold only the copyright packaging command; got {commands:?}"
+    );
     assert!(
-        missing.is_empty(),
-        "expected the Dockerfile to package each added Debian package's own /usr/share/doc/<package>/copyright to /runtime/usr/share/doc/<package>/copyright; missing: {missing:?}; packaged copyright pairs: {pairs:?}"
+        expected_copyright_install(commands[0]),
+        "expected the non-comment loop body to be an `install` from /usr/share/doc/$pkg/copyright to /runtime/usr/share/doc/$pkg/copyright using the same $pkg or ${{pkg}} variable in that order, got {:?}",
+        commands[0]
+    );
+
+    let final_from = lines
+        .iter()
+        .rposition(|line| line.split_whitespace().next() == Some("FROM"))
+        .expect("expected the Dockerfile to have a final runtime stage");
+    assert!(
+        lines[final_from + 1..].iter().any(|line| {
+            let code = line.split('#').next().unwrap_or_default().trim();
+            code.split_whitespace().collect::<Vec<_>>()
+                == ["COPY", "--from=build", "/runtime/", "/"]
+        }),
+        "expected the final runtime stage to copy the packaged files with `COPY --from=build /runtime/ /`"
     );
 }
 

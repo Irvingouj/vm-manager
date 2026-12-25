@@ -18,6 +18,9 @@ use blackbox::install::{
 use blackbox::program::{run_to_exit, vm_binary};
 use blackbox::sdk::repository_root;
 use blackbox::shared_database::token;
+#[path = "support/debian_packages.rs"]
+mod debian_packages;
+use debian_packages::{PACKAGES, image_copyright_path};
 
 /// Where the image holds the notices of what it is built from.
 const LICENSES: &str = "/usr/share/doc/vibe/THIRD-PARTY-LICENSES";
@@ -228,22 +231,44 @@ fn the_images_labels_say_where_it_comes_from() {
     );
 }
 
-/// The paths of the entries of a tar file (`docker export`), without a
-/// leading `./` or `/`.
-fn tar_paths(file: &Path) -> Vec<String> {
+/// One entry of the exported tar, with the metadata the rootfs checks need.
+struct TarEntry {
+    path: String,
+    is_file: bool,
+    size: u64,
+}
+
+/// Every entry of an exported image rootfs, with its path without a leading
+/// `./` or `/`, whether it is a regular file, and its size.
+fn tar_entries(file: &Path) -> Vec<TarEntry> {
     let mut archive = tar::Archive::new(std::fs::File::open(file).unwrap());
     archive
         .entries()
         .unwrap()
         .map(|e| {
             let e = e.unwrap();
-            e.path()
+            let path = e
+                .path()
                 .unwrap()
                 .to_string_lossy()
                 .trim_start_matches("./")
                 .trim_start_matches('/')
-                .to_owned()
+                .to_owned();
+            TarEntry {
+                path,
+                is_file: e.header().entry_type().is_file(),
+                size: e.size(),
+            }
         })
+        .collect()
+}
+
+/// The paths of the entries of a tar file (`docker export`), without a
+/// leading `./` or `/`.
+fn tar_paths(file: &Path) -> Vec<String> {
+    tar_entries(file)
+        .into_iter()
+        .map(|entry| entry.path)
         .collect()
 }
 
@@ -268,12 +293,17 @@ fn the_image_holds_no_compiler_no_package_manager_no_shell_and_no_source() {
         paths.iter().any(|p| p == LICENSES.trim_start_matches('/')),
         "expected {LICENSES} in the image"
     );
+    let added_copyrights: BTreeSet<String> = PACKAGES
+        .iter()
+        .map(|package| image_copyright_path(package))
+        .collect();
     let base_copyrights = paths
         .iter()
         .filter(|p| {
             p.starts_with("usr/share/doc/")
                 && p.ends_with("/copyright")
                 && p.matches('/').count() == 4
+                && !added_copyrights.contains(p.as_str())
         })
         .count();
     assert!(
@@ -730,41 +760,28 @@ fn the_image_holds_each_added_debian_packages_own_copyright_file() {
         ],
         EXPORT_WAIT,
     );
-    let packages = [
-        "git",
-        "util-linux",
-        "libpcre2-8-0",
-        "zlib1g",
-        "libsmartcols1",
-    ];
-    let mut archive = tar::Archive::new(std::fs::File::open(&exported).unwrap());
+    let wanted: BTreeMap<String, &str> = PACKAGES
+        .iter()
+        .map(|package| (image_copyright_path(package), *package))
+        .collect();
     let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
-    for entry in archive.entries().unwrap() {
-        let entry = entry.unwrap();
-        let path = entry
-            .path()
-            .unwrap()
-            .to_string_lossy()
-            .trim_start_matches("./")
-            .trim_start_matches('/')
-            .to_owned();
-        let Some(package) = packages
-            .iter()
-            .copied()
-            .find(|package| path == format!("usr/share/doc/{package}/copyright"))
-        else {
+    for entry in tar_entries(&exported) {
+        let Some(package) = wanted.get(&entry.path) else {
             continue;
         };
-        let kind = entry.header().entry_type();
         assert!(
-            kind.is_file(),
-            "expected /{path} to be a regular file in the image, got {kind:?}"
+            entry.is_file,
+            "expected /{} to be a regular file in the image, got not a regular file",
+            entry.path
         );
-        let size = entry.size();
-        assert!(size > 0, "expected /{path} to be non-empty in the image");
-        sizes.insert(package.to_owned(), size);
+        assert!(
+            entry.size > 0,
+            "expected /{} to be non-empty in the image",
+            entry.path
+        );
+        sizes.insert((*package).to_owned(), entry.size);
     }
-    let missing: Vec<&str> = packages
+    let missing: Vec<&str> = PACKAGES
         .iter()
         .copied()
         .filter(|package| !sizes.contains_key(*package))
