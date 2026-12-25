@@ -338,3 +338,58 @@ fn attaching_a_populated_table_made_in_the_migration_records_each_row() {
 fn attaching_after_rewriting_the_new_table_records_the_same_inserts() {
     check_attachment(&["ALTER TABLE incoming ALTER COLUMN v TYPE int USING v + 0;"]);
 }
+
+#[test]
+fn one_update_moving_rows_across_partitions_pairs_each_old_key_with_its_new_row() {
+    let own = Own::start();
+    let db = own.install(
+        APP,
+        &[Migration::new(
+            "0000_moved",
+            &[
+                "CREATE TABLE moved (id int PRIMARY KEY, marker int, payload int) PARTITION BY RANGE (id);",
+                "CREATE TABLE moved_0 PARTITION OF moved FOR VALUES FROM (0) TO (100);",
+                "CREATE TABLE moved_1 PARTITION OF moved FOR VALUES FROM (100) TO (200);",
+                "CREATE TABLE moved_2 PARTITION OF moved FOR VALUES FROM (200) TO (300);",
+                "CREATE TABLE moved_3 PARTITION OF moved FOR VALUES FROM (300) TO (400);",
+                "INSERT INTO moved VALUES (1, 11, 10), (2, 22, 20), (101, 33, 30), (102, 44, 40);",
+            ],
+        )],
+    );
+    let request = execute(
+        &own,
+        "UPDATE moved SET id = CASE WHEN id % 2 = 1 THEN 200 ELSE 300 END + id / 100, payload = payload + 100",
+    );
+    let rows = history(&db);
+    assert_eq!(rows.len(), 4, "{rows:#?}");
+    let user = alice();
+    let fixture = [
+        // old id, marker, old payload, new id, new payload
+        (1, 11, 10, 200, 110),
+        (2, 22, 20, 300, 120),
+        (101, 33, 30, 201, 130),
+        (102, 44, 40, 301, 140),
+    ];
+    for (old_id, marker, old_payload, new_id, new_payload) in fixture {
+        let key = json!({"id": old_id});
+        let matching: Vec<_> = rows.iter().filter(|row| row["key"] == key).collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "old key {key} matched {} rows: {rows:#?}",
+            matching.len()
+        );
+        assert_change(
+            matching[0],
+            &Change::by(&user.id, "user", &request)
+                .on("public", "moved")
+                .update(
+                    key,
+                    json!({"id": old_id, "marker": marker, "payload": old_payload}),
+                    json!({"id": new_id, "marker": marker, "payload": new_payload}),
+                    json!(["id", "payload"]),
+                ),
+            "partition move",
+        );
+    }
+}
