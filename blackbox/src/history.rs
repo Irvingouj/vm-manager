@@ -532,6 +532,31 @@ pub fn assert_change(row: &Value, want: &Change<'_>, context: &str) {
     );
 }
 
+/// The columns a change names in `changed`, sorted for order-independent
+/// checks. `changed` must be an array of strings.
+pub fn changed_columns(row: &Value) -> Vec<&str> {
+    let changed = row["changed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected the change's `changed` to be an array, got {row}"));
+    let mut columns: Vec<&str> = changed
+        .iter()
+        .map(|column| {
+            column.as_str().unwrap_or_else(|| {
+                panic!("expected every member of `changed` to be a string, got {column} in {row}")
+            })
+        })
+        .collect();
+    columns.sort_unstable();
+    columns
+}
+
+/// The first row of `rows` whose `request` is `request`; fails when none does.
+pub fn keyed_by<'a>(rows: &'a [Value], request: &str) -> &'a Value {
+    rows.iter()
+        .find(|row| row["request"] == request)
+        .unwrap_or_else(|| panic!("no history row for request {request:?} in {rows:?}"))
+}
+
 /// Fails unless these rows' ids increase strictly, in the order given.
 pub fn assert_ids_increase(rows: &[Value], context: &str) {
     let ids: Vec<i64> = rows.iter().filter_map(|r| r["id"].as_i64()).collect();

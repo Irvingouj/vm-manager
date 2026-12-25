@@ -124,19 +124,21 @@ pub use problem::{Migration, Problem, Recorded, Step, continues, steps};
 pub(crate) use problem::{Mismatch, ProposedMigration, first_difference};
 
 /// The form of the platform's part of an own database this program brings
-/// every one to: 6 preserves monitored structure across upgrades and
-/// handles row trigger name collisions; 5 captures new partitions (4 added
-/// reading a rewrite's rows; 2 kept the history in `vm.history`).
-/// Raise it whenever `own_db_schema.sql` or the roles change, so that
-/// every own database is brought to the new form at the next start.
-pub const FORM: i32 = 6;
+/// every one to: 7 asks only whether a cast to json exists before checking
+/// its function in `vm.capture_guard()`; 6 preserves monitored structure
+/// across upgrades and handles row trigger name collisions; 5 captures new
+/// partitions (4 added reading a rewrite's rows; 2 kept the history in
+/// `vm.history`). Raise it whenever `own_db_schema.sql` or the roles
+/// change, so that every own database is brought to the new form at the
+/// next start.
+pub const FORM: i32 = 7;
 
 /// The SHA-256 (hex) of `own_db_schema.sql` followed by [`vm_grants`] of two
 /// fixed names, as it was when [`FORM`] was last raised. A unit test holds
 /// the two together: it fails when the schema or the grants change, which
 /// is when `FORM` must be raised.
 #[cfg(test)]
-const FORM_FINGERPRINT: &str = "17a66ae1fe2f54c3f8c9f2bb313ace6961926487e31881ea149a3febcbec5750";
+const FORM_FINGERPRINT: &str = "1073f7295808f7e209e4c482eee80f0155542a7f7aa6e72c1b3e07eff9367b8e";
 
 /// The longest opening a connection to an own database may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);

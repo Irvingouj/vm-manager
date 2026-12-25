@@ -325,10 +325,13 @@ impl OwnDatabases {
         source: i32,
     ) -> Result<Vec<String>, Problem> {
         let fail = |e| Problem::postgres(steps::STRUCTURE_READ, &e);
+        // A committed checkpoint from an earlier program that did not finish
+        // publication is still the comparison point for its source form; the
+        // current form supersedes its target form without rewriting capture.
         let checkpoint = transaction
             .query_opt(
                 "SELECT installed, changed FROM vm.form_upgrade
-                 WHERE source_form = $1 AND target_form = $2",
+                 WHERE source_form = $1 AND target_form <= $2",
                 &[&source, &FORM],
             )
             .await

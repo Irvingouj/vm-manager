@@ -199,12 +199,20 @@ $f$;
 -- Refuses (VM003) while a cast from a type of the Application's to json
 -- or jsonb exists whose function is not written in C or internal (only a
 -- superuser, or a trusted extension's script, makes those): `to_jsonb`
--- would call it inside the capture, with the platform's rights.
+-- would call it inside the capture, with the platform's rights. First asks
+-- only whether any such cast exists, so the common case with none avoids
+-- joining and checking the function and language catalogs.
 CREATE OR REPLACE FUNCTION vm.capture_guard() RETURNS void
 LANGUAGE plpgsql STABLE PARALLEL UNSAFE
 SET search_path = pg_catalog, pg_temp
 AS $f$
 BEGIN
+    IF NOT EXISTS (SELECT FROM pg_catalog.pg_cast c
+                    WHERE c.casttarget IN ('pg_catalog.json'::pg_catalog.regtype,
+                                           'pg_catalog.jsonb'::pg_catalog.regtype)
+                      AND c.castsource >= 16384) THEN
+        RETURN;
+    END IF;
     IF EXISTS (SELECT FROM pg_catalog.pg_cast c
                  JOIN pg_catalog.pg_proc p ON p.oid = c.castfunc
                  JOIN pg_catalog.pg_language l ON l.oid = p.prolang

@@ -832,9 +832,15 @@ For an Application the platform numbers `n`, with `<p>` the platform database's 
 - In own database form 5, an ordinary, non-partitioned table's update capture includes an `AFTER UPDATE FOR EACH ROW` trigger. Postgres supplies `OLD` and `NEW` as one pair. The platform verifies identity once per statement that updates rows. An update that leaves every value unchanged still records its pair with `changed: []`. Rolling back discards the pairs. Upgrading from form 4 replaces the old capture atomically, preserving existing history; restarting again leaves the triggers intact. The same protection against disabling, renaming or dropping capture applies to the row trigger.
 - During an upgrade, a change made outside the host to a previously monitored table still follows "What something else changed" below. Installing the new capture alone does not count as an outside change. An Application trigger accepted by form 4 keeps its name and behavior even if its name coincides with the new row trigger's usual name. Successful writes after the upgrade have complete capture and leave earlier history intact.
 - If the own database commits its upgrade but the platform database cannot record completion, retrying at startup preserves earlier history and reports any outstanding outside change once. A retry without an outside change adds no such report. The installed row capture remains protected from changes in migrations even when an Application trigger already used its usual name.
-- The current own database form is 6. A new database starts in this form. Upgrades from forms 4 and 5 compare against the previous committed baseline before installing capture. Repair incomplete capture even if form 5 already saved its incomplete state as the baseline. The platform cannot infer an earlier change from a lost baseline or recover row changes for which no history was recorded. Preserve the entries that do exist.
+- The current own database form is 7. A new database starts in this form. Upgrades from forms 4, 5 and 6 compare against the previous committed baseline before installing capture. If an earlier program committed an upgrade in the own database but failed to publish it, use its checkpoint for that source form and retain any outstanding outside changes. Repair incomplete capture even if form 5 already saved its incomplete state as the baseline. The platform cannot infer an earlier change from a lost baseline or recover row changes for which no history was recorded. Preserve the entries that do exist.
 - An upgrade waiting for the migration lock observes the preceding holder's committed changes when it acquires the lock. This includes a new table that needs capture. Publication must not replace a newer baseline with an older one or report the same outside change twice.
 - For a single own database operation outside an explicit transaction, waiting for the transaction key uses the same statement budget as running the operation. A slow key lookup leaves only the remaining time for the statement. An explicit begin retains its single deadline.
+- For an explicit own database `tx.begin`, the statement budget includes
+  obtaining the transaction key and attaching the identity. Replacing a
+  stale pooled connection, including authentication, uses only the time
+  left from the same begin. Expiry returns `unavailable` and records one
+  failed begin without a transaction id. Release the failed connection
+  and its place. A subsequent request can begin on a fresh connection.
 - The transaction key identifies the backend, transaction and transaction start. In a read-write transaction, even one that writes no rows, it uses the top-level `xid8` allocated during setup. In a read-only transaction it still uses the virtual transaction id and allocates no permanent transaction id. The key remains stable across statements, nested calls and savepoint rollback, including in migrations. The check before commit still applies.
 
 ### What a migration cannot do
@@ -890,6 +896,15 @@ A cast of the `json-cast` kind followed by a change of a captured table in the s
 - A row of a table with a column named `t`, `vm_row`, `vm_new` or `vm_old`, of any type, is recorded whole, like any row.
 - What is recorded does not depend on the writer's session settings: with `extra_float_digits`, `TimeZone`, `IntervalStyle`, `DateStyle` or `bytea_output` set otherwise in the transaction that writes (a migration can set them; the runtime role can through its own role settings), the history row holds every digit, and times with the offset `+00:00`.
 - While a cast of the `json-cast` kind exists, every change of a captured table fails with `VM003`, whoever makes it. (A migration that makes one is refused, so this is seen only if one was made otherwise.)
+- Form 7 (chosen by the agent) reduces the cost of this check when there
+  is no candidate cast. Check at every existing capture point. A previous
+  successful write gives no assurance about the next one. A permitted
+  cast must not hide a refused cast. After the refused cast is dropped,
+  writes resume. Refused changes leave neither changed rows nor Change
+  history. Bring a ready form 6 own database to form 7 at startup before
+  serving, preserving existing data and Change history, including keys
+  with `INCLUDE` payload excluded. Check the cost separately from the
+  correctness tests with paired database and HTTP timings.
 - A virtual generated column (Postgres 18) is recorded as null: it holds no data of its own, and the capture computes nothing. Postgres itself refuses one that calls a function of the Application's.
 
 ### The migration role's password
@@ -6736,6 +6751,40 @@ launcher PID alone must reach the native command, including long-running
 `dev` and `mcp` invocations. Preserve its termination and leave no
 launcher or native process behind. Check Ctrl+C semantics separately
 on Windows before claiming support there.
+
+### Windows user folders in the private npm launcher
+
+On Windows the installed launcher supplies missing folder settings to its
+native child. These defaults are chosen by the agent. Keep an absolute
+`XDG_CONFIG_HOME` or `XDG_DATA_HOME` independently. An absolute `HOME`
+still lets the tool use its usual `.config` and `.local/share` defaults.
+Otherwise use a fully qualified `LOCALAPPDATA` with separate `Config` and
+`Data` subfolders as the two XDG roots. This keeps the tool credential
+and local database files out of a roaming profile. If `LOCALAPPDATA` is
+unusable, use a fully qualified `USERPROFILE` as `HOME` instead. Do not
+change `HOME` when the two XDG roots are already usable. Never manufacture
+a path from the working directory or a drive-relative or root-relative
+value. Preserve spaces and Unicode. Handle Windows environment names
+case-insensitively without passing duplicate spellings to the child.
+Accept a drive letter followed by a colon and a separator, or a UNC
+path with both server and share. Ordinary Windows paths can use either
+separator, including mixed separators. Also accept verbatim drive and
+UNC paths such as `\\?\C:\work` and `\\?\UNC\server\share\work`.
+Reject device paths such as `\\.\pipe\name`, incomplete UNC roots and
+drive-relative paths even under a verbatim prefix.
+
+Keep `TMPDIR` when present, including an empty value. Otherwise use the
+first fully qualified path among `TEMP` and `TMP` for `TMPDIR`. Leave
+missing settings absent if there is no usable candidate. Do not create
+folders in the launcher. Keep other variables, arguments and exit status
+intact. On POSIX pass the environment unchanged even when these Windows
+variables are present.
+
+Exercise the installed package with a recording native stand-in and
+disposable settings. Simulated package tests on Linux establish only
+the launcher's choices. Native Windows path handling, ACLs, direct
+invocation without npm and the local development loop need separate
+verification.
 
 ## The private Postgres password file on Unix
 

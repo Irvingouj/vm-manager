@@ -64,7 +64,13 @@ pub const FORM_FIVE: Earlier = Earlier {
     package: "vibe",
 };
 
-pub const CURRENT_FORM: i32 = 6;
+/// Form 6: the earlier program whose ready databases are brought to form 7.
+pub const FORM_SIX: Earlier = Earlier {
+    commit: "cc772feae313a52f382f3899e0248a09df54e90e",
+    package: "vibe",
+};
+
+pub const CURRENT_FORM: i32 = 7;
 
 /// These fixtures each have one ready own database.
 pub fn assert_form(db: &OwnDatabase, expected: i32) {

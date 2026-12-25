@@ -10,6 +10,7 @@ use blackbox::out_of_reach::{assert_answer, failed, start};
 use blackbox::own_database::{Migration, Own, assert_ok, own_query};
 use blackbox::people::alice;
 use blackbox::scenario::assert_limit;
+use blackbox::transactions::delay_transaction_key;
 use blackbox::vm::VmOptions;
 
 #[test]
@@ -114,23 +115,14 @@ fn the_transaction_key_and_the_query_share_one_statement_budget() {
     let (_, alone) = own.one(&alice(), APP, &slow);
     assert_ok(&alone, "the query alone fits in two seconds");
 
-    // Interpose a delay in this disposable database only. Preserve the
-    // real result (including its type) without reading any function body.
-    db.rows(
-        "DO $$ BEGIN
-        ALTER FUNCTION vm.transaction_key() RENAME TO original_transaction_key;
-        EXECUTE format('CREATE FUNCTION vm.transaction_key() RETURNS %s LANGUAGE sql AS
-            $body$ SELECT pg_sleep(1.4); SELECT * FROM vm.original_transaction_key(); $body$',
-            pg_get_function_result('vm.original_transaction_key()'::regprocedure));
-    END $$;",
-    );
+    // Interpose a delay in this disposable database only, preserving the
+    // real result and its type.
+    let delay = Duration::from_millis(1_400);
+    delay_transaction_key(&db, delay);
     let start = Instant::now();
     let (_, quick) = own.one(&alice(), APP, &own_query("user", "SELECT 1"));
     assert_ok(&quick, "the delayed key alone fits in two seconds");
-    assert!(
-        start.elapsed() >= Duration::from_millis(1400),
-        "the test delay was bypassed"
-    );
+    assert!(start.elapsed() >= delay, "the test delay was bypassed");
     let (_, combined) = own.one(&alice(), APP, &slow);
     assert_limit(
         &combined,

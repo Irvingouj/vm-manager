@@ -15,7 +15,7 @@ started or inspected for this assessment.
 | --- | --- | --- | --- |
 | `x86_64-unknown-linux-gnu` | `ubuntu-22.04` builds the release tool and checks that the newest required glibc symbol is at most 2.35. | Debug tool, private npm installation, real local requests and Postgres 18.6. | Release build, glibc floor on an older host, published npm installation. |
 | `aarch64-apple-darwin` | `macos-15` builds and tries the archive. [ADR 0024](../adr/0024-each-applications-code-runs-in-a-process-of-its-own.md) records a successful request in [rehearsal 46555053777](https://github.com/Irvingouj/vm-manager/actions/runs/46555053777). | Offline dependency resolution and [simulated Darwin npm packaging and selection on Linux](#darwin-arm64-package-selection-on-linux). | This revision on a Mac, native npm installation, complete local loop, CPU enforcement and cleanup. No Intel Mac release target. |
-| `x86_64-pc-windows-msvc` | The private npm fixture names this target. The release matrix omits it. Both engine IPC endpoints reject non-Unix operation. | Offline dependency resolution and [Linux simulation of private package selection](#windows-x64-package-selection-on-linux). | Native build, `vibe.exe` execution, npm `.cmd`/`.ps1` shims, Windows ACLs, standard-user operation, path fallback, process cleanup and CPU enforcement. |
+| `x86_64-pc-windows-msvc` | The private npm fixture names this target. The release matrix omits it. Both engine IPC endpoints reject non-Unix operation. | Offline dependency resolution, [Linux simulation of private package selection](#windows-x64-package-selection-on-linux), and [simulated launcher folder defaults](#simulated-windows-launcher-folder-defaults). | Native build, `vibe.exe` loading and execution, npm `.cmd`/`.ps1` shims, native Windows path handling, ACLs, standard-user operation, path fallback, direct invocation without npm, console signals, process cleanup, local development loop and CPU enforcement. |
 
 **Read from source.** The [release workflow](../../.github/workflows/release.yml)
 runs on version tags or manual dispatch. Its tool jobs build with `--locked`,
@@ -617,6 +617,70 @@ and Unicode paths, junctions, console signals, child cleanup, native
 Windows Node's bundled-npm path, and the Windows Postgres and local
 Application loop all still require a real Windows run. No public registry
 or Windows release binary was used.
+
+### Simulated Windows launcher folder defaults
+
+**Verified by simulation on Linux x64 glibc at `32e28c26`.** The
+two focused tests in [the npm test](../../blackbox/tests/npm_tool.rs)
+drive the [fixture](../../blackbox/fixtures/npm_tool_windows_folders.mjs)
+with Node 26.15.1 and npm 11.21.3. The Windows-mode run packs the private
+package with a packer preload and installs the local `tool.tgz` with
+`--os=win32 --cpu=x64`. npm fetches the matching optional native package
+from a disposable loopback registry. The test starts the installed
+`node_modules/.bin/vibe` through Node with a test-only preload that reports
+`process.platform` as `win32` and `process.arch` as `x64`. The native
+package is an executable Node-script stand-in named `vibe.exe` (with
+`#!/usr/bin/env node`); no PE image, Windows Node or Windows npm is
+involved. The stand-in records the managed variables and probe arguments
+and exits 37.
+
+The simulated Windows install and launch established, against that
+stand-in:
+
+- Fully qualified ordinary drive paths (`C:\...` and `C:/...`) and UNC
+  paths with either or mixed separators (including `//server/share/...`
+  and share roots) are accepted. Verbatim/extended drive and UNC paths
+  (`\\?\C:\work`, `\\?\UNC\server\share\work`, with forward or mixed
+  separators after the prefix) are also accepted. Empty, relative,
+  drive-relative, root-relative, relative verbatim drive,
+  device-namespace (`\\.\pipe\...` and `//./pipe/...`) and incomplete UNC
+  values (including `\\?\UNC\server`) are rejected. Spaces and Unicode
+  are preserved, no path is made from the working directory, and the
+  launcher creates no folders.
+- A usable `XDG_CONFIG_HOME` or `XDG_DATA_HOME` is kept independently and
+  missing ones fall back to separate `Config` and `Data` subfolders under
+  a usable `LOCALAPPDATA`. An absolute `HOME` suppresses those
+  `LOCALAPPDATA` roots while keeping any valid XDG root and leaving an
+  absent other root absent. When both XDG roots are already usable, an
+  existing non-absolute `HOME` is left exactly as supplied. When
+  `LOCALAPPDATA` is unusable, a fully qualified `USERPROFILE` becomes
+  `HOME`. An absolute `HOME` is kept, and `APPDATA` is not used for the
+  XDG roots.
+- `TMPDIR` is kept whenever present, including an empty value. Otherwise
+  the first fully qualified `TEMP` then `TMP` becomes `TMPDIR`, and a
+  missing setting remains absent.
+- Environment names are matched case-insensitively. Duplicate spellings
+  of managed and probe names are reduced to one entry before the child
+  starts. Other variables, probe arguments, native stderr and exit status
+  37 are preserved.
+- The POSIX control installs the normal Linux package and launches it
+  without a platform preload. It confirms that supplied Windows variables
+  pass through unchanged and that the launcher invents no XDG root, `HOME`
+  or `TMPDIR`.
+
+The focused run passed both tests (2 passed, 0 failed):
+
+```sh
+nice -n 19 env PATH="${node_bin:?}:$PATH" CARGO_NET_OFFLINE=true \
+  CARGO_BUILD_JOBS=1 VIBE_TEST_THREADS=1 VIBE_TEST_SCOPE_CAP=4G \
+  scripts/test-scope.sh cargo test -p blackbox --test npm_tool npm_launcher_ -- \
+  --test-threads=1
+```
+
+**Not verified.** Native Windows path handling, ACLs, npm
+`.cmd`/`.ps1` shims, loading a real `vibe.exe`, direct invocation without
+npm, Windows console and signal behavior, parent termination and child
+cleanup, and the local development loop still need a Windows run.
 
 ### Repeat on Linux
 
