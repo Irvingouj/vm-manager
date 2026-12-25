@@ -6517,6 +6517,11 @@ interrupted before its first committed push, remain retryable.
   objects must equal the objects reachable from the approved commit,
   including all merge parents, trees and deleted files. Check stored
   objects independently of advertised refs, including unreachable objects.
+- Verify the Version's recorded external repository and ref with a fresh
+  Git client authorized by the external host. A Smart HTTPS fetch into
+  an empty repository must recover the exact commit, tree and history
+  without changing remote refs. This check uses the external host's
+  credentials and requires no platform credential.
 
 ### Installing hosted Git (chosen by the agent)
 
