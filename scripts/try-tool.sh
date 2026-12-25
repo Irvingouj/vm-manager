@@ -120,27 +120,10 @@ if [ "$npm_tool" = yes ]; then
   : >"$npm_env/global.npmrc"
   pack_out="$work/npm-pack"
 
-  step "pack the unpacked tool for npm"
-  if ! env -i \
-    PATH="$PATH" \
-    HOME="$npm_env/home" \
-    TMPDIR="$npm_env/tmp" TMP="$npm_env/tmp" TEMP="$npm_env/tmp" \
-    npm_config_userconfig="$npm_env/user.npmrc" \
-    npm_config_globalconfig="$npm_env/global.npmrc" \
-    npm_config_cache="$npm_env/cache" \
-    npm_config_offline=true \
-    npm_config_ignore_scripts=true \
-    npm_config_update_notifier=false \
-    node scripts/npm-tool/pack.mjs "$work/unpacked/$folder" "$pack_out"; then
-    refuse "packing the unpacked tool for npm failed: nothing was tried"
-  fi
-
-  step "install the private npm tool"
-  install_dir="$work/npm-install"
-  mkdir -p "$install_dir"
-  printf '{"private":true}\n' >"$install_dir/package.json"
-  if ! (
-    cd "$install_dir"
+  # The one explicit whitelist for the packer, private npm install and
+  # installed launcher version check: no inherited npm credentials, user or
+  # global config, cache, or arbitrary environment.
+  private_npm() {
     env -i \
       PATH="$PATH" \
       HOME="$npm_env/home" \
@@ -151,8 +134,22 @@ if [ "$npm_tool" = yes ]; then
       npm_config_offline=true \
       npm_config_ignore_scripts=true \
       npm_config_update_notifier=false \
-      npm install --offline --ignore-scripts --no-audit --no-fund \
-        "$pack_out/tool.tgz" "$pack_out/native.tgz"
+      "$@"
+  }
+
+  step "pack the unpacked tool for npm"
+  if ! private_npm node scripts/npm-tool/pack.mjs "$work/unpacked/$folder" "$pack_out"; then
+    refuse "packing the unpacked tool for npm failed: nothing was tried"
+  fi
+
+  step "install the private npm tool"
+  install_dir="$work/npm-install"
+  mkdir -p "$install_dir"
+  printf '{"private":true}\n' >"$install_dir/package.json"
+  if ! (
+    cd "$install_dir" || exit 1
+    private_npm npm install --offline --ignore-scripts --no-audit --no-fund \
+      "$pack_out/tool.tgz" "$pack_out/native.tgz"
   ); then
     refuse "installing the private npm tool failed: nothing was tried"
   fi
@@ -162,13 +159,8 @@ if [ "$npm_tool" = yes ]; then
     refuse "the private npm installation left no executable $vibe: nothing was tried"
   fi
   step "check the installed npm launcher's version"
-  said="$(
-    env -i \
-      PATH="$PATH" \
-      HOME="$npm_env/home" \
-      TMPDIR="$npm_env/tmp" TMP="$npm_env/tmp" TEMP="$npm_env/tmp" \
-      "$vibe" --version 2>/dev/null
-  )" || refuse "the installed npm vibe --version failed: nothing was tried"
+  said="$(private_npm "$vibe" --version 2>/dev/null)" \
+    || refuse "the installed npm vibe --version failed: nothing was tried"
   first="${said%%$'\n'*}"
   echo "$first"
   [ "$first" = "vibe $package" ] || refuse "the installed npm vibe says \"$first\" first, not \"vibe $package\": nothing was tried"
