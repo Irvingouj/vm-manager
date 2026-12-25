@@ -8,6 +8,13 @@
 //! so that the private Postgres's data folder, `.vibe/local/postgres/`, is
 //! there.
 
+#[cfg(target_os = "linux")]
+#[path = "local_state/held_postgres.rs"]
+mod held_postgres;
+
+#[cfg(target_os = "linux")]
+use held_postgres::{HeldPostgres, postmaster_is_ready, resolves_to, wait_until_ready};
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -829,4 +836,102 @@ fn reset_refuses_same_directory_positive_pid_with_non_utf8_path() {
         SameDirPidFile::NonUtf8Path,
         SameDirAction::Reset,
     );
+}
+
+/// A real authenticated Postgres of the project, started directly as the
+/// test's child, responds to SIGINT and exits, but is not reaped until after
+/// `local.reset` returns. The tool authenticates it, signals it, and waits
+/// for it to be gone; because it remains a zombie, it reports `DoesNotStop`
+/// and omits local removal advice (CONTRACT.md, "What a run does", step 2).
+#[cfg(target_os = "linux")]
+#[test]
+fn reset_refuses_a_real_postgres_that_does_not_stop_without_removal_advice() {
+    let local = Local::new();
+    let project = local_project(&local.machine, "does-not-stop-reset-board", &[]);
+    warm(&local, &project.dir);
+    let data = project.dir.join(".vibe/local/postgres");
+    assert!(
+        data.is_dir(),
+        "the harness's own check: the warmed data folder is there: {}",
+        data.display()
+    );
+    let version = data.join("PG_VERSION");
+    assert!(
+        version.is_file(),
+        "the harness's own check: Postgres data is there: {}",
+        version.display()
+    );
+    let sentinel = data.join("sentinel.txt");
+    let sentinel_bytes = b"kept through a refused reset of a running server\n";
+    fs::write(&sentinel, sentinel_bytes).unwrap();
+    let state = project.dir.join(".vibe/local/state.json");
+    assert!(
+        state.is_file(),
+        "the harness's own check: local state is there: {}",
+        state.display()
+    );
+    let state_before = fs::read(&state).unwrap();
+    let port = closed_address().port();
+    let mut postgres = HeldPostgres::spawn(&data, port);
+    let pid = postgres.pid();
+    wait_until_ready(&project.dir, &data, pid);
+    assert!(
+        postgres.still_running(),
+        "expected the real Postgres ({pid}) still running before local.reset"
+    );
+    let group = blackbox::engine_process::process_group_of(pid);
+    assert!(
+        matches!(group, Some(group) if group != pid),
+        "expected the real Postgres ({pid}) to inherit the test's process group and not lead its own, got {group:?}"
+    );
+    let at_reset = blackbox::local::postmaster_of(&project.dir)
+        .unwrap_or_else(|| panic!("expected the real postmaster.pid in {}", data.display()));
+    assert_eq!(
+        at_reset.pid, pid,
+        "expected the real postmaster.pid to name the held child ({pid})"
+    );
+    assert_eq!(
+        at_reset.listen, "127.0.0.1",
+        "expected the real Postgres to listen on 127.0.0.1 only"
+    );
+    assert_eq!(
+        at_reset.port, port,
+        "expected the real Postgres to listen on the allocated port {port}"
+    );
+    assert!(
+        postmaster_is_ready(&at_reset.file),
+        "expected the real postmaster.pid line 8 ready before local.reset"
+    );
+    assert!(
+        resolves_to(&at_reset.data, &data),
+        "expected postmaster.pid data {} to resolve to {}",
+        at_reset.data.display(),
+        data.display()
+    );
+    let run = local.reset(&project.dir, &[]);
+    let status = postgres.wait_and_disarm();
+    assert!(
+        status.success(),
+        "expected the held real Postgres ({pid}) to exit normally from SIGINT, got {status}"
+    );
+    let context = "vibe local reset with a real authenticated Postgres that does not stop";
+    let message = assert_local_state_refusal(&run, context);
+    assert!(
+        message.contains("does not stop, even when killed")
+            && message.contains("run the command again in a moment"),
+        "{context}: expected the does-not-stop guidance, got {message:?}"
+    );
+    assert!(
+        fs::read(&state).unwrap() == state_before,
+        "{context}: expected state.json left with its exact original bytes"
+    );
+    assert!(
+        fs::read(&sentinel).unwrap() == sentinel_bytes,
+        "{context}: expected the sentinel data file left as it was"
+    );
+    assert!(
+        version.is_file(),
+        "{context}: expected PG_VERSION left in the data folder"
+    );
+    assert_nothing_left(&local, context);
 }
