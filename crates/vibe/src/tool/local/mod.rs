@@ -508,7 +508,9 @@ pub(super) enum NoRandomness {
 }
 
 /// `local-state`: `.vibe/local/` cannot be used (`why`, the tool's own
-/// words, which do not say the fix: this says it, for every caller).
+/// words, which do not say the fix: this says it). For text callers and
+/// typed problems other than the active-process ones handled by
+/// [`local_problem_failed`].
 fn local_state_failed(why: &(impl std::fmt::Display + ?Sized), command: &str) -> Ending {
     Ending::new(
         Exit::Failed,
@@ -517,6 +519,28 @@ fn local_state_failed(why: &(impl std::fmt::Display + ?Sized), command: &str) ->
             "The project's local state (.vibe/local/) cannot be used: {why}. Removing the folder .vibe/local/ starts the local databases and the local Storage over (their test rows and files are lost); then run {command} again"
         ),
     )
+}
+
+/// `local-state` for the typed leftover problems whose process may still be
+/// using the local files (`SingleUserRunning`, `DoesNotStop` and, on Linux,
+/// `RunningAndNotOurs`): `why` already carries its own wait or retry
+/// guidance, so the usual advice to remove `.vibe/local/` is left out. Every
+/// other problem goes to [`local_state_failed`].
+fn local_problem_failed(why: &postgres::LocalProblem, command: &str) -> Ending {
+    let active = || {
+        Ending::new(
+            Exit::Failed,
+            "local-state",
+            format!("The project's local state (.vibe/local/) cannot be used: {why}"),
+        )
+    };
+    match why {
+        postgres::LocalProblem::SingleUserRunning { .. }
+        | postgres::LocalProblem::DoesNotStop { .. } => active(),
+        #[cfg(target_os = "linux")]
+        postgres::LocalProblem::RunningAndNotOurs => active(),
+        _ => local_state_failed(why, command),
+    }
 }
 
 /// The bits of `ops` as `OpenOptions::custom_flags` takes them; `None` when

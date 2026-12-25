@@ -754,11 +754,34 @@ impl Local {
     /// Stops a server a run killed outright left running, once it has shown
     /// it is this project's: it takes this project's superuser and
     /// password on the port `postmaster.pid` names and says its data folder
-    /// is this one. A file whose server does not is not believed: nobody is
-    /// signalled, the file is removed (Postgres would not start while the
-    /// process it names lives), and the run goes on. Nothing when there is
-    /// no `postmaster.pid`.
-    pub(super) async fn stop_leftover(&self, state: &State) -> Result<(), LocalProblem> {
+    /// is this one. Nothing when there is no `postmaster.pid`.
+    ///
+    /// A positive leftover has three outcomes:
+    /// - **Stale**: a dead or invalid process id, or (on Linux) a live
+    ///   process working elsewhere. Nobody is signalled, the file is removed
+    ///   and the run goes on. On other platforms invalid-text files are left
+    ///   alone as before.
+    /// - **Unauthenticated** (Linux): a live positive process working in this
+    ///   project's data folder when the server cannot be authenticated. With
+    ///   a readable state and a valid port the existing attempt has already
+    ///   answered `Answer::NotOurs`; without readable state, a valid port or
+    ///   UTF-8 later lines it was not tried and no connection is opened.
+    ///   Nothing is signalled: the process, file, data and state are left as
+    ///   they are, and `LocalProblem::RunningAndNotOurs` refuses the run. A
+    ///   matching working folder says only where the process works, never
+    ///   that it is a Postgres or that it may be signalled.
+    /// - **Confirmed**: only a readable state and valid port, whose server
+    ///   answers `Answer::Ours`, take the existing stop and signal path.
+    ///
+    /// A negative first line is a standalone single-user backend's process
+    /// id ([Postgres's `pidfile.h`](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/include/utils/pidfile.h)):
+    /// its positive counterpart is checked without being signalled, and if
+    /// it may still be running the file and data are left as they are and
+    /// [`LocalProblem::SingleUserRunning`] is returned. That check needs no
+    /// passwords. `state` is `None` when a reset could not read the local
+    /// state: then a positive leftover can only be refused by the Linux
+    /// working-folder check, not authenticated.
+    pub(super) async fn stop_leftover(&self, state: Option<&State>) -> Result<(), LocalProblem> {
         let pid_file = self.data().join("postmaster.pid");
         let not_believed = || {
             fs::remove_file(&pid_file)
@@ -779,12 +802,8 @@ impl Local {
         // and never a wait on a pipe or a device. Not there: nothing to do.
         // Anything else is not believed: it is removed, and the run goes on
         // as with no such file.
-        let text = match super::read_plain_file(&pid_file, PID_BYTES) {
-            Ok(Some(bytes)) => match String::from_utf8(bytes) {
-                Ok(text) => text,
-                // Not text: left alone, as before this read was bounded.
-                Err(_) => return Ok(()),
-            },
+        let leftover = match super::read_plain_file(&pid_file, PID_BYTES) {
+            Ok(Some(bytes)) => parse_leftover(&bytes),
             Ok(None) => return Ok(()),
             // A regular file that cannot be read, or a folder, is left
             // alone, as before; a link, a pipe or a device there is not
@@ -795,29 +814,61 @@ impl Local {
                 return if left { Ok(()) } else { not_believed() };
             }
         };
-        let mut lines = text.lines();
-        let pid = lines
-            .next()
-            .and_then(|l| l.trim().parse::<i32>().ok())
-            .and_then(Pid::from_raw);
-        let port = lines.nth(2).and_then(|l| l.trim().parse::<u16>().ok());
-        let (Some(pid), Some(port)) = (pid, port) else {
-            return not_believed();
+        let (pid, port) = match leftover {
+            Leftover::Leave => return Ok(()),
+            Leftover::Stale => return not_believed(),
+            Leftover::Standalone(pid) => {
+                return match test_kill_process(pid) {
+                    // Definitely gone: the stale file is not believed.
+                    Err(rustix::io::Errno::SRCH) => not_believed(),
+                    // Alive, or its state cannot be confirmed: leave the file
+                    // and the data, and signal nothing.
+                    _ => Err(LocalProblem::SingleUserRunning {
+                        process: pid.as_raw_nonzero(),
+                    }),
+                };
+            }
+            Leftover::Positive { pid, port } => (pid, port),
         };
+        let (state, port) = match (state, port) {
+            (Some(state), Some(port)) => (state, port),
+            _ => {
+                // Unauthenticated: no readable state or no port from valid
+                // UTF-8 lines, so no connection is opened. On Linux a live
+                // process working in this data folder refuses without a
+                // signal; one working elsewhere (or no live process) is
+                // stale.
+                #[cfg(target_os = "linux")]
+                {
+                    if test_kill_process(pid).is_ok() && self.works_in_data(pid) {
+                        return Err(LocalProblem::RunningAndNotOurs);
+                    }
+                    return not_believed();
+                }
+                // On other platforms a positive file without a port is
+                // `Stale` from the parser; without a readable state it is
+                // left for the reset to replace, as before.
+                #[cfg(not(target_os = "linux"))]
+                {
+                    return Ok(());
+                }
+            }
+        };
+        // Confirmed path only: a dead process is stale; a live one is
+        // stopped only after it answers as this project's server.
         if test_kill_process(pid).is_err() {
             return not_believed();
         }
         match self.answers_as_ours(state, port).await {
             Answer::Ours => {}
             Answer::NotOurs => {
-                // A Postgres whose working folder is this data folder (it
-                // works in it) is ours even when it does not answer: it is
-                // left alone, and its file is not removed.
-                let cwd = fs::read_link(format!("/proc/{}/cwd", pid.as_raw_nonzero()))
-                    .ok()
-                    .and_then(|c| fs::canonicalize(c).ok());
-                let data = fs::canonicalize(self.data()).ok();
-                if cwd.is_some() && cwd == data {
+                // On Linux a process whose working folder is this data folder
+                // is refused, never signalled, when it does not answer as
+                // ours; one elsewhere is stale. The authentication attempt
+                // has already answered `NotOurs`; a matching folder says only
+                // where the process works.
+                #[cfg(target_os = "linux")]
+                if self.works_in_data(pid) {
                     return Err(LocalProblem::RunningAndNotOurs);
                 }
                 return not_believed();
@@ -843,6 +894,20 @@ impl Local {
                 process: pid.as_raw_nonzero(),
             })
         }
+    }
+
+    /// On Linux, whether `pid`'s working folder is this project's Postgres
+    /// data folder. A matching working folder says only where the process
+    /// works: it never identifies the process as a Postgres, and is used only
+    /// to refuse a leftover (`local-state`), never authority to signal a
+    /// process.
+    #[cfg(target_os = "linux")]
+    fn works_in_data(&self, pid: Pid) -> bool {
+        let cwd = fs::read_link(format!("/proc/{}/cwd", pid.as_raw_nonzero()))
+            .ok()
+            .and_then(|c| fs::canonicalize(c).ok());
+        let data = fs::canonicalize(self.data()).ok();
+        cwd.is_some() && cwd == data
     }
 
     /// Whether a server on `port` is this project's: it takes this
@@ -927,6 +992,85 @@ fn empty_folder(folder: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// What the bounded bytes of a `postmaster.pid` say about a leftover.
+enum Leftover {
+    /// Not text, or otherwise left alone as before: nothing to do.
+    Leave,
+    /// No process can own the file (zero, malformed, `i32::MIN`, or on
+    /// platforms other than Linux a positive id without a port): not
+    /// believed, so the file is removed.
+    Stale,
+    /// A standalone single-user backend, whose positive process id Postgres
+    /// stores negated on the file's first line.
+    Standalone(Pid),
+    /// A positive process id. `port` is present only when the whole file is
+    /// valid UTF-8 and names a valid port, the only shape that can attempt
+    /// authentication with a readable state. On Linux a positive first-line
+    /// id is kept even when later lines are not UTF-8 or lack a port, for
+    /// refusing a process working in the data folder.
+    Positive { pid: Pid, port: Option<u16> },
+}
+
+/// Parses the bounded bytes of `postmaster.pid`: the negative-sign case from
+/// the first line alone (later lines may be missing or not UTF-8), and on
+/// Linux a positive first-line id, else the whole file as UTF-8.
+fn parse_leftover(bytes: &[u8]) -> Leftover {
+    let first = bytes.split(|&b| b == b'\n').next().unwrap_or(&[]);
+    let Ok(first_line) = std::str::from_utf8(first) else {
+        // Not text: left alone, as before this read was bounded.
+        return Leftover::Leave;
+    };
+    let raw = first_line.trim().parse::<i32>().ok();
+    if let Some(raw) = raw
+        && raw < 0
+    {
+        // Never pass a negative id to `Pid::from_raw`: use its positive
+        // counterpart. `i32::MIN` has none.
+        let positive = raw.checked_abs().filter(|&pid| pid > 0);
+        let Some(pid) = positive.and_then(Pid::from_raw) else {
+            return Leftover::Stale;
+        };
+        return Leftover::Standalone(pid);
+    }
+    // Strictly positive before constructing a `Pid`.
+    let pid = match raw {
+        Some(raw) if raw > 0 => Pid::from_raw(raw),
+        _ => None,
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        // On Linux a positive first-line id is still inspected for a working
+        // folder in this data directory; other platforms leave an invalid-text
+        // file alone, as before.
+        #[cfg(target_os = "linux")]
+        if let Some(pid) = pid {
+            return Leftover::Positive { pid, port: None };
+        }
+        // Not text: left alone, as before this read was bounded.
+        return Leftover::Leave;
+    };
+    let Some(pid) = pid else {
+        return Leftover::Stale;
+    };
+    let port = text
+        .lines()
+        .nth(3)
+        .and_then(|l| l.trim().parse::<u16>().ok());
+    #[cfg(target_os = "linux")]
+    {
+        Leftover::Positive { pid, port }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        match port {
+            Some(port) => Leftover::Positive {
+                pid,
+                port: Some(port),
+            },
+            None => Leftover::Stale,
+        }
+    }
+}
+
 /// Why a file or folder of `.vibe/local/`, or of the private Postgres, cannot
 /// be used: the tool's own words, which do not say the fix (the command that
 /// ends with it says that).
@@ -970,10 +1114,15 @@ pub(super) enum LocalProblem {
     KeyNotText { path: PathBuf },
     #[error("{0}")]
     Key(crate::credentials::key::KeyProblem),
+    #[cfg(target_os = "linux")]
     #[error(
-        "a Postgres of this project's data is running and does not answer as this project's: wait for the command that started it to end and run it again, or stop it"
+        "a process is working in this project's Postgres data directory: wait for it to exit and try again"
     )]
     RunningAndNotOurs,
+    #[error(
+        "postmaster.pid names a single-user Postgres (process {process}) that may still be running: confirm whether it is still running and wait for it to exit; it was not signalled, and its file and data were left as they are"
+    )]
+    SingleUserRunning { process: std::num::NonZeroI32 },
     #[error(
         "this project's Postgres that a killed run left (process {process}) does not stop, even when killed: run the command again in a moment"
     )]
@@ -1521,9 +1670,16 @@ mod tests {
                 LocalProblem::KeyNotText { path: path() },
                 "/p/.vibe/local/state.json is not an installation's key: remove it, and the next run makes a new one (the local databases' Resources and own databases get new logins)",
             ),
+            #[cfg(target_os = "linux")]
             (
                 LocalProblem::RunningAndNotOurs,
-                "a Postgres of this project's data is running and does not answer as this project's: wait for the command that started it to end and run it again, or stop it",
+                "a process is working in this project's Postgres data directory: wait for it to exit and try again",
+            ),
+            (
+                LocalProblem::SingleUserRunning {
+                    process: std::num::NonZeroI32::new(4242).expect("non-zero"),
+                },
+                "postmaster.pid names a single-user Postgres (process 4242) that may still be running: confirm whether it is still running and wait for it to exit; it was not signalled, and its file and data were left as they are",
             ),
             (
                 LocalProblem::NoPort(io()),

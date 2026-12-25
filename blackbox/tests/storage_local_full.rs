@@ -92,7 +92,7 @@ fn a_local_state_of_more_than_1000_entries_is_refused_with_or_without_a_link() {
     }
     // A link to a folder outside the project, with or without the marks of
     // a data folder.
-    let stash = board.local.machine.root().join("stash");
+    let stash = board.dir().join(".vibe/stash");
     fs::create_dir_all(&stash).unwrap();
     for looks_like_data in [false, true] {
         let target = sentinel_folder(

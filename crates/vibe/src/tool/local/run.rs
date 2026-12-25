@@ -52,7 +52,7 @@ use super::rows::LoadedFile;
 use super::standins::{self, Origin, Placed, Standin};
 use super::{
     DOMAIN, DRAIN_WAIT, KEPT_VERSIONS, NO_COMMIT, PgFailed, Progress, Stage, control,
-    database_failed, local_state_failed, open_failed, rows,
+    database_failed, local_problem_failed, local_state_failed, open_failed, rows,
 };
 use crate::api::read_version;
 use crate::api::wire::{Extras, MigrationFailed, MigrationRefused};
@@ -248,13 +248,14 @@ pub(super) async fn start_server(
     let local = Local::of(base.project);
     if start == Start::Fresh {
         // A server a killed run left is stopped first, when the state that
-        // shows it is ours can be read; then the data goes.
-        if let Ok(state) = local.state() {
-            local
-                .stop_leftover(&state)
-                .await
-                .map_err(|why| local_state_failed(&why, name))?;
-        }
+        // shows it is ours can be read; then the data goes. When the state
+        // cannot be read, a single-user backend named by `postmaster.pid`
+        // and (on Linux) a positive process working in the data folder are
+        // refused: neither check needs passwords.
+        local
+            .stop_leftover(local.state().ok().as_ref())
+            .await
+            .map_err(|why| local_problem_failed(&why, name))?;
         local
             .empty_data()
             .map_err(|why| local_state_failed(&why, name))?;
@@ -262,9 +263,9 @@ pub(super) async fn start_server(
     }
     let mut state = local.state().map_err(|failed| failed.ending(name))?;
     local
-        .stop_leftover(&state)
+        .stop_leftover(Some(&state))
         .await
-        .map_err(|why| local_state_failed(&why, name))?;
+        .map_err(|why| local_problem_failed(&why, name))?;
     local
         .initdb(programs, &state, base.own)
         .await

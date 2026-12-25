@@ -1,0 +1,3 @@
+server_version=18.6
+server_version_num=180006
+admin_observer_role=vm_test
