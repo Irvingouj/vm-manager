@@ -54,6 +54,21 @@ impl Drop for Bystander {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl Bystander {
+    /// The bystander working inside `dir`, so that Linux can see its
+    /// working directory in the project's Postgres data folder.
+    fn start_in(dir: &Path) -> Self {
+        Self(
+            Command::new("sleep")
+                .arg("300")
+                .current_dir(dir)
+                .spawn()
+                .unwrap(),
+        )
+    }
+}
+
 #[test]
 fn a_stale_postmaster_pid_is_not_believed_and_the_process_it_names_is_left_alone() {
     let local = Local::new();
@@ -593,4 +608,214 @@ fn reset_remakes_corrupt_state_without_single_user_pid() {
         "expected reset to write a non-empty state.json"
     );
     assert_nothing_left(&local, "reset with corrupt local state");
+}
+
+/// What a same-directory positive PID file names.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum SameDirPidFile {
+    /// A normal PID file with the data path, timestamp, closed port and
+    /// remaining lines.
+    Full,
+    /// Only the positive process id, without a port line.
+    WithoutPort,
+    /// A normal PID file except that the data path line is not UTF-8.
+    NonUtf8Path,
+}
+
+/// The local command a same-directory PID file refuses.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum SameDirAction {
+    Request,
+    Reset,
+}
+
+/// Fails unless the chosen local command refuses a positive PID naming a
+/// live process working in this project's Postgres data folder, leaving the
+/// PID file, data, state and process untouched (CONTRACT.md, "What a run
+/// does", step 2, the Linux paragraph).
+#[cfg(target_os = "linux")]
+fn assert_same_dir_refusal(
+    local: &Local,
+    dir: &Path,
+    pid_file_shape: SameDirPidFile,
+    action: SameDirAction,
+) {
+    let data = dir.join(".vibe/local/postgres");
+    assert!(
+        data.is_dir(),
+        "the harness's own check: the warmed data folder is there: {}",
+        data.display()
+    );
+    let version = data.join("PG_VERSION");
+    assert!(
+        version.is_file(),
+        "the harness's own check: Postgres data is there: {}",
+        version.display()
+    );
+    let sentinel = data.join("sentinel.txt");
+    let sentinel_bytes = b"kept through the same-directory refusal\n";
+    fs::write(&sentinel, sentinel_bytes).unwrap();
+    let state = dir.join(".vibe/local/state.json");
+    assert!(
+        state.is_file(),
+        "the harness's own check: local state is there: {}",
+        state.display()
+    );
+    let state_before = fs::read(&state).unwrap();
+    let mut bystander = Bystander::start_in(&data);
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let port = closed_address().port();
+    let pid_bytes = match pid_file_shape {
+        SameDirPidFile::Full => format!(
+            "{}\n{}\n{started}\n{port}\n\n127.0.0.1\n  1234567         0\nready   \n",
+            bystander.pid(),
+            data.display()
+        )
+        .into_bytes(),
+        SameDirPidFile::WithoutPort => format!("{}\n", bystander.pid()).into_bytes(),
+        SameDirPidFile::NonUtf8Path => {
+            let mut bytes = format!("{}\n", bystander.pid()).into_bytes();
+            bytes.extend_from_slice(b"\xff\xfe\n");
+            bytes.extend_from_slice(
+                format!("{started}\n{port}\n\n127.0.0.1\n  1234567         0\nready   \n")
+                    .as_bytes(),
+            );
+            bytes
+        }
+    };
+    let pid_file = data.join("postmaster.pid");
+    fs::write(&pid_file, &pid_bytes).unwrap();
+    let (context, run) = match action {
+        SameDirAction::Request => (
+            "local.request with a same-directory positive pid",
+            local.request(dir, "/", OUTSIDER, &[]),
+        ),
+        SameDirAction::Reset => (
+            "local.reset with a same-directory positive pid",
+            local.reset(dir, &[]),
+        ),
+    };
+    assert_local_state_refusal(&run, context);
+    assert!(
+        fs::read(&pid_file).unwrap() == pid_bytes,
+        "{context}: expected the postmaster.pid left with its exact bytes"
+    );
+    assert!(
+        fs::read(&sentinel).unwrap() == sentinel_bytes,
+        "{context}: expected the sentinel data file left as it was"
+    );
+    assert!(
+        version.is_file(),
+        "{context}: expected PG_VERSION left in the data folder"
+    );
+    assert!(
+        bystander.still_running(),
+        "{context}: expected the process working in the data folder ({}) left alone",
+        bystander.pid()
+    );
+    let state_after = fs::read(&state).unwrap();
+    assert!(
+        state_before == state_after,
+        "{context}: expected state.json left with its exact original bytes"
+    );
+    // End the test's own Bystander before the leftover check: its working
+    // directory is inside the watched data folder.
+    drop(bystander);
+    assert_nothing_left(local, context);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn request_refuses_positive_pid_working_in_data_directory() {
+    let local = Local::new();
+    let project = local_project(&local.machine, "same-dir-request-board", &[]);
+    warm(&local, &project.dir);
+    assert_same_dir_refusal(
+        &local,
+        &project.dir,
+        SameDirPidFile::Full,
+        SameDirAction::Request,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reset_refuses_positive_pid_working_in_data_directory() {
+    let local = Local::new();
+    let project = local_project(&local.machine, "same-dir-reset-board", &[]);
+    warm(&local, &project.dir);
+    assert_same_dir_refusal(
+        &local,
+        &project.dir,
+        SameDirPidFile::Full,
+        SameDirAction::Reset,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reset_refuses_same_directory_positive_pid_with_corrupt_state() {
+    let local = Local::new();
+    let project = local_project(&local.machine, "same-dir-corrupt-board", &[]);
+    warm(&local, &project.dir);
+    let state = project.dir.join(".vibe/local/state.json");
+    assert!(
+        state.is_file(),
+        "the harness's own check: local state is there: {}",
+        state.display()
+    );
+    fs::write(&state, "not the local state of any run {\n").unwrap();
+    assert_same_dir_refusal(
+        &local,
+        &project.dir,
+        SameDirPidFile::Full,
+        SameDirAction::Reset,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn request_refuses_same_directory_positive_pid_without_port() {
+    let local = Local::new();
+    let project = local_project(&local.machine, "same-dir-no-port-request-board", &[]);
+    warm(&local, &project.dir);
+    assert_same_dir_refusal(
+        &local,
+        &project.dir,
+        SameDirPidFile::WithoutPort,
+        SameDirAction::Request,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reset_refuses_same_directory_positive_pid_without_port() {
+    let local = Local::new();
+    let project = local_project(&local.machine, "same-dir-no-port-reset-board", &[]);
+    warm(&local, &project.dir);
+    assert_same_dir_refusal(
+        &local,
+        &project.dir,
+        SameDirPidFile::WithoutPort,
+        SameDirAction::Reset,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reset_refuses_same_directory_positive_pid_with_non_utf8_path() {
+    let local = Local::new();
+    let project = local_project(&local.machine, "same-dir-non-utf8-path-board", &[]);
+    warm(&local, &project.dir);
+    assert_same_dir_refusal(
+        &local,
+        &project.dir,
+        SameDirPidFile::NonUtf8Path,
+        SameDirAction::Reset,
+    );
 }
