@@ -7,7 +7,7 @@ use yaml_rust2::Yaml;
 mod debian_packages;
 #[path = "support/yaml.rs"]
 mod yaml;
-use debian_packages::{PACKAGES, runtime_copyright_path, source_copyright_path};
+use debian_packages::{PACKAGES, copyright_path};
 use yaml::yaml_of;
 
 const ROOT: &str = "/var/lib/vibe/git-data";
@@ -112,29 +112,9 @@ fn runtime_supplies_git_and_prlimit_to_the_numeric_user() {
 }
 
 fn expected_copyright_install(line: &str) -> bool {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
-        return false;
-    }
-    let words: Vec<&str> = line.split_whitespace().collect();
-    if words.first().copied() != Some("install") {
-        return false;
-    }
-    let paths: Vec<&str> = words
-        .iter()
-        .copied()
-        .map(|word| word.trim_matches(['"', '\'']))
-        .filter(|word| word.ends_with("/copyright"))
-        .collect();
-    if paths.len() != 2 {
-        return false;
-    }
-    let source = source_copyright_path("$pkg");
-    let braced_source = source_copyright_path("${pkg}");
-    let destination = runtime_copyright_path("$pkg");
-    let braced_destination = runtime_copyright_path("${pkg}");
-    (paths[0] == source || paths[0] == braced_source)
-        && (paths[1] == destination || paths[1] == braced_destination)
+    let relative = copyright_path("$pkg");
+    let expected = format!("install -D -m 0644 \"/{relative}\" \"/runtime/{relative}\"");
+    line.trim() == expected
 }
 
 #[test]
@@ -177,7 +157,7 @@ fn runtime_packages_each_added_debian_packages_own_copyright_file() {
     );
     assert!(
         expected_copyright_install(commands[0]),
-        "expected the non-comment loop body to be an `install` from /usr/share/doc/$pkg/copyright to /runtime/usr/share/doc/$pkg/copyright using the same $pkg or ${{pkg}} variable in that order, got {:?}",
+        "expected the non-comment loop body to be the double-quoted `install -D -m 0644 \"/usr/share/doc/$pkg/copyright\" \"/runtime/usr/share/doc/$pkg/copyright\"`, got {:?}",
         commands[0]
     );
 

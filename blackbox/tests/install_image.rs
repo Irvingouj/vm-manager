@@ -20,7 +20,7 @@ use blackbox::sdk::repository_root;
 use blackbox::shared_database::token;
 #[path = "support/debian_packages.rs"]
 mod debian_packages;
-use debian_packages::{PACKAGES, image_copyright_path};
+use debian_packages::{PACKAGES, copyright_path};
 
 /// Where the image holds the notices of what it is built from.
 const LICENSES: &str = "/usr/share/doc/vibe/THIRD-PARTY-LICENSES";
@@ -263,15 +263,6 @@ fn tar_entries(file: &Path) -> Vec<TarEntry> {
         .collect()
 }
 
-/// The paths of the entries of a tar file (`docker export`), without a
-/// leading `./` or `/`.
-fn tar_paths(file: &Path) -> Vec<String> {
-    tar_entries(file)
-        .into_iter()
-        .map(|entry| entry.path)
-        .collect()
-}
-
 #[test]
 #[ignore = "needs Docker and a built image: scripts/install-gate.sh"]
 fn the_image_holds_no_compiler_no_package_manager_no_shell_and_no_source() {
@@ -288,14 +279,45 @@ fn the_image_holds_no_compiler_no_package_manager_no_shell_and_no_source() {
         ],
         EXPORT_WAIT,
     );
-    let paths = tar_paths(&exported);
+    let entries = tar_entries(&exported);
+    let wanted: BTreeMap<String, &str> = PACKAGES
+        .iter()
+        .map(|package| (copyright_path(package), *package))
+        .collect();
+    let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
+    for entry in &entries {
+        let Some(package) = wanted.get(&entry.path) else {
+            continue;
+        };
+        assert!(
+            entry.is_file,
+            "expected /{} to be a regular file in the image, got not a regular file",
+            entry.path
+        );
+        assert!(
+            entry.size > 0,
+            "expected /{} to be non-empty in the image",
+            entry.path
+        );
+        sizes.insert((*package).to_owned(), entry.size);
+    }
+    let missing: Vec<&str> = PACKAGES
+        .iter()
+        .copied()
+        .filter(|package| !sizes.contains_key(*package))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "expected /usr/share/doc/<package>/copyright for every added Debian package in the image, each as a non-empty regular file (including libsmartcols1, even if its contents equal util-linux's); missing: {missing:?}; found sizes: {sizes:?}"
+    );
+    let paths: Vec<String> = entries.into_iter().map(|entry| entry.path).collect();
     assert!(
         paths.iter().any(|p| p == LICENSES.trim_start_matches('/')),
         "expected {LICENSES} in the image"
     );
     let added_copyrights: BTreeSet<String> = PACKAGES
         .iter()
-        .map(|package| image_copyright_path(package))
+        .map(|package| copyright_path(package))
         .collect();
     let base_copyrights = paths
         .iter()
@@ -741,54 +763,6 @@ fn the_images_notices_are_what_third_party_licenses_sh_writes_for_its_target() {
     assert!(
         in_image == written,
         "expected the image's {LICENSES} to be what `scripts/third-party-licenses.sh --target {target}` writes (CONTRACT.md, \"The first release: The scripts that make it\")"
-    );
-}
-
-#[test]
-#[ignore = "needs Docker and a built image: scripts/install-gate.sh"]
-fn the_image_holds_each_added_debian_packages_own_copyright_file() {
-    let image = image();
-    let created = Created::of(&image);
-    let folder = Folder::new();
-    let exported = folder.0.join("image.tar");
-    docker_ok(
-        &[
-            "export",
-            "--output",
-            exported.to_str().unwrap(),
-            &created.name,
-        ],
-        EXPORT_WAIT,
-    );
-    let wanted: BTreeMap<String, &str> = PACKAGES
-        .iter()
-        .map(|package| (image_copyright_path(package), *package))
-        .collect();
-    let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
-    for entry in tar_entries(&exported) {
-        let Some(package) = wanted.get(&entry.path) else {
-            continue;
-        };
-        assert!(
-            entry.is_file,
-            "expected /{} to be a regular file in the image, got not a regular file",
-            entry.path
-        );
-        assert!(
-            entry.size > 0,
-            "expected /{} to be non-empty in the image",
-            entry.path
-        );
-        sizes.insert((*package).to_owned(), entry.size);
-    }
-    let missing: Vec<&str> = PACKAGES
-        .iter()
-        .copied()
-        .filter(|package| !sizes.contains_key(*package))
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "expected /usr/share/doc/<package>/copyright for every added Debian package in the image, each as a non-empty regular file (including libsmartcols1, even if its contents equal util-linux's); missing: {missing:?}; found sizes: {sizes:?}"
     );
 }
 
