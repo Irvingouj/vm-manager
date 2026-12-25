@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use blackbox::deploy::{
 };
 use blackbox::outbound::{Origin, Reply, Seen, Wire};
 use blackbox::people::{alice, dana};
-use blackbox::program::{Finished, run_to_exit, run_with_input};
+use blackbox::program::{Finished, run_to_exit};
 use blackbox::sdk::TempProject;
 use blackbox::sharing::{add, contributors_ok, remove, share_ok, user};
 use blackbox::tls::{Authority, Files, Front};
@@ -60,17 +60,26 @@ fn backend(root: &Path, request: &Seen) -> Reply {
         {
             ("/team/board.git/git-receive-pack", "")
         }
+        ("POST", "/team/board.git/git-upload-pack")
+            if request.header("content-type") == Some("application/x-git-upload-pack-request") =>
+        {
+            ("/team/board.git/git-upload-pack", "")
+        }
         _ => return Reply::new(404),
     };
     if !request.body_complete || request.body_len != u64::try_from(request.body_head.len()).unwrap()
     {
         return Reply::new(413);
     }
-    // The script lock serializes this one scratch file. Origin keeps at most
-    // 1 MiB per body. Only advertisements and receive status (ASCII pkt-lines,
-    // including NUL) come back through the rig's bounded process reader.
+    // The script lock serializes these scratch files. Origin keeps at most
+    // 1 MiB per body. Read Git's CGI output as raw bytes so binary pack data
+    // in an upload-pack response is never decoded as UTF-8.
     let input = root.join("rpc");
     fs::write(&input, &request.body_head).unwrap();
+    let output = root.join("rpc.stdout");
+    let errors = root.join("rpc.stderr");
+    let stdout = fs::File::create(&output).unwrap();
+    let stderr = fs::File::create(&errors).unwrap();
     let mut cgi = Command::new(git_binary());
     cgi.env_clear()
         .current_dir(root)
@@ -89,19 +98,43 @@ fn backend(root: &Path, request: &Seen) -> Reply {
             "CONTENT_TYPE",
             request.header("content-type").unwrap_or_default(),
         )
-        .env("CONTENT_LENGTH", request.body_len.to_string());
-    let result = run_with_input(cgi, fs::File::open(input).unwrap().into(), WAIT).unwrap();
-    assert!(
-        result.status.is_some_and(|s| s.success()),
-        "{}",
-        result.stderr
-    );
-    let (headers, body) = result.stdout.split_once("\r\n\r\n").unwrap();
+        .env("CONTENT_LENGTH", request.body_len.to_string())
+        .stdin(Stdio::from(fs::File::open(&input).unwrap()))
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
+    let mut child = cgi
+        .spawn()
+        .unwrap_or_else(|error| panic!("cannot start git http-backend: {error}"));
+    let watch = blackbox::memory_cap::Watch::start(child.id());
+    let status =
+        blackbox::wait::within(WAIT, Duration::from_millis(20), || match child.try_wait() {
+            Ok(Some(status)) => Ok(status),
+            Ok(None) => Err("git http-backend is still running".to_owned()),
+            Err(error) => Err(format!("cannot wait for git http-backend: {error}")),
+        });
+    let status = match status {
+        Ok(status) => status,
+        Err(seen) => {
+            let _killed = child.kill();
+            let _waited = child.wait();
+            panic!("git http-backend did not end within {WAIT:?}: {seen}");
+        }
+    };
+    drop(watch);
+    let stderr_text = String::from_utf8_lossy(&fs::read(&errors).unwrap()).into_owned();
+    assert!(status.success(), "{stderr_text}");
+    let stdout = fs::read(&output).unwrap();
+    let split = stdout
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("git http-backend output has no CGI header separator");
+    let headers = String::from_utf8_lossy(stdout.get(..split).unwrap_or_default());
+    let body = stdout.get(split + 4..).unwrap_or_default();
     let mime = headers
         .lines()
         .find_map(|line| line.strip_prefix("Content-Type: "))
         .unwrap();
-    Reply::ok(body.as_bytes()).header("content-type", mime)
+    Reply::ok(body).header("content-type", mime)
 }
 
 struct Remote {
@@ -271,10 +304,9 @@ impl Remote {
         let lines = format!("{:?}", vm.lines());
         let dir_config = git_ok(dir, &["config", "--local", "--list"]);
         let bare_config = git_ok(&self.bare, &["config", "--local", "--list"]);
-        let recorded_args = fs::read_to_string(
-            Path::new(vm.options().env_value("HOME").unwrap()).join("args"),
-        )
-        .unwrap_or_default();
+        let recorded_args =
+            fs::read_to_string(Path::new(vm.options().env_value("HOME").unwrap()).join("args"))
+                .unwrap_or_default();
         self.check_no_credentials(
             &platform,
             &[
@@ -301,10 +333,9 @@ impl Remote {
         let lines = format!("{:?}", vm.lines());
         let fetch_config = git_ok(fetch_dir, &["config", "--local", "--list"]);
         let bare_config = git_ok(&self.bare, &["config", "--local", "--list"]);
-        let recorded_args = fs::read_to_string(
-            Path::new(vm.options().env_value("HOME").unwrap()).join("args"),
-        )
-        .unwrap_or_default();
+        let recorded_args =
+            fs::read_to_string(Path::new(vm.options().env_value("HOME").unwrap()).join("args"))
+                .unwrap_or_default();
         let argv = argv.join("\n");
         self.check_no_credentials(
             &platform,
@@ -664,7 +695,13 @@ fn only_the_approved_history_is_pushed_and_the_version_keeps_its_destination() {
             );
         }
     }
-    remote.check_fetch_credentials(&vm, &builder.machine, &fetch_dir, &fetch_result, &fetch_argv);
+    remote.check_fetch_credentials(
+        &vm,
+        &builder.machine,
+        &fetch_dir,
+        &fetch_result,
+        &fetch_argv,
+    );
 
     let fetched_commit = git_ok(&fetch_dir, &["rev-parse", "FETCH_HEAD^{commit}"])
         .trim()
