@@ -1663,9 +1663,10 @@ mod tests {
                 LocalProblem::KeyNotText { path: path() },
                 "/p/.vibe/local/state.json is not an installation's key: remove it, and the next run makes a new one (the local databases' Resources and own databases get new logins)",
             ),
+            #[cfg(target_os = "linux")]
             (
                 LocalProblem::RunningAndNotOurs,
-                "a Postgres of this project's data is running and does not answer as this project's: wait for the command that started it to end and run it again, or stop it",
+                "a process is working in this project's Postgres data directory: wait for it to exit and try again",
             ),
             (
                 LocalProblem::SingleUserRunning {

@@ -367,16 +367,21 @@ fn write_truncated_postmaster_pid(data: &Path, first_line: &str) -> (PathBuf, Ve
     (path, bytes)
 }
 
-/// Fails unless `run` ended `local-state` (exit code `1`) without a panic.
-/// CONTRACT.md fixes the reason and the exit code; it does not fix the
-/// wording of this refusal.
-fn assert_local_state_refusal(run: &blackbox::tool::Run, context: &str) {
-    run.json_error(1, "local-state");
+/// Fails unless `run` ended `local-state` (exit code `1`) without a panic,
+/// and the message omits advice about removing `.vibe/local/` because a
+/// process may still be using the data.
+fn assert_local_state_refusal(run: &blackbox::tool::Run, context: &str) -> String {
+    let message = run.json_error(1, "local-state");
+    assert!(
+        !message.to_lowercase().contains("remov"),
+        "{context}: expected the message to omit advice about removing .vibe/local/, got {message:?}"
+    );
     assert!(
         !run.stderr.contains("panicked"),
         "{context}: expected no panic, got\n{}",
         run.describe()
     );
+    message
 }
 
 /// Fails unless a run recovered from a stale truncated `postmaster.pid`:
@@ -700,6 +705,13 @@ fn assert_same_dir_refusal(
             local.reset(dir, &[]),
         ),
     };
+    let message = run.json_error(1, "local-state");
+    assert!(
+        message.contains(
+            "a process is working in this project's Postgres data directory: wait for it to exit and try again"
+        ),
+        "{context}: expected the message to say a process is working in the data directory and to wait for it to exit, got {message:?}"
+    );
     assert_local_state_refusal(&run, context);
     assert!(
         fs::read(&pid_file).unwrap() == pid_bytes,
