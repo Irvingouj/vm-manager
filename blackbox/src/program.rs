@@ -4,7 +4,7 @@
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
@@ -156,11 +156,11 @@ pub fn run_with_input(
     input: Stdio,
     timeout: Duration,
 ) -> Result<Finished, String> {
-    let (status, stdout, stderr) = run_with_drains(command, input, timeout, drain, drain)?;
+    let captured = capture(command, input, timeout)?;
     Ok(Finished {
-        status,
-        stdout,
-        stderr,
+        status: captured.status,
+        stdout: bounded_text(&captured.stdout),
+        stderr: captured.stderr,
     })
 }
 
@@ -172,49 +172,93 @@ pub fn run_with_input_raw_stdout(
     input: Stdio,
     timeout: Duration,
 ) -> Result<RawFinished, String> {
-    let (status, stdout, stderr) = run_with_drains(command, input, timeout, drain_raw, drain)?;
-    if stdout.exceeded {
+    let captured = capture(command, input, timeout)?;
+    if let Some(failure) = captured.failure {
+        return Err(failure);
+    }
+    if captured.stdout.exceeded {
         return Err(format!(
             "raw standard output exceeded the {MAX_OUTPUT_BYTES}-byte limit; refusing to truncate binary output"
         ));
     }
     Ok(RawFinished {
-        status,
-        stdout: stdout.bytes,
-        stderr,
+        status: captured.status,
+        stdout: captured.stdout.bytes,
+        stderr: captured.stderr,
     })
 }
 
-fn run_with_drains<O, E>(
-    mut command: Command,
-    input: Stdio,
-    timeout: Duration,
-    drain_stdout: impl FnOnce(ChildStdout) -> thread::JoinHandle<O>,
-    drain_stderr: impl FnOnce(ChildStderr) -> thread::JoinHandle<E>,
-) -> Result<(Option<ExitStatus>, O, E), String>
-where
-    O: Default + Send + 'static,
-    E: Default + Send + 'static,
-{
+#[derive(Default)]
+struct BoundedRaw {
+    bytes: Vec<u8>,
+    exceeded: bool,
+    read_error: Option<String>,
+}
+
+struct Captured {
+    status: Option<ExitStatus>,
+    stdout: BoundedRaw,
+    stderr: String,
+    failure: Option<String>,
+}
+
+fn bounded_text(output: &BoundedRaw) -> String {
+    String::from_utf8_lossy(&output.bytes).into_owned()
+}
+
+fn capture(mut command: Command, input: Stdio, timeout: Duration) -> Result<Captured, String> {
+    let program = command.get_program().to_string_lossy().into_owned();
     let mut child = command
         .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("cannot start {command:?}: {e}"))?;
-    let stdout = child.stdout.take().map(drain_stdout);
-    let stderr = child.stderr.take().map(drain_stderr);
+        .map_err(|error| format!("cannot start {program}: {error}"))?;
+    let stdout = child.stdout.take().map(drain_bounded);
+    let stderr = child.stderr.take().map(drain_bounded);
     // The rig's memory cap, for as long as the program runs.
     let watch = crate::memory_cap::Watch::start(child.id());
     let status = wait_with_timeout(&mut child, timeout);
     drop(watch);
-    let stdout = stdout
-        .map(|reader| reader.join().unwrap_or_default())
-        .unwrap_or_default();
-    let stderr = stderr
-        .map(|reader| reader.join().unwrap_or_default())
-        .unwrap_or_default();
-    Ok((status, stdout, stderr))
+    let mut failure = None;
+    let stdout = match stdout {
+        Some(handle) => match handle.join() {
+            Ok(output) => output,
+            Err(_) => {
+                failure = Some("standard output reader failed".to_owned());
+                BoundedRaw::default()
+            }
+        },
+        None => {
+            failure = Some("standard output pipe was unavailable".to_owned());
+            BoundedRaw::default()
+        }
+    };
+    let stderr_output = match stderr {
+        Some(handle) => match handle.join() {
+            Ok(output) => output,
+            Err(_) => {
+                failure = failure.or_else(|| Some("standard error reader failed".to_owned()));
+                BoundedRaw::default()
+            }
+        },
+        None => {
+            failure = failure.or_else(|| Some("standard error pipe was unavailable".to_owned()));
+            BoundedRaw::default()
+        }
+    };
+    if let Some(error) = &stdout.read_error {
+        failure = failure.or_else(|| Some(format!("reading standard output failed: {error}")));
+    }
+    if let Some(error) = &stderr_output.read_error {
+        failure = failure.or_else(|| Some(format!("reading standard error failed: {error}")));
+    }
+    Ok(Captured {
+        status,
+        stdout,
+        stderr: bounded_text(&stderr_output),
+        failure,
+    })
 }
 
 /// Waits for `child` to exit, at most `timeout`; kills it after that.
@@ -229,49 +273,42 @@ pub(crate) fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<
     ended.ok()
 }
 
-#[derive(Default)]
-struct DrainedRaw {
-    bytes: Vec<u8>,
-    exceeded: bool,
-}
-
-/// Reads a stream to its end on a thread, keeping the first
-/// [`MAX_OUTPUT_BYTES`], noting whether more bytes followed, and discarding
-/// the rest so the writer never blocks.
-fn drain_with<T: Send + 'static>(
-    mut stream: impl Read + Send + 'static,
-    finish: impl FnOnce(Vec<u8>, bool) -> T + Send + 'static,
-) -> thread::JoinHandle<T> {
-    thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut exceeded = false;
-        let mut chunk = [0_u8; 8192];
-        loop {
-            match stream.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let room = MAX_OUTPUT_BYTES.saturating_sub(kept.len());
-                    if n > room {
-                        exceeded = true;
-                    }
-                    kept.extend_from_slice(chunk.get(..n.min(room)).unwrap_or_default());
+/// Reads a stream to its end, keeping the first [`MAX_OUTPUT_BYTES`], noting
+/// whether more bytes followed, and discarding the rest so the writer never
+/// blocks.
+fn read_bounded(mut stream: impl Read) -> BoundedRaw {
+    let mut output = BoundedRaw::default();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = MAX_OUTPUT_BYTES.saturating_sub(output.bytes.len());
+                if n > room {
+                    output.exceeded = true;
                 }
+                output
+                    .bytes
+                    .extend_from_slice(chunk.get(..n.min(room)).unwrap_or_default());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                output.read_error = Some(error.to_string());
+                break;
             }
         }
-        finish(kept, exceeded)
-    })
+    }
+    output
+}
+
+fn drain_bounded(stream: impl Read + Send + 'static) -> thread::JoinHandle<BoundedRaw> {
+    thread::spawn(move || read_bounded(stream))
 }
 
 /// Reads a stream to its end on a thread, keeping at most
 /// [`MAX_OUTPUT_BYTES`] and discarding the rest so the writer never blocks.
 pub(crate) fn drain(stream: impl Read + Send + 'static) -> thread::JoinHandle<String> {
-    drain_with(stream, |kept, _| {
-        String::from_utf8_lossy(&kept).into_owned()
-    })
-}
-
-fn drain_raw(stream: impl Read + Send + 'static) -> thread::JoinHandle<DrainedRaw> {
-    drain_with(stream, |bytes, exceeded| DrainedRaw { bytes, exceeded })
+    thread::spawn(move || bounded_text(&read_bounded(stream)))
 }
 
 /// How long `cp` may take to write one program of the harness's.
