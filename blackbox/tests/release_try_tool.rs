@@ -252,7 +252,7 @@ enum VibeTrace<'a> {
     Embedded(&'a str),
 }
 
-fn fake_vibe_body(trace: VibeTrace<'_>) -> String {
+fn fake_vibe_body(trace: &VibeTrace<'_>) -> String {
     let trace_setup = match trace {
         VibeTrace::Inherited => r#"trace="$TRACE""#.to_owned(),
         VibeTrace::Embedded(path) => format!("trace={}", shell_quote(path)),
@@ -300,7 +300,7 @@ esac
     )
 }
 
-fn write_fake_vibe(path: &Path, version: &str, trace: VibeTrace<'_>) {
+fn write_fake_vibe(path: &Path, version: &str, trace: &VibeTrace<'_>) {
     write_program(
         path,
         rehearsal_program(version, &fake_vibe_body(trace)).as_bytes(),
@@ -325,7 +325,7 @@ fn readiness(case: &str, failure: Option<&str>) {
     ] {
         write_rehearsal_program(&machine, &version, tool, body);
     }
-    write_fake_vibe(&machine.dir("bin/vibe"), &version, VibeTrace::Inherited);
+    write_fake_vibe(&machine.dir("bin/vibe"), &version, &VibeTrace::Inherited);
     let archive = machine.pack(
         &name,
         &[(&format!("{folder}/vibe"), &machine.dir("bin/vibe"))],

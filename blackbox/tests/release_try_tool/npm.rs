@@ -14,12 +14,9 @@ use blackbox::wait;
 /// during that, may take on a busy single-core machine.
 const NPM_TIMEOUT: Duration = Duration::from_secs(240);
 
-/// A test-only marker standing for an inherited npm credential. Never
-/// printed: the wrappers record only whether it reached a child.
+/// Test-only markers standing for inherited npm credentials. Never printed:
+/// the wrappers record only a short failure event.
 const SENTINEL: &str = "vibe-blackbox-npm-credential-sentinel";
-
-/// The network-free, non-matching npm configuration used as a sentinel;
-/// it contains only fixture values and a fake registry.
 const SENTINEL_NPMRC: &str = "registry=http://registry.example.invalid/\n//registry.example.invalid/:_authToken=vibe-blackbox-npm-credential-sentinel\n";
 
 #[derive(Clone, Copy, Debug)]
@@ -31,9 +28,6 @@ enum NpmScenario {
     InstallDirCdFailure,
 }
 
-/// The outer environment's npm settings and sentinel credentials. The
-/// wrappers never print their values; they record only whether a child
-/// inherited them.
 struct NpmSentinels {
     home: PathBuf,
     userconfig: PathBuf,
@@ -121,8 +115,6 @@ fn real_program(name: &str) -> PathBuf {
         if !candidate.is_file() {
             continue;
         }
-        // The mise shim needs the caller's home to know its install; resolve
-        // it now so the fixture runs under the isolated HOME of the packer.
         if let Ok(resolved) = fs::canonicalize(&candidate)
             && resolved.file_name().is_some_and(|file| file == "mise")
         {
@@ -160,29 +152,33 @@ fn check_node_runtime(node: &Path) {
     }
 }
 
-fn write_bash_env(machine: &Machine) {
+fn write_cd_failure_bash_env(machine: &Machine) {
     let fixture = machine.dir("fixture");
     fs::create_dir_all(&fixture).unwrap();
+    let trace = shell_quote(&machine.dir("calls").display().to_string());
     fs::write(
         fixture.join("cd-failure.bash"),
-        r#"cd() {
+        format!(
+            r#"cd() {{
     local last=""
     for arg in "$@"; do
         last="$arg"
     done
     case "$last" in
-        */npm-install|*/npm-install/|npm-install|npm-install/) return 1 ;;
+        */npm-install|*/npm-install/|npm-install|npm-install/)
+            printf 'cd-refused\n' >> {trace}/cd_events
+            return 1 ;;
     esac
     builtin cd "$@"
-}
-"#,
+}}
+"#
+        ),
     )
     .unwrap();
 }
 
 fn write_npm_fixture(machine: &Machine, sentinels: &NpmSentinels, scenario: NpmScenario) {
-    let version = package_version();
-    write_rehearsal_tools(machine, &version, "ready");
+    write_rehearsal_tools(machine, &package_version(), "ready");
     let mismatch = match scenario {
         NpmScenario::VersionMismatch => "yes\n",
         _ => "no\n",
@@ -195,7 +191,7 @@ fn write_npm_fixture(machine: &Machine, sentinels: &NpmSentinels, scenario: NpmS
     };
     fs::write(machine.dir("calls/npm_mode"), npm_mode).unwrap();
     if matches!(scenario, NpmScenario::InstallDirCdFailure) {
-        write_bash_env(machine);
+        write_cd_failure_bash_env(machine);
     }
 
     let real_npm = real_program("npm");
@@ -212,6 +208,7 @@ fn write_npm_fixture(machine: &Machine, sentinels: &NpmSentinels, scenario: NpmS
         r#"#!/bin/bash
 set -u
 trace={trace}
+events="$trace/npm_events"
 mode=$(/usr/bin/cat "$trace/npm_mode" 2>/dev/null || echo working)
 is_project=no
 dir="$PWD"
@@ -227,80 +224,69 @@ if [ "$is_project" = no ]; then
     esac
 fi
 if [ "$is_project" = yes ]; then
-    printf 'project %s\n' "$*" >> "$trace/npm_project"
+    printf 'project\n' >> "$events"
     exit 0
 fi
-printf 'call %s\n' "$*" >> "$trace/npm_private"
-printf 'cwd %s\n' "$PWD" >> "$trace/npm_cwd"
+is_pack=no
+case " $* " in
+    *" pack "*) is_pack=yes ;;
+esac
+if [ "$is_pack" = no ] && [ "$mode" = cd-failure ]; then
+    printf 'install-attempt\n' >> "$events"
+    echo 'vibe-test: private npm install intercepted after cd failure' >&2
+    exit 23
+fi
+bad=no
 offline=no
 case " $* " in *" --offline "*) offline=yes ;; esac
 case "${{npm_config_offline:-}}" in true|TRUE|1|yes) offline=yes ;; esac
-ignore=no
-case " $* " in *" --ignore-scripts "*) ignore=yes ;; esac
-case "${{npm_config_ignore_scripts:-}}" in true|TRUE|1|yes) ignore=yes ;; esac
-home_set=no
-if [ -n "${{HOME:-}}" ]; then home_set=yes; fi
-home_outer=no
-if [ "${{HOME:-}}" = {home} ]; then home_outer=yes; fi
-home_under=no
+if [ "$offline" != yes ]; then bad=yes; fi
+if [ "$is_pack" = no ]; then
+    ignore=no
+    case " $* " in *" --ignore-scripts "*) ignore=yes ;; esac
+    case "${{npm_config_ignore_scripts:-}}" in true|TRUE|1|yes) ignore=yes ;; esac
+    if [ "$ignore" != yes ]; then bad=yes; fi
+fi
 case "${{HOME:-}}" in
-    {home}|{home}/*) home_under=yes ;;
+    ''|{home}|{home}/*) bad=yes ;;
 esac
-printf 'flags offline=%s ignore=%s home_set=%s home_outer=%s home_under_outer=%s\n' \
-    "$offline" "$ignore" "$home_set" "$home_outer" "$home_under" >> "$trace/npm_flags"
 for key in npm_config_userconfig NPM_CONFIG_USERCONFIG \
     npm_config_globalconfig NPM_CONFIG_GLOBALCONFIG \
     npm_config_cache NPM_CONFIG_CACHE; do
     if value=$(/usr/bin/printenv "$key" 2>/dev/null); then
-        state=other
         case "$value" in
-            {userconfig}|{globalconfig}|{cache}|{home}|{home}/*) state=outer ;;
+            {userconfig}|{globalconfig}|{cache}|{home}|{home}/*) bad=yes ;;
         esac
-        printf 'config %s=%s\n' "$key" "$state" >> "$trace/npm_config"
-        if [ "$state" = outer ]; then
-            echo "npm wrapper: private npm inherited configuration ($key)" >&2
-            exit 25
-        fi
-    else
-        printf 'config %s=unset\n' "$key" >> "$trace/npm_config"
     fi
 done
 for key in NPM_TOKEN NODE_AUTH_TOKEN 'npm_config_//registry.example.invalid/:_authToken'; do
     if value=$(/usr/bin/printenv "$key" 2>/dev/null); then
-        if [ "$value" = {sentinel} ]; then
-            printf 'leak %s\n' "$key" >> "$trace/npm_leaks"
-            echo "npm wrapper: private npm inherited a credential ($key)" >&2
-            exit 24
-        fi
+        if [ "$value" = {sentinel} ]; then bad=yes; fi
     fi
 done
-if [ "$home_set" != yes ] || [ "$home_outer" = yes ] || [ "$home_under" = yes ]; then
-    echo 'npm wrapper: private npm did not get a disposable home' >&2
+if [ "$bad" = yes ]; then
+    printf 'isolation-failed\n' >> "$events"
+    echo 'npm wrapper: private npm isolation check failed' >&2
     exit 25
 fi
-if [ "$offline" != yes ]; then
-    echo 'npm wrapper: private npm was not offline' >&2
-    exit 26
+if [ "$is_pack" = yes ]; then
+    printf 'pack\n' >> "$events"
+    exec {real_npm} "$@"
 fi
-case " $* " in
-    *".tgz"*)
-        if [ "$ignore" != yes ]; then
-            echo 'npm wrapper: private npm install did not disable lifecycle scripts' >&2
-            exit 26
-        fi
-        if [ "$mode" = cd-failure ]; then
-            printf '%s\t%s\n' "$PWD" "$*" >> "$trace/npm_install_attempts"
-            echo 'vibe-test: private npm install intercepted after cd failure' >&2
-            exit 23
-        fi
-        if [ "$mode" = fail-install ]; then
-            printf 'install-failed\n' >> "$trace/npm_observed"
-            echo 'vibe-test: npm install failed by fixture' >&2
-            exit 23
-        fi ;;
-esac
-# The packing step runs in the work folder and needs real `npm pack`; every
-# private install is intercepted above and never reaches real npm.
+if [ "$mode" = fail-install ]; then
+    printf 'install-failed\n' >> "$events"
+    echo 'vibe-test: npm install failed by fixture' >&2
+    exit 23
+fi
+has_tool=no
+case " $* " in *tool.tgz*) has_tool=yes ;; esac
+has_native=no
+case " $* " in *native.tgz*) has_native=yes ;; esac
+if [ "$has_tool" = yes ] && [ "$has_native" = yes ]; then
+    printf 'install-both\n' >> "$events"
+else
+    printf 'install-other\n' >> "$events"
+fi
 exec {real_npm} "$@"
 "#,
         real_npm = shell_quote(&real_npm.display().to_string()),
@@ -339,7 +325,7 @@ fn npm_archive(machine: &Machine, scenario: NpmScenario) -> PathBuf {
     let (folder, name) = names();
     let native = machine.dir("made/native-vibe");
     let trace = machine.dir("calls").display().to_string();
-    write_fake_vibe(&native, &package_version(), VibeTrace::Embedded(&trace));
+    write_fake_vibe(&native, &package_version(), &VibeTrace::Embedded(&trace));
     let mut files: Vec<(String, PathBuf)> = vec![(format!("{folder}/vibe"), native)];
     if !matches!(scenario, NpmScenario::MissingLicences) {
         let licence = machine.dir("made/LICENSE");
@@ -356,163 +342,9 @@ fn npm_archive(machine: &Machine, scenario: NpmScenario) -> PathBuf {
     machine.pack(&name, &refs)
 }
 
-fn setup_npm(scenario: NpmScenario) -> (Machine, NpmSentinels, PathBuf) {
-    let machine = Machine::new();
-    let sentinels = NpmSentinels::new(&machine);
-    write_npm_fixture(&machine, &sentinels, scenario);
-    let archive = npm_archive(&machine, scenario);
-    (machine, sentinels, archive)
-}
-
-fn run_npm(
-    machine: &Machine,
-    sentinels: &NpmSentinels,
-    archive: &Path,
-    scenario: NpmScenario,
-) -> Ran {
-    let mut env = sentinels.env();
-    if matches!(scenario, NpmScenario::InstallDirCdFailure) {
-        env.push((
-            "BASH_ENV",
-            machine.dir("fixture/cd-failure.bash").display().to_string(),
-        ));
-    }
-    machine.try_tool_with(archive, &["--npm"], NPM_TIMEOUT, &env)
-}
-
-struct NativeCall {
-    path: String,
-    args: String,
-}
-
-impl NativeCall {
-    fn command(&self) -> Option<&str> {
-        self.args.split_whitespace().next()
-    }
-
-    fn is_version(&self) -> bool {
-        self.args.trim() == "--version"
-    }
-}
-
-struct NpmCall {
-    args: String,
-    flags: String,
-}
-
-impl NpmCall {
-    fn is_install(&self) -> bool {
-        self.args.split_whitespace().any(|word| word == "install") || self.args.contains(".tgz")
-    }
-
-    fn is_pack(&self) -> bool {
-        self.args.split_whitespace().any(|word| word == "pack")
-    }
-
-    fn offline(&self) -> bool {
-        self.flags.contains("offline=yes")
-    }
-
-    fn ignores_scripts(&self) -> bool {
-        self.flags.contains("ignore=yes")
-    }
-
-    fn disposable_home(&self) -> bool {
-        self.flags.contains("home_set=yes")
-            && self.flags.contains("home_outer=no")
-            && self.flags.contains("home_under_outer=no")
-    }
-}
-
-struct InstallAttempt {
-    cwd: String,
-    args: String,
-}
-
-struct Observed {
-    private: Vec<NpmCall>,
-    config_inherited: Vec<String>,
-    credential_leaks: Vec<String>,
-    project_calls: Vec<String>,
-    node_calls: Vec<String>,
-    native: Vec<NativeCall>,
-    events: Vec<String>,
-    server: Vec<String>,
-    pg: Vec<String>,
-    pids: Vec<String>,
-    path_vibe: Vec<String>,
-    install_attempts: Vec<InstallAttempt>,
-    install_failed: bool,
-    mismatch_served: bool,
-}
-
-impl Observed {
-    fn read(machine: &Machine) -> Self {
-        let call_lines = machine.calls("npm_private");
-        let flag_lines = machine.calls("npm_flags");
-        assert_eq!(
-            call_lines.len(),
-            flag_lines.len(),
-            "the fixture expected one flag record per private npm call"
-        );
-        let private = call_lines
-            .into_iter()
-            .zip(flag_lines)
-            .map(|(line, flags)| NpmCall {
-                args: line
-                    .strip_prefix("call ")
-                    .unwrap_or_else(|| panic!("unexpected private npm trace line: {line}"))
-                    .to_owned(),
-                flags,
-            })
-            .collect();
-        let install_attempts = machine
-            .calls("npm_install_attempts")
-            .into_iter()
-            .filter_map(|line| {
-                line.split_once('\t').map(|(cwd, args)| InstallAttempt {
-                    cwd: cwd.to_owned(),
-                    args: args.to_owned(),
-                })
-            })
-            .collect();
-        let native = machine
-            .calls("native")
-            .into_iter()
-            .filter_map(|line| {
-                line.split_once('\t').map(|(path, args)| NativeCall {
-                    path: path.to_owned(),
-                    args: args.to_owned(),
-                })
-            })
-            .collect();
-        Self {
-            private,
-            config_inherited: machine
-                .calls("npm_config")
-                .into_iter()
-                .filter(|line| line.ends_with("=outer"))
-                .collect(),
-            credential_leaks: machine.calls("npm_leaks"),
-            project_calls: machine.calls("npm_project"),
-            node_calls: machine.calls("node_calls"),
-            native,
-            events: machine.calls("events"),
-            server: machine.calls("server"),
-            pg: machine.calls("pg"),
-            pids: machine.calls("pids"),
-            path_vibe: machine.calls("vibe_path"),
-            install_attempts,
-            install_failed: machine
-                .calls("npm_observed")
-                .iter()
-                .any(|line| line == "install-failed"),
-            mismatch_served: machine
-                .calls("mismatch_served")
-                .iter()
-                .any(|line| line == "served"),
-        }
-    }
+struct Case {
+    machine: Machine,
+    ran: Ran,
 }
 
 fn is_usage(ran: &Ran) -> bool {
@@ -534,7 +366,7 @@ fn assert_pids_gone(pids: &[String]) {
     );
 }
 
-fn assert_npm_cleanup(machine: &Machine, ran: &Ran, seen: &Observed, scenario: NpmScenario) {
+fn assert_cleanup(machine: &Machine, ran: &Ran) {
     let folders = machine.calls("mktemp_work");
     assert!(
         !folders.is_empty(),
@@ -566,139 +398,124 @@ fn assert_npm_cleanup(machine: &Machine, ran: &Ran, seen: &Observed, scenario: N
         "expected nothing unpacked beside the archive\n{}",
         ran.describe()
     );
+}
+
+fn native_calls(machine: &Machine) -> Vec<(String, String)> {
+    machine
+        .calls("native")
+        .into_iter()
+        .filter_map(|line| {
+            line.split_once('\t')
+                .map(|(path, args)| (path.to_owned(), args.to_owned()))
+        })
+        .collect()
+}
+
+fn run_case(scenario: NpmScenario) -> Case {
+    let machine = Machine::new();
+    let sentinels = NpmSentinels::new(&machine);
+    write_npm_fixture(&machine, &sentinels, scenario);
+    let archive = npm_archive(&machine, scenario);
+    let mut env = sentinels.env();
+    if matches!(scenario, NpmScenario::InstallDirCdFailure) {
+        env.push((
+            "BASH_ENV",
+            machine.dir("fixture/cd-failure.bash").display().to_string(),
+        ));
+    }
+    let ran = machine.try_tool_with(&archive, &["--npm"], NPM_TIMEOUT, &env);
+    let pids = machine.calls("pids");
     match scenario {
         NpmScenario::Working => {
             assert!(
-                !seen.pids.is_empty(),
+                !pids.is_empty(),
                 "expected the fake server to record its PID for the cleanup check\n{}",
                 ran.describe()
             );
-            assert_pids_gone(&seen.pids);
+            assert_pids_gone(&pids);
         }
         _ => assert!(
-            seen.pids.is_empty(),
-            "expected no fake server before project creation, saw {:?}\n{}",
-            seen.pids,
+            pids.is_empty(),
+            "expected no fake server before project creation, saw {pids:?}\n{}",
             ran.describe()
         ),
     }
+    assert_cleanup(&machine, &ran);
+    sentinels.assert_untouched(&ran);
+    if matches!(scenario, NpmScenario::Working) {
+        ran.expect_ok();
+    } else {
+        assert!(
+            ran.code.is_some_and(|code| code != 0),
+            "expected try-tool.sh --npm to fail (an exit code other than 0)\n{}",
+            ran.describe()
+        );
+        assert!(
+            !is_usage(&ran),
+            "expected the intended --npm failure, not a usage refusal\n{}",
+            ran.describe()
+        );
+        assert!(
+            !ran.said().trim().is_empty(),
+            "expected the --npm failure to say why\n{}",
+            ran.describe()
+        );
+        assert!(
+            machine.calls("vibe_path").is_empty(),
+            "expected never to call a vibe on PATH\n{}",
+            ran.describe()
+        );
+        let non_version: Vec<(String, String)> = native_calls(&machine)
+            .into_iter()
+            .filter(|(_, args)| args.trim() != "--version")
+            .collect();
+        assert!(
+            non_version.is_empty(),
+            "expected no tool command before the --npm failure, saw {non_version:?}\n{}",
+            ran.describe()
+        );
+        assert!(
+            !machine
+                .calls("npm_events")
+                .iter()
+                .any(|event| event == "project"),
+            "expected no Application project npm install before the --npm failure\n{}",
+            ran.describe()
+        );
+    }
+    Case { machine, ran }
 }
 
-fn assert_npm_refused(
-    machine: &Machine,
-    ran: &Ran,
-    seen: &Observed,
-    sentinels: &NpmSentinels,
-    scenario: NpmScenario,
-) {
+fn assert_private_npm_events(events: &[String], ran: &Ran) {
     assert!(
-        ran.code.is_some_and(|code| code != 0),
-        "expected try-tool.sh --npm to fail (an exit code other than 0)\n{}",
+        events.iter().any(|event| event == "pack"),
+        "expected pack.mjs to invoke npm pack, events were {events:?}\n{}",
         ran.describe()
     );
-    assert!(
-        !is_usage(ran),
-        "expected the intended --npm failure, not a usage refusal\n{}",
-        ran.describe()
-    );
-    assert!(
-        !ran.said().trim().is_empty(),
-        "expected the --npm failure to say why\n{}",
-        ran.describe()
-    );
-    assert!(
-        seen.path_vibe.is_empty(),
-        "expected never to call a vibe on PATH, it was called as {:?}\n{}",
-        seen.path_vibe,
-        ran.describe()
-    );
-    let non_version: Vec<&NativeCall> = seen.native.iter().filter(|c| !c.is_version()).collect();
-    assert!(
-        non_version.is_empty(),
-        "expected no tool command (such as `vibe new`) before the --npm failure, saw {:?}\n{}",
-        non_version
-            .iter()
-            .map(|c| format!("{} {}", c.path, c.args))
-            .collect::<Vec<_>>(),
-        ran.describe()
-    );
-    assert!(
-        seen.project_calls.is_empty(),
-        "expected no Application project npm install before the --npm failure\n{}",
-        ran.describe()
-    );
-    assert_npm_cleanup(machine, ran, seen, scenario);
-    sentinels.assert_untouched(ran);
-}
-
-fn assert_private_npm_isolation(seen: &Observed, ran: &Ran) {
-    let packs: Vec<&NpmCall> = seen.private.iter().filter(|call| call.is_pack()).collect();
-    assert!(
-        !packs.is_empty(),
-        "expected pack.mjs to invoke npm pack, private npm calls were {:?}\n{}",
-        seen.private
-            .iter()
-            .map(|call| &call.args)
-            .collect::<Vec<_>>(),
-        ran.describe()
-    );
-    let installs: Vec<&NpmCall> = seen
-        .private
+    let installs: Vec<&String> = events
         .iter()
-        .filter(|call| call.is_install())
+        .filter(|event| event.starts_with("install"))
         .collect();
     assert_eq!(
         installs.len(),
         1,
-        "expected exactly one private npm install of both local tarballs together, saw {:?}\n{}",
-        installs.iter().map(|call| &call.args).collect::<Vec<_>>(),
+        "expected exactly one private npm install, got {events:?}\n{}",
         ran.describe()
     );
-    let install = installs[0];
-    assert!(
-        install.args.contains("tool.tgz") && install.args.contains("native.tgz"),
-        "expected the one private npm install to name both local tarballs together, got {}\n{}",
-        install.args,
-        ran.describe()
-    );
-    assert!(
-        seen.private
-            .iter()
-            .filter(|call| !call.is_install())
-            .all(|call| !call.args.contains(".tgz")),
-        "expected no additional private tarball installation\n{}",
+    assert_eq!(
+        installs[0],
+        "install-both",
+        "expected the one private npm install to name both local tarballs together, got {events:?}\n{}",
         ran.describe()
     );
     assert!(
-        seen.private.iter().all(NpmCall::offline),
-        "expected every private npm call to be offline\n{}",
+        events.iter().any(|event| event == "project"),
+        "expected the Application project's npm install to go through the project flow\n{}",
         ran.describe()
     );
     assert!(
-        seen.private.iter().all(NpmCall::disposable_home),
-        "expected every private npm call to get a disposable HOME\n{}",
-        ran.describe()
-    );
-    assert!(
-        install.ignores_scripts(),
-        "expected the private npm install to disable lifecycle scripts\n{}",
-        ran.describe()
-    );
-    assert!(
-        seen.credential_leaks.is_empty(),
-        "expected no inherited npm credential to reach private npm\n{}",
-        ran.describe()
-    );
-    assert!(
-        seen.config_inherited.is_empty(),
-        "expected no inherited npm configuration to reach private npm, saw {:?}\n{}",
-        seen.config_inherited,
-        ran.describe()
-    );
-    assert!(
-        seen.node_calls.iter().any(|line| line.contains("pack.mjs")),
-        "expected pack.mjs to run through Node, node calls were {:?}\n{}",
-        seen.node_calls,
+        !events.iter().any(|event| event == "isolation-failed"),
+        "expected the private npm isolation and flag checks to pass\n{}",
         ran.describe()
     );
 }
@@ -714,83 +531,67 @@ fn installed_native_package() -> &'static str {
 
 #[test]
 fn npm_rehearsal_runs_every_tool_command_through_the_installed_launcher() {
-    let (machine, sentinels, archive) = setup_npm(NpmScenario::Working);
-    let ran = run_npm(&machine, &sentinels, &archive, NpmScenario::Working);
-    ran.expect_ok();
-    let seen = Observed::read(&machine);
-    assert_private_npm_isolation(&seen, &ran);
-    assert_npm_cleanup(&machine, &ran, &seen, NpmScenario::Working);
-    sentinels.assert_untouched(&ran);
+    let case = run_case(NpmScenario::Working);
+    let events = case.machine.calls("npm_events");
+    assert_private_npm_events(&events, &case.ran);
     assert!(
-        !seen.project_calls.is_empty(),
-        "expected the Application project's npm install to go through the project flow\n{}",
-        ran.describe()
+        case.machine
+            .calls("node_calls")
+            .iter()
+            .any(|line| line.contains("pack.mjs")),
+        "expected pack.mjs to run through Node\n{}",
+        case.ran.describe()
     );
 
+    let native = native_calls(&case.machine);
     let version = package_version();
     let archive_folder = format!("vibe-{version}-{TARGET}");
     let installed_prefix = format!("node_modules/@vibe-local/{}/", installed_native_package());
     assert!(
-        seen.native
+        native
             .iter()
-            .any(|call| call.is_version() && !call.path.contains(&installed_prefix)),
-        "expected the archive's own vibe to be asked its version first: {:?}\n{}",
-        seen.native
-            .iter()
-            .map(|c| format!("{} {}", c.path, c.args))
-            .collect::<Vec<_>>(),
-        ran.describe()
+            .any(|(path, args)| args.trim() == "--version" && !path.contains(&installed_prefix)),
+        "expected the archive's own vibe to be asked its version first: {native:?}\n{}",
+        case.ran.describe()
     );
     assert!(
-        seen.native
+        native
             .iter()
-            .any(|call| call.is_version() && call.path.contains(&installed_prefix)),
-        "expected the installed launcher to be asked its version: {:?}\n{}",
-        seen.native
-            .iter()
-            .map(|c| format!("{} {}", c.path, c.args))
-            .collect::<Vec<_>>(),
-        ran.describe()
+            .any(|(path, args)| args.trim() == "--version" && path.contains(&installed_prefix)),
+        "expected the installed launcher to be asked its version: {native:?}\n{}",
+        case.ran.describe()
     );
     for command in ["new", "request", "serve", "sign-in", "check"] {
-        let calls: Vec<&NativeCall> = seen
-            .native
+        let calls: Vec<&(String, String)> = native
             .iter()
-            .filter(|call| call.command() == Some(command))
+            .filter(|(_, args)| args.split_whitespace().next() == Some(command))
             .collect();
         assert!(
             !calls.is_empty(),
-            "expected the rehearsal to run `vibe {command}`: {:?}\n{}",
-            seen.native
-                .iter()
-                .map(|c| format!("{} {}", c.path, c.args))
-                .collect::<Vec<_>>(),
-            ran.describe()
+            "expected the rehearsal to run `vibe {command}`: {native:?}\n{}",
+            case.ran.describe()
         );
-        for call in calls {
+        for (path, args) in calls {
             assert!(
-                call.path.contains(&installed_prefix),
-                "expected `vibe {command}` to run through the installed native package, got {} ({})\n{}",
-                call.path,
-                call.args,
-                ran.describe()
+                path.contains(&installed_prefix),
+                "expected `vibe {command}` to run through the installed native package, got {path} ({args})\n{}",
+                case.ran.describe()
             );
             assert!(
-                !call.path.contains(&archive_folder),
-                "expected `vibe {command}` not to fall back to the archive executable {}\n{}",
-                call.path,
-                ran.describe()
+                !path.contains(&archive_folder),
+                "expected `vibe {command}` not to fall back to the archive executable {path}\n{}",
+                case.ran.describe()
             );
         }
     }
-    let installed_calls = seen
-        .native
+    let installed_calls = native
         .iter()
-        .filter(|call| call.path.contains(&installed_prefix))
+        .filter(|(path, _)| path.contains(&installed_prefix))
         .count();
-    let launcher_calls = seen
-        .node_calls
-        .iter()
+    let launcher_calls = case
+        .machine
+        .calls("node_calls")
+        .into_iter()
         .filter(|line| {
             line.contains("node_modules/.bin/vibe")
                 || line.contains("node_modules/@vibe-local/tool")
@@ -800,142 +601,100 @@ fn npm_rehearsal_runs_every_tool_command_through_the_installed_launcher() {
         launcher_calls >= installed_calls,
         "expected every installed tool invocation to go through the Node launcher: \
          {launcher_calls} launcher calls for {installed_calls} native calls\n{}",
-        ran.describe()
+        case.ran.describe()
     );
     assert!(
-        seen.path_vibe.is_empty(),
+        case.machine.calls("vibe_path").is_empty(),
         "expected no fallback to a vibe on PATH"
     );
-    assert_eq!(seen.events, ["probe", "sign-in", "check"]);
-    assert_eq!(seen.server, ["stopped"]);
+    assert_eq!(case.machine.calls("events"), ["probe", "sign-in", "check"]);
+    assert_eq!(case.machine.calls("server"), ["stopped"]);
+    let pg = case.machine.calls("pg");
     assert!(
-        seen.pg.last().is_some_and(|args| args.contains("stop")),
-        "expected Postgres to be stopped: {:?}\n{}",
-        seen.pg,
-        ran.describe()
+        pg.last().is_some_and(|args| args.contains("stop")),
+        "expected Postgres to be stopped: {pg:?}\n{}",
+        case.ran.describe()
     );
 }
 
 #[test]
 fn npm_packing_failure_is_refused_before_project_creation() {
-    let (machine, sentinels, archive) = setup_npm(NpmScenario::MissingLicences);
-    let ran = run_npm(&machine, &sentinels, &archive, NpmScenario::MissingLicences);
-    let seen = Observed::read(&machine);
-    assert_npm_refused(
-        &machine,
-        &ran,
-        &seen,
-        &sentinels,
-        NpmScenario::MissingLicences,
+    let case = run_case(NpmScenario::MissingLicences);
+    let events = case.machine.calls("npm_events");
+    assert!(
+        events.iter().all(|event| !event.starts_with("install")),
+        "expected no private installation after packing failed: {events:?}\n{}",
+        case.ran.describe()
     );
-    let said = ran.said().to_ascii_lowercase();
+    let said = case.ran.said().to_ascii_lowercase();
     assert!(
         said.contains("license") || said.contains("missing"),
         "expected packing to refuse the missing licence files\n{}",
-        ran.describe()
-    );
-    assert!(
-        seen.private.iter().all(|call| !call.is_install()),
-        "expected no private installation after packing failed: {:?}\n{}",
-        seen.private.iter().map(|c| &c.args).collect::<Vec<_>>(),
-        ran.describe()
+        case.ran.describe()
     );
 }
 
 #[test]
 fn npm_install_failure_is_refused_before_project_creation() {
-    let (machine, sentinels, archive) = setup_npm(NpmScenario::InstallFailure);
-    let ran = run_npm(&machine, &sentinels, &archive, NpmScenario::InstallFailure);
-    let seen = Observed::read(&machine);
-    assert_npm_refused(
-        &machine,
-        &ran,
-        &seen,
-        &sentinels,
-        NpmScenario::InstallFailure,
-    );
+    let case = run_case(NpmScenario::InstallFailure);
+    let events = case.machine.calls("npm_events");
     assert!(
-        seen.install_failed,
-        "expected the private npm installation to be reached and fail\n{}",
-        ran.describe()
+        events.iter().any(|event| event == "install-failed"),
+        "expected the private npm installation to be reached and fail: {events:?}\n{}",
+        case.ran.describe()
     );
-    let said = ran.said().to_ascii_lowercase();
+    let said = case.ran.said().to_ascii_lowercase();
     assert!(
         said.contains("install") || said.contains("npm") || said.contains("vibe-test"),
         "expected the refusal to say the private npm installation failed\n{}",
-        ran.describe()
+        case.ran.describe()
     );
 }
 
 #[test]
 fn installed_launcher_version_failure_is_refused_before_project_creation() {
-    let (machine, sentinels, archive) = setup_npm(NpmScenario::VersionMismatch);
-    let ran = run_npm(&machine, &sentinels, &archive, NpmScenario::VersionMismatch);
-    let seen = Observed::read(&machine);
-    assert_npm_refused(
-        &machine,
-        &ran,
-        &seen,
-        &sentinels,
-        NpmScenario::VersionMismatch,
-    );
-    assert!(
-        seen.mismatch_served,
+    let case = run_case(NpmScenario::VersionMismatch);
+    assert_eq!(
+        case.machine.calls("mismatch_served"),
+        ["served"],
         "expected the installed launcher version check to run and see the wrong version\n{}",
-        ran.describe()
+        case.ran.describe()
     );
-    let installed_version = seen
-        .native
-        .iter()
-        .any(|call| call.path.contains("node_modules/@vibe-local/") && call.is_version());
+    let installed_version = native_calls(&case.machine).into_iter().any(|(path, args)| {
+        path.contains("node_modules/@vibe-local/") && args.trim() == "--version"
+    });
     assert!(
         installed_version,
         "expected the installed launcher to be asked its version\n{}",
-        ran.describe()
+        case.ran.describe()
     );
-    let said = ran.said().to_ascii_lowercase();
+    let said = case.ran.said().to_ascii_lowercase();
     assert!(
-        said.contains("version") || ran.said().contains("0.0.0-blackbox"),
+        said.contains("version") || case.ran.said().contains("0.0.0-blackbox"),
         "expected the refusal to say the installed launcher's version was wrong\n{}",
-        ran.describe()
+        case.ran.describe()
     );
 }
 
 #[test]
 fn failed_private_install_directory_cd_does_not_run_npm_in_repository() {
-    let (machine, sentinels, archive) = setup_npm(NpmScenario::InstallDirCdFailure);
-    let ran = run_npm(
-        &machine,
-        &sentinels,
-        &archive,
-        NpmScenario::InstallDirCdFailure,
-    );
-    let seen = Observed::read(&machine);
-    assert_npm_refused(
-        &machine,
-        &ran,
-        &seen,
-        &sentinels,
-        NpmScenario::InstallDirCdFailure,
-    );
-    let root = repository_root().display().to_string();
-    let attempts: Vec<String> = seen
-        .install_attempts
-        .iter()
-        .map(|attempt| format!("npm {} in {}", attempt.args, attempt.cwd))
-        .collect();
+    let case = run_case(NpmScenario::InstallDirCdFailure);
+    let cd_events = case.machine.calls("cd_events");
+    let npm_events = case.machine.calls("npm_events");
     assert!(
-        !seen
-            .install_attempts
-            .iter()
-            .any(|attempt| attempt.cwd == root),
-        "expected npm never to be invoked from the repository root after the private install directory cd failed; saw {attempts:?}\n{}",
-        ran.describe()
+        cd_events.iter().any(|event| event == "cd-refused"),
+        "expected the private install directory cd to be refused: {cd_events:?}\n{}",
+        case.ran.describe()
     );
     assert!(
-        seen.install_attempts.is_empty(),
-        "expected no private npm invocation after the install-directory cd failed; saw {attempts:?}\n{}",
-        ran.describe()
+        npm_events.iter().all(|event| !event.starts_with("install")),
+        "expected no private npm install attempt after the install-directory cd failed: {npm_events:?}\n{}",
+        case.ran.describe()
+    );
+    assert!(
+        !npm_events.iter().any(|event| event == "isolation-failed"),
+        "expected the packing step not to fail its isolation checks\n{}",
+        case.ran.describe()
     );
 }
 
