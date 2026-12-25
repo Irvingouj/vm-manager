@@ -91,8 +91,7 @@ were changed.
 
 ### Earlier exploratory measurements and corrected cleanup
 
-The earlier exploratory run (kept separately in `/tmp/opencode/59-session-cost/`)
-did not overwrite any committed file. Its immediate `after_drop_locks` snapshot
+The exploratory run's immediate `after_drop_locks` snapshot
 could show remaining locks (for example `222/208`, and independently observed
 `80/16`) and its `all_controls_ok=true` was a literal write, not a verified
 result. Those snapshots occurred before PostgreSQL finished asynchronously
@@ -101,8 +100,10 @@ run above fixes this with explicit `ROLLBACK`, holder removal, and bounded
 session/lock polling; only the corrected run's checks are claimed as cleanup
 verification.
 
-## Results (microseconds; medians; `analyze.py` generates full distributions
-in `summary.csv` and `summary.json`)
+## Results
+
+Times are medians in microseconds. The last column gives the median of
+paired differences. `analyze.py` also reports quartiles and ranges.
 
 ### A. Product `vm.attached` inclusive time (each UPDATE calls it once)
 
@@ -113,14 +114,14 @@ in `summary.csv` and `summary.json`)
 | 24 | fresh_backend (12) | 361.8 | 41.8 | 35.5 | 320.1 |
 | 24 | same_backend new transaction (12) | 115.3 | 31.9 | 26.8 | 82.3 |
 
-- On the same warm backend, every new product transaction's first `attached`
-  call is about 112–115 µs (call 1), while calls 2/3 are about 26–32 µs.
+- On the same warm backend, the median first `attached` call in a new
+  transaction takes 112–115 µs, while calls 2/3 take about 26–32 µs.
   This persists despite the product resetting the same backend with
   `DISCARD ALL` at each transaction end.
 - On fresh isolated backends, first-call `attached` is about 360–362 µs,
   roughly 3× the same-backend transactional first call; calls 2/3 return to
-  35–42 µs. A one-time backend/connection cold component is therefore
-  distinct from the per-transaction first-call gap.
+  35–42 µs. The fresh runs also start a new program, pool and database,
+  so the difference cannot be attributed to backend startup alone.
 
 ### B. Admin-session `transaction_key` and `capture_guard`
 
@@ -173,6 +174,16 @@ in `summary.csv` and `summary.json`)
   No credentials, `vm.keys`, `vm.ctx`, identity values or `vm.attached`
   results were selected or logged. No extensions or proxy were used.
 
+## Independent replay
+
+**Verified with the revised probe at `253992c7`.** With 0 and 24 lock
+holders respectively, the first `vm.attached` call on a reused backend
+had medians of 90.6 and 126.3 µs. The second call took 24.7 and 35.6 µs.
+Both first-call medians exceeded the 30 µs target. All 26 controls passed,
+including zero remaining holder sessions and advisory locks in each group.
+The analyzer rejected three separate copies with a missing cleanup record,
+a duplicate replacing that record, or an incorrect call count.
+
 ## Replay
 
 From the repository root, pass a new or empty output directory; the script
@@ -187,6 +198,8 @@ docs/research/history-session-cost/run.sh /tmp/empty-session-cost-output
 research scripts. `analyze.py <output-directory>` independently verifies the
 raw/control files and writes `summary.json` and `summary.csv`; it refuses to
 overwrite existing summaries. Those two summary files are generated and not
-tracked. The committed raw data and controls came from one formal run into a
-fresh directory; the earlier exploratory `/tmp/opencode/59-session-cost/` was
-left untouched.
+tracked. The committed measurements came from the probe at `0fc0bde2`.
+It also queried `pg_current_xact_id_if_assigned()` after each setup commit.
+The replay omits that redundant query. The two `admin_blocks` rows in
+`checks.csv` use the revised label `separate_after_commit` for the same
+72 blocks per group, including the no-reset controls.
